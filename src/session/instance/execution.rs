@@ -1894,7 +1894,7 @@ impl Instance {
         // but a session stored with the fallback's own command still runs it, so
         // every bundled identity stays resolvable here.
         let retained = || crate::agents::native_agents();
-        let direct = retained().find(|agent| agent.binary == program);
+        let direct = retained().find(|agent| agent.matches_binary(program));
         let declared = config
             .agent_execution_as
             .get(tool)
@@ -1941,8 +1941,9 @@ impl Instance {
                 .file_name()
                 .and_then(|name| name.to_str());
             anyhow::ensure!(
-                !crate::agents::native_agents()
-                    .any(|agent| Some(agent.binary) == basename && agent.name != actual.name),
+                !crate::agents::native_agents().any(|agent| {
+                    basename.is_some_and(|b| agent.matches_binary(b)) && agent.name != actual.name
+                }),
                 "wrapper command names a different native agent"
             );
             if !config.agent_config_dir.contains_key(tool) {
