@@ -126,8 +126,8 @@ pub enum DaemonClientError {
     InvalidMutationReceipt,
     #[error("The selected Daemon does not provide the runtime cursor required by this command. Upgrade the Daemon and run `aoe serve --restart` on its host.")]
     RuntimeCursorUnsupported,
-    #[error("Daemon could not resolve the favorite selector")]
-    FavoriteSelection(SessionLookupError),
+    #[error("Daemon could not resolve the pin selector")]
+    PinSelection(SessionLookupError),
 }
 
 fn committed_failure_message(code: ApiErrorCode) -> &'static str {
@@ -150,7 +150,7 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
     }
     match code {
         Some(ApiErrorCode::ReadOnly) => "Daemon is read-only; request refused".into(),
-        Some(ApiErrorCode::FavoriteNamespaceBusy) => "Profile namespace is busy; no favorite change was made.".into(),
+        Some(ApiErrorCode::PinNamespaceBusy) => "Profile namespace is busy; no pin change was made.".into(),
         Some(ApiErrorCode::OutcomeUnconfirmed) =>
             "The change committed, but runtime publication is unconfirmed. Check canonical state before retrying.".into(),
         Some(ApiErrorCode::ManagedResumeRefused(cause)) => cause.message().into(),
@@ -588,13 +588,13 @@ impl DaemonClient {
         })
     }
 
-    pub async fn set_favorite_by_selector(
+    pub async fn set_pin_by_selector(
         &self,
-        body: &UpdateFavoriteBody,
+        body: &UpdatePinBody,
         baseline: &RuntimeCursor,
-    ) -> Result<FavoriteOutcome, DaemonClientError> {
-        let url = format!("{}/{FAVORITE_BY_SELECTOR}/favorite", self.sessions_url);
-        let receipt: MutationReceipt<FavoriteOutcome> = self
+    ) -> Result<PinOutcome, DaemonClientError> {
+        let url = format!("{}/{PIN_BY_SELECTOR}/pin", self.sessions_url);
+        let receipt: MutationReceipt<PinOutcome> = self
             .request_mutation_with_outcome(self.http.patch(url).json(body), &baseline.epoch)
             .await?;
         if receipt.cursor.revision <= baseline.revision {
@@ -1150,9 +1150,9 @@ impl DaemonClient {
                     truncated,
                 });
             }
-            if code == Some(ApiErrorCode::FavoriteSelectionRefused) {
+            if code == Some(ApiErrorCode::PinSelectionRefused) {
                 let body = decode_json_bounded(response, MAX_ERROR_BODY_BYTES).await?;
-                return Err(DaemonClientError::FavoriteSelection(body));
+                return Err(DaemonClientError::PinSelection(body));
             }
             if !self.should_read_error_body(code) {
                 return Err(DaemonClientError::Status {
