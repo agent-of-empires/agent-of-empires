@@ -989,13 +989,20 @@ impl Instance {
         {
             return std::borrow::Cow::Owned(command.clone());
         }
+        let sandboxed = self.is_sandboxed();
         std::borrow::Cow::Borrowed(
             crate::agents::get_agent(&self.tool)
                 .or_else(|| {
                     crate::plugin::bundled_agents::definitions()
                         .find(|agent| agent.name == self.tool)
                 })
-                .map(|a| a.resolved_binary())
+                .map(|a| {
+                    if sandboxed {
+                        a.binary
+                    } else {
+                        a.resolved_binary()
+                    }
+                })
                 .unwrap_or("bash"),
         )
     }
@@ -1025,12 +1032,19 @@ impl Instance {
         self.declared_agent()
             .and_then(|declared| declared.contribution().command.clone())
             .or_else(|| {
+                let sandboxed = self.is_sandboxed();
                 crate::agents::get_agent(&self.tool)
                     .or_else(|| {
                         crate::plugin::bundled_agents::definitions()
                             .find(|agent| agent.name == self.tool)
                     })
-                    .map(|agent| agent.launch_base_command())
+                    .map(|agent| {
+                        if sandboxed {
+                            agent.primary_launch_base_command()
+                        } else {
+                            agent.launch_base_command()
+                        }
+                    })
             })
     }
 
