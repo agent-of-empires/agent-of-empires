@@ -308,7 +308,7 @@ pub async fn list_agents(
                     name: a.name.to_string(),
                     display_name: a.display_name.to_string(),
                     icon: None,
-                    binary: a.binary.to_string(),
+                    binary: a.resolved_binary().to_string(),
                     host_only: a.host_only,
                     always_yolo: crate::agents::is_always_yolo(a.name),
                     acp_always_yolo: crate::agents::is_always_yolo(a.name),

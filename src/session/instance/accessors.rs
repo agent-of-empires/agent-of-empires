@@ -565,7 +565,7 @@ impl Instance {
         }
         words
             .first()
-            .is_some_and(|executable| executable == agent.binary)
+            .is_some_and(|executable| agent.matches_binary(executable))
             && !words.iter().any(|word| word == "--")
     }
 
@@ -793,7 +793,7 @@ impl Instance {
             return None;
         }
         if crate::agents::native_agents()
-            .any(|other| other.binary == program && other.name != agent.name)
+            .any(|other| other.matches_binary(program) && other.name != agent.name)
         {
             return None;
         }
