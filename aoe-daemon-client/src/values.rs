@@ -456,7 +456,6 @@ impl GroupByMode {
 pub enum ClientKind {
     Tui,
     Web,
-    Cli,
 }
 
 /// The one grouping and sort the Daemon owns. Clients read it from the runtime snapshot
@@ -469,7 +468,7 @@ pub struct SidebarView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changed_by: Option<ClientKind>,
     /// Label of the plugin sort a web dashboard applies in place of `sort`, which only
-    /// browsers can run; other Clients keep `sort`.
+    /// browsers can run; other Clients keep `sort`. Held in Daemon memory only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_plugin_sort: Option<String>,
 }

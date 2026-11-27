@@ -817,7 +817,7 @@ impl AppStateConfig {
             group_by: self.group_by.unwrap_or_default(),
             sort: self.sort_order.unwrap_or_default(),
             changed_by: self.sidebar_view_changed_by,
-            web_plugin_sort: self.web_plugin_sort.clone(),
+            web_plugin_sort: None,
         }
     }
 }
@@ -929,9 +929,6 @@ pub struct AppStateConfig {
         skip_serializing_if = "Option::is_none"
     )]
     pub sidebar_view_changed_by: Option<ClientKind>,
-
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub web_plugin_sort: Option<String>,
 
     /// Last directory the user navigated to in the new-session dir picker.
     /// Restored on subsequent opens so users don't re-navigate every time.
