@@ -67,6 +67,8 @@ export function SidebarViewMenu({
   pluginSortRef,
   onPluginSortChange,
   lockReason = null,
+  onNewGroup,
+  newGroupDisabled = false,
   filterOpen,
   filterActive = false,
   onToggleFilter,
@@ -84,6 +86,9 @@ export function SidebarViewMenu({
   onPluginSortChange: (ref: PluginSortRef) => void;
   /** Why this viewer cannot change the shared view, which is the Daemon's: a read-only Daemon or CityHall. */
   lockReason?: string | null;
+  /** Opens New group, which asks for a name and the Sessions to put in it. */
+  onNewGroup: () => void;
+  newGroupDisabled?: boolean;
   filterOpen: boolean;
   /** A filter applies while its panel is closed, such as Needs you. */
   filterActive?: boolean;
@@ -94,6 +99,7 @@ export function SidebarViewMenu({
   onToggleFacets: () => void;
 }) {
   const [open, setOpen] = useState(false);
+  const locked = lockReason !== null;
   const reasonId = useId();
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -181,6 +187,20 @@ export function SidebarViewMenu({
               />
             ))}
           </div>
+          {/* Under Group by, past a divider, so it does not read as a third grouping. */}
+          <MenuSeparator />
+          <MenuItem
+            role="menuitem"
+            tabIndex={-1}
+            testId="sidebar-view-new-group"
+            disabled={newGroupDisabled}
+            onClick={() => {
+              setOpen(false);
+              onNewGroup();
+            }}
+          >
+            + New group…
+          </MenuItem>
           <MenuSeparator />
           <MenuHeading decorative>Sort by</MenuHeading>
           <div role="group" aria-label="Sort by">

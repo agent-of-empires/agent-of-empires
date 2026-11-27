@@ -26,6 +26,7 @@ function setup(overrides: Partial<Parameters<typeof SidebarViewMenu>[0]> = {}) {
     facetsActive: false,
     facetOpen: false,
     onToggleFacets: vi.fn(),
+    onNewGroup: vi.fn(),
     ...overrides,
   };
   render(<SidebarViewMenu {...props} />);
@@ -86,9 +87,9 @@ describe("SidebarViewMenu", () => {
       pluginSortRef: { pluginId: "p", entryId: "metric" },
     });
     open();
-    expect(screen.getByTestId("sidebar-view-sort-name").getAttribute("aria-disabled")).toBe("true");
-    expect(screen.getByTestId("sidebar-view-group-group").getAttribute("aria-disabled")).toBe("true");
-    expect(screen.getByTestId("sidebar-view-sort-custom").getAttribute("aria-disabled")).toBeNull();
+    expect(screen.getByTestId("sidebar-view-lock-reason").textContent).toBe("Managed by CityHall.");
+    expect((screen.getByTestId("sidebar-view-sort-name") as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByTestId("sidebar-view-group-group") as HTMLButtonElement).disabled).toBe(true);
     fireEvent.click(screen.getByTestId("sidebar-view-sort-custom"));
     expect(props.onSortChange).toHaveBeenCalledWith("custom");
   });
