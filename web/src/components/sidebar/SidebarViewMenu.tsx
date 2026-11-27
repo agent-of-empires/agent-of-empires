@@ -34,7 +34,6 @@ function Option({
   testId: string;
   label: string;
   hint?: string;
-  /** The id of the line saying why it is unavailable; it stays focusable so its state is still announced. */
   disabledBy?: string;
   /** `keyboard` when Enter or Space picked it, not a pointer. */
   onSelect: (keyboard: boolean) => void;
@@ -99,7 +98,6 @@ export function SidebarViewMenu({
   onToggleFacets: () => void;
 }) {
   const [open, setOpen] = useState(false);
-  const locked = lockReason !== null;
   const reasonId = useId();
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
