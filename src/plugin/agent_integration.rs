@@ -91,23 +91,33 @@ fn warn_unsupported_provider(tool: &str, version: &str, declared: &[String]) {
         "provider integration reports a version its declaration does not support; leaving status to pane detection");
 }
 
-/// Tools already reported for each unusable-report kind, so the poll-time
-/// lookup warns once per process rather than on every tick.
+/// Sessions already reported for each unusable-report kind, so the poll-time
+/// lookup warns once per tick loop rather than on every tick.
 static REPORT_FAILURES_WARNED: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashSet<(String, ReportFailureKind)>>,
+    std::sync::Mutex<std::collections::HashSet<(String, String, ReportFailureKind)>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
 
+/// Past this many remembered sessions the set is cleared, so a long-lived
+/// daemon bounds it while a live session at worst repeats one warning.
+const REPORT_FAILURES_WARNED_MAX: usize = 1024;
+
 /// An unusable report is an owned `Unknown` whichever kind it is, so the only
-/// thing that distinguishes them is what the operator should do next.
-fn warn_unusable_report(tool: &str, failure: &ReportFailure) {
+/// thing that distinguishes them is what the operator should do next. Keyed per
+/// session: a later session failing the same way is a separate event and still
+/// logs.
+fn warn_unusable_report(instance_id: &str, tool: &str, failure: &ReportFailure) {
     let mut warned = REPORT_FAILURES_WARNED
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    if !warned.insert((tool.to_owned(), failure.kind)) {
+    if warned.len() >= REPORT_FAILURES_WARNED_MAX {
+        warned.clear();
+    }
+    if !warned.insert((instance_id.to_owned(), tool.to_owned(), failure.kind)) {
         return;
     }
     tracing::warn!(
         target: "plugin.agents",
+        %instance_id,
         %tool,
         kind = failure.kind.label(),
         detail = %failure.detail,
@@ -883,6 +893,15 @@ pub(crate) const OWNED_RULE: &str = "agent_integration";
 /// Detection rule for an owned status with no readable report.
 pub(crate) const OWNED_UNAVAILABLE_RULE: &str = "agent_integration_unavailable";
 
+/// Whether the launch is too recent for a provider to have published yet. A
+/// report older than [`REPORT_MAX_AGE`] is stale, so the same window bounds how
+/// long an absent one is expected.
+fn in_launch_gap(instance: &Instance) -> bool {
+    instance
+        .capture_started_at
+        .is_some_and(|started| started.elapsed().is_ok_and(|age| age < REPORT_MAX_AGE))
+}
+
 /// Resolve ownership and the report against one registry snapshot.
 pub(crate) fn owned_status(
     instance: &Instance,
@@ -959,7 +978,7 @@ pub(crate) fn owned_status(
         let read = plugin.and_then(|plugin| match read_report(&instance.id, tool, plugin) {
             Ok(read) => Some(read),
             Err(failure) => {
-                warn_unusable_report(tool, &failure);
+                warn_unusable_report(&instance.id, tool, &failure);
                 None
             }
         });
@@ -972,7 +991,15 @@ pub(crate) fn owned_status(
                 return None;
             }
             Some(ReportRead::Absent) => {
-                warn_unusable_report(tool, &ReportFailure::missing("no report for this launch"));
+                // A provider publishes just after its launch, so this gap is the
+                // normal state and not something to warn about.
+                if !in_launch_gap(instance) {
+                    warn_unusable_report(
+                        &instance.id,
+                        tool,
+                        &ReportFailure::missing("no report for this launch"),
+                    );
+                }
                 None
             }
             None => None,
@@ -1025,23 +1052,23 @@ struct ReportFailure {
 
 impl ReportFailure {
     fn missing(detail: impl std::fmt::Display) -> Self {
-        Self {
-            kind: ReportFailureKind::Missing,
-            detail: detail.to_string(),
-        }
+        Self::new(ReportFailureKind::Missing, detail)
     }
 
     fn stale(detail: impl std::fmt::Display) -> Self {
-        Self {
-            kind: ReportFailureKind::Stale,
-            detail: detail.to_string(),
-        }
+        Self::new(ReportFailureKind::Stale, detail)
     }
 
     fn rejected(detail: impl std::fmt::Display) -> Self {
+        Self::new(ReportFailureKind::Rejected, detail)
+    }
+
+    /// `{:#}` keeps an anyhow chain, so a refused report still names the serde
+    /// cause or the openat errno instead of only the outer context.
+    fn new(kind: ReportFailureKind, detail: impl std::fmt::Display) -> Self {
         Self {
-            kind: ReportFailureKind::Rejected,
-            detail: detail.to_string(),
+            kind,
+            detail: format!("{detail:#}"),
         }
     }
 }
@@ -1119,7 +1146,17 @@ fn read_report(
         dir_guard::read_file_with_metadata_at(dir.as_fd(), &leaf, MAX_REPORT_BYTES + 1)
             .map_err(ReportFailure::rejected)?
     else {
-        return Ok(ReportRead::Absent);
+        // The read collapses an absent leaf with a symlink or a directory; the
+        // last two exist and can never be a report, so they are rejected rather
+        // than read as a report that has not arrived yet.
+        return match dir_guard::leaf_is_irregular(dir.as_fd(), &leaf)
+            .map_err(ReportFailure::rejected)?
+        {
+            true => Err(ReportFailure::rejected(
+                "integration report is not a regular file",
+            )),
+            false => Ok(ReportRead::Absent),
+        };
     };
     check_file(&meta)?;
     if bytes.len() > MAX_REPORT_BYTES {
@@ -3421,6 +3458,50 @@ command = "acme-omp-shim"
         assert!(failure.detail.contains("writer exited"), "{failure}");
     }
 
+    /// A planted symlink or directory is not a report that has not arrived yet,
+    /// so it is rejected instead of being logged as missing.
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn a_non_regular_report_path_is_rejected() {
+        let (_guard, base, _tmp) = crate::hooks::test_support::BaseGuard::ready();
+        let plugin = report_plugin();
+        let _dir = dir_guard::open_instance_dir("host-test").unwrap();
+        let path = base
+            .join("host-test")
+            .join(format!("integration-{}.json", plugin.id()));
+        std::os::unix::fs::symlink("/tmp/elsewhere", &path).unwrap();
+        let failure = report_failure("omp", &plugin);
+        assert_eq!(failure.kind, ReportFailureKind::Rejected);
+        assert!(failure.detail.contains("not a regular file"), "{failure}");
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(
+            read_report("host-test", "omp", &plugin).unwrap(),
+            ReportRead::Absent
+        ));
+    }
+
+    /// A malformed report keeps the serde cause, so the log names what is wrong
+    /// with the file rather than only that it was refused.
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn a_malformed_report_keeps_its_cause() {
+        let (_guard, _base, _tmp) = crate::hooks::test_support::BaseGuard::ready();
+        let plugin = report_plugin();
+        let dir = dir_guard::open_instance_dir("host-test").unwrap();
+        let leaf = format!("integration-{}.json", plugin.id());
+        dir_guard::write_atomic(dir.as_fd(), &leaf, b"{").unwrap();
+        let failure = report_failure("omp", &plugin);
+        assert_eq!(failure.kind, ReportFailureKind::Rejected);
+        assert!(
+            failure.detail.contains("invalid integration report"),
+            "{failure}"
+        );
+        assert!(
+            failure.detail.split_once(": ").is_some(),
+            "the chain is kept, not only the outer context: {failure}"
+        );
+    }
+
     /// The version decision comes from the report the running provider wrote,
     /// never from whatever binary happens to be on `PATH`.
     #[test]
@@ -3514,20 +3595,28 @@ command = "acme-omp-shim"
             tracing_subscriber::registry().with(Kinds(seen.clone())),
         );
         let missing = || ReportFailure::missing("no report for this launch");
-        warn_unusable_report("warn-test-omp", &missing());
-        warn_unusable_report("warn-test-omp", &missing());
+        warn_unusable_report("session-a", "warn-test-omp", &missing());
+        warn_unusable_report("session-a", "warn-test-omp", &missing());
         warn_unusable_report(
+            "session-a",
             "warn-test-omp",
             &ReportFailure::stale("integration report expired"),
         );
         warn_unusable_report(
+            "session-a",
             "warn-test-freebuf",
             &ReportFailure::rejected("integration report must be mode 0600"),
         );
         assert_eq!(
             *seen.lock().unwrap(),
             ["missing", "stale", "rejected"],
-            "each tool and kind reports once"
+            "each session, tool and kind reports once"
+        );
+        // A second session failing the same way is a new event, not the same one.
+        warn_unusable_report("session-b", "warn-test-omp", &missing());
+        assert_eq!(
+            *seen.lock().unwrap(),
+            ["missing", "stale", "rejected", "missing"]
         );
     }
 }
