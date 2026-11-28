@@ -5,6 +5,7 @@ import { http, HttpResponse } from "msw";
 import { setupServer } from "msw/node";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PluginUiEntry, SidebarView, WorkspaceOrderingPatch } from "../../lib/api";
+import * as api from "../../lib/api";
 import { reportFeatureUse } from "../../lib/featureUse";
 import { toastBus, type ToastApi } from "../../lib/toastBus";
 import type { SessionResponse } from "../../lib/types";
@@ -140,6 +141,7 @@ afterEach(() => {
   expect(patchClients.every((c) => c === "web")).toBe(true);
   patchClients.length = 0;
   server.resetHandlers();
+  vi.restoreAllMocks();
   toastBus.handler = null;
 });
 afterAll(() => server.close());
@@ -242,6 +244,23 @@ async function pollAt(r: Mounted, revision: number) {
   server.events.removeListener("response:mocked", seen);
   // One more turn so the response body is applied.
   await act(async () => {});
+}
+
+/**
+ * Waits until the write `refused` reports failed has settled in the hook. The continuations that record the failure
+ * are microtasks after the write's promise, so they have all run once a macrotask passes after it.
+ */
+async function failedWriteSettled(write: ReturnType<typeof spyViewWrites>, refused: () => boolean) {
+  await waitFor(() => expect(refused()).toBe(true));
+  expect(write).toHaveBeenCalled();
+  await act(async () => {
+    await write.mock.results.at(-1)?.value;
+    await new Promise((r) => setTimeout(r, 0));
+  });
+}
+
+function spyViewWrites() {
+  return vi.spyOn(api, "updateSidebarView");
 }
 
 describe("the shared sidebar view", () => {
@@ -495,11 +514,11 @@ describe("plugin sorts", () => {
         { once: true },
       ),
     );
+    const write = spyViewWrites();
     const { result } = mount();
     await waitFor(() => expect(rows(result)).toHaveLength(3));
     act(() => result.current.model.selectPluginSort({ pluginId: "p", entryId: "cost" }));
-    await waitFor(() => expect(refused).toBe(true));
-    await act(async () => {});
+    await failedWriteSettled(write, () => refused);
     expect(daemon.sidebar_view.web_plugin_sort).toBeUndefined();
     await pollAt(result, 2);
     await waitFor(() => expect(daemon.sidebar_view.web_plugin_sort).toBe("Cost"));
@@ -519,9 +538,9 @@ describe("plugin sorts", () => {
         { once: true },
       ),
     );
+    const write = spyViewWrites();
     const { result } = mount();
-    await waitFor(() => expect(refused).toBe(true));
-    await act(async () => {});
+    await failedWriteSettled(write, () => refused);
     expect(daemon.sidebar_view.web_plugin_sort).toBe("Cost");
     expect(sessionStorage.getItem("aoe-web-plugin-sort-marker")).toBe("Cost");
     await pollAt(result, 2);
