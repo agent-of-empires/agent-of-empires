@@ -1364,6 +1364,20 @@ mod tests {
         .expect("expected websocket frame")
     }
 
+    async fn next_text_frame(socket: &mut TestSocket) -> serde_json::Value {
+        use futures_util::StreamExt;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let message = socket.next().await.expect("socket remains open").unwrap();
+                if let tokio_tungstenite::tungstenite::Message::Text(text) = message {
+                    return serde_json::from_str(&text).unwrap();
+                }
+            }
+        })
+        .await
+        .expect("expected websocket frame")
+    }
+
     #[tokio::test]
     async fn web_projection_survives_reconnect_without_losing_raw_details() {
         use crate::acp::state::{BackgroundAgentStatus, BackgroundAgentTool};
@@ -1562,10 +1576,15 @@ mod tests {
                     sidebar_status: None,
                 },
             );
+            let frame = next_text_frame(&mut socket).await;
+            let expected = if seq == 1 {
+                "transcript_delta"
+            } else {
+                "reduced_state"
+            };
+            assert_eq!(frame["kind"], expected, "frame after seq {seq}");
+            assert_eq!(frame["seq"], seq);
         }
-        receive_kind(&mut socket, "transcript_delta").await;
-        let updated = receive_kind(&mut socket, "reduced_state").await;
-        assert_eq!(updated["seq"], 2, "the chunk at seq 1 produced no frame");
         state.shutdown.cancel();
         drop(socket);
         server.abort();
