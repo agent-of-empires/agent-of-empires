@@ -1423,7 +1423,7 @@
       "risk": "medium",
       "specs": ["tests/toast-keyboard.spec.ts"],
       "components": ["web/src/components/Toasts.tsx"],
-      "notes": "In a real browser, a session push toast and a plugin ui.open_url link toast are reached with Tab (the opener first, Dismiss after it); Enter or Space opens the target exactly once (window.open and the open-session event are counted), and Dismiss from the keyboard removes the toast without opening anything."
+      "notes": "In a real browser, a session push toast and a plugin ui.open_url link toast are reached with Tab (the opener first, Dismiss after it); Enter or Space opens the target exactly once (window.open and the open-session event are counted), and Dismiss from the keyboard removes the toast without opening anything. Activating a toast never leaves focus on the page body: it moves to the next toast's opener, else an earlier one, else the control focused before the keyboard entered the toast column."
     },
     {
       "id": "settings.security-readonly",
