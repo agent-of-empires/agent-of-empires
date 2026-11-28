@@ -82,7 +82,10 @@ pub enum WsMessage {
     /// One incremental row change the server folded from a live event.
     /// Boxed: a `Patch` carries a full `TranscriptRow`, which would otherwise
     /// bloat every `WsMessage` (and the `EmbeddedEvent` that wraps it).
-    TranscriptDelta(Box<TranscriptDelta>),
+    TranscriptDelta {
+        seq: u64,
+        delta: Box<TranscriptDelta>,
+    },
 }
 
 /// Handle to a running WebSocket reader task. Drop or call
@@ -326,6 +329,7 @@ fn parse_text(raw: &str) -> Result<Option<WsMessage>, WsError> {
     }
     #[derive(serde::Deserialize)]
     struct TranscriptDeltaFrame {
+        seq: u64,
         delta: TranscriptDelta,
     }
     #[derive(serde::Deserialize)]
@@ -351,7 +355,10 @@ fn parse_text(raw: &str) -> Result<Option<WsMessage>, WsError> {
             Some("transcript_delta") => {
                 let frame: TranscriptDeltaFrame =
                     serde_json::from_str(raw).map_err(|_| WsError::Parse)?;
-                return Ok(Some(WsMessage::TranscriptDelta(Box::new(frame.delta))));
+                return Ok(Some(WsMessage::TranscriptDelta {
+                    seq: frame.seq,
+                    delta: Box::new(frame.delta),
+                }));
             }
             // Server-folded control state (Tier 1.3), sent on connect and
             // after every event.
@@ -524,6 +531,19 @@ mod tests {
                 assert!(state.recent_diffs.is_empty(), "absent field defaults");
             }
             other => panic!("expected reduced state, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_text_carries_the_seq_of_a_transcript_delta() {
+        let raw =
+            r#"{"kind":"transcript_delta","session_id":"s-1","seq":12,"delta":{"Remove":"r-1"}}"#;
+        match parse_text(raw) {
+            Ok(Some(WsMessage::TranscriptDelta { seq, delta })) => {
+                assert_eq!(seq, 12);
+                assert!(matches!(*delta, TranscriptDelta::Remove(id) if id == "r-1"));
+            }
+            other => panic!("expected transcript delta, got {other:?}"),
         }
     }
 

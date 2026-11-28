@@ -496,9 +496,9 @@ async fn apply_ws_message(
             // overlap with the initial replay is idempotent.
             state.transcript.merge_server_rows(rows);
         }
-        Ok(WsMessage::TranscriptDelta(delta)) => {
+        Ok(WsMessage::TranscriptDelta { seq, delta }) => {
             // One incremental row change folded from a live event.
-            state.transcript.apply_transcript_delta(*delta);
+            state.transcript.apply_transcript_delta(seq, *delta);
         }
         Ok(WsMessage::Lagged) => {
             // The daemon evicted events we never saw. It repairs its control
