@@ -86,12 +86,11 @@ export type Action =
   | { kind: "confirm_queued_prompt"; id: string }
   | { kind: "dismiss_primer" }
   /** `retriedError` marks a Retry from the startup error banner, which replaces the banner with the startup line. */
-  | { kind: "restart_started"; epoch: number; stoppedSent: boolean; retriedError?: string }
+  | { kind: "restart_started"; epoch: number; retriedError?: string }
   | {
       kind: "restart_failed";
       epoch: number;
       message: string;
-      stoppedSent: boolean;
     }
   | { kind: "dismiss_compaction_reminder" }
   | { kind: "dismiss_rejected_prompt"; id: string }
@@ -389,19 +388,14 @@ export function reducer(state: AcpState, action: Action): AcpState {
     case "dismiss_primer":
       return { ...state, contextPrimerAvailable: null };
     case "restart_started":
-      // The restart already ended when `epoch` moved on; its replacement's stops are real, but its stop still stopped the sent prompt.
-      if (action.epoch !== state.restartEpoch)
-        return {
-          ...state,
-          restartStoppedSent: state.restartStoppedSent || action.stoppedSent,
-        };
+      // The restart already ended when `epoch` moved on; its replacement's stops are real.
+      if (action.epoch !== state.restartEpoch) return state;
       // The stop this restart caused may already be applied; it isn't the Worker stopping.
       return {
         ...state,
         workerStopped: false,
         workerRestarting: false,
         restartInFlight: true,
-        restartStoppedSent: state.restartStoppedSent || action.stoppedSent,
         restartFailure: null,
         ...(action.retriedError !== undefined && {
           startupError: null,
@@ -410,11 +404,7 @@ export function reducer(state: AcpState, action: Action): AcpState {
         }),
       };
     case "restart_failed":
-      if (action.epoch !== state.restartEpoch)
-        return {
-          ...state,
-          restartStoppedSent: state.restartStoppedSent || action.stoppedSent,
-        };
+      if (action.epoch !== state.restartEpoch) return state;
       // A refused Retry fails like the start it retried.
       if (state.retriedError !== null)
         return {
@@ -422,13 +412,8 @@ export function reducer(state: AcpState, action: Action): AcpState {
           restartInFlight: false,
           restartEpoch: state.restartEpoch + 1,
           startupError: action.message,
-          restartStoppedSent: state.restartStoppedSent || action.stoppedSent,
         };
-      return {
-        ...state,
-        restartFailure: action.message,
-        restartStoppedSent: state.restartStoppedSent || action.stoppedSent,
-      };
+      return { ...state, restartFailure: action.message };
     case "dismiss_compaction_reminder":
       return { ...state, compactionReminderDismissed: state.sessionUsage };
     case "dismiss_rejected_prompt":

@@ -158,7 +158,6 @@ export function StartupErrorBanner({
   tool,
   message,
   acpWorkerState,
-  sentStopped = false,
   retriedError = null,
   restartEpoch = 0,
   onRetryStarted,
@@ -171,8 +170,6 @@ export function StartupErrorBanner({
   tool?: string | null;
   message: string;
   acpWorkerState: AcpWorkerState;
-  /** A restart stopped the sent message and it hasn't been sent again. */
-  sentStopped?: boolean;
   /** The error a Retry was for, when this error ended that Retry. */
   retriedError?: string | null;
   restartEpoch?: number;
@@ -319,11 +316,6 @@ export function StartupErrorBanner({
         secondary={[...(canInstall || loginRequired ? [retryAction] : []), ...switchAction]}
         install={install}
       />
-      {sentStopped && (
-        <div data-testid="startup-error-banner-sent-stopped" className="mt-2 text-xs text-text-subtle">
-          The message you sent was stopped. Send it again once {name} is ready.
-        </div>
-      )}
       {loginOpen && (
         <SandboxLoginDialog
           tool={tool ?? undefined}

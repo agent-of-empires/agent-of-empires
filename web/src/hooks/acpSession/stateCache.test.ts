@@ -507,7 +507,6 @@ describe("persistState (#1833)", () => {
       optimisticRows: [row],
       inflightPromptIds: ["o1"],
       restartInFlight: true,
-      restartStoppedSent: true,
       restartFailure: "Server returned 500.",
       retriedError: "boom",
     });
@@ -516,10 +515,9 @@ describe("persistState (#1833)", () => {
       state.optimisticRows,
       state.inflightPromptIds,
       state.restartInFlight,
-      state.restartStoppedSent,
       state.restartFailure,
       state.retriedError,
-    ]).toEqual([[], [], false, false, null, null]);
+    ]).toEqual([[], [], false, null, null]);
   });
 
   it("drops what a failed Retry retried, so a reload reads as a first failure", () => {
