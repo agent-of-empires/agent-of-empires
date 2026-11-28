@@ -3147,13 +3147,13 @@ mod tests {
             assert!(!feed.can_submit("row"));
             feed.resolve_indeterminate("row").unwrap();
             assert!(feed.can_submit("row"));
+            drop(feed.commands.take());
+            writer.await.unwrap();
             assert_eq!(
                 hits.load(Ordering::SeqCst),
                 1,
                 "the request is never replayed"
             );
-            drop(feed.commands.take());
-            writer.await.unwrap();
             server.abort();
             let _ = server.await;
         }

@@ -136,6 +136,7 @@ async fn local_unapplied_readonly_and_lost_authority_never_write_rows_or_groups(
                         view.rename_selected("renamed", None, None, false).is_err(),
                         "{mode}"
                     );
+                    assert_ne!(view.get_instance(&row.id).unwrap().title, "renamed");
                 }
                 "archive" => {
                     assert!(view.toggle_archive_at_cursor().is_err(), "{mode}");
