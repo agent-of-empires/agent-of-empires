@@ -92,6 +92,21 @@ describe("BackgroundAgentsPanel shells", () => {
     expect(text).not.toContain("Shells");
   });
 
+  it("groups a shell by its status, not by whether it has an end time", () => {
+    agentsMock.mockReturnValue([]);
+    shellsMock.mockReturnValue([
+      shell(),
+      shell({ taskId: "bx2", command: "make test", status: "failed", exitCode: 2 }),
+      shell({ taskId: "wf", command: "drafts", status: "completed", workflow: true }),
+    ]);
+    const { container } = render(<BackgroundAgentsPanel sessionId="s-1" />);
+    const text = container.textContent ?? "";
+    expect(text).toContain("Running · 1");
+    expect(text).toContain("Recent · 1");
+    expect(text.indexOf("make test")).toBeGreaterThan(text.indexOf("Recent · 1"));
+    expect(text).not.toContain("drafts");
+  });
+
   it("groups shells and agents by Running and Recent, and filters them by kind", () => {
     agentsMock.mockReturnValue([
       agent(),
