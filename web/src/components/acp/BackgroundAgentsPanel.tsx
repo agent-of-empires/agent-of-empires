@@ -7,13 +7,18 @@ import { Bot, ChevronDown, ChevronLeft, ChevronRight, Workflow } from "lucide-re
 import {
   useActivity,
   useBackgroundAgents,
-  useBackgroundShells,
   useBackgroundTasks,
   useLifecycleRuns,
   useSubagents,
   useWorkflowRuns,
 } from "../../hooks/useAcpSession";
-import type { BackgroundAgent, BackgroundAgentStatus, LifecycleRun, SubagentRecord } from "../../lib/acpTypes";
+import {
+  shellTasks,
+  type BackgroundAgent,
+  type BackgroundAgentStatus,
+  type LifecycleRun,
+  type SubagentRecord,
+} from "../../lib/acpTypes";
 import { cancelSubagent } from "../../lib/api";
 import { reportError } from "../../lib/toastBus";
 import {
@@ -79,7 +84,7 @@ export function BackgroundAgentsPanel({ sessionId, readOnly, focus, onShowThread
   const stopSession = readOnly ? null : sessionId;
   const backgroundTasks = useBackgroundTasks(sessionId);
   const workflowRuns = useWorkflowRuns(sessionId);
-  const shells = useBackgroundShells(sessionId);
+  const shells = useMemo(() => shellTasks(backgroundTasks, workflowRuns), [backgroundTasks, workflowRuns]);
   const lifecycleRuns = useLifecycleRuns(sessionId);
   const [kind, setKind] = useState<Kind>("all");
   const [openShell, setOpenShell] = useState<string | null>(null);
@@ -152,7 +157,8 @@ export function BackgroundAgentsPanel({ sessionId, readOnly, focus, onShowThread
       ? isActiveAgent(entry.agent)
       : workflowRunning(workflowRuns[entry.agents[0]!.toolCallId], backgroundTasks, entry.agents);
   const all = showAgents ? entries(sorted, agents) : [];
-  const shellsBy = (finished: boolean) => (showShells ? shells.filter((s) => s.finished === finished).reverse() : []);
+  const shellsBy = (finished: boolean) =>
+    showShells ? shells.filter((s) => (s.status !== "running") === finished).reverse() : [];
   const runs = showAgents ? lifecycleRuns : [];
   const groups = [
     { label: "Running", runs, shells: shellsBy(false), entries: all.filter(live) },
