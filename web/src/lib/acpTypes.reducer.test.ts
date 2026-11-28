@@ -140,10 +140,13 @@ describe("applyReducedState (Tier 1.2)", () => {
     // long-running task may never reach the reducer.
     const cold = applyReducedState(
       emptyAcpState(),
-      reducedState({ background_tasks: [{ task_id: "t-1", command: "sleep" }] }),
+      reducedState({ background_tasks: [{ task_id: "t-1", command: "sleep", status: "running" }] }),
     );
     expect(runningIds(cold)).toEqual(["t-1"]);
     expect(isVisiblyBusy(cold)).toBe(true);
+
+    const legacy = applyReducedState(emptyAcpState(), reducedState({ background_tasks: ["t-1"] as never }));
+    expect(legacy.backgroundTasks).toEqual([]);
 
     // The daemon omits the field when nothing is open, which must clear it.
     const cleared = applyReducedState(cold, reducedState());
@@ -638,7 +641,7 @@ describe("applyEvent / background tasks", () => {
   });
 
   it("keeps a finish a stale snapshot would reopen, but lets a reused task id restart", () => {
-    const run = (startedAt: string, status?: "failed") =>
+    const run = (startedAt: string, status: "running" | "failed" = "running") =>
       reducedState({
         background_tasks: [{ task_id: "a", command: "cmd", started_at: startedAt, status }],
       });
@@ -755,7 +758,7 @@ describe("applyReducedState / workflow runs", () => {
     let state = applyReducedState(
       { ...emptyAcpState(), backgroundAgents: [agent] },
       reducedState({
-        background_tasks: [{ task_id: "wfx", command: "drafts" }],
+        background_tasks: [{ task_id: "wfx", command: "drafts", status: "running" }],
         workflow_runs: [{ task_id: "wfx", tool_call_id: "toolu_wf", name: "drafts" }],
       }),
     );
