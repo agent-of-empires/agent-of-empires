@@ -21,18 +21,25 @@ pub struct ReplayPage {
 }
 
 /// True when a forward cursor cannot resume from the retained rows: it is older
-/// than the row before the oldest, or past the head. An empty store only accepts 0.
-pub fn cursor_outside_retained(since: u64, lowest_seq: Option<u64>, highest_seq: u64) -> bool {
-    match lowest_seq {
+/// than the replay floor, or past the head. An empty store only accepts 0.
+pub fn cursor_outside_retained(since: u64, floor: Option<u64>, highest_seq: u64) -> bool {
+    match floor {
         None => since != 0,
         Some(lo) => since < lo.saturating_sub(1) || since > highest_seq,
     }
 }
 
 impl EventStore {
-    /// Retained `(lowest, highest)` seq bounds for the session via two indexed lookups.
+    /// `(replay floor, highest seq)` for cursor validity. The floor skips pinned rows that
+    /// outlive pruning, so it is not the lowest stored seq.
     pub fn retained_bounds(&self, session_id: &str) -> (Option<u64>, u64) {
-        (self.lowest_seq(session_id), self.highest_seq(session_id))
+        let floor = events::replay_floor(
+            &self.reader(),
+            &self.schema,
+            session_id,
+            super::RETENTION_PINNED_EVENT_DISCRIMINANTS,
+        );
+        (floor, self.highest_seq(session_id))
     }
 
     /// All events with `seq < before`, oldest first.
@@ -494,6 +501,31 @@ mod tests {
                 "empty {since}"
             );
         }
+    }
+
+    #[test]
+    fn pinned_rows_do_not_hide_a_pruned_gap() {
+        let (_tmp, store) = open_store(10);
+        let pinned = Event::AcpSessionAssigned {
+            acp_session_id: "a".into(),
+        };
+        store.record("s-1", 1, &Event::ThinkingStarted).unwrap();
+        store.record("s-1", 2, &pinned).unwrap();
+        record_from(&store, "s-1", 3, (3..=40).map(|_| Event::ThinkingStarted));
+        let lowest = store.lowest_seq("s-1").unwrap();
+        assert!(lowest <= 2, "the pinned row outlives pruning");
+        let (floor, highest) = store.retained_bounds("s-1");
+        let floor = floor.unwrap();
+        assert!(floor > 10, "floor skips the pinned row: {floor}");
+        assert!(cursor_outside_retained(10, Some(floor), highest));
+        assert!(!cursor_outside_retained(floor - 1, Some(floor), highest));
+
+        // Nothing pruned: a pinned first row does not make cursor 0 invalid.
+        let (_tmp, store) = open_store(1000);
+        store.record("s-2", 1, &pinned).unwrap();
+        record_from(&store, "s-2", 2, (2..=5).map(|_| Event::ThinkingStarted));
+        let (floor, highest) = store.retained_bounds("s-2");
+        assert!(!cursor_outside_retained(0, floor, highest));
     }
 
     #[test]

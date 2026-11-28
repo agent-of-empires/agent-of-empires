@@ -487,8 +487,10 @@ pub async fn acp_replay(
             .collect();
         (frames, None)
     };
-    let lost = !backward
-        && crate::acp::event_store::cursor_outside_retained(q.since, lowest_seq, highest_seq);
+    let lost = !backward && {
+        let (floor, head) = state.acp_event_store.retained_bounds(&id);
+        crate::acp::event_store::cursor_outside_retained(q.since, floor, head)
+    };
     Json(ReplayResponse {
         frames,
         lost,

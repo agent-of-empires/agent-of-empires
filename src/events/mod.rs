@@ -451,6 +451,44 @@ pub fn lowest_seq(conn: &Connection, schema: &Schema, topic: &str) -> Option<u64
     }
 }
 
+/// Lowest seq a forward cursor can resume from without a gap. Retention keeps pinned rows,
+/// so the first non-pinned row marks where the pruned history ends. Returns 1 when every
+/// seq below it is still stored, and the lowest stored seq when nothing unpinned remains.
+pub fn replay_floor(
+    conn: &Connection,
+    schema: &Schema,
+    topic: &str,
+    pinned_prefixes: &[&str],
+) -> Option<u64> {
+    let events = schema.events_table();
+    let (clauses, patterns) = not_like_clauses(pinned_prefixes);
+    let mut bind: Vec<Value> = vec![Value::Text(topic.to_owned())];
+    bind.extend(patterns.into_iter().map(Value::Text));
+    let first_unpinned: Option<i64> = conn
+        .query_row(
+            &format!(
+                "SELECT seq FROM {events} WHERE session_id = ? {clauses} ORDER BY seq LIMIT 1"
+            ),
+            params_from_iter(bind),
+            |row| row.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    let Some(first) = first_unpinned else {
+        return lowest_seq(conn, schema, topic);
+    };
+    // Only pinned rows can sit below `first`, so this count stays small.
+    let below: i64 = conn
+        .query_row(
+            &format!("SELECT COUNT(*) FROM {events} WHERE session_id = ?1 AND seq < ?2"),
+            params![topic, first],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    Some(if below == first - 1 { 1 } else { first as u64 })
+}
+
 pub fn all_topic_seqs(conn: &Connection, schema: &Schema) -> Vec<(String, u64)> {
     let sql = format!(
         "SELECT session_id, MAX(seq) FROM {} GROUP BY session_id",
