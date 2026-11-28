@@ -2741,6 +2741,14 @@ impl ProcessHandle {
         Self::capture_identity(identity, false)
     }
 
+    /// A handle on `pid`'s current incarnation, kept across exec.
+    pub(super) fn capture_descendant(pid: u32) -> anyhow::Result<Option<Self>> {
+        let Some(start_id) = process_start_id(pid)? else {
+            return Ok(None);
+        };
+        Self::capture(&super::PrimeProcessIdentity { pid, start_id })
+    }
+
     pub(super) fn capture_owned(
         identity: &super::PrimeProcessIdentity,
         _root: &super::OwnedProcessGroup,

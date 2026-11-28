@@ -1834,7 +1834,10 @@ pub(super) fn collect_pid_tree(pid: u32) -> Vec<u32> {
 pub(super) fn build_children_map() -> HashMap<u32, Vec<u32>> {
     let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
 
-    let Ok(output) = Command::new("ps").args(["-o", "pid=,ppid=", "-A"]).output() else {
+    let Ok(Some(output)) = crate::process::run_with_timeout(
+        Command::new("ps").args(["-o", "pid=,ppid=", "-A"]),
+        std::time::Duration::from_secs(5),
+    ) else {
         return children_map;
     };
 
@@ -2249,6 +2252,22 @@ impl ProcessHandle {
         Ok(Some(Self {
             initial_token: token,
             owned_birth: None,
+        }))
+    }
+
+    /// A handle on `pid`'s physical birth. Unlike [`Self::capture`], it survives an exec, which
+    /// changes the audit token's version but not the birth.
+    pub(super) fn capture_descendant(pid: u32) -> anyhow::Result<Option<Self>> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let Some(birth) = unique_identity(pid, false)?.map(|info| info.unique_id) else {
+            return Ok(None);
+        };
+        let Some(token) = owned_audit_token(pid, birth, deadline)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            initial_token: token,
+            owned_birth: Some(birth),
         }))
     }
 

@@ -1805,13 +1805,9 @@ impl RunnerProcessGuard {
             if pid == self.pid {
                 continue;
             }
-            let Some(start_id) = platform::process_start_id(pid).ok().flatten() else {
-                continue;
-            };
-            if let Some(handle) =
-                platform::ProcessHandle::capture(&PrimeProcessIdentity { pid, start_id })
-                    .ok()
-                    .flatten()
+            if let Some(handle) = platform::ProcessHandle::capture_descendant(pid)
+                .ok()
+                .flatten()
             {
                 handles.push(handle);
             }
@@ -1825,15 +1821,16 @@ impl RunnerProcessGuard {
         // Descendants are best effort: an error on one never skips the group's KILL escalation.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let signal_descendants = |signal: i32| {
+            let deadline = Instant::now() + Duration::from_secs(2);
             for handle in &descendants {
-                let _ = handle.signal(signal);
+                let _ = handle.signal_owned(signal, deadline);
             }
         };
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let descendants_executing = || {
             descendants
                 .iter()
-                .any(|handle| !handle.exited().unwrap_or(true))
+                .any(|handle| !handle.physically_exited().unwrap_or(true))
         };
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let (signal_descendants, descendants_executing) = (|_: i32| (), || false);
@@ -2709,14 +2706,27 @@ fn signal_process_tree(pid: u32, signal: Signal) {
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn settle_stops_a_setsid_descendant_outside_the_runner_group() {
+    /// Settles a runner whose Agent started `escapee_perl` in a session of its own, and says
+    /// whether that process is still executing afterwards.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn escapee_survives_settle(escapee_perl: &str, grace: Duration) -> bool {
         use std::io::{BufRead, BufReader};
         use std::os::unix::process::CommandExt;
         use std::process::{Command, Stdio};
+        struct KillOnDrop(u32);
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                let _ = nix::sys::signal::kill(
+                    nix::unistd::Pid::from_raw(self.0 as i32),
+                    nix::sys::signal::Signal::SIGKILL,
+                );
+            }
+        }
         let mut runner = Command::new("sh")
-            .args(["-c", "setsid sleep 600 & echo $!; exec cat"])
+            .arg("-c")
+            .arg(r#"perl -MPOSIX -e "$1" & echo $!; exec cat"#)
+            .arg("sh")
+            .arg(format!("POSIX::setsid(); {escapee_perl}"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .process_group(0)
@@ -2727,15 +2737,6 @@ mod tests {
             .read_line(&mut line)
             .unwrap();
         let child: u32 = line.trim().parse().unwrap();
-        struct KillOnDrop(u32);
-        impl Drop for KillOnDrop {
-            fn drop(&mut self) {
-                let _ = nix::sys::signal::kill(
-                    nix::unistd::Pid::from_raw(self.0 as i32),
-                    nix::sys::signal::Signal::SIGKILL,
-                );
-            }
-        }
         let _child_guard = KillOnDrop(child);
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -2754,9 +2755,29 @@ mod tests {
         let guard =
             RunnerProcessGuard::capture(runner.id(), Some(process_birth_fingerprint(&birth)))
                 .unwrap();
-        guard.settle(Duration::from_secs(2)).unwrap();
+        guard.settle(grace).unwrap();
         let _ = runner.wait();
-        assert!(!process_executing(child).unwrap(), "setsid child survived");
+        process_executing(child).unwrap()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn settle_stops_a_setsid_descendant_outside_the_runner_group() {
+        assert!(
+            !escapee_survives_settle(r#"exec "sleep", "600""#, Duration::from_secs(2)),
+            "setsid child survived"
+        );
+    }
+
+    /// An exec changes macOS's audit token, which once read as the descendant exiting.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn settle_kills_a_descendant_that_execs_instead_of_dying_on_term() {
+        let script = r#"$SIG{TERM} = sub { exec "sleep", "600" }; sleep 600"#;
+        assert!(
+            !escapee_survives_settle(script, Duration::from_secs(1)),
+            "a descendant that execed on TERM survived"
+        );
     }
 
     #[test]
