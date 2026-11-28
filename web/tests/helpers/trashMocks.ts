@@ -127,10 +127,12 @@ export async function installTrashMocks(
 
   await page.route(/\/api\/sessions(\?.*)?$/, (r) => {
     if (r.request().method() !== "GET") return r.fulfill({ status: 400 });
-    const scope = new URL(r.request().url()).searchParams.get("state") ?? "untrashed";
-    handle.listScopes.push(scope);
+    const scope = new URL(r.request().url()).searchParams.get("state");
+    handle.listScopes.push(scope ?? "unscoped");
     const rows = sessions.filter((s) => !handle.deletedIds.includes(s.id)).map((s) => sessionPayload(state.get(s.id)!));
-    const scoped = rows.filter((row) => scope === "all" || (scope === "trashed") === (row.trashed_at != null));
+    const scoped = rows.filter(
+      (row) => scope === null || scope === "all" || (scope === "trashed") === (row.trashed_at != null),
+    );
     return r.fulfill({
       headers: { "aoe-runtime-epoch": "mock-runtime", "aoe-runtime-revision": String(revision) },
       json: {
