@@ -1,0 +1,174 @@
+//! Prompts a client accepted before its session was assigned (#5270).
+//!
+//! A restart that cancels such a launch takes them synchronously, so each
+//! reaches the replacement worker exactly once.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+
+use super::commands::PromptInput;
+
+enum State {
+    Unassigned(Vec<PromptInput>),
+    Assigned,
+    HandedOff(Vec<u64>),
+}
+
+pub(super) struct PreAssignment {
+    state: Mutex<State>,
+    next_token: AtomicU64,
+}
+
+impl Default for PreAssignment {
+    fn default() -> Self {
+        Self::new(false)
+    }
+}
+
+impl PreAssignment {
+    /// Attached and resumed clients start assigned: they hold a session already.
+    pub(super) fn new(assigned: bool) -> Self {
+        Self {
+            state: Mutex::new(if assigned {
+                State::Assigned
+            } else {
+                State::Unassigned(Vec::new())
+            }),
+            next_token: AtomicU64::new(1),
+        }
+    }
+
+    /// Tags `prompt` with a fresh token and keeps it while no session exists.
+    pub(super) fn register(&self, mut prompt: PromptInput) -> PromptInput {
+        prompt.token = self.next_token.fetch_add(1, Ordering::Relaxed);
+        if let State::Unassigned(prompts) = &mut *self.state.lock().expect("pre-assignment mutex") {
+            prompts.push(prompt.clone());
+        }
+        prompt
+    }
+
+    /// For a prompt that never reached the command queue.
+    pub(super) fn unregister(&self, token: u64) {
+        if let State::Unassigned(prompts) = &mut *self.state.lock().expect("pre-assignment mutex") {
+            prompts.retain(|prompt| prompt.token != token);
+        }
+    }
+
+    /// Called right before `AcpSessionAssigned` is emitted. A handed-off
+    /// client stays handed off.
+    pub(super) fn mark_assigned(&self) {
+        let mut state = self.state.lock().expect("pre-assignment mutex");
+        if matches!(&*state, State::Unassigned(_)) {
+            *state = State::Assigned;
+        }
+    }
+
+    /// Moves the unassigned prompts out, in order. Empty once assigned or
+    /// already handed off.
+    pub(super) fn take_for_handoff(&self) -> Vec<PromptInput> {
+        let mut state = self.state.lock().expect("pre-assignment mutex");
+        let State::Unassigned(prompts) = &mut *state else {
+            return Vec::new();
+        };
+        let prompts = std::mem::take(prompts);
+        *state = State::HandedOff(prompts.iter().map(|prompt| prompt.token).collect());
+        prompts
+    }
+
+    /// True for a prompt a replacement worker now owns.
+    pub(super) fn is_handed_off(&self, token: u64) -> bool {
+        matches!(&*self.state.lock().expect("pre-assignment mutex"), State::HandedOff(tokens) if tokens.contains(&token))
+    }
+}
+
+/// Prompts a restart hands to its replacement worker. Shared between the
+/// restart, its launch lease and the replacement's connection, which takes
+/// them once its session exists.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CarriedPrompts(std::sync::Arc<Mutex<Vec<PromptInput>>>);
+
+impl CarriedPrompts {
+    pub(crate) fn extend(&self, prompts: Vec<PromptInput>) {
+        self.0
+            .lock()
+            .expect("carried prompts mutex")
+            .extend(prompts);
+    }
+
+    /// Leaves the list empty, so each prompt is delivered or dropped once.
+    pub(super) fn take(&self) -> Vec<PromptInput> {
+        std::mem::take(&mut *self.0.lock().expect("carried prompts mutex"))
+    }
+
+    /// Drops the prompts and reports whether any remained.
+    pub(crate) fn clear(&self) -> bool {
+        !self.take().is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_texts_for_test(&self) -> Vec<String> {
+        self.take().iter().map(PromptInput::text).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(prompt: &PromptInput) -> String {
+        prompt.text()
+    }
+
+    fn input(text: &str) -> PromptInput {
+        PromptInput::from(vec![agent_client_protocol::v1::schema::ContentBlock::Text(
+            agent_client_protocol::v1::schema::TextContent::new(text),
+        )])
+    }
+
+    #[test]
+    fn handoff_returns_unassigned_prompts_in_order_once() {
+        let tracker = PreAssignment::new(false);
+        let first = tracker.register(input("one"));
+        let second = tracker.register(input("two"));
+        let dropped = tracker.register(input("dropped"));
+        tracker.unregister(dropped.token);
+
+        let taken = tracker.take_for_handoff();
+        assert_eq!(taken.iter().map(text).collect::<Vec<_>>(), ["one", "two"]);
+        assert!(tracker.is_handed_off(first.token));
+        assert!(tracker.is_handed_off(second.token));
+        assert!(!tracker.is_handed_off(dropped.token));
+        assert!(tracker.take_for_handoff().is_empty());
+    }
+
+    #[test]
+    fn assignment_before_handoff_leaves_nothing_to_take() {
+        let tracker = PreAssignment::new(false);
+        let prompt = tracker.register(input("one"));
+        tracker.mark_assigned();
+        assert!(tracker.take_for_handoff().is_empty());
+        assert!(!tracker.is_handed_off(prompt.token));
+        // Assigned clients register nothing.
+        let later = tracker.register(input("later"));
+        assert!(tracker.take_for_handoff().is_empty());
+        assert!(!tracker.is_handed_off(later.token));
+    }
+
+    #[test]
+    fn late_assignment_does_not_revert_a_handoff() {
+        let tracker = PreAssignment::new(false);
+        let prompt = tracker.register(input("one"));
+        assert_eq!(tracker.take_for_handoff().len(), 1);
+        tracker.mark_assigned();
+        assert!(tracker.is_handed_off(prompt.token));
+        assert!(tracker.take_for_handoff().is_empty());
+    }
+
+    #[test]
+    fn resumed_clients_start_assigned() {
+        let tracker = PreAssignment::new(true);
+        let prompt = tracker.register(input("one"));
+        assert!(tracker.take_for_handoff().is_empty());
+        assert!(!tracker.is_handed_off(prompt.token));
+    }
+}

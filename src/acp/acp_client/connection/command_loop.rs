@@ -220,6 +220,10 @@ impl Session {
             };
             match cmd {
                 Some(ClientCmd::Prompt(prompt)) => {
+                    // A replacement worker owns it now (#5270).
+                    if shared.pre_assignment.is_handed_off(prompt.token) {
+                        continue;
+                    }
                     if self.run_prompt(prompt).await? {
                         break;
                     }

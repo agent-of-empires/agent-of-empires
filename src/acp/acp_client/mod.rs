@@ -22,6 +22,7 @@ mod opencode;
 mod pending;
 mod permission_handlers;
 mod plan;
+mod pre_assignment;
 mod rate_limit;
 mod raw_input;
 #[cfg(test)]
@@ -44,11 +45,13 @@ mod update_events;
 mod watchdog;
 
 pub use close::CloseSessionOutcome;
+pub(crate) use commands::PromptInput;
 pub(crate) use connection::CANCEL_ESCALATION_GRACE;
 pub(crate) use control::ControlLoss;
 pub use delete::DeleteSessionOutcome;
 pub use errors::{is_authentication_failure, AcpError, IncompatibleAgentError};
 pub use list::{list_native_sessions, ListSessionsError};
+pub(crate) use pre_assignment::CarriedPrompts;
 pub(crate) use rate_limit::{refine_from_status, Observation, FIVE_HOUR_WINDOW_SECS};
 pub use reset::ResetSessionOutcome;
 pub use resolve_command::{
@@ -83,7 +86,7 @@ use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use tracing::Instrument;
 
-use self::commands::{ClientCmd, ConnectMode, PromptInput};
+use self::commands::{ClientCmd, ConnectMode};
 use self::connection::{run_connection_task, ConnectionParams, RunnerLink};
 use self::control::{connect_runner_control_v3, ShutdownControlOnDrop};
 use self::delete::ACP_SESSION_DELETE_TIMEOUT;
@@ -92,6 +95,7 @@ use self::lifecycle::TerminalClaim;
 use self::pending::{
     ApprovalResolutionMessage, ElicitationResolutionMessage, PendingResolver, PendingResponders,
 };
+use self::pre_assignment::PreAssignment;
 use self::reset::{SESSION_RESET_IN_TASK_TIMEOUT, SESSION_RESET_TIMEOUT};
 use self::runner::spawn_runner_detached;
 #[cfg(debug_assertions)]
@@ -136,6 +140,8 @@ pub struct AcpClient {
     control_loss: Option<control::ControlLossHandle>,
     reattach: Option<Box<ReattachSpec>>,
     turns: Arc<TurnTracker>,
+    /// Prompts accepted before the session exists (#5270).
+    pre_assignment: Arc<PreAssignment>,
 }
 
 /// What dialing the same runner again needs; resume sends no session/new or load.
@@ -309,6 +315,8 @@ struct Launch {
     claude_home: Option<PathBuf>,
     cancellation: tokio_util::sync::CancellationToken,
     state: Arc<SessionState>,
+    /// Delivered once the session is established.
+    carried_prompts: CarriedPrompts,
 }
 
 async fn runner_exited(exit: Option<tokio::sync::watch::Receiver<Option<String>>>) -> String {
@@ -344,6 +352,10 @@ impl Launch {
         let shutdown = tokio_util::sync::CancellationToken::new();
         let pending_responders: PendingResponders = Arc::new(Mutex::new(HashMap::new()));
         let label = self.session_id.0.clone();
+        let pre_assignment = Arc::new(PreAssignment::new(matches!(
+            self.mode,
+            ConnectMode::Resume { .. }
+        )));
         let mut resources = SessionResources::new(
             self.cwd,
             self.additional_dirs,
@@ -375,6 +387,8 @@ impl Launch {
             state: self.state.clone(),
             cancellation: self.cancellation.clone(),
             shutdown: shutdown.clone(),
+            pre_assignment: pre_assignment.clone(),
+            carried_prompts: self.carried_prompts,
         };
         let span = tracing::info_span!("acp_session", session = %label);
         let task = tokio::spawn(run_connection_task(transport, params).instrument(span));
@@ -392,6 +406,7 @@ impl Launch {
             control_loss: None,
             reattach: None,
             turns: self.state.turns.clone(),
+            pre_assignment,
         };
         (client, ready_rx)
     }
@@ -417,6 +432,7 @@ impl AcpClient {
             control_loss: None,
             reattach: None,
             turns: Arc::default(),
+            pre_assignment: Arc::new(PreAssignment::new(true)),
         };
         (client, event_tx)
     }
@@ -710,6 +726,11 @@ impl AcpClient {
                 .cloned(),
             cancellation: cancellation.clone(),
             state: state.clone(),
+            carried_prompts: config
+                .launch_lease
+                .as_ref()
+                .and_then(|lease| lease.carried_prompts())
+                .unwrap_or_default(),
         };
 
         if let Some(socket_path) = config.socket_path.clone() {
@@ -945,6 +966,7 @@ impl AcpClient {
                     lease.cancellation().child_token()
                 }),
             state: spec.state.clone(),
+            carried_prompts: CarriedPrompts::default(),
         };
         let mut client =
             Self::connect_via_socket(spec.socket_path.clone(), launch, deadline, None).await?;
@@ -1050,12 +1072,37 @@ impl AcpClient {
                 }
             });
         }
-        self.send_cmd(ClientCmd::Prompt(PromptInput {
+        let prompt = self.pre_assignment.register(PromptInput {
             blocks,
             attachments: attachments.iter().map(AttachmentBlob::to_ref).collect(),
             original: (original != text).then(|| original.to_string()),
-        }))
-        .await
+            token: 0,
+        });
+        let token = prompt.token;
+        let sent = self.send_cmd(ClientCmd::Prompt(prompt)).await;
+        if sent.is_err() {
+            self.pre_assignment.unregister(token);
+        }
+        sent
+    }
+
+    /// Prompts accepted before this client's session was assigned, in order.
+    /// Each is delivered by the replacement or skipped by this client's own
+    /// command loop, never both (#5270).
+    pub(crate) fn take_unassigned_prompts(&self) -> Vec<PromptInput> {
+        self.pre_assignment.take_for_handoff()
+    }
+
+    /// A client whose session is not assigned yet, as a fresh start is.
+    #[cfg(test)]
+    pub(crate) fn unassigned_for_test(mut self) -> Self {
+        self.pre_assignment = Arc::new(PreAssignment::new(false));
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_assigned_for_test(&self) {
+        self.pre_assignment.mark_assigned();
     }
 
     /// Best-effort `session/cancel`; Ok even with no turn in flight. With
