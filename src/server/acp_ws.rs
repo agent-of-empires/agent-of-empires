@@ -518,20 +518,19 @@ fn project_control_state(
     Ok(state)
 }
 
-/// Serialize and send the reduced control state as a `kind`-tagged `reduced_state` frame.
-async fn send_reduced_state(
-    socket: &mut WebSocket,
+/// Build the `kind`-tagged `reduced_state` frame body, or `None` when serialization fails.
+fn reduced_state_payload(
     session_id: &str,
     seq: u64,
     reduced: &AcpState,
     projection: SnapshotProjection,
     cold: &mut ColdFieldCache,
-) -> bool {
+) -> Option<String> {
     let mut state = match project_control_state(reduced, projection) {
         Ok(v) => v,
         Err(e) => {
             warn!(target: "acp.ws", "serialise reduced_state: {e}");
-            return true;
+            return None;
         }
     };
     let unchanged = cold.strip_unchanged(&mut state);
@@ -543,11 +542,26 @@ async fn send_reduced_state(
         "unchanged": unchanged,
     });
     match serde_json::to_string(&frame) {
-        Ok(payload) => socket.send(Message::Text(payload.into())).await.is_ok(),
+        Ok(payload) => Some(payload),
         Err(e) => {
             warn!(target: "acp.ws", "serialise reduced_state: {e}");
-            true
+            None
         }
+    }
+}
+
+/// Send the reduced control state as a `reduced_state` frame.
+async fn send_reduced_state(
+    socket: &mut WebSocket,
+    session_id: &str,
+    seq: u64,
+    reduced: &AcpState,
+    projection: SnapshotProjection,
+    cold: &mut ColdFieldCache,
+) -> bool {
+    match reduced_state_payload(session_id, seq, reduced, projection, cold) {
+        Some(payload) => socket.send(Message::Text(payload.into())).await.is_ok(),
+        None => true,
     }
 }
 
@@ -1741,5 +1755,136 @@ mod tests {
         let snippet = push_body_snippet(&long);
         assert!(snippet.ends_with('…'));
         assert_eq!(snippet.chars().count(), 120 + 1);
+    }
+
+    /// Run: `cargo test --profile dev-release --lib bench_acp_stream -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_acp_stream() {
+        use crate::acp::state::{
+            AvailableCommand, ConfigOptionCategory, ConfigOptionChoice, ConfigOptionDescriptor,
+            DiffPreview, ModeInfo, ToolCall,
+        };
+        use crate::time::Timestamp;
+
+        let mut state = AcpState::new(AcpSessionId("s-1".into()), AgentName("claude".into()), None);
+        let mut seq = 0;
+        let mut next = || {
+            seq += 1;
+            seq
+        };
+        let commands = (0..50)
+            .map(|i| AvailableCommand {
+                name: format!("command-{i}"),
+                description: "A slash command with a realistic one-line description".into(),
+                accepts_input: i % 2 == 0,
+                input_hint: Some("[argument]".into()),
+            })
+            .collect();
+        let modes = ["default", "plan", "acceptEdits", "bypassPermissions"]
+            .iter()
+            .map(|id| ModeInfo {
+                id: (*id).into(),
+                name: (*id).into(),
+                description: Some("Mode description".into()),
+            })
+            .collect();
+        let options = (0..4)
+            .map(|i| ConfigOptionDescriptor {
+                id: format!("option-{i}"),
+                name: format!("Option {i}"),
+                description: Some("Selector description".into()),
+                category: ConfigOptionCategory::Model,
+                current_value: "v0".into(),
+                options: (0..6)
+                    .map(|v| ConfigOptionChoice {
+                        value: format!("v{v}"),
+                        name: format!("Choice {v}"),
+                        description: None,
+                    })
+                    .collect(),
+            })
+            .collect();
+        state
+            .apply_event(next(), Event::AvailableCommandsUpdated { commands })
+            .unwrap();
+        state
+            .apply_event(
+                next(),
+                Event::ModesAvailable {
+                    current_mode_id: "default".into(),
+                    modes,
+                },
+            )
+            .unwrap();
+        state
+            .apply_event(next(), Event::ConfigOptionsUpdated { options })
+            .unwrap();
+        for i in 0..20 {
+            let diff = DiffPreview {
+                path: format!("src/file_{i}.rs"),
+                old_text: Some("old line\n".repeat(40)),
+                new_text: Some("new line\n".repeat(40)),
+                created_at: Timestamp::now(),
+            };
+            state
+                .apply_event(next(), Event::DiffEmitted { diff })
+                .unwrap();
+        }
+
+        let tool_call = |id: usize| ToolCall {
+            prompt: None,
+            id: format!("t-{id}"),
+            name: "Edit".into(),
+            kind: "edit".into(),
+            args_preview: "{\"file_path\":\"src/main.rs\"}".into(),
+            started_at: Timestamp::now(),
+            parent_tool_call_id: None,
+            memory_recall: None,
+            diffs: Vec::new(),
+        };
+        let mut events = Vec::new();
+        for t in 0..20 {
+            for c in 0..100 {
+                events.push(Event::AgentMessageChunk {
+                    text: format!("chunk {c} "),
+                    message_id: Some(format!("m-{t}")),
+                });
+            }
+            events.push(Event::ToolCallStarted {
+                tool_call: tool_call(t),
+            });
+            events.push(Event::ToolCallUpdated {
+                tool_call_id: format!("t-{t}"),
+                title: Some("Edit src/main.rs".into()),
+                args_preview: None,
+                prompt: None,
+                started_at: None,
+                diffs: None,
+            });
+            events.push(Event::ToolCallCompleted {
+                tool_call_id: format!("t-{t}"),
+                is_error: false,
+                async_subagent: false,
+            });
+        }
+
+        let mut cold = ColdFieldCache::default();
+        let (mut frames, mut bytes) = (0usize, 0usize);
+        let started = std::time::Instant::now();
+        for event in events {
+            let seq = next();
+            state.apply_event(seq, event).unwrap();
+            if let Some(payload) =
+                reduced_state_payload("s-1", seq, &state, SnapshotProjection::Full, &mut cold)
+            {
+                frames += 1;
+                bytes += payload.len();
+            }
+        }
+        println!(
+            "bench_acp_stream frames={frames} bytes={bytes} micros={}",
+            started.elapsed().as_micros()
+        );
     }
 }
