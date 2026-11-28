@@ -100,7 +100,9 @@ export function SendCommentsDialog({
         }
         if (mountedRef.current) {
           setError(
-            typeof message === "string" ? message : `Failed to send (${res.status}). ${text.slice(0, 500)}`.trim(),
+            typeof message === "string" && message
+              ? message
+              : `Failed to send (${res.status}). ${text.slice(0, 500)}`.trim(),
           );
         }
         return;

@@ -186,6 +186,16 @@ describe("SendCommentsDialog", () => {
       ["Failed to send (500)", "boom"],
     ],
     [
+      "a JSON refusal with an empty message",
+      () =>
+        fetchMock.mockResolvedValue({
+          ok: false,
+          status: 409,
+          text: () => Promise.resolve('{"error":"input_line_busy","message":""}'),
+        }),
+      ["Failed to send (409)"],
+    ],
+    [
       "a coded refusal with a message",
       () =>
         fetchMock.mockResolvedValue({
