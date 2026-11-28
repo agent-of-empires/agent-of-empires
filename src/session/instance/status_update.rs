@@ -115,6 +115,7 @@ fn hook_reusable(
     };
     last.status == hook.status
         && last.modified == modified
+        && hook.read_at >= last.read_at
         && !bounds.into_iter().any(|bound| {
             let crossing = modified + bound;
             crossing > last.read_at && crossing <= hook.read_at
@@ -1184,6 +1185,12 @@ mod tests {
             (
                 "same status rewritten",
                 Some(read(Status::Running, Some(t0 + secs(1)), t0 + secs(10))),
+                Some(last),
+                false,
+            ),
+            (
+                "clock stepped back",
+                Some(read(Status::Running, Some(t0), t0 + secs(2))),
                 Some(last),
                 false,
             ),

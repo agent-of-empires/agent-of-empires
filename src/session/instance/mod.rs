@@ -237,7 +237,7 @@ pub struct DetectionState {
     /// flipped parked sessions between Idle and Running every few seconds.
     pub pending: Option<Status>,
     pub observation_key: Option<tmux::ObservationKey>,
-    /// The hook file at the last capture; `None` when there was none.
+    /// The hook file at the last capture; `None` when there was none or its mtime was unreadable.
     pub hook: Option<HookStamp>,
     /// Whether the last verdict was an Error for a pane that ended, so a poll that reuses it can
     /// still reconcile the remedy a refused restart needs.
