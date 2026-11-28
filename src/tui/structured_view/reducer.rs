@@ -966,9 +966,18 @@ mod tests {
         assert!(transcript.background_agent_active);
         transcript.apply_reduced_state(3, reduced(&[]), &["background_agents".into()]);
         assert!(!transcript.background_agent_active);
-        transcript.apply_reduced_state(4, busy, &[]);
+        transcript.apply_reduced_state(4, busy.clone(), &[]);
         transcript.apply_reduced_state(5, reduced(&[]), &["background_agents".into()]);
         assert!(!transcript.background_agent_active);
+        let mut done = busy.clone();
+        done.background_tasks[0].status = crate::acp::state::BackgroundTaskStatus::Completed;
+        transcript.apply_reduced_state(6, busy, &[]);
+        assert!(transcript.background_agent_active);
+        transcript.apply_reduced_state(7, done, &["background_agents".into()]);
+        assert!(
+            !transcript.background_agent_active,
+            "a retained finished task is not activity"
+        );
     }
 
     #[test]
