@@ -137,14 +137,6 @@ fn enqueue_row(
         session: origin_session,
         origin,
     } = sender;
-    if origin_plugin.is_some() && origin_session.is_some() {
-        tracing::warn!(
-            target: "acp.queue",
-            session = %inst.id,
-            prompt_id = %prompt_id,
-            "queued prompt has both a plugin and a session sender; the plugin wins"
-        );
-    }
     inst.last_accessed_at = inst
         .last_accessed_at
         .max(Some(crate::time::Timestamp::now()));
@@ -8232,7 +8224,7 @@ mod tests {
     }
 
     /// A session sender reaches the published prompt on an immediate send and, after the
-    /// queue, on a drain; a plugin sender stays unset.
+    /// queue, on a drain.
     #[tokio::test]
     #[serial_test::serial]
     async fn session_sender_is_recorded_on_immediate_and_drained_prompts() {
