@@ -21,6 +21,9 @@ use super::{AcpBroadcastFrame, AppState};
 use crate::acp::state::{projects_control_state, AcpSessionId, AcpState, AgentName, Event};
 use crate::acp::transcript::TranscriptModel;
 
+/// Rows per replay read, so a long history never sits in memory at once.
+const REPLAY_PAGE_ROWS: usize = 512;
+
 /// Cadence at which the server emits an application-level Ping.
 const PING_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -134,6 +137,24 @@ async fn handle(
         cold: &mut cold,
         last_applied_seq: 0,
     };
+
+    // The snapshot below is rebuilt from retained rows; tell the client its cursor is stale.
+    if since != 0 {
+        let store = Arc::clone(&state.acp_event_store);
+        let sid = session_id.clone();
+        let bounds = tokio::task::spawn_blocking(move || store.retained_bounds(&sid)).await;
+        if let Ok((lowest, highest)) = bounds {
+            if crate::acp::event_store::cursor_outside_retained(since, lowest, highest) {
+                let frame = serde_json::json!({
+                    "kind": "cursor_outside_retained_history",
+                    "since": since,
+                    "lowest_seq": lowest,
+                    "highest_seq": highest,
+                });
+                let _ = socket.send(Message::Text(frame.to_string().into())).await;
+            }
+        }
+    }
 
     // Replay events newer than `since` immediately on connect.
     let replay_count = drain_replay_into_socket(
@@ -277,16 +298,6 @@ async fn handle(
                             seed.0.clone(),
                             seed.1.clone(),
                         );
-                        let store = Arc::clone(&state.acp_event_store);
-                        let session_for_read = session_id.clone();
-                        let entries = tokio::task::spawn_blocking(move || {
-                            store.replay_from(&session_for_read, 0)
-                        })
-                        .await
-                        .unwrap_or_else(|error| {
-                            warn!(target: "acp.ws", %error, "replay rebuild task failed");
-                            Vec::new()
-                        });
                         let mut rebuilt_transcript = TranscriptModel::new();
                         let mut folds = ConnectionFolds {
                             reduced: &mut rebuilt,
@@ -294,7 +305,14 @@ async fn handle(
                             cold: &mut cold,
                             last_applied_seq: 0,
                         };
-                        fold_connect_history(entries, since, &mut folds, false);
+                        let mut cursor = 0;
+                        while let Some(page) = read_replay_page(&state, &session_id, cursor).await {
+                            fold_connect_history(page.events, since, &mut folds, false);
+                            match page.last_scanned_seq {
+                                Some(next) if page.has_more && next > cursor => cursor = next,
+                                _ => break,
+                            }
+                        }
                         let highest = folds.last_applied_seq;
                         reduced = rebuilt;
                         transcript = rebuilt_transcript;
@@ -342,9 +360,29 @@ async fn handle(
     let _ = socket.send(Message::Close(close_frame)).await;
 }
 
-/// Read every stored event for `session_id` with `seq > since` out of the disk-backed event
-/// store, fold it into both projections, and (unless the client opted out with `frames=0`)
-/// forward it to the socket as an `AcpBroadcastFrame`.
+/// Replay the retained history page by page, fold it into both projections, and (unless the
+/// client opted out with `frames=0`) forward events with `seq > since` as `AcpBroadcastFrame`s.
+/// One bounded page of retained events after `after`; `None` when the read task failed.
+async fn read_replay_page(
+    state: &AppState,
+    session_id: &str,
+    after: u64,
+) -> Option<crate::acp::event_store::ReplayPage> {
+    let store = Arc::clone(&state.acp_event_store);
+    let session = session_id.to_string();
+    let page = tokio::task::spawn_blocking(move || {
+        store.replay_page(&session, after, Some(REPLAY_PAGE_ROWS))
+    })
+    .await;
+    match page {
+        Ok(page) => Some(page),
+        Err(error) => {
+            warn!(target: "acp.ws", %session_id, %error, "replay page read task failed");
+            None
+        }
+    }
+}
+
 async fn drain_replay_into_socket(
     socket: &mut WebSocket,
     state: &AppState,
@@ -354,47 +392,37 @@ async fn drain_replay_into_socket(
     projection: SnapshotProjection,
     folds: &mut ConnectionFolds<'_>,
 ) -> usize {
-    // Offload the rusqlite read to the blocking pool.
-    let store = Arc::clone(&state.acp_event_store);
-    let session_id_owned = session_id.to_string();
-    // Read from seq 0, not from `since`.
-    let entries =
-        match tokio::task::spawn_blocking(move || store.replay_from(&session_id_owned, 0)).await {
-            Ok(rows) => rows,
-            Err(e) => {
-                // Blocking task panicked or was cancelled.
-                warn!(
-                    target: "acp.ws",
-                    session_id = %session_id,
-                    error = %e,
-                    "replay drain blocking task failed; sending zero frames"
-                );
-                Vec::new()
-            }
-        };
     let mut sent = 0usize;
-    let to_forward = fold_connect_history(entries, since, folds, forward_frames);
-    let snapshot_seq = folds.last_applied_seq.max(since);
-    for (seq, event) in to_forward {
-        let frame = AcpBroadcastFrame {
-            session_id: session_id.to_string(),
-            seq,
-            event: Arc::new(event),
-            worker_generation: None,
-            sidebar_status: None,
-        };
-        let payload = match serde_json::to_string(&frame) {
-            Ok(s) => s,
-            Err(e) => {
-                warn!(target: "acp.ws", "serialise replay frame: {e}");
-                continue;
+    let mut cursor = 0;
+    // Folds from seq 0, not from `since`, so state is rebuilt; only `seq > since` is forwarded.
+    while let Some(page) = read_replay_page(state, session_id, cursor).await {
+        let to_forward = fold_connect_history(page.events, since, folds, forward_frames);
+        for (seq, event) in to_forward {
+            let frame = AcpBroadcastFrame {
+                session_id: session_id.to_string(),
+                seq,
+                event: Arc::new(event),
+                worker_generation: None,
+                sidebar_status: None,
+            };
+            let payload = match serde_json::to_string(&frame) {
+                Ok(s) => s,
+                Err(e) => {
+                    warn!(target: "acp.ws", "serialise replay frame: {e}");
+                    continue;
+                }
+            };
+            if socket.send(Message::Text(payload.into())).await.is_err() {
+                return sent;
             }
-        };
-        if socket.send(Message::Text(payload.into())).await.is_err() {
-            break;
+            sent += 1;
         }
-        sent += 1;
+        match page.last_scanned_seq {
+            Some(next) if page.has_more && next > cursor => cursor = next,
+            _ => break,
+        }
     }
+    let snapshot_seq = folds.last_applied_seq.max(since);
     // Connect snapshot.
     let _ = send_reduced_state(
         socket,
@@ -1761,6 +1789,79 @@ mod tests {
         .await
         .expect("stop and queued broadcasts drain");
         state.shutdown.cancel();
+        drop(socket);
+        server.abort();
+        let _ = server.await;
+    }
+
+    /// Text frame kinds up to and including the first `transcript_snapshot`.
+    async fn kinds_through_snapshot(socket: &mut TestSocket) -> Vec<String> {
+        use futures_util::StreamExt;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut kinds = Vec::new();
+            loop {
+                let message = socket.next().await.expect("socket remains open").unwrap();
+                if let tokio_tungstenite::tungstenite::Message::Text(text) = message {
+                    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    let kind = value["kind"].as_str().unwrap_or_default().to_string();
+                    let done = kind == "transcript_snapshot";
+                    kinds.push(kind);
+                    if done {
+                        return kinds;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("expected websocket frames")
+    }
+
+    #[tokio::test]
+    async fn cursor_outside_retained_history_is_reported_once_before_the_snapshot() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        for seq in 5..=8 {
+            state
+                .acp_event_store
+                .record("s-1", seq, &Event::ThinkingStarted)
+                .unwrap();
+        }
+        // (since, reported): below lowest-1, at the edges, and ahead of the head.
+        for (since, reported) in [(3, true), (4, false), (8, false), (9, true)] {
+            let (mut socket, server) = connect_test_socket_since(state.clone(), since).await;
+            let kinds = kinds_through_snapshot(&mut socket).await;
+            let lost = kinds
+                .iter()
+                .filter(|kind| *kind == "cursor_outside_retained_history")
+                .count();
+            assert_eq!(lost, usize::from(reported), "since {since}: {kinds:?}");
+            if reported {
+                assert_eq!(kinds[0], "cursor_outside_retained_history", "since {since}");
+            }
+            assert!(
+                kinds.contains(&"reduced_state".to_string()),
+                "since {since}"
+            );
+            drop(socket);
+            server.abort();
+            let _ = server.await;
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_snapshot_folds_history_longer_than_one_replay_page() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let total = REPLAY_PAGE_ROWS as u64 * 2 + 3;
+        for seq in 1..=total {
+            state
+                .acp_event_store
+                .record("s-1", seq, &Event::ThinkingStarted)
+                .unwrap();
+        }
+        let (mut socket, server) = connect_test_socket_since(state.clone(), total).await;
+        let snapshot = receive_kind(&mut socket, "reduced_state").await;
+        assert_eq!(snapshot["seq"], total);
         drop(socket);
         server.abort();
         let _ = server.await;

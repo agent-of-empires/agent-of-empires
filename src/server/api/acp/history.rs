@@ -487,11 +487,8 @@ pub async fn acp_replay(
             .collect();
         (frames, None)
     };
-    // A forward cursor older than the oldest retained event lost history.
-    let lost = match (backward, lowest_seq) {
-        (false, Some(lo)) => q.since < lo.saturating_sub(1),
-        _ => false,
-    };
+    let lost = !backward
+        && crate::acp::event_store::cursor_outside_retained(q.since, lowest_seq, highest_seq);
     Json(ReplayResponse {
         frames,
         lost,
@@ -1220,5 +1217,39 @@ done
         assert_eq!(rows_resp.highest_seq, frames_resp.highest_seq);
         assert_eq!(rows_resp.lowest_seq, frames_resp.lowest_seq);
         assert_eq!(rows_resp.lost, frames_resp.lost);
+    }
+
+    #[tokio::test]
+    async fn acp_replay_reports_lost_for_a_cursor_outside_the_window() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        for seq in 5..=8 {
+            state
+                .acp_event_store
+                .record("s-1", seq, &Event::ThinkingStarted)
+                .unwrap();
+        }
+        // (since, lost): below lowest-1, at the edges, and ahead of the head.
+        for (since, lost) in [(3, true), (4, false), (8, false), (9, true)] {
+            let q = ReplayQuery {
+                since,
+                limit: None,
+                before: None,
+                view: None,
+                history_identity: None,
+            };
+            let resp = acp_replay(
+                State(Arc::clone(&state)),
+                Path("s-1".to_string()),
+                axum::extract::Query(q),
+            )
+            .await
+            .into_response();
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let body = serde_json::from_slice::<ReplayResponse>(&bytes).unwrap();
+            assert_eq!(body.lost, lost, "since {since}");
+        }
     }
 }

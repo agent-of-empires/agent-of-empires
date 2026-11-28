@@ -20,7 +20,21 @@ pub struct ReplayPage {
     pub lowest_seq: Option<u64>,
 }
 
+/// True when a forward cursor cannot resume from the retained rows: it is older
+/// than the row before the oldest, or past the head. An empty store only accepts 0.
+pub fn cursor_outside_retained(since: u64, lowest_seq: Option<u64>, highest_seq: u64) -> bool {
+    match lowest_seq {
+        None => since != 0,
+        Some(lo) => since < lo.saturating_sub(1) || since > highest_seq,
+    }
+}
+
 impl EventStore {
+    /// Retained `(lowest, highest)` seq bounds for the session via two indexed lookups.
+    pub fn retained_bounds(&self, session_id: &str) -> (Option<u64>, u64) {
+        (self.lowest_seq(session_id), self.highest_seq(session_id))
+    }
+
     /// All events with `seq < before`, oldest first.
     pub fn replay_before(&self, session_id: &str, before: u64) -> Vec<(u64, Event)> {
         let rows = events::scan(
@@ -449,6 +463,36 @@ mod tests {
             let replay = store.replay_through("bounded", since, through);
             assert_eq!(seqs(&replay), expected);
             BOUNDED_ROWS.with(|count| assert_eq!(count.get(), expected.len()));
+        }
+    }
+
+    #[test]
+    fn cursor_validity_follows_the_retained_window() {
+        let (_tmp, store) = open_store(0);
+        assert_eq!(store.retained_bounds("s-1"), (None, 0));
+        record_from(&store, "s-1", 5, (5..=8).map(|_| Event::ThinkingStarted));
+        let (lowest, highest) = store.retained_bounds("s-1");
+        assert_eq!((lowest, highest), (Some(5), 8));
+        // (since, outside) at and around each edge of the window.
+        for (since, outside) in [
+            (3, true),
+            (4, false),
+            (8, false),
+            (9, true),
+            (u64::MAX, true),
+        ] {
+            assert_eq!(
+                cursor_outside_retained(since, lowest, highest),
+                outside,
+                "since {since}"
+            );
+        }
+        for (since, outside) in [(0, false), (1, true)] {
+            assert_eq!(
+                cursor_outside_retained(since, None, 0),
+                outside,
+                "empty {since}"
+            );
         }
     }
 
