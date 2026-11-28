@@ -1824,8 +1824,8 @@ pub fn projects_control_state(event: &Event) -> bool {
         | Event::ElicitationRequested { .. }
         | Event::ElicitationResolved { .. }
         | Event::DiffEmitted { .. }
-        | Event::ThinkingStarted { .. }
-        | Event::ThinkingEnded { .. }
+        | Event::ThinkingStarted
+        | Event::ThinkingEnded
         | Event::RateLimit { .. }
         | Event::SessionNotice { .. }
         | Event::RateLimitAutoResumed { .. }
@@ -1856,10 +1856,10 @@ pub fn projects_control_state(event: &Event) -> bool {
         | Event::PromptRejected { .. }
         | Event::AcpSessionAssigned { .. }
         | Event::SessionContextReset { .. }
-        | Event::SessionCleared { .. }
-        | Event::ConversationCompactionStarted { .. }
-        | Event::ConversationCompacted { .. }
-        | Event::ConversationCompactionFailed { .. }
+        | Event::SessionCleared
+        | Event::ConversationCompactionStarted
+        | Event::ConversationCompacted
+        | Event::ConversationCompactionFailed
         | Event::AgentSwitched { .. } => true,
     }
 }
