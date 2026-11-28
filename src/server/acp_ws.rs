@@ -1865,6 +1865,9 @@ mod tests {
             events.push(Event::ToolCallCompleted {
                 tool_call_id: format!("t-{t}"),
                 is_error: false,
+                content: String::new(),
+                output: Vec::new(),
+                completed_at: Timestamp::now(),
                 async_subagent: false,
             });
         }
