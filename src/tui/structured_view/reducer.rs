@@ -536,7 +536,7 @@ impl AcpTranscript {
 mod tests {
     use super::*;
     use crate::acp::approvals::{Approval, Nonce};
-    use crate::acp::elicitations::Elicitation;
+    use crate::acp::elicitations::{Elicitation, ElicitationKind};
     use crate::acp::state::{
         AcpSessionId, AgentName, AuthStatusKind, Event, Plan, PlanStep, ThinkingSignal, ToolCall,
     };
@@ -709,7 +709,9 @@ mod tests {
             title: None,
             description: None,
             tool_call_id: None,
-            questions: Vec::new(),
+            kind: ElicitationKind::Form {
+                questions: Vec::new(),
+            },
             requested_at: Timestamp::now(),
             resolved: None,
         }];

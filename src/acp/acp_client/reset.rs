@@ -626,15 +626,12 @@ done
         )
         .await
         .unwrap();
-        let next = |client: &mut AcpClient| {
-            let deadline = Duration::from_secs(10);
-            async move {
-                tokio::time::timeout(deadline, client.next_event())
-                    .await
-                    .unwrap()
-                    .unwrap()
-            }
-        };
+        async fn next(client: &mut AcpClient) -> Event {
+            tokio::time::timeout(Duration::from_secs(10), client.next_event())
+                .await
+                .unwrap()
+                .unwrap()
+        }
         client.send_prompt("go", &[]).await.unwrap();
         let mut stops = 0;
         let elicitation = loop {
