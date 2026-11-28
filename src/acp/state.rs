@@ -367,6 +367,9 @@ pub enum StartupCause {
     },
     /// The container runtime cannot run the sandbox login; the setting or the runtime has to change.
     SandboxLoginUnsupported,
+    /// A cause a newer daemon wrote that this reader does not know.
+    #[serde(other)]
+    Unknown,
 }
 
 impl Event {
@@ -2413,6 +2416,17 @@ mod tests {
         assert!(matches!(
             legacy,
             Event::AgentStartupError { cause: None, .. }
+        ));
+        let future: Event = serde_json::from_value(serde_json::json!({
+            "AgentStartupError": { "message": "x", "cause": { "kind": "future_cause", "extra": 1 } }
+        }))
+        .unwrap();
+        assert!(matches!(
+            future,
+            Event::AgentStartupError {
+                cause: Some(StartupCause::Unknown),
+                ..
+            }
         ));
         for (event, wire) in [
             (
