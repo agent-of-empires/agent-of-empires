@@ -116,7 +116,7 @@ impl Timestamp {
         self.0.unix_timestamp()
     }
 
-    pub(crate) fn subsec_nanos(self) -> u32 {
+    pub fn subsec_nanos(self) -> u32 {
         self.0.nanosecond()
     }
 

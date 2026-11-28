@@ -634,7 +634,9 @@ pub(crate) fn attested_test_identity(pid: u32, generation: u64) -> RunnerIdentit
     RunnerIdentity {
         pid,
         generation,
-        birth_fingerprint: Some(attested_test_birth(pid, generation).fingerprint()),
+        birth_fingerprint: Some(crate::process::process_birth_fingerprint(
+            &attested_test_birth(pid, generation),
+        )),
     }
 }
 
@@ -1659,11 +1661,14 @@ for line in sys.stdin:
                         if let Some(process) =
                             crate::process::CapturedProcess::capture(pid, &birth).unwrap()
                         {
-                            let fingerprint = birth.fingerprint();
+                            let fingerprint = crate::process::process_birth_fingerprint(&birth);
                             let mut native = self.native.lock().unwrap();
                             if let Some((original, original_birth, _)) = native.as_ref() {
                                 assert_eq!(
-                                    (*original, original_birth.fingerprint()),
+                                    (
+                                        *original,
+                                        crate::process::process_birth_fingerprint(original_birth),
+                                    ),
                                     (pid, fingerprint),
                                     "the native actor was replaced"
                                 );
@@ -1744,7 +1749,7 @@ for line in sys.stdin:
             .lock()
             .unwrap()
             .as_ref()
-            .map(|(pid, birth, _)| (*pid, birth.fingerprint()));
+            .map(|(pid, birth, _)| (*pid, crate::process::process_birth_fingerprint(birth)));
         identity.is_some_and(|(pid, birth)| !original_process_present(pid, birth))
     }
 
@@ -1756,10 +1761,11 @@ for line in sys.stdin:
         let native = {
             let native = self.native.lock().unwrap();
             native.as_ref().map(|(pid, birth, process)| {
-                if original_process_present(*pid, birth.fingerprint()) {
+                let fingerprint = crate::process::process_birth_fingerprint(birth);
+                if original_process_present(*pid, fingerprint) {
                     let _ = process.signal(libc::SIGKILL);
                 }
-                (*pid, birth.fingerprint())
+                (*pid, fingerprint)
             })
         };
         if let Some((pid, birth)) = native {
@@ -1856,7 +1862,7 @@ pub(crate) fn pause_owned_installation() -> (
 fn original_process_present(pid: u32, birth: crate::process::ProcessBirthFingerprint) -> bool {
     crate::process::process_birth_identity(pid)
         .expect("qualified fixture process observation")
-        .is_some_and(|current| current.fingerprint() == birth)
+        .is_some_and(|current| crate::process::process_birth_fingerprint(&current) == birth)
 }
 
 async fn wait_original_reaped(pid: u32, birth: crate::process::ProcessBirthFingerprint) {

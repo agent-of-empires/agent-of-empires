@@ -463,6 +463,414 @@ pub(super) const CITYHALL_MUTATION_ALLOW: &[(&str, &str)] = &[
     ("DELETE", "/api/login/sessions/{id}"),
 ];
 
+/// Mutating routes deliberately unavailable in CityHall.
+#[cfg(test)]
+pub(super) const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
+    // The setup wizard never shows in CityHall mode.
+    ("PATCH", "/api/setup"),
+    ("POST", "/api/sandbox/image-pull"),
+    ("POST", "/api/sandbox/image-pull/cancel"),
+    ("POST", "/api/sandbox/image-dismiss"),
+    ("POST", "/api/sessions/creation-trust"),
+    ("POST", "/api/sessions/empty-trash"),
+    ("POST", "/api/sessions/{id}/restart"),
+    ("POST", "/api/sessions/{id}/recreate-container"),
+    ("POST", "/api/sessions/{id}/tools/ensure"),
+    ("POST", "/api/sessions/{id}/auxiliary/stop"),
+    // Terminal surface.
+    ("POST", "/api/sessions/{id}/ensure"),
+    ("PATCH", "/api/sessions/{id}/input-recency"),
+    ("POST", "/api/sessions/{id}/send"),
+    ("POST", "/api/sessions/{id}/terminal"),
+    ("DELETE", "/api/sessions/{id}/terminal"),
+    ("POST", "/api/sessions/{id}/container-terminal"),
+    // Files pane editor.
+    ("PUT", "/api/sessions/{id}/file"),
+    // Git / project / profile management.
+    ("POST", "/api/git/clone"),
+    ("POST", "/api/cityhall/apply"),
+    ("POST", "/api/projects"),
+    // Attaching a repo to a session takes an arbitrary host path, so it is denied for the
+    // same reason `git/clone` and `POST /api/projects` are.
+    ("POST", "/api/sessions/{id}/projects"),
+    ("PATCH", "/api/projects/{name}"),
+    ("DELETE", "/api/projects/{name}"),
+    ("POST", "/api/profiles"),
+    ("DELETE", "/api/profiles/{name}"),
+    ("PATCH", "/api/profiles/{name}/rename"),
+    ("PATCH", "/api/default-profile"),
+    // The sandbox login runs a helper container on the host.
+    ("POST", "/api/sandbox/login"),
+    ("DELETE", "/api/sandbox/login"),
+    ("DELETE", "/api/sandbox/login/{login_id}"),
+    ("POST", "/api/sandbox/login/{login_id}/code"),
+    // MCP mutations.
+    ("POST", "/mcp"),
+    ("PUT", "/mcp"),
+    ("PATCH", "/mcp"),
+    ("DELETE", "/mcp"),
+    ("POST", "/mcp/plugins/{plugin}/{server}"),
+    ("PUT", "/mcp/plugins/{plugin}/{server}"),
+    ("PATCH", "/mcp/plugins/{plugin}/{server}"),
+    ("DELETE", "/mcp/plugins/{plugin}/{server}"),
+    ("POST", "/api/mcp/servers"),
+    ("PUT", "/api/mcp/servers/{name}"),
+    ("DELETE", "/api/mcp/servers/{name}"),
+    ("POST", "/api/mcp/servers/{name}/drop"),
+    ("POST", "/api/mcp/servers/{name}/keep"),
+    ("POST", "/api/mcp/servers/{name}/resolve"),
+    // Skills mutations.
+    ("POST", "/api/skills"),
+    ("POST", "/api/skills/sync"),
+    ("PUT", "/api/skills/{directory}"),
+    ("DELETE", "/api/skills/{directory}"),
+    ("POST", "/api/skills/{source}/{directory}/adopt"),
+    // Plugin lifecycle.
+    ("POST", "/api/plugins/install"),
+    ("POST", "/api/plugins/install/preview"),
+    ("POST", "/api/plugins/{id}/action"),
+    ("POST", "/api/plugins/{id}/enabled"),
+    ("POST", "/api/plugins/{id}/worker/restart"),
+    ("POST", "/api/plugins/{id}/uninstall"),
+    ("POST", "/api/plugins/{id}/update/apply"),
+    ("POST", "/api/plugins/{id}/update/dismiss"),
+    ("POST", "/api/plugins/commands/{fqid}/invoke"),
+    // Plugin suggestions.
+    ("POST", "/api/suggestions/refresh"),
+    ("POST", "/api/suggestions/checks/run"),
+    ("POST", "/api/suggestions/fix"),
+    ("POST", "/api/suggestions/push"),
+    ("POST", "/api/suggestions/dismiss"),
+    ("POST", "/api/suggestions/undismiss"),
+    ("PATCH", "/api/suggestions/sources"),
+    ("PUT", "/api/suggestions/auto-start"),
+    ("PATCH", "/api/suggestions/prefs"),
+    ("PUT", "/api/suggestions/presets"),
+    ("DELETE", "/api/suggestions/presets"),
+    ("PUT", "/api/suggestions/mappings"),
+    ("DELETE", "/api/suggestions/mappings"),
+    ("POST", "/api/suggestions/start"),
+    ("POST", "/api/suggestions/start-batch"),
+    // ACP agent / worker lifecycle + config.
+    ("DELETE", "/api/sessions/{id}/acp"),
+    ("POST", "/api/sessions/{id}/acp/config-option"),
+    ("POST", "/api/sessions/{id}/acp/disable"),
+    ("POST", "/api/sessions/{id}/acp/enable"),
+    ("POST", "/api/sessions/{id}/acp/install-agent"),
+    ("POST", "/api/sessions/{id}/acp/mode"),
+    ("POST", "/api/sessions/{id}/acp/spawn"),
+    ("POST", "/api/sessions/{id}/acp/restart"),
+    ("POST", "/api/sessions/{id}/acp/switch-agent"),
+    ("POST", "/api/sessions/{id}/acp/switch-provider"),
+    // Global settings / ops / shared workspace ordering.
+    ("PATCH", "/api/settings"),
+    ("PUT", "/api/profiles/{name}/acp-defaults/{agent}/model"),
+    ("PATCH", "/api/log-level"),
+    ("PUT", "/api/workspace-ordering"),
+    ("PATCH", "/api/sidebar-view"),
+];
+
+#[cfg(test)]
+#[derive(Debug)]
+pub(super) struct MutatingRoute<'a> {
+    pub method: &'static str,
+    pub path: &'a str,
+    pub handler: &'a str,
+    pub read_only_layer: bool,
+}
+
+#[cfg(test)]
+pub(super) fn router_mutating_handlers() -> Vec<MutatingRoute<'static>> {
+    mutating_routes(include_str!("router.rs"))
+}
+
+#[cfg(test)]
+fn mutating_routes(source: &str) -> Vec<MutatingRoute<'_>> {
+    let file = syn::parse_file(source).expect("router source must be valid Rust");
+    assert!(
+        file.items.iter().any(|item| {
+            matches!(item, syn::Item::Use(item) if RouteAudit::canonical_import(
+                &item.tree, &["axum", "Router"]
+            ))
+        }),
+        "router audit requires the unaliased axum::Router import"
+    );
+    let function = file
+        .items
+        .iter()
+        .find_map(|item| match item {
+            syn::Item::Fn(function) if function.sig.ident == "build_router" => Some(function),
+            _ => None,
+        })
+        .expect("top-level build_router must exist");
+    let imports = function.block.stmts.iter().fold(0, |imports, statement| {
+        if let syn::Stmt::Item(syn::Item::Use(item)) = statement {
+            imports | RouteAudit::routing_import(&item.tree, 0)
+        } else {
+            imports
+        }
+    });
+    assert_eq!(
+        imports,
+        (1u8 << RouteAudit::METHODS.len()) - 1,
+        "router audit requires unaliased Axum method imports"
+    );
+    let mut audit = RouteAudit {
+        source,
+        routes: Vec::new(),
+    };
+    audit.router_block(&function.block);
+    audit.routes
+}
+
+#[cfg(test)]
+struct RouteAudit<'a> {
+    source: &'a str,
+    routes: Vec<MutatingRoute<'a>>,
+}
+
+#[cfg(test)]
+impl<'a> RouteAudit<'a> {
+    const METHODS: [(&'static str, Option<&'static str>); 5] = [
+        ("get", None),
+        ("post", Some("POST")),
+        ("put", Some("PUT")),
+        ("patch", Some("PATCH")),
+        ("delete", Some("DELETE")),
+    ];
+
+    fn text(&self, node: &impl syn::spanned::Spanned) -> &'a str {
+        &self.source[node.span().byte_range()]
+    }
+
+    fn canonical_import(tree: &syn::UseTree, path: &[&str]) -> bool {
+        match tree {
+            syn::UseTree::Group(group) => group
+                .items
+                .iter()
+                .any(|tree| Self::canonical_import(tree, path)),
+            syn::UseTree::Path(item) => path.split_first().is_some_and(|(name, rest)| {
+                item.ident == *name && Self::canonical_import(&item.tree, rest)
+            }),
+            syn::UseTree::Name(item) => path.len() == 1 && item.ident == path[0],
+            _ => false,
+        }
+    }
+
+    fn routing_import(tree: &syn::UseTree, depth: usize) -> u8 {
+        match tree {
+            syn::UseTree::Path(item)
+                if (depth == 0 && item.ident == "axum")
+                    || (depth == 1 && item.ident == "routing") =>
+            {
+                Self::routing_import(&item.tree, depth + 1)
+            }
+            syn::UseTree::Group(group) => group
+                .items
+                .iter()
+                .fold(0, |mask, tree| mask | Self::routing_import(tree, depth)),
+            syn::UseTree::Name(item) if depth == 2 => {
+                let index = Self::METHODS
+                    .iter()
+                    .position(|(name, _)| item.ident == *name)
+                    .expect("unsupported routing import");
+                1 << index
+            }
+            _ => panic!("router audit requires canonical, unaliased Axum method imports"),
+        }
+    }
+
+    fn router_block(&mut self, block: &syn::Block) {
+        for statement in &block.stmts {
+            match statement {
+                syn::Stmt::Local(local) => {
+                    let syn::Pat::Ident(binding) = &local.pat else {
+                        panic!("unsupported router binding: {}", self.text(local));
+                    };
+                    let init = local
+                        .init
+                        .as_ref()
+                        .expect("router binding needs an initializer");
+                    assert!(
+                        init.diverge.is_none(),
+                        "unsupported diverging router binding"
+                    );
+                    if binding.ident == "app" {
+                        self.router_expression(&init.expr);
+                    } else {
+                        assert!(
+                            binding.ident == "read_only",
+                            "unsupported router binding: {}",
+                            self.text(local)
+                        );
+                        assert!(
+                            matches!(&*init.expr, syn::Expr::Call(call)
+                                if self.text(&call.func) == "axum::middleware::from_fn_with_state"
+                                && call.args.len() == 2
+                                && Self::is_clone_of(&call.args[0], "state")
+                                && self.text(&call.args[1]) == "api::read_only_gate"),
+                            "unsupported read-only layer initializer"
+                        );
+                    }
+                }
+                syn::Stmt::Item(syn::Item::Use(item)) => {
+                    Self::routing_import(&item.tree, 0);
+                }
+                syn::Stmt::Expr(expression, None) => self.router_expression(expression),
+                _ => panic!("unsupported router statement: {}", self.text(statement)),
+            }
+        }
+    }
+
+    fn condition(expression: &syn::Expr) -> bool {
+        match expression {
+            syn::Expr::Path(path) => path.path.is_ident("state"),
+            syn::Expr::Field(field) => Self::condition(&field.base),
+            syn::Expr::Paren(paren) => Self::condition(&paren.expr),
+            // Only `is_some()` on a state field: the plugin route is served when a session
+            // secret exists.
+            syn::Expr::MethodCall(call) => {
+                call.method == "is_some"
+                    && call.args.is_empty()
+                    && matches!(&*call.receiver, syn::Expr::Field(_))
+                    && Self::condition(&call.receiver)
+            }
+            syn::Expr::Binary(binary) if matches!(binary.op, syn::BinOp::Or(_)) => {
+                Self::condition(&binary.left) && Self::condition(&binary.right)
+            }
+            _ => false,
+        }
+    }
+
+    fn is_clone_of(expression: &syn::Expr, name: &str) -> bool {
+        matches!(expression, syn::Expr::MethodCall(call)
+            if call.method == "clone" && call.args.is_empty()
+            && matches!(&*call.receiver, syn::Expr::Path(path) if path.path.is_ident(name)))
+    }
+
+    fn router_expression(&mut self, expression: &syn::Expr) {
+        match expression {
+            syn::Expr::Path(path) if path.path.is_ident("app") => {}
+            syn::Expr::Call(call)
+                if call.args.is_empty()
+                    && matches!(self.text(&call.func), "Router::new" | "axum::Router::new") => {}
+            syn::Expr::Paren(paren) => self.router_expression(&paren.expr),
+            syn::Expr::Block(block) => self.router_block(&block.block),
+            syn::Expr::If(branch) => {
+                assert!(
+                    Self::condition(&branch.cond),
+                    "unsupported router condition"
+                );
+                self.router_block(&branch.then_branch);
+                let (_, other) = branch
+                    .else_branch
+                    .as_ref()
+                    .expect("router condition needs both branches");
+                self.router_expression(other);
+            }
+            syn::Expr::MethodCall(call) => {
+                self.router_expression(&call.receiver);
+                if call.method == "route" || call.method == "route_service" {
+                    assert_eq!(call.args.len(), 2, "route needs a path and handler");
+                    let path = self.text(&call.args[0]);
+                    let path = path
+                        .strip_prefix('"')
+                        .and_then(|path| path.strip_suffix('"'))
+                        .filter(|path| !path.contains('\\'))
+                        .expect("canonical literal route path");
+                    if call.method == "route_service" {
+                        for method in ["POST", "PUT", "PATCH", "DELETE"] {
+                            self.routes.push(MutatingRoute {
+                                method,
+                                path,
+                                handler: self.text(&call.args[1]),
+                                read_only_layer: false,
+                            });
+                        }
+                    } else {
+                        let start = self.routes.len();
+                        let covered = self.method_router(path, &call.args[1]);
+                        for route in &mut self.routes[start..] {
+                            route.read_only_layer = covered;
+                        }
+                    }
+                } else if call.method == "layer" || call.method == "with_state" {
+                    assert_eq!(call.args.len(), 1, "router modifier needs one argument");
+                } else if call.method == "fallback" {
+                    assert_eq!(call.args.len(), 1, "fallback needs one handler");
+                    let start = self.routes.len();
+                    self.method_router("<fallback>", &call.args[0]);
+                    assert_eq!(
+                        self.routes.len(),
+                        start,
+                        "mutating fallback requires explicit classification support"
+                    );
+                } else {
+                    panic!("unsupported router composition: {}", self.text(expression));
+                }
+            }
+            _ => panic!("unsupported router expression: {}", self.text(expression)),
+        }
+    }
+
+    fn method_router(&mut self, path: &'a str, expression: &syn::Expr) -> bool {
+        let (name, handler, covered) = match expression {
+            syn::Expr::Call(call) => {
+                assert_eq!(call.args.len(), 1, "method builder needs one handler");
+                let name = self.text(&call.func);
+                (
+                    name.strip_prefix("axum::routing::").unwrap_or(name),
+                    &call.args[0],
+                    false,
+                )
+            }
+            syn::Expr::MethodCall(call) => {
+                let covered = self.method_router(path, &call.receiver);
+                assert_eq!(
+                    call.args.len(),
+                    1,
+                    "method router modifier needs one argument"
+                );
+                if call.method == "layer" {
+                    return covered || Self::is_clone_of(&call.args[0], "read_only");
+                }
+                (self.text(&call.method), &call.args[0], covered)
+            }
+            syn::Expr::Paren(paren) => return self.method_router(path, &paren.expr),
+            _ => panic!(
+                "unsupported method router for {path}: {}",
+                self.text(expression)
+            ),
+        };
+        let (_, method) = Self::METHODS
+            .iter()
+            .find(|(supported, _)| *supported == name)
+            .unwrap_or_else(|| panic!("unsupported method builder for {path}: {name}"));
+        assert!(
+            matches!(handler, syn::Expr::Path(_)),
+            "unsupported handler for {path}"
+        );
+        let handler = self.text(handler);
+        assert!(
+            handler
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | ':')),
+            "noncanonical handler for {path}: {handler}"
+        );
+        if let Some(method) = method {
+            self.routes.push(MutatingRoute {
+                method,
+                path,
+                handler,
+                read_only_layer: false,
+            });
+            false
+        } else {
+            covered
+        }
+    }
+}
+
 /// Refuse unlisted mutations in CityHall mode with the canonical 403.
 /// Unmatched routes and omitted prefixes fail closed.
 pub(super) async fn cityhall_gate(
@@ -612,22 +1020,27 @@ mod tests {
     #[serial_test::serial]
     async fn cityhall_reorder_preserves_native_rows_and_allows_structured_ordering() {
         use tower::ServiceExt;
-        for (structured, native_peer, group_request, expected) in [
-            (true, false, false, axum::http::StatusCode::OK),
-            (false, true, false, axum::http::StatusCode::FORBIDDEN),
-            (true, true, false, axum::http::StatusCode::FORBIDDEN),
-            (false, true, true, axum::http::StatusCode::FORBIDDEN),
+        // A carry touches only its own row, so a native peer left behind does not refuse it;
+        // headers it reorders are refused like a group move over the same sibling set.
+        for (structured, native_peer, request, expected) in [
+            (true, false, "carry", axum::http::StatusCode::OK),
+            (false, true, "carry", axum::http::StatusCode::FORBIDDEN),
+            (true, true, "carry", axum::http::StatusCode::OK),
+            (false, true, "group", axum::http::StatusCode::FORBIDDEN),
+            (true, true, "headers", axum::http::StatusCode::FORBIDDEN),
         ] {
             let _home = crate::session::test_support::isolate_app_dir();
             let mut a = crate::session::Instance::new("first", "/tmp/first");
             let mut b = crate::session::Instance::new("second", "/tmp/second");
-            for row in [&mut a, &mut b] {
+            // A structured peer at the destination would rank the carry in the shared order.
+            let mut c = crate::session::Instance::new("third", "/tmp/third");
+            for row in [&mut a, &mut b, &mut c] {
                 row.source_profile = "default".into();
                 row.group_path = "work".into();
                 row.status = crate::session::Status::Stopped;
             }
-            a.sort_index = Some(0);
-            b.sort_index = Some(1);
+            c.group_path = String::new();
+            c.view = crate::session::View::Structured;
             if !native_peer {
                 a.view = crate::session::View::Structured;
             }
@@ -637,23 +1050,29 @@ mod tests {
             let storage = crate::session::Storage::new_unwatched("default").unwrap();
             storage
                 .update(|rows, _| {
-                    *rows = vec![a.clone(), b.clone()];
+                    *rows = vec![a.clone(), b.clone(), c.clone()];
                     Ok(())
                 })
                 .unwrap();
             let before = std::fs::read(storage.sessions_path()).unwrap();
             let state = test_support::build_test_app_state_with_policy_configured(
-                vec![a.clone(), b.clone()],
+                vec![a.clone(), b.clone(), c.clone()],
                 vec!["localhost".into()],
                 Vec::new(),
                 None,
                 |state| state.cityhall_mode = true,
             );
             test_support::refresh_canonical_metadata_for_test(&state).await;
-            let body = if group_request {
-                serde_json::json!({"target":"group","group":{"profile":"default","path":"work"},"direction":"up"})
-            } else {
-                serde_json::json!({"target":"session","id":b.id,"profile":"default","source_group":"work","direction":"up"})
+            let body = match request {
+                "group" => {
+                    serde_json::json!({"target":"group","group":{"profile":"default","path":"work"},"direction":"up"})
+                }
+                "headers" => {
+                    serde_json::json!({"target":"session","id":c.id,"profile":"default","source_group":"","headers":["work"],"direction":"up"})
+                }
+                _ => {
+                    serde_json::json!({"target":"session","id":b.id,"profile":"default","source_group":"work","destination":"","direction":"up"})
+                }
             };
             let response = test_support::build_router_for_test(state)
                 .oneshot(
@@ -677,15 +1096,24 @@ mod tests {
             assert_eq!(
                 status,
                 expected,
-                "structured={structured}, native_peer={native_peer}, group={group_request}: {}",
+                "structured={structured}, native_peer={native_peer}, {request}: {}",
                 String::from_utf8_lossy(&bytes)
             );
             if expected == axum::http::StatusCode::OK {
-                let mut rows = storage.load().unwrap();
-                rows.sort_by_key(|row| row.sort_index);
-                assert_eq!(
-                    rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
-                    [b.id.as_str(), a.id.as_str()]
+                let rows = storage.load().unwrap();
+                let group_of = |id: &str| {
+                    rows.iter()
+                        .find(|row| row.id == id)
+                        .map(|row| row.group_path.clone())
+                };
+                assert_eq!(group_of(&b.id).as_deref(), Some(""), "the carry landed");
+                assert_eq!(group_of(&a.id).as_deref(), Some("work"));
+                assert!(
+                    !crate::session::get_app_dir()
+                        .unwrap()
+                        .join("workspace-ordering.json")
+                        .exists(),
+                    "CityHall cannot write the shared order"
                 );
             } else {
                 assert_eq!(std::fs::read(storage.sessions_path()).unwrap(), before);

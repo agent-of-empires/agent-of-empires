@@ -2673,10 +2673,11 @@ mod tests {
             original_record
         );
         assert_eq!(
-            crate::process::process_birth_identity(original.pid)
-                .unwrap()
-                .unwrap()
-                .fingerprint(),
+            crate::process::process_birth_fingerprint(
+                &crate::process::process_birth_identity(original.pid)
+                    .unwrap()
+                    .unwrap(),
+            ),
             original.birth_fingerprint.unwrap()
         );
         std::fs::remove_file(stop_path).unwrap();
@@ -2690,10 +2691,11 @@ mod tests {
             runner.record.stored_acp_session_id.clone().unwrap()
         );
         assert_eq!(
-            crate::process::process_birth_identity(original.pid)
-                .unwrap()
-                .unwrap()
-                .fingerprint(),
+            crate::process::process_birth_fingerprint(
+                &crate::process::process_birth_identity(original.pid)
+                    .unwrap()
+                    .unwrap(),
+            ),
             original.birth_fingerprint.unwrap()
         );
         assert_eq!(
@@ -6178,10 +6180,11 @@ time.sleep(60)
                 .collect();
             assert_eq!(stops, ["prompt_complete"]);
             assert_eq!(
-                crate::process::process_birth_identity(runner.identity.pid)
-                    .unwrap()
-                    .unwrap()
-                    .fingerprint(),
+                crate::process::process_birth_fingerprint(
+                    &crate::process::process_birth_identity(runner.identity.pid)
+                        .unwrap()
+                        .unwrap(),
+                ),
                 runner.identity.birth_fingerprint.unwrap()
             );
             sup.detach_all().await;
