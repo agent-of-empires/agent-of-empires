@@ -39,6 +39,8 @@ pub(crate) struct NativeRuntime {
     publish_lane: Mutex<()>,
     wake: Notify,
     terminal_wake: Notify,
+    /// Completed `project_sessions` runs, for tests and benches.
+    projection_runs: std::sync::atomic::AtomicU64,
     hooks: crate::status_hooks::StatusHooks,
     pub(crate) work: Arc<RuntimeWork>,
 }
@@ -216,6 +218,7 @@ impl NativeRuntime {
             publish_lane: Mutex::new(()),
             wake: Notify::new(),
             terminal_wake: Notify::new(),
+            projection_runs: std::sync::atomic::AtomicU64::new(0),
             hooks: Default::default(),
             work,
         }
@@ -288,6 +291,8 @@ impl NativeRuntime {
         let project_started = std::time::Instant::now();
         let mut sessions = super::api::sessions::project_sessions(state).await;
         let project_ms = project_started.elapsed().as_secs_f64() * 1000.0;
+        self.projection_runs
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let metadata = state.canonical_metadata.read().await;
         let workspace_ordering =
             super::api::sessions::compute_merged_ordering(&sessions, &metadata.workspace_ordering);
@@ -840,6 +845,7 @@ pub(crate) async fn publish_loop(state: Arc<AppState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
 
     #[tokio::test]
     #[serial_test::serial]
@@ -1696,5 +1702,56 @@ mod tests {
         state.shutdown.cancel();
         server.abort();
         let _ = server.await;
+    }
+
+    /// Idle-daemon cost of the publish timer: 3 simulated minutes of 500ms ticks over 300
+    /// sessions (200 terminal, 100 of them archived, and 100 structured).
+    /// `cargo test --profile dev-release --lib bench_runtime_idle_publish -- --ignored --nocapture`
+    #[tokio::test]
+    #[serial_test::serial]
+    #[ignore = "bench"]
+    async fn bench_runtime_idle_publish() {
+        const TICKS: u32 = 360;
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
+        let rows: Vec<_> = (0..300)
+            .map(|i| {
+                let mut row = crate::session::Instance::new(&format!("s{i}"), "/repo");
+                row.source_profile = "test".into();
+                match i {
+                    0..100 => row.archive(),
+                    100..200 => {}
+                    _ => row.view = crate::session::View::Structured,
+                }
+                row
+            })
+            .collect();
+        let state = crate::server::test_support::build_test_app_state(rows.clone());
+        for row in rows.iter().filter(|row| row.is_structured()) {
+            let plan = crate::acp::state::Plan {
+                plan_id: "p".into(),
+                version: 1,
+                steps: Vec::new(),
+            };
+            state
+                .acp_event_store
+                .record(&row.id, 1, &crate::acp::state::Event::PlanUpdated { plan })
+                .unwrap();
+        }
+        state.runtime.publish(&state).await.unwrap();
+        for (name, wake_every) in [("timer only", None), ("timer + 2s status wake", Some(4))] {
+            let runs_before = state.runtime.projection_runs.load(Ordering::Relaxed);
+            let started = std::time::Instant::now();
+            for tick in 1..=TICKS {
+                let _is_wake = wake_every.is_some_and(|every| tick % every == 0);
+                state.runtime.publish(&state).await.unwrap();
+            }
+            let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+            let runs = state.runtime.projection_runs.load(Ordering::Relaxed) - runs_before;
+            println!(
+                "BENCH {name}: ticks={TICKS} projections={runs} mean_ms={:.3} total_ms={total_ms:.1}",
+                total_ms / f64::from(runs.max(1) as u32)
+            );
+        }
     }
 }
