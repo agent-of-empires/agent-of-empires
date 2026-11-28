@@ -1208,6 +1208,31 @@ describe("server queue", () => {
     hook.unmount();
   });
 
+  it("hydrates another session's queue without waiting for a pending write", async () => {
+    serverQueue.set("q1", row("q1", "original"));
+    const a = renderHook(() => useAcpSession("sess-write-a", "running", null, null, 0), { wrapper: profileWrapper });
+    await flushAsync();
+    lastSocket().open();
+    await waitFor(() => expect(a.result.current.state.queuedPrompts.map((q) => q.text)).toEqual(["original"]));
+
+    const commit = Promise.withResolvers<void>();
+    queuePatchHeld = commit.promise;
+    act(() => a.result.current.editQueuedPrompt("q1", "edited"));
+    await waitFor(() => expect(calls.some((c) => c.method === "PATCH")).toBe(true));
+
+    const b = renderHook(() => useAcpSession("sess-write-b", "running", null, null, 0), { wrapper: profileWrapper });
+    await flushAsync();
+    lastSocket().open();
+    await waitFor(() => expect(b.result.current.state.queuedPrompts.map((q) => q.text)).toEqual(["original"]));
+
+    await act(async () => {
+      commit.resolve();
+      await commit.promise;
+    });
+    a.unmount();
+    b.unmount();
+  });
+
   it("re-sends each unconfirmed row once when the polled count changes mid-migration, and drops one delivered meanwhile", async () => {
     const id = "sess-migrating";
     const queuedAt = "2026-01-01T00:00:00.000Z";

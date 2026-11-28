@@ -260,15 +260,20 @@ function bumpQueueMutations(): void {
   queueMutations += 1;
 }
 
-// In-flight edit and removal requests; a list waits for them so it never snapshots uncommitted state.
-const queueWrites = new Set<Promise<unknown>>();
+// In-flight edit and removal requests per session; a list waits only for its own session's,
+// so it never snapshots uncommitted state and another session's write never delays it.
+const queueWrites = new Map<string, Set<Promise<unknown>>>();
 
-function trackQueueWrite(write: Promise<unknown>): void {
+function trackQueueWrite(sessionId: string, write: Promise<unknown>): void {
   const tracked: Promise<unknown> = write.finally(() => {
-    queueWrites.delete(tracked);
+    const writes = queueWrites.get(sessionId);
+    writes?.delete(tracked);
+    if (!writes?.size) queueWrites.delete(sessionId);
     bumpQueueMutations();
   });
-  queueWrites.add(tracked);
+  let writes = queueWrites.get(sessionId);
+  if (!writes) queueWrites.set(sessionId, (writes = new Set()));
+  writes.add(tracked);
 }
 
 /** Waits before re-listing after a failed queue list; then the next poll change or turn retries. */
@@ -585,7 +590,8 @@ export function useAcpSession(
           mutations = queueMutations;
           rows = await listServerQueue(sessionId);
           if (cancelled) return;
-          if (queueWrites.size) await Promise.allSettled([...queueWrites]);
+          const pending = queueWrites.get(sessionId);
+          if (pending?.size) await Promise.allSettled([...pending]);
           if (cancelled) return;
           // A list that overlapped a local edit or removal would overwrite it; list again.
         } while (rows !== null && queueMutations !== mutations);
@@ -615,7 +621,7 @@ export function useAcpSession(
       if (!sessionId) return;
       markQueuedRemoved(sessionId, [id]);
       bumpQueueMutations();
-      trackQueueWrite(removeServerQueuedPrompt(sessionId, id));
+      trackQueueWrite(sessionId, removeServerQueuedPrompt(sessionId, id));
     },
     [sessionId],
   );
@@ -626,7 +632,7 @@ export function useAcpSession(
       if (!sessionId) return;
       markQueuedEdited(sessionId, id, text);
       bumpQueueMutations();
-      trackQueueWrite(editServerQueuedPrompt(sessionId, id, text));
+      trackQueueWrite(sessionId, editServerQueuedPrompt(sessionId, id, text));
     },
     [sessionId],
   );
