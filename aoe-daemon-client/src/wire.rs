@@ -270,6 +270,9 @@ pub struct CreateSessionBody {
     /// Typed into the agent as its first turn, only once it is ready.
     #[serde(default)]
     pub initial_prompt: Option<String>,
+    /// Untrusted source text the user chose to append to `initial_prompt`; omitted is off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue_text: Option<String>,
     /// Suggestion this session starts from; omitted by "Start another".
     #[serde(default)]
     pub suggestion: Option<SuggestionOrigin>,
