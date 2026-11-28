@@ -142,16 +142,18 @@ pub struct Lease {
 pub(crate) struct StopCompletion {
     pub(crate) reason: Option<String>,
     pub(crate) done: bool,
-    /// False for a restart handoff, whose replacement worker ends the turn.
-    pub(crate) publish_terminal: bool,
+    pub(crate) terminal: StopTerminal,
 }
 
-/// Whether a stop publishes its closing `Stopped`.
+/// Who publishes a stop's closing `Stopped`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StopTerminal {
     Publish,
-    /// A restart carries the pending prompts to its replacement worker.
+    /// A restart carries the pending prompts to its replacement worker, which
+    /// ends the turn. A later real stop takes this over.
     Handoff,
+    /// Already published by whoever dropped the carried prompts.
+    Published,
 }
 
 struct Construction {
@@ -166,7 +168,7 @@ struct Construction {
     adapter_route: Mutex<Option<Arc<AdapterRetirementRoute>>>,
     adapter_delete_handled: std::sync::atomic::AtomicBool,
     stop_completion: Mutex<Option<StopCompletion>>,
-    /// Prompts a restart hands to this launch's session (#5270).
+    /// Prompts a restart hands to this launch's session.
     carried_prompts: Mutex<Option<crate::acp::acp_client::CarriedPrompts>>,
     retirement: crate::acp::supervisor::RetirementResources,
     previous_runner: Mutex<Option<RunnerIdentity>>,
@@ -298,7 +300,7 @@ impl Lease {
             .lock()
             .unwrap()
             .as_ref()
-            .map(|debt| debt.publish_terminal)
+            .map(|debt| debt.terminal == StopTerminal::Publish)
     }
 
     /// An attach observes the original runner until installation or an explicit stop.
@@ -324,7 +326,6 @@ impl Lease {
     }
 
     pub(crate) fn owe_stop_completion_with(&self, reason: Option<&str>, terminal: StopTerminal) {
-        let publish_terminal = terminal == StopTerminal::Publish;
         let mut slot = self
             .construction
             .stop_completion
@@ -335,19 +336,23 @@ impl Lease {
                 *slot = Some(StopCompletion {
                     reason: reason.map(str::to_owned),
                     done: false,
-                    publish_terminal,
+                    terminal,
                 })
             }
             Some(debt) if debt.reason.is_none() && reason.is_some() => {
                 debt.reason = reason.map(str::to_owned);
                 debt.done = false;
-                debt.publish_terminal = publish_terminal;
+                debt.terminal = terminal;
             }
             // A real stop replaces a handoff debt that never published.
-            Some(debt) if reason.is_some() && publish_terminal && !debt.publish_terminal => {
+            Some(debt)
+                if reason.is_some()
+                    && terminal == StopTerminal::Publish
+                    && debt.terminal == StopTerminal::Handoff =>
+            {
                 debt.reason = reason.map(str::to_owned);
                 debt.done = false;
-                debt.publish_terminal = true;
+                debt.terminal = StopTerminal::Publish;
             }
             Some(_) => {}
         }
@@ -1937,7 +1942,11 @@ mod tests {
             }
             let debt = lease.pending_stop_completion().unwrap();
             assert_eq!(debt.reason.as_deref(), Some(reason), "{stops:?}");
-            assert_eq!(debt.publish_terminal, publishes, "{stops:?}");
+            assert_eq!(
+                debt.terminal == StopTerminal::Publish,
+                publishes,
+                "{stops:?}"
+            );
         }
     }
 
@@ -1949,7 +1958,7 @@ mod tests {
         lease.stop_completion_done();
         assert!(!lease.stop_completion_pending());
         lease.owe_stop_completion_with(Some("user_stopped"), StopTerminal::Publish);
-        assert!(lease.pending_stop_completion().unwrap().publish_terminal);
+        assert!(lease.pending_stop_completion().unwrap().terminal == StopTerminal::Publish);
     }
 
     fn identity(pid: u32, generation: u64) -> RunnerIdentity {

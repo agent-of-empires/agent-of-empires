@@ -248,7 +248,10 @@ fn finish_stop_completion<S: BroadcastSink>(sink: &S, seqs: &super::SeqMap, leas
                 return false;
             }
         }
-        if let Some(reason) = debt.reason.filter(|_| debt.publish_terminal) {
+        if let Some(reason) = debt
+            .reason
+            .filter(|_| debt.terminal == StopTerminal::Publish)
+        {
             if !super::publish_next_persisted(sink, seqs, id, &Event::Stopped { reason }).1 {
                 return false;
             }
@@ -836,6 +839,22 @@ impl<S: BroadcastSink> Supervisor<S> {
             cancel_pending,
             terminal,
         } = policy;
+        // A real stop owns the Stopped of prompts a restart is still carrying,
+        // so no later path publishes it again.
+        let terminal = if terminal == StopTerminal::Publish
+            && observed.is_none()
+            && self.drop_carried_prompts(session_id)
+        {
+            self.publish_next(
+                session_id,
+                &Event::Stopped {
+                    reason: "user_stopped".into(),
+                },
+            );
+            StopTerminal::Published
+        } else {
+            terminal
+        };
         // Close the request lane before inspecting lifecycle state. Pending
         // spawns must observe the stop while they still wait on submission or
         // instance guards; admitted launches are cancelled by their Lease.

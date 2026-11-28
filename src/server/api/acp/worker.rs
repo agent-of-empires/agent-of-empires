@@ -2906,7 +2906,7 @@ mod tests {
         }
     }
 
-    /// #5270: a prompt accepted before the worker's session was assigned
+    /// A prompt accepted before the worker's session was assigned
     /// reaches the replacement exactly once and does not end Stopped.
     #[tokio::test]
     #[serial_test::serial]
@@ -2919,6 +2919,8 @@ mod tests {
             Fails,
             /// Waits for a force stop, then takes what is left.
             ForceStopped,
+            /// Waits for a user stop, then takes what is left.
+            UserStopped,
         }
         struct Case {
             name: &'static str,
@@ -2987,6 +2989,15 @@ mod tests {
                 old_stop_publishes: false,
                 stopped: &["user_forced"],
             },
+            Case {
+                name: "user stop during handoff",
+                prompts: &["a"],
+                assigned_first: false,
+                replacement: Replacement::UserStopped,
+                delivered: &[],
+                old_stop_publishes: false,
+                stopped: &["user_stopped"],
+            },
         ];
         for case in cases {
             let _home = crate::session::test_support::isolate_app_dir();
@@ -3014,7 +3025,10 @@ mod tests {
                         .and_then(|lease| lease.carried_prompts())
                         .expect("a restart launch owns the carried prompts");
                     started.send(()).expect("test receiver remains open");
-                    if replacement == Replacement::ForceStopped {
+                    if matches!(
+                        replacement,
+                        Replacement::ForceStopped | Replacement::UserStopped
+                    ) {
                         resume
                             .expect("one launch")
                             .await
@@ -3072,12 +3086,23 @@ mod tests {
                     .into_response()
                 })
             };
-            if case.replacement == Replacement::ForceStopped {
+            if matches!(
+                case.replacement,
+                Replacement::ForceStopped | Replacement::UserStopped
+            ) {
                 tokio::time::timeout(std::time::Duration::from_secs(5), started_rx.recv())
                     .await
                     .expect("the replacement launch starts")
                     .expect("launcher alive");
-                state.acp_supervisor.force_end_turn(&id).await;
+                if case.replacement == Replacement::ForceStopped {
+                    state.acp_supervisor.force_end_turn(&id).await;
+                } else {
+                    state
+                        .acp_supervisor
+                        .shutdown(&id)
+                        .await
+                        .expect("user stop of the starting replacement");
+                }
                 resume_tx.send(()).expect("launch waits for the force stop");
             }
             tokio::time::timeout(std::time::Duration::from_secs(10), restarting)
