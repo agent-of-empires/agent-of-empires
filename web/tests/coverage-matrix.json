@@ -1500,6 +1500,7 @@
       "id": "sidebar.terminal-focus-handoff",
       "kind": "mocked-playwright",
       "risk": "medium",
+      "notes": "Ctrl+Q opens the closed mobile drawer and focuses the active session without sending a terminal control byte.",
       "specs": [
         "tests/terminal-focus-shortcut.spec.ts",
         "tests/acp-retained-focus-sidebar-nav.spec.ts",
@@ -2911,6 +2912,14 @@
       "notes": "A plugin-supplied UI link's internal/external classification and path resolution (src/lib/pluginHref.ts) is unit-tested in src/lib/__tests__/pluginHref.test.ts; this covers the browser-level click behavior: an internal relative href navigates via the router (no full page load), a session-shaped href goes through the same session-selection flow a sidebar click uses, an external href opens a new tab, and a modified click is not intercepted."
     },
     {
+      "id": "plugins.lazy-pane",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": ["tests/plugin-lazy-pane.spec.ts"],
+      "components": ["web/src/components/plugin/PluginPane.tsx", "web/src/hooks/useLazyPane.ts", "web/src/lib/api.ts"],
+      "notes": "The fetch on open, the rendered content and the failed state are covered here; the refetch on a session UI revision change and an eager pane never fetching are covered by Vitest in src/components/plugin/__tests__/PluginSlots.test.tsx."
+    },
+    {
       "id": "plugins.pages",
       "kind": "mocked-playwright",
       "risk": "high",
@@ -3777,7 +3786,7 @@
       "id": "acp.background-agents",
       "kind": "vitest",
       "risk": "medium",
-      "notes": "The Background pane: shells and sub-agents filtered by kind and grouped Running and Recent, a child's detail built from the same rows as its thread card, and Claude Workflow runs grouped by run and phase. A Workflow call stays a workflow card when a permission start retitles it, and reads \"Preparing workflow script\" until the call returns.",
+      "notes": "The Background pane: shells and sub-agents filtered by kind and grouped Running and Recent, a child's detail built from the same rows as its thread card, and Claude Workflow runs grouped by run and phase. A Workflow call stays a workflow card when a permission start retitles it, and reads \"Preparing workflow script\" until the call returns. A `_meta.aoe` workflow run lists as a progress row (label, count, bar) above shells and agents.",
       "specs": [
         "src/components/acp/__tests__/BackgroundAgentsPanel.test.tsx",
         "src/lib/acpTypes.reducer.test.ts",
@@ -4231,14 +4240,16 @@
         "web/src/components/WorkspaceSidebar.tsx",
         "web/src/components/SwitchViewDialog.tsx",
         "web/src/App.tsx"
-      ]
+      ],
+      "notes": "The switch dialogs say the conversation continues when it has a saved transcript or can be resumed, otherwise the agent starts fresh. SwitchViewDialog.test.tsx covers the conditional confirmation copy."
     },
     {
       "id": "acp.switch-view-api",
       "kind": "vitest",
       "risk": "medium",
       "specs": ["src/lib/api.test.ts", "src/lib/acpKeepContext.test.ts"],
-      "components": ["web/src/lib/api.ts", "web/src/lib/acpKeepContext.ts"]
+      "components": ["web/src/lib/api.ts", "web/src/lib/acpKeepContext.ts"],
+      "notes": "The keeps-context hint behind the switch confirmations says the conversation continues when it has a saved transcript or can be resumed, otherwise the agent starts fresh. acpKeepContext.test.ts covers the conditional hint."
     },
     {
       "id": "acp.keep-context-round-trip",
