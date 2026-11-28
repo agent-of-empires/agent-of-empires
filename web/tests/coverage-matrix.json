@@ -76,6 +76,21 @@
       "notes": "An unfinished Trash member remains reachable beside a live workspace sibling. Retry targets only the pending member and preserves the active live session route."
     },
     {
+      "id": "trash.terminal-no-ensure",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": [
+        "src/components/__tests__/TerminalSessionStack.test.tsx",
+        "src/components/__tests__/PairedShellPane.test.tsx"
+      ],
+      "components": [
+        "web/src/components/TerminalSessionStack.tsx",
+        "web/src/components/PairedTerminal.tsx",
+        "web/src/components/acp/SessionBanners.tsx"
+      ],
+      "notes": "Opening a trashed terminal Session sends no ensure and shows a restore-to-open notice instead of a live terminal."
+    },
+    {
       "id": "trash.restore-receipt-ordering",
       "kind": "vitest",
       "risk": "high",

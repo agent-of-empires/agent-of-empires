@@ -65,6 +65,12 @@ describe("PairedShellPane", () => {
     expect(screen.getByText(/Select a session/i)).toBeDefined();
   });
 
+  it("sends no ensure for a trashed session and says to restore it", () => {
+    render(<PairedShellPane readOnly={false} session={{ ...makeSession(), trashed_at: "2026-01-01T00:00:00Z" }} />);
+    expect(screen.getByTestId("acp-trashed-banner-sess-rp-1")).toBeDefined();
+    expect(ensureTerminal).not.toHaveBeenCalled();
+  });
+
   it.each([
     [true, true],
     // A Session without a container never opens one, whatever its owner asked for.

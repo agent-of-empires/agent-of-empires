@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { SessionResponse } from "../../lib/types";
 import { makeSession as baseSession } from "./fixtures";
 
@@ -109,6 +109,25 @@ describe("TerminalSessionStack", () => {
     record(observer.takeRecords());
     observer.disconnect();
     expect(detached).toEqual([]);
+  });
+
+  it("shows a restore notice for a trashed session without mounting its terminal", async () => {
+    const onRestoreTrashed = vi.fn(() => Promise.resolve(true));
+    const trashed = { ...makeSession("s1"), trashed_at: "2026-01-01T00:00:00Z" };
+    render(
+      <TerminalSessionStack
+        readOnly={false}
+        activeSessionId="s1"
+        sessions={[trashed]}
+        persistent={true}
+        onRestoreTrashed={onRestoreTrashed}
+      />,
+    );
+
+    expect(screen.queryByTestId("terminal-s1")).toBeNull();
+    expect(screen.getByTestId("acp-trashed-banner-s1").textContent).toContain("Restore it to open the terminal");
+    fireEvent.click(screen.getByRole("button", { name: "Restore" }));
+    expect(onRestoreTrashed).toHaveBeenCalledWith("s1");
   });
 
   it("normalizes configured limits to the supported range", () => {

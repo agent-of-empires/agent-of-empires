@@ -1,4 +1,5 @@
 import { LiveTerminalView } from "./LiveTerminalView";
+import { TrashedWorkerStoppedBanner } from "./acp/SessionBanners";
 import { effectiveShellMode } from "../lib/pairedShells";
 import type { SessionResponse } from "../lib/types";
 
@@ -61,6 +62,8 @@ export function PairedShellPane({
         <div className="flex-1 flex items-center justify-center bg-surface-950 text-text-dim">
           <p className="text-xs">Select a session</p>
         </div>
+      ) : session.trashed_at ? (
+        <TrashedWorkerStoppedBanner sessionId={session.id} terminal />
       ) : (
         <LiveTerminalView
           key={`${session.id}-${effectiveMode}-${terminalIndex}`}
