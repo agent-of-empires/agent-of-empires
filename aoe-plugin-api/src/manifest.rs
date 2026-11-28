@@ -78,7 +78,7 @@ pub struct PluginManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hooks: Option<HooksSpec>,
 
-    /// Worker methods the host may call on the plugin's behalf (`api_version >= 29`).
+    /// Worker methods the host may call on the plugin's behalf (`api_version >= 30`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub provider_calls: Vec<ProviderCall>,
 
@@ -684,7 +684,7 @@ pub const PROVIDER_CALL_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Prefix of the JSON-RPC method the host sends the worker for a provider call.
 pub const PROVIDER_CALL_METHOD_PREFIX: &str = "provider.";
 
-/// A worker method callable through the daemon as `provider.<name>` (`api_version >= 29`).
+/// A worker method callable through the daemon as `provider.<name>` (`api_version >= 30`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderCall {
@@ -1995,8 +1995,8 @@ impl PluginManifest {
         }
         if !self.provider_calls.is_empty() {
             check(
-                self.api_version >= 29,
-                "provider_calls requires api_version >= 29".into(),
+                self.api_version >= 30,
+                "provider_calls requires api_version >= 30".into(),
             );
             check(
                 self.runtime.is_some(),
@@ -2200,12 +2200,12 @@ mod tests {
     #[test]
     fn provider_calls_parse_with_defaults_and_explicit_values() {
         let m = PluginManifest::from_toml_str(&provider_calls_toml(
-            29,
+            30,
             "\"runtime.worker\"",
             "[[provider_calls]]\nname = \"status\"\n\n\
              [[provider_calls]]\nname = \"x.y_z-1\"\ntimeout_ms = 60000\nmax_bytes = 10\n",
         ))
-        .expect("v29 provider_calls parse");
+        .expect("v30 provider_calls parse");
         assert_eq!(
             m.provider_calls[0].timeout_ms,
             PROVIDER_CALL_DEFAULT_TIMEOUT_MS
@@ -2223,50 +2223,50 @@ mod tests {
         let caps = "\"runtime.worker\"";
         let call = |body: &str| format!("[[provider_calls]]\n{body}");
         let no_runtime =
-            "id = \"acme.gate\"\nname = \"Gate\"\nversion = \"1.0.0\"\napi_version = 29\n\
+            "id = \"acme.gate\"\nname = \"Gate\"\nversion = \"1.0.0\"\napi_version = 30\n\
              capabilities = [\"runtime.worker\"]\n\n[[provider_calls]]\nname = \"a\"\n"
                 .to_string();
         rejects(&[
             (
-                "below v29",
-                provider_calls_toml(28, caps, &call("name = \"a\"\n")),
-                "api_version >= 29",
+                "below v30",
+                provider_calls_toml(29, caps, &call("name = \"a\"\n")),
+                "api_version >= 30",
             ),
             (
                 "missing capability",
-                provider_calls_toml(29, "", &call("name = \"a\"\n")),
+                provider_calls_toml(30, "", &call("name = \"a\"\n")),
                 "runtime.worker capability",
             ),
             ("missing runtime", no_runtime, "runtime worker"),
             (
                 "empty name",
-                provider_calls_toml(29, caps, &call("name = \"\"\n")),
+                provider_calls_toml(30, caps, &call("name = \"\"\n")),
                 "[a-z0-9_.-]+",
             ),
             (
                 "uppercase name",
-                provider_calls_toml(29, caps, &call("name = \"Foo\"\n")),
+                provider_calls_toml(30, caps, &call("name = \"Foo\"\n")),
                 "[a-z0-9_.-]+",
             ),
             (
                 "dot segment",
-                provider_calls_toml(29, caps, &call("name = \".\"\n")),
+                provider_calls_toml(30, caps, &call("name = \".\"\n")),
                 "dot segment",
             ),
             (
                 "double dot segment",
-                provider_calls_toml(29, caps, &call("name = \"..\"\n")),
+                provider_calls_toml(30, caps, &call("name = \"..\"\n")),
                 "dot segment",
             ),
             (
                 "reserved prefix",
-                provider_calls_toml(29, caps, &call("name = \"provider.x\"\n")),
+                provider_calls_toml(30, caps, &call("name = \"provider.x\"\n")),
                 "must not start with",
             ),
             (
                 "duplicate",
                 provider_calls_toml(
-                    29,
+                    30,
                     caps,
                     &format!("{}\n{}", call("name = \"a\"\n"), call("name = \"a\"\n")),
                 ),
@@ -2274,27 +2274,27 @@ mod tests {
             ),
             (
                 "zero timeout",
-                provider_calls_toml(29, caps, &call("name = \"a\"\ntimeout_ms = 0\n")),
+                provider_calls_toml(30, caps, &call("name = \"a\"\ntimeout_ms = 0\n")),
                 "timeout_ms",
             ),
             (
                 "huge timeout",
-                provider_calls_toml(29, caps, &call("name = \"a\"\ntimeout_ms = 60001\n")),
+                provider_calls_toml(30, caps, &call("name = \"a\"\ntimeout_ms = 60001\n")),
                 "timeout_ms",
             ),
             (
                 "zero max_bytes",
-                provider_calls_toml(29, caps, &call("name = \"a\"\nmax_bytes = 0\n")),
+                provider_calls_toml(30, caps, &call("name = \"a\"\nmax_bytes = 0\n")),
                 "max_bytes",
             ),
             (
                 "huge max_bytes",
-                provider_calls_toml(29, caps, &call("name = \"a\"\nmax_bytes = 16777217\n")),
+                provider_calls_toml(30, caps, &call("name = \"a\"\nmax_bytes = 16777217\n")),
                 "max_bytes",
             ),
             (
                 "unknown key",
-                provider_calls_toml(29, caps, &call("name = \"a\"\nbogus = 1\n")),
+                provider_calls_toml(30, caps, &call("name = \"a\"\nbogus = 1\n")),
                 "bogus",
             ),
         ]);

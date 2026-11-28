@@ -192,7 +192,7 @@ mod tests {
 
     fn manifest() -> PluginManifest {
         PluginManifest::from_toml_str(
-            "id = \"acme.p\"\nname = \"P\"\nversion = \"1.0.0\"\napi_version = 29\n\
+            "id = \"acme.p\"\nname = \"P\"\nversion = \"1.0.0\"\napi_version = 30\n\
              capabilities = [\"runtime.worker\"]\n\n\
              [runtime]\nkind = \"command\"\ncommand = [\"bin/w\"]\n\n\
              [[provider_calls]]\nname = \"status\"\ntimeout_ms = 1234\nmax_bytes = 16\n",

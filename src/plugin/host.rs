@@ -3281,7 +3281,7 @@ rl.on('line', (line) => {
 
         let declared = |id: &str, timeout_ms: u64| {
             aoe_plugin_api::PluginManifest::from_toml_str(&format!(
-                "id = \"{id}\"\nname = \"P\"\nversion = \"1.0.0\"\napi_version = 29\n\
+                "id = \"{id}\"\nname = \"P\"\nversion = \"1.0.0\"\napi_version = 30\n\
                  capabilities = [\"runtime.worker\"]\n\n\
                  [runtime]\nkind = \"command\"\ncommand = [\"bin/w\"]\n\n\
                  [[provider_calls]]\nname = \"status\"\ntimeout_ms = {timeout_ms}\n"
