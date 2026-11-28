@@ -834,7 +834,8 @@ export interface WorkflowRef {
 /** Mirrors the daemon's cap on finished background tasks kept per session. */
 export const MAX_FINISHED_BACKGROUND_TASKS = 20;
 
-export type BackgroundTaskStatus = "running" | "completed" | "failed" | "stopped" | "killed";
+export const BACKGROUND_TASK_STATUSES = ["running", "completed", "failed", "stopped", "killed"] as const;
+export type BackgroundTaskStatus = (typeof BACKGROUND_TASK_STATUSES)[number];
 
 export interface BackgroundTask {
   taskId: string;

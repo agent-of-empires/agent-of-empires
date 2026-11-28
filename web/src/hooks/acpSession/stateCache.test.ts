@@ -53,6 +53,26 @@ describe("loadPersistedState", () => {
     expect(loadPersistedState("ids")?.backgroundTasks).toEqual([]);
   });
 
+  it("resets background tasks that are not valid records and keeps valid ones", () => {
+    const valid = {
+      taskId: "t-1",
+      command: "sleep",
+      status: "running",
+      exitCode: null,
+      startedAt: null,
+      endedAt: null,
+    };
+    for (const [id, tasks, expected] of [
+      ["null", [null], []],
+      ["status", [{ ...valid, status: "bogus" }], []],
+      ["taskId", [{ ...valid, taskId: 1 }], []],
+      ["valid", [valid], [valid]],
+    ] as const) {
+      writeEntry(`bt-${id}`, { ...emptyAcpState(), backgroundTasks: tasks });
+      expect(loadPersistedState(`bt-${id}`)?.backgroundTasks).toEqual(expected);
+    }
+  });
+
   it("preserves stored values", () => {
     const elicitation = { nonce: "e-1", message: "Pick", questions: [], resolved: null };
     const activity = [{ id: "u", kind: "user_prompt", text: "u", at: "t" }];
