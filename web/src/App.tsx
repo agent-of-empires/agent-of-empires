@@ -195,7 +195,7 @@ const DiffFileViewer = lazyView(
 );
 const SessionWizard = lazyView(
   () => import("./components/session-wizard/SessionWizard").then((m) => m.SessionWizard),
-  <LazyFallback label="Loading wizard…" />,
+  (p) => <WizardLoading onClose={p.onClose} />,
 );
 const SetupWizardPage = lazyView(
   () => import("./components/setup/SetupWizardPage").then((m) => m.SetupWizardPage),
@@ -270,6 +270,7 @@ import { bannerSteps, shouldRedirectToSetup } from "./lib/setup";
 import { SetupBanner } from "./components/setup/SetupBanner";
 import type { TourScope } from "./lib/tourSteps";
 import type { WizardPrefill } from "./components/session-wizard/SessionWizard";
+import { WizardLoading } from "./components/session-wizard/WizardLoading";
 import type { NewSessionLike } from "./components/acp/ContainerGoneBanner";
 import type { ProjectInfo, RepoGroup, SessionResponse, Workspace } from "./lib/types";
 import { Dashboard } from "./components/Dashboard";
