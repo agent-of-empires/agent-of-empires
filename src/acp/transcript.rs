@@ -6,7 +6,7 @@ use crate::time::Timestamp;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
-use super::elicitations::ElicitationAnswer;
+use super::elicitations::{ElicitationAnswer, ElicitationKind};
 use super::state::{
     notice_id, rate_limit_from_agent_text, DiffComment, DiffPreview, Event, ToolCall,
     ToolOutputBlock, ARGS_CUT_MARKER,
@@ -276,7 +276,10 @@ impl TranscriptModel {
                 self.buffer_tool_output(tool_call_id, content);
             }
             Event::ElicitationRequested { elicitation } => {
-                if let Some(id) = &elicitation.tool_call_id {
+                // A link request leaves its tool call's own row alone.
+                if let (Some(id), ElicitationKind::Form { .. }) =
+                    (&elicitation.tool_call_id, &elicitation.kind)
+                {
                     self.elicitation_tool_ids.insert(id.clone());
                     self.retained_orphans
                         .retain(|output| output.tool_call_id != *id);
@@ -504,7 +507,9 @@ impl TranscriptModel {
                 diffs.as_deref(),
             ),
             Event::ElicitationRequested { elicitation } => {
-                let Some(tool_call_id) = elicitation.tool_call_id.as_ref() else {
+                let (Some(tool_call_id), ElicitationKind::Form { .. }) =
+                    (elicitation.tool_call_id.as_ref(), &elicitation.kind)
+                else {
                     return Vec::new();
                 };
                 self.elicitation_tool_ids.insert(tool_call_id.clone());
@@ -1208,7 +1213,9 @@ mod tests {
                 title: None,
                 description: None,
                 tool_call_id: Some(tool_call_id.into()),
-                questions: Vec::new(),
+                kind: ElicitationKind::Form {
+                    questions: Vec::new(),
+                },
                 requested_at: at(50),
                 resolved: None,
             },
@@ -2198,6 +2205,21 @@ mod tests {
 
     /// A fold that starts after `ElicitationRequested` still suppresses the
     /// elicitation tool's card, so a reconnect cannot leak a synthesized one.
+    #[test]
+    fn url_elicitation_keeps_its_tool_row() {
+        let mut url = elicitation_requested("tc-oauth");
+        let Event::ElicitationRequested { elicitation } = &mut url else {
+            unreachable!()
+        };
+        elicitation.kind = ElicitationKind::Url {
+            url: "https://example.com/auth".into(),
+            elicitation_id: "el-1".into(),
+        };
+        let mut m = fold([started(tool("tc-oauth", "Authorize"))]);
+        assert!(m.apply_event(2, &url).is_empty());
+        assert!(m.rows().iter().any(|r| r.id == "start-tc-oauth"));
+    }
+
     #[test]
     fn partial_fold_keeps_elicitation_suppression() {
         let events = [

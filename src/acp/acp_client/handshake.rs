@@ -3,8 +3,8 @@
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
     ClientCapabilities, ClientSessionCapabilities, CompactionCapabilities, ElicitationCapabilities,
-    ElicitationFormCapabilities, FileSystemCapabilities, Implementation, InitializeRequest,
-    NoticeCapabilities, PlanCapabilities, SubagentCapabilities,
+    ElicitationFormCapabilities, ElicitationUrlCapabilities, FileSystemCapabilities,
+    Implementation, InitializeRequest, NoticeCapabilities, PlanCapabilities, SubagentCapabilities,
 };
 use std::sync::Arc;
 use tokio::sync::{oneshot, Mutex};
@@ -28,10 +28,14 @@ pub(super) fn build_initialize_request(profile: &AgentProfile) -> InitializeRequ
             .read_text_file(true)
             .write_text_file(true))
         .terminal(true)
-        // Form-mode elicitation re-enables claude-agent-acp's AskUserQuestion,
-        // which it otherwise blacklists, and routes it to
-        // `handle_elicitation_request`.
-        .elicitation(ElicitationCapabilities::new().form(ElicitationFormCapabilities::new()))
+        // Form mode re-enables claude-agent-acp's AskUserQuestion, which it
+        // otherwise blacklists; URL mode lets MCP servers send the user to a
+        // link (OAuth). Both route to `handle_elicitation_request`.
+        .elicitation(
+            ElicitationCapabilities::new()
+                .form(ElicitationFormCapabilities::new())
+                .url(ElicitationUrlCapabilities::new()),
+        )
         // Without this the adapter must not send `notice` updates, and instead
         // folds each advisory into a bold-label agent message that reads as the
         // model's own prose. Compaction makes claude-agent-acp send typed
@@ -175,6 +179,24 @@ mod tests {
             "/clientCapabilities/session/notices",
             "/clientCapabilities/session/compaction",
             "/clientCapabilities/plan",
+        ] {
+            assert_eq!(
+                wire.pointer(pointer),
+                Some(&serde_json::json!({})),
+                "{pointer} missing from {wire}"
+            );
+        }
+    }
+
+    #[test]
+    fn initialize_advertises_form_and_url_elicitation() {
+        let wire = serde_json::to_value(build_initialize_request(
+            &crate::acp::agent_profiles::CLAUDE,
+        ))
+        .expect("serialize");
+        for pointer in [
+            "/clientCapabilities/elicitation/form",
+            "/clientCapabilities/elicitation/url",
         ] {
             assert_eq!(
                 wire.pointer(pointer),
