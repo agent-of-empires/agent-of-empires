@@ -70,7 +70,11 @@ impl<S: BroadcastSink> Supervisor<S> {
         let outcome = self
             .begin_resume_with_restart_claim(session_id, kind, authority, Some(restart), None, None)
             .await?;
-        Self::reserved(session_id, outcome)
+        let reservation = Self::reserved(session_id, outcome)?;
+        reservation
+            .lease()
+            .set_carried_prompts(restart.carried().clone());
+        Ok(reservation)
     }
 
     fn reserved(
@@ -145,7 +149,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         let restart_authorized = restart.is_some_and(|claim| {
             claim.session_id == session_id
                 && Arc::ptr_eq(&claim.requests, &self.restart_requests)
-                && active_restart.is_some_and(|(request_id, token)| {
+                && active_restart.is_some_and(|(request_id, token, _)| {
                     *request_id == claim.request_id && !token.is_cancelled()
                 })
         });

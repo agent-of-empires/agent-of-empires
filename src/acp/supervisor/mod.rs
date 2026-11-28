@@ -27,8 +27,8 @@ use tracing::warn;
 use super::acp_client::{AcpClient, AcpError, SpawnConfig};
 pub use super::runner_lifecycle::ResumeKind;
 use super::runner_lifecycle::{
-    Lease, LifecycleTable, ProcessControl, RunnerIdentity, SystemProcessControl, WorkerPhase,
-    WorkerStart,
+    Lease, LifecycleTable, ProcessControl, RunnerIdentity, StopTerminal, SystemProcessControl,
+    WorkerPhase, WorkerStart,
 };
 use super::state::{AcpSessionId, Event};
 use crate::daemon::{AcpWorkerStart, AcpWorkerStartKind, AcpWorkerState};
@@ -90,7 +90,18 @@ impl SeqCounter {
 }
 type SharedSet = Arc<std::sync::Mutex<HashSet<String>>>;
 
-type RestartRequests = Arc<std::sync::Mutex<HashMap<String, (u64, CancellationToken)>>>;
+type RestartRequests = Arc<
+    std::sync::Mutex<
+        HashMap<
+            String,
+            (
+                u64,
+                CancellationToken,
+                crate::acp::acp_client::CarriedPrompts,
+            ),
+        >,
+    >,
+>;
 type SpawnRequests = Arc<std::sync::Mutex<SpawnRequestState>>;
 
 #[derive(Default)]
@@ -318,6 +329,7 @@ pub(crate) struct RestartRequestGuard {
     session_id: String,
     request_id: u64,
     cancellation: CancellationToken,
+    carried: crate::acp::acp_client::CarriedPrompts,
     requests: RestartRequests,
 }
 
@@ -414,7 +426,7 @@ impl Drop for RestartRequestGuard {
         let mut requests = lock_recover(&self.requests);
         if requests
             .get(&self.session_id)
-            .is_some_and(|(request_id, _)| *request_id == self.request_id)
+            .is_some_and(|(request_id, ..)| *request_id == self.request_id)
         {
             requests.remove(&self.session_id);
         }
@@ -432,6 +444,11 @@ impl RestartRequestGuard {
 
     pub(crate) fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    /// Prompts this restart hands to its replacement worker.
+    pub(crate) fn carried(&self) -> &crate::acp::acp_client::CarriedPrompts {
+        &self.carried
     }
 }
 
@@ -848,12 +865,31 @@ impl<S: BroadcastSink> Supervisor<S> {
         expected_lease: Option<&Lease>,
         captured: bool,
     ) -> StopRequestGuard {
+        self.begin_stop_request_with(
+            session_id,
+            reason,
+            expected_lease,
+            captured,
+            StopTerminal::Publish,
+        )
+        .await
+    }
+
+    pub(super) async fn begin_stop_request_with(
+        &self,
+        session_id: &str,
+        reason: &str,
+        expected_lease: Option<&Lease>,
+        captured: bool,
+        terminal: StopTerminal,
+    ) -> StopRequestGuard {
         self.begin_stop_request_with_pending_cancellation(
             session_id,
             reason,
             expected_lease,
             captured,
             true,
+            terminal,
         )
         .await
     }
@@ -871,6 +907,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             expected_lease,
             true,
             false,
+            StopTerminal::Publish,
         )
         .await
     }
@@ -927,6 +964,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         expected_lease: Option<&Lease>,
         captured: bool,
         cancel_pending: bool,
+        terminal: StopTerminal,
     ) -> StopRequestGuard {
         let mut stop_request = self.acquire_spawn_fence(session_id, true, cancel_pending);
         stop_request.cancelled_pending = {
@@ -952,7 +990,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 let was_cancelled = lifecycle
                     .current_lease(session_id)
                     .is_some_and(|lease| lifecycle.cancel_requested(&lease).is_some());
-                lifecycle.request_stop(session_id, reason) && !was_cancelled
+                lifecycle.request_stop(session_id, reason, terminal) && !was_cancelled
             } else {
                 false
             }
@@ -1007,11 +1045,16 @@ impl<S: BroadcastSink> Supervisor<S> {
         }
         let request_id = self.next_restart_request_id.fetch_add(1, Ordering::Relaxed);
         let cancellation = CancellationToken::new();
-        requests.insert(session_id.to_string(), (request_id, cancellation.clone()));
+        let carried = crate::acp::acp_client::CarriedPrompts::default();
+        requests.insert(
+            session_id.to_string(),
+            (request_id, cancellation.clone(), carried.clone()),
+        );
         Ok(RestartRequestGuard {
             session_id: session_id.to_string(),
             request_id,
             cancellation,
+            carried,
             requests: Arc::clone(&self.restart_requests),
         })
     }
@@ -1019,7 +1062,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     /// Serialize with resume admission, then cancel any restart that has not settled yet.
     pub(crate) async fn cancel_restart_request(&self, session_id: &str) {
         let _workers = self.workers.lock().await;
-        if let Some((_, cancellation)) = lock_recover(&self.restart_requests).get(session_id) {
+        if let Some((_, cancellation, _)) = lock_recover(&self.restart_requests).get(session_id) {
             cancellation.cancel();
         }
     }

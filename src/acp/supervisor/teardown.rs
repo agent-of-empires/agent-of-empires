@@ -11,10 +11,18 @@ use super::{
 };
 use crate::acp::acp_client::{AcpClient, DeleteSessionOutcome};
 use crate::acp::runner_lifecycle::{
-    Lease, LifecycleTable, PrimeOwnership, ProcessControl, RunnerIdentity, Settlement, StopDecision,
+    Lease, LifecycleTable, PrimeOwnership, ProcessControl, RunnerIdentity, Settlement,
+    StopDecision, StopTerminal,
 };
 use crate::acp::state::{BackgroundAgentStatus, Event};
 use crate::process::worker_registry;
+
+/// How a stop treats pending spawns and its closing `Stopped`.
+#[derive(Clone, Copy)]
+struct StopPolicy {
+    cancel_pending: bool,
+    terminal: StopTerminal,
+}
 
 /// Grace after SIGTERM before SIGKILL, and after SIGKILL before parking the teardown.
 const TEARDOWN_TERM_GRACE: Duration = Duration::from_secs(2);
@@ -240,7 +248,7 @@ fn finish_stop_completion<S: BroadcastSink>(sink: &S, seqs: &super::SeqMap, leas
                 return false;
             }
         }
-        if let Some(reason) = debt.reason {
+        if let Some(reason) = debt.reason.filter(|_| debt.publish_terminal) {
             if !super::publish_next_persisted(sink, seqs, id, &Event::Stopped { reason }).1 {
                 return false;
             }
@@ -565,6 +573,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             false,
             Some(target),
             false,
+            StopTerminal::Publish,
         )
         .await
     }
@@ -667,6 +676,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         session_id: &str,
         deadline: Duration,
         restart: &RestartRequestGuard,
+        terminal: StopTerminal,
     ) -> Result<(), SupervisorError> {
         if restart.session_id() != session_id {
             return Err(SupervisorError::RestartInProgress(session_id.to_string()));
@@ -674,8 +684,10 @@ impl<S: BroadcastSink> Supervisor<S> {
         if restart.is_cancelled() {
             return Err(SupervisorError::spawn_cancelled(session_id));
         }
-        self.shutdown_and_wait_with_policy(session_id, deadline, false, None)
-            .await
+        self.shutdown_and_wait_with_pending_cancellation(
+            session_id, deadline, false, None, true, terminal,
+        )
+        .await
     }
 
     async fn shutdown_and_wait_with_policy(
@@ -692,6 +704,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             delete_adapter_state,
             expected,
             true,
+            StopTerminal::Publish,
         )
         .await
     }
@@ -704,6 +717,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         delete_adapter_state: bool,
         expected: Option<&RetirementTarget>,
         cancel_pending: bool,
+        terminal: StopTerminal,
     ) -> Result<(), SupervisorError> {
         let record_before = if expected.is_none() {
             worker_registry::load_strict(session_id).map_err(|error| {
@@ -722,7 +736,10 @@ impl<S: BroadcastSink> Supervisor<S> {
                 delete_adapter_state,
                 expected,
                 None,
-                cancel_pending,
+                StopPolicy {
+                    cancel_pending,
+                    terminal,
+                },
             )
             .await;
         // The existing synchronous teardown grace precedes the settlement wait.
@@ -798,7 +815,10 @@ impl<S: BroadcastSink> Supervisor<S> {
             delete_adapter_state,
             expected,
             observed,
-            true,
+            StopPolicy {
+                cancel_pending: true,
+                terminal: StopTerminal::Publish,
+            },
         )
         .await
     }
@@ -810,8 +830,12 @@ impl<S: BroadcastSink> Supervisor<S> {
         delete_adapter_state: bool,
         expected: Option<&RetirementTarget>,
         observed: Option<(&Lease, u64)>,
-        cancel_pending: bool,
+        policy: StopPolicy,
     ) -> Result<(), SupervisorError> {
+        let StopPolicy {
+            cancel_pending,
+            terminal,
+        } = policy;
         // Close the request lane before inspecting lifecycle state. Pending
         // spawns must observe the stop while they still wait on submission or
         // instance guards; admitted launches are cancelled by their Lease.
@@ -819,11 +843,12 @@ impl<S: BroadcastSink> Supervisor<S> {
             None
         } else if cancel_pending {
             Some(
-                self.begin_stop_request(
+                self.begin_stop_request_with(
                     session_id,
                     stop_reason,
                     expected.and_then(|target| target.lease.as_ref()),
                     expected.is_some(),
+                    terminal,
                 )
                 .await,
             )
@@ -860,7 +885,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                     }
                 }
             }
-            lifecycle.begin_stop(session_id, stop_reason, delete_adapter_state)
+            lifecycle.begin_stop_with(session_id, stop_reason, delete_adapter_state, terminal)
         };
         match decision {
             StopDecision::TearDown { lease, identity } => {
@@ -952,7 +977,12 @@ impl<S: BroadcastSink> Supervisor<S> {
                             }
                         }
                         // Adopt first, then record the same stop reason/deletion debt.
-                        let _ = table.begin_stop(session_id, stop_reason, delete_adapter_state);
+                        let _ = table.begin_stop_with(
+                            session_id,
+                            stop_reason,
+                            delete_adapter_state,
+                            terminal,
+                        );
                     }
                     lease
                 };

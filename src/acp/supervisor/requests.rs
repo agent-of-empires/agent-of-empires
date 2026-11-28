@@ -10,7 +10,8 @@ use super::{
     lock_recover, BroadcastSink, Supervisor, SupervisorError, WorkerKind, WORKER_READY_TIMEOUT,
 };
 use crate::acp::acp_client::{
-    AcpClient, AcpError, CancelClaim, CancelOutcome, ResetSessionOutcome, StopClaim,
+    AcpClient, AcpError, CancelClaim, CancelOutcome, CarriedPrompts, PromptInput,
+    ResetSessionOutcome, StopClaim,
 };
 use crate::acp::approvals::{ApprovalDecision, Nonce};
 use crate::acp::elicitations::ElicitationResolution;
@@ -218,9 +219,45 @@ impl<S: BroadcastSink> Supervisor<S> {
         }
     }
 
+    /// The worker's prompts accepted before its session was assigned. Call
+    /// with the submission barrier held, so none is accepted after.
+    pub(crate) async fn take_unassigned_prompts(&self, session_id: &str) -> Vec<PromptInput> {
+        match self.client_for_session(session_id).await {
+            Ok(client) => client.take_unassigned_prompts(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Prompts a restart is still handing to its replacement worker, from
+    /// either side of the replacement's admission, are dropped.
+    fn drop_carried_prompts(&self, session_id: &str) {
+        if let Some((.., carried)) = lock_recover(&self.restart_requests).get(session_id) {
+            carried.clear();
+        }
+        if let Some(carried) = lock_recover(&self.lifecycle)
+            .current_lease(session_id)
+            .and_then(|lease| lease.carried_prompts())
+        {
+            carried.clear();
+        }
+    }
+
+    /// Ends the turns of carried prompts that never reached a worker.
+    pub(crate) fn abandon_carried_prompts(&self, session_id: &str, carried: &CarriedPrompts) {
+        if carried.clear() {
+            self.publish_next(
+                session_id,
+                &Event::Stopped {
+                    reason: "user_stopped".into(),
+                },
+            );
+        }
+    }
+
     /// User-initiated "Force stop".
     pub async fn force_end_turn(&self, session_id: &str) {
         debug!(target: "acp.supervisor", session = %session_id, "force stop requested");
+        self.drop_carried_prompts(session_id);
         let delivered = match self.client_for_session(session_id).await {
             Ok(client) => client.force_cancel().await.map_err(SupervisorError::Acp),
             Err(error) => Err(error),

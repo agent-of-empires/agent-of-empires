@@ -252,6 +252,30 @@ impl<S: BroadcastSink> Supervisor<S> {
         prompts
     }
 
+    /// A fake worker whose session is not assigned yet, as in a fresh start.
+    pub(crate) async fn test_insert_unassigned_worker(&self, session_id: &str) {
+        let (client, _tx, _cmds) =
+            AcpClient::fake_for_test_cmd_recording(AcpSessionId(format!("acp-{session_id}")));
+        self.test_install_handle(
+            session_id,
+            client.unassigned_for_test(),
+            WorkerKind::Stdio,
+            None,
+        )
+        .await;
+    }
+
+    pub(crate) fn test_current_lease(&self, session_id: &str) -> Option<Lease> {
+        lock_recover(&self.lifecycle).current_lease(session_id)
+    }
+
+    pub(crate) async fn test_mark_worker_assigned(&self, session_id: &str) {
+        self.client_for_session(session_id)
+            .await
+            .expect("worker installed")
+            .mark_assigned_for_test();
+    }
+
     /// The event a fresh worker publishes once attached; it clears a startup error.
     pub(crate) fn test_publish_worker_attached(&self, session_id: &str) {
         self.publish_next(
