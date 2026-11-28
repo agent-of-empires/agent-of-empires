@@ -124,7 +124,12 @@ export function activityToThreadMessages(
       pushUser(
         row,
         parts.length > 0 ? parts : [{ type: "text", text: "" }],
-        withCustom("originPlugin", row.originPlugin),
+        {
+          metadata:
+            row.originPlugin || row.originSession
+              ? { custom: { originPlugin: row.originPlugin, originSession: row.originSession } }
+              : undefined,
+        },
       );
       continue;
     }
