@@ -1212,7 +1212,9 @@ async fn handle_live_ws_inner(
             if rearmed_vt && !capture_settings.is_owner.load(Ordering::Relaxed) {
                 capture_vt = None;
                 vt_rx = None;
-                *capture_slot.lock().unwrap() = None;
+                // Drop outside the guard so channel teardown does not run under the mutex.
+                let released = capture_slot.lock().unwrap().take();
+                drop(released);
                 rearmed_vt = false;
             }
             // A take-over freed the pipe another process held when this socket
