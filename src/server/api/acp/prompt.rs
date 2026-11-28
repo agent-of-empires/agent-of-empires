@@ -895,16 +895,19 @@ pub async fn acp_cancel(
         },
         None => None,
     };
-    let cancelled = tokio::time::timeout(
-        CANCEL_REPLY_TIMEOUT,
-        state.acp_supervisor.cancel_prompt(&id, expect),
-    )
-    .await
-    .unwrap_or_else(|_| {
-        Err(SupervisorError::Acp(AcpError::Transport(
-            "cancel reply timed out".into(),
-        )))
-    });
+    let cancel = state.acp_supervisor.cancel_prompt(&id, expect);
+    // Only a named cancel waits for the connection's reply.
+    let cancelled = if expect.is_some() {
+        tokio::time::timeout(CANCEL_REPLY_TIMEOUT, cancel)
+            .await
+            .unwrap_or_else(|_| {
+                Err(SupervisorError::Acp(AcpError::Transport(
+                    "cancel reply timed out".into(),
+                )))
+            })
+    } else {
+        cancel.await
+    };
     match cancelled {
         Ok(CancelOutcome::Stale) => stale_target_response(&state, &id).await,
         Ok(outcome) => {
