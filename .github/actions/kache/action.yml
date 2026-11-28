@@ -6,7 +6,9 @@ description: >
   GitHub-hosted runners read from outside AWS and pay S3 egress, so they
   build without one, as do fork PRs and every job while the
   RUNS_ON_DISABLED killswitch is on. A calling self-hosted job needs
-  `id-token: write`.
+  `id-token: write`. Merge-queue jobs are read-only: kache v2.0.0 applies
+  the PR prefix only to `pull_request`, so `merge_group` runs cannot upload
+  or restore `artifacts-pr/` (#5257).
 
 inputs:
   manifest-key:
