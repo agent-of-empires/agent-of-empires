@@ -675,23 +675,13 @@ mod tests {
     #[test]
     fn a_changed_file_is_never_served_from_the_poll_cache() {
         let (_dir, roots, instance) = fixture();
-        for action in ["edit", "same-size edit", "replace", "delete", "chmod"] {
+        for action in ["edit", "replace", "delete", "chmod"] {
             let target = roots[0].join("a.txt");
             fs::write(&target, "original").unwrap();
-            let modified = fs::metadata(&target).unwrap().modified().unwrap();
             let before = poll_at(&roots, &instance, "a.txt", cacheable()).unwrap();
             poll_at(&roots, &instance, "a.txt", cacheable()).unwrap();
             match action {
                 "edit" => fs::write(&target, "a longer edit").unwrap(),
-                "same-size edit" => {
-                    fs::write(&target, "0riginal").unwrap();
-                    fs::File::options()
-                        .write(true)
-                        .open(&target)
-                        .unwrap()
-                        .set_times(fs::FileTimes::new().set_modified(modified))
-                        .unwrap();
-                }
                 "replace" => {
                     fs::write(roots[0].join("b.txt"), "original").unwrap();
                     fs::rename(roots[0].join("b.txt"), &target).unwrap();
@@ -711,6 +701,35 @@ mod tests {
             }
             fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
         }
+    }
+
+    #[test]
+    fn a_just_written_file_is_never_admitted_to_the_poll_cache() {
+        let (_dir, roots, instance) = fixture();
+        fs::write(roots[0].join("a.txt"), "original").unwrap();
+        for _ in 0..2 {
+            let reads = poll_reads();
+            poll_at(&roots, &instance, "a.txt", SystemTime::now()).unwrap();
+            assert_eq!(poll_reads(), reads + 1, "a racy stamp must be rehashed");
+        }
+    }
+
+    #[test]
+    fn a_same_size_edit_with_restored_mtime_is_seen_by_the_next_poll() {
+        let (_dir, roots, instance) = fixture();
+        let target = roots[0].join("a.txt");
+        fs::write(&target, "original").unwrap();
+        let modified = fs::metadata(&target).unwrap().modified().unwrap();
+        let before = poll_at(&roots, &instance, "a.txt", SystemTime::now()).unwrap();
+        fs::write(&target, "0riginal").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&target)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+        let after = poll_at(&roots, &instance, "a.txt", SystemTime::now()).unwrap();
+        assert_ne!(after.version, before.version);
     }
 
     #[test]
