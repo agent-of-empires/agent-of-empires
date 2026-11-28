@@ -644,6 +644,9 @@ fn snooze_minutes(flag: Option<u32>, configured: u32) -> Result<u32> {
 }
 
 async fn snooze_session(profile: &str, args: SnoozeArgs) -> Result<()> {
+    if let Some(minutes) = args.minutes {
+        snooze_minutes(Some(minutes), 0)?;
+    }
     let (daemon, info, row) =
         daemon_row(Some(profile), pick_by_identifier(&args.identifier)).await?;
     let config = crate::session::config::profile_config::resolve_config(&row.profile)?;
