@@ -36,7 +36,7 @@ import {
 import type { NavigateOptions, To } from "react-router-dom";
 import { Navigate, useLocation, useMatch, useNavigate, useSearchParams } from "react-router-dom";
 import { IDLE_DECAY_WINDOW_MS } from "./lib/session";
-import { diffSelectionStale } from "./lib/diffSelection";
+import { diffSelectionStale, selectedFileRevision } from "./lib/diffSelection";
 import { lazyView, withOpener } from "./lib/lazyView";
 import { CloseOnEscape } from "./components/diff/comments/CloseOnEscape";
 import { useSessions } from "./hooks/useSessions";
@@ -1053,6 +1053,10 @@ function AppContent({
     refresh: refreshDiffFiles,
     scope: diffScope,
   } = useDiffFiles(activeSessionId, diffPanelActive, requestedDiffScope);
+  const openFileRevision = useMemo(
+    () => selectedFileRevision(revision, selectedFile, diffFiles),
+    [revision, selectedFile, diffFiles],
+  );
   const diffScopeState = useMemo<DiffScopeState>(
     () => ({ scope: diffScope, onChange: pickDiffScope }),
     [diffScope, pickDiffScope],
@@ -2609,7 +2613,7 @@ function AppContent({
                         filePath={selectedFilePath}
                         repoName={selectedRepoName}
                         targetLine={selectedFileLine}
-                        revision={revision}
+                        revision={openFileRevision}
                         onClose={handleCloseFile}
                         commentsEnabled={commentsEnabled}
                         commentsStore={diffComments}
@@ -2887,7 +2891,7 @@ function AppContent({
           selectedFileExternal={selectedFileExternal}
           selectedRepoName={selectedRepoName}
           selectedFileLine={selectedFileLine}
-          revision={revision}
+          revision={openFileRevision}
           diffFiles={diffFiles}
           perRepoBases={perRepoBases}
           warning={warning}

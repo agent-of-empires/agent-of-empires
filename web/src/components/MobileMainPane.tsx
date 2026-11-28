@@ -68,7 +68,7 @@ interface Props {
   selectedFileExternal?: boolean;
   selectedRepoName: string | undefined;
   selectedFileLine: number | undefined;
-  revision: number;
+  revision: number | string;
   diffFiles: RichDiffFile[];
   perRepoBases: RepoBase[];
   warning: string | null;

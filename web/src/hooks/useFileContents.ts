@@ -29,7 +29,7 @@ function cacheKeyFor(
   sessionId: string,
   filePath: string,
   repoName: string | undefined,
-  revision: number | undefined,
+  revision: number | string | undefined,
   scope: DiffScope,
 ): string {
   return JSON.stringify([sessionId, filePath, repoName ?? null, revision ?? 0, scope]);
@@ -68,7 +68,7 @@ export function useFileContents(
   sessionId: string | null,
   filePath: string | null,
   repoName: string | undefined,
-  externalRevision?: number,
+  externalRevision?: number | string,
   scope: DiffScope = "branch",
 ): UseFileContentsResult {
   const key = sessionId && filePath ? cacheKeyFor(sessionId, filePath, repoName, externalRevision, scope) : null;

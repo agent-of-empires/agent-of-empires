@@ -29,7 +29,8 @@ export function useDiffFiles(
   const [warning, setWarning] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [revision, setRevision] = useState(0);
-  const lastFingerprintRef = useRef("");
+  const lastFilesFingerprintRef = useRef("");
+  const lastMetaFingerprintRef = useRef("");
   const requestIdRef = useRef(0);
   const pendingRef = useRef(0);
   const currentSessionIdRef = useRef(sessionId);
@@ -51,20 +52,23 @@ export function useDiffFiles(
     }
     if (reqId !== requestIdRef.current || capturedSessionId !== currentSessionIdRef.current) return;
     if (resp) {
-      // Include bases and warning: a base change can leave the file list identical (#3329).
-      const fingerprint = JSON.stringify({
-        files: resp.files,
+      // Bases and warning can change with an identical file list (#3329). Only they bump
+      // `revision`: a list-only change is tracked per file by the consumer.
+      const filesFingerprint = JSON.stringify(resp.files);
+      const metaFingerprint = JSON.stringify({
         per_repo_bases: resp.per_repo_bases,
         warning: resp.warning ?? null,
         scope: shown,
       });
-      if (fingerprint !== lastFingerprintRef.current) {
-        lastFingerprintRef.current = fingerprint;
+      if (filesFingerprint !== lastFilesFingerprintRef.current || metaFingerprint !== lastMetaFingerprintRef.current) {
+        const metaChanged = metaFingerprint !== lastMetaFingerprintRef.current;
+        lastFilesFingerprintRef.current = filesFingerprint;
+        lastMetaFingerprintRef.current = metaFingerprint;
         setScope(shown);
         setFiles(resp.files);
         setPerRepoBases(resp.per_repo_bases);
         setWarning(resp.warning ?? null);
-        setRevision((r) => r + 1);
+        if (metaChanged) setRevision((r) => r + 1);
       }
       if (enabledRef.current && diffPanelSeenForRef.current !== capturedSessionId) {
         diffPanelSeenForRef.current = capturedSessionId;
@@ -92,7 +96,8 @@ export function useDiffFiles(
   useLayoutEffect(() => {
     currentSessionIdRef.current = sessionId;
     requestIdRef.current += 1;
-    lastFingerprintRef.current = "";
+    lastFilesFingerprintRef.current = "";
+    lastMetaFingerprintRef.current = "";
   }, [sessionId]);
 
   useEffect(() => {

@@ -32,7 +32,7 @@ interface Props {
   /** 1-based new-side line to scroll to and highlight, from a transcript `path:line` link. */
   targetLine?: number;
   /** Triggers a re-fetch when the file list changes. */
-  revision?: number;
+  revision?: number | string;
   onClose?: () => void;
   /** Enables line selection comments; requires `commentsStore`. */
   commentsEnabled?: boolean;

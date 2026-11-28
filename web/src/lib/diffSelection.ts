@@ -11,3 +11,18 @@ export function diffSelectionStale(
     (f) => f.path === selectedFile.path && (f.repo_name ?? undefined) === (selectedFile.repoName ?? undefined),
   );
 }
+
+/** Re-fetch key for the open file: the list revision plus that file's own entry, so another file's change does not refetch it. */
+export function selectedFileRevision(
+  revision: number,
+  selectedFile: { path: string; repoName?: string } | null,
+  diffFiles: RichDiffFile[],
+): number | string {
+  const entry =
+    selectedFile &&
+    diffFiles.find(
+      (f) => f.path === selectedFile.path && (f.repo_name ?? undefined) === (selectedFile.repoName ?? undefined),
+    );
+  if (!entry) return revision;
+  return `${revision}:${entry.status}:${entry.additions}:${entry.deletions}:${entry.content_token ?? ""}`;
+}
