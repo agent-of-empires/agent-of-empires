@@ -1913,6 +1913,7 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
     #[test]
     #[serial_test::serial]
     fn an_ended_pane_whose_restart_is_refused_names_the_remedy() {
+        let (_base, _path, _tmp) = crate::hooks::test_support::BaseGuard::ready();
         let refused = |inst: &Instance, ended: &str| {
             format!(
                 "{ended} Terminal view can't start this Session again: {}",
