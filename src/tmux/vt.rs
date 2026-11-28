@@ -2775,8 +2775,8 @@ impl VtChannel {
         );
         let input = tmux_supports_pipe_pane_input(deadline);
         let flags = if input { "-IO" } else { "-O" };
-        let armed =
-            session.arm_vt_pipe_if_owner_with_deadline(&owner, &target, flags, &pipe_cmd, deadline);
+        let armed = session
+            .arm_vt_pipe_if_owner_with_deadline(&owner, &target, flags, &pipe_cmd, false, deadline);
         if !armed {
             tracing::warn!(%target, "vt: tmux pipe-pane failed; falling back to capture");
             stop_and_wake_reader(&stop, &sock_path);
@@ -3493,7 +3493,9 @@ impl Drop for VtChannel {
 
 /// A raw `pipe-pane` reader used when a shell preview renders through
 /// `capture-pane`. It observes OSC 52 writes without constructing a terminal
-/// grid, so prompt redraws cannot affect the displayed frame.
+/// grid, so prompt redraws cannot affect the displayed frame. It is also the
+/// output-wake source for snapshot surfaces: [`Self::subscribe_output`] fires
+/// when the pane writes and once more when the observer dies.
 pub(crate) struct Osc52Channel {
     name: String,
     /// Fencing token for this exact pipe generation.
@@ -3505,6 +3507,8 @@ pub(crate) struct Osc52Channel {
     /// another, and a newly promoted size owner cannot replay an old copy.
     clipboard_seq: Arc<AtomicU64>,
     alive: Arc<AtomicBool>,
+    /// Generation bumped per pane write and when the reader exits.
+    output: Arc<tokio::sync::watch::Sender<u64>>,
     stop: Arc<AtomicBool>,
     reader: Mutex<Option<std::thread::JoinHandle<()>>>,
     sock_dir: PathBuf,
@@ -3599,13 +3603,15 @@ impl Osc52Channel {
         let stop = Arc::new(AtomicBool::new(false));
         let clipboard = Arc::new(Mutex::new(None));
         let clipboard_seq = Arc::new(AtomicU64::new(0));
+        let output = Arc::new(tokio::sync::watch::channel(0u64).0);
         let reader = {
             let alive = alive.clone();
             let stop = stop.clone();
             let clipboard = clipboard.clone();
             let clipboard_seq = clipboard_seq.clone();
+            let output = output.clone();
             std::thread::spawn(move || {
-                run_osc52_reader(listener, stop, alive, clipboard, clipboard_seq)
+                run_osc52_reader(listener, stop, alive, clipboard, clipboard_seq, output)
             })
         };
         let pipe_cmd = format!(
@@ -3613,8 +3619,8 @@ impl Osc52Channel {
             sh_quote(&exe.to_string_lossy()),
             sh_quote(&sock_path.to_string_lossy())
         );
-        let armed =
-            session.arm_vt_pipe_if_owner_with_deadline(&owner, &target, "-O", &pipe_cmd, deadline);
+        let armed = session
+            .arm_vt_pipe_if_owner_with_deadline(&owner, &target, "-O", &pipe_cmd, true, deadline);
         if !armed {
             stop.store(true, Ordering::Relaxed);
             session.release_vt_pipe_owner_with_deadline(&owner, &target, deadline);
@@ -3642,6 +3648,7 @@ impl Osc52Channel {
             clipboard,
             clipboard_seq,
             alive,
+            output,
             stop,
             reader: Mutex::new(Some(reader)),
             sock_dir,
@@ -3652,6 +3659,12 @@ impl Osc52Channel {
 
     pub(crate) fn is_alive(&self) -> bool {
         self.alive.load(Ordering::Relaxed)
+    }
+
+    /// A per-viewer receiver that changes on every pane write and when the
+    /// observer dies (then [`Self::is_alive`] is false).
+    pub(crate) fn subscribe_output(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.output.subscribe()
     }
 
     /// Start a new consumer at the current event sequence. This intentionally
@@ -3727,6 +3740,7 @@ fn run_osc52_reader(
     alive: Arc<AtomicBool>,
     clipboard: Arc<Mutex<Option<String>>>,
     clipboard_seq: Arc<AtomicU64>,
+    output: Arc<tokio::sync::watch::Sender<u64>>,
 ) {
     let Ok((mut conn, _)) = listener.accept() else {
         return;
@@ -3745,6 +3759,7 @@ fn run_osc52_reader(
                         clipboard_seq.fetch_add(1, Ordering::Release);
                     }
                 }
+                output.send_modify(|generation| *generation += 1);
             }
             Err(ref e)
                 if e.kind() == std::io::ErrorKind::WouldBlock
@@ -3753,6 +3768,7 @@ fn run_osc52_reader(
         }
     }
     alive.store(false, Ordering::Relaxed);
+    output.send_modify(|generation| *generation += 1);
 }
 
 impl Drop for Osc52Channel {
@@ -6510,7 +6526,7 @@ mod tests {
         assert!(rows[3].contains(&link("/path/that-wraps")), "{content}");
 
         let capture = crate::tmux::Session::from_name(guard.name())
-            .capture_window_with_wraps(8)
+            .capture_window_with_wraps_cached(8, &mut None)
             .expect("capture");
         assert_eq!(capture.wrapped, vec![0], "{}", capture.content);
     }
@@ -6582,7 +6598,9 @@ mod tests {
         );
 
         let session = crate::tmux::Session::from_name(guard.name());
-        let capture = session.capture_window_with_wraps(6).expect("capture");
+        let capture = session
+            .capture_window_with_wraps_cached(6, &mut None)
+            .expect("capture");
         assert_eq!(capture.wrapped, vec![0, 1, 2], "{}", capture.content);
         // The TUI's capture fallback, with no VT channel armed.
         let (single, _) = session.capture_pane_with_cursor(6).expect("capture");
@@ -6694,13 +6712,15 @@ mod tests {
         let alive = Arc::new(AtomicBool::new(false));
         let clipboard = Arc::new(Mutex::new(None));
         let clipboard_seq = Arc::new(AtomicU64::new(0));
+        let output = Arc::new(tokio::sync::watch::channel(0u64).0);
         let reader = {
             let stop = stop.clone();
             let alive = alive.clone();
             let clipboard = clipboard.clone();
             let clipboard_seq = clipboard_seq.clone();
+            let output = output.clone();
             std::thread::spawn(move || {
-                run_osc52_reader(listener, stop, alive, clipboard, clipboard_seq)
+                run_osc52_reader(listener, stop, alive, clipboard, clipboard_seq, output)
             })
         };
         let mut conn = UnixStream::connect(&sock).expect("connect");
@@ -6746,6 +6766,50 @@ mod tests {
 
         stop.store(true, Ordering::Relaxed);
         drop(conn);
+        let _ = reader.join();
+    }
+
+    #[test]
+    fn osc52_observer_signals_output_and_death() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock = dir.path().join("s.sock");
+        let listener = UnixListener::bind(&sock).expect("bind");
+        let alive = Arc::new(AtomicBool::new(false));
+        let output = Arc::new(tokio::sync::watch::channel(0u64).0);
+        let mut rx = output.subscribe();
+        let reader = {
+            let alive = alive.clone();
+            let output = output.clone();
+            std::thread::spawn(move || {
+                run_osc52_reader(
+                    listener,
+                    Arc::new(AtomicBool::new(false)),
+                    alive,
+                    Arc::new(Mutex::new(None)),
+                    Arc::new(AtomicU64::new(0)),
+                    output,
+                )
+            })
+        };
+        let mut conn = UnixStream::connect(&sock).expect("connect");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut wait_for_change = |what: &str| {
+            while !rx.has_changed().unwrap() {
+                assert!(Instant::now() < deadline, "{what}");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            rx.borrow_and_update();
+        };
+
+        conn.write_all(b"prompt$ ").expect("write pane output");
+        wait_for_change("output never signalled");
+        assert!(alive.load(Ordering::Relaxed));
+
+        drop(conn);
+        wait_for_change("death never signalled");
+        assert!(!alive.load(Ordering::Relaxed));
         let _ = reader.join();
     }
 

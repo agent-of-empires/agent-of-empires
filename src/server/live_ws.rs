@@ -1138,10 +1138,15 @@ async fn handle_live_ws_inner(
     let vt_slot = Arc::new(std::sync::Mutex::new(vt.clone()));
     #[cfg(not(unix))]
     let _ = transport;
-    // Snapshot surfaces keep OSC 52 through a raw observer that builds no grid.
+    // Snapshot surfaces arm a raw observer that builds no grid. It carries OSC 52
+    // and wakes the capture loop on pane output, so an idle pane is not polled.
     #[cfg(unix)]
-    let osc52 = if clipboard_forward && vt.is_none() {
-        crate::tmux::vt::Osc52Channel::acquire(&tmux_name)
+    let osc52 = if (transport == LiveTransport::Snapshot || clipboard_forward) && vt.is_none() {
+        let name = tmux_name.clone();
+        tokio::task::spawn_blocking(move || crate::tmux::vt::Osc52Channel::acquire(&name))
+            .await
+            .ok()
+            .flatten()
     } else {
         None
     };
@@ -1187,6 +1192,16 @@ async fn handle_live_ws_inner(
         let mut rearmed_vt = false;
         #[cfg(unix)]
         let mut last_grid_rearm = Instant::now() - GRID_REARM_RETRY;
+        // Output of the snapshot observer; `None` polls. While it is live, a cycle
+        // that is not `dirty` skips the capture and only runs maintenance.
+        #[cfg(unix)]
+        let mut output_rx = capture_osc52.as_ref().map(|ch| ch.subscribe_output());
+        #[cfg(unix)]
+        let mut dirty = true;
+        #[cfg(unix)]
+        let mut wake = Wake::Timeout;
+        // Pane 0 of the snapshot path, re-resolved after a failed capture.
+        let mut pane0: Option<String> = None;
         // Pane count of the window, re-probed at most once per PANE_COUNT_PROBE_INTERVAL
         // while the grid path is in use.
         #[cfg(unix)]
@@ -1315,6 +1330,32 @@ async fn handle_live_ws_inner(
                 last_grid_resync = Instant::now();
             }
 
+            // An external layout change with no pane output is noticed at the next redraw.
+            #[cfg(unix)]
+            if capture_osc52.as_ref().is_some_and(|ch| !ch.is_alive()) {
+                output_rx = None;
+            }
+            #[cfg(unix)]
+            let idle_frame = {
+                dirty |= last_published.is_none()
+                    || dead_probes > 0
+                    || capture_settings.force_full.load(Ordering::Relaxed)
+                    || capture_settings
+                        .resize_settle_until_ms
+                        .load(Ordering::Relaxed)
+                        != 0;
+                let due = capture_due(output_rx.is_some(), dirty, wake);
+                wake = Wake::Timeout;
+                if due {
+                    if let Some(rx) = output_rx.as_mut() {
+                        rx.borrow_and_update();
+                    }
+                    None
+                } else {
+                    last_published.clone()
+                }
+            };
+
             let sample_started = std::time::Instant::now();
             let lines = capture_settings.window_lines.load(Ordering::Relaxed);
 
@@ -1337,8 +1378,12 @@ async fn handle_live_ws_inner(
                         tokio::task::spawn_blocking(move || window_pane_count(&name)).await;
                     pane_count = (probed.ok().flatten().or(pane_count.0), Instant::now());
                 }
-                outcome = match live_grid {
-                    Some(ch) if grid_transport_eligible(pane_count.0, lines) => {
+                let captured = idle_frame.is_none();
+                outcome = match (idle_frame, live_grid) {
+                    (Some((content, cursor, wrapped)), _) => {
+                        CaptureOutcome::Frame(content, cursor, wrapped)
+                    }
+                    (None, Some(ch)) if grid_transport_eligible(pane_count.0, lines) => {
                         grid_frame = true;
                         match tokio::task::spawn_blocking(move || {
                             let deadline = crate::tmux::TmuxCommandDeadline::new();
@@ -1353,14 +1398,19 @@ async fn handle_live_ws_inner(
                             Err(_) => break,
                         }
                     }
-                    _ => {
+                    (None, _) => {
                         let name = capture_tmux.clone();
-                        match tokio::task::spawn_blocking(move || {
-                            crate::tmux::Session::from_name(&name).capture_window_with_wraps(lines)
+                        let mut cached = pane0.take();
+                        let joined = tokio::task::spawn_blocking(move || {
+                            let result = crate::tmux::Session::from_name(&name)
+                                .capture_window_with_wraps_cached(lines, &mut cached);
+                            (result, cached)
                         })
-                        .await
-                        {
-                            Ok(Ok(capture))
+                        .await;
+                        let Ok((result, cached)) = joined else { break };
+                        pane0 = cached;
+                        match result {
+                            Ok(capture)
                                 if !capture.content.is_empty()
                                     || capture
                                         .cursor
@@ -1373,17 +1423,24 @@ async fn handle_live_ws_inner(
                                     capture.wrapped,
                                 )
                             }
-                            Ok(Ok(_)) => CaptureOutcome::Dead,
-                            _ => break,
+                            Ok(_) => CaptureOutcome::Dead,
+                            Err(_) => break,
                         }
                     }
                 };
+                // Output that raced the capture needs another one.
+                if captured {
+                    dirty = output_rx
+                        .as_ref()
+                        .is_some_and(|rx| rx.has_changed().unwrap_or(true));
+                }
             }
             #[cfg(not(unix))]
             {
                 let name = capture_tmux.clone();
                 outcome = match tokio::task::spawn_blocking(move || {
-                    crate::tmux::Session::from_name(&name).capture_window_with_wraps(lines)
+                    crate::tmux::Session::from_name(&name)
+                        .capture_window_with_wraps_cached(lines, &mut None)
                 })
                 .await
                 {
@@ -1498,6 +1555,10 @@ async fn handle_live_ws_inner(
                             // This resize moves the pane like any other the
                             // owner drives, so it owes the same settle window.
                             capture_settings.record_owner_resize(claimed);
+                            #[cfg(unix)]
+                            {
+                                dirty = true;
+                            }
                             if claimed {
                                 capture_settings.is_owner.store(true, Ordering::Relaxed);
                                 #[cfg(unix)]
@@ -1585,6 +1646,10 @@ async fn handle_live_ws_inner(
                                 .await
                                 .unwrap_or(false);
                                 capture_settings.record_owner_resize(still_owner);
+                                #[cfg(unix)]
+                                {
+                                    dirty = true;
+                                }
                                 if !still_owner {
                                     capture_settings.is_owner.store(false, Ordering::Relaxed);
                                     send_size_owner(
@@ -1802,18 +1867,35 @@ async fn handle_live_ws_inner(
                 }
             }
 
+            #[cfg(unix)]
+            {
+                let idle_rx = output_rx.as_mut().filter(|_| !dirty);
+                wake = tokio::select! {
+                    biased;
+                    _ = capture_cancelled.cancelled() => break,
+                    w = async {
+                        match idle_rx {
+                            Some(rx) => wait_for_activity(&capture_nudge, rx, sample_started).await,
+                            None => {
+                                wait_for_next(
+                                    &capture_settings,
+                                    &capture_nudge,
+                                    vt_rx.as_mut(),
+                                    sample_started,
+                                    grid_frame,
+                                )
+                                .await;
+                                Wake::Timeout
+                            }
+                        }
+                    } => w,
+                };
+            }
+            #[cfg(not(unix))]
             tokio::select! {
                 biased;
                 _ = capture_cancelled.cancelled() => break,
-                _ = wait_for_next(
-                    &capture_settings,
-                    &capture_nudge,
-                    #[cfg(unix)]
-                    vt_rx.as_mut(),
-                    sample_started,
-                    #[cfg(unix)]
-                    grid_frame,
-                ) => {}
+                _ = wait_for_next(&capture_settings, &capture_nudge, sample_started) => {}
             }
         }
         debug!(
@@ -2171,6 +2253,42 @@ fn window_pane_count(tmux_name: &str) -> Option<u16> {
     String::from_utf8_lossy(&out.stdout).trim().parse().ok()
 }
 
+/// Why an idle wait ended.
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Wake {
+    Timeout,
+    Nudge,
+    Output,
+}
+
+/// Whether a cycle must capture. A cycle woken only by the maintenance
+/// ceiling on an observed pane skips it.
+#[cfg(unix)]
+fn capture_due(observed: bool, dirty: bool, wake: Wake) -> bool {
+    !observed || dirty || wake != Wake::Timeout
+}
+
+/// Idle wait for an observed pane: no capture is due, so wake on pane output,
+/// an input nudge, or the maintenance ceiling.
+#[cfg(unix)]
+async fn wait_for_activity(
+    nudge: &tokio::sync::Notify,
+    output: &mut tokio::sync::watch::Receiver<u64>,
+    sample_started: Instant,
+) -> Wake {
+    let since = sample_started.elapsed();
+    let floor = Duration::from_millis(FRAME_MIN_INTERVAL_MS);
+    if since < floor {
+        tokio::time::sleep(floor - since).await;
+    }
+    tokio::select! {
+        _ = tokio::time::sleep(SIZE_OWNER_HEARTBEAT) => Wake::Timeout,
+        _ = nudge.notified() => Wake::Nudge,
+        _ = output.changed() => Wake::Output,
+    }
+}
+
 /// Sleep until the next reason to sample: the cadence ceiling (death
 /// detection, size-owner heartbeat), an input nudge, or, when a grid drives a
 /// screen-sized window, the grid's own change signal. A wide window means a
@@ -2295,6 +2413,25 @@ fn frame_json(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn capture_is_skipped_only_for_an_idle_observed_pane() {
+        let cases = [
+            (false, false, Wake::Timeout, true),
+            (true, false, Wake::Timeout, false),
+            (true, true, Wake::Timeout, true),
+            (true, false, Wake::Nudge, true),
+            (true, false, Wake::Output, true),
+        ];
+        for (observed, dirty, wake, due) in cases {
+            assert_eq!(
+                capture_due(observed, dirty, wake),
+                due,
+                "{observed} {dirty} {wake:?}"
+            );
+        }
+    }
 
     #[test]
     fn paste_message_parses_and_sanitizes_its_payload() {
