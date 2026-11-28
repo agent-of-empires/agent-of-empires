@@ -16,10 +16,25 @@ async function userScroll(viewport: Locator, top: number) {
   }, top);
 }
 
-async function waitForInitialPin(viewport: Locator) {
-  await expect
-    .poll(() => viewport.evaluate((el) => el.scrollTop > 0 && el.scrollHeight - el.clientHeight - el.scrollTop <= 1))
-    .toBe(true);
+// Pinned with layout unchanged for 3 frames, so no late re-pin can undo the scroll that follows.
+async function waitForInitialPin(viewport: Locator, lastLine: string) {
+  await viewport.evaluate(
+    (el, last) =>
+      new Promise<void>((resolve) => {
+        let stableFrames = 0;
+        let prev = "";
+        const tick = () => {
+          const pinned = el.scrollTop > 0 && el.scrollHeight - el.clientHeight - el.scrollTop <= 1;
+          const key = `${el.scrollTop}:${el.scrollHeight}`;
+          stableFrames = pinned && key === prev && el.textContent?.includes(last) ? stableFrames + 1 : 0;
+          prev = key;
+          if (stableFrames >= 3) resolve();
+          else requestAnimationFrame(tick);
+        };
+        requestAnimationFrame(tick);
+      }),
+    lastLine,
+  );
 }
 
 // On a coarse pointer a jump-to-latest button appears while scrolled up.
@@ -41,7 +56,7 @@ test.describe("mobile jump-to-bottom", () => {
     await expect(button).toBeHidden();
 
     const readingTop = 240;
-    await waitForInitialPin(viewport);
+    await waitForInitialPin(viewport, "transcript line 119");
     await userScroll(viewport, readingTop);
     await expect(button).toBeVisible();
     await expect.poll(() => viewport.evaluate((el) => el.scrollTop)).toBe(readingTop);
@@ -73,7 +88,7 @@ test.describe("mobile jump-to-bottom", () => {
     const viewport = page.getByTestId("acp-viewport");
     const button = page.getByTestId("acp-jump-to-bottom");
     const distanceToBottom = () => viewport.evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop);
-    await waitForInitialPin(viewport);
+    await waitForInitialPin(viewport, "History 119.");
     await userScroll(viewport, 0);
     await expect(button).toBeVisible();
     await observeFor(page, 300, async () => {
