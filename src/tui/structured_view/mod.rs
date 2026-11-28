@@ -1325,24 +1325,23 @@ fn auto_present_elicitation(state: &mut StructuredViewState, toast_deadline: &mu
 }
 
 fn start_elicitation_answer(state: &mut StructuredViewState, toast_deadline: &mut Option<Instant>) {
-    use crate::acp::elicitations::ElicitationFieldKind;
+    use crate::acp::elicitations::{ElicitationFieldKind, ElicitationKind};
 
     let Some(pending) = state.transcript.pending_elicitations.first().cloned() else {
         return;
     };
+    let questions = match &pending.kind {
+        ElicitationKind::Form { questions } => questions,
+        ElicitationKind::Url { url, .. } => {
+            state.choice = Some(url_picker(pending.nonce.clone(), &pending.message, url));
+            return;
+        }
+    };
     let is_select = |q: &crate::acp::elicitations::ElicitationQuestion| {
         matches!(q.kind, ElicitationFieldKind::SingleSelect) && !q.options.is_empty()
     };
-    let mut selects: Vec<_> = pending
-        .questions
-        .iter()
-        .filter(|q| is_select(q))
-        .cloned()
-        .collect();
-    let has_unanswerable_required = pending
-        .questions
-        .iter()
-        .any(|q| q.required && !is_select(q));
+    let mut selects: Vec<_> = questions.iter().filter(|q| is_select(q)).cloned().collect();
+    let has_unanswerable_required = questions.iter().any(|q| q.required && !is_select(q));
     if selects.is_empty() || has_unanswerable_required {
         set_toast(
             state,
@@ -1360,6 +1359,66 @@ fn start_elicitation_answer(state: &mut StructuredViewState, toast_deadline: &mu
         selects,
         std::collections::BTreeMap::new(),
     ));
+}
+
+const URL_OPEN: &str = "open";
+
+/// Never opens on its own: the user reads the full URL and picks.
+fn url_picker(nonce: String, message: &str, url: &str) -> ChoicePicker {
+    let context = [message.trim(), url]
+        .into_iter()
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    ChoicePicker {
+        title: " Open this link? (Enter=pick · Esc=dismiss) ".to_string(),
+        context: Some(context),
+        details: Vec::new(),
+        options: vec![
+            (URL_OPEN.into(), "Open link".into()),
+            ("decline".into(), "Decline".into()),
+        ],
+        selected: 0,
+        purpose: ChoicePurpose::ElicitationUrl {
+            nonce,
+            url: url.to_string(),
+        },
+    }
+}
+
+/// The answer to a URL picker row. Accept only follows a successful open, so
+/// a failed open toasts and returns `None`, leaving the elicitation pending.
+fn url_resolution(
+    state: &mut StructuredViewState,
+    toast_deadline: &mut Option<Instant>,
+    value: &str,
+    url: &str,
+) -> Option<ElicitationResolution> {
+    if value != URL_OPEN {
+        return Some(ElicitationResolution::Decline);
+    }
+    let opened = if crate::acp::elicitations::is_http_url(url) {
+        crate::tui::open_url::open_url(url)
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not an http(s) link",
+        ))
+    };
+    match opened {
+        Ok(()) => Some(ElicitationResolution::Accept {
+            answers: std::collections::BTreeMap::new(),
+        }),
+        Err(e) => {
+            set_toast(
+                state,
+                toast_deadline,
+                format!("open failed: {e}"),
+                ToastKind::Error,
+            );
+            None
+        }
+    }
 }
 
 /// Build the answer picker for one single-select question, carrying the
@@ -1576,26 +1635,40 @@ async fn accept_choice(state: &mut StructuredViewState, toast_deadline: &mut Opt
                 return;
             }
             let resolution = ElicitationResolution::Accept { answers };
-            match state
-                .http
-                .resolve_elicitation(&state.session_id, &nonce, &resolution)
-                .await
-            {
-                Ok(()) | Err(HttpError::ApprovalGone) => {
-                    // Clear locally now; the ElicitationResolved broadcast
-                    // also clears it, but the seq dedupe can swallow that.
-                    state.transcript.resolve_elicitation_locally(&nonce);
-                    set_toast(state, toast_deadline, "answer sent".into(), ToastKind::Info);
-                }
-                Err(e) => {
-                    set_toast(
-                        state,
-                        toast_deadline,
-                        format!("answer failed: {e}"),
-                        ToastKind::Error,
-                    );
-                }
+            send_picked_elicitation(state, toast_deadline, &nonce, &resolution).await;
+        }
+        ChoicePurpose::ElicitationUrl { nonce, url } => {
+            if let Some(resolution) = url_resolution(state, toast_deadline, &value, &url) {
+                send_picked_elicitation(state, toast_deadline, &nonce, &resolution).await;
             }
+        }
+    }
+}
+
+async fn send_picked_elicitation(
+    state: &mut StructuredViewState,
+    toast_deadline: &mut Option<Instant>,
+    nonce: &str,
+    resolution: &ElicitationResolution,
+) {
+    match state
+        .http
+        .resolve_elicitation(&state.session_id, nonce, resolution)
+        .await
+    {
+        Ok(()) | Err(HttpError::ApprovalGone) => {
+            // Clear locally now; the ElicitationResolved broadcast
+            // also clears it, but the seq dedupe can swallow that.
+            state.transcript.resolve_elicitation_locally(nonce);
+            set_toast(state, toast_deadline, "answer sent".into(), ToastKind::Info);
+        }
+        Err(e) => {
+            set_toast(
+                state,
+                toast_deadline,
+                format!("answer failed: {e}"),
+                ToastKind::Error,
+            );
         }
     }
 }
@@ -2691,8 +2764,81 @@ mod tests {
         crate::tui::structured_view::reducer::PendingElicitation {
             nonce: nonce.into(),
             message: "Pick one".into(),
-            questions,
+            kind: crate::acp::elicitations::ElicitationKind::Form { questions },
         }
+    }
+
+    fn pending_url(nonce: &str) -> crate::tui::structured_view::reducer::PendingElicitation {
+        crate::tui::structured_view::reducer::PendingElicitation {
+            nonce: nonce.into(),
+            message: "Sign in".into(),
+            kind: crate::acp::elicitations::ElicitationKind::Url {
+                url: "https://example.com/auth?x=1".into(),
+                elicitation_id: "el-1".into(),
+            },
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn url_picker_never_opens_itself_and_resolves_by_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("opened");
+        std::env::set_var("AOE_OPEN_URL_TO", &log);
+        let mut state = test_state();
+        let mut deadline = None;
+        state
+            .transcript
+            .pending_elicitations
+            .push(pending_url("n-1"));
+        start_elicitation_answer(&mut state, &mut deadline);
+        assert!(!log.exists(), "showing the card must not open the link");
+        let picker = state.choice.as_ref().expect("picker open");
+        let context = picker.context.as_deref().unwrap();
+        assert!(context.contains("https://example.com/auth?x=1"));
+        let ChoicePurpose::ElicitationUrl { url, .. } = &picker.purpose else {
+            panic!("expected url purpose");
+        };
+        let url = url.clone();
+
+        let accept = url_resolution(&mut state, &mut deadline, URL_OPEN, &url);
+        assert!(matches!(
+            accept,
+            Some(ElicitationResolution::Accept { answers }) if answers.is_empty()
+        ));
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), format!("{url}\n"));
+
+        let decline = url_resolution(&mut state, &mut deadline, "decline", &url);
+        assert!(matches!(decline, Some(ElicitationResolution::Decline)));
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1);
+
+        // A non-http link is refused before any opener runs.
+        let refused = url_resolution(&mut state, &mut deadline, URL_OPEN, "file:///etc/passwd");
+        assert!(refused.is_none());
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1);
+        std::env::remove_var("AOE_OPEN_URL_TO");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn failed_open_toasts_and_leaves_the_elicitation_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory cannot be opened for append, so the open fails.
+        std::env::set_var("AOE_OPEN_URL_TO", dir.path());
+        let mut state = test_state();
+        let mut deadline = None;
+        state
+            .transcript
+            .pending_elicitations
+            .push(pending_url("n-1"));
+        let resolution = url_resolution(&mut state, &mut deadline, URL_OPEN, "https://example.com");
+        std::env::remove_var("AOE_OPEN_URL_TO");
+        assert!(resolution.is_none());
+        assert_eq!(state.transcript.pending_elicitations.len(), 1);
+        assert!(state
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.text.contains("open failed")));
     }
 
     #[test]
@@ -2730,6 +2876,7 @@ mod tests {
             ChoicePurpose::Mode
             | ChoicePurpose::Toggle
             | ChoicePurpose::OpenLink
+            | ChoicePurpose::ElicitationUrl { .. }
             | ChoicePurpose::Approval { .. } => {
                 panic!("expected elicitation purpose")
             }
