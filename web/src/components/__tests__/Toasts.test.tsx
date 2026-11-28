@@ -484,6 +484,25 @@ describe("focus after a linked toast is activated", () => {
     open.mockRestore();
   });
 
+  it("moves focus out of an external link's toast before the tab opens", () => {
+    let focusedWhenOpened: Element | null = null;
+    const open = vi.spyOn(window, "open").mockImplementation(() => {
+      focusedWhenOpened = document.activeElement;
+      return null;
+    });
+    renderProvider();
+    const before = document.createElement("button");
+    document.body.appendChild(before);
+    before.focus();
+    act(() => toastBus.handler?.openLink("ext", "https://example.com/1"));
+    openerOf("ext").focus();
+    act(() => fireEvent.click(openerOf("ext")));
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(focusedWhenOpened).toBe(before);
+    before.remove();
+    open.mockRestore();
+  });
+
   it("skips a next toast that is not an opener and a previous element that is gone", () => {
     const open = vi.spyOn(window, "open").mockReturnValue(null);
     renderProvider();
