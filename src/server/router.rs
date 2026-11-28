@@ -698,10 +698,10 @@ fn compression_layer() -> tower_http::compression::CompressionLayer<impl Predica
         "text/html",
         "image/svg+xml",
     ];
-    let json = |_: axum::http::StatusCode,
-                _: axum::http::Version,
-                headers: &axum::http::HeaderMap,
-                _: &axum::http::Extensions| {
+    let compressible = |_: axum::http::StatusCode,
+                        _: axum::http::Version,
+                        headers: &axum::http::HeaderMap,
+                        _: &axum::http::Extensions| {
         headers
             .get(axum::http::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
@@ -710,7 +710,7 @@ fn compression_layer() -> tower_http::compression::CompressionLayer<impl Predica
     tower_http::compression::CompressionLayer::new()
         .no_br()
         .no_deflate()
-        .compress_when(SizeAbove::new(1024).and(json))
+        .compress_when(SizeAbove::new(1024).and(compressible))
 }
 
 /// Placeholder logged in place of a route template when axum matched no
