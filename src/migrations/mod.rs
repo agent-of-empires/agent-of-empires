@@ -85,6 +85,7 @@ mod v071_mcp_section;
 mod v072_default_instructions_sent;
 mod v073_suggestion_dismissal_trigger;
 mod v074_live_attach_default;
+mod v072_elicitation_mode_tag;
 
 /// Fixtures shared by migrations that rewrite agent hook files.
 #[cfg(test)]
@@ -370,6 +371,7 @@ const MIGRATIONS: &[Migration] = &[
         v073_suggestion_dismissal_trigger::run,
     ),
     (74, "live_attach_default", v074_live_attach_default::run),
+    (75, "elicitation_mode_tag", v072_elicitation_mode_tag::run),
 ];
 
 /// The data-schema version this build targets, i.e. the version every install

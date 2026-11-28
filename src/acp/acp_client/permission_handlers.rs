@@ -324,9 +324,9 @@ pub(super) async fn handle_permission_request(
     Ok(RequestPermissionResponse::new(outcome))
 }
 
-/// `elicitation/create`, surfaced because we advertise `elicitation.form`.
-/// Mirrors `handle_permission_request`. A cancel and an unparseable schema
-/// both fall back to a graceful response so the agent's turn never hangs.
+/// `elicitation/create`, surfaced because we advertise `elicitation.form` and
+/// `elicitation.url`. Mirrors `handle_permission_request`. A cancel and an
+/// unparseable form schema or unsafe URL both fall back to a graceful response so the agent's turn never hangs.
 pub(super) async fn handle_elicitation_request(
     request: CreateElicitationRequest,
     event_tx: mpsc::Sender<Event>,
