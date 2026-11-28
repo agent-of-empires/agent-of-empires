@@ -10,7 +10,9 @@ use crate::acp::elicitations::ElicitationResolution;
 use crate::acp::protocol::{
     ApprovalDecisionWire, DiffCommentsPromptRequest, PromptRequest, ResolveApprovalRequest,
 };
-use crate::server::session_service::{PromptTouch, SendTurnError, SendTurnRequest, SessionCaller};
+use crate::server::session_service::{
+    PromptTouch, QueueSender, SendTurnError, SendTurnRequest, SessionCaller,
+};
 
 use super::*;
 use crate::server::api::sessions::cityhall_block_non_structured;
@@ -530,9 +532,11 @@ pub(crate) async fn submit_prompt(
                 &req,
                 queued_row,
                 &attachments,
-                origin_plugin,
-                origin_session,
-                origin,
+                QueueSender {
+                    plugin: origin_plugin,
+                    session: origin_session,
+                    origin,
+                },
             )
             .await?;
             return Err(PromptSubmitError::LoginRequired { blocked, queued_id });
@@ -548,9 +552,11 @@ pub(crate) async fn submit_prompt(
                 &req,
                 queued_row,
                 &attachments,
-                origin_plugin,
-                origin_session,
-                origin,
+                QueueSender {
+                    plugin: origin_plugin,
+                    session: origin_session,
+                    origin,
+                },
             )
             .await?;
             return Err(PromptSubmitError::HookFailed { message, queued_id });
@@ -610,9 +616,7 @@ async fn keep_held_prompt(
     req: &PromptSubmission<'_>,
     queued_row: Option<crate::daemon::QueuedPromptEntry>,
     attachments: &[crate::acp::event_store::AttachmentBlob],
-    origin_plugin: Option<String>,
-    origin_session: Option<String>,
-    origin: crate::daemon::PromptOrigin,
+    sender: QueueSender,
 ) -> Result<String, PromptSubmitError> {
     if let Some(row) = queued_row {
         return Ok(row.id);
@@ -629,9 +633,9 @@ async fn keep_held_prompt(
             text: req.text.to_string(),
             blobs: attachments,
             origin_device: None,
-            origin_plugin,
-            origin_session,
-            origin,
+            origin_plugin: sender.plugin,
+            origin_session: sender.session,
+            origin: sender.origin,
             supersede_pending_turn: false,
         },
     )
