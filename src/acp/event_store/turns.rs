@@ -1092,6 +1092,8 @@ mod tests {
         };
         let finished = Event::BackgroundTaskFinished {
             task_id: "t".into(),
+            status: None,
+            exit_code: None,
             ended_at: None,
         };
         let run_started = Event::WorkflowRunStarted {
@@ -1301,6 +1303,8 @@ mod tests {
             .unwrap();
         let finished = Event::BackgroundTaskFinished {
             task_id: "t".into(),
+            status: None,
+            exit_code: None,
             ended_at: None,
         };
         store.record_at("s", 3, &finished, old).unwrap();
@@ -1547,6 +1551,8 @@ mod tests {
         record(task("done"));
         record(Event::BackgroundTaskFinished {
             task_id: "done".into(),
+            status: None,
+            exit_code: None,
             ended_at: None,
         });
         // An id reused after its finish: the second start is open and must
@@ -1554,6 +1560,8 @@ mod tests {
         record(task("reused"));
         record(Event::BackgroundTaskFinished {
             task_id: "reused".into(),
+            status: None,
+            exit_code: None,
             ended_at: None,
         });
         record(task("reused"));
@@ -1598,17 +1606,20 @@ mod tests {
         for (seq, event) in store.replay_from("s-1", 0) {
             state.apply_event(seq, event).unwrap();
         }
-        assert_eq!(
-            state.background_tasks,
-            ["open".to_string(), "reused".to_string()]
-        );
+        let running: Vec<_> = state
+            .background_tasks
+            .iter()
+            .filter(|t| t.status == crate::acp::state::BackgroundTaskStatus::Running)
+            .map(|t| t.task_id.as_str())
+            .collect();
+        assert_eq!(running, ["open", "reused"]);
     }
 
     /// A finished shell stays replayable until it falls out of the newest
-    /// `MAX_FINISHED_BACKGROUND_SHELLS`, even past the retention cap.
+    /// `MAX_FINISHED_BACKGROUND_TASKS`, even past the retention cap.
     #[test]
     fn finished_shells_beyond_the_keep_count_age_out_of_the_log() {
-        use crate::acp::state::MAX_FINISHED_BACKGROUND_SHELLS;
+        use crate::acp::state::MAX_FINISHED_BACKGROUND_TASKS;
 
         let (_tmp, store) = open_store(3);
         let mut seq = 0;
@@ -1616,7 +1627,7 @@ mod tests {
             seq += 1;
             store.record("s-1", seq, &event).unwrap();
         };
-        let total = MAX_FINISHED_BACKGROUND_SHELLS + 5;
+        let total = MAX_FINISHED_BACKGROUND_TASKS + 5;
         for i in 0..total {
             record(Event::BackgroundTaskStarted {
                 task_id: format!("t{i}"),
@@ -1627,6 +1638,8 @@ mod tests {
             });
             record(Event::BackgroundTaskFinished {
                 task_id: format!("t{i}"),
+                status: None,
+                exit_code: None,
                 ended_at: None,
             });
         }
@@ -1655,7 +1668,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        let expected: Vec<String> = (total - MAX_FINISHED_BACKGROUND_SHELLS..total)
+        let expected: Vec<String> = (total - MAX_FINISHED_BACKGROUND_TASKS..total)
             .map(|i| format!("t{i}"))
             .chain((0..3).map(|i| format!("open{i}")))
             .collect();
@@ -1819,11 +1832,11 @@ mod tests {
     }
 
     /// Workflows share the task events but must not use up the shells' kept
-    /// slots, on replay or in the folded state.
+    /// slots in the log.
     #[test]
     fn finished_workflows_do_not_displace_a_finished_shell() {
         use crate::acp::state::{
-            AcpSessionId, AcpState, AgentName, WorkflowLaunch, MAX_FINISHED_BACKGROUND_SHELLS,
+            AcpSessionId, AcpState, AgentName, WorkflowLaunch, MAX_FINISHED_BACKGROUND_TASKS,
         };
 
         let (_tmp, store) = open_store(3);
@@ -1834,6 +1847,8 @@ mod tests {
         };
         let finish = |id: &str| Event::BackgroundTaskFinished {
             task_id: id.into(),
+            status: None,
+            exit_code: None,
             ended_at: None,
         };
         record(Event::BackgroundTaskStarted {
@@ -1844,7 +1859,7 @@ mod tests {
             started_at: None,
         });
         record(finish("shell"));
-        for i in 0..MAX_FINISHED_BACKGROUND_SHELLS + 5 {
+        for i in 0..MAX_FINISHED_BACKGROUND_TASKS + 5 {
             record(Event::BackgroundTaskStarted {
                 task_id: format!("wf{i}"),
                 tool_call_id: Some(format!("call-{i}")),
@@ -1870,10 +1885,11 @@ mod tests {
         for (seq, event) in store.replay_from("s-1", 0) {
             state.apply_event(seq, event).unwrap();
         }
-        assert_eq!(state.background_shells.len(), 1);
-        assert_eq!(state.background_shells[0].command, "make build");
-        assert!(state.background_shells[0].finished);
-        assert_eq!(state.workflow_runs.len(), MAX_FINISHED_BACKGROUND_SHELLS);
+        assert_eq!(state.workflow_runs.len(), MAX_FINISHED_BACKGROUND_TASKS);
+        assert!(store.replay_from("s-1", 0).iter().any(|(_, e)| matches!(
+            e,
+            Event::BackgroundTaskStarted { task_id, .. } if task_id == "shell"
+        )));
     }
 
     /// Nothing guarantees an adapter task id stays unique for a session, so a
@@ -1890,6 +1906,8 @@ mod tests {
         };
         let finished = || Event::BackgroundTaskFinished {
             task_id: "t".into(),
+            status: None,
+            exit_code: None,
             ended_at: None,
         };
         store.record("s-1", 1, &started("toolu_old")).unwrap();
@@ -1934,6 +1952,8 @@ mod tests {
                 3,
                 &Event::BackgroundTaskFinished {
                     task_id: "t-1".into(),
+                    status: None,
+                    exit_code: None,
                     ended_at: None,
                 },
             )

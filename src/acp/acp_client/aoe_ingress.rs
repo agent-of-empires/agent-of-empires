@@ -278,6 +278,9 @@ fn finish_events(open: Vec<(LeaseNamespace, String)>) -> Vec<Event> {
         .filter_map(|(ns, id)| match ns {
             LeaseNamespace::BackgroundTask => Some(Event::BackgroundTaskFinished {
                 task_id: id,
+                // Tracking ended; this does not prove the process died.
+                status: Some(crate::acp::state::BackgroundTaskStatus::Stopped),
+                exit_code: None,
                 ended_at: None,
             }),
             LeaseNamespace::WorkflowRun => Some(Event::WorkflowRunFinished { run_id: id }),

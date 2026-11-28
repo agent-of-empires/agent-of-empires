@@ -22,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 use crate::time::Timestamp;
 
 use crate::acp::background_agent::TailerStart;
-use crate::acp::state::{BackgroundTaskLaunch, Event};
+use crate::acp::state::{BackgroundTaskLaunch, BackgroundTaskStatus, Event};
 use crate::acp::workflow_journal::WorkflowJournal;
 use crate::file_watch::{FileMatcher, FileWatchService, WatchSpec};
 
@@ -41,8 +41,34 @@ const LIVE_LOOKBACK_BYTES: u64 = 256 * 1024;
 pub(crate) const READ_CHUNK_BYTES: usize = 256 * 1024;
 /// A single line longer than this is skipped, not buffered.
 pub(crate) const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
-/// `<status>` values after which a task will not report again.
-const TERMINAL_STATUSES: &[&str] = &["completed", "failed", "stopped", "killed"];
+/// How a task ended, from its terminal notification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TaskEnd {
+    status: BackgroundTaskStatus,
+    exit_code: Option<i32>,
+    ended_at: Timestamp,
+}
+
+/// The `<status>` values after which a task will not report again.
+fn terminal_status(status: &str) -> Option<BackgroundTaskStatus> {
+    match status {
+        "completed" => Some(BackgroundTaskStatus::Completed),
+        "failed" => Some(BackgroundTaskStatus::Failed),
+        "stopped" => Some(BackgroundTaskStatus::Stopped),
+        "killed" => Some(BackgroundTaskStatus::Killed),
+        _ => None,
+    }
+}
+
+/// The `N` of the first `exit code N` in a notification summary.
+fn summary_exit_code(summary: &str) -> Option<i32> {
+    let rest = summary.split_once("exit code ")?.1;
+    let end = rest
+        .char_indices()
+        .find(|&(i, c)| !(c.is_ascii_digit() || (i == 0 && c == '-')))
+        .map_or(rest.len(), |(i, _)| i);
+    rest[..end].parse().ok()
+}
 
 /// Called each time a tailer has scanned everything written so far and is
 /// about to wait for the next change. Tests use it as a causal checkpoint.
@@ -54,9 +80,10 @@ pub(crate) type IdleHook = Arc<dyn Fn() + Send + Sync>;
 /// leak into (a tool result that read another transcript, model text, API
 /// dumps), so a substring match on the raw line is not enough. Monitor event
 /// notifications carry the task id without a status.
-/// Returns when it ended: the entry's own time, so a resumed read does not
-/// count daemon downtime.
-fn terminal_notification(line: &str, task_id: &str, tool_call_id: &str) -> Option<Timestamp> {
+/// Returns how it ended, timed by the entry's own timestamp so a resumed read
+/// does not count daemon downtime. The exit code comes only from the
+/// notification's own `<summary>`, never from `<result>`.
+fn terminal_notification(line: &str, task_id: &str, tool_call_id: &str) -> Option<TaskEnd> {
     if !line.contains(task_id) {
         return None;
     }
@@ -71,19 +98,17 @@ fn terminal_notification(line: &str, task_id: &str, tool_call_id: &str) -> Optio
         _ => None,
     };
     let content = content?;
-    let matches = |text: &str| {
-        let Some(body) = text.trim_start().strip_prefix("<task-notification>") else {
-            return false;
-        };
-        let Some((body, _)) = body.split_once("</task-notification>") else {
-            return false;
-        };
-        let header = body
+    let matches = |text: &str| -> Option<(BackgroundTaskStatus, Option<i32>)> {
+        let body = text.trim_start().strip_prefix("<task-notification>")?;
+        let (body, _) = body.split_once("</task-notification>")?;
+        let body = body
             .split_once("<result>")
             .map_or(body, |(header, _)| header);
-        let header = header
+        let (header, summary) = body
             .split_once("<summary>")
-            .map_or(header, |(header, _)| header);
+            .map_or((body, ""), |(header, rest)| {
+                (header, rest.split_once("</summary>").map_or(rest, |s| s.0))
+            });
         let field = |open, close| {
             header
                 .split_once(open)?
@@ -91,27 +116,31 @@ fn terminal_notification(line: &str, task_id: &str, tool_call_id: &str) -> Optio
                 .split_once(close)
                 .map(|(value, _)| value.trim())
         };
-        field("<task-id>", "</task-id>") == Some(task_id)
-            && field("<tool-use-id>", "</tool-use-id>") == Some(tool_call_id)
-            && field("<status>", "</status>")
-                .is_some_and(|status| TERMINAL_STATUSES.contains(&status))
+        if field("<task-id>", "</task-id>") != Some(task_id)
+            || field("<tool-use-id>", "</tool-use-id>") != Some(tool_call_id)
+        {
+            return None;
+        }
+        let status = terminal_status(field("<status>", "</status>")?)?;
+        Some((status, summary_exit_code(summary)))
     };
-    let ended = content.as_str().is_some_and(matches)
-        || content.as_array().is_some_and(|parts| {
-            parts.iter().any(|part| {
-                part.get("type").and_then(serde_json::Value::as_str) == Some("text")
-                    && part
-                        .get("text")
-                        .and_then(serde_json::Value::as_str)
-                        .is_some_and(matches)
-            })
-        });
-    ended.then(|| {
-        entry
-            .get("timestamp")
-            .and_then(serde_json::Value::as_str)
-            .and_then(|at| Timestamp::parse_rfc3339(at).ok())
-            .unwrap_or_else(Timestamp::now)
+    let (status, exit_code) = content.as_str().and_then(matches).or_else(|| {
+        content.as_array()?.iter().find_map(|part| {
+            if part.get("type").and_then(serde_json::Value::as_str) != Some("text") {
+                return None;
+            }
+            matches(part.get("text").and_then(serde_json::Value::as_str)?)
+        })
+    })?;
+    let ended_at = entry
+        .get("timestamp")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|at| Timestamp::parse_rfc3339(at).ok())
+        .unwrap_or_else(Timestamp::now);
+    Some(TaskEnd {
+        status,
+        exit_code,
+        ended_at,
     })
 }
 
@@ -274,10 +303,14 @@ impl TaskTailer {
             let journal = self.workflow.take().map(|journal| {
                 tokio::spawn(journal.run(ended.clone(), owner.cancellation.clone()))
             });
-            let ended_at = tokio::select! {
+            let end = tokio::select! {
                 () = owner.cancellation.cancelled() => return,
-                () = owner.stop.cancelled() => Some(Timestamp::now()),
-                ended_at = self.follow() => ended_at,
+                () = owner.stop.cancelled() => Some(TaskEnd {
+                    status: BackgroundTaskStatus::Stopped,
+                    exit_code: None,
+                    ended_at: Timestamp::now(),
+                }),
+                end = self.follow() => end,
             };
             ended.cancel();
             if let Some(journal) = journal {
@@ -292,7 +325,10 @@ impl TaskTailer {
                 let _ = tx
                     .send(Event::BackgroundTaskFinished {
                         task_id: self.task_id.clone(),
-                        ended_at,
+                        // Tracking given up is not proof the task finished.
+                        status: Some(end.map_or(BackgroundTaskStatus::Stopped, |e| e.status)),
+                        exit_code: end.and_then(|e| e.exit_code),
+                        ended_at: end.map(|e| e.ended_at),
                     })
                     .await;
             }
@@ -348,7 +384,7 @@ struct Cursor {
 }
 
 enum Scan {
-    Ended(Timestamp),
+    Ended(TaskEnd),
     /// Nothing ended the task yet.
     Pending,
     /// The transcript cannot be read any more.
@@ -356,8 +392,8 @@ enum Scan {
 }
 
 impl TaskTailer {
-    /// Returns when the task ended, or `None` once tracking was given up.
-    async fn follow(&self) -> Option<Timestamp> {
+    /// Returns how the task ended, or `None` once tracking was given up.
+    async fn follow(&self) -> Option<TaskEnd> {
         let tool_call_id = self.tool_call_id.as_deref()?;
         // A task start implies the session already ran a tool, so its
         // transcript exists; one that cannot be found is not trackable.
@@ -402,7 +438,7 @@ impl TaskTailer {
         loop {
             self.event_tx.upgrade()?;
             match scan(&path, &mut cursor, &self.task_id, tool_call_id).await {
-                Scan::Ended(at) => return Some(at),
+                Scan::Ended(end) => return Some(end),
                 Scan::Gone => return None,
                 Scan::Pending => {}
             }
@@ -439,8 +475,8 @@ async fn scan(path: &Path, cursor: &mut Cursor, task_id: &str, tool_call_id: &st
         };
         read_any = true;
         cursor.offset += read as u64;
-        if let Some(at) = scan_chunk(cursor, &buf[..read], task_id, tool_call_id) {
-            return Scan::Ended(at);
+        if let Some(end) = scan_chunk(cursor, &buf[..read], task_id, tool_call_id) {
+            return Scan::Ended(end);
         }
     }
     if !read_any {
@@ -460,14 +496,14 @@ async fn scan(path: &Path, cursor: &mut Cursor, task_id: &str, tool_call_id: &st
     Scan::Pending
 }
 
-/// When the task ended, if a line completed by `chunk` is its terminal notification.
+/// How the task ended, if a line completed by `chunk` is its terminal notification.
 /// Only the partial line at the end of the chunk is carried over.
 fn scan_chunk(
     cursor: &mut Cursor,
     chunk: &[u8],
     task_id: &str,
     tool_call_id: &str,
-) -> Option<Timestamp> {
+) -> Option<TaskEnd> {
     let mut rest = chunk;
     while !rest.is_empty() {
         let Some(end) = rest.iter().position(|byte| *byte == b'\n') else {
@@ -684,6 +720,72 @@ mod tests {
     }
 
     #[test]
+    fn a_terminal_notification_reports_its_status_and_summary_exit_code() {
+        use BackgroundTaskStatus::*;
+        let line = |status: &str, summary: Option<&str>, result: Option<&str>| {
+            let summary = summary
+                .map(|s| format!("<summary>{s}</summary>\\n"))
+                .unwrap_or_default();
+            let result = result
+                .map(|r| format!("<result>{r}</result>\\n"))
+                .unwrap_or_default();
+            notification_line("t-1", Some(status)).replace(
+                "</task-notification>",
+                &format!("{summary}{result}</task-notification>"),
+            )
+        };
+        let cases = [
+            (
+                "completed",
+                line("completed", Some("done (exit code 0)"), None),
+                Completed,
+                Some(0),
+            ),
+            (
+                "failed positive",
+                line("failed", Some("failed with exit code 2"), None),
+                Failed,
+                Some(2),
+            ),
+            (
+                "killed negative",
+                line("killed", Some("exit code -9"), None),
+                Killed,
+                Some(-9),
+            ),
+            (
+                "stopped no code",
+                line("stopped", Some("stopped by user"), None),
+                Stopped,
+                None,
+            ),
+            ("no summary", line("completed", None, None), Completed, None),
+            (
+                "malformed",
+                line("failed", Some("exit code abc"), None),
+                Failed,
+                None,
+            ),
+            (
+                "out of range",
+                line("failed", Some("exit code 99999999999"), None),
+                Failed,
+                None,
+            ),
+            (
+                "only from summary",
+                line("failed", None, Some("exit code 7")),
+                Failed,
+                None,
+            ),
+        ];
+        for (name, line, status, exit_code) in cases {
+            let end = terminal_notification(&line, "t-1", "toolu_1").expect(name);
+            assert_eq!((end.status, end.exit_code), (status, exit_code), "{name}");
+        }
+    }
+
+    #[test]
     fn the_session_transcript_is_found_under_any_encoded_cwd() {
         let home = tempfile::tempdir().unwrap();
         let dir = home.path().join("projects/-some-encoded-cwd");
@@ -860,8 +962,14 @@ mod tests {
         f.parked().await;
         f.active.stop("t-1");
         match f.next().await {
-            Event::BackgroundTaskFinished { task_id, ended_at } => {
+            Event::BackgroundTaskFinished {
+                task_id,
+                status,
+                ended_at,
+                ..
+            } => {
                 assert_eq!(task_id, "t-1");
+                assert_eq!(status, Some(BackgroundTaskStatus::Stopped));
                 assert!(ended_at.is_some());
             }
             other => panic!("expected BackgroundTaskFinished, got {other:?}"),
@@ -1050,7 +1158,9 @@ mod tests {
         resumed.spawn(TailerStart::Resumed).await;
         // It ended while the daemon was down: the finish keeps that time.
         match resumed.next().await {
-            Event::BackgroundTaskFinished { task_id, ended_at } => {
+            Event::BackgroundTaskFinished {
+                task_id, ended_at, ..
+            } => {
                 assert_eq!(task_id, "t-1");
                 assert_eq!(
                     ended_at.map(|at| at.to_rfc3339()).as_deref(),
