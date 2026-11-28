@@ -275,6 +275,15 @@ const requestCases: RequestCase[] = [
     { respond: json({ view: "structured" }), result: { view: "structured" } },
   ],
   ["POST /api/sessions/a%2Fb/acp/disable", () => api.acpDisable("a/b")],
+  ["POST /api/sessions/s-1/acp/disable", () => api.acpDisable("s-1", "fresh"), { body: { conversation: "fresh" } }],
+  [
+    "GET /api/sessions/a%2Fb/acp/terminal-check",
+    () => api.acpTerminalCheck("a/b"),
+    {
+      respond: json({ context: "continues", reason: null, agent: "claude", container: null }),
+      result: { ok: true, data: { context: "continues", reason: null, agent: "claude", container: null } },
+    },
+  ],
   [
     "POST /api/sessions/s1/queue",
     () =>
@@ -1105,14 +1114,19 @@ describe("acpDisable", () => {
     });
   });
 
-  it("surfaces recovery guidance from a refusal", async () => {
+  it("surfaces recovery guidance and the error code from a refusal", async () => {
     fetchSpy.mockResolvedValueOnce(
-      new Response("Run set-session-id --store /path to pin the native store", { status: 409 }),
+      new Response("Run set-session-id --store /path to pin the native store", {
+        status: 409,
+        headers: { "AoE-Error-Code": "conversation_not_bound" },
+      }),
     );
-    expect(await api.acpDisable("s-1")).toEqual({
+    expect(await api.acpDisable("s-1", "continue")).toEqual({
       ok: false,
       message: "Run set-session-id --store /path to pin the native store",
+      code: "conversation_not_bound",
     });
+    expect(lastCall().init?.headers).toEqual({ "Content-Type": "application/json" });
   });
 
   it("returns a message-less failure for an empty or unreachable response", async () => {
@@ -1120,6 +1134,17 @@ describe("acpDisable", () => {
     expect(await api.acpDisable("s-1")).toEqual({ ok: false });
     offline();
     expect(await api.acpDisable("s-1")).toEqual({ ok: false });
+  });
+});
+
+describe("acpTerminalCheck", () => {
+  it("returns the server message for a refused or unreachable check", async () => {
+    fetchSpy.mockResolvedValueOnce(new Response("This Session isn't in Structured view", { status: 409 }));
+    expect(await api.acpTerminalCheck("s-1")).toEqual({ ok: false, message: "This Session isn't in Structured view" });
+    fetchSpy.mockResolvedValueOnce(empty(500));
+    expect(await api.acpTerminalCheck("s-1")).toEqual({ ok: false });
+    offline();
+    expect(await api.acpTerminalCheck("s-1")).toEqual({ ok: false });
   });
 });
 

@@ -2074,14 +2074,62 @@ export async function acpEnable(sessionId: string): Promise<ViewSwitchResponse |
   return fetchJson<ViewSwitchResponse>(`/api/sessions/${encodeURIComponent(sessionId)}/acp/enable`, { method: "POST" });
 }
 
-export async function acpDisable(
+/** Mirrors `TerminalSwitchReason` in src/acp/protocol.rs. */
+export type TerminalSwitchReason =
+  | "agent_not_resumable"
+  | "no_conversation_yet"
+  | "earlier_conversation"
+  | "conversation_not_bound"
+  | "sandboxed"
+  | "handoff_pending"
+  | "no_terminal_tool"
+  | "context_unconfirmed"
+  | "session_changed"
+  | "not_structured"
+  | "command_selects_conversation"
+  | "command_selector_conflict";
+
+/** `GET /acp/terminal-check` response. */
+export interface TerminalCheck {
+  context: "continues" | "starts_fresh" | "blocked" | "command_decides";
+  reason: TerminalSwitchReason | null;
+  agent: string;
+  container: "running" | "stopped" | null;
+}
+
+/** What a switch to Terminal view would do with the conversation. */
+export async function acpTerminalCheck(
   sessionId: string,
-): Promise<{ ok: true; data: ViewSwitchResponse } | { ok: false; message?: string }> {
+  signal?: AbortSignal,
+): Promise<{ ok: true; data: TerminalCheck } | { ok: false; message?: string }> {
   try {
-    const response = await fetch("/api/sessions/" + encodeURIComponent(sessionId) + "/acp/disable", { method: "POST" });
-    if (response.ok) return { ok: true, data: (await response.json()) as ViewSwitchResponse };
+    const response = await fetch("/api/sessions/" + encodeURIComponent(sessionId) + "/acp/terminal-check", { signal });
+    if (response.ok) return { ok: true, data: (await response.json()) as TerminalCheck };
     const message = (await response.text()).trim();
     return message ? { ok: false, message } : { ok: false };
+  } catch {
+    return { ok: false };
+  }
+}
+
+/** Switch a session into terminal view. Without `conversation` the server picks. `code` is the
+ *  `AoE-Error-Code` of a refusal. */
+export async function acpDisable(
+  sessionId: string,
+  conversation?: "continue" | "fresh",
+): Promise<{ ok: true; data: ViewSwitchResponse } | { ok: false; message?: string; code?: string }> {
+  try {
+    const response = await fetch("/api/sessions/" + encodeURIComponent(sessionId) + "/acp/disable", {
+      method: "POST",
+      ...(conversation && {
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ conversation }),
+      }),
+    });
+    if (response.ok) return { ok: true, data: (await response.json()) as ViewSwitchResponse };
+    const message = (await response.text()).trim();
+    const code = response.headers.get("AoE-Error-Code") ?? undefined;
+    return { ok: false, ...(message && { message }), ...(code && { code }) };
   } catch {
     return { ok: false };
   }
