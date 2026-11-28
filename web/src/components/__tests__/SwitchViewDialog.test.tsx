@@ -197,6 +197,24 @@ describe("SwitchViewDialog to terminal", () => {
     expect(onSwitched).not.toHaveBeenCalled();
   });
 
+  it("ignores Escape and overlay clicks while the switch is pending, not after it fails", async () => {
+    const { confirm, onCancel } = await setupTerminal();
+    await waitFor(() => expect(confirm.disabled).toBe(false));
+    let resolveDisable!: (r: Response) => void;
+    fetchSpy.mockResolvedValueOnce(json(check()));
+    fetchSpy.mockReturnValueOnce(new Promise<Response>((r) => (resolveDisable = r)));
+    fireEvent.click(confirm);
+    await waitFor(() => expect(disableCall()).toBeDefined());
+    fireEvent.keyDown(document, { key: "Escape" });
+    fireEvent.click(screen.getByTestId("switch-view-dialog"));
+    expect(onCancel).not.toHaveBeenCalled();
+
+    resolveDisable(new Response("nope", { status: 409 }));
+    await screen.findByRole("alert");
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(onCancel).toHaveBeenCalledTimes(1);
+  });
+
   it("stays open and shows the server message when the switch fails, then allows a retry", async () => {
     const { confirm, onSwitched, onCancel } = await setupTerminal();
     await waitFor(() => expect(confirm.disabled).toBe(false));

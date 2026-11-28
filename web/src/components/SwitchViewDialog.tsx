@@ -179,8 +179,12 @@ function ToTerminalDialog({
     setError(result.message ?? "Failed to switch to terminal");
   };
 
+  const cancel = () => {
+    if (!switching) onCancel();
+  };
+
   useDialogFocus(cancelButtonRef);
-  useConfirmKeys(onCancel, handleConfirm, switching || !canConfirm);
+  useConfirmKeys(cancel, handleConfirm, switching || !canConfirm);
 
   const body =
     plan?.body ?? (check.status === "failed" ? check.message : "Checking whether the conversation carries over...");
@@ -193,7 +197,7 @@ function ToTerminalDialog({
       buttonRef={confirmButtonRef}
       cancelRef={cancelButtonRef}
       onConfirm={handleConfirm}
-      onCancel={onCancel}
+      onCancel={cancel}
     >
       <p className="text-[13px] text-text-secondary" role={check.status === "failed" ? "alert" : undefined}>
         <span className="font-mono text-text-primary">{sessionTitle}</span>: {body}
