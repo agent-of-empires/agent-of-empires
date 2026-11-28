@@ -132,7 +132,7 @@ async fn cancel_under_flood() {
         winner: Some(winner_tx),
     });
     let params = ConnectionParams {
-        pre_assignment: Default::default(),
+        pre_assignment: Arc::new(PreAssignment::new(false)),
         carried_prompts: Default::default(),
         claude_home: None,
         shutdown: tokio_util::sync::CancellationToken::new(),
@@ -272,7 +272,7 @@ async fn auth_events(mode: ConnectMode, reports: bool) -> Vec<bool> {
     let temp = tempfile::tempdir().unwrap();
     let cwd = temp.path().to_path_buf();
     let params = ConnectionParams {
-        pre_assignment: Default::default(),
+        pre_assignment: Arc::new(PreAssignment::new(false)),
         carried_prompts: Default::default(),
         claude_home: None,
         shutdown: tokio_util::sync::CancellationToken::new(),
@@ -443,7 +443,7 @@ async fn spawn_fake_connection_inner(
     let shutdown = tokio_util::sync::CancellationToken::new();
     let state = Arc::<SessionState>::default();
     let params = ConnectionParams {
-        pre_assignment: Default::default(),
+        pre_assignment: Arc::new(PreAssignment::new(false)),
         carried_prompts: Default::default(),
         claude_home: None,
         event_tx,
@@ -1363,7 +1363,7 @@ async fn child_cancel_targets_the_child_and_requires_the_capability() {
     let temp = tempfile::tempdir().unwrap();
     let cwd = temp.path().to_path_buf();
     let params = ConnectionParams {
-        pre_assignment: Default::default(),
+        pre_assignment: Arc::new(PreAssignment::new(false)),
         carried_prompts: Default::default(),
         claude_home: None,
         shutdown: tokio_util::sync::CancellationToken::new(),
@@ -1509,7 +1509,7 @@ async fn reset_waits_for_a_running_subagent() {
     let temp = tempfile::tempdir().unwrap();
     let cwd = temp.path().to_path_buf();
     let params = ConnectionParams {
-        pre_assignment: Default::default(),
+        pre_assignment: Arc::new(PreAssignment::new(false)),
         carried_prompts: Default::default(),
         claude_home: None,
         shutdown: tokio_util::sync::CancellationToken::new(),
@@ -2000,7 +2000,7 @@ async fn an_idle_tick_finishes_a_lapsed_background_task() {
     fake.connection.abort();
 }
 
-/// #5270: a prompt a restart took must not run on the old worker, even when
+/// A prompt a restart took must not run on the old worker, even when
 /// its session establishes after the take.
 #[tokio::test]
 async fn a_handed_off_prompt_is_skipped_when_the_old_session_establishes_later() {
