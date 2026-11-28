@@ -88,13 +88,29 @@ impl CarriedPrompts {
     }
 
     /// Leaves the list empty, so each prompt is delivered or dropped once.
-    pub(super) fn take(&self) -> Vec<PromptInput> {
+    pub(crate) fn take(&self) -> Vec<PromptInput> {
         std::mem::take(&mut *self.0.lock().expect("carried prompts mutex"))
     }
 
     /// Drops the prompts and reports whether any remained.
     pub(crate) fn clear(&self) -> bool {
         !self.take().is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(texts: &[&str]) -> Self {
+        let carried = Self::default();
+        carried.extend(
+            texts
+                .iter()
+                .map(|text| {
+                    PromptInput::from(vec![agent_client_protocol::v1::schema::ContentBlock::Text(
+                        agent_client_protocol::v1::schema::TextContent::new(*text),
+                    )])
+                })
+                .collect(),
+        );
+        carried
     }
 
     #[cfg(test)]

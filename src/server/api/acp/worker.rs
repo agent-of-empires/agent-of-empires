@@ -535,7 +535,7 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
     // Running workers are stopped only after the submission barrier is held.
     if !was_resuming {
         // The barrier is held, so no prompt joins the list after this read.
-        let carried = state.acp_supervisor.take_unassigned_prompts(&id).await;
+        let carried = state.acp_supervisor.take_unconsumed_prompts(&id).await;
         let terminal = if carried.is_empty() {
             crate::acp::runner_lifecycle::StopTerminal::Publish
         } else {
@@ -2924,6 +2924,8 @@ mod tests {
         }
         struct Case {
             name: &'static str,
+            /// Carried to the old worker by an earlier restart, still undelivered.
+            carried: &'static [&'static str],
             prompts: &'static [&'static str],
             assigned_first: bool,
             replacement: Replacement,
@@ -2937,6 +2939,7 @@ mod tests {
         let cases = [
             Case {
                 name: "one carried",
+                carried: &[],
                 prompts: &["a"],
                 assigned_first: false,
                 replacement: Replacement::Takes,
@@ -2946,6 +2949,7 @@ mod tests {
             },
             Case {
                 name: "two carried in order",
+                carried: &[],
                 prompts: &["a", "b"],
                 assigned_first: false,
                 replacement: Replacement::Takes,
@@ -2955,6 +2959,7 @@ mod tests {
             },
             Case {
                 name: "no replay after assignment",
+                carried: &[],
                 prompts: &["a"],
                 assigned_first: true,
                 replacement: Replacement::Takes,
@@ -2964,6 +2969,7 @@ mod tests {
             },
             Case {
                 name: "nothing carried",
+                carried: &[],
                 prompts: &[],
                 assigned_first: false,
                 replacement: Replacement::Takes,
@@ -2973,6 +2979,7 @@ mod tests {
             },
             Case {
                 name: "replacement fails to start",
+                carried: &[],
                 prompts: &["a", "b"],
                 assigned_first: false,
                 replacement: Replacement::Fails,
@@ -2982,6 +2989,7 @@ mod tests {
             },
             Case {
                 name: "force stop during handoff",
+                carried: &[],
                 prompts: &["a"],
                 assigned_first: false,
                 replacement: Replacement::ForceStopped,
@@ -2991,7 +2999,38 @@ mod tests {
             },
             Case {
                 name: "user stop during handoff",
+                carried: &[],
                 prompts: &["a"],
+                assigned_first: false,
+                replacement: Replacement::UserStopped,
+                delivered: &[],
+                old_stop_publishes: false,
+                stopped: &["user_stopped"],
+            },
+            Case {
+                name: "second restart carries the earlier carried prompt first",
+                carried: &["a"],
+                prompts: &["b"],
+                assigned_first: false,
+                replacement: Replacement::Takes,
+                delivered: &["a", "b"],
+                old_stop_publishes: false,
+                stopped: &[],
+            },
+            Case {
+                name: "second restart with nothing newly typed",
+                carried: &["a"],
+                prompts: &[],
+                assigned_first: false,
+                replacement: Replacement::Takes,
+                delivered: &["a"],
+                old_stop_publishes: false,
+                stopped: &[],
+            },
+            Case {
+                name: "user stop after the second restart",
+                carried: &["a"],
+                prompts: &["b"],
                 assigned_first: false,
                 replacement: Replacement::UserStopped,
                 delivered: &[],
@@ -3056,6 +3095,9 @@ mod tests {
                 .acp_supervisor
                 .test_current_lease(&id)
                 .expect("worker installed");
+            old_lease.set_carried_prompts(crate::acp::acp_client::CarriedPrompts::for_test(
+                case.carried,
+            ));
             for text in case.prompts {
                 state
                     .acp_supervisor
