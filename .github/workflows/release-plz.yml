@@ -141,8 +141,10 @@ jobs:
       - name: Pin featured plugin releases
         id: pins
         if: steps.release_pr.outputs.branch != ''
+        # Read-only: this step compiles xtask and its dependency tree, so the
+        # write PAT must not be here. Public release lists need no write scope.
         env:
-          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           # One unpinnable upstream release must not hold back the others' pins.
@@ -174,6 +176,12 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add plugins/featured.toml
+          # Change detection compares with main, so an unchanged pin set on this
+          # branch leaves nothing staged and must not fail the job.
+          if git diff --cached --quiet; then
+            echo "::notice::The release PR already carries these pins."
+            exit 0
+          fi
           git commit -m "chore(plugins): pin featured plugin releases"
           # The write credential rides this one push, not the checkout.
           git -c 'credential.helper=!f() { echo username=x-access-token; echo password=$TOKEN; }; f' \
