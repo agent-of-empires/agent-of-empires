@@ -2790,9 +2790,8 @@ pub struct ServeConfig {
         label = "Remote access on autostart",
         widget = "toggle",
         global_only,
-        restart,
         web = "elevation:exposes the Daemon to the public internet",
-        summary = "Open a public tunnel when AoE starts the Daemon for you. Needs AOE_SERVE_PASSPHRASE."
+        summary = "Open a public tunnel the next time AoE autostarts the Daemon. Needs AOE_SERVE_PASSPHRASE. `aoe serve --restart` keeps the running exposure."
     )]
     pub remote: bool,
 
@@ -2803,9 +2802,8 @@ pub struct ServeConfig {
         label = "Tunnel name",
         widget = "optional_text",
         global_only,
-        restart,
         web = "elevation:chooses where the Daemon is exposed",
-        summary = "Use this named Cloudflare Tunnel for remote access. Leave empty for a quick tunnel."
+        summary = "Use this named Cloudflare Tunnel for remote access. Leave empty for a quick tunnel. Applies on the next autostart."
     )]
     pub tunnel_name: Option<String>,
 
@@ -2816,9 +2814,8 @@ pub struct ServeConfig {
         label = "Tunnel hostname",
         widget = "optional_text",
         global_only,
-        restart,
         web = "elevation:chooses where the Daemon is exposed",
-        summary = "Public hostname of the named tunnel, such as aoe.example.com."
+        summary = "Public hostname of the named tunnel, such as aoe.example.com. Applies on the next autostart."
     )]
     pub tunnel_url: Option<String>,
 
@@ -2828,9 +2825,8 @@ pub struct ServeConfig {
         label = "Skip Tailscale",
         widget = "toggle",
         global_only,
-        restart,
         web = "elevation:chooses where the Daemon is exposed",
-        summary = "Use Cloudflare for remote access even when Tailscale is installed."
+        summary = "Use Cloudflare for remote access even when Tailscale is installed. Applies on the next autostart."
     )]
     pub no_tailscale: bool,
 }
