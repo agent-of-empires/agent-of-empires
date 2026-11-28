@@ -43,67 +43,7 @@ static LIVE_SEND_WORKER_COUNTER: std::sync::atomic::AtomicU64 =
 static LIVE_CAPTURE_WORKER_TEST_COUNTER: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 #[cfg(all(unix, feature = "e2e-tests"))]
-static E2E_VT_ARM_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-#[cfg(all(unix, feature = "e2e-tests"))]
-fn e2e_vt_arm_gate() -> Option<std::path::PathBuf> {
-    let runtime_state = std::path::PathBuf::from(std::env::var_os("AOE_E2E_RUNTIME_STATE")?);
-    let gate = runtime_state.parent()?.join("vt-arm-gate");
-    gate.is_dir().then_some(gate)
-}
-
-#[cfg(all(unix, feature = "e2e-tests"))]
-fn e2e_publish_vt_arm(gate: &std::path::Path, name: &str, value: impl AsRef<[u8]>) -> Option<()> {
-    let path = gate.join(name);
-    let tmp = gate.join(format!(".{name}.tmp"));
-    std::fs::write(&tmp, value).ok()?;
-    std::fs::rename(tmp, path).ok()
-}
-
-#[cfg(all(unix, feature = "e2e-tests"))]
-fn e2e_hold_vt_arm(name: &str) -> Option<(std::path::PathBuf, u64)> {
-    let gate = e2e_vt_arm_gate()?;
-    let attempt = E2E_VT_ARM_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-    e2e_publish_vt_arm(&gate, &format!("attempt-{attempt}-target"), name)?;
-    if attempt == 1 {
-        e2e_publish_vt_arm(&gate, "attempt-1-held", b"held")?;
-        let release = gate.join("attempt-1-release");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while !release.exists() {
-            if std::time::Instant::now() >= deadline {
-                return None;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-    }
-    Some((gate, attempt))
-}
-
-#[cfg(all(unix, feature = "e2e-tests"))]
-fn e2e_report_vt_arm(
-    observation: Option<(std::path::PathBuf, u64)>,
-    channel: &Option<std::sync::Arc<crate::tmux::vt::VtChannel>>,
-) {
-    let Some((gate, attempt)) = observation else {
-        return;
-    };
-    let result = channel.as_ref().map_or_else(
-        || "none".to_string(),
-        |channel| {
-            let (input, owner) = channel.e2e_arm_result();
-            format!("{} {owner}", if input { "input" } else { "output" })
-        },
-    );
-    let _ = e2e_publish_vt_arm(&gate, &format!("attempt-{attempt}-result"), result);
-}
-
-#[cfg(all(unix, feature = "e2e-tests"))]
-fn e2e_vt_arm_settled() {
-    if let Some(gate) = e2e_vt_arm_gate() {
-        let attempt = E2E_VT_ARM_COUNTER.load(std::sync::atomic::Ordering::Relaxed);
-        let _ = e2e_publish_vt_arm(&gate, &format!("attempt-{attempt}-settled"), b"");
-    }
-}
+mod vt_arm_test_support;
 
 /// Default exit chord set: `C-q` alone, which works on mobile and restrictive SSH
 /// clients, is reachable on every shipped keyboard layout, and reads as "quit". Users who
@@ -869,7 +809,7 @@ impl<T: Send + Sync + 'static> PendingArm<T> {
             let _undelivered = sender.send(arm(&name)).is_err();
             #[cfg(feature = "e2e-tests")]
             if native_arm && _undelivered {
-                e2e_vt_arm_settled();
+                vt_arm_test_support::settled();
             }
             signal_capture_wake(&nudge);
         });
@@ -1483,7 +1423,7 @@ impl LiveCaptureWorker {
                     {
                         e2e_vt_arm_consumed = was_pending && pending_vt_arm.is_none();
                         if e2e_vt_arm_consumed && !vt_authorized {
-                            e2e_vt_arm_settled();
+                            vt_arm_test_support::settled();
                         }
                     }
                     if let Some((v, authority)) = armed {
@@ -1529,10 +1469,7 @@ impl LiveCaptureWorker {
                 }
                 #[cfg(all(unix, feature = "e2e-tests"))]
                 if let Some(source) = vt_source.as_ref().filter(|_| e2e_vt_arm_consumed) {
-                    if let Some(gate) = e2e_vt_arm_gate() {
-                        let (_, owner) = source.e2e_arm_result();
-                        let _ = e2e_publish_vt_arm(&gate, "adopted-owner", owner);
-                    }
+                    vt_arm_test_support::adopted(source);
                 }
                 #[cfg(unix)]
                 if !clipboard_capture_enabled {
@@ -1657,7 +1594,7 @@ impl LiveCaptureWorker {
                                 Some(lease.clone()),
                                 move |name| {
                                     #[cfg(feature = "e2e-tests")]
-                                    let observation = e2e_hold_vt_arm(name);
+                                    let observation = vt_arm_test_support::hold(name);
                                     let channel = lease
                                         .with_valid_effect(|| {
                                             let deadline = crate::tmux::TmuxCommandDeadline::new();
@@ -1667,7 +1604,7 @@ impl LiveCaptureWorker {
                                         })
                                         .and_then(Result::ok);
                                     #[cfg(feature = "e2e-tests")]
-                                    e2e_report_vt_arm(observation, &channel);
+                                    vt_arm_test_support::report(observation, channel.as_deref());
                                     channel
                                 },
                             ));
