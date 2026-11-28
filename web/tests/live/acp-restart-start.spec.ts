@@ -97,20 +97,27 @@ test("Restart on the startup line replaces a start stuck in session/new, again i
   await expect(page.getByText(PROMPT)).toBeVisible();
   await expect(composer).toBeEnabled();
   // The prompt accepted during the stalled start reaches the replacement once, with no resend.
+  const isPromptSent = (e: Record<string, unknown>) =>
+    (e.UserPromptSent as { text?: string } | undefined)?.text === PROMPT;
+  const stoppedReason = (e: Record<string, unknown>) => (e.Stopped as { reason?: string } | undefined)?.reason;
+  const readLog = async () =>
+    (JSON.parse(await replayJson(serve.baseUrl, session!.id)) as { event: Record<string, unknown> }[]).map(
+      ({ event }) => event,
+    );
   await expect
     .poll(
       async () => {
-        const log = (
-          JSON.parse(await replayJson(serve.baseUrl, session!.id)) as { event: Record<string, unknown> }[]
-        ).map(({ event }) => event);
-        const sent = log.findIndex((e) => (e.UserPromptSent as { text?: string } | undefined)?.text === PROMPT);
-        return (
-          sent >= 0 &&
-          log.slice(sent).some((e) => (e.Stopped as { reason?: string } | undefined)?.reason === "prompt_complete")
-        );
+        const log = await readLog();
+        const sent = log.findIndex(isPromptSent);
+        return sent >= 0 && log.some((e, i) => i > sent && stoppedReason(e) === "prompt_complete");
       },
       { timeout: 15_000 },
     )
     .toBe(true);
+  const log = await readLog();
+  const sent = log.findIndex(isPromptSent);
+  const done = log.findIndex((e, i) => i > sent && stoppedReason(e) === "prompt_complete");
+  expect(log.filter(isPromptSent)).toHaveLength(1);
+  expect(log.slice(sent, done).map(stoppedReason)).not.toContain("user_stopped");
   expect(deliveries()).toBe(1);
 });
