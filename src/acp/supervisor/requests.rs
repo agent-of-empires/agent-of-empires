@@ -228,18 +228,18 @@ impl<S: BroadcastSink> Supervisor<S> {
         }
     }
 
-    /// Prompts a restart is still handing to its replacement worker, from
-    /// either side of the replacement's admission, are dropped.
-    fn drop_carried_prompts(&self, session_id: &str) {
-        if let Some((.., carried)) = lock_recover(&self.restart_requests).get(session_id) {
-            carried.clear();
-        }
-        if let Some(carried) = lock_recover(&self.lifecycle)
+    /// Drops the prompts a restart is still handing to its replacement worker,
+    /// from either side of the replacement's admission. True if any remained,
+    /// which makes the caller owner of their `Stopped`.
+    pub(super) fn drop_carried_prompts(&self, session_id: &str) -> bool {
+        let from_restart = lock_recover(&self.restart_requests)
+            .get(session_id)
+            .is_some_and(|(.., carried)| carried.clear());
+        let from_lease = lock_recover(&self.lifecycle)
             .current_lease(session_id)
             .and_then(|lease| lease.carried_prompts())
-        {
-            carried.clear();
-        }
+            .is_some_and(|carried| carried.clear());
+        from_restart || from_lease
     }
 
     /// Ends the turns of carried prompts that never reached a worker.
@@ -257,7 +257,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     /// User-initiated "Force stop".
     pub async fn force_end_turn(&self, session_id: &str) {
         debug!(target: "acp.supervisor", session = %session_id, "force stop requested");
-        self.drop_carried_prompts(session_id);
+        let _ = self.drop_carried_prompts(session_id);
         let delivered = match self.client_for_session(session_id).await {
             Ok(client) => client.force_cancel().await.map_err(SupervisorError::Acp),
             Err(error) => Err(error),
