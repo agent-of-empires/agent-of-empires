@@ -1788,15 +1788,68 @@ impl RunnerProcessGuard {
         Ok(())
     }
 
+    /// Parent-PID descendants of the attested runner, bound to their start identity. Taken
+    /// before any signal: once the group dies, a `setsid` child is reparented and no walk finds
+    /// it. Best effort: a process forked after this snapshot is missed.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn capture_descendants(&self) -> anyhow::Result<Vec<platform::ProcessHandle>> {
+        let attested = !self.obsolete
+            && self.fingerprint.is_some()
+            && runner_birth_identity(self.pid)?
+                .is_some_and(|birth| Some(birth.fingerprint()) == self.fingerprint);
+        if !attested {
+            return Ok(Vec::new());
+        }
+        let mut handles = Vec::new();
+        for pid in platform::collect_pid_tree(self.pid) {
+            if pid == self.pid {
+                continue;
+            }
+            let Some(start_id) = platform::process_start_id(pid).ok().flatten() else {
+                continue;
+            };
+            if let Some(handle) =
+                platform::ProcessHandle::capture(&PrimeProcessIdentity { pid, start_id })
+                    .ok()
+                    .flatten()
+            {
+                handles.push(handle);
+            }
+        }
+        Ok(handles)
+    }
+
     pub(crate) fn settle(&self, grace: Duration) -> anyhow::Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let descendants = self.capture_descendants()?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let signal_descendants = |signal: i32| -> anyhow::Result<()> {
+            for handle in &descendants {
+                handle.signal(signal)?;
+            }
+            Ok(())
+        };
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let descendants_executing = || -> anyhow::Result<bool> {
+            for handle in &descendants {
+                if !handle.exited()? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let (signal_descendants, descendants_executing) = (|_: i32| Ok(()), || anyhow::Ok(false));
         self.signal(libc::SIGTERM)?;
+        signal_descendants(libc::SIGTERM)?;
         let term_deadline = Instant::now() + grace;
         let kill_deadline = term_deadline + Duration::from_secs(5);
         let mut killed = false;
-        while self.executing()? {
+        while self.executing()? || descendants_executing()? {
             let now = Instant::now();
             if now >= term_deadline && !killed {
                 self.signal(libc::SIGKILL)?;
+                signal_descendants(libc::SIGKILL)?;
                 killed = true;
             }
             anyhow::ensure!(
@@ -2658,6 +2711,36 @@ fn signal_process_tree(pid: u32, signal: Signal) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn settle_stops_a_setsid_descendant_outside_the_runner_group() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        let mut runner = Command::new("sh")
+            .args(["-c", "setsid sleep 600 & echo $!; exec cat"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(runner.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let child: u32 = line.trim().parse().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while platform::process_group_id(child).unwrap() == Some(runner.id()) {
+            assert!(Instant::now() < deadline, "the child never left the group");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let birth = runner_birth_identity(runner.id()).unwrap().unwrap();
+        let guard = RunnerProcessGuard::capture(runner.id(), Some(birth.fingerprint())).unwrap();
+        guard.settle(Duration::from_secs(2)).unwrap();
+        let _ = runner.wait();
+        assert!(!process_executing(child).unwrap(), "setsid child survived");
+    }
 
     #[test]
     fn environment_entry_must_match_a_whole_word() {
