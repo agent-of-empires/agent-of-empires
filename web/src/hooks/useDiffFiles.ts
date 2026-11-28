@@ -12,7 +12,10 @@ interface UseDiffFilesResult {
   perRepoBases: RepoBase[];
   warning: string | null;
   loading: boolean;
+  /** Bumps on bases, warning or scope changes only. */
   revision: number;
+  /** Bumps on every file-list change. */
+  filesRevision: number;
   refresh: () => void;
   /** The scope the shown files were computed for. */
   scope: DiffScope;
@@ -29,6 +32,7 @@ export function useDiffFiles(
   const [warning, setWarning] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [revision, setRevision] = useState(0);
+  const [filesRevision, setFilesRevision] = useState(0);
   const lastFilesFingerprintRef = useRef("");
   const lastMetaFingerprintRef = useRef("");
   const requestIdRef = useRef(0);
@@ -68,6 +72,7 @@ export function useDiffFiles(
         setFiles(resp.files);
         setPerRepoBases(resp.per_repo_bases);
         setWarning(resp.warning ?? null);
+        setFilesRevision((r) => r + 1);
         if (metaChanged) setRevision((r) => r + 1);
       }
       if (enabledRef.current && diffPanelSeenForRef.current !== capturedSessionId) {
@@ -87,6 +92,7 @@ export function useDiffFiles(
     if (sessionId === null) {
       setLoading(false);
       setRevision(0);
+      setFilesRevision(0);
     } else {
       setLoading(true);
     }
@@ -131,6 +137,7 @@ export function useDiffFiles(
     warning,
     loading,
     revision,
+    filesRevision,
     refresh: fetchFiles,
     scope,
   };

@@ -53,7 +53,7 @@ it("polls where only another file changes neither refetch nor remount the open f
 
   const { result } = renderHook(() => {
     const diff = useDiffFiles("s1", true);
-    const fileRevision = selectedFileRevision(diff.revision, { path: "b.ts" }, diff.files);
+    const fileRevision = selectedFileRevision(diff.revision, diff.filesRevision, { path: "b.ts" }, diff.files);
     useFileContents("s1", "b.ts", undefined, fileRevision);
     return { diff, fileRevision };
   });
