@@ -1336,14 +1336,17 @@ export function SessionWizard({
           )}
         </FieldRow>
         {issueText && (
-          <SwitchRow
-            label="Issue text"
-            switchLabel="Add the issue text to the prompt"
-            testId="wizard-issue-text-row"
-            checked={d.includeIssueText}
-            onChange={(v) => handleChange("includeIssueText", v)}
-            summary="Add the GitHub issue to the prompt. Not checked by AoE."
-          />
+          <div data-testid="wizard-issue-text-row" className="[&>div]:border-b-0">
+            <SwitchRow
+              label="Issue text"
+              switchLabel="Add the issue text to the prompt"
+              checked={d.includeIssueText}
+              onChange={(v) => handleChange("includeIssueText", v)}
+            />
+            <p className="px-4 pb-2 md:px-3 text-[13px] md:text-xs text-text-dim">
+              Add the GitHub issue to the prompt. Not checked by AoE.
+            </p>
+          </div>
         )}
       </RowGroup>
       {pullOffer && (
