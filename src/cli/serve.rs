@@ -4671,7 +4671,7 @@ mod tests {
         fn only_a_fresh_web_autostart_reads_the_tunnel_settings() {
             let _guard = crate::session::test_support::isolate_app_dir();
             write_config(CONFIG);
-            std::env::remove_var("AOE_SERVE_PASSPHRASE");
+            let _env = crate::session::test_support::EnvGuard::unset(&["AOE_SERVE_PASSPHRASE"]);
 
             let mut fresh = serve_args(&["aoe", "serve", "--daemon"]);
             fresh.resolve_launch(None).unwrap();
