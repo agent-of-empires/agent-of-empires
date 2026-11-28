@@ -938,21 +938,27 @@ async fn save_settings_patch(
         rewrite_plugin_sections(&mut written);
         let recorded = machine.clone();
         let stamp = stamp.clone();
-        match write
-            .run(move |applied| {
-                let result = apply_machine_patch(&written);
-                if result.is_ok() {
-                    record_applied(applied, stamp.as_ref(), "", &recorded);
-                }
-                result
-            })
-            .await
-        {
-            Ok((Ok((config, changed)), held)) => {
-                write = held;
-                logging_changed = changed;
+        let host = state.plugin_host.clone();
+        // Its own task, so a write that lands after its handler is cancelled still applies the
+        // logging filter and notifies plugins: a retry of its stamp is refused as stale.
+        let landed = tokio::spawn(async move {
+            let ran = write
+                .run(move |applied| {
+                    let result = apply_machine_patch(&written);
+                    if result.is_ok() {
+                        record_applied(applied, stamp.as_ref(), "", &recorded);
+                        #[cfg(test)]
+                        settings_write_pause(
+                            &MACHINE_SETTINGS_WRITTEN,
+                            stamp.as_ref().map_or("", |stamp| stamp.tab.as_str()),
+                        );
+                    }
+                    result
+                })
+                .await;
+            if let Ok((Ok((config, changed)), _)) = &ran {
                 // No-op and restart-only edits preserve temporary runtime filters.
-                if logging_changed {
+                if *changed {
                     if let Ok(app_dir) = crate::session::get_app_dir() {
                         crate::logging::apply_persisted_config(
                             &config.logging.default_level,
@@ -961,13 +967,18 @@ async fn save_settings_patch(
                         );
                     }
                 }
-                // Tell each touched plugin's worker its settings changed (#2897),
-                // after the durable write. Best-effort; config.get is the fallback.
-                if !plugin_changes.is_empty() {
-                    if let Some(host) = &state.plugin_host {
-                        host.emit_settings_changed(&plugin_changes, None).await;
-                    }
+                // Tell each touched plugin's worker its settings changed (#2897).
+                // Best-effort; config.get is the fallback.
+                if let Some(host) = host.filter(|_| !plugin_changes.is_empty()) {
+                    host.emit_settings_changed(&plugin_changes, None).await;
                 }
+            }
+            ran
+        });
+        match landed.await.and_then(|ran| ran) {
+            Ok((Ok((config, changed)), held)) => {
+                write = held;
+                logging_changed = changed;
                 machine_config = Some(config);
             }
             Ok((Err(e), _)) => {
@@ -2597,6 +2608,11 @@ static PROFILE_PATCH_CHECKED: std::sync::Mutex<Option<ProfileCommitPause>> =
 /// Pauses a settings save of `profile` before it reads back the layer it answers with.
 #[cfg(test)]
 static SETTINGS_READ_BACK: std::sync::Mutex<Option<ProfileCommitPause>> =
+    std::sync::Mutex::new(None);
+
+/// Pauses a machine-wide settings save stamped from tab `profile` once its write has landed.
+#[cfg(test)]
+static MACHINE_SETTINGS_WRITTEN: std::sync::Mutex<Option<ProfileCommitPause>> =
     std::sync::Mutex::new(None);
 
 #[cfg(test)]
@@ -5112,6 +5128,82 @@ command = "zzzeta"
                 );
             }
         }
+        Ok(())
+    }
+
+    /// A machine-wide save cancelled after its write lands still tells the plugin it changed: a
+    /// retry of its stamp is stale, so nothing else would.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
+    async fn a_cancelled_plugin_settings_save_still_notifies_the_plugin() -> anyhow::Result<()> {
+        use serde_json::json;
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let source = tempfile::tempdir()?;
+        std::fs::write(
+            source.path().join("aoe-plugin.toml"),
+            "id = \"acme.notify\"\nname = \"Notify\"\nversion = \"1.0.0\"\napi_version = 14\n[[settings]]\nkey = \"text\"\nlabel = \"Text\"\ntype = \"string\"\ndefault = \"old\"\n",
+        )?;
+        crate::plugin::install::install(source.path().to_str().unwrap(), true, false).await?;
+        let state =
+            crate::server::test_support::build_test_app_state_configured(Vec::new(), |state| {
+                state.plugin_host = Some(
+                    crate::plugin::host::PluginHost::new(
+                        &crate::session::get_app_dir().unwrap(),
+                        "default",
+                        None,
+                        state.runtime.work.clone(),
+                    )
+                    .unwrap(),
+                );
+            });
+        let host = state.plugin_host.clone().unwrap();
+        let save = |state: Arc<AppState>| async move {
+            let mut headers = HeaderMap::new();
+            headers.insert(WRITE_STAMP_HEADER, "notify-tab.1".parse().unwrap());
+            update_settings(
+                State(state),
+                axum::extract::Query(SettingsQuery {
+                    profile: None,
+                    layer: Some("machine".into()),
+                }),
+                headers,
+                None,
+                Some(axum::Extension(Principal::LocalPeer { uid: 0 })),
+                Ok(Json(json!({"plugin:acme.notify": {"text": "new"}}))),
+            )
+            .await
+            .into_response()
+        };
+        let (entered, written) = tokio::sync::oneshot::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        *MACHINE_SETTINGS_WRITTEN.lock().unwrap() = Some(ProfileCommitPause {
+            profile: "notify-tab".into(),
+            entered,
+            resume: paused,
+        });
+        let mut patch = tokio::spawn(save(state.clone()));
+        reach_checkpoint(&MACHINE_SETTINGS_WRITTEN, written, &mut patch, "the save").await;
+        let before = host.settings_revision_for_test();
+        patch.abort();
+        assert!(patch.await.unwrap_err().is_cancelled());
+        resume.send(())?;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while host.settings_revision_for_test() == before {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "a cancelled save's write didn't notify its plugin"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            save(state.clone()).await.status(),
+            StatusCode::CONFLICT,
+            "a retry of the landed stamp must be stale"
+        );
+        let settings =
+            serde_json::to_value(&crate::session::Config::load()?.plugins["acme.notify"].settings)?;
+        assert_eq!(settings["text"], json!("new"));
         Ok(())
     }
 

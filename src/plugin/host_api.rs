@@ -178,7 +178,7 @@ impl HostApiState {
             + 1
     }
 
-    fn settings_revision(&self) -> u64 {
+    pub(super) fn settings_revision(&self) -> u64 {
         self.settings_revision
             .load(std::sync::atomic::Ordering::Acquire)
     }

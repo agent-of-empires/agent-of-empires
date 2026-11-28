@@ -479,6 +479,11 @@ impl PluginHost {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn settings_revision_for_test(&self) -> u64 {
+        self.api.settings_revision()
+    }
+
     /// Emit `plugin.settings.changed` to each plugin whose settings a write
     /// just changed (#2897). Bumps the shared settings revision once, then
     /// sends `{revision, changed_keys}` to each plugin's live worker; a
