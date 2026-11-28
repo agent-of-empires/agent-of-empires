@@ -42,6 +42,7 @@ test.describe("Session trash flow", () => {
     await expect(trashToggle(page)).toBeVisible({ timeout: 10_000 });
     await expect(sessionRows(page)).toHaveCount(1);
     expect(handle.listScopes).not.toContain("trashed");
+    expect(handle.listScopes).toContain("untrashed");
 
     await openTrash(page, 1);
     await expect(trashRows(page).filter({ hasText: "story-gone" })).toBeVisible();
