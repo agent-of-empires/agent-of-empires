@@ -73,19 +73,20 @@ fn compare_versions(daemon: Option<&str>, app: &str) -> Option<VersionOrder> {
     }
 }
 
-fn version_mismatch(daemon: Option<&str>) -> Option<VersionMismatch> {
+/// `pid` is the peer-verified Daemon; without one no restart is offered.
+fn version_mismatch(daemon: Option<&str>, pid: Option<u32>) -> Option<VersionMismatch> {
     use crate::daemon::OutdatedDaemonRemedy as Remedy;
     use crate::tui::dialogs::{DaemonAttention, SkewRemedy};
     let app = env!("CARGO_PKG_VERSION");
     let remedy = match compare_versions(daemon, app)? {
         VersionOrder::Newer => SkewRemedy::Newer,
-        VersionOrder::Older => match crate::cli::serve::daemon_pid()
-            .map_or(Remedy::External, crate::cli::serve::outdated_daemon_remedy)
-        {
-            Remedy::Restart(daemon) => SkewRemedy::Restart(daemon),
-            Remedy::Command => SkewRemedy::Command,
-            Remedy::External => SkewRemedy::Manual,
-        },
+        VersionOrder::Older => {
+            match pid.map_or(Remedy::External, crate::cli::serve::outdated_daemon_remedy) {
+                Remedy::Restart(daemon) => SkewRemedy::Restart(daemon),
+                Remedy::Command => SkewRemedy::Command,
+                Remedy::External => SkewRemedy::Manual,
+            }
+        }
     };
     let daemon = daemon.map_or("unknown version".to_owned(), |version| {
         format!("v{version}")
@@ -94,6 +95,24 @@ fn version_mismatch(daemon: Option<&str>) -> Option<VersionMismatch> {
         attention: DaemonAttention::VersionSkew(remedy),
         detail: format!("{daemon}, AoE is v{app}"),
     })
+}
+
+/// The Daemon's version and pid from one peer-verified probe. Without a verified peer the
+/// handshake version is all there is, and there is no pid.
+async fn pinned_daemon(
+    client: &crate::daemon::DaemonClient,
+    handshake_version: Option<String>,
+) -> (Option<String>, Option<u32>) {
+    if client.unix_path().is_none() {
+        return (handshake_version, None);
+    }
+    let Ok(Some(pid)) = tokio::task::spawn_blocking(crate::cli::serve::daemon_pid).await else {
+        return (handshake_version, None);
+    };
+    match client.runtime_info_for_peer(pid).await {
+        Ok(info) => (info.app_version, Some(pid)),
+        Err(_) => (handshake_version, None),
+    }
 }
 
 /// Where the sidebar's daemon-owned state currently comes from.
@@ -1041,10 +1060,12 @@ impl SessionFeed {
                 diagnostics.send_replace(connection.info().owner_diagnostics.clone());
                 cityhall.store(connection.info().cityhall_mode, Ordering::SeqCst);
                 read_only.store(connection.info().read_only, Ordering::SeqCst);
-                let app_version = connection.info().app_version.clone();
-                let mismatch =
-                    tokio::task::spawn_blocking(move || version_mismatch(app_version.as_deref()))
-                        .await?;
+                let (app_version, pid) =
+                    pinned_daemon(&client, connection.info().app_version.clone()).await;
+                let mismatch = tokio::task::spawn_blocking(move || {
+                    version_mismatch(app_version.as_deref(), pid)
+                })
+                .await?;
                 *mismatch_cell.lock().unwrap() = mismatch;
                 set_grant(&grant, connection.mutations_allowed());
                 set_grant(&native_grant, connection.native_interaction_allowed());
@@ -2885,6 +2906,16 @@ mod tests {
                 "{daemon:?} vs {app}"
             );
         }
+    }
+
+    #[test]
+    fn an_outdated_daemon_without_a_verified_peer_is_never_offered_a_restart() {
+        use crate::tui::dialogs::{DaemonAttention, SkewRemedy};
+        let skew = version_mismatch(Some("0.0.1"), None).expect("older Daemon");
+        assert_eq!(
+            skew.attention,
+            DaemonAttention::VersionSkew(SkewRemedy::Manual)
+        );
     }
 
     #[test]
