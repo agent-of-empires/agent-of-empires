@@ -714,25 +714,24 @@ mod tests {
     }
 
     #[test]
-    fn a_write_inside_the_racy_window_is_rehashed() {
-        let (_dir, roots, instance) = fixture();
-        let target = roots[0].join("a.txt");
-        fs::write(&target, "original").unwrap();
-        let modified = fs::metadata(&target).unwrap().modified().unwrap();
-        let confined = project_file(&roots, FsPath::new("a.txt")).unwrap();
-        let poll =
-            || read_file_snapshot(&roots, &confined, Some(&instance), false, true, true).unwrap();
-        let before = poll();
-        fs::write(&target, "0riginal").unwrap();
-        fs::File::options()
-            .write(true)
-            .open(&target)
-            .unwrap()
-            .set_times(fs::FileTimes::new().set_modified(modified))
-            .unwrap();
-        let reads = poll_reads();
-        assert_ne!(poll().version, before.version);
-        assert_eq!(poll_reads(), reads + 1);
+    fn stamps_inside_or_after_the_racy_window_are_not_trusted() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        let stamp = |mtime: u64, ctime: u64| Stamp {
+            dev: 1,
+            ino: 1,
+            len: 1,
+            mtime_ns: i128::from(mtime) * 1_000_000_000,
+            ctime_ns: i128::from(ctime) * 1_000_000_000,
+            mode: 0o644,
+        };
+        for (mtime, ctime, racy) in [
+            (990, 990, false),
+            (990, 999, true),
+            (999, 990, true),
+            (1_005, 990, true),
+        ] {
+            assert_eq!(stamp(mtime, ctime).racy(now), racy, "{mtime} {ctime}");
+        }
     }
 
     #[test]
