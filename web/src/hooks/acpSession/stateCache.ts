@@ -3,6 +3,7 @@
 import { useCallback, useSyncExternalStore } from "react";
 import { lastUserBoundaryIndex } from "../../lib/acpHistoryWindow";
 import {
+  BACKGROUND_TASK_STATUSES,
   emptyAcpState,
   normaliseTurnState,
   type AcpState,
@@ -239,6 +240,12 @@ function reopenState(state: AcpState): AcpState {
   return state;
 }
 
+function isTaskRecord(t: unknown): boolean {
+  if (typeof t !== "object" || t === null) return false;
+  const { taskId, status } = t as Partial<BackgroundTask>;
+  return typeof taskId === "string" && BACKGROUND_TASK_STATUSES.some((s) => s === status);
+}
+
 export function loadPersistedState(sessionId: string): AcpState | undefined {
   if (typeof window === "undefined") return undefined;
   try {
@@ -257,7 +264,8 @@ export function loadPersistedState(sessionId: string): AcpState | undefined {
         // Merge over defaults so entries from an older bundle gain newly added fields.
         base = { ...emptyAcpState(), ...(state as AcpState) };
         // An older bundle stored task ids rather than records; the daemon's snapshot refills them.
-        if (!base.backgroundTasks.every((t) => typeof t === "object")) base.backgroundTasks = [];
+        if (!Array.isArray(base.backgroundTasks) || !base.backgroundTasks.every(isTaskRecord))
+          base.backgroundTasks = [];
       }
     }
     // Unconfirmed rows outlive a missing or evicted transcript.
