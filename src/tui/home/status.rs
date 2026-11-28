@@ -478,16 +478,18 @@ impl HomeView {
                 .find(|row| row.idempotency_key.as_deref() == Some(pending.request_key.as_str()))
                 .map(|row| row.id.as_str())
         });
+        let shown_profiles: Vec<_> = snapshot
+            .contents
+            .profiles
+            .iter()
+            .filter(|profile| {
+                self.active_profile
+                    .as_ref()
+                    .is_none_or(|active| *active == profile.name)
+            })
+            .collect();
         let mut opened_storages = HashMap::new();
-        let mut profile_loads = HashMap::new();
-        for profile in &snapshot.contents.profiles {
-            if self
-                .active_profile
-                .as_ref()
-                .is_some_and(|active| *active != profile.name)
-            {
-                continue;
-            }
+        for profile in &shown_profiles {
             // A peer can delete and recreate the profile between snapshots; a
             // store bound to the replaced directory never reads again.
             let bound = self
@@ -500,6 +502,11 @@ impl HomeView {
                     Storage::open(&profile.name, self.file_watch.clone())?,
                 );
             }
+        }
+        // A new store has unread rows and unwired watches.
+        let refresh_metadata = refresh_metadata || !opened_storages.is_empty();
+        let mut profile_loads = HashMap::new();
+        for profile in &shown_profiles {
             let needs_metadata = refresh_metadata
                 || snapshot.contents.sessions.iter().any(|row| {
                     row.profile == profile.name
