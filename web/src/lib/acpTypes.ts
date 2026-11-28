@@ -1820,7 +1820,11 @@ export function applyReducedState(
     sessionNotices: reduced.session_notices ?? [],
     // Likewise authoritative: a task that started before the replay window
     // has no start event here, yet the session is still busy.
-    backgroundTasks: restoreBackgroundTasks(state.backgroundTasks, reduced.background_tasks ?? []),
+    backgroundTasks: restoreBackgroundTasks(
+      state.backgroundTasks,
+      reduced.background_tasks ?? [],
+      seq !== undefined && seq < state.lastSeq,
+    ),
     workflowRuns: restoreWorkflowRuns(state.workflowRuns, reduced.workflow_runs ?? []),
     lifecycleRuns: (reduced.lifecycle_runs ?? []).map((r) => ({ runId: r.run_id, progress: r.progress ?? null })),
     subagents: mergeSubagents(state.subagents, reduced.subagents ?? [], seq === undefined || seq >= state.lastSeq),
@@ -1830,10 +1834,12 @@ export function applyReducedState(
 }
 
 /** A snapshot older than a finish already applied must not reopen the task.
- *  A reused task id has a different start time, so it still replaces the run. */
+ *  A reused task id has a different start time, so it still replaces the run.
+ *  Two absent start times match only when the snapshot is `stale`. */
 function restoreBackgroundTasks(
   local: BackgroundTask[],
   records: NonNullable<ReducedState["background_tasks"]>,
+  stale: boolean,
 ): BackgroundTask[] {
   // An older daemon sent plain ids.
   return records
@@ -1841,7 +1847,13 @@ function restoreBackgroundTasks(
     .map((r) => {
       const startedAt = r.started_at ?? null;
       const status = r.status;
-      const done = local.find((t) => t.taskId === r.task_id && t.status !== "running" && t.startedAt === startedAt);
+      const done = local.find(
+        (t) =>
+          t.taskId === r.task_id &&
+          t.status !== "running" &&
+          t.startedAt === startedAt &&
+          (startedAt !== null || stale),
+      );
       if (done && status === "running") return done;
       return {
         taskId: r.task_id,
