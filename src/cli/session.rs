@@ -497,7 +497,7 @@ async fn archive_session(profile: &str, args: ArchiveArgs) -> Result<()> {
 }
 
 async fn unarchive_session(profile: &str, args: SessionIdArgs) -> Result<()> {
-    set_archived(profile, &args.identifier, false, true, "Unarchived").await
+    set_archived(profile, &args.identifier, false, false, "Unarchived").await
 }
 
 async fn set_archived(
