@@ -5115,6 +5115,41 @@ command = "zzzeta"
         Ok(())
     }
 
+    /// Waits for `op` to signal `entered` from `slot`'s pause. If `op` answers first, or never
+    /// gets there, it clears the slot and fails with what `op` answered instead of hanging.
+    async fn reach_checkpoint(
+        slot: &std::sync::Mutex<Option<ProfileCommitPause>>,
+        entered: tokio::sync::oneshot::Receiver<()>,
+        op: &mut tokio::task::JoinHandle<axum::response::Response>,
+        what: &str,
+    ) {
+        let answered = tokio::select! {
+            reached = entered => {
+                if reached.is_ok() {
+                    return;
+                }
+                None
+            }
+            answer = &mut *op => Some(answer),
+            () = tokio::time::sleep(std::time::Duration::from_secs(10)) => None,
+        };
+        slot.lock().unwrap().take();
+        match answered {
+            Some(Ok(answer)) => {
+                let status = answer.status();
+                let body = axum::body::to_bytes(answer.into_body(), usize::MAX)
+                    .await
+                    .unwrap_or_default();
+                panic!(
+                    "{what} answered {status} before its checkpoint: {}",
+                    String::from_utf8_lossy(&body)
+                );
+            }
+            Some(Err(e)) => panic!("{what} ended before its checkpoint: {e}"),
+            None => panic!("{what} never reached its checkpoint"),
+        }
+    }
+
     /// A rename or delete reaching the profile between a settings save's check and its write
     /// waits for the write, even when the request is cancelled, so nothing recreates the old
     /// name. A cancelled save still records its stamp, so an older write of the leaf is stale.
@@ -5201,8 +5236,8 @@ command = "zzzeta"
                 entered,
                 resume: paused,
             });
-            let patch = tokio::spawn(save(state.clone(), via_settings, format!("{tab}.5")));
-            checked.await?;
+            let mut patch = tokio::spawn(save(state.clone(), via_settings, format!("{tab}.5")));
+            reach_checkpoint(&PROFILE_PATCH_CHECKED, checked, &mut patch, name).await;
             assert!(
                 state.profile_namespace.try_write().is_err(),
                 "{name}: the save must hold the namespace between its check and its write"
@@ -5277,7 +5312,7 @@ command = "zzzeta"
             entered,
             resume: paused,
         });
-        let patch = tokio::spawn({
+        let mut patch = tokio::spawn({
             let state = state.clone();
             async move {
                 let query = SettingsQuery {
@@ -5298,7 +5333,7 @@ command = "zzzeta"
                 .into_response()
             }
         });
-        read_back.await?;
+        reach_checkpoint(&SETTINGS_READ_BACK, read_back, &mut patch, "the save").await;
         assert!(
             state.profile_namespace.try_write().is_err(),
             "the save released the namespace before its read-back"
@@ -5362,7 +5397,7 @@ command = "zzzeta"
             entered,
             resume: paused,
         });
-        let rename = tokio::spawn(commit_profile(
+        let mut rename = tokio::spawn(commit_profile(
             state.clone(),
             crate::daemon::ProfileMutation::Rename {
                 name: "work".into(),
@@ -5372,7 +5407,7 @@ command = "zzzeta"
             },
         ));
         // Paused under the namespace, with the directory moved and the served name not yet.
-        committed.await?;
+        reach_checkpoint(&PROFILE_COMMIT_PAUSE, committed, &mut rename, "the rename").await;
         assert_eq!(&*state.served_profile(), "work");
         let save = update_settings(
             State(state.clone()),
