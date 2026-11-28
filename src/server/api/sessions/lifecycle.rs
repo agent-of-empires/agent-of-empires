@@ -5100,6 +5100,13 @@ pub async fn update_session_snooze(
         Err(rej) => return rej.into_response(),
     };
 
+    if body.use_default && body.minutes.is_some() {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "validation_failed",
+            "use_default and minutes are mutually exclusive".to_string(),
+        );
+    }
     // Share the CLI and TUI duration bounds.
     if let Some(minutes) = body.minutes {
         if let Err(msg) = crate::session::validate_snooze_duration(minutes as u64) {
@@ -5132,7 +5139,17 @@ pub async fn update_session_snooze(
         (structured_view, inst.source_profile.clone())
     };
 
-    let minutes = body.minutes;
+    let minutes = if body.use_default {
+        let minutes = crate::session::config::profile_config::resolve_config_or_warn(&profile)
+            .session
+            .snooze_duration_minutes;
+        if let Err(msg) = crate::session::validate_snooze_duration(minutes as u64) {
+            return api_error(StatusCode::BAD_REQUEST, "validation_failed", msg);
+        }
+        Some(minutes)
+    } else {
+        body.minutes
+    };
 
     let persist_id = id.clone();
     let committed = commit_profile_update(

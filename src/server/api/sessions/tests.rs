@@ -7747,7 +7747,10 @@ async fn worker_stopping_handlers_wait_for_an_in_flight_submission() {
             "snooze" => update_session_snooze(
                 State(state),
                 Path(id),
-                Ok(Json(UpdateSnoozeBody { minutes: Some(30) })),
+                Ok(Json(UpdateSnoozeBody {
+                    minutes: Some(30),
+                    use_default: false,
+                })),
             )
             .await
             .into_response(),
@@ -17618,4 +17621,63 @@ async fn missing_path_and_branch_refusals_carry_their_code() {
         .unwrap();
         assert_eq!(code(&create_failure_response(failure)), Some(expected));
     }
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn snooze_use_default_resolves_profile_config_on_the_daemon() -> anyhow::Result<()> {
+    let _guard = crate::session::test_support::isolate_app_dir();
+    crate::session::config::update_config(|c| c.session.snooze_duration_minutes = 7)?;
+    let mut row = Instance::new("snooze-default", "/tmp/snooze-default");
+    row.source_profile = "receipt".into();
+    let id = row.id.clone();
+    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+    let storage = Storage::new("receipt", state.file_watch.clone())?;
+    storage.update(|rows, _| {
+        rows.push(row);
+        Ok(())
+    })?;
+    *state.canonical_metadata.write().await =
+        crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
+    state.runtime.publish(&state).await?;
+
+    let conflict = update_session_snooze(
+        State(state.clone()),
+        Path(id.clone()),
+        Ok(Json(UpdateSnoozeBody {
+            minutes: Some(5),
+            use_default: true,
+        })),
+    )
+    .await
+    .into_response();
+    assert_eq!(conflict.status(), StatusCode::BAD_REQUEST);
+    assert!(storage
+        .load()?
+        .iter()
+        .all(|row| row.snoozed_until.is_none()));
+
+    let response = update_session_snooze(
+        State(state.clone()),
+        Path(id.clone()),
+        Ok(Json(UpdateSnoozeBody {
+            minutes: None,
+            use_default: true,
+        })),
+    )
+    .await
+    .into_response();
+    assert_eq!(response.status(), StatusCode::OK);
+    let stored = storage.load()?;
+    let until = stored
+        .iter()
+        .find(|row| row.id == id)
+        .unwrap()
+        .snoozed_until;
+    let remaining = until.unwrap() - crate::time::Timestamp::now();
+    assert!(
+        remaining > crate::time::Duration::minutes(6)
+            && remaining <= crate::time::Duration::minutes(7)
+    );
+    Ok(())
 }

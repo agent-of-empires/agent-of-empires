@@ -636,39 +636,37 @@ async fn empty_trash(profile: &str) -> Result<()> {
     Ok(())
 }
 
-/// `--minutes` wins over the configured default; both share the Daemon's bounds.
-fn snooze_minutes(flag: Option<u32>, configured: u32) -> Result<u32> {
-    let minutes = flag.unwrap_or(configured);
-    crate::session::validate_snooze_duration(minutes as u64).map_err(|e| anyhow::anyhow!("{e}"))?;
-    Ok(minutes)
-}
-
 async fn snooze_session(profile: &str, args: SnoozeArgs) -> Result<()> {
     if let Some(minutes) = args.minutes {
-        snooze_minutes(Some(minutes), 0)?;
+        crate::session::validate_snooze_duration(minutes as u64)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
     }
     let (daemon, info, row) =
         daemon_row(Some(profile), pick_by_identifier(&args.identifier)).await?;
-    let config = crate::session::config::profile_config::resolve_config(&row.profile)?;
-    let minutes = snooze_minutes(args.minutes, config.session.snooze_duration_minutes)?;
+    // Without `--minutes` the Daemon applies the session profile's default.
     let mutation = SessionMutation::Snooze(UpdateSnoozeBody {
-        minutes: Some(minutes),
+        minutes: args.minutes,
+        use_default: args.minutes.is_none(),
     });
     daemon
         .mutate_session(&row.id, &mutation, &info.epoch)
         .await
         .map_err(refusal)?;
-    println!(
-        "Snoozed for {minutes}m: {}",
-        super::terminal_text(&row.title)
-    );
+    let title = super::terminal_text(&row.title);
+    match args.minutes {
+        Some(minutes) => println!("Snoozed for {minutes}m: {title}"),
+        None => println!("Snoozed: {title}"),
+    }
     Ok(())
 }
 
 async fn unsnooze_session(profile: &str, args: SessionIdArgs) -> Result<()> {
     let (daemon, info, row) =
         daemon_row(Some(profile), pick_by_identifier(&args.identifier)).await?;
-    let mutation = SessionMutation::Snooze(UpdateSnoozeBody { minutes: None });
+    let mutation = SessionMutation::Snooze(UpdateSnoozeBody {
+        minutes: None,
+        use_default: false,
+    });
     daemon
         .mutate_session(&row.id, &mutation, &info.epoch)
         .await
@@ -3775,20 +3773,11 @@ mod account_swap_tests {
 
 #[cfg(test)]
 mod daemon_route_tests {
-    use super::{pick_trashed, restore_refusal, snooze_minutes};
+    use super::{pick_trashed, restore_refusal};
     use crate::daemon::{ApiErrorCode, SessionResponse};
     use crate::server::api::{api_error_with_code_header, start_blocked_response};
     use crate::session::StartBlocked;
     use axum::{extract::Path, routing::post, Router};
-
-    #[test]
-    fn snooze_minutes_prefers_flag_then_config_and_validates() {
-        assert_eq!(snooze_minutes(Some(5), 30).unwrap(), 5);
-        assert_eq!(snooze_minutes(None, 30).unwrap(), 30);
-        assert!(snooze_minutes(Some(0), 30).is_err());
-        assert!(snooze_minutes(None, 0).is_err());
-        assert!(snooze_minutes(Some(30 * 24 * 60 + 1), 30).is_err());
-    }
 
     #[test]
     fn restore_resolves_only_trashed_rows() {
