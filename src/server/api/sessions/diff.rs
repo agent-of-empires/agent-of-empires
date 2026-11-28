@@ -24,8 +24,14 @@ pub struct RichDiffFileInfo {
     pub content_token: Option<String>,
 }
 
-fn content_token(repo_path: &std::path::Path, file: &std::path::Path) -> Option<String> {
-    let meta = std::fs::metadata(repo_path.join(file)).ok()?;
+/// `canonical_root` must already be canonical; a file resolving outside it
+/// (e.g. through a symlink) yields no token.
+fn content_token(canonical_root: &std::path::Path, file: &std::path::Path) -> Option<String> {
+    let resolved = canonical_root.join(file).canonicalize().ok()?;
+    if !resolved.starts_with(canonical_root) {
+        return None;
+    }
+    let meta = std::fs::metadata(resolved).ok()?;
     let mtime = meta
         .modified()
         .ok()?
@@ -344,9 +350,12 @@ pub async fn session_diff_files(
                 )
                 .unwrap_or_default();
 
+            let canonical_root = path.canonicalize().ok();
             for f in changed {
                 all_files.push(RichDiffFileInfo {
-                    content_token: content_token(path, &f.path),
+                    content_token: canonical_root
+                        .as_deref()
+                        .and_then(|root| content_token(root, &f.path)),
                     path: f.path.to_string_lossy().to_string(),
                     old_path: f.old_path.map(|p| p.to_string_lossy().to_string()),
                     status: f.status.label().to_string(),
@@ -953,22 +962,39 @@ mod tests {
     #[test]
     fn content_token_tracks_size_and_mtime_and_is_none_when_missing() {
         let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
         let file = Path::new("a.txt");
-        assert_eq!(content_token(dir.path(), file), None);
+        assert_eq!(content_token(&root, file), None);
 
         let path = dir.path().join(file);
         std::fs::write(&path, "one").unwrap();
-        let first = content_token(dir.path(), file).unwrap();
-        assert_eq!(content_token(dir.path(), file).unwrap(), first);
+        let first = content_token(&root, file).unwrap();
+        assert_eq!(content_token(&root, file).unwrap(), first);
 
         std::fs::write(&path, "three").unwrap();
-        let resized = content_token(dir.path(), file).unwrap();
+        let resized = content_token(&root, file).unwrap();
         assert_ne!(resized, first);
 
         let handle = std::fs::File::options().write(true).open(&path).unwrap();
         handle
             .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5))
             .unwrap();
-        assert_ne!(content_token(dir.path(), file).unwrap(), resized);
+        assert_ne!(content_token(&root, file).unwrap(), resized);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn content_token_ignores_symlinks_leaving_the_root() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret"), "x").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::os::unix::fs::symlink(outside.path().join("secret"), root.join("link")).unwrap();
+        std::fs::write(root.join("real"), "x").unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("inner")).unwrap();
+
+        assert_eq!(content_token(&root, Path::new("link")), None);
+        assert!(content_token(&root, Path::new("real")).is_some());
+        assert!(content_token(&root, Path::new("inner")).is_some());
     }
 }
