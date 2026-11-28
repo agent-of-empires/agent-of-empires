@@ -378,6 +378,7 @@ mod tests {
             attachments: vec![],
             synthesized: false,
             origin_plugin: None,
+            origin_session: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         }
     }
@@ -389,6 +390,7 @@ mod tests {
             attachments: vec![],
             synthesized: true,
             origin_plugin: None,
+            origin_session: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         }
     }
@@ -442,6 +444,7 @@ mod tests {
             attachments: vec![],
             synthesized: false,
             origin_plugin: Some("cron".into()),
+            origin_session: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         };
         let events = vec![(1, user("typed")), (2, plugin)];

@@ -340,6 +340,10 @@ pub(crate) async fn submit_prompt(
         }
     }
     let origin_plugin = queued_row.as_ref().and_then(|r| r.origin_plugin.clone());
+    let origin_session = match &queued_row {
+        Some(row) => row.origin_session.clone(),
+        None => caller.origin_session().map(str::to_string),
+    };
     let origin = queued_row.as_ref().map_or(req.origin, |r| r.origin);
     // Decided under the guard so the decision and its dispatch are atomic
     // (#3621). The wake already cleared the dormant marker, hence the flag.
@@ -417,6 +421,7 @@ pub(crate) async fn submit_prompt(
                 blobs: &attachments,
                 origin_device: None,
                 origin_plugin: origin_plugin.clone(),
+                origin_session: origin_session.clone(),
                 origin,
                 supersede_pending_turn: true,
             },
@@ -466,14 +471,20 @@ pub(crate) async fn submit_prompt(
         None => attachments,
     };
     let row_caller;
-    let caller = match &origin_plugin {
-        Some(plugin_id) => {
+    let caller = match (&origin_plugin, &origin_session) {
+        (Some(plugin_id), _) => {
             row_caller = SessionCaller::PluginMessage {
                 plugin_id: plugin_id.clone(),
             };
             &row_caller
         }
-        None => caller,
+        (None, Some(session_id)) => {
+            row_caller = SessionCaller::Session {
+                session_id: session_id.clone(),
+            };
+            &row_caller
+        }
+        (None, None) => caller,
     };
     let outcome = state
         .session_service
@@ -520,6 +531,7 @@ pub(crate) async fn submit_prompt(
                 queued_row,
                 &attachments,
                 origin_plugin,
+                origin_session,
                 origin,
             )
             .await?;
@@ -537,6 +549,7 @@ pub(crate) async fn submit_prompt(
                 queued_row,
                 &attachments,
                 origin_plugin,
+                origin_session,
                 origin,
             )
             .await?;
@@ -556,6 +569,7 @@ pub(crate) async fn submit_prompt(
         attachments = attachments.len(),
         send_now = queued_row.is_some(),
         ?origin_plugin,
+        ?origin_session,
         ?origin,
         "prompt sent"
     );
@@ -597,6 +611,7 @@ async fn keep_held_prompt(
     queued_row: Option<crate::daemon::QueuedPromptEntry>,
     attachments: &[crate::acp::event_store::AttachmentBlob],
     origin_plugin: Option<String>,
+    origin_session: Option<String>,
     origin: crate::daemon::PromptOrigin,
 ) -> Result<String, PromptSubmitError> {
     if let Some(row) = queued_row {
@@ -615,6 +630,7 @@ async fn keep_held_prompt(
             blobs: attachments,
             origin_device: None,
             origin_plugin,
+            origin_session,
             origin,
             supersede_pending_turn: false,
         },

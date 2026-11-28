@@ -1023,6 +1023,7 @@ async fn deliver_structured(
                     None,
                     crate::server::session_service::QueueSender {
                         plugin: Some(plugin_id.to_string()),
+                        session: None,
                         origin: crate::daemon::PromptOrigin::Plugin,
                     },
                 )
@@ -1128,6 +1129,7 @@ async fn keep_for_login(
             None,
             crate::server::session_service::QueueSender {
                 plugin: origin_plugin.map(str::to_string),
+                session: None,
                 origin: crate::daemon::PromptOrigin::Plugin,
             },
         )
@@ -1894,6 +1896,7 @@ mod tests {
                 prompt_id: None,
                 synthesized: false,
                 origin_plugin: None,
+                origin_session: None,
                 origin: crate::daemon::PromptOrigin::Unknown,
             },
         ));
@@ -2279,6 +2282,7 @@ mod tests {
             prompt_id: None,
             synthesized: false,
             origin_plugin: None,
+            origin_session: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         };
         // Each state named by the disposition it would have leaked.
@@ -3056,6 +3060,7 @@ mod tests {
                 merged_prompt_ids: Vec::new(),
                 synthesized: false,
                 origin_plugin: None,
+                origin_session: None,
                 origin: crate::daemon::PromptOrigin::Unknown,
             },
         ));

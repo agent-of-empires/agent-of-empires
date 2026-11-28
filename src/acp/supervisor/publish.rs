@@ -23,6 +23,7 @@ pub struct UserPrompt<'a> {
     pub synthesized: bool,
     pub origin: crate::daemon::PromptOrigin,
     pub origin_plugin: Option<String>,
+    pub origin_session: Option<String>,
     /// The profile a caller already cut the turn with; `None` looks it up.
     pub classified_as: Option<&'static crate::acp::agent_profiles::AgentProfile>,
 }
@@ -179,6 +180,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             synthesized,
             origin,
             origin_plugin,
+            origin_session,
             classified_as,
         } = prompt;
         // Before any await or store, so an idle stop cannot claim the worker in between.
@@ -207,6 +209,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             merged_prompt_ids: prompt_ids.collect(),
             synthesized,
             origin_plugin,
+            origin_session,
             origin,
         };
         let (seq, persisted) = publish_with_next_seq(&self.next_seqs, session_id, |seq| {

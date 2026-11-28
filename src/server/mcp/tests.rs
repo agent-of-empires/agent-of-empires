@@ -869,6 +869,7 @@ fn user_prompt(text: &str) -> crate::acp::Event {
         merged_prompt_ids: Vec::new(),
         synthesized: false,
         origin_plugin: None,
+        origin_session: None,
         origin: crate::daemon::PromptOrigin::Unknown,
     }
 }
@@ -2299,4 +2300,78 @@ async fn send_to_parent_is_listed_and_delivers_only_for_a_live_parent() {
         .acp_event_store
         .replay_from("mcp-parent", 0)
         .is_empty());
+}
+
+/// `send` and `send_to_parent` record the authenticated calling session as the sender; a
+/// credential-less call has none, and a sender named in the arguments is ignored.
+#[tokio::test]
+#[serial_test::serial]
+async fn mcp_send_attributes_the_authenticated_calling_session() {
+    let _guard = crate::session::test_support::isolate_app_dir();
+    let parent = structured_session("mcp-attr-parent");
+    let mut child = structured_session("mcp-attr-child");
+    child.parent_session_id = Some(parent.id.clone());
+    let (parent_id, child_id) = (parent.id.clone(), child.id.clone());
+    let (app, state, secret) = seeded_app_with_secret(vec![parent, child], false).await;
+    let _cmds = state
+        .acp_supervisor
+        .test_insert_worker_cmd_recording(&parent_id)
+        .await;
+    let forged = json!({"origin_session": "forged", "sender": "forged"});
+    let with_forged = |mut args: Value| {
+        args.as_object_mut()
+            .unwrap()
+            .extend(forged.as_object().unwrap().clone());
+        args
+    };
+
+    // (text, tool, arguments, caller, expected sender)
+    let cases = [
+        (
+            "via send",
+            "send",
+            json!({"session_id": parent_id, "message": "via send"}),
+            Some(&child_id),
+            Some(child_id.clone()),
+        ),
+        (
+            "via parent",
+            "send_to_parent",
+            json!({"message": "via parent"}),
+            Some(&child_id),
+            Some(child_id.clone()),
+        ),
+        (
+            "no caller",
+            "send",
+            json!({"session_id": parent_id, "message": "no caller"}),
+            None,
+            None,
+        ),
+    ];
+    for (text, tool, arguments, caller, expected) in cases {
+        let arguments = with_forged(arguments);
+        let sent = match caller {
+            Some(caller) => {
+                let result = rpc_as(&app, &secret, caller, tools_call(3, tool, arguments)).await;
+                assert_ne!(result["isError"], json!(true), "{text}: {result}");
+                result["structuredContent"].clone()
+            }
+            None => call(&app, tool, arguments).await,
+        };
+        assert!(sent["seq"].is_u64(), "{text}: {sent}");
+        let origin_session = state
+            .acp_event_store
+            .replay_from(&parent_id, 0)
+            .into_iter()
+            .find_map(|(_, e)| match e {
+                crate::acp::Event::UserPromptSent {
+                    text: t,
+                    origin_session,
+                    ..
+                } if t == text => Some(origin_session),
+                _ => None,
+            });
+        assert_eq!(origin_session, Some(expected), "{text}");
+    }
 }
