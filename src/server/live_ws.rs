@@ -1931,8 +1931,6 @@ async fn handle_live_ws_inner(
                                 let who = owner_id.clone();
                                 #[cfg(unix)]
                                 let resize_vt = vt_slot.lock().unwrap().clone();
-                                #[cfg(unix)]
-                                let rearm = vt_pipe_owned && resize_vt.is_none();
                                 let owned = tokio::task::spawn_blocking(move || {
                                     let session = crate::tmux::Session::from_name(&name);
                                     if !session.claim_size_owner(&who, SIZE_OWNER_TTL) {
@@ -1955,7 +1953,7 @@ async fn handle_live_ws_inner(
                                 settings.record_owner_resize(owned);
                                 settings.is_owner.store(owned, Ordering::Relaxed);
                                 #[cfg(unix)]
-                                if owned && rearm {
+                                if owned && vt_pipe_owned {
                                     settings.request_grid_rearm();
                                 }
                                 send_size_owner(&out_tx, &settings, &tmux_name, owned, &owner_id).await;
@@ -1984,8 +1982,6 @@ async fn handle_live_ws_inner(
                                 // tmux.
                                 let name = tmux_name.clone();
                                 let who = owner_id.clone();
-                                #[cfg(unix)]
-                                let rearm = vt_pipe_owned && vt_slot.lock().unwrap().is_none();
                                 let owned = tokio::task::spawn_blocking(move || {
                                     crate::tmux::Session::from_name(&name)
                                         .claim_size_owner(&who, SIZE_OWNER_TTL)
@@ -1994,7 +1990,7 @@ async fn handle_live_ws_inner(
                                 .unwrap_or(false);
                                 settings.is_owner.store(owned, Ordering::Relaxed);
                                 #[cfg(unix)]
-                                if owned && rearm {
+                                if owned && vt_pipe_owned {
                                     settings.request_grid_rearm();
                                 }
                                 send_size_owner(&out_tx, &settings, &tmux_name, owned, &owner_id).await;
@@ -2012,8 +2008,6 @@ async fn handle_live_ws_inner(
                                 let rows = settings.screen_rows.load(Ordering::Relaxed) as u16;
                                 #[cfg(unix)]
                                 let claim_vt = vt_slot.lock().unwrap().clone();
-                                #[cfg(unix)]
-                                let rearm = vt_pipe_owned && claim_vt.is_none();
                                 let (owned, resized) = tokio::task::spawn_blocking(move || {
                                     let session = crate::tmux::Session::from_name(&name);
                                     if !session.steal_size_owner(&who) {
@@ -2039,7 +2033,7 @@ async fn handle_live_ws_inner(
                                 settings.record_owner_resize(resized);
                                 settings.is_owner.store(owned, Ordering::Relaxed);
                                 #[cfg(unix)]
-                                if owned && rearm {
+                                if owned && vt_pipe_owned {
                                     settings.request_grid_rearm();
                                 }
                                 send_size_owner(&out_tx, &settings, &tmux_name, owned, &owner_id).await;
