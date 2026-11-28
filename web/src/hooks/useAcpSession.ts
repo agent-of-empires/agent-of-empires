@@ -260,6 +260,17 @@ function bumpQueueMutations(): void {
   queueMutations += 1;
 }
 
+// In-flight edit and removal requests; a list waits for them so it never snapshots uncommitted state.
+const queueWrites = new Set<Promise<unknown>>();
+
+function trackQueueWrite(write: Promise<unknown>): void {
+  const tracked: Promise<unknown> = write.finally(() => {
+    queueWrites.delete(tracked);
+    bumpQueueMutations();
+  });
+  queueWrites.add(tracked);
+}
+
 /** Waits before re-listing after a failed queue list; then the next poll change or turn retries. */
 const QUEUE_LIST_RETRY_MS = [2000, 5000, 15000];
 
@@ -574,7 +585,9 @@ export function useAcpSession(
           mutations = queueMutations;
           rows = await listServerQueue(sessionId);
           if (cancelled) return;
-          // A list issued before a local edit or removal landed would overwrite it; list again.
+          if (queueWrites.size) await Promise.allSettled([...queueWrites]);
+          if (cancelled) return;
+          // A list that overlapped a local edit or removal would overwrite it; list again.
         } while (rows !== null && queueMutations !== mutations);
         if (rows !== null) {
           queueListedRef.current = true;
@@ -602,7 +615,7 @@ export function useAcpSession(
       if (!sessionId) return;
       markQueuedRemoved(sessionId, [id]);
       bumpQueueMutations();
-      void removeServerQueuedPrompt(sessionId, id).finally(() => bumpQueueMutations());
+      trackQueueWrite(removeServerQueuedPrompt(sessionId, id));
     },
     [sessionId],
   );
@@ -613,7 +626,7 @@ export function useAcpSession(
       if (!sessionId) return;
       markQueuedEdited(sessionId, id, text);
       bumpQueueMutations();
-      void editServerQueuedPrompt(sessionId, id, text).finally(() => bumpQueueMutations());
+      trackQueueWrite(editServerQueuedPrompt(sessionId, id, text));
     },
     [sessionId],
   );
