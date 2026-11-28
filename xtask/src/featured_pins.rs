@@ -7,6 +7,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use toml_edit::DocumentMut;
 
 const INDEX_PATH: &str = "plugins/featured.toml";
+const MANIFEST_FILE: &str = "aoe-plugin.toml";
 
 pub fn run() {
     match bump(Path::new(INDEX_PATH)) {
@@ -57,7 +58,7 @@ fn bump(path: &Path) -> Result<usize> {
             .iter()
             .filter_map(|(pinned, _)| semver::Version::parse(pinned).ok())
             .max();
-        let missing = match remote_releases(&repository) {
+        let missing = match published_releases(&repository) {
             Ok(releases) => releases_to_pin(releases, newest.as_ref()),
             Err(error) => {
                 failures.push(format!("{id} ({repository}): {error:#}"));
@@ -74,7 +75,8 @@ fn bump(path: &Path) -> Result<usize> {
 
         // Oldest first, and stop at the first failure: a newer pin would raise
         // this plugin's newest pinned version past it, so the failed release
-        // would never be retried.
+        // would never be retried. A release the featured installer refuses
+        // anyway is skipped instead, so it does not block the ones above it.
         for (version, tag) in missing {
             match tree_hash_at(&repository, &tag) {
                 Ok(hash) => {
@@ -82,7 +84,10 @@ fn bump(path: &Path) -> Result<usize> {
                     versions.insert(version.to_string(), hash.into());
                     added += 1;
                 }
-                Err(error) => {
+                Err(Unpinned::Skipped(reason)) => {
+                    println!("  {id} {version} not pinned: {reason}");
+                }
+                Err(Unpinned::Failed(error)) => {
                     failures.push(format!("{id} ({repository} at {tag}): {error:#}"));
                     break;
                 }
@@ -131,42 +136,49 @@ fn ambiguous_versions(releases: &[(semver::Version, String)]) -> Option<(&str, &
     })
 }
 
-fn remote_releases(repository: &str) -> Result<Vec<(semver::Version, String)>> {
-    let url = repository_url(repository);
-    let output = Command::new("git")
+/// Published stable GitHub Releases, because that is what an install without an
+/// explicit `@ref` resolves: a bare tag can be unpublished or a prerelease, and
+/// pinning one would raise the floor past the release that installs resolve.
+fn published_releases(repository: &str) -> Result<Vec<(semver::Version, String)>> {
+    let output = Command::new("gh")
         .args([
-            "-c",
-            "core.autocrlf=false",
-            "ls-remote",
-            "--tags",
-            "--refs",
-            "--",
-            &url,
+            "release",
+            "list",
+            "--repo",
+            repository,
+            "--limit",
+            "1000",
+            "--json",
+            "tagName,isDraft,isPrerelease",
         ])
-        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GH_PROMPT_DISABLED", "1")
         .output()
-        .with_context(|| format!("listing tags of {repository} (is git on PATH?)"))?;
+        .with_context(|| format!("listing releases of {repository} (is gh on PATH?)"))?;
     if !output.status.success() {
         bail!(
-            "git ls-remote {url} failed: {}",
+            "gh release list {repository} failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
+    let releases: Vec<Release> = serde_json::from_slice(&output.stdout)
+        .with_context(|| format!("reading the release list of {repository}"))?;
+    Ok(releases
+        .into_iter()
+        .filter(|release| !release.is_draft && !release.is_prerelease)
+        .filter_map(|release| {
+            release_version(&release.tag_name).map(|version| (version, release.tag_name))
+        })
+        .collect())
+}
 
-    let mut releases = Vec::new();
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        let Some((_, reference)) = line.split_once('\t') else {
-            continue;
-        };
-        let Some(tag) = reference.strip_prefix("refs/tags/") else {
-            continue;
-        };
-        let Some(version) = release_version(tag) else {
-            continue;
-        };
-        releases.push((version, tag.to_owned()));
-    }
-    Ok(releases)
+#[derive(serde::Deserialize)]
+struct Release {
+    #[serde(rename = "tagName")]
+    tag_name: String,
+    #[serde(rename = "isDraft")]
+    is_draft: bool,
+    #[serde(rename = "isPrerelease")]
+    is_prerelease: bool,
 }
 
 /// `v1.2.3` and `1.2.3` both name version `1.2.3`; a prerelease is not what an
@@ -176,8 +188,16 @@ fn release_version(tag: &str) -> Option<semver::Version> {
     version.pre.is_empty().then_some(version)
 }
 
-fn tree_hash_at(repository: &str, tag: &str) -> Result<String> {
-    let temp = tempfile::tempdir().context("creating a checkout directory")?;
+/// Why a release got no pin. `Skipped` moves a plugin's floor past a release the
+/// featured installer would refuse anyway; `Failed` is a transient problem, so
+/// nothing above it is pinned and the next run retries from there.
+enum Unpinned {
+    Skipped(String),
+    Failed(anyhow::Error),
+}
+
+fn tree_hash_at(repository: &str, tag: &str) -> Result<String, Unpinned> {
+    let temp = tempfile::tempdir().map_err(failed)?;
     let tree = temp.path().join("tree");
     let url = repository_url(repository);
     let output = Command::new("git")
@@ -196,16 +216,42 @@ fn tree_hash_at(repository: &str, tag: &str) -> Result<String> {
         .arg(&tree)
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()
-        .with_context(|| format!("cloning {repository} at {tag}"))?;
+        .map_err(failed)?;
     if !output.status.success() {
-        bail!(
+        return Err(Unpinned::Failed(anyhow!(
             "git clone {url} at {tag} failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    std::fs::remove_dir_all(tree.join(".git")).map_err(failed)?;
+    let manifest_path = tree.join(MANIFEST_FILE);
+    let manifest = std::fs::read_to_string(&manifest_path).map_err(|error| {
+        Unpinned::Failed(anyhow!(error).context(manifest_path.display().to_string()))
+    })?;
+    featurable(&manifest).map_err(|error| Unpinned::Skipped(format!("{error:#}")))?;
+    agent_of_empires::plugin::integrity::tree_hash(&tree)
+        .map_err(|error| Unpinned::Failed(error.context(format!("hashing {repository} at {tag}"))))
+}
+
+fn failed(error: impl Into<anyhow::Error>) -> Unpinned {
+    Unpinned::Failed(error.into())
+}
+
+/// The featured installer refuses a release-binary worker, so pinning one would
+/// only add an entry no install can use.
+fn featurable(manifest_toml: &str) -> Result<()> {
+    let manifest = aoe_plugin_api::PluginManifest::from_toml_str(manifest_toml)
+        .map_err(|error| anyhow!("{MANIFEST_FILE} does not parse: {error}"))?;
+    if matches!(
+        manifest.runtime,
+        Some(aoe_plugin_api::RuntimeSpec::ReleaseBinary { .. })
+    ) {
+        bail!(
+            "{} ships a release-binary worker, which the featured index cannot pin",
+            manifest.id
         );
     }
-    std::fs::remove_dir_all(tree.join(".git")).context("removing the checkout's git metadata")?;
-    agent_of_empires::plugin::integrity::tree_hash(&tree)
-        .with_context(|| format!("hashing {repository} at {tag}"))
+    Ok(())
 }
 
 fn repository_url(repository: &str) -> String {
@@ -214,7 +260,7 @@ fn repository_url(repository: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{ambiguous_versions, release_version, releases_to_pin};
+    use super::{ambiguous_versions, featurable, release_version, releases_to_pin};
 
     fn version(text: &str) -> semver::Version {
         semver::Version::parse(text).expect("test version parses")
@@ -259,6 +305,23 @@ mod tests {
         ];
         assert_eq!(ambiguous_versions(&releases), Some(("1.1.0", "v1.1.0")));
         assert_eq!(ambiguous_versions(&releases[..2]), None);
+    }
+
+    #[test]
+    fn a_release_binary_worker_is_not_pinned() {
+        let manifest = |runtime: &str| {
+            format!(
+                "id = \"acme.thing\"\nname = \"Thing\"\nversion = \"1.0.0\"\napi_version = 2\n\
+                 capabilities = [\"runtime.worker\"]\n[runtime]\n{runtime}"
+            )
+        };
+        featurable(&manifest("kind = \"command\"\ncommand = [\"bin/w\"]"))
+            .expect("a command worker is featurable");
+        let error = featurable(&manifest(
+            "kind = \"release-binary\"\nasset = \"w\"\nbin = \"bin/w\"",
+        ))
+        .expect_err("a release-binary worker has no source tree to pin");
+        assert!(error.to_string().contains("release-binary"), "{error:#}");
     }
 
     #[test]
