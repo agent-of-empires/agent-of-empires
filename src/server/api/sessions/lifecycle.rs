@@ -720,12 +720,14 @@ pub async fn update_session_archive(
     let worker_id = id.clone();
     let (archived, kill_pane) = (body.archived, body.kill_pane);
     let result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let started = std::time::Instant::now();
         let native = crate::server::session_store::NativeSessionStore::open(
             worker_state.clone(), &profile, Some(worker_id.clone()),
         )?;
         let store: &dyn crate::session::SessionStore = &native;
         let _title = crate::session::acquire_session_title_lock(&worker_id)?;
         let _lifecycle = store.storage().acquire_instance_lifecycle_lock(&worker_id)?;
+        tracing::debug!(target: "session.lifecycle", session = %worker_id, elapsed = ?started.elapsed(), "archive locks acquired");
         let mut candidate = None;
         let reserved = store.update(|rows, _| {
             let row = rows.iter_mut().find(|row| row.id == worker_id)
@@ -803,12 +805,14 @@ pub async fn update_session_archive(
                 Ok(()) | Err(crate::acp::supervisor::SupervisorError::UnknownSession(_)) => {}
                 Err(error) => tracing::warn!(target: "acp.supervisor", session = %worker_id, %error, "shutdown during archive failed"),
             }
+            tracing::debug!(target: "session.lifecycle", session = %worker_id, elapsed = ?started.elapsed(), "archive worker shut down");
             if body.kill_pane {
                 instance.kill_ancillary_tmux_sessions_locked()
             } else { Ok(()) }
         } else if body.kill_pane {
             instance.kill_all_tmux_sessions_locked()
         } else { Ok(()) };
+        tracing::debug!(target: "session.lifecycle", session = %worker_id, elapsed = ?started.elapsed(), "archive teardown done");
         let finalized = store.update(|rows, _| {
             let row = rows.iter_mut().find(|row| row.id == worker_id)
                 .ok_or(LifecycleTargetError::Missing)?;
