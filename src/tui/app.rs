@@ -6654,7 +6654,14 @@ mod tests {
         assert_eq!(action, Some(Action::RestartDaemon(daemon)));
         assert!(app.home.connections_view.is_none());
 
+        // A snapshot buffered before the restart must not bring the Daemon state back.
+        app.home.session_feed.publish_for_test(
+            crate::tui::session_feed::SessionFeedResult::Snapshot(std::sync::Arc::new(
+                crate::tui::home::tests::fixture_snapshot(Vec::new(), "test", "test", 1),
+            )),
+        );
         app.restart_connected_daemon(daemon);
+        app.home.apply_session_feed();
         assert!(app.daemon_restart.is_some());
         assert_eq!(app.home.sidebar_source, SidebarSource::Disconnected);
         assert_eq!(app.home.offline_attention, A::Restarting);

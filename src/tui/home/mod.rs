@@ -33,7 +33,7 @@ mod status;
 mod store_move;
 mod suggested;
 #[cfg(test)]
-mod tests;
+pub(in crate::tui) mod tests;
 pub(crate) mod update_bar;
 mod user_action;
 mod watchers;
