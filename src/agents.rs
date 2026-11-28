@@ -1035,7 +1035,7 @@ pub const AGENTS: &[AgentDef<'static>] = &[
     AgentDef {
         oneshot_flag: Some("-p"),
         model_flag: Some("-m"),
-        aliases: &["pydantic-ai-pax", "clai2", "pydantic-clai2"],
+        aliases: &["clai2", "pydantic-clai2"],
         // Pax's opt-in `aoe` plugin (`/plugins enable aoe`) writes the status file.
         reports_own_hook_status: true,
         host_only: true,
@@ -1043,7 +1043,9 @@ pub const AGENTS: &[AgentDef<'static>] = &[
             existing: "--resume",
             new_session: "--session-id",
         }),
-        ..agent("pax", "pax", "uv tool install pydantic-ai-pax")
+        // Plain `pax` is also the POSIX archiver (`/bin/pax` on macOS); the
+        // package installs this unambiguous name for the same entry point.
+        ..agent("pax", "pydantic-ai-pax", "uv tool install pydantic-ai-pax")
     },
     AgentDef {
         oneshot_flag: Some("-p"),
