@@ -144,14 +144,19 @@ impl DaemonAttention {
             DaemonAttention::Outdated(_) | DaemonAttention::VersionSkew(SkewRemedy::Restart(_)) => {
                 "It's from before your last aoe upgrade and must restart to match. Your Sessions keep running in tmux."
             }
-            DaemonAttention::OutdatedCommand | DaemonAttention::VersionSkew(SkewRemedy::Command) => {
-                "Run `aoe serve --restart`, then check again."
-            }
-            DaemonAttention::OutdatedManual | DaemonAttention::VersionSkew(SkewRemedy::Manual) => {
+            DaemonAttention::OutdatedCommand => "Run `aoe serve --restart`, then check again.",
+            DaemonAttention::VersionSkew(SkewRemedy::Command) => "Run `aoe serve --restart`.",
+            DaemonAttention::OutdatedManual => {
                 "aoe didn't start this Daemon, so restart it from its terminal or service manager, then check again."
             }
-            DaemonAttention::DaemonNewer | DaemonAttention::VersionSkew(SkewRemedy::Newer) => {
+            DaemonAttention::VersionSkew(SkewRemedy::Manual) => {
+                "aoe didn't start this Daemon, so restart it from its terminal or service manager."
+            }
+            DaemonAttention::DaemonNewer => {
                 "A newer aoe started this Daemon. Update this aoe, then check again."
+            }
+            DaemonAttention::VersionSkew(SkewRemedy::Newer) => {
+                "A newer aoe started this Daemon. Update this aoe."
             }
             DaemonAttention::Restarting => "Your Sessions keep running in tmux.",
             DaemonAttention::RestartFailed => {
@@ -547,7 +552,7 @@ mod tests {
         };
         // (view, text shown, text absent)
         let takeover = |attention, reason| ConnectionsView::offline(attention, Some(reason), false);
-        let cases: [(ConnectionsView, &[&str], &[&str]); 14] = [
+        let cases: [(ConnectionsView, &[&str], &[&str]); 16] = [
             // A reachable older Daemon is not "not responding", and the fix is a restart.
             (
                 takeover(
@@ -627,6 +632,22 @@ mod tests {
                 ConnectionsView::new(Some(DaemonAttention::ReadOnly), WebState::Off),
                 &["Read-only", "refuses changes"],
                 &[],
+            ),
+            (
+                ConnectionsView::new(
+                    Some(DaemonAttention::VersionSkew(SkewRemedy::Command)),
+                    WebState::Off,
+                ),
+                &["Outdated", "aoe serve --restart"],
+                &["check again", "Check again"],
+            ),
+            (
+                ConnectionsView::new(
+                    Some(DaemonAttention::VersionSkew(SkewRemedy::Newer)),
+                    WebState::Off,
+                ),
+                &["Newer than this aoe", "Update this aoe"],
+                &["check again", "Check again"],
             ),
             (
                 ConnectionsView::new(None, WebState::Disabled),

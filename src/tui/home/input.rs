@@ -2653,9 +2653,9 @@ impl HomeView {
             && key.code == KeyCode::Char('r')
             && key.modifiers == KeyModifiers::NONE
         {
-            if let Some(daemon) = self
-                .daemon_attention()
-                .and_then(crate::tui::dialogs::DaemonAttention::restartable)
+            if let Some(crate::tui::dialogs::DaemonAttention::VersionSkew(
+                crate::tui::dialogs::SkewRemedy::Restart(daemon),
+            )) = self.daemon_attention()
             {
                 self.connections_view = None;
                 return Some(Action::RestartDaemon(daemon));

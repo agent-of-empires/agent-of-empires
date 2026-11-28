@@ -2862,6 +2862,8 @@ impl Drop for SessionFeed {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn a_daemon_on_another_aoe_version_is_outdated_unless_it_is_newer() {
         use super::{compare_versions, VersionOrder::*};
@@ -2883,8 +2885,6 @@ mod tests {
             );
         }
     }
-
-    use super::*;
 
     #[test]
     fn create_transport_timeout_is_not_reported_as_refusal() {

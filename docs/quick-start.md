@@ -8,7 +8,7 @@ aoe
 
 The TUI starts or reuses the local Daemon through its private Unix socket and reads canonical session rows from it. Starting the TUI does not open a web listener. The shared Daemon keeps running when you quit the TUI; `aoe serve --stop` stops it.
 
-If no Daemon can be reached or started, `aoe` exits with the error. If the connection drops later, the TUI shows the diagnostic and masks daemon-owned session state. Press `r` to reconnect after fixing the cause, or `q` to quit. A Daemon left over from before an upgrade shows as **Outdated** instead: when aoe can restart it, `r` does so in place and reconnects; otherwise the dialog says how and `r` checks again. A Daemon on a different aoe version but the same protocol also shows as **Outdated** in Connections (`R`), where `r` restarts it. See [Starting the server](guides/web-dashboard.md#starting-the-server).
+If no Daemon can be reached or started, `aoe` exits with the error. If the connection drops later, the TUI shows the diagnostic and masks daemon-owned session state. Press `r` to reconnect after fixing the cause, or `q` to quit. A Daemon left over from before an upgrade shows as **Outdated** instead: when aoe can restart it, `r` does so in place and reconnects; otherwise the dialog says how and `r` checks again. A Daemon on a different aoe version but the same protocol also shows as **Outdated** (or **Daemon newer** if it is newer than this aoe) in Connections (`R`), where `r` restarts an older one. See [Starting the server](guides/web-dashboard.md#starting-the-server).
 
 | Key | Action |
 |-----|--------|
