@@ -302,6 +302,11 @@ async fn terminal_publication_survives_eof_while_the_event_channel_is_full() {
         if local {
             first.send_prompt("run", &[]).await.unwrap();
             assert!(matches!(runner.frame().await, ControlBody::Prompt { .. }));
+            // The turn's start must not take a slot the full channel is counted from.
+            assert!(matches!(
+                first.next_event().await.unwrap(),
+                Event::TurnStarted { .. }
+            ));
         }
         let capacity = first.inbound.as_ref().unwrap().max_capacity();
         for index in 0..capacity {
@@ -417,7 +422,7 @@ async fn cancelling_turn_recovers_with_only_the_original_grace_remaining() {
     let mut first = runner.attach(false).await;
     first.send_prompt("run", &[]).await.unwrap();
     assert!(matches!(runner.frame().await, ControlBody::Prompt { .. }));
-    first.cancel_prompt().await.unwrap();
+    first.cancel_prompt(None).await.unwrap();
     assert!(matches!(runner.frame().await, ControlBody::Cancel));
     loop {
         if matches!(
@@ -442,7 +447,7 @@ async fn cancelling_turn_recovers_with_only_the_original_grace_remaining() {
         .unwrap();
     runner.disconnect(&mut first).await;
     let mut next = runner.recover(&first, true).await;
-    next.cancel_prompt().await.unwrap();
+    next.cancel_prompt(None).await.unwrap();
     assert!(matches!(runner.frame().await, ControlBody::Cancel));
     next.test_flush_commands().await;
     assert!(
@@ -496,7 +501,17 @@ async fn cancel_armed_before_its_send_survives_control_loss_mid_send() {
                     })
                     .await;
             }
-            Cancel::Local | Cancel::Adopted => first.cancel_prompt().await.unwrap(),
+            Cancel::Local | Cancel::Adopted => {
+                // The reply waits on the held send, so only the command is delivered.
+                let (respond_to, _) = oneshot::channel();
+                first
+                    .send_cmd(ClientCmd::Cancel {
+                        expect: None,
+                        respond_to,
+                    })
+                    .await
+                    .unwrap();
+            }
         }
         let deadline = timeout(Duration::from_secs(5), async {
             loop {
@@ -693,7 +708,7 @@ async fn rejected_prompt_over_the_runner_keeps_the_connection() {
             other => panic!("expected the prompt: {other:?}"),
         }
         if cancel_first {
-            client.cancel_prompt().await.unwrap();
+            client.cancel_prompt(None).await.unwrap();
             assert!(matches!(runner.frame().await, ControlBody::Cancel));
         }
         runner
