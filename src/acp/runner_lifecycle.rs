@@ -142,6 +142,16 @@ pub struct Lease {
 pub(crate) struct StopCompletion {
     pub(crate) reason: Option<String>,
     pub(crate) done: bool,
+    /// False for a restart handoff, whose replacement worker ends the turn.
+    pub(crate) publish_terminal: bool,
+}
+
+/// Whether a stop publishes its closing `Stopped`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StopTerminal {
+    Publish,
+    /// A restart carries the pending prompts to its replacement worker.
+    Handoff,
 }
 
 struct Construction {
@@ -156,6 +166,8 @@ struct Construction {
     adapter_route: Mutex<Option<Arc<AdapterRetirementRoute>>>,
     adapter_delete_handled: std::sync::atomic::AtomicBool,
     stop_completion: Mutex<Option<StopCompletion>>,
+    /// Prompts a restart hands to this launch's session (#5270).
+    carried_prompts: Mutex<Option<crate::acp::acp_client::CarriedPrompts>>,
     retirement: crate::acp::supervisor::RetirementResources,
     previous_runner: Mutex<Option<RunnerIdentity>>,
     retire_previous: std::sync::atomic::AtomicBool,
@@ -186,6 +198,7 @@ impl Default for Construction {
             adapter_route: Mutex::default(),
             adapter_delete_handled: std::sync::atomic::AtomicBool::new(false),
             stop_completion: Mutex::default(),
+            carried_prompts: Mutex::default(),
             retirement: crate::acp::supervisor::RetirementResources::default(),
             previous_runner: Mutex::default(),
             retire_previous: std::sync::atomic::AtomicBool::new(false),
@@ -277,6 +290,17 @@ impl Lease {
             .and_then(|debt| debt.reason.clone())
     }
 
+    /// Whether the stop's closing `Stopped` is owed to the log, finished or not.
+    #[cfg(test)]
+    pub(crate) fn test_stop_publishes(&self) -> Option<bool> {
+        self.construction
+            .stop_completion
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|debt| debt.publish_terminal)
+    }
+
     /// An attach observes the original runner until installation or an explicit stop.
     pub(crate) fn is_borrowed_attach(&self) -> bool {
         !self
@@ -296,6 +320,11 @@ impl Lease {
     }
 
     pub(crate) fn owe_stop_completion(&self, reason: Option<&str>) {
+        self.owe_stop_completion_with(reason, StopTerminal::Publish);
+    }
+
+    pub(crate) fn owe_stop_completion_with(&self, reason: Option<&str>, terminal: StopTerminal) {
+        let publish_terminal = terminal == StopTerminal::Publish;
         let mut slot = self
             .construction
             .stop_completion
@@ -306,14 +335,38 @@ impl Lease {
                 *slot = Some(StopCompletion {
                     reason: reason.map(str::to_owned),
                     done: false,
+                    publish_terminal,
                 })
             }
             Some(debt) if debt.reason.is_none() && reason.is_some() => {
                 debt.reason = reason.map(str::to_owned);
                 debt.done = false;
+                debt.publish_terminal = publish_terminal;
+            }
+            // A real stop replaces a handoff debt that never published.
+            Some(debt) if reason.is_some() && publish_terminal && !debt.publish_terminal => {
+                debt.reason = reason.map(str::to_owned);
+                debt.done = false;
+                debt.publish_terminal = true;
             }
             Some(_) => {}
         }
+    }
+
+    pub(crate) fn carried_prompts(&self) -> Option<crate::acp::acp_client::CarriedPrompts> {
+        self.construction
+            .carried_prompts
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn set_carried_prompts(&self, carried: crate::acp::acp_client::CarriedPrompts) {
+        *self
+            .construction
+            .carried_prompts
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(carried);
     }
 
     pub(crate) fn pending_stop_completion(&self) -> Option<StopCompletion> {
@@ -1139,6 +1192,21 @@ impl LifecycleTable {
         reason: &str,
         delete_adapter_state: bool,
     ) -> StopDecision {
+        self.begin_stop_with(
+            session_id,
+            reason,
+            delete_adapter_state,
+            StopTerminal::Publish,
+        )
+    }
+
+    pub(crate) fn begin_stop_with(
+        &mut self,
+        session_id: &str,
+        reason: &str,
+        delete_adapter_state: bool,
+        terminal: StopTerminal,
+    ) -> StopDecision {
         let Some(lease) = self.current_lease(session_id) else {
             return StopDecision::NotOwned;
         };
@@ -1151,7 +1219,7 @@ impl LifecycleTable {
         }
         // Freeze retirement authority before waking an attaching observer.
         lease.claim_runner_ownership();
-        lease.owe_stop_completion(Some(reason));
+        lease.owe_stop_completion_with(Some(reason), terminal);
         lease.owe_previous_retirement();
         match &mut entry.phase {
             Phase::Starting { cancel, .. } | Phase::Respawning { cancel, .. } => {
@@ -1179,7 +1247,12 @@ impl LifecycleTable {
     /// Cancel an admitted constructor before the caller waits for its request
     /// guards. Keep the phase and retirement ownership intact until the caller
     /// captures and commits the stop.
-    pub(crate) fn request_stop(&mut self, session_id: &str, reason: &str) -> bool {
+    pub(crate) fn request_stop(
+        &mut self,
+        session_id: &str,
+        reason: &str,
+        terminal: StopTerminal,
+    ) -> bool {
         let Some(lease) = self.current_lease(session_id) else {
             return false;
         };
@@ -1192,7 +1265,7 @@ impl LifecycleTable {
         };
         cancel.get_or_insert_with(|| reason.to_owned());
         lease.claim_runner_ownership();
-        lease.owe_stop_completion(Some(reason));
+        lease.owe_stop_completion_with(Some(reason), terminal);
         lease.owe_previous_retirement();
         lease.cancellation().cancel();
         true
@@ -1828,6 +1901,55 @@ mod tests {
         table.adapter_delete_handled(&retry.lease);
         table.settle(&retry.lease, Settlement::Proven);
         assert!(!table.is_owned(ID));
+    }
+
+    #[test]
+    fn a_real_stop_replaces_an_unpublished_handoff_debt() {
+        // (stops in order, whether the closing Stopped is published, its reason)
+        let cases: [(&[(&str, StopTerminal)], bool, &str); 3] = [
+            (
+                &[("user_stopped", StopTerminal::Handoff)],
+                false,
+                "user_stopped",
+            ),
+            (
+                &[
+                    ("user_stopped", StopTerminal::Handoff),
+                    ("idle_auto_stop", StopTerminal::Publish),
+                ],
+                true,
+                "idle_auto_stop",
+            ),
+            (
+                &[
+                    ("idle_auto_stop", StopTerminal::Publish),
+                    ("user_stopped", StopTerminal::Handoff),
+                ],
+                true,
+                "idle_auto_stop",
+            ),
+        ];
+        for (stops, publishes, reason) in cases {
+            let mut table = LifecycleTable::new(1);
+            let lease = table.admit(ID, ResumeKind::Spawn).unwrap();
+            for (reason, terminal) in stops {
+                lease.owe_stop_completion_with(Some(reason), *terminal);
+            }
+            let debt = lease.pending_stop_completion().unwrap();
+            assert_eq!(debt.reason.as_deref(), Some(reason), "{stops:?}");
+            assert_eq!(debt.publish_terminal, publishes, "{stops:?}");
+        }
+    }
+
+    #[test]
+    fn a_real_stop_owes_again_after_a_finished_handoff_debt() {
+        let mut table = LifecycleTable::new(1);
+        let lease = table.admit(ID, ResumeKind::Spawn).unwrap();
+        lease.owe_stop_completion_with(Some("user_stopped"), StopTerminal::Handoff);
+        lease.stop_completion_done();
+        assert!(!lease.stop_completion_pending());
+        lease.owe_stop_completion_with(Some("user_stopped"), StopTerminal::Publish);
+        assert!(lease.pending_stop_completion().unwrap().publish_terminal);
     }
 
     fn identity(pid: u32, generation: u64) -> RunnerIdentity {
