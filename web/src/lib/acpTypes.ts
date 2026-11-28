@@ -571,6 +571,8 @@ export interface ReducedState {
   /** Absent means no loss. */
   integration_lost?: IntegrationLostReason | null;
   turn_active: boolean;
+  /** Seq of the live turn's `turn_started` event, the `if_turn_seq` of a conditional cancel or stop; absent when idle. */
+  turn_seq?: number | null;
   cancelling: boolean;
   compacting: boolean;
   /** Absent on a daemon that predates session notices. */
