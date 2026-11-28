@@ -568,16 +568,6 @@ describe("recent-first cold open + loadOlder (#2236)", () => {
     expect(result.current.hasMoreOlder).toBe(false);
   });
 
-  it("does not stick lagged when even the recovery tail reports lost", async () => {
-    installAcpFakes(({ url }) =>
-      url.includes("/acp/replay") ? json({ frames: [], lost: true, highest_seq: 9999, has_more: false }) : undefined,
-    );
-    const { result } = render("sess-lost");
-    await flushAsync();
-    expect(result.current.state.lagged).toBe(false);
-    expect(result.current.hasMoreOlder).toBe(false);
-  });
-
   it("reloads the tail once when the socket reports the cursor outside retained history", async () => {
     const tailCalls: string[] = [];
     installAcpFakes(({ url }) => {

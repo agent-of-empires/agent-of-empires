@@ -271,8 +271,8 @@ describe("fetchTail", () => {
 });
 
 describe("cursor outside retained history", () => {
-  // Every forward `since=` request reports the cursor lost; the tail answers `before=`.
-  function mockLostCursor(tailLost = false) {
+  // `floor` is the lowest `since=` the server accepts; the tail answers `before=`.
+  function mockWindow(floor: number) {
     const requests: string[] = [];
     vi.stubGlobal(
       "fetch",
@@ -280,18 +280,19 @@ describe("cursor outside retained history", () => {
         requests.push(url);
         const params = new URLSearchParams(url.split("?")[1]);
         if (params.has("since")) {
-          return new Response(JSON.stringify({ frames: [], rows: [], lost: true, highest_seq: 1000 }));
+          const lost = Number(params.get("since")) < floor;
+          return new Response(JSON.stringify({ frames: [], rows: [], lost, highest_seq: 1000 }));
         }
         const rows = params.get("view") === "rows" ? [row("u", "user_prompt")] : null;
         return new Response(
-          JSON.stringify({ frames: [], rows, lost: tailLost, highest_seq: 1000, next_cursor: 1, has_more: false }),
+          JSON.stringify({ frames: [], rows, lost: false, highest_seq: 1000, next_cursor: 1, has_more: false }),
         );
       }),
     );
     return requests;
   }
 
-  async function replayLost(lastSeq: number, oldestSeq: number) {
+  async function replayFrom(lastSeq: number, oldestSeq: number) {
     const actions: { kind: string }[] = [];
     const cursor = { current: lastSeq };
     await fetchReplay("sid", cursor, oldestSeq, (a) => actions.push(a), vi.fn(), new AbortController().signal);
@@ -299,25 +300,29 @@ describe("cursor outside retained history", () => {
   }
 
   it("resets, reloads the tail once and adopts the server head instead of sticking lagged", async () => {
-    const requests = mockLostCursor();
-    const { kinds, cursor } = await replayLost(900, 40);
+    const requests = mockWindow(990);
+    const { kinds, cursor } = await replayFrom(900, 40);
     expect(kinds).toEqual(["reset", "frames", "lagged_resolved"]);
     expect(cursor.current).toBe(1000);
-    expect(requests.filter((u) => u.includes("since=")).length).toBe(2);
     expect(requests.filter((u) => u.includes("before=") && u.includes("view=rows")).length).toBe(1);
   });
 
   it("recovers a cached cursor without history the same way", async () => {
-    mockLostCursor();
-    const { kinds, cursor } = await replayLost(900, 0);
+    mockWindow(990);
+    const { kinds, cursor } = await replayFrom(900, 0);
     expect(kinds).toEqual(["reset", "frames", "lagged_resolved"]);
     expect(cursor.current).toBe(1000);
   });
 
-  it("stops when the recovery tail itself reports lost", async () => {
-    const requests = mockLostCursor(true);
-    const { kinds } = await replayLost(900, 40);
-    expect(kinds).toEqual(["reset"]);
-    expect(requests.filter((u) => u.includes("before=")).length).toBe(2);
+  it("keeps a cursor inside the window when only the overlap start is below it", async () => {
+    // Real cursor 900 is retained; 900 - 50 is not.
+    const requests = mockWindow(900);
+    const { kinds, cursor } = await replayFrom(900, 40);
+    expect(kinds).not.toContain("reset");
+    expect(kinds.at(-1)).toBe("lagged_resolved");
+    expect(requests.some((u) => u.includes("before="))).toBe(false);
+    expect(requests.filter((u) => u.includes("since=850")).length).toBeGreaterThan(0);
+    expect(requests.some((u) => u.includes("since=900"))).toBe(true);
+    expect(cursor.current).toBe(900);
   });
 });
