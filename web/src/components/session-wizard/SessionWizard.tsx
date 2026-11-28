@@ -251,6 +251,8 @@ export interface WizardRestore {
   /** The create's last progress snapshot, for a failed hook's output tail. */
   progress?: CreateProgress | null;
   suggestion?: WizardPrefill["suggestion"];
+  /** The source text the Issue text switch offers; the reopened wizard has no prefill to read it from. */
+  issueText?: string;
 }
 
 interface Props {
@@ -314,6 +316,7 @@ export function SessionWizard({
 }: Props) {
   // The form is seeded once, so a later prefill (a slow Start with changes) must not swap its provenance.
   const [prefill] = useState(openedWith);
+  const issueText = prefill?.source?.text ?? restore?.issueText;
   const [state, dispatch] = useReducer(reducer, {
     data: restore?.data ?? initialWizardData(prefill, nameOnly),
     isSubmitting: false,
@@ -825,6 +828,7 @@ export function SessionWizard({
             failure,
             progress: lastProgressRef.current,
             suggestion: body.suggestion,
+            issueText,
           };
           const { title } = failureView(failure, { sandboxEnabled: restored.data.sandboxEnabled, runtimeDown: false });
           const reference = failure.reference ? ` Reference ${failure.reference.slice(0, 8)}… · in debug.log` : "";
@@ -891,7 +895,7 @@ export function SessionWizard({
         {
           skipOnCreate,
           pullLatest: pullLatestChecked(pullOfferRef.current, d.pullLatestImage),
-          issueText: prefill?.source?.text,
+          issueText,
         },
       ),
       suggestion: prefill?.suggestion ?? restore?.suggestion,
@@ -1331,7 +1335,7 @@ export function SessionWizard({
             </p>
           )}
         </FieldRow>
-        {prefill?.source?.text && (
+        {issueText && (
           <SwitchRow
             label="Issue text"
             switchLabel="Add the issue text to the prompt"

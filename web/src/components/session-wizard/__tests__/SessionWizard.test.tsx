@@ -2024,6 +2024,7 @@ describe("SessionWizard create failures", () => {
     tool = "claude",
     whileSending?: () => void,
     extra: Partial<WizardPrefill> = {},
+    beforeLaunch?: () => void,
   ) => {
     const toastAction = vi.fn();
     toastBus.handler = { push: vi.fn(), error: vi.fn(), info: vi.fn(), openLink: vi.fn(), action: toastAction };
@@ -2041,6 +2042,7 @@ describe("SessionWizard create failures", () => {
         prefill={{ path: "/tmp/proj", tool, ...extra }}
       />,
     );
+    beforeLaunch?.();
     await launch();
     whileSending?.();
     fireEvent.click(await screen.findByText("Continue in background", undefined, { timeout: 3000 }));
@@ -2096,6 +2098,23 @@ describe("SessionWizard create failures", () => {
     fireEvent.click(await screen.findByTestId("create-failure-try_again"));
     await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
     expect(payload()).toMatchObject({ suggestion });
+  });
+
+  it("Reopen keeps the issue text switch and sends it on retry", async () => {
+    const { restore } = await backgroundFailure(
+      failure("validation_failed", null, "Title is too long."),
+      "claude",
+      undefined,
+      { source: { label: "GitHub", title: "Fix", url: "https://example.test/1", text: "issue body" } },
+      () => fireEvent.click(screen.getByRole("switch", { name: "Add the issue text to the prompt" })),
+    );
+    createSession.mockClear();
+    render(<SessionWizard servedProfile="default" onClose={vi.fn()} onCreated={vi.fn()} restore={restore} />);
+    const toggle = await screen.findByRole("switch", { name: "Add the issue text to the prompt" });
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(await screen.findByTestId("create-failure-try_again"));
+    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+    expect(payload()).toMatchObject({ issue_text: "issue body" });
   });
 
   it("Reopen keeps the suggestion link through a second background failure", async () => {
