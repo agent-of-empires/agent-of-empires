@@ -121,16 +121,12 @@ export function activityToThreadMessages(
         ),
         ...(row.text ? [{ type: "text" as const, text: row.text }] : []),
       ];
-      pushUser(
-        row,
-        parts.length > 0 ? parts : [{ type: "text", text: "" }],
-        {
-          metadata:
-            row.originPlugin || row.originSession
-              ? { custom: { originPlugin: row.originPlugin, originSession: row.originSession } }
-              : undefined,
-        },
-      );
+      pushUser(row, parts.length > 0 ? parts : [{ type: "text", text: "" }], {
+        metadata:
+          row.originPlugin || row.originSession
+            ? { custom: { originPlugin: row.originPlugin, originSession: row.originSession } }
+            : undefined,
+      });
       continue;
     }
     // Structured payloads ride on metadata so the user card renders without parsing text.
