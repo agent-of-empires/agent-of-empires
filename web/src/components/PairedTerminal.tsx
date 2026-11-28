@@ -44,6 +44,7 @@ export function PairedShellPane({
   active = true,
   terminalIndex = 0,
   mode = "host",
+  onRestoreTrashed,
 }: {
   readOnly: boolean;
   session: SessionResponse | null;
@@ -53,6 +54,7 @@ export function PairedShellPane({
   terminalIndex?: number;
   /** The owner's chosen mode; {@link ShellModeToggle} changes it. */
   mode?: ShellMode;
+  onRestoreTrashed?: (sessionId: string) => Promise<boolean> | void;
 }) {
   const effectiveMode = effectiveShellMode(session, mode);
 
@@ -63,7 +65,11 @@ export function PairedShellPane({
           <p className="text-xs">Select a session</p>
         </div>
       ) : session.trashed_at ? (
-        <TrashedWorkerStoppedBanner sessionId={session.id} terminal />
+        <TrashedWorkerStoppedBanner
+          sessionId={session.id}
+          terminal
+          onRestore={onRestoreTrashed && (() => onRestoreTrashed(session.id))}
+        />
       ) : (
         <LiveTerminalView
           key={`${session.id}-${effectiveMode}-${terminalIndex}`}

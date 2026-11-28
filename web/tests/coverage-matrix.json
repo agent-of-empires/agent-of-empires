@@ -86,6 +86,7 @@
       "components": [
         "web/src/components/TerminalSessionStack.tsx",
         "web/src/components/PairedTerminal.tsx",
+        "web/src/components/MobileMainPane.tsx",
         "web/src/components/acp/SessionBanners.tsx"
       ],
       "notes": "Opening a trashed terminal Session sends no ensure and shows a restore-to-open notice instead of a live terminal."
