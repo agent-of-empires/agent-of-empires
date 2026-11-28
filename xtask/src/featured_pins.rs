@@ -224,10 +224,8 @@ fn tree_hash_at(repository: &str, tag: &str) -> Result<String, Unpinned> {
         )));
     }
     std::fs::remove_dir_all(tree.join(".git")).map_err(failed)?;
-    let manifest_path = tree.join(MANIFEST_FILE);
-    let manifest = std::fs::read_to_string(&manifest_path).map_err(|error| {
-        Unpinned::Failed(anyhow!(error).context(manifest_path.display().to_string()))
-    })?;
+    let manifest =
+        std::fs::read_to_string(tree.join(MANIFEST_FILE)).map_err(manifest_read_error)?;
     featurable(&manifest).map_err(|error| Unpinned::Skipped(format!("{error:#}")))?;
     agent_of_empires::plugin::integrity::tree_hash(&tree)
         .map_err(|error| Unpinned::Failed(error.context(format!("hashing {repository} at {tag}"))))
@@ -235,6 +233,17 @@ fn tree_hash_at(repository: &str, tag: &str) -> Result<String, Unpinned> {
 
 fn failed(error: impl Into<anyhow::Error>) -> Unpinned {
     Unpinned::Failed(error.into())
+}
+
+/// A release tree without a manifest is not a plugin release, so it is skipped
+/// rather than blocking the releases above it. Any other read error is retried.
+fn manifest_read_error(error: std::io::Error) -> Unpinned {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => {
+            Unpinned::Skipped(format!("the release tree has no {MANIFEST_FILE}"))
+        }
+        _ => Unpinned::Failed(anyhow!(error).context(format!("reading {MANIFEST_FILE}"))),
+    }
 }
 
 /// The featured installer refuses a release-binary worker, so pinning one would
@@ -260,7 +269,10 @@ fn repository_url(repository: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{ambiguous_versions, featurable, release_version, releases_to_pin};
+    use super::{
+        ambiguous_versions, featurable, manifest_read_error, release_version, releases_to_pin,
+        Unpinned,
+    };
 
     fn version(text: &str) -> semver::Version {
         semver::Version::parse(text).expect("test version parses")
@@ -322,6 +334,16 @@ mod tests {
         ))
         .expect_err("a release-binary worker has no source tree to pin");
         assert!(error.to_string().contains("release-binary"), "{error:#}");
+    }
+
+    #[test]
+    fn a_missing_manifest_skips_the_release_instead_of_blocking_it() {
+        let missing = manifest_read_error(std::io::Error::from(std::io::ErrorKind::NotFound));
+        assert!(matches!(missing, Unpinned::Skipped(_)));
+
+        let denied =
+            manifest_read_error(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        assert!(matches!(denied, Unpinned::Failed(_)));
     }
 
     #[test]
