@@ -1039,9 +1039,7 @@ async fn handle_live_ws(
         transport,
         enter_delay_ms,
         #[cfg(test)]
-        false,
-        #[cfg(test)]
-        None,
+        TestHooks::default(),
     )
     .await;
 }
@@ -1049,6 +1047,13 @@ async fn handle_live_ws(
 /// Runs between a re-arm's channel acquire and its final lock check.
 #[cfg(test)]
 type RearmHook = Arc<dyn Fn() + Send + Sync>;
+
+#[cfg(test)]
+#[derive(Default)]
+struct TestHooks {
+    witness_cycles: bool,
+    rearm: Option<RearmHook>,
+}
 
 #[cfg(test)]
 struct CaptureCycleWitness(Option<tokio::sync::mpsc::OwnedPermit<Message>>, bool, bool);
@@ -1073,8 +1078,7 @@ async fn handle_live_ws_inner(
     shutdown: tokio_util::sync::CancellationToken,
     transport: LiveTransport,
     enter_delay_ms: u64,
-    #[cfg(test)] witness_cycles: bool,
-    #[cfg(test)] rearm_hook: Option<RearmHook>,
+    #[cfg(test)] test_hooks: TestHooks,
 ) {
     let LiveInput { read_only, wake } = input;
     let wake = wake.map(InputWake::spawn);
@@ -1237,7 +1241,7 @@ async fn handle_live_ws_inner(
                 let name = capture_tmux.clone();
                 let who = capture_owner.clone();
                 #[cfg(test)]
-                let hook = rearm_hook.clone();
+                let hook = test_hooks.rearm.clone();
                 let armed = tokio::task::spawn_blocking(move || {
                     let session = crate::tmux::Session::from_name(&name);
                     if !session.refresh_size_owner(&who) {
@@ -1396,7 +1400,7 @@ async fn handle_live_ws_inner(
 
             #[cfg(test)]
             let _cycle_witness = CaptureCycleWitness(
-                if witness_cycles {
+                if test_hooks.witness_cycles {
                     capture_tx.clone().reserve_owned().await.ok()
                 } else {
                     None
@@ -2802,8 +2806,10 @@ mod tests {
                                 shutdown,
                                 LiveTransport::Grid,
                                 0,
-                                true,
-                                None,
+                                TestHooks {
+                                    witness_cycles: true,
+                                    ..TestHooks::default()
+                                },
                             )
                             .await;
                             let _ = closed_tx.send(());
@@ -3001,8 +3007,10 @@ mod tests {
                             shutdown,
                             LiveTransport::Grid,
                             0,
-                            false,
-                            rearm_hook,
+                            TestHooks {
+                                rearm: rearm_hook,
+                                ..TestHooks::default()
+                            },
                         )
                         .await;
                         let _ = closed_tx.send(());
