@@ -2208,7 +2208,7 @@ function AppContent({
   }, [attentionJump, activeSessionId, handleSelectSession]);
 
   const handleFocusSidebar = useCallback(() => {
-    // Commit the open drawer before focusing it. A hidden sidebar cannot receive focus.
+    // Commit the drawer's visible state before moving focus.
     flushSync(() => setSidebarOpen(true));
     const sidebar = document.querySelector<HTMLElement>('[role="navigation"][aria-label="Sessions sidebar"]');
     const activeRow = sidebar?.querySelector<HTMLElement>("[data-active-session-row]");

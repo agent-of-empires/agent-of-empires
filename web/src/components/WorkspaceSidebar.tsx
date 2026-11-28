@@ -342,8 +342,7 @@ export function WorkspaceSidebar(props: Props) {
     props.onOpenPalette?.();
   };
 
-  // The drawer becomes focusable as soon as it opens, but stays visible until the page slides back over it.
-  // It runs the full height on a solid colour, which iOS 26 extends under its bars.
+  // Reveal immediately so it can receive focus; delay hiding until the card slides back.
   const phoneClass = props.drawer
     ? `max-md:fixed max-md:inset-y-0 max-md:left-0 max-md:z-0 max-md:!w-[var(--aoe-drawer-w)] max-md:pt-[env(safe-area-inset-top)] max-md:bg-surface-950 ${
         open ? "" : `max-md:invisible max-md:transition-[visibility] ${DRAWER_MOTION}`
