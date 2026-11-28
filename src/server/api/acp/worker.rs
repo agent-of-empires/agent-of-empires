@@ -735,10 +735,12 @@ pub async fn shutdown_acp(
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
             // Before `begin_stop_request`: a refused stop must leave the worker untouched.
-            let stop_claim = match claim_turn_for_stop(&state, &id, condition.if_turn_seq).await {
-                Ok(claim) => claim,
-                Err(resp) => return resp,
-            };
+            // This only checks; the claim is taken under the locks below.
+            if let Some(seq) = condition.if_turn_seq {
+                if let Err(resp) = resolve_turn(&state, &id, seq).await {
+                    return resp;
+                }
+            }
             let stop_request = state
                 .acp_supervisor
                 .begin_stop_request(&id, "user_stopped", None, false)
@@ -758,6 +760,10 @@ pub async fn shutdown_acp(
             };
             let lock = state.instance_lock(&id).await;
             let _guard = lock.lock().await;
+            let stop_claim = match claim_turn_for_stop(&state, &id, condition.if_turn_seq).await {
+                Ok(claim) => claim,
+                Err(resp) => return resp,
+            };
             let Some(instance) = find_instance(&state, &id).await else {
                 return if cancelled_target {
                     StatusCode::NO_CONTENT.into_response()
@@ -767,6 +773,10 @@ pub async fn shutdown_acp(
             };
             if !instance.is_structured() {
                 return not_structured_response();
+            }
+            // A newer turn may have replaced the claimed one.
+            if !stop_claim.holds() {
+                return stale_target_response(&state, &id).await;
             }
             match crate::server::api::sessions::stop_structured_with_commit(
                 &state,

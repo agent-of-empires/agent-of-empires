@@ -130,6 +130,11 @@ impl TurnTracker {
         }
     }
 
+    /// Whether `identity` is still live and claimed by a stop.
+    fn holds(&self, identity: TurnIdentity) -> bool {
+        *self.live() == Some((identity, Phase::Stopping))
+    }
+
     /// Reverts a claim that did not act to `to`, only while `identity` is still
     /// live in the `from` phase, so a failed cancel or stop does not leave
     /// later conditional cancels refused.
@@ -163,6 +168,14 @@ impl TurnTracker {
 pub struct StopClaim(Option<(Arc<TurnTracker>, TurnIdentity, Phase)>);
 
 impl StopClaim {
+    /// Whether the claim still binds its turn: false once a newer turn began.
+    /// An unconditional or already-owned claim binds nothing and holds.
+    pub fn holds(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_none_or(|(turns, identity, _)| turns.holds(*identity))
+    }
+
     /// The stop took effect: the claim stays.
     pub fn keep(mut self) {
         self.0 = None;
@@ -271,6 +284,17 @@ mod tests {
         assert_eq!(claim, CancelClaim::Proceed);
         drop(guard);
         assert_eq!(tracker.begin_cancel(Some(live)), CancelClaim::InProgress);
+    }
+
+    #[test]
+    fn a_claim_holds_until_a_newer_turn_replaces_it() {
+        let tracker = tracker();
+        let live = tracker.begin();
+        let (_, guard) = tracker.claim_stop(live);
+        assert!(guard.holds());
+        assert!(StopClaim::default().holds());
+        tracker.begin();
+        assert!(!guard.holds());
     }
 
     #[test]
