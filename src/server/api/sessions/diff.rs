@@ -17,6 +17,21 @@ pub struct RichDiffFileInfo {
     /// path collisions across repos (#1047).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repo_name: Option<String>,
+    /// Size and mtime of the live working file, so a client can tell this
+    /// file changed without comparing the whole list. Absent when the file
+    /// is missing (deleted) or unreadable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_token: Option<String>,
+}
+
+fn content_token(repo_path: &std::path::Path, file: &std::path::Path) -> Option<String> {
+    let meta = std::fs::metadata(repo_path.join(file)).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    Some(format!("{}-{}", meta.len(), mtime.as_nanos()))
 }
 
 #[derive(Serialize)]
@@ -331,6 +346,7 @@ pub async fn session_diff_files(
 
             for f in changed {
                 all_files.push(RichDiffFileInfo {
+                    content_token: content_token(path, &f.path),
                     path: f.path.to_string_lossy().to_string(),
                     old_path: f.old_path.map(|p| p.to_string_lossy().to_string()),
                     status: f.status.label().to_string(),
@@ -478,6 +494,7 @@ pub async fn session_diff_file(
                     additions: 0,
                     deletions: 0,
                     repo_name: selected_repo_name.clone(),
+                    content_token: None,
                 };
                 let total_lines = full.content.lines().count();
                 let resp = if full.content.len() > MAX_CONTENTS_BYTES
@@ -524,6 +541,7 @@ pub async fn session_diff_file(
                 additions,
                 deletions,
                 repo_name: selected_repo_name.clone(),
+                content_token: None,
             };
             let total_bytes =
                 contents.old_content.len() + contents.new_content.len() + contents.patch.len();
@@ -924,5 +942,33 @@ pub async fn preview_volume_ignores_globs(
                 "Internal server error",
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::content_token;
+    use std::path::Path;
+
+    #[test]
+    fn content_token_tracks_size_and_mtime_and_is_none_when_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = Path::new("a.txt");
+        assert_eq!(content_token(dir.path(), file), None);
+
+        let path = dir.path().join(file);
+        std::fs::write(&path, "one").unwrap();
+        let first = content_token(dir.path(), file).unwrap();
+        assert_eq!(content_token(dir.path(), file).unwrap(), first);
+
+        std::fs::write(&path, "three").unwrap();
+        let resized = content_token(dir.path(), file).unwrap();
+        assert_ne!(resized, first);
+
+        let handle = std::fs::File::options().write(true).open(&path).unwrap();
+        handle
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_ne!(content_token(dir.path(), file).unwrap(), resized);
     }
 }
