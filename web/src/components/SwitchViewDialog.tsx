@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { flushSync } from "react-dom";
 import { switchViewCopy, terminalSwitchPlan, type TerminalSwitchPlan } from "../lib/acpKeepContext";
 import { acpDisable, acpTerminalCheck } from "../lib/api";
 import { CancelButton, ConfirmButton, Dialog } from "./Dialog";
@@ -140,18 +141,15 @@ function ToTerminalDialog({
     const controller = new AbortController();
     void acpTerminalCheck(sessionId, controller.signal).then((result) => {
       if (controller.signal.aborted) return;
-      setCheck(
-        result.ok
-          ? { status: "ready", plan: terminalSwitchPlan(result.data) }
-          : { status: "failed", message: result.message ?? "Couldn't check whether the conversation carries over." },
-      );
+      const next: Check = result.ok
+        ? { status: "ready", plan: terminalSwitchPlan(result.data) }
+        : { status: "failed", message: result.message ?? "Couldn't check whether the conversation carries over." };
+      // The button stays disabled, and unfocusable, until the check lands.
+      flushSync(() => setCheck(next));
+      if (next.status === "ready" && !next.plan.confirmDisabled) confirmButtonRef.current?.focus();
     });
     return () => controller.abort();
   }, [sessionId]);
-
-  useEffect(() => {
-    if (canConfirm) confirmButtonRef.current?.focus();
-  }, [canConfirm]);
 
   const handleConfirm = async () => {
     if (!plan || !canConfirm || switching) return;
