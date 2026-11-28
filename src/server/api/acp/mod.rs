@@ -59,6 +59,74 @@ pub(crate) fn structured_spawn_error_message(err: &SupervisorError, agent: &str)
     }
 }
 
+/// Optional JSON body of a turn-conditioned cancel or stop: act only if the
+/// turn that began at `if_turn_seq` is still the live one.
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct TurnCondition {
+    pub if_turn_seq: Option<u64>,
+}
+
+impl TurnCondition {
+    /// An empty body is no condition, so clients that send none keep working.
+    pub(crate) fn from_body(body: &[u8]) -> Result<Self, Response> {
+        if body.iter().all(u8::is_ascii_whitespace) {
+            return Ok(Self::default());
+        }
+        serde_json::from_slice(body).map_err(|e| {
+            crate::server::api::api_error(StatusCode::BAD_REQUEST, "invalid_body", e.to_string())
+        })
+    }
+}
+
+/// 409 for a conditional cancel or stop whose turn is no longer the live one.
+/// `turn_seq` and `highest_seq` let the client see what it missed.
+pub(crate) async fn stale_target_response(state: &AppState, id: &str) -> Response {
+    let fold = state.session_service.fold_control_state(id).await;
+    (
+        StatusCode::CONFLICT,
+        crate::daemon::ApiErrorCode::StaleTarget.header(),
+        Json(serde_json::json!({
+            "error": crate::daemon::ApiErrorCode::StaleTarget.as_str(),
+            "turn_seq": fold.turn_seq,
+            "highest_seq": fold.last_seq,
+            "message": "That turn is no longer running; nothing was changed",
+        })),
+    )
+        .into_response()
+}
+
+/// The live turn that began at `seq`, or the stale-target 409.
+pub(crate) async fn resolve_turn(
+    state: &AppState,
+    id: &str,
+    seq: u64,
+) -> Result<crate::acp::state::TurnIdentity, Response> {
+    let fold = state.session_service.fold_control_state(id).await;
+    match (fold.turn_seq, fold.turn_identity) {
+        (Some(live), Some(identity)) if live == seq => Ok(identity),
+        _ => Err(stale_target_response(state, id).await),
+    }
+}
+
+/// Resolve `if_turn_seq` and claim that turn for a stop. No condition always
+/// passes. A turn already claimed by an earlier cancel or stop still passes:
+/// that claimant acts on the same turn, and this stop ends it either way.
+pub(crate) async fn claim_turn_for_stop(
+    state: &AppState,
+    id: &str,
+    if_turn_seq: Option<u64>,
+) -> Result<(), Response> {
+    use crate::acp::acp_client::CancelClaim;
+    let Some(seq) = if_turn_seq else {
+        return Ok(());
+    };
+    let identity = resolve_turn(state, id, seq).await?;
+    match state.acp_supervisor.claim_stop(id, identity).await {
+        CancelClaim::Proceed | CancelClaim::InProgress => Ok(()),
+        CancelClaim::Stale => Err(stale_target_response(state, id).await),
+    }
+}
+
 fn session_not_found() -> Response {
     (StatusCode::NOT_FOUND, "session not found").into_response()
 }
@@ -1330,7 +1398,11 @@ mod tests {
                 let (state, id) = (State(Arc::clone(&state)), Path(id.clone()));
                 async move {
                     match which {
-                        "shutdown" => shutdown_acp(state, id).await.into_response(),
+                        "shutdown" => {
+                            shutdown_acp(state, id, axum::extract::Query(Default::default()))
+                                .await
+                                .into_response()
+                        }
                         "switch" => switch_acp_agent(
                             state,
                             id,

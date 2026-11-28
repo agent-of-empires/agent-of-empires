@@ -1418,6 +1418,12 @@ A new prompt sent from the dashboard, TUI or CLI to a stopped session (`POST /ap
 
 If a write commits but canonical publication fails, the stop remains durable and the response reports an unconfirmed outcome. Unproven retirement remains pending rather than reporting success. Daemon detach, idle shutdown and internal provider teardown do not independently create user-stop intent. Reversible stop preserves native transcript history.
 
+## Turn-conditioned cancel and stop
+
+`POST /api/sessions/{id}/acp/cancel` and `POST /api/sessions/{id}/stop` take an optional JSON body `{"if_turn_seq": n}`; `DELETE /api/sessions/{id}/acp` takes it as `?if_turn_seq=n`. `n` is the seq of the `turn_started` event of the turn the caller saw. The action runs only while that turn is still the live one. Otherwise the answer is `409` with header `aoe-error-code: stale_target` and `{"error": "stale_target", "turn_seq", "highest_seq", "message"}` (`turn_seq` is the live turn's seq or `null`), and nothing was sent or stopped. Without the body the action is unconditional, as before.
+
+A cancel answers `202` with `{"disposition": "requested"}`, or `{"disposition": "cancelling"}` when the turn was already being cancelled or stopped and nothing more was sent.
+
 ## POST /api/sessions/{id}/acp/subagents/{child_id}/cancel
 
 Stops one Claude subagent session without ending the root turn. `202` when `session/cancel` was sent to the child, `409` when the child is unknown or did not announce the `cancel` capability (`SubagentRecord.cancel_capable`). `POST /api/sessions/{id}/acp/cancel` still cancels the whole turn.

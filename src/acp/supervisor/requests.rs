@@ -9,7 +9,9 @@ use super::launch::{apply_mode, set_spawn_model};
 use super::{
     lock_recover, BroadcastSink, Supervisor, SupervisorError, WorkerKind, WORKER_READY_TIMEOUT,
 };
-use crate::acp::acp_client::{AcpClient, AcpError, CancelOutcome, ResetSessionOutcome};
+use crate::acp::acp_client::{
+    AcpClient, AcpError, CancelClaim, CancelOutcome, ResetSessionOutcome,
+};
 use crate::acp::approvals::{ApprovalDecision, Nonce};
 use crate::acp::elicitations::ElicitationResolution;
 use crate::acp::event_store::AttachmentBlob;
@@ -175,6 +177,15 @@ impl<S: BroadcastSink> Supervisor<S> {
             Ok(outcome) => Ok(outcome),
             Err(AcpError::AgentExited) => Ok(CancelOutcome::Stale),
             Err(e) => Err(SupervisorError::Acp(e)),
+        }
+    }
+
+    /// Claim the live turn `expected` for a stop. A session with no worker has
+    /// no turn left, so the claim is `Stale`.
+    pub async fn claim_stop(&self, session_id: &str, expected: TurnIdentity) -> CancelClaim {
+        match self.client_for_session(session_id).await {
+            Ok(client) => client.turns().claim_stop(expected),
+            Err(_) => CancelClaim::Stale,
         }
     }
 
