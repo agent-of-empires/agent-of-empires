@@ -317,6 +317,14 @@ impl TaskTailer {
             if let Some(journal) = journal {
                 let _ = journal.await;
             }
+            // A stop that landed after tracking gave up still ends the task.
+            let end = end.or_else(|| {
+                owner.stop.is_cancelled().then(|| TaskEnd {
+                    status: BackgroundTaskStatus::Stopped,
+                    exit_code: None,
+                    ended_at: Timestamp::now(),
+                })
+            });
             // Keep owner validation and enqueue ordered against replacement starts.
             let _publication = self.active.publication.lock().await;
             if !self.active.owns(&self.task_id, &owner) {
@@ -1177,6 +1185,67 @@ mod tests {
                     ended_at.map(|at| at.to_rfc3339()).as_deref(),
                     Some("2026-01-01T00:00:05+00:00")
                 );
+            }
+            other => panic!("expected BackgroundTaskFinished, got {other:?}"),
+        }
+    }
+
+    /// Tracking gives up (no transcript) while the run's journal is still
+    /// settling; a stop landing then must still end the task as stopped.
+    #[tokio::test]
+    async fn a_stop_after_tracking_gave_up_ends_the_task_as_stopped() {
+        let mut f = fixture("{\"type\":\"user\"}\n");
+        let tx = f.tx.as_ref().expect("sender kept").downgrade();
+        let tailer = TaskTailer {
+            tool_call_id: Some("toolu_1".into()),
+            claude_home: Some(f.home.clone()),
+            watch: FileWatchService::noop(),
+            task_id: "t-1".into(),
+            session_id: "missing".into(),
+            active: f.active.clone(),
+            event_tx: tx.clone(),
+            start: TailerStart::Live,
+            idle: f.idle.clone(),
+            workflow: Some(WorkflowJournal {
+                launch: crate::acp::state::WorkflowLaunch {
+                    run_id: "wf_1".into(),
+                    name: "drafts".into(),
+                    summary: None,
+                    transcript_dir: f.home.join("gone").to_string_lossy().into_owned(),
+                },
+                tool_call_id: "toolu_1".into(),
+                claude_home: f.home.clone(),
+                known: crate::acp::state::WorkflowAgents {
+                    launched: HashSet::from(["a1".to_string()]),
+                    completed: HashSet::new(),
+                },
+                event_tx: tx,
+                bg_agents: Arc::default(),
+                watch: FileWatchService::noop(),
+            }),
+        };
+        let _ = tailer.spawn(None).await;
+        // The tailer task has not run yet on this runtime. Holding the
+        // publication lock keeps it from reporting until the stop has landed.
+        let publication = f.active.publication.lock().await;
+        // The agent settles only after tracking gave up and the run ended.
+        assert!(matches!(
+            f.next().await,
+            Event::BackgroundAgentCompleted { agent_id, .. } if agent_id == "a1"
+        ));
+        f.active.stop("t-1");
+        drop(publication);
+        match f.next().await {
+            Event::BackgroundTaskFinished {
+                task_id,
+                status,
+                exit_code,
+                ended_at,
+            } => {
+                assert_eq!(task_id, "t-1");
+                assert_eq!(status, Some(BackgroundTaskStatus::Stopped));
+                assert_eq!(exit_code, None);
+                assert!(ended_at.is_some());
             }
             other => panic!("expected BackgroundTaskFinished, got {other:?}"),
         }
