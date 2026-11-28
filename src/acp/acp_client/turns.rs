@@ -114,34 +114,36 @@ impl TurnTracker {
     }
 
     /// Claims the turn for a stop: `Proceed` only for the first claimant of
-    /// `expected`, which must still be the live turn.
-    pub fn claim_stop(&self, expected: TurnIdentity) -> CancelClaim {
+    /// `expected`, which must still be the live turn. A `Proceed` guard
+    /// restores the phase it replaced unless the stop calls `keep`.
+    pub fn claim_stop(self: &Arc<Self>, expected: TurnIdentity) -> (CancelClaim, StopClaim) {
         match self.live().as_mut() {
-            Some((identity, phase)) if *identity == expected => match phase {
-                Phase::Stopping => CancelClaim::InProgress,
-                Phase::Active | Phase::Cancelling => {
+            Some((identity, phase)) if *identity == expected => match *phase {
+                Phase::Stopping => (CancelClaim::InProgress, StopClaim::default()),
+                prior @ (Phase::Active | Phase::Cancelling) => {
                     *phase = Phase::Stopping;
-                    CancelClaim::Proceed
+                    let guard = StopClaim(Some((Arc::clone(self), expected, prior)));
+                    (CancelClaim::Proceed, guard)
                 }
             },
-            _ => CancelClaim::Stale,
+            _ => (CancelClaim::Stale, StopClaim::default()),
         }
     }
 
-    /// Reverts a claim that did not act, only while `identity` is still live
-    /// in the `from` phase, so a failed cancel or stop does not leave later
-    /// conditional cancels refused.
-    fn release(&self, identity: TurnIdentity, from: Phase) {
+    /// Reverts a claim that did not act to `to`, only while `identity` is still
+    /// live in the `from` phase, so a failed cancel or stop does not leave
+    /// later conditional cancels refused.
+    fn release(&self, identity: TurnIdentity, from: Phase, to: Phase) {
         if let Some((current, phase)) = self.live().as_mut() {
             if *current == identity && *phase == from {
-                *phase = Phase::Active;
+                *phase = to;
             }
         }
     }
 
     pub(super) fn release_cancel(&self, identity: Option<TurnIdentity>) {
         if let Some(identity) = identity {
-            self.release(identity, Phase::Cancelling);
+            self.release(identity, Phase::Cancelling, Phase::Active);
         }
     }
 
@@ -158,13 +160,9 @@ impl TurnTracker {
 /// A stop's claim on a turn. Dropped without `keep`, because the stop failed
 /// or its handler was dropped, it releases the claim.
 #[derive(Default)]
-pub struct StopClaim(Option<(Arc<TurnTracker>, TurnIdentity)>);
+pub struct StopClaim(Option<(Arc<TurnTracker>, TurnIdentity, Phase)>);
 
 impl StopClaim {
-    pub(crate) fn held(turns: &Arc<TurnTracker>, identity: TurnIdentity) -> Self {
-        Self(Some((Arc::clone(turns), identity)))
-    }
-
     /// The stop took effect: the claim stays.
     pub fn keep(mut self) {
         self.0 = None;
@@ -173,8 +171,8 @@ impl StopClaim {
 
 impl Drop for StopClaim {
     fn drop(&mut self) {
-        if let Some((turns, identity)) = self.0.take() {
-            turns.release(identity, Phase::Stopping);
+        if let Some((turns, identity, prior)) = self.0.take() {
+            turns.release(identity, Phase::Stopping, prior);
         }
     }
 }
@@ -183,10 +181,10 @@ impl Drop for StopClaim {
 mod tests {
     use super::*;
 
-    fn tracker() -> TurnTracker {
+    fn tracker() -> Arc<TurnTracker> {
         let tracker = TurnTracker::default();
         tracker.set_generation(7);
-        tracker
+        Arc::new(tracker)
     }
 
     #[test]
@@ -223,14 +221,16 @@ mod tests {
     fn a_stop_is_claimed_once_and_blocks_a_later_cancel() {
         let tracker = tracker();
         let live = tracker.begin();
-        assert_eq!(tracker.claim_stop(live), CancelClaim::Proceed);
-        assert_eq!(tracker.claim_stop(live), CancelClaim::InProgress);
+        let (claim, guard) = tracker.claim_stop(live);
+        assert_eq!(claim, CancelClaim::Proceed);
+        assert_eq!(tracker.claim_stop(live).0, CancelClaim::InProgress);
         assert_eq!(tracker.begin_cancel(Some(live)), CancelClaim::InProgress);
         let other = TurnIdentity {
             ordinal: live.ordinal + 1,
             ..live
         };
-        assert_eq!(tracker.claim_stop(other), CancelClaim::Stale);
+        assert_eq!(tracker.claim_stop(other).0, CancelClaim::Stale);
+        guard.keep();
     }
 
     #[test]
@@ -238,21 +238,19 @@ mod tests {
         let tracker = tracker();
         let live = tracker.begin();
         assert_eq!(tracker.begin_cancel(Some(live)), CancelClaim::Proceed);
-        assert_eq!(tracker.claim_stop(live), CancelClaim::Proceed);
+        assert_eq!(tracker.claim_stop(live).0, CancelClaim::Proceed);
     }
 
     #[test]
     fn a_released_claim_lets_a_later_cancel_proceed() {
-        let tracker = Arc::new(tracker());
+        let tracker = tracker();
         let live = tracker.begin();
-        assert_eq!(tracker.claim_stop(live), CancelClaim::Proceed);
-        drop(StopClaim::held(&tracker, live));
+        drop(tracker.claim_stop(live).1);
         assert_eq!(tracker.begin_cancel(Some(live)), CancelClaim::Proceed);
 
         // A kept claim stays, and a release never undoes another phase.
         let next = tracker.begin();
-        assert_eq!(tracker.claim_stop(next), CancelClaim::Proceed);
-        StopClaim::held(&tracker, next).keep();
+        tracker.claim_stop(next).1.keep();
         assert_eq!(tracker.begin_cancel(Some(next)), CancelClaim::InProgress);
         tracker.release_cancel(Some(next));
         assert_eq!(tracker.begin_cancel(Some(next)), CancelClaim::InProgress);
@@ -262,6 +260,17 @@ mod tests {
         assert_eq!(tracker.begin_cancel(Some(last)), CancelClaim::Proceed);
         tracker.release_cancel(Some(last));
         assert_eq!(tracker.begin_cancel(Some(last)), CancelClaim::Proceed);
+    }
+
+    #[test]
+    fn a_released_stop_claim_keeps_an_existing_cancellation() {
+        let tracker = tracker();
+        let live = tracker.begin();
+        assert_eq!(tracker.begin_cancel(Some(live)), CancelClaim::Proceed);
+        let (claim, guard) = tracker.claim_stop(live);
+        assert_eq!(claim, CancelClaim::Proceed);
+        drop(guard);
+        assert_eq!(tracker.begin_cancel(Some(live)), CancelClaim::InProgress);
     }
 
     #[test]

@@ -191,14 +191,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         expected: TurnIdentity,
     ) -> (CancelClaim, StopClaim) {
         match self.client_for_session(session_id).await {
-            Ok(client) => {
-                let claim = client.turns().claim_stop(expected);
-                let guard = match claim {
-                    CancelClaim::Proceed => StopClaim::held(client.turns(), expected),
-                    _ => StopClaim::default(),
-                };
-                (claim, guard)
-            }
+            Ok(client) => client.turns().claim_stop(expected),
             Err(_) => (CancelClaim::Stale, StopClaim::default()),
         }
     }
