@@ -251,8 +251,8 @@ pub(crate) enum PromptSubmitError {
     QueuedPromptGone,
     QueuedPromptChanged,
     QueuedAttachmentsMissing,
-    /// A foreground prompt's start was refused because a newer stop won (409); the prompt
-    /// was neither sent nor queued.
+    /// A foreground prompt's start was refused, or its launch cancelled after admission,
+    /// because a newer stop won (409); the prompt was neither sent nor queued.
     StopFenced,
     /// The dispatch chose the queue, or the prompt was held for the login or a failed hook,
     /// and the enqueue was refused, e.g. a full queue (429).
@@ -544,6 +544,13 @@ pub(crate) async fn submit_prompt(
         }
         // Admission refused the start because a newer stop won the race.
         Err(SendTurnError::ResumeFailed(SupervisorError::StopSuperseded(_))) => {
+            return Err(PromptSubmitError::StopFenced);
+        }
+        // A stop landing after admission cancelled the launch; it is not a transient failure.
+        Err(
+            SendTurnError::WorkerNotReady
+            | SendTurnError::ResumeFailed(SupervisorError::SpawnCancelled(_)),
+        ) if stop_moved_past(id, observed_stop.as_ref()) => {
             return Err(PromptSubmitError::StopFenced);
         }
         Err(e) => return Err(PromptSubmitError::Turn(e)),

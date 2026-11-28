@@ -597,6 +597,110 @@ async fn stop_fence_unreadable_intent_refuses_the_prompt_start() {
         .is_empty());
 }
 
+/// A stop that cancels the launch after admission (the start was admitted, the worker
+/// never installs) refuses the prompt with the same 409 as a stop caught at admission,
+/// so a client does not queue it behind a stop the user just asked for.
+#[tokio::test]
+#[serial_test::serial]
+async fn stop_cancelling_the_launch_after_admission_refuses_the_prompt() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-stop-fence-cancelled-launch".to_string();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let launcher: crate::acp::supervisor::Launcher = {
+        let (entered, release) = (Arc::clone(&entered), Arc::clone(&release));
+        Arc::new(move |_config, _session_id| {
+            let (entered, release) = (Arc::clone(&entered), Arc::clone(&release));
+            Box::pin(async move {
+                entered.notify_one();
+                release.notified().await;
+                Err::<crate::acp::acp_client::AcpClient, _>(AcpError::Spawn(
+                    "launch cancelled by a stop".into(),
+                ))
+            })
+        })
+    };
+    let state = crate::server::test_support::build_test_app_state_with_launcher(
+        vec![structured_instance(&id, false)],
+        launcher,
+    );
+    seed_native_row(&state).await;
+    settle_stop_fence(&id);
+
+    let prompt = tokio::spawn({
+        let (state, id) = (Arc::clone(&state), id.clone());
+        async move {
+            acp_prompt(
+                State(state),
+                Path(id),
+                dashboard_headers(),
+                prompt_req("wake up"),
+            )
+            .await
+            .into_response()
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(10), entered.notified())
+        .await
+        .expect("the admitted start never reached the launcher");
+    let stop = tokio::time::timeout(
+        Duration::from_secs(10),
+        state
+            .acp_supervisor
+            .begin_stop_request(&id, "user_stopped", None, false),
+    )
+    .await
+    .expect("the stop request never got the supervisor");
+    settle_stop_fence(&id);
+    release.notify_one();
+    let response = tokio::time::timeout(Duration::from_secs(10), prompt)
+        .await
+        .expect("the prompt never answered")
+        .unwrap();
+    drop(stop);
+
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        crate::daemon::ApiErrorCode::from_headers(response.status(), response.headers(), false),
+        Some(crate::daemon::ApiErrorCode::ResumeFailed)
+    );
+    assert!(state
+        .session_service
+        .queued_prompts_snapshot(&id)
+        .await
+        .is_empty());
+}
+
+/// Without a newer stop, a start that fails after admission is a plain 503
+/// `worker_not_ready`, not a stop refusal.
+#[tokio::test]
+#[serial_test::serial]
+async fn failed_start_without_a_newer_stop_stays_worker_not_ready() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-stop-fence-genuine-failure".to_string();
+    let (state, launches) = failing_start_state(&id, false).await;
+    settle_stop_fence(&id);
+
+    let response = acp_prompt(
+        State(Arc::clone(&state)),
+        Path(id.clone()),
+        dashboard_headers(),
+        prompt_req("wake up"),
+    )
+    .await
+    .into_response();
+
+    assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&body).starts_with("worker_not_ready"),
+        "{body:?}"
+    );
+}
+
 /// A prompt without a foreground origin (MCP, plugin, automated) parks behind the fence.
 #[tokio::test]
 #[serial_test::serial]
