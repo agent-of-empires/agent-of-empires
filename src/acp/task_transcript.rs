@@ -60,9 +60,10 @@ fn terminal_status(status: &str) -> Option<BackgroundTaskStatus> {
     }
 }
 
-/// The `N` of the first `exit code N` in a notification summary.
+/// The `N` of the last `exit code N` in a notification summary; earlier ones
+/// can be quoted command text.
 fn summary_exit_code(summary: &str) -> Option<i32> {
-    let rest = summary.split_once("exit code ")?.1;
+    let rest = summary.rsplit_once("exit code ")?.1;
     let end = rest
         .char_indices()
         .find(|&(i, c)| !(c.is_ascii_digit() || (i == 0 && c == '-')))
@@ -325,8 +326,8 @@ impl TaskTailer {
                 let _ = tx
                     .send(Event::BackgroundTaskFinished {
                         task_id: self.task_id.clone(),
-                        // Tracking given up is not proof the task finished.
-                        status: Some(end.map_or(BackgroundTaskStatus::Stopped, |e| e.status)),
+                        // With no end seen, the status stays unknown.
+                        status: end.map(|e| e.status),
                         exit_code: end.and_then(|e| e.exit_code),
                         ended_at: end.map(|e| e.ended_at),
                     })
@@ -760,6 +761,16 @@ mod tests {
                 None,
             ),
             ("no summary", line("completed", None, None), Completed, None),
+            (
+                "last occurrence wins",
+                line(
+                    "completed",
+                    Some("check exit code 1 handling completed (exit code 0)"),
+                    None,
+                ),
+                Completed,
+                Some(0),
+            ),
             (
                 "malformed",
                 line("failed", Some("exit code abc"), None),
