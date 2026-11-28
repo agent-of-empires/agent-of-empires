@@ -2311,12 +2311,22 @@ async fn mcp_send_attributes_the_authenticated_calling_session() {
     let parent = structured_session("mcp-attr-parent");
     let mut child = structured_session("mcp-attr-child");
     child.parent_session_id = Some(parent.id.clone());
+    let peer = structured_session("mcp-attr-peer");
+    let other = structured_session("mcp-attr-other");
     let (parent_id, child_id) = (parent.id.clone(), child.id.clone());
-    let (app, state, secret) = seeded_app_with_secret(vec![parent, child], false).await;
-    let _cmds = state
-        .acp_supervisor
-        .test_insert_worker_cmd_recording(&parent_id)
-        .await;
+    let (peer_id, other_id) = (peer.id.clone(), other.id.clone());
+    let (app, state, secret) =
+        seeded_app_with_secret(vec![parent, child, peer, other], false).await;
+    // A turn in flight queues the next send, so each case targets its own session.
+    let mut _cmds = Vec::new();
+    for id in [&parent_id, &peer_id, &other_id] {
+        _cmds.push(
+            state
+                .acp_supervisor
+                .test_insert_worker_cmd_recording(id)
+                .await,
+        );
+    }
     let forged = json!({"origin_session": "forged", "sender": "forged"});
     let with_forged = |mut args: Value| {
         args.as_object_mut()
@@ -2325,12 +2335,13 @@ async fn mcp_send_attributes_the_authenticated_calling_session() {
         args
     };
 
-    // (text, tool, arguments, caller, expected sender)
+    // (text, tool, arguments, target, caller, expected sender)
     let cases = [
         (
             "via send",
             "send",
-            json!({"session_id": parent_id, "message": "via send"}),
+            json!({"session_id": peer_id, "message": "via send"}),
+            &peer_id,
             Some(&child_id),
             Some(child_id.clone()),
         ),
@@ -2338,18 +2349,20 @@ async fn mcp_send_attributes_the_authenticated_calling_session() {
             "via parent",
             "send_to_parent",
             json!({"message": "via parent"}),
+            &parent_id,
             Some(&child_id),
             Some(child_id.clone()),
         ),
         (
             "no caller",
             "send",
-            json!({"session_id": parent_id, "message": "no caller"}),
+            json!({"session_id": other_id, "message": "no caller"}),
+            &other_id,
             None,
             None,
         ),
     ];
-    for (text, tool, arguments, caller, expected) in cases {
+    for (text, tool, arguments, target, caller, expected) in cases {
         let arguments = with_forged(arguments);
         let sent = match caller {
             Some(caller) => {
@@ -2362,7 +2375,7 @@ async fn mcp_send_attributes_the_authenticated_calling_session() {
         assert!(sent["seq"].is_u64(), "{text}: {sent}");
         let origin_session = state
             .acp_event_store
-            .replay_from(&parent_id, 0)
+            .replay_from(target, 0)
             .into_iter()
             .find_map(|(_, e)| match e {
                 crate::acp::Event::UserPromptSent {

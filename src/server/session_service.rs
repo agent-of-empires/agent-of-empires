@@ -8283,7 +8283,7 @@ mod tests {
                 },
             )
             .await
-            .unwrap();
+            .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(sent(&service, id), Some(expected.clone()));
         crate::process::worker_registry::delete(id).ok();
 
@@ -8400,12 +8400,6 @@ mod tests {
             e
         };
         let profile = crate::acp::agent_profiles::resolve("claude");
-        let q = vec![
-            entry("a", 0, None),
-            entry("b", 1, Some("cron")),
-            entry("c", 2, Some("cron")),
-            entry("d", 3, Some("other")),
-        ];
         let ids = |sub: &[QueuedPromptEntry]| sub.iter().map(|e| e.id.clone()).collect::<Vec<_>>();
         let from = |mut e: QueuedPromptEntry, session: Option<&str>| {
             e.origin_session = session.map(str::to_string);
