@@ -2451,6 +2451,18 @@ async fn replay_managed_launch(
         },
     )?;
     validate_launch_args(&launch.profile, &args).await?;
+    // Refuse a disallowed Funnel port before the running Daemon is stopped.
+    if let Some(port) = args.funnel_port {
+        use crate::server::tunnel::{preflight_funnel_port, skips_tailscale, tailscale_probe};
+        let skipped = skips_tailscale(
+            args.no_tailscale,
+            args.tunnel_name.as_deref(),
+            args.tunnel_url.as_deref(),
+        );
+        if !skipped && tailscale_probe().await.use_funnel()? {
+            preflight_funnel_port(port.number()).await?;
+        }
+    }
     retain_rollback_launch(&transaction, &launch, predecessor_passphrase.as_deref())?;
 
     if announce {
