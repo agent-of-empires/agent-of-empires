@@ -2396,10 +2396,10 @@ impl Session {
         armed
     }
 
-    /// Disable the pane pipe and release its lease iff this exact channel
-    /// generation still owns it. A stale channel may share the tmux session
-    /// name with its replacement, so an unconditional pipe-pane teardown
-    /// would kill the replacement's forwarder.
+    /// Release the lease and close the pane pipe iff this exact channel
+    /// generation still owns them. The pipe closes only when the pipe-owner
+    /// option matches, so a rejected arm over a user's own pipe-pane, or a
+    /// stale channel sharing the session name, never kills a foreign pipe.
     pub(crate) fn release_vt_pipe_owner_with_deadline(
         &self,
         owner_id: &str,
@@ -2416,8 +2416,12 @@ impl Session {
         let clear_lease = format!(
             "set-option -u -t {session_target} {VT_OWNER_OPT} ; set-option -u -t {session_target} {VT_OWNER_HB_OPT}"
         );
+        let pipe_owned_condition = format!("#{{==:#{{{VT_PIPE_OWNER_OPT}}},{owner_format}}}");
+        let close_pipe = format!(
+            "pipe-pane -t {target} ; set-option -u -t {session_target} {VT_PIPE_OWNER_OPT}"
+        );
         let release = format!(
-            "pipe-pane -t {target} ; set-option -u -t {session_target} {VT_PIPE_OWNER_OPT} ; if-shell -t {session_target} -F '{clear_lease_condition}' '{clear_lease}'"
+            "if-shell -t {session_target} -F '{pipe_owned_condition}' '{close_pipe}' ; if-shell -t {session_target} -F '{clear_lease_condition}' '{clear_lease}'"
         );
         let mut command = crate::tmux::tmux_command();
         command.args([
@@ -4269,6 +4273,28 @@ mod tests {
         session.release_vt_pipe_owner_with_deadline("pid-4", &pane_id, &deadline);
         assert!(!session.refresh_vt_owner("pid-4"));
         assert!(!pane_is_piped());
+
+        // A rejected guarded arm over a user's own pipe-pane must leave that
+        // pipe open on release while still clearing the lease.
+        let user_pipe = crate::tmux::tmux_command()
+            .args(["pipe-pane", "-O", "-t", &pane_id, "cat >/dev/null"])
+            .output()
+            .expect("user pipe-pane");
+        assert!(user_pipe.status.success());
+        assert!(pane_is_piped());
+        session.set_user_option(VT_OWNER_OPT, "pid-6");
+        session.set_user_option(VT_OWNER_HB_OPT, &now_ms().to_string());
+        assert!(!session.arm_vt_pipe_if_owner_with_deadline(
+            "pid-6",
+            &pane_id,
+            "-O",
+            &pipe_command,
+            true,
+            &deadline,
+        ));
+        session.release_vt_pipe_owner_with_deadline("pid-6", &pane_id, &deadline);
+        assert!(!session.refresh_vt_owner("pid-6"));
+        assert!(pane_is_piped(), "user's pipe-pane must survive release");
         session.release_size_owner("sz");
     }
 
