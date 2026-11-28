@@ -584,6 +584,9 @@ pub struct BackgroundTaskRecord {
     pub started_at: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_at: Option<Timestamp>,
+    /// A workflow run's task, not a shell command.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub workflow: bool,
 }
 
 /// The workflow run and phase a background sub-agent belongs to.
@@ -1634,6 +1637,7 @@ impl AcpState {
                     exit_code: None,
                     started_at,
                     ended_at: None,
+                    workflow: workflow.is_some(),
                 });
                 if let (Some(workflow), Some(tool_call_id)) = (workflow, tool_call_id) {
                     self.workflow_runs.push(WorkflowRunRecord {
@@ -3608,6 +3612,21 @@ mod tests {
                 "{label}"
             );
             assert_eq!(s.workflow_runs.len(), 1, "{label}");
+            let flags = |s: &AcpState| {
+                s.background_tasks
+                    .iter()
+                    .map(|t| t.workflow)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(flags(&s), [false, true], "{label}");
+            s.apply_event(s.last_seq + 1, started("wf", None)).unwrap();
+            assert_eq!(
+                flags(&s),
+                [false, false],
+                "{label}: a reused id sheds the flag"
+            );
+            s.apply_event(s.last_seq + 1, started("wf", Some(wf.clone())))
+                .unwrap();
             s.apply_event(s.last_seq + 1, finished("a", status, code))
                 .unwrap();
             assert_eq!(

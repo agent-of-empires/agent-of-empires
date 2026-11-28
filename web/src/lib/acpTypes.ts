@@ -594,6 +594,7 @@ export interface ReducedState {
     exit_code?: number | null;
     started_at?: string | null;
     ended_at?: string | null;
+    workflow?: boolean;
   }[];
   /** Open `_meta.aoe` workflow runs; omitted when there are none. */
   lifecycle_runs?: { run_id: string; progress?: WorkflowProgress | null }[];
@@ -848,6 +849,8 @@ export interface BackgroundTask {
   exitCode: number | null;
   startedAt: string | null;
   endedAt: string | null;
+  /** A workflow run's task, not a shell command. */
+  workflow?: boolean;
 }
 
 /** Drops the oldest finished tasks beyond the cap. */
@@ -856,10 +859,9 @@ function capFinishedTasks(tasks: BackgroundTask[]): BackgroundTask[] {
   return drop > 0 ? tasks.filter((t) => !(t.status !== "running" && drop-- > 0)) : tasks;
 }
 
-/** The shell commands among the tasks: a workflow's task carries the run's name. */
-export function shellTasks(tasks: BackgroundTask[], runs: Record<string, WorkflowRun>): BackgroundTask[] {
-  const workflows = Object.values(runs);
-  return tasks.filter((t) => !workflows.some((r) => r.taskId === t.taskId && r.name === t.command));
+/** The shell commands among the tasks. */
+export function shellTasks(tasks: BackgroundTask[]): BackgroundTask[] {
+  return tasks.filter((t) => !t.workflow);
 }
 
 export interface WorkflowRun {
@@ -1658,6 +1660,7 @@ export function applyEvent(state: AcpState, frame: AcpFrame): AcpState {
         exitCode: null,
         startedAt: started_at ?? null,
         endedAt: null,
+        ...(workflow && { workflow: true }),
       },
     ];
     next.workflowRuns = closeWorkflowRun(next.workflowRuns, id, null);
@@ -1846,6 +1849,7 @@ function restoreBackgroundTasks(
         exitCode: r.exit_code ?? null,
         startedAt,
         endedAt: r.ended_at ?? null,
+        ...(r.workflow && { workflow: true }),
       };
     });
 }
