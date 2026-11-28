@@ -151,6 +151,8 @@ pub(super) fn background_task_stopped_from_value(v: &serde_json::Value) -> Optio
     }
     Some(Event::BackgroundTaskFinished {
         task_id: tr.get("task_id")?.as_str()?.to_string(),
+        status: Some(crate::acp::state::BackgroundTaskStatus::Stopped),
+        exit_code: None,
         ended_at: Some(crate::time::Timestamp::now()),
     })
 }
@@ -247,8 +249,17 @@ mod tests {
             "task_id": "b21uzuute",
         });
         match background_task_stopped_from_value(&update("TaskStop", stopped.clone())) {
-            Some(Event::BackgroundTaskFinished { task_id, ended_at }) => {
+            Some(Event::BackgroundTaskFinished {
+                task_id,
+                status,
+                ended_at,
+                ..
+            }) => {
                 assert_eq!(task_id, "b21uzuute");
+                assert_eq!(
+                    status,
+                    Some(crate::acp::state::BackgroundTaskStatus::Stopped)
+                );
                 assert!(ended_at.is_some());
             }
             other => panic!("expected BackgroundTaskFinished, got {other:?}"),

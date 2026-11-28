@@ -555,7 +555,7 @@ fn prune_completed_background_work(
             )
         };
         // Open starts are pinned, so they do not count toward the kept ones.
-        let keep = crate::acp::state::MAX_FINISHED_BACKGROUND_SHELLS;
+        let keep = crate::acp::state::MAX_FINISHED_BACKGROUND_TASKS;
         let kept: String = kept_groups
             .iter()
             .map(|group| {
