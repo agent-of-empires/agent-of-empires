@@ -86,12 +86,13 @@ export function useSidebarSelection({
     [runBulkAction, triage],
   );
 
-  // Live state behind a ref keeps `rowBulkApi` stable so memoized rows do not re-render.
+  // Live state behind a ref keeps `rowBulkApi` and `handleRowActivate` stable so memoized rows do not re-render.
   const live = {
     selectedIds: selection.selectedIds,
     selectedWorkspaces,
     triage,
     readOnly,
+    onSelect,
     onBulkPin,
     onBulkArchive,
     onBulkSnooze,
@@ -151,14 +152,14 @@ export function useSidebarSelection({
           fromActiveId: activeId,
           fromActiveSessionId: activeSessionId,
         });
-        onSelect(workspaceId, sessionId);
+        liveRef.current.onSelect(workspaceId, sessionId);
       } else if (intent === "toggle") {
         dispatch({ type: "toggle", id: rowKey });
       } else {
         dispatch({ type: "range", targetId: rowKey, orderedIds, additive: intent === "additive-range" });
       }
     },
-    [activeId, activeSessionId, byKey, onSelect, orderedIds, readOnly],
+    [activeId, activeSessionId, byKey, orderedIds, readOnly],
   );
 
   const isSelected = (key: string) => !readOnly && selection.selectedIds.has(key);
