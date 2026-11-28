@@ -960,6 +960,7 @@ mod tests {
                 exit_code: None,
                 started_at: None,
                 ended_at: None,
+                workflow: false,
             });
         transcript.apply_reduced_state(2, busy.clone(), &["background_agents".into()]);
         assert!(transcript.background_agent_active);

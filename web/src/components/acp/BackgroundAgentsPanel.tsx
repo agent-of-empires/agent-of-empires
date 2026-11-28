@@ -84,7 +84,7 @@ export function BackgroundAgentsPanel({ sessionId, readOnly, focus, onShowThread
   const stopSession = readOnly ? null : sessionId;
   const backgroundTasks = useBackgroundTasks(sessionId);
   const workflowRuns = useWorkflowRuns(sessionId);
-  const shells = useMemo(() => shellTasks(backgroundTasks, workflowRuns), [backgroundTasks, workflowRuns]);
+  const shells = useMemo(() => shellTasks(backgroundTasks), [backgroundTasks]);
   const lifecycleRuns = useLifecycleRuns(sessionId);
   const [kind, setKind] = useState<Kind>("all");
   const [openShell, setOpenShell] = useState<string | null>(null);
