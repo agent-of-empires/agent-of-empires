@@ -638,7 +638,7 @@ mod tests {
         path: &str,
         now: SystemTime,
     ) -> Result<SessionFileResponse, FileError> {
-        let confined = project_file(roots, FsPath::new(path)).unwrap();
+        let confined = project_file(roots, FsPath::new(path))?;
         poll_snapshot(roots, &confined, Some(instance), false, now)
     }
 
@@ -701,7 +701,7 @@ mod tests {
             }
             let after = poll_at(&roots, &instance, "a.txt", cacheable());
             if action == "delete" {
-                assert_eq!(after.unwrap_err().0, StatusCode::NOT_FOUND);
+                assert_eq!(after.err().map(|e| e.0), Some(StatusCode::NOT_FOUND));
                 continue;
             }
             let after = after.unwrap();
