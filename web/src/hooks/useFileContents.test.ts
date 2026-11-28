@@ -116,4 +116,25 @@ describe("useFileContents", () => {
     });
     expect(shown()).toBe("beta");
   });
+
+  it("drops an in-flight request for another file once a cached file is shown", async () => {
+    const { rerender, shown } = await mount("a.ts", "alpha");
+    let resolveB: (v: RichFileContentsResponse | null) => void = () => {};
+    spy.mockImplementationOnce(() => new Promise((r) => (resolveB = r)));
+    rerender({ path: "b.ts", rev: undefined });
+    await waitFor(() => expect(spy).toHaveBeenCalledTimes(2));
+
+    // Run the fetch effect for the cached file before b's response lands.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      rerender({ path: "a.ts", rev: undefined });
+      await act(() => vi.advanceTimersByTimeAsync(0));
+    } finally {
+      vi.useRealTimers();
+    }
+    await act(async () => {
+      resolveB(contents("b.ts", "beta-late"));
+    });
+    expect(shown()).toBe("alpha");
+  });
 });

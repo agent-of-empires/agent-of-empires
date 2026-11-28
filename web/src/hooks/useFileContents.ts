@@ -107,6 +107,7 @@ export function useFileContents(
       if (!force) {
         const hit = cacheGet(k);
         if (hit) {
+          requestIdRef.current++;
           setContents(hit);
           setLoading(false);
           setError(null);
