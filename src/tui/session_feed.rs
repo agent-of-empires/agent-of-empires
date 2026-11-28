@@ -992,6 +992,7 @@ impl SessionFeed {
             task.abort();
         }
         self.commands = None;
+        (self.sender, self.receiver) = tokio::sync::watch::channel(None);
     }
 
     pub(crate) fn connect_prepared(&mut self, profile: String, prepared: Option<Prepared>) {
