@@ -53,7 +53,7 @@ export function TerminalSessionStack({
               <TrashedWorkerStoppedBanner
                 sessionId={session.id}
                 terminal
-                onRestore={onRestoreTrashed && (() => onRestoreTrashed(session.id))}
+                onRestore={onRestoreTrashed && !readOnly ? () => onRestoreTrashed(session.id) : undefined}
               />
             ) : (
               <TerminalView session={session} readOnly={readOnly} active={active && selected} />

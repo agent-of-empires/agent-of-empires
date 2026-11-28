@@ -69,7 +69,7 @@ export function PairedShellPane({
           key={session.id}
           sessionId={session.id}
           terminal
-          onRestore={onRestoreTrashed && (() => onRestoreTrashed(session.id))}
+          onRestore={onRestoreTrashed && !readOnly ? () => onRestoreTrashed(session.id) : undefined}
         />
       ) : (
         <LiveTerminalView

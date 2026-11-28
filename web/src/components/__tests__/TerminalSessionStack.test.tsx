@@ -130,6 +130,21 @@ describe("TerminalSessionStack", () => {
     expect(onRestoreTrashed).toHaveBeenCalledWith("s1");
   });
 
+  it("hides Restore on a trashed session when the daemon is read-only", () => {
+    const trashed = { ...makeSession("s1"), trashed_at: "2026-01-01T00:00:00Z" };
+    render(
+      <TerminalSessionStack
+        readOnly={true}
+        activeSessionId="s1"
+        sessions={[trashed]}
+        persistent={true}
+        onRestoreTrashed={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId("acp-trashed-banner-s1")).toBeDefined();
+    expect(screen.queryByRole("button", { name: "Restore" })).toBeNull();
+  });
+
   it("normalizes configured limits to the supported range", () => {
     expect(normalizePersistentTerminalLimit(0)).toBe(1);
     expect(normalizePersistentTerminalLimit(5.4)).toBe(5);

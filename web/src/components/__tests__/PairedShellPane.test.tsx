@@ -80,6 +80,18 @@ describe("PairedShellPane", () => {
     expect(ensureTerminal).not.toHaveBeenCalled();
   });
 
+  it("hides Restore on a trashed session when the daemon is read-only", () => {
+    render(
+      <PairedShellPane
+        readOnly={true}
+        session={{ ...makeSession(), trashed_at: "2026-01-01T00:00:00Z" }}
+        onRestoreTrashed={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId("acp-trashed-banner-sess-rp-1")).toBeDefined();
+    expect(screen.queryByRole("button", { name: "Restore" })).toBeNull();
+  });
+
   it.each([
     [true, true],
     // A Session without a container never opens one, whatever its owner asked for.
