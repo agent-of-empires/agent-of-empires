@@ -133,6 +133,14 @@ pub enum HttpError {
     PluginAlreadyInstalled,
     #[error("subagent cannot be cancelled")]
     SubagentNotCancellable,
+    #[error(
+        "that turn is no longer running (current turn_seq: {}, highest_seq: {highest_seq}); nothing was changed",
+        turn_seq.map_or_else(|| "none".to_string(), |s| s.to_string())
+    )]
+    StaleTarget {
+        turn_seq: Option<u64>,
+        highest_seq: u64,
+    },
     #[error("reviving the session is required to accept this prompt; retry without --no-revive")]
     RevivalRequired,
     #[error("Auto-name skipped: the session changed or no title could be applied")]
@@ -657,16 +665,40 @@ impl HttpClient {
         serde_json::from_str(&text).map_err(|_| HttpError::Transport)
     }
 
-    /// `POST /api/sessions/{id}/acp/cancel`.
-    pub async fn cancel(&self, session_id: &str) -> Result<(), HttpError> {
+    /// `POST /api/sessions/{id}/acp/cancel`. With `if_turn_seq` the cancel
+    /// applies only while that turn is live, else [`HttpError::StaleTarget`].
+    /// Returns the daemon's disposition, `requested` when it names none.
+    pub async fn cancel(
+        &self,
+        session_id: &str,
+        if_turn_seq: Option<u64>,
+    ) -> Result<String, HttpError> {
         let url = format!(
             "{}/api/sessions/{}/acp/cancel",
             self.endpoint.base_url,
             path_segment(session_id)?
         );
-        let res = self.execute(self.http.post(&url)).await?;
-        check_status(res, session_id)?;
-        Ok(())
+        let mut request = self.http.post(&url);
+        if let Some(seq) = if_turn_seq {
+            request = request.json(&serde_json::json!({ "if_turn_seq": seq }));
+        }
+        let res = self.execute(request).await?;
+        if res.status() == StatusCode::CONFLICT
+            && crate::daemon::ApiErrorCode::from_headers(res.status(), res.headers(), false)
+                == Some(crate::daemon::ApiErrorCode::StaleTarget)
+        {
+            let body: serde_json::Value = res.json().await.unwrap_or_default();
+            return Err(HttpError::StaleTarget {
+                turn_seq: body["turn_seq"].as_u64(),
+                highest_seq: body["highest_seq"].as_u64().unwrap_or(0),
+            });
+        }
+        let res = check_status(res, session_id)?;
+        let body: serde_json::Value = res.json().await.unwrap_or_default();
+        Ok(body["disposition"]
+            .as_str()
+            .unwrap_or("requested")
+            .to_owned())
     }
 
     /// `POST /api/sessions/{id}/acp/spawn`: start the worker, resuming the stored conversation.
@@ -1467,6 +1499,56 @@ mod tests {
 
     fn endpoint(base: &str, token: Option<&str>) -> DaemonEndpoint {
         DaemonEndpoint::new(base.to_string(), token.map(str::to_string), Source::Env)
+    }
+
+    /// The body goes out only with the flag; a stale turn maps to its own error.
+    #[tokio::test]
+    async fn cancel_sends_the_condition_only_when_asked_and_maps_stale_target() {
+        use axum::{body::Bytes, http::StatusCode, response::IntoResponse, routing::post, Router};
+        let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+        let seen = bodies.clone();
+        let app = Router::new().route(
+            "/api/sessions/{id}/acp/cancel",
+            post(move |body: Bytes| async move {
+                seen.lock().unwrap().push(body.to_vec());
+                if body.is_empty() {
+                    return (
+                        StatusCode::ACCEPTED,
+                        axum::Json(serde_json::json!({"disposition": "cancelling"})),
+                    )
+                        .into_response();
+                }
+                (
+                    StatusCode::CONFLICT,
+                    [("aoe-error-code", "stale_target")],
+                    axum::Json(serde_json::json!({
+                        "error": "stale_target", "turn_seq": 9, "highest_seq": 12
+                    })),
+                )
+                    .into_response()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = HttpClient::new(endpoint(&base, Some("cancel-token"))).unwrap();
+
+        assert_eq!(client.cancel("abc", None).await.unwrap(), "cancelling");
+        let stale = client.cancel("abc", Some(4)).await.unwrap_err();
+        assert!(matches!(
+            stale,
+            HttpError::StaleTarget {
+                turn_seq: Some(9),
+                highest_seq: 12
+            }
+        ));
+        let bodies = bodies.lock().unwrap();
+        assert!(bodies[0].is_empty());
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bodies[1]).unwrap(),
+            serde_json::json!({"if_turn_seq": 4})
+        );
+        server.abort();
     }
 
     #[tokio::test]

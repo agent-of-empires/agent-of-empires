@@ -183,6 +183,11 @@ pub enum AcpCommands {
     Cancel {
         /// Acp session id.
         session: String,
+        /// Cancel only if the turn that began at this event seq is still
+        /// running (the `turn_seq` of the session state); otherwise exit
+        /// nonzero and change nothing.
+        #[arg(long, value_name = "SEQ")]
+        if_turn_seq: Option<u64>,
     },
     /// Stream the agent broadcast for a session to stdout as JSON
     /// lines (one frame per line). Press Ctrl-C to stop.
@@ -297,7 +302,10 @@ pub async fn run(command: AcpCommands) -> Result<()> {
             deny,
             option,
         } => approve(&session, &nonce, always, deny, option).await,
-        AcpCommands::Cancel { session } => cancel(&session).await,
+        AcpCommands::Cancel {
+            session,
+            if_turn_seq,
+        } => cancel(&session, if_turn_seq).await,
         AcpCommands::Tail { session, since } => tail(&session, since).await,
         AcpCommands::Attach { session } => attach(&session).await,
         AcpCommands::SwitchAgent {
@@ -1252,10 +1260,17 @@ async fn approve(
     Ok(())
 }
 
-async fn cancel(session: &str) -> Result<()> {
+async fn cancel(session: &str, if_turn_seq: Option<u64>) -> Result<()> {
     let endpoint = require_daemon().await?;
     let client = HttpClient::new(endpoint)?;
-    client.cancel(session).await.map_err(map_http)?;
+    let disposition = client
+        .cancel(session, if_turn_seq)
+        .await
+        .map_err(map_http)?;
+    if disposition == "cancelling" {
+        println!("cancel already in progress; nothing more was sent.");
+        return Ok(());
+    }
     println!(
         "{}",
         cancel_confirmation_message(crate::acp::acp_client::CANCEL_ESCALATION_GRACE.as_secs())
