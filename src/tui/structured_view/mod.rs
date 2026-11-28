@@ -394,11 +394,8 @@ pub async fn run_for_endpoint(
                         apply_ready_ws_messages(&mut state, &mut toast_deadline).await;
                         redraw(terminal, theme, &mut state)?;
                     }
-                    None => {
-                        // No ws handle, or the channel closed. Sleep briefly
-                        // rather than spin the select loop.
-                        tokio::time::sleep(Duration::from_millis(200)).await;
-                    }
+                    // The channel closed: drop the handle so the arm pends.
+                    None => state.ws = None,
                 }
             }
             Some(poll) = plugin_rx.recv() => {
@@ -1129,11 +1126,13 @@ async fn apply_ready_ws_messages(
     }
 }
 
-/// Async pull from the structured view WebSocket. `None` when no ws handle is
-/// attached, so the select arm degrades to a timed wait instead of busy-looping.
+/// Async pull from the structured view WebSocket. Pends forever with no ws
+/// handle attached, so only the other select arms wake the loop.
 async fn recv_ws(state: &mut StructuredViewState) -> Option<Result<WsMessage, WsError>> {
-    let ws = state.ws.as_mut()?;
-    ws.recv().await
+    match state.ws.as_mut() {
+        Some(ws) => ws.recv().await,
+        None => std::future::pending().await,
+    }
 }
 
 /// Reconnect with three attempts and 250ms / 500ms / 1000ms backoff: enough for
