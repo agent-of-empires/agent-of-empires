@@ -3,7 +3,7 @@ import { usePluginAttention, usePluginUiEntries } from "../lib/pluginUiContext";
 import { pluginSortSpecs } from "../lib/pluginUi";
 import type { ProjectInfo, RepoGroup, Workspace } from "../lib/types";
 import type { WizardPrefill } from "./session-wizard/SessionWizard";
-import type { RuntimeCursor, SessionMutation } from "../lib/api";
+import type { SessionMutation } from "../lib/api";
 import type { TrashRecoveryTarget } from "../lib/trashActions";
 import { SidebarSystemHealth } from "./SystemHealthStrip";
 import type { SidebarGroupBy, SidebarSort } from "../lib/sidebarView";
@@ -56,7 +56,6 @@ const DRAWER_MOTION = "max-md:duration-[400ms] max-md:ease-[cubic-bezier(0.32,0.
 const SUNK_ROWS = "sidebar-sunk-rows";
 
 interface Props {
-  observedById: Record<string, RuntimeCursor>;
   runtimeEpoch: string | null;
   onSessionMutation: (mutation: SessionMutation) => void;
   groupBy: SidebarGroupBy;

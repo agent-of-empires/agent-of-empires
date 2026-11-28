@@ -275,13 +275,14 @@ describe("canonical session receipts", () => {
     expect(result.current.observedById.A).toBeUndefined();
   });
 
-  it("keeps row and list identity across polls that change nothing, and replaces only the changed row", async () => {
+  it("keeps a row's identity across polls that change nothing, except a clock-dependent fresh-idle row", async () => {
     const poll = (title: string, revision: bigint): SessionsEnvelope => ({
       sessions: [
         { id: "a", branch: null, title: "a", nested: { n: 1 } },
+        { id: "idle", branch: null, status: "Idle", idle_entered_at: "2026-01-01T00:00:00Z" },
         { id: "b", branch: null, title },
       ] as unknown as SessionsEnvelope["sessions"],
-      workspace_ordering: ["a", "b"],
+      workspace_ordering: ["a", "idle", "b"],
       cursor: cursor(revision),
     });
     vi.mocked(fetchSessions)
@@ -290,12 +291,13 @@ describe("canonical session receipts", () => {
       .mockResolvedValue(poll("b2", 12n));
     const { result } = renderHook(() => useSessions());
     await settle();
-    const first = result.current.sessions;
+    const [a, idle, b] = result.current.sessions;
     await settle(GAP);
-    expect(result.current.sessions).toBe(first);
+    expect(result.current.sessions[0]).toBe(a);
+    expect(result.current.sessions[1]).not.toBe(idle);
+    expect(result.current.sessions[2]).toBe(b);
     await settle(GAP);
-    expect(result.current.sessions).not.toBe(first);
-    expect(result.current.sessions[0]).toBe(first[0]);
-    expect(result.current.sessions[1]).not.toBe(first[1]);
+    expect(result.current.sessions[0]).toBe(a);
+    expect(result.current.sessions[2]).not.toBe(b);
   });
 });

@@ -116,9 +116,7 @@ function HostMenu({
     onSessionMutation: handlers.onSessionMutation,
   });
   const { menu, menuRef, openMenu, closeMenu } = useContextMenu<SessionMenuState>();
-  const [renaming, setRenaming] = useState<{
-    receipt: RuntimeCursor | null;
-  } | null>(null);
+  const [renaming, setRenaming] = useState<{ receipt: RuntimeCursor | null } | null>(null);
   const receipt = renaming?.receipt;
   const observedRename = model.sessionId ? observedById[model.sessionId] : undefined;
   if (receipt && observedRename?.epoch === receipt.epoch && observedRename.revision >= receipt.revision) {

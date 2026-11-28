@@ -3186,7 +3186,6 @@ function AppContent({
                       : undefined
                   }
                   menuItems={appMenu}
-                  observedById={observedById}
                   runtimeEpoch={runtimeEpoch}
                   onSessionMutation={applySessionMutation}
                   groupBy={sidebar.groupBy}
