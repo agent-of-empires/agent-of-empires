@@ -342,6 +342,29 @@ jobs:
             const gate = require('./.github/scripts/macos-gate.cjs');
             await gate({ github, context, core, queueRef: process.env.QUEUE_REF });
 
+  macos-runner:
+    # Picks the macOS runner for a queue run; see macos-runner.cjs.
+    name: macOS runner
+    if: github.event_name == 'merge_group' && vars.AOE_MINI_DISABLED != 'true'
+    runs-on: ${{ vars.RUNS_ON_DISABLED == 'true' && 'ubuntu-latest' || format('runs-on={0}-macos-runner-{1}/runner=1cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64/volume=125mbs', github.run_id, github.run_attempt) }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      runner: ${{ steps.pick.outputs.runner }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - id: pick
+        uses: actions/github-script@v9.0.0
+        with:
+          script: |
+            const pick = require('./.github/scripts/macos-runner.cjs');
+            await pick({ github, context, core });
+
   cargo-macos:
     # Push runs once the Linux legs finish, whatever they report; a failed
     # gate also runs it rather than pass unchecked. PR and queue runs need
@@ -349,14 +372,12 @@ jobs:
     # one of the few macOS runners.
     # Both Cargo steps share e2e-tests; no frontend build is needed on macOS.
     name: Cargo Test (macos)
-    needs: [macos-gate, cargo-linux]
+    needs: [macos-gate, macos-runner, cargo-linux]
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || !startsWith(github.head_ref, 'release-plz-')) && (needs.macos-gate.result != 'success' || needs.macos-gate.outputs.run == 'true') && (github.event_name == 'push' || needs.cargo-linux.result == 'success' || needs.cargo-linux.result == 'skipped') }}
-    # Fork and Dependabot PRs run untrusted build code, so they stay off the
-    # self-hosted Mac minis. The author check covers re-runs by someone else.
-    # merge_group and main runs are trusted: queue entry needs a code-owner
-    # approval after the last push, and main runs the same code after merge.
+    # Fork and Dependabot code stays off the self-hosted Mac minis: PRs by
+    # head repo, actor and author (re-runs), queue runs by macos-runner.
     # Killswitch: repo variable AOE_MINI_DISABLED=true sends every run to macos-latest.
-    runs-on: ${{ ((github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || github.actor == 'dependabot[bot]' || github.event.pull_request.user.login == 'dependabot[bot]')) || vars.AOE_MINI_DISABLED == 'true') && 'macos-latest' || fromJSON('["self-hosted","macOS","ARM64","aoe-mini"]') }}
+    runs-on: ${{ ((github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || github.actor == 'dependabot[bot]' || github.event.pull_request.user.login == 'dependabot[bot]')) || (github.event_name == 'merge_group' && needs.macos-runner.outputs.runner != 'aoe-mini') || vars.AOE_MINI_DISABLED == 'true') && 'macos-latest' || fromJSON('["self-hosted","macOS","ARM64","aoe-mini"]') }}
     permissions:
       contents: read
     # Allow cold compilation and both test stages within a bounded job.
