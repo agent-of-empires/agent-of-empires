@@ -1123,10 +1123,6 @@ impl PluginHost {
         // One task owns stdin; both the RPC response path and host-initiated
         // pushes (notify_worker) feed it through this channel, so there is a
         // single writer. Registered in `running` so notify_worker can reach it.
-        // ponytail: unbounded by design. A worker that stops draining stdin
-        // could let lines accumulate, but under the honest-plugin trust model
-        // (D8) that is out of scope; bound this channel if a real backpressure
-        // need shows up.
         let (inbound_tx, inbound_rx) = mpsc::unbounded_channel::<WorkerInput>();
         let (status_tx, status_rx) = mpsc::channel::<String>(EVENT_QUEUE_CAP);
         let status_tx = session_status.then_some(status_tx);
