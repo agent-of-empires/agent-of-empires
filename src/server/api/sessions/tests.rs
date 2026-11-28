@@ -14746,7 +14746,9 @@ async fn creation_boundary_cli_fork_reads_the_pinned_binding_across_agent_accoun
         .await
         .unwrap_err();
     assert_eq!(refusal.status(), StatusCode::BAD_REQUEST);
-    assert_refusal_body(refusal, "fork_unsupported").await;
+    // The message is the denial's own reason, not a fixed sentence.
+    let message = assert_refusal_body(refusal, "fork_unsupported").await;
+    assert!(message.starts_with("Nothing to fork:"), "{message}");
 
     let refusal = create::resolve_canonical_fork_seed(&state, &body, "missing-source")
         .await
@@ -14808,16 +14810,15 @@ async fn creation_boundary_cli_fork_reads_the_pinned_binding_across_agent_accoun
     assert_refusal_body(refusal, "fork_source_unavailable").await;
 }
 
-async fn assert_refusal_body(response: axum::response::Response, code: &str) {
+async fn assert_refusal_body(response: axum::response::Response, code: &str) -> String {
     let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
         .await
         .unwrap();
     let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(body["error"], code, "{body}");
-    assert!(
-        body["message"].as_str().is_some_and(|m| !m.is_empty()),
-        "{body}"
-    );
+    let message = body["message"].as_str().unwrap_or_default();
+    assert!(!message.is_empty(), "{body}");
+    message.to_string()
 }
 
 #[tokio::test]

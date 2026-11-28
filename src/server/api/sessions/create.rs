@@ -265,11 +265,11 @@ pub(super) async fn resolve_canonical_fork_seed(
             crate::session::capture::generate_session_uuid(),
             source.is_sandboxed(),
         )
-        .map_err(|_| {
+        .map_err(|denied| {
             api_error(
                 StatusCode::BAD_REQUEST,
                 "fork_unsupported",
-                "The source session has no native conversation to fork",
+                denied.user_message(&source.title, &source.id, &source.effective_profile()),
             )
         });
     }
@@ -340,11 +340,11 @@ pub(super) async fn resolve_canonical_fork_seed(
         source.is_structured(),
         std::slice::from_ref(source),
     )
-    .map_err(|_| {
+    .map_err(|(denied, _)| {
         api_error(
             StatusCode::BAD_REQUEST,
             "fork_unsupported",
-            "The source session cannot be forked",
+            denied.user_message(&source.title, &source.id, &source.effective_profile()),
         )
     })
 }
