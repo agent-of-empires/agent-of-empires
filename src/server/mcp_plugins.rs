@@ -1304,6 +1304,10 @@ mod tests {
             ),
             ("gone", Box::new(|| Err(WorkerRequestError::WorkerGone))),
             (
+                "queue full",
+                Box::new(|| Err(WorkerRequestError::QueueFull)),
+            ),
+            (
                 "too large",
                 Box::new(move || {
                     Ok(json!({
