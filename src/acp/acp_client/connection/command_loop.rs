@@ -176,12 +176,13 @@ impl Session {
                             None => std::future::pending().await,
                         }
                     } => {
+                        let owner = shared.turns.current();
                         if shared.prompt_in_flight.swap(false, Ordering::Relaxed)
                             && shared.terminal_claim.claim()
                         {
                             self.stand_down_idle_completion();
                             *shared.cancel_deadline.lock().unwrap() = None;
-                            shared.publish_terminal("agent_unresponsive".into(), vec![]).await;
+                            shared.publish_terminal(owner, "agent_unresponsive".into(), vec![]).await;
                             break;
                         }
                         *shared.cancel_deadline.lock().unwrap() = None;
@@ -208,6 +209,12 @@ impl Session {
                     let _ = respond_to.send(self.cancel_child(session_id).await);
                 }
                 Some(ClientCmd::Cancel { expect, respond_to }) => {
+                    // A claimed terminal is already being published, so the
+                    // named turn is over even while the tracker still lists it.
+                    if expect.is_some() && shared.terminal_claim.claimed() {
+                        let _ = respond_to.send(CancelOutcome::Stale);
+                        continue;
+                    }
                     if let Some(outcome) = shared.turns.begin_cancel(expect).refusal() {
                         let _ = respond_to.send(outcome);
                         continue;
@@ -239,8 +246,9 @@ impl Session {
                     // The UI thinks a turn is running but none is owned here;
                     // a spurious Stopped while idle is a reducer no-op (#2237).
                     self.stand_down_idle_completion();
+                    let owner = self.shared.turns.current();
                     self.shared
-                        .publish_terminal("cancelled".into(), vec![])
+                        .publish_terminal(owner, "cancelled".into(), vec![])
                         .await;
                     let _ = respond_to.send(CancelOutcome::CancelledIdle);
                 }
@@ -303,6 +311,7 @@ impl Session {
         outcome: crate::acp::control_protocol::PromptOutcome,
     ) -> bool {
         let shared = &self.shared;
+        let owner = shared.turns.current();
         if !shared.adopted_turn_active.swap(false, Ordering::Relaxed)
             || !shared.prompt_in_flight.swap(false, Ordering::Relaxed)
             || !shared.terminal_claim.claim()
@@ -323,7 +332,7 @@ impl Session {
             .into_iter()
             .map(|info| Event::RateLimit { info })
             .collect();
-        shared.publish_terminal(reason, preceding).await;
+        shared.publish_terminal(owner, reason, preceding).await;
         shared.reset_message_dedup();
         parked
     }
@@ -349,6 +358,8 @@ impl Session {
             }
         }
         shared.expire_silent_subagents(now_ms()).await;
+        // Before the idle fire resets tracking, after which a new turn may arm.
+        let owner = shared.turns.current();
         let Some(cost_seen) = shared.between_prompt.take_idle_fire(
             now_ms(),
             shared.aoe.leases.working(now_ms()),
@@ -382,7 +393,11 @@ impl Session {
                 "agent-initiated turn ended on a rejected rate-limit window; emitting RateLimit + Stopped"
             );
             shared
-                .publish_terminal("rate_limited".into(), vec![Event::RateLimit { info }])
+                .publish_terminal(
+                    owner,
+                    "rate_limited".into(),
+                    vec![Event::RateLimit { info }],
+                )
                 .await;
             return true;
         }
@@ -393,7 +408,7 @@ impl Session {
             reason,
             "between-prompt idle watchdog: synthesizing Stopped for completed turn"
         );
-        shared.publish_terminal(reason.into(), vec![]).await;
+        shared.publish_terminal(owner, reason.into(), vec![]).await;
         false
     }
 
