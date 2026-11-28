@@ -183,19 +183,31 @@ export interface ElicitationQuestion {
 }
 
 /** Mirror of `Elicitation` in src/acp/elicitations.rs. */
-export interface Elicitation {
+interface ElicitationBase {
   nonce: string;
   message: string;
   title?: string | null;
   description?: string | null;
   tool_call_id?: string | null;
-  questions: ElicitationQuestion[];
   requested_at: string;
   resolved?: {
     outcome: ElicitationOutcome;
     resolved_at: string;
   } | null;
 }
+
+export interface FormElicitation extends ElicitationBase {
+  mode: "form";
+  questions: ElicitationQuestion[];
+}
+
+export interface UrlElicitation extends ElicitationBase {
+  mode: "url";
+  url: string;
+  elicitation_id: string;
+}
+
+export type Elicitation = FormElicitation | UrlElicitation;
 
 export type ElicitationOutcome = "Accepted" | "Declined" | "Cancelled";
 
@@ -245,6 +257,7 @@ function renderAnswerValue(question: ElicitationQuestion, value: AnswerValue): s
 
 /** Mirrors `summarize_answers` in src/acp/elicitations.rs so the optimistic row matches the server's. */
 export function summarizeAnswers(elicitation: Elicitation, answers: Record<string, AnswerValue>): ElicitationAnswer[] {
+  if (elicitation.mode === "url") return [];
   const out: ElicitationAnswer[] = [];
   for (const question of elicitation.questions) {
     const value = answers[question.field_key];

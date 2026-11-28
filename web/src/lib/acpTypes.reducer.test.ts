@@ -18,6 +18,7 @@ import {
   type AcpEvent,
   type AcpState,
   type Elicitation,
+  type FormElicitation,
   type ReducedState,
   type TranscriptRow,
   type ActivityRow,
@@ -181,11 +182,11 @@ describe("applyReducedState (Tier 1.2)", () => {
 });
 
 describe("summarizeAnswers (#2209)", () => {
-  function question(field_key: string, kind: Elicitation["questions"][number]["kind"], title?: string) {
+  function question(field_key: string, kind: FormElicitation["questions"][number]["kind"], title?: string) {
     return { field_key, title: title ?? null, required: false, kind, options: [] };
   }
-  function form(questions: Elicitation["questions"]): Elicitation {
-    return { nonce: "n", message: "m", questions, requested_at: "2026-01-01T00:00:00Z" };
+  function form(questions: FormElicitation["questions"]): Elicitation {
+    return { mode: "form", nonce: "n", message: "m", questions, requested_at: "2026-01-01T00:00:00Z" };
   }
 
   it("renders every answer kind in question order, omitting unanswered fields and labelling untitled ones by key", () => {
@@ -232,6 +233,18 @@ describe("summarizeAnswers (#2209)", () => {
     };
     expect(summarizeAnswers(form([q]), { color: "tok_blue" })[0]!.answer).toBe("Blue");
     expect(summarizeAnswers(form([q]), { color: "Green" })[0]!.answer).toBe("Green");
+  });
+
+  it("has no answers to summarize for a URL elicitation", () => {
+    const url: Elicitation = {
+      mode: "url",
+      nonce: "n",
+      message: "m",
+      url: "https://example.com/auth",
+      elicitation_id: "e",
+      requested_at: "2026-01-01T00:00:00Z",
+    };
+    expect(summarizeAnswers(url, {})).toEqual([]);
   });
 });
 
