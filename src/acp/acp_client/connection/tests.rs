@@ -353,6 +353,7 @@ struct FakeConnection {
     /// `session/cancel` notifications the agent has read.
     cancels: Arc<std::sync::atomic::AtomicUsize>,
     shutdown: tokio_util::sync::CancellationToken,
+    state: Arc<SessionState>,
     _cwd: tempfile::TempDir,
 }
 
@@ -428,6 +429,7 @@ async fn spawn_fake_connection_inner(
     let pending_responders: PendingResponders = Arc::new(Mutex::new(HashMap::new()));
     let (response_tx, responses) = mpsc::unbounded_channel();
     let shutdown = tokio_util::sync::CancellationToken::new();
+    let state = Arc::<SessionState>::default();
     let params = ConnectionParams {
         claude_home: None,
         event_tx,
@@ -458,7 +460,7 @@ async fn spawn_fake_connection_inner(
         default_model: None,
         mcp_servers: Vec::new(),
         runner: None,
-        state: Arc::default(),
+        state: state.clone(),
         cancellation: tokio_util::sync::CancellationToken::new(),
         shutdown: shutdown.clone(),
     };
@@ -558,6 +560,7 @@ async fn spawn_fake_connection_inner(
         set_options,
         cancels,
         shutdown,
+        state,
         _cwd: temp,
     };
     (ready, fake)
@@ -1139,6 +1142,83 @@ async fn an_idle_cancel_is_stale_only_when_conditional() {
 
     fake.connection.abort();
     fake.agent.abort();
+}
+
+/// A cancel naming a live agent-initiated turn after its terminal was claimed
+/// but before the tracker saw it end is stale: it neither reaches the agent nor
+/// adds a second terminal through the idle path.
+#[tokio::test]
+async fn a_cancel_after_the_terminal_was_claimed_is_stale() {
+    let mut fake = spawn_fake_connection("s-claimed", |_| Vec::new()).await;
+    write_line(
+        &fake.agent_write,
+        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-claimed","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"on it"}}}}"#,
+    )
+    .await;
+    let live = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Event::TurnStarted {
+                generation,
+                ordinal,
+            } = fake.event_rx.recv().await.expect("connection remains open")
+            {
+                return TurnIdentity {
+                    generation,
+                    ordinal,
+                };
+            }
+        }
+    })
+    .await
+    .expect("agent traffic opens a turn");
+    assert!(fake.state.terminal_claim.claim());
+    let _ = queued_events(&mut fake);
+
+    assert_eq!(
+        cancel_outcome(&fake, Some(live)).await,
+        CancelOutcome::Stale
+    );
+    assert_eq!(cancel_traces(&queued_events(&mut fake)), 0);
+    assert_eq!(cancels_read(&fake).await, 0);
+
+    fake.connection.abort();
+    fake.agent.abort();
+}
+
+/// A terminal ends the turn that owned it, not whichever turn is live when it
+/// is published.
+#[tokio::test]
+async fn a_late_terminal_never_ends_a_newer_turn() {
+    let state = Arc::new(SessionState::default());
+    let (event_tx, _events) = mpsc::channel(16);
+    let (lifecycle_tx, _lifecycle) = mpsc::channel(16);
+    let shared = Shared::new(
+        event_tx,
+        "late-terminal".into(),
+        &crate::acp::agent_profiles::CLAUDE,
+        lifecycle_tx,
+        state.clone(),
+        Arc::new(AtomicBool::new(false)),
+        None,
+        Arc::new(
+            crate::acp::acp_client::session_identity::SessionIngress::new(Some(
+                "root".to_string().into(),
+            )),
+        ),
+        None,
+    );
+    let old = shared.start_turn().await;
+    let newer = shared.start_turn().await;
+
+    shared
+        .publish_terminal(Some(old), "agent_idle".into(), Vec::new())
+        .await;
+    assert_eq!(state.turns.current(), Some(newer));
+
+    shared
+        .publish_terminal(Some(newer), "agent_idle".into(), Vec::new())
+        .await;
+    assert_eq!(state.turns.current(), None);
 }
 
 /// A finished turn no longer answers to its identity.

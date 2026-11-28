@@ -3,7 +3,7 @@
 //! mid-turn steering.
 
 use crate::acp::control_protocol::PromptOutcome;
-use crate::acp::state::{Event, RateLimitInfo};
+use crate::acp::state::{Event, RateLimitInfo, TurnIdentity};
 use agent_client_protocol::v1::schema::{ContentBlock, PromptRequest, PromptResponse, StopReason};
 use std::collections::VecDeque;
 use std::future::Future;
@@ -102,6 +102,7 @@ struct TurnFlags {
 
 struct Turn {
     epoch: u64,
+    identity: TurnIdentity,
     /// Handed back on a rejection so the user can retry it.
     prompt_text: String,
     prompt_attachments: Vec<PromptAttachmentRef>,
@@ -218,7 +219,7 @@ impl Session {
             .expect("agent turn text mutex poisoned")
             .disqualify();
         *shared.cancel_deadline.lock().unwrap() = None;
-        shared.start_turn().await;
+        let identity = shared.start_turn().await;
         info!(target: "acp.protocol", "sending prompt ({} content blocks)", blocks.len());
         // Bump the epoch before sending so envelopes from a handler parked on
         // the previous prompt are discarded.
@@ -229,6 +230,7 @@ impl Session {
         let orphan_check_period = silent_orphan_check_interval();
         let mut turn = Turn {
             epoch,
+            identity,
             prompt_text,
             prompt_attachments: attachments,
             flags: TurnFlags::default(),
@@ -810,7 +812,9 @@ impl Session {
         let terminal_at = now_ms();
         // A completion the runner reports after this is dropped.
         shared.terminal_claim.claim();
-        shared.publish_terminal(reason.into(), preceding).await;
+        shared
+            .publish_terminal(Some(turn.identity), reason.into(), preceding)
+            .await;
         shared.reset_message_dedup();
         shared
             .last_prompt

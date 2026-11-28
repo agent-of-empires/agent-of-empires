@@ -4,7 +4,7 @@
 use super::subagents::BackgroundReport;
 use crate::acp::agent_profiles::AgentProfile;
 use crate::acp::background_agent::{spawn_tailer, TailerStart, TranscriptSource};
-use crate::acp::state::{BackgroundTaskLaunch, Event, SubagentRecord};
+use crate::acp::state::{BackgroundTaskLaunch, Event, SubagentRecord, TurnIdentity};
 use crate::acp::task_transcript::{spawn_task_tailer, ActiveTasks};
 use agent_client_protocol::v1::schema::{
     ContentBlock, SessionId, SessionNotification, SessionUpdate,
@@ -216,13 +216,14 @@ impl Shared {
 
     /// Records a new turn and publishes its start, so it precedes the turn's
     /// first event.
-    pub(super) async fn start_turn(&self) {
+    pub(super) async fn start_turn(&self) -> TurnIdentity {
         let identity = self.turns.begin();
         self.emit(Event::TurnStarted {
             generation: identity.generation,
             ordinal: identity.ordinal,
         })
         .await;
+        identity
     }
 
     pub(super) async fn emit(&self, event: Event) {
@@ -238,9 +239,15 @@ impl Shared {
     }
 
     /// A claimed terminal must reach the drain even if SDK teardown cancels its caller.
-    pub(super) async fn publish_terminal(&self, reason: String, preceding: Vec<Event>) {
+    /// `owner` is the turn this terminal ends, read before a newer turn could begin.
+    pub(super) async fn publish_terminal(
+        &self,
+        owner: Option<TurnIdentity>,
+        reason: String,
+        preceding: Vec<Event>,
+    ) {
         // Ended before `Stopped` is visible, so no cancel can claim a finished turn.
-        self.turns.end(self.turns.current());
+        self.turns.end(owner);
         self.observe_turn_text(&Event::Stopped {
             reason: reason.clone(),
         });
