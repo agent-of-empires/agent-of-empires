@@ -414,6 +414,7 @@ describe("SuggestionsView", () => {
           title: "Fix lifecycle",
           url: "https://example.test/issues/1",
           kindLabel: "Assigned issues",
+          text: "UNTRUSTED BODY",
         },
         template: { providerId: "github", criterion: "assigned" },
         title: "Fix lifecycle",
@@ -429,6 +430,7 @@ describe("SuggestionsView", () => {
       }),
     );
     expect(startSuggestion).not.toHaveBeenCalled();
+    expect(onPrepare.mock.calls[0][0].initialPrompt).not.toContain("UNTRUSTED BODY");
   });
 
   it("a Start that loses the link to another start turns the row into Open", async () => {
