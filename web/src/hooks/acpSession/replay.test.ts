@@ -269,3 +269,55 @@ describe("fetchTail", () => {
     expect(frames).toEqual([]);
   });
 });
+
+describe("cursor outside retained history", () => {
+  // Every forward `since=` request reports the cursor lost; the tail answers `before=`.
+  function mockLostCursor(tailLost = false) {
+    const requests: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        requests.push(url);
+        const params = new URLSearchParams(url.split("?")[1]);
+        if (params.has("since")) {
+          return new Response(JSON.stringify({ frames: [], rows: [], lost: true, highest_seq: 1000 }));
+        }
+        const rows = params.get("view") === "rows" ? [row("u", "user_prompt")] : null;
+        return new Response(
+          JSON.stringify({ frames: [], rows, lost: tailLost, highest_seq: 1000, next_cursor: 1, has_more: false }),
+        );
+      }),
+    );
+    return requests;
+  }
+
+  async function replayLost(lastSeq: number, oldestSeq: number) {
+    const actions: { kind: string }[] = [];
+    const cursor = { current: lastSeq };
+    await fetchReplay("sid", cursor, oldestSeq, (a) => actions.push(a), vi.fn(), new AbortController().signal);
+    return { kinds: actions.map((a) => a.kind), cursor };
+  }
+
+  it("resets, reloads the tail once and adopts the server head instead of sticking lagged", async () => {
+    const requests = mockLostCursor();
+    const { kinds, cursor } = await replayLost(900, 40);
+    expect(kinds).toEqual(["reset", "frames", "lagged_resolved"]);
+    expect(cursor.current).toBe(1000);
+    expect(requests.filter((u) => u.includes("since=")).length).toBe(2);
+    expect(requests.filter((u) => u.includes("before=") && u.includes("view=rows")).length).toBe(1);
+  });
+
+  it("recovers a cached cursor without history the same way", async () => {
+    mockLostCursor();
+    const { kinds, cursor } = await replayLost(900, 0);
+    expect(kinds).toEqual(["reset", "frames", "lagged_resolved"]);
+    expect(cursor.current).toBe(1000);
+  });
+
+  it("stops when the recovery tail itself reports lost", async () => {
+    const requests = mockLostCursor(true);
+    const { kinds } = await replayLost(900, 40);
+    expect(kinds).toEqual(["reset"]);
+    expect(requests.filter((u) => u.includes("before=")).length).toBe(2);
+  });
+});

@@ -568,14 +568,38 @@ describe("recent-first cold open + loadOlder (#2236)", () => {
     expect(result.current.hasMoreOlder).toBe(false);
   });
 
-  it("flags a lagged transcript when the tail reports lost", async () => {
+  it("does not stick lagged when even the recovery tail reports lost", async () => {
     installAcpFakes(({ url }) =>
       url.includes("/acp/replay") ? json({ frames: [], lost: true, highest_seq: 9999, has_more: false }) : undefined,
     );
     const { result } = render("sess-lost");
     await flushAsync();
-    expect(result.current.state.lagged).toBe(true);
+    expect(result.current.state.lagged).toBe(false);
     expect(result.current.hasMoreOlder).toBe(false);
+  });
+
+  it("reloads the tail once when the socket reports the cursor outside retained history", async () => {
+    const tailCalls: string[] = [];
+    installAcpFakes(({ url }) => {
+      if (!url.includes("/acp/replay")) return undefined;
+      const view = url.includes("view=rows");
+      if (view && url.includes("before=")) tailCalls.push(url);
+      return json({
+        frames: [],
+        rows: view ? [{ id: "tail-row", kind: "user_prompt", at: "t", text: "tail" }] : null,
+        lost: false,
+        highest_seq: 50,
+        next_cursor: 1,
+        has_more: false,
+      });
+    });
+    const { result } = await openSession("sess-cursor-lost");
+    const before = tailCalls.length;
+    act(() => lastSocket().message({ kind: "cursor_outside_retained_history", since: 900 }));
+    await flushAsync();
+    expect(tailCalls.length - before).toBe(1);
+    expect(result.current.state.lagged).toBe(false);
+    expect(result.current.state.activity.map((r) => r.id)).toEqual(["tail-row"]);
   });
 
   it("resets older-paging state when the session changes", async () => {
