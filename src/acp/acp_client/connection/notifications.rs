@@ -106,7 +106,7 @@ pub(super) struct Shared {
     /// The agent closed the transport, as opposed to any other connection error.
     pub(super) transport_closed: AtomicBool,
     claude_home: Option<std::path::PathBuf>,
-    /// Marked assigned right before each `AcpSessionAssigned` (#5270).
+    /// Marked assigned right before each `AcpSessionAssigned`.
     pub(super) pre_assignment: Arc<PreAssignment>,
 }
 
@@ -122,6 +122,7 @@ impl Shared {
         sandbox: Option<&SessionSandbox>,
         ingress: Arc<SessionIngress>,
         claude_home: Option<std::path::PathBuf>,
+        pre_assignment: Arc<PreAssignment>,
     ) -> Self {
         // A sandboxed session's sub-agent transcripts live in the container.
         let bg_transcript_source = match sandbox {
@@ -167,7 +168,7 @@ impl Shared {
             aoe: AoeIngress::default(),
             transport_closed: AtomicBool::new(false),
             claude_home,
-            pre_assignment: Arc::default(),
+            pre_assignment,
         }
     }
 
@@ -674,6 +675,7 @@ mod tests {
             None,
             Arc::new(SessionIngress::new(Some(SessionId::from("native")))),
             None,
+            Arc::new(PreAssignment::new(false)),
         );
         (shared, event_rx)
     }

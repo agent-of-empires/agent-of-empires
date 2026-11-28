@@ -1,7 +1,5 @@
-//! Prompts a client accepted before its session was assigned (#5270).
-//!
-//! A restart that cancels such a launch takes them synchronously, so each
-//! reaches the replacement worker exactly once.
+//! Prompts accepted before the session is assigned. A restart takes them once;
+//! the old worker then skips them.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -17,12 +15,6 @@ enum State {
 pub(super) struct PreAssignment {
     state: Mutex<State>,
     next_token: AtomicU64,
-}
-
-impl Default for PreAssignment {
-    fn default() -> Self {
-        Self::new(false)
-    }
 }
 
 impl PreAssignment {

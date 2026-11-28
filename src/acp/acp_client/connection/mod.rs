@@ -192,7 +192,7 @@ pub(super) async fn run_connection_task<W, R>(
     if control.is_some() && matches!(&mode, ConnectMode::Resume { .. }) {
         ingress.begin();
     }
-    let mut shared = Shared::new(
+    let shared = Arc::new(Shared::new(
         event_tx.clone(),
         label.clone(),
         profile,
@@ -202,9 +202,8 @@ pub(super) async fn run_connection_task<W, R>(
         resources.sandbox.as_ref(),
         ingress.clone(),
         claude_home,
-    );
-    shared.pre_assignment = pre_assignment;
-    let shared = Arc::new(shared);
+        pre_assignment,
+    ));
     let ready_tx = Arc::new(Mutex::new(Some(ready_tx)));
 
     let builder = Client
