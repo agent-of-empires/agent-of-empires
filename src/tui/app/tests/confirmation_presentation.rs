@@ -427,11 +427,6 @@ async fn home_pending_frame_cannot_route_mouse_to_reordered_sessions() {
         config.session.click_action = ClickAction::SelectOnly;
     })
     .unwrap();
-    crate::session::config::update_app_state(|state| {
-        state.group_by = Some(GroupByMode::Group);
-        state.sort_order = Some(SortOrder::Custom);
-    })
-    .unwrap();
     let rows: Vec<_> = ["Painted A", "Painted B", "Painted C"]
         .into_iter()
         .enumerate()
@@ -440,7 +435,7 @@ async fn home_pending_frame_cannot_route_mouse_to_reordered_sessions() {
             row.source_profile = "test".into();
             row.status = Status::Stopped;
             row.created_at =
-                crate::time::Timestamp::now() - ::time::Duration::seconds(3 - index as i64);
+                crate::time::Timestamp::now() - crate::time::Duration::seconds(3 - index as i64);
             row.sort_index = Some(index as u32);
             row
         })
@@ -456,8 +451,17 @@ async fn home_pending_frame_cannot_route_mouse_to_reordered_sessions() {
     let state = crate::server::test_support::build_test_app_state(rows.clone());
     crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
     let mut snapshot = state.runtime.publish(&state).await.unwrap().value.clone();
+    snapshot.contents.sidebar_view = crate::session::config::SidebarView {
+        group_by: GroupByMode::Group,
+        sort: SortOrder::Custom,
+    };
     for row in &mut snapshot.contents.sessions {
         row.view = View::Terminal;
+        row.sort_index = rows
+            .iter()
+            .find(|seed| seed.id == row.id)
+            .unwrap()
+            .sort_index;
     }
     let mut app = App::new(
         "test",

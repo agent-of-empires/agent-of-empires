@@ -95,7 +95,8 @@ impl Timestamp {
         UtcDateTime::from_unix_timestamp(secs).ok().map(Self)
     }
 
-    pub(crate) fn from_unix_parts(secs: i64, nanos: u32) -> Option<Self> {
+    /// Construct from whole Unix seconds and a fractional nanosecond component.
+    pub fn from_unix_parts(secs: i64, nanos: u32) -> Option<Self> {
         if nanos >= 1_000_000_000 {
             return None;
         }
@@ -104,7 +105,8 @@ impl Timestamp {
             .map(Self)
     }
 
-    pub(crate) fn subsec_nanos(self) -> u32 {
+    /// Nanoseconds elapsed since the whole Unix second.
+    pub fn subsec_nanos(self) -> u32 {
         self.0.nanosecond()
     }
 
