@@ -199,6 +199,9 @@ fn finish_stop_completion<S: BroadcastSink>(sink: &S, seqs: &super::SeqMap, leas
                 id,
                 &Event::BackgroundTaskFinished {
                     task_id,
+                    // Tracking ended; this does not prove the process died.
+                    status: Some(crate::acp::state::BackgroundTaskStatus::Stopped),
+                    exit_code: None,
                     ended_at: Some(crate::time::Timestamp::now()),
                 },
             )
@@ -379,6 +382,9 @@ impl<S: BroadcastSink> Supervisor<S> {
                 session_id,
                 &Event::BackgroundTaskFinished {
                     task_id,
+                    // Tracking ended; this does not prove the process died.
+                    status: Some(crate::acp::state::BackgroundTaskStatus::Stopped),
+                    exit_code: None,
                     ended_at: Some(crate::time::Timestamp::now()),
                 },
             )
@@ -1727,7 +1733,10 @@ mod tests {
             );
             let completed = replay_control_state(&store, id);
             assert!(!completed.turn_active && !completed.cancelling);
-            assert!(completed.background_tasks.is_empty());
+            assert!(completed
+                .background_tasks
+                .iter()
+                .all(|t| t.status == crate::acp::state::BackgroundTaskStatus::Stopped));
             assert!(completed
                 .background_agents
                 .iter()
@@ -1927,7 +1936,10 @@ mod tests {
         );
         let completed = replay_control_state(&p.store, id);
         assert!(!completed.turn_active && !completed.cancelling);
-        assert!(completed.background_tasks.is_empty());
+        assert!(completed
+            .background_tasks
+            .iter()
+            .all(|t| t.status == crate::acp::state::BackgroundTaskStatus::Stopped));
         assert!(completed
             .background_agents
             .iter()
@@ -1980,7 +1992,15 @@ mod tests {
         p.sup.retry_pending_teardowns().await;
         let current = replay_control_state(&p.store, id);
         assert!(current.turn_active);
-        assert_eq!(current.background_tasks, ["replacement-task"]);
+        assert_eq!(
+            current
+                .background_tasks
+                .iter()
+                .filter(|t| t.status == crate::acp::state::BackgroundTaskStatus::Running)
+                .map(|t| t.task_id.as_str())
+                .collect::<Vec<_>>(),
+            ["replacement-task"]
+        );
         assert!(control.is_alive(replacement));
         assert!(control
             .signals()

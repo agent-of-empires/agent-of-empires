@@ -53,6 +53,8 @@ pub(super) fn lifecycle_events(lifecycle: &Lifecycle) -> Vec<Event> {
             }),
             RunState::Ended => events.push(Event::BackgroundTaskFinished {
                 task_id: task.id.clone(),
+                status: None,
+                exit_code: None,
                 ended_at: None,
             }),
         }
