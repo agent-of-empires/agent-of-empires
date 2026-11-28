@@ -59,10 +59,11 @@
 //!     is producing frames, sent on the first frame and whenever it flips.
 //!     `false` means the capture fallback, which cannot suppress a half-drawn
 //!     repaint; `reason` is present when another process owns the pane's
-//!     `pipe-pane`. After a `claim` succeeds on such a socket, the daemon
-//!     keeps trying to arm the grid on it for a few seconds (the other
-//!     process frees the pipe when it loses the lock), then sends
-//!     `grid: true`; the client does not reconnect.
+//!     `pipe-pane`. Once such a socket becomes the size owner (`claim`,
+//!     `claim_if_vacant`, `resize`, or auto-reclaim), the daemon keeps trying
+//!     to arm the grid on it for a few seconds (the other process frees the
+//!     pipe when it loses the lock), then sends `grid: true`; the client does
+//!     not reconnect. Losing the lock releases a grid armed this way.
 //!   `{"type":"clipboard","text":"..."}`: an OSC 52 clipboard write emitted
 //!     by the pane. The browser resolves it against the user gesture that
 //!     triggered the agent's copy action.
@@ -168,6 +169,29 @@ const GRID_REARM_WINDOW: Duration = Duration::from_secs(crate::tmux::VT_OWNER_TT
 /// Gap between those arming attempts.
 #[cfg(unix)]
 const GRID_REARM_RETRY: Duration = Duration::from_millis(250);
+
+/// One re-arm attempt: the lock is re-checked before and after acquiring so a
+/// socket that lost it never adopts the channel.
+#[cfg(unix)]
+enum Rearm {
+    Armed(Arc<crate::tmux::vt::VtChannel>),
+    LockLost,
+    Retry,
+}
+
+/// Drops a re-armed grid on demotion. Other viewers keep their own handles.
+#[cfg(unix)]
+fn release_rearmed_vt(
+    vt: &mut Option<Arc<crate::tmux::vt::VtChannel>>,
+    rx: &mut Option<tokio::sync::watch::Receiver<()>>,
+    slot: &std::sync::Mutex<Option<Arc<crate::tmux::vt::VtChannel>>>,
+    rearmed: &mut bool,
+) {
+    *vt = None;
+    *rx = None;
+    *slot.lock().unwrap() = None;
+    *rearmed = false;
+}
 /// How often the grid path re-checks the window's pane count. A split window
 /// is composited from `capture-pane`, which the single-pane grid cannot do.
 const PANE_COUNT_PROBE_INTERVAL: Duration = Duration::from_secs(1);
@@ -1154,8 +1178,15 @@ async fn handle_live_ws_inner(
         // This connection's own change receiver.
         #[cfg(unix)]
         let mut vt_rx = capture_vt.as_ref().map(|ch| ch.subscribe());
+        // Opened on the fallback because another process held the pipe: taking
+        // the size lock may let this socket arm the grid.
+        #[cfg(unix)]
+        let rearm_eligible = vt_pipe_owned;
         #[cfg(unix)]
         let mut vt_pipe_owned = vt_pipe_owned;
+        // The grid in `capture_vt` came from a re-arm, so losing the lock releases it.
+        #[cfg(unix)]
+        let mut rearmed_vt = false;
         #[cfg(unix)]
         let mut last_grid_rearm = Instant::now() - GRID_REARM_RETRY;
         // Pane count of the window, re-probed at most once per PANE_COUNT_PROBE_INTERVAL
@@ -1194,25 +1225,50 @@ async fn handle_live_ws_inner(
             #[cfg(unix)]
             if vt_pipe_owned
                 && capture_vt.is_none()
+                && capture_settings.is_owner.load(Ordering::Relaxed)
                 && capture_settings.grid_rearm_pending()
                 && last_grid_rearm.elapsed() >= GRID_REARM_RETRY
             {
                 let name = capture_tmux.clone();
+                let who = capture_owner.clone();
                 let armed = tokio::task::spawn_blocking(move || {
+                    let session = crate::tmux::Session::from_name(&name);
+                    if !session.refresh_size_owner(&who) {
+                        return Rearm::LockLost;
+                    }
                     let deadline = crate::tmux::TmuxCommandDeadline::new();
-                    crate::tmux::vt::VtChannel::acquire_with_deadline(&name, &deadline)
+                    match crate::tmux::vt::VtChannel::acquire_with_deadline(&name, &deadline) {
+                        Ok(ch) if session.refresh_size_owner(&who) => Rearm::Armed(ch),
+                        Ok(_) => Rearm::LockLost,
+                        Err(_) => Rearm::Retry,
+                    }
                 })
                 .await;
                 last_grid_rearm = Instant::now();
-                if let Ok(Ok(ch)) = armed {
-                    vt_clipboard_seen = ch.clipboard_sequence();
-                    vt_rx = Some(ch.subscribe());
-                    *capture_slot.lock().unwrap() = Some(Arc::clone(&ch));
-                    capture_vt = Some(ch);
-                    vt_pipe_owned = false;
-                    // A fresh seed gets the same settle wait as a socket that opened on it.
-                    last_published = None;
-                    first_publish_wait_started = None;
+                match armed {
+                    Ok(Rearm::Armed(ch)) => {
+                        vt_clipboard_seen = ch.clipboard_sequence();
+                        vt_rx = Some(ch.subscribe());
+                        *capture_slot.lock().unwrap() = Some(Arc::clone(&ch));
+                        capture_vt = Some(ch);
+                        vt_pipe_owned = false;
+                        rearmed_vt = true;
+                        // A fresh seed gets the same settle wait as a socket that opened on it.
+                        last_published = None;
+                        first_publish_wait_started = None;
+                    }
+                    Ok(Rearm::LockLost) => {
+                        capture_settings.is_owner.store(false, Ordering::Relaxed);
+                        send_size_owner(
+                            &capture_tx,
+                            &capture_settings,
+                            &capture_tmux,
+                            false,
+                            &capture_owner,
+                        )
+                        .await;
+                    }
+                    _ => {}
                 }
             }
             // The grid serves single-pane windows within its scrollback depth;
@@ -1376,6 +1432,15 @@ async fn handle_live_ws_inner(
                         .unwrap_or(false);
                         if !still_owner {
                             capture_settings.is_owner.store(false, Ordering::Relaxed);
+                            #[cfg(unix)]
+                            if rearmed_vt {
+                                release_rearmed_vt(
+                                    &mut capture_vt,
+                                    &mut vt_rx,
+                                    &capture_slot,
+                                    &mut rearmed_vt,
+                                );
+                            }
                             send_size_owner(
                                 &capture_tx,
                                 &capture_settings,
@@ -1424,6 +1489,10 @@ async fn handle_live_ws_inner(
                             capture_settings.record_owner_resize(claimed);
                             if claimed {
                                 capture_settings.is_owner.store(true, Ordering::Relaxed);
+                                #[cfg(unix)]
+                                if rearm_eligible && capture_vt.is_none() {
+                                    capture_settings.request_grid_rearm();
+                                }
                                 last_heartbeat = std::time::Instant::now();
                                 send_size_owner(
                                     &capture_tx,
@@ -1507,6 +1576,15 @@ async fn handle_live_ws_inner(
                                 capture_settings.record_owner_resize(still_owner);
                                 if !still_owner {
                                     capture_settings.is_owner.store(false, Ordering::Relaxed);
+                                    #[cfg(unix)]
+                                    if rearmed_vt {
+                                        release_rearmed_vt(
+                                            &mut capture_vt,
+                                            &mut vt_rx,
+                                            &capture_slot,
+                                            &mut rearmed_vt,
+                                        );
+                                    }
                                     send_size_owner(
                                         &capture_tx,
                                         &capture_settings,
@@ -1875,6 +1953,8 @@ async fn handle_live_ws_inner(
                                 let who = owner_id.clone();
                                 #[cfg(unix)]
                                 let resize_vt = vt_slot.lock().unwrap().clone();
+                                #[cfg(unix)]
+                                let rearm = vt_pipe_owned && resize_vt.is_none();
                                 let owned = tokio::task::spawn_blocking(move || {
                                     let session = crate::tmux::Session::from_name(&name);
                                     if !session.claim_size_owner(&who, SIZE_OWNER_TTL) {
@@ -1896,6 +1976,10 @@ async fn handle_live_ws_inner(
                                 .unwrap_or(false);
                                 settings.record_owner_resize(owned);
                                 settings.is_owner.store(owned, Ordering::Relaxed);
+                                #[cfg(unix)]
+                                if owned && rearm {
+                                    settings.request_grid_rearm();
+                                }
                                 send_size_owner(&out_tx, &settings, &tmux_name, owned, &owner_id).await;
                                 nudge.notify_one();
                             }
@@ -1922,6 +2006,8 @@ async fn handle_live_ws_inner(
                                 // tmux.
                                 let name = tmux_name.clone();
                                 let who = owner_id.clone();
+                                #[cfg(unix)]
+                                let rearm = vt_pipe_owned && vt_slot.lock().unwrap().is_none();
                                 let owned = tokio::task::spawn_blocking(move || {
                                     crate::tmux::Session::from_name(&name)
                                         .claim_size_owner(&who, SIZE_OWNER_TTL)
@@ -1929,6 +2015,10 @@ async fn handle_live_ws_inner(
                                 .await
                                 .unwrap_or(false);
                                 settings.is_owner.store(owned, Ordering::Relaxed);
+                                #[cfg(unix)]
+                                if owned && rearm {
+                                    settings.request_grid_rearm();
+                                }
                                 send_size_owner(&out_tx, &settings, &tmux_name, owned, &owner_id).await;
                                 nudge.notify_one();
                             }
