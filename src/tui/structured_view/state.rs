@@ -257,6 +257,9 @@ pub enum ChoicePurpose {
     /// Accepting POSTs the approval with the chosen `option_id`, for a request
     /// whose options carry a question rather than an allow/deny vocabulary (#3741).
     Approval { nonce: String },
+    /// Accepting "open" launches the link and, only if that worked, answers the
+    /// URL elicitation; the other row declines it.
+    ElicitationUrl { nonce: String, url: String },
     /// Accepting records the answer and either advances to the next single-select
     /// question or, when `remaining` is empty, POSTs the accumulated answers.
     Elicitation {
