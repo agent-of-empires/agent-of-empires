@@ -1019,23 +1019,27 @@ fn environment_has_daemon_instance(environment: &[u8], instance_id: &str) -> boo
 }
 
 fn live_daemon_instance_matches(pid: u32, instance_id: &str) -> bool {
-    let proc_path = format!("/proc/{pid}/environ");
-    if std::path::Path::new(&proc_path).exists() {
-        return std::fs::read(proc_path)
-            .ok()
-            .is_some_and(|environment| environment_has_daemon_instance(&environment, instance_id));
+    use crate::process::ProcessEnvironment;
+    match crate::process::process_environment(pid) {
+        ProcessEnvironment::Visible(environment) => {
+            environment_has_daemon_instance(&environment, instance_id)
+        }
+        #[cfg(target_os = "macos")]
+        ProcessEnvironment::Hidden => started_before_launch_record(pid),
+        ProcessEnvironment::Unavailable => false,
     }
+}
 
-    crate::process::run_with_timeout_process_group(
-        std::process::Command::new("ps")
-            .args(["-ww", "-E", "-o", "command=", "-p", &pid.to_string()])
-            .stdin(std::process::Stdio::null()),
-        std::time::Duration::from_secs(3),
-    )
-    .ok()
-    .flatten()
-    .filter(|output| output.status.success())
-    .is_some_and(|output| environment_has_daemon_instance(&output.stdout, instance_id))
+/// macOS 15 withholds other processes' environments. The launcher writes
+/// `serve.launch` after spawning the daemon, so a process that reused the PID
+/// started after the record was written.
+#[cfg(target_os = "macos")]
+fn started_before_launch_record(pid: u32) -> bool {
+    let recorded = crate::session::get_app_dir()
+        .and_then(|dir| crate::session::AnchoredDir::open(&dir))
+        .and_then(|dir| dir.regular_modified(std::path::Path::new("serve.launch")));
+    let started = crate::process::process_started_at(pid);
+    matches!((started, recorded), (Ok(Some(started)), Ok(Some(recorded))) if started <= recorded)
 }
 
 fn recall_serve_passphrase(launch: &ServeLaunch) -> Result<Option<String>> {

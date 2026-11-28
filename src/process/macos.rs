@@ -2036,6 +2036,39 @@ fn audit_start_id(token: &AuditToken) -> String {
     value
 }
 
+/// macOS 15 `ps -E` omits other processes' environments, even the same user's,
+/// so output identical to plain `ps` means the environment was withheld.
+pub(super) fn process_environment(pid: u32) -> super::ProcessEnvironment {
+    let command = |environment: bool| {
+        let pid = pid.to_string();
+        let mut ps = std::process::Command::new("ps");
+        ps.arg("-ww")
+            .args(environment.then_some("-E"))
+            .args(["-o", "command=", "-p", &pid])
+            .stdin(std::process::Stdio::null());
+        super::run_with_timeout_process_group(&mut ps, std::time::Duration::from_secs(3))
+            .ok()
+            .flatten()
+            .filter(|output| output.status.success())
+            .map(|output| output.stdout)
+    };
+    match command(true) {
+        None => super::ProcessEnvironment::Unavailable,
+        Some(with) if command(false).is_some_and(|without| without == with) => {
+            super::ProcessEnvironment::Hidden
+        }
+        Some(with) => super::ProcessEnvironment::Visible(with),
+    }
+}
+
+pub(super) fn process_started_at(pid: u32) -> anyhow::Result<Option<std::time::SystemTime>> {
+    Ok(process_membership(pid)?.map(|info| {
+        std::time::UNIX_EPOCH
+            + std::time::Duration::from_secs(info.pbi_start_tvsec)
+            + std::time::Duration::from_micros(info.pbi_start_tvusec)
+    }))
+}
+
 pub(super) fn process_start_id(pid: u32) -> anyhow::Result<Option<String>> {
     Ok(audit_token(pid)?.as_ref().map(audit_start_id))
 }

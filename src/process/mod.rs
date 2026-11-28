@@ -1823,6 +1823,35 @@ pub(crate) fn process_executing(pid: u32) -> anyhow::Result<bool> {
     }
 }
 
+/// Another process's environment, as far as the OS lets this one read it.
+pub(crate) enum ProcessEnvironment {
+    /// `KEY=VALUE` entries separated by NUL or whitespace.
+    Visible(Vec<u8>),
+    /// The process runs, but the OS withholds its environment.
+    #[cfg(target_os = "macos")]
+    Hidden,
+    Unavailable,
+}
+
+pub(crate) fn process_environment(pid: u32) -> ProcessEnvironment {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        platform::process_environment(pid)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pid;
+        ProcessEnvironment::Unavailable
+    }
+}
+
+/// When `pid` started. Only macOS needs it, to date a process whose
+/// environment it cannot read.
+#[cfg(target_os = "macos")]
+pub(crate) fn process_started_at(pid: u32) -> anyhow::Result<Option<std::time::SystemTime>> {
+    platform::process_started_at(pid)
+}
+
 pub(crate) fn process_birth_identity(pid: u32) -> anyhow::Result<Option<ProcessBirthIdentity>> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {

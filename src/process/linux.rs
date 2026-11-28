@@ -2670,6 +2670,13 @@ pub(super) fn runner_group_executing(group: u32) -> anyhow::Result<bool> {
     Ok(false)
 }
 
+pub(super) fn process_environment(pid: u32) -> super::ProcessEnvironment {
+    std::fs::read(format!("/proc/{pid}/environ")).map_or(
+        super::ProcessEnvironment::Unavailable,
+        super::ProcessEnvironment::Visible,
+    )
+}
+
 pub(super) fn process_start_id(pid: u32) -> anyhow::Result<Option<String>> {
     let stat = match fs::read(format!("/proc/{pid}/stat")) {
         Ok(stat) => stat,
