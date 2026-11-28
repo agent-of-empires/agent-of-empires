@@ -14,7 +14,7 @@ import { getToken } from "../../lib/token";
 import { listen } from "../domEvents";
 import { useLatestRef } from "../useLatestRef";
 import { toActivityRows, transcriptDeltaAction, type Action } from "./reducer";
-import { fetchOlderPage, fetchReplay } from "./replay";
+import { fetchOlderPage, fetchReplay, recoverFromLostCursor } from "./replay";
 import { RUNTIME_PROTOCOL_VERSION } from "../../lib/generated/runtimeProtocol";
 import { cacheGet } from "./stateCache";
 
@@ -40,6 +40,7 @@ export const ACP_DIAL_TIMEOUT_MS = 10000;
 type ServerMessage =
   | AcpFrame
   | { kind: "lagged"; skipped?: number }
+  | { kind: "cursor_outside_retained_history" }
   | { kind: "heartbeat" }
   | { kind: "protocol"; version?: number }
   | {
@@ -269,6 +270,13 @@ export function useAcpConnection(
           });
           void startReplay();
           return;
+        case "cursor_outside_retained_history": {
+          replayAbortRef.current?.abort();
+          const controller = new AbortController();
+          replayAbortRef.current = controller;
+          void recoverFromLostCursor(sessionId, lastSeqRef, dispatch, setHasMoreOlder, controller.signal);
+          return;
+        }
         case "reduced_state": {
           const {
             state: reduced,
