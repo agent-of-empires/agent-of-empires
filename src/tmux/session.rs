@@ -1086,7 +1086,12 @@ impl Session {
         if pane0.is_none() {
             *pane0 = super::utils::first_pane_id_with_deadline(&self.name, &deadline);
         }
-        let capture = self.capture_window(lines, true, pane0.as_deref(), &deadline);
+        let mut capture = self.capture_window(lines, true, pane0.as_deref(), &deadline);
+        if capture.is_err() && pane0.is_some() {
+            // The cached pane may have exited; retry once with a fresh pane 0.
+            *pane0 = super::utils::first_pane_id_with_deadline(&self.name, &deadline);
+            capture = self.capture_window(lines, true, pane0.as_deref(), &deadline);
+        }
         if !matches!(&capture, Ok(c) if !c.content.is_empty()) {
             *pane0 = None;
         }
@@ -4227,7 +4232,7 @@ mod tests {
             &pane_id,
             "-O",
             &pipe_command,
-            false,
+            true,
             &deadline,
         ));
         assert!(

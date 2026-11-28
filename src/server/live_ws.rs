@@ -1201,6 +1201,7 @@ async fn handle_live_ws_inner(
         #[cfg(unix)]
         let mut wake = Wake::Timeout;
         // Pane 0 of the snapshot path, re-resolved after a failed capture.
+        #[cfg(unix)]
         let mut pane0: Option<String> = None;
         // Pane count of the window, re-probed at most once per PANE_COUNT_PROBE_INTERVAL
         // while the grid path is in use.
@@ -1363,6 +1364,11 @@ async fn handle_live_ws_inner(
             let outcome: CaptureOutcome;
             #[cfg(unix)]
             let mut grid_frame = false;
+            // An idle cycle skips the capture and stays out of the sample stats.
+            #[cfg(unix)]
+            let idle_cycle;
+            #[cfg(not(unix))]
+            let idle_cycle = false;
             // Set from the sample itself, not from a later hold check.
             #[cfg(unix)]
             let mut grid_incomplete = false;
@@ -1379,6 +1385,7 @@ async fn handle_live_ws_inner(
                     pane_count = (probed.ok().flatten().or(pane_count.0), Instant::now());
                 }
                 let captured = idle_frame.is_none();
+                idle_cycle = !captured;
                 outcome = match (idle_frame, live_grid) {
                     (Some((content, cursor, wrapped)), _) => {
                         CaptureOutcome::Frame(content, cursor, wrapped)
@@ -1485,8 +1492,10 @@ async fn handle_live_ws_inner(
                     }
                 },
             );
-            stats.samples += 1;
-            stats.sample_micros += sample_started.elapsed().as_micros() as u64;
+            if !idle_cycle {
+                stats.samples += 1;
+                stats.sample_micros += sample_started.elapsed().as_micros() as u64;
+            }
 
             match outcome {
                 CaptureOutcome::Frame(content, cursor, wrapped) => {
@@ -1673,7 +1682,9 @@ async fn handle_live_ws_inner(
                     {
                         let clipboard = match (capture_osc52.as_ref(), capture_vt.as_ref()) {
                             (Some(source), _) => {
-                                source.refresh_owner_heartbeat();
+                                if source.is_alive() {
+                                    source.refresh_owner_heartbeat();
+                                }
                                 source.clipboard_after(&mut osc52_seen)
                             }
                             (None, Some(ch)) => ch.clipboard_after(&mut vt_clipboard_seen),
