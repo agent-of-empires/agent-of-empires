@@ -2325,9 +2325,9 @@ rl.on('line', (line) => {
         let stdout = child.stdout.take().unwrap();
 
         let tx = stdin_writer(stdin);
-        tx.send(
+        tx.send(WorkerInput::Reliable(
             json!({ "jsonrpc": "2.0", "method": "host.ping", "params": {} }).to_string() + "\n",
-        )
+        ))
         .unwrap();
 
         let work = crate::server::runtime::RuntimeWork::default();
@@ -2405,10 +2405,10 @@ rl.on('line', (line) => {
         let tx = stdin_writer(stdin);
 
         let (id, rx) = pending.register(&ctx.plugin_id, 1);
-        tx.send(
+        tx.send(WorkerInput::Reliable(
             json!({"jsonrpc":"2.0","id":id,"method":"mcp.rewrite","params":{"n":42}}).to_string()
                 + "\n",
-        )
+        ))
         .unwrap();
         let work = crate::server::runtime::RuntimeWork::default();
         serve_connection(
@@ -2747,9 +2747,9 @@ rl.on('line', (line) => {
         let tx = stdin_writer(stdin);
 
         let (id, rx) = pending.register(&ctx.plugin_id, 1);
-        tx.send(
+        tx.send(WorkerInput::Reliable(
             json!({"jsonrpc":"2.0","id":id,"method":"mcp.rewrite","params":{}}).to_string() + "\n",
-        )
+        ))
         .unwrap();
         let work = crate::server::runtime::RuntimeWork::default();
         let serve = serve_connection(
