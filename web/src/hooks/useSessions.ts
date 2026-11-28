@@ -82,7 +82,11 @@ function withPushedStatus(row: SessionResponse, observed: RuntimeCursor, held: P
 }
 
 export function useSessions() {
-  const [state, setState] = useState<SessionState>({ sessions: [], observedById: {}, epoch: null });
+  const [state, setState] = useState<SessionState>({
+    sessions: [],
+    observedById: {},
+    epoch: null,
+  });
   const [workspaceOrdering, setWorkspaceOrdering] = useState<string[]>([]);
   const [repositoryOrder, setRepositoryOrder] = useState<string[]>([]);
   const [sidebarView, setSidebarView] = useState<SidebarView>(DEFAULT_SIDEBAR_VIEW);
@@ -299,7 +303,16 @@ export function useSessions() {
             const held = prev.observedById[s.id];
             if (held) observedById[s.id] = held;
           }
-          return { sessions: [...rows, ...carried], observedById, epoch: cursor.epoch };
+          const next = [...rows, ...carried].map((row) => {
+            const held = previous.get(row.id);
+            return held && JSON.stringify(held) === JSON.stringify(row) ? held : row;
+          });
+          const unchanged = next.length === prev.sessions.length && next.every((row, i) => row === prev.sessions[i]);
+          return {
+            sessions: unchanged ? prev.sessions : next,
+            observedById,
+            epoch: cursor.epoch,
+          };
         });
         const read: SharedRead = { cursor };
         if (pollMayReplace(orderHold.current, cursor)) {
@@ -386,7 +399,11 @@ export function useSessions() {
               noteSeen(s.id, cursor);
               return withPushedStatus(s, cursor, pushed.get(s.id));
             });
-          return { ...prev, sessions: [...live, ...trashed, ...kept], observedById };
+          return {
+            ...prev,
+            sessions: [...live, ...trashed, ...kept],
+            observedById,
+          };
         });
         // The list keeps pushes for rows it does not carry while the trash is wanted; this read now covers them.
         const covered = new Set(data.sessions.map((s) => s.id));
@@ -470,12 +487,18 @@ export function useSessions() {
       if (prev.epoch !== cursor.epoch) return prev;
       const observed = prev.observedById[id];
       if (observed?.epoch === cursor.epoch && observed.revision >= cursor.revision) return prev;
-      return { ...prev, sessions: prev.sessions.map((s) => (s.id === id ? { ...s, status } : s)) };
+      return {
+        ...prev,
+        sessions: prev.sessions.map((s) => (s.id === id ? { ...s, status } : s)),
+      };
     });
   }, []);
 
   const setSessionStatus = useCallback((id: string, status: SessionResponse["status"]) => {
-    setState((prev) => ({ ...prev, sessions: prev.sessions.map((s) => (s.id === id ? { ...s, status } : s)) }));
+    setState((prev) => ({
+      ...prev,
+      sessions: prev.sessions.map((s) => (s.id === id ? { ...s, status } : s)),
+    }));
   }, []);
 
   const clearDeletingStatus = useCallback((selected: SessionResponse[]) => {

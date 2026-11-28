@@ -274,4 +274,28 @@ describe("canonical session receipts", () => {
     act(() => result.current.applySession({ ...result.current.sessions[0]!, branch: "green" }));
     expect(result.current.observedById.A).toBeUndefined();
   });
+
+  it("keeps row and list identity across polls that change nothing, and replaces only the changed row", async () => {
+    const poll = (title: string, revision: bigint): SessionsEnvelope => ({
+      sessions: [
+        { id: "a", branch: null, title: "a", nested: { n: 1 } },
+        { id: "b", branch: null, title },
+      ] as unknown as SessionsEnvelope["sessions"],
+      workspace_ordering: ["a", "b"],
+      cursor: cursor(revision),
+    });
+    vi.mocked(fetchSessions)
+      .mockResolvedValueOnce(poll("b", 10n))
+      .mockResolvedValueOnce(poll("b", 11n))
+      .mockResolvedValue(poll("b2", 12n));
+    const { result } = renderHook(() => useSessions());
+    await settle();
+    const first = result.current.sessions;
+    await settle(GAP);
+    expect(result.current.sessions).toBe(first);
+    await settle(GAP);
+    expect(result.current.sessions).not.toBe(first);
+    expect(result.current.sessions[0]).toBe(first[0]);
+    expect(result.current.sessions[1]).not.toBe(first[1]);
+  });
 });

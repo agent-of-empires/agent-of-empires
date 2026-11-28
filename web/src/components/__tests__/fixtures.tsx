@@ -147,7 +147,6 @@ function Row({
       <SessionRow
         rowKey={ws.id}
         workspace={canonical.workspace}
-        observedById={canonical.observedById}
         runtimeEpoch="boot"
         onSessionMutation={onSessionMutation}
         isActive={isActive}

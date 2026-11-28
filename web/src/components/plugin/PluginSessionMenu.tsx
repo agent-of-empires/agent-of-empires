@@ -39,6 +39,7 @@ type TriageHandlers =
   | "onReclaimOwnership";
 
 interface Props extends Omit<RowObservation, "onSessionMutation"> {
+  observedById: Record<string, RuntimeCursor>;
   request: SessionMenuRequest;
   workspaces: readonly Workspace[];
   readOnly: boolean;
@@ -107,16 +108,17 @@ function HostMenu({
   optimistic: ReturnType<ReturnType<typeof useSidebarTriage>["optimisticFor"]>;
   readOnly: boolean;
   handlers: SessionActionHandlers;
-  observedById: RowObservation["observedById"];
+  observedById: Record<string, RuntimeCursor>;
   runtimeEpoch: RowObservation["runtimeEpoch"];
 }) {
   const { model, setNotify } = useSessionRowModel(workspace, optimistic, false, {
-    observedById,
     runtimeEpoch,
     onSessionMutation: handlers.onSessionMutation,
   });
   const { menu, menuRef, openMenu, closeMenu } = useContextMenu<SessionMenuState>();
-  const [renaming, setRenaming] = useState<{ receipt: RuntimeCursor | null } | null>(null);
+  const [renaming, setRenaming] = useState<{
+    receipt: RuntimeCursor | null;
+  } | null>(null);
   const receipt = renaming?.receipt;
   const observedRename = model.sessionId ? observedById[model.sessionId] : undefined;
   if (receipt && observedRename?.epoch === receipt.epoch && observedRename.revision >= receipt.revision) {

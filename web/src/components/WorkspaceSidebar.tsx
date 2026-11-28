@@ -246,7 +246,6 @@ export function WorkspaceSidebar(props: Props) {
     rowProps: (v: SidebarWorkspaceView) => ({
       rowKey: v.key,
       workspace: v.workspace,
-      observedById: props.observedById,
       runtimeEpoch: props.runtimeEpoch,
       onSessionMutation: props.onSessionMutation,
       isActive:
