@@ -1132,6 +1132,40 @@ describe("server queue", () => {
     hook.unmount();
   });
 
+  it.each([
+    ["edit", (acp: ReturnType<typeof useAcpSession>) => acp.editQueuedPrompt("q1", "edited"), ["edited"]],
+    ["removal", (acp: ReturnType<typeof useAcpSession>) => acp.removeQueuedPrompt("q1"), []],
+  ])("keeps a local queue %s when a list issued before it resolves after it", async (_name, mutate, expected) => {
+    const id = "sess-stale-list";
+    serverQueue.set("q1", row("q1", "original"));
+    const hook = renderHook(({ polled }: { polled: number }) => useAcpSession(id, "running", null, null, polled), {
+      wrapper: profileWrapper,
+      initialProps: { polled: 0 },
+    });
+    await flushAsync();
+    lastSocket().open();
+    await waitFor(() => expect(hook.result.current.state.queuedPrompts.map((q) => q.text)).toEqual(["original"]));
+
+    // The list snapshots the queue when it is issued, then answers after the local mutation.
+    const snapshot = [...serverQueue.values()].map((r) => ({ ...r }));
+    const answer = Promise.withResolvers<ServerQueuedPrompt[]>();
+    vi.mocked(listServerQueue).mockImplementationOnce(() => answer.promise);
+    vi.mocked(listServerQueue).mockClear();
+    hook.rerender({ polled: 1 });
+    await waitFor(() => expect(listServerQueue).toHaveBeenCalledTimes(1));
+
+    act(() => mutate(hook.result.current));
+    await waitFor(() => expect(calls.some((c) => c.method === (expected.length ? "PATCH" : "DELETE"))).toBe(true));
+    await act(async () => {
+      answer.resolve(snapshot);
+      await answer.promise;
+    });
+    await flushAsync();
+
+    expect(hook.result.current.state.queuedPrompts.map((q) => q.text)).toEqual(expected);
+    hook.unmount();
+  });
+
   it("re-sends each unconfirmed row once when the polled count changes mid-migration, and drops one delivered meanwhile", async () => {
     const id = "sess-migrating";
     const queuedAt = "2026-01-01T00:00:00.000Z";
