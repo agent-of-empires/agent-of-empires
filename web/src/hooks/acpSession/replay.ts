@@ -114,7 +114,6 @@ async function fetchTail(
   if (!tailRes.ok) return;
   const tail = (await tailRes.json()) as ReplayPageResponse;
   signal.throwIfAborted();
-  if (tail.lost) throw new CursorLost();
   if (!tailRowsRes.ok) return;
   let rows = toActivityRows(await readRows(tailRowsRes), sid);
   let cursor = tail.next_cursor ?? 0;
@@ -180,6 +179,7 @@ async function fetchForward(
 ): Promise<number | null> {
   const firstSince = Math.max(0, lastSeq - overlap);
   let cursor = firstSince;
+  let overlapped = overlap > 0;
   let target: number | null = null;
   for (;;) {
     const params = `since=${cursor}&limit=${REPLAY_PAGE_SIZE}`;
@@ -198,7 +198,14 @@ async function fetchForward(
       // The server's log is behind our cursor (e.g. it was reset), so start over.
       if (data.highest_seq < firstSince) dispatch({ kind: "reset" });
     }
-    if (data.lost) throw new CursorLost();
+    if (data.lost) {
+      // The server judges the overlapped start; retry from the real cursor before declaring the history lost.
+      if (!overlapped) throw new CursorLost();
+      overlapped = false;
+      cursor = lastSeq;
+      continue;
+    }
+    overlapped = false;
     if ((data.frames ?? []).length > 0 || pageRows.length > 0) {
       dispatch({ kind: "frames", frames: data.frames ?? [], rows: toActivityRows(pageRows, sid) });
     }
