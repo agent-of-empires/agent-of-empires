@@ -174,14 +174,18 @@ impl HomeView {
         match self.sidebar_source {
             SidebarSource::Connecting => None,
             SidebarSource::Disconnected => Some(self.offline_attention),
+            SidebarSource::Daemon
+                if self.session_feed.any_pending()
+                    || self.pending_namespace_intent.is_some()
+                    || self.pending_creation.is_some() =>
+            {
+                None
+            }
             SidebarSource::Daemon if version_skew.is_some() => {
                 version_skew.map(|skew| skew.attention)
             }
             SidebarSource::Daemon
                 if self.session_feed.cityhall_mode()
-                    || self.session_feed.any_pending()
-                    || self.pending_namespace_intent.is_some()
-                    || self.pending_creation.is_some()
                     || self.session_feed.native_interaction_available() =>
             {
                 None
