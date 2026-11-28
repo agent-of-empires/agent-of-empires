@@ -560,11 +560,17 @@ Checks hit GitHub at most once a day; the dashboard re-polls the cached status h
 [serve]
 port = 8080               # debug builds default to 8081
 funnel_port = "443"       # "443", "8443" or "10000", quoted
+remote = false            # open a public tunnel when AoE autostarts the Daemon
+tunnel_name = ""          # named Cloudflare Tunnel; needs tunnel_url
+tunnel_url = ""           # hostname of the named tunnel
+no_tailscale = false      # use Cloudflare even when Tailscale is installed
 ```
 
 `aoe serve` and runtime autostart take a new daemon's port from `--port`, then `AOE_SERVE_PORT`, then this key. The TUI Serve dialog keeps its own saved port unless `AOE_SERVE_PORT` is set, and does not read this key. A restart keeps the recorded port unless one is requested, so a changed value applies after a stop and start. Global only.
 
 `funnel_port` is the public port of a Tailscale Funnel started by `aoe serve --remote` or the TUI's Remote Access; `--funnel-port` takes precedence. It must be quoted: a bare `funnel_port = 8443` fails to load. A restart keeps the recorded Funnel port while the Daemon stays on Funnel. Global only.
+
+`remote`, `tunnel_name`, `tunnel_url` and `no_tailscale` apply only when AoE autostarts the Daemon for a client and web serving is on; an explicit `aoe serve` uses its own flags. They act like `--remote`, `--tunnel-name`, `--tunnel-url` and `--no-tailscale`, and stay dormant while `remote` is off or web serving is off. The passphrase is never stored: it comes from `AOE_SERVE_PASSPHRASE` or the running Daemon's recorded one, and an autostart with `remote` on and no passphrase fails. Global only; saving them from the web dashboard needs the passphrase step-up.
 
 ## Tools
 
