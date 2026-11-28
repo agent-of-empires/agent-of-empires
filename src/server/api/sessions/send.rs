@@ -2,6 +2,7 @@
 
 use super::*;
 
+use crate::daemon::NativePreparationIdentityExt as _;
 use crate::server::session_service::SessionService;
 use crate::session::SessionStore;
 

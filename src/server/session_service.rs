@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use tokio::sync::RwLock;
 
-use crate::daemon::{CreationPhase, CreationProgress};
+use crate::daemon::{CreationPhase, CreationProgress, NativePreparationIdentityExt as _};
 use crate::server::session_spawn::{spawn_structured_session, SpawnOutcome, StructuredSessionSpec};
 use crate::session::{Instance, PluginCreateIdempotency};
 

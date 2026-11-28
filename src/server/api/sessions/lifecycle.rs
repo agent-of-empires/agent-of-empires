@@ -2,6 +2,7 @@
 //! stop/start/snooze/unread endpoints.
 
 use super::*;
+use crate::daemon::NativePreparationIdentityExt as _;
 
 pub async fn update_session_pin(
     State(state): State<Arc<AppState>>,
