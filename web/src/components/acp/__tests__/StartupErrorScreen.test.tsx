@@ -6,6 +6,7 @@ import { act, cleanup, fireEvent, render, waitFor, within } from "@testing-libra
 import type { IncompatibleAgentDetail } from "../../../lib/acpTypes";
 import type { AgentInstallInfo } from "../../../lib/api";
 import { InstallAgentError } from "../../../lib/api";
+import type { RecreateContainer } from "../../sidebar/sessionActionTargets";
 import { StartupErrorScreen } from "../StartupErrorScreen";
 
 const fetchAgentInstallInfo = vi.fn();
@@ -81,7 +82,7 @@ function expectValidatedText(screen: HTMLElement) {
 async function renderScreen(
   detail: IncompatibleAgentDetail,
   answer: AgentInstallInfo | null = info(),
-  props: { isSandboxed?: boolean; recreateContainer?: { block: null; title: string } } = {},
+  props: { isSandboxed?: boolean; recreateContainer?: RecreateContainer } = {},
 ) {
   fetchAgentInstallInfo.mockResolvedValue(answer);
   const view = render(<StartupErrorScreen detail={detail} sessionId="s1" {...props} />);
@@ -713,6 +714,13 @@ describe("StartupErrorScreen", () => {
       ],
       ["install-info says host", protocol, info(), { ...title, isSandboxed: true }, ["Check again"]],
       ["not eligible", protocol, info(sandbox), {}, ["Check again"]],
+      [
+        "blocked",
+        protocol,
+        info(sandbox),
+        { recreateContainer: { block: "trashed", title: "api-server" } },
+        ["Check again"],
+      ],
       ["before install-info answers", protocol, null, { ...title, isSandboxed: true }, ["Check again"]],
       ["read-only", protocol, info({ ...sandbox, install_blocked: "read_only" }), title, []],
       ["CityHall", protocol, info({ ...sandbox, install_blocked: "cityhall" }), title, []],
@@ -727,6 +735,7 @@ describe("StartupErrorScreen", () => {
   it.each([
     ["offered", info(sandbox), { recreateContainer: { block: null, title: "api-server" } }, true],
     ["not eligible", info(sandbox), {}, false],
+    ["blocked", info(sandbox), { recreateContainer: { block: "trashed", title: "api-server" } }, false],
     [
       "read-only",
       info({ ...sandbox, install_blocked: "read_only" }),
