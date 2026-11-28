@@ -45,17 +45,23 @@ it("polls where only another file changes neither refetch nor remount the open f
     truncated: false,
   });
   mockContents.mockImplementation(async (_s, path) => body(path));
-  mockFiles.mockResolvedValueOnce({
-    files: [entry("a.ts", 1, "1-1"), b],
-    per_repo_bases: [{ base_branch: "main", repo_path: "" }],
-    warning: null,
-  });
+  let releaseList: (v: Awaited<ReturnType<typeof getSessionDiffFiles>>) => void = () => {};
+  mockFiles.mockImplementationOnce(() => new Promise((r) => (releaseList = r)));
 
   const { result } = renderHook(() => {
     const diff = useDiffFiles("s1", true);
     const fileRevision = selectedFileRevision(diff.revision, diff.filesRevision, { path: "b.ts" }, diff.files);
     useFileContents("s1", "b.ts", undefined, fileRevision);
     return { diff, fileRevision };
+  });
+  // The initial content request must start before the list lands, or the new key cancels its timer.
+  await waitFor(() => expect(mockContents).toHaveBeenCalledTimes(1));
+  await act(async () => {
+    releaseList({
+      files: [entry("a.ts", 1, "1-1"), b],
+      per_repo_bases: [{ base_branch: "main", repo_path: "" }],
+      warning: null,
+    });
   });
   // Once without the list, once keyed by b.ts's own entry.
   await waitFor(() => expect(result.current.diff.files).toHaveLength(2));
