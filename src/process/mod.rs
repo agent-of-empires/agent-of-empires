@@ -1822,34 +1822,31 @@ impl RunnerProcessGuard {
     pub(crate) fn settle(&self, grace: Duration) -> anyhow::Result<()> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let descendants = self.capture_descendants()?;
+        // Descendants are best effort: an error on one never skips the group's KILL escalation.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let signal_descendants = |signal: i32| -> anyhow::Result<()> {
+        let signal_descendants = |signal: i32| {
             for handle in &descendants {
-                handle.signal(signal)?;
+                let _ = handle.signal(signal);
             }
-            Ok(())
         };
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let descendants_executing = || -> anyhow::Result<bool> {
-            for handle in &descendants {
-                if !handle.exited()? {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
+        let descendants_executing = || {
+            descendants
+                .iter()
+                .any(|handle| !handle.exited().unwrap_or(true))
         };
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        let (signal_descendants, descendants_executing) = (|_: i32| Ok(()), || anyhow::Ok(false));
+        let (signal_descendants, descendants_executing) = (|_: i32| (), || false);
         self.signal(libc::SIGTERM)?;
-        signal_descendants(libc::SIGTERM)?;
+        signal_descendants(libc::SIGTERM);
         let term_deadline = Instant::now() + grace;
         let kill_deadline = term_deadline + Duration::from_secs(5);
         let mut killed = false;
-        while self.executing()? || descendants_executing()? {
+        while self.executing()? || descendants_executing() {
             let now = Instant::now();
             if now >= term_deadline && !killed {
                 self.signal(libc::SIGKILL)?;
-                signal_descendants(libc::SIGKILL)?;
+                signal_descendants(libc::SIGKILL);
                 killed = true;
             }
             anyhow::ensure!(
@@ -2730,9 +2727,27 @@ mod tests {
             .read_line(&mut line)
             .unwrap();
         let child: u32 = line.trim().parse().unwrap();
+        struct KillOnDrop(u32);
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                let _ = nix::sys::signal::kill(
+                    nix::unistd::Pid::from_raw(self.0 as i32),
+                    nix::sys::signal::Signal::SIGKILL,
+                );
+            }
+        }
+        let _child_guard = KillOnDrop(child);
         let deadline = Instant::now() + Duration::from_secs(5);
-        while platform::process_group_id(child).unwrap() == Some(runner.id()) {
-            assert!(Instant::now() < deadline, "the child never left the group");
+        loop {
+            let group = platform::process_group_id(child).unwrap();
+            if group.is_some_and(|group| group != runner.id()) && process_executing(child).unwrap()
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the child never ran in its own group"
+            );
             std::thread::sleep(Duration::from_millis(10));
         }
         let birth = runner_birth_identity(runner.id()).unwrap().unwrap();
