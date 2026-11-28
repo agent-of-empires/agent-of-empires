@@ -5863,6 +5863,9 @@ fn fork_seed_and_structured_fork_guard_agree_per_agent() {
         ] {
             let mut inst = make_test_instance();
             inst.tool = tool.to_string();
+            // A terminal row never carries the flag, whatever the agent.
+            assert!(!session_response_from_instance(&inst).acp_can_fork);
+            inst.view = crate::session::View::Structured;
             assert_eq!(
                 session_response_from_instance(&inst).acp_can_fork,
                 crate::session::fork::structured_fork_capable(tool, None),
