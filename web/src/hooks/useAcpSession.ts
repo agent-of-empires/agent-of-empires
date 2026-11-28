@@ -252,11 +252,12 @@ function markQueuedEdited(sessionId: string, id: string, text: string): void {
   queuePosts.get(sessionId)?.edited.set(id, text);
 }
 
-// Counts local edits and removals per session, bumped at issue and again when the server call settles.
-const queueMutations = new Map<string, number>();
+// Counts local queue edits and removals, bumped at issue and again when the server call settles.
+// One monotonic counter, not per session: another session's bump only costs a spare re-list.
+let queueMutations = 0;
 
-function bumpQueueMutations(sessionId: string): void {
-  queueMutations.set(sessionId, (queueMutations.get(sessionId) ?? 0) + 1);
+function bumpQueueMutations(): void {
+  queueMutations += 1;
 }
 
 /** Waits before re-listing after a failed queue list; then the next poll change or turn retries. */
@@ -568,13 +569,13 @@ export function useAcpSession(
       await migrated;
       for (const delay of [...QUEUE_LIST_RETRY_MS, null]) {
         let rows: ServerQueuedPrompt[] | null;
-        let mutations: number | undefined;
+        let mutations: number;
         do {
-          mutations = queueMutations.get(sessionId);
+          mutations = queueMutations;
           rows = await listServerQueue(sessionId);
           if (cancelled) return;
           // A list issued before a local edit or removal landed would overwrite it; list again.
-        } while (rows !== null && queueMutations.get(sessionId) !== mutations);
+        } while (rows !== null && queueMutations !== mutations);
         if (rows !== null) {
           queueListedRef.current = true;
           dispatch({ kind: "hydrate_server_queue", rows });
@@ -600,8 +601,8 @@ export function useAcpSession(
       dispatch({ kind: "dequeue_prompt", id });
       if (!sessionId) return;
       markQueuedRemoved(sessionId, [id]);
-      bumpQueueMutations(sessionId);
-      void removeServerQueuedPrompt(sessionId, id).finally(() => bumpQueueMutations(sessionId));
+      bumpQueueMutations();
+      void removeServerQueuedPrompt(sessionId, id).finally(() => bumpQueueMutations());
     },
     [sessionId],
   );
@@ -611,8 +612,8 @@ export function useAcpSession(
       dispatch({ kind: "edit_queued_prompt", id, text });
       if (!sessionId) return;
       markQueuedEdited(sessionId, id, text);
-      bumpQueueMutations(sessionId);
-      void editServerQueuedPrompt(sessionId, id, text).finally(() => bumpQueueMutations(sessionId));
+      bumpQueueMutations();
+      void editServerQueuedPrompt(sessionId, id, text).finally(() => bumpQueueMutations());
     },
     [sessionId],
   );
