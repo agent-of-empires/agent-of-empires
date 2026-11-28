@@ -739,6 +739,10 @@ pub struct ServeLaunch {
     pub allowed_host: Vec<String>,
     #[serde(default)]
     pub allowed_origin: Vec<String>,
+    /// The daemon's kernel birth, recorded at spawn. It identifies the daemon
+    /// where the OS hides its environment; absent in earlier records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub birth: Option<crate::process::ProcessBirthIdentity>,
     /// Preserve unknown options when a catalogue mutation only changes the profile.
     #[serde(flatten)]
     pub additional_fields: serde_json::Map<String, serde_json::Value>,
@@ -832,12 +836,8 @@ fn managed_launch(pid: u32) -> Result<ServeLaunch> {
         launch.schema == SERVE_LAUNCH_SCHEMA,
         "Unsupported daemon launch schema"
     );
-    let instance_is_live = launch
-        .instance_id
-        .as_deref()
-        .is_some_and(|instance| live_daemon_instance_matches(pid, instance));
     anyhow::ensure!(
-        launch_authorizes(&launch, pid, instance_is_live),
+        launch_authorizes(&launch, pid, instance_is_live(&launch, pid)),
         "Refusing stale daemon launch state"
     );
     Ok(launch)
@@ -985,10 +985,9 @@ pub(crate) fn serve_launch_matches(pid: u32) -> bool {
 }
 
 fn instance_is_live(launch: &ServeLaunch, pid: u32) -> bool {
-    launch
-        .instance_id
-        .as_deref()
-        .is_some_and(|instance_id| live_daemon_instance_matches(pid, instance_id))
+    launch.instance_id.as_deref().is_some_and(|instance_id| {
+        live_daemon_instance_matches(pid, instance_id, launch.birth.as_ref())
+    })
 }
 
 /// `true` when `serve.launch` claims this PID as our daemon but the live
@@ -1005,41 +1004,16 @@ fn serve_launch_contradicts(pid: u32) -> bool {
         .is_ok_and(|launch| launch_contradicts(&launch, pid, instance_is_live(&launch, pid)))
 }
 
-fn environment_has_daemon_instance(environment: &[u8], instance_id: &str) -> bool {
-    let expected = format!("{SERVE_INSTANCE_ENV}={instance_id}");
-    if environment.contains(&0) {
-        environment
-            .split(|byte| *byte == 0)
-            .any(|entry| entry == expected.as_bytes())
-    } else {
-        environment
-            .split(|byte| byte.is_ascii_whitespace())
-            .any(|entry| entry == expected.as_bytes())
-    }
-}
-
-fn live_daemon_instance_matches(pid: u32, instance_id: &str) -> bool {
-    use crate::process::ProcessEnvironment;
-    match crate::process::process_environment(pid) {
-        ProcessEnvironment::Visible(environment) => {
-            environment_has_daemon_instance(&environment, instance_id)
-        }
-        #[cfg(target_os = "macos")]
-        ProcessEnvironment::Hidden => started_before_launch_record(pid),
-        ProcessEnvironment::Unavailable => false,
-    }
-}
-
-/// macOS 15 withholds other processes' environments. The launcher writes
-/// `serve.launch` after spawning the daemon, so a process that reused the PID
-/// started after the record was written.
-#[cfg(target_os = "macos")]
-fn started_before_launch_record(pid: u32) -> bool {
-    let recorded = crate::session::get_app_dir()
-        .and_then(|dir| crate::session::AnchoredDir::open(&dir))
-        .and_then(|dir| dir.regular_modified(std::path::Path::new("serve.launch")));
-    let started = crate::process::process_started_at(pid);
-    matches!((started, recorded), (Ok(Some(started)), Ok(Some(recorded))) if started <= recorded)
+fn live_daemon_instance_matches(
+    pid: u32,
+    instance_id: &str,
+    birth: Option<&crate::process::ProcessBirthIdentity>,
+) -> bool {
+    crate::process::launched_process_matches(
+        pid,
+        &format!("{SERVE_INSTANCE_ENV}={instance_id}"),
+        birth,
+    )
 }
 
 fn recall_serve_passphrase(launch: &ServeLaunch) -> Result<Option<String>> {
@@ -2200,6 +2174,7 @@ async fn start_daemon(
         funnel_port: args.funnel_port,
         allowed_host: args.allowed_host.clone(),
         allowed_origin: args.allowed_origin.clone(),
+        birth: Some(birth.clone()),
         additional_fields: serde_json::Map::new(),
     };
     if let Err(error) = write_serve_launch(&launch) {
@@ -2241,9 +2216,9 @@ async fn start_daemon(
                 tokio::task::spawn_blocking(move || {
                     let (instance_id, birth) = owner.as_ref();
                     daemon_pid() == Some(pid)
-                        && instance_id
-                            .as_deref()
-                            .is_some_and(|instance| live_daemon_instance_matches(pid, instance))
+                        && instance_id.as_deref().is_some_and(|instance| {
+                            live_daemon_instance_matches(pid, instance, Some(birth))
+                        })
                         && crate::process::process_birth_identity(pid)
                             .is_ok_and(|current| current.as_ref() == Some(birth))
                 })
@@ -3226,24 +3201,6 @@ mod tests {
     }
 
     #[test]
-    fn daemon_instance_requires_an_exact_environment_entry() {
-        let cases: &[(&[u8], &str, bool)] = &[
-            (b"HOME=/tmp\0AOE_SERVE_INSTANCE_ID=abc\0", "abc", true),
-            (b"aoe serve AOE_SERVE_INSTANCE_ID=abc", "abc", true),
-            (b"AOE_SERVE_INSTANCE_ID=other\0", "abc", false),
-            (b"PREFIX_AOE_SERVE_INSTANCE_ID=abc\0", "abc", false),
-            (b"AOE_SERVE_INSTANCE_ID=abc-suffix", "abc", false),
-        ];
-        for (environment, instance_id, expected) in cases {
-            assert_eq!(
-                environment_has_daemon_instance(environment, instance_id),
-                *expected,
-                "{environment:?}"
-            );
-        }
-    }
-
-    #[test]
     fn cloudflared_required_when_named_tunnel_pinned() {
         assert!(cloudflared_required(false, true, true));
     }
@@ -3482,6 +3439,7 @@ mod tests {
             funnel_port: None,
             allowed_host: vec!["aoe.example.com".to_string()],
             allowed_origin: vec!["https://aoe.example.com:8443".to_string()],
+            birth: None,
             additional_fields: serde_json::Map::new(),
         }
     }
@@ -3760,6 +3718,7 @@ mod tests {
         let publish = |child: &mut ChildGuard, instance: &str| {
             let mut launch = sample_launch();
             launch.pid = child.0.id();
+            launch.birth = crate::process::process_birth_identity(launch.pid).unwrap();
             launch.instance_id = Some(instance.to_owned());
             write_serve_launch(&launch).unwrap();
             std::fs::write(
@@ -3878,6 +3837,7 @@ mod tests {
             );
             let mut launch = sample_launch();
             launch.pid = child.0.id();
+            launch.birth = crate::process::process_birth_identity(launch.pid).unwrap();
             launch.instance_id = Some("lease-owner".to_owned());
             launch.remote = remote;
             launch.tunnel_name = None;
@@ -3958,6 +3918,7 @@ mod tests {
             .unwrap();
         let mut launch = sample_launch();
         launch.pid = child.id();
+        launch.birth = crate::process::process_birth_identity(launch.pid).unwrap();
         launch.instance_id = Some("lease-owner".to_owned());
         launch.remote = true;
         launch.tunnel_name = None;
@@ -4690,6 +4651,7 @@ mod tests {
             funnel_port: None,
             allowed_host: Vec::new(),
             allowed_origin: Vec::new(),
+            birth: None,
             additional_fields: serde_json::Map::new(),
         };
         let mut record = serde_json::to_value(launch).unwrap();
