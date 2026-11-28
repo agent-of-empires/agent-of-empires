@@ -4,6 +4,23 @@
 use super::*;
 
 impl HomeView {
+    /// Drop the mounted structured preview, keeping its composer text as the
+    /// row's draft so a refused or unsent prompt outlives the preview.
+    /// Returns whether a preview was mounted.
+    pub(in crate::tui) fn close_structured_preview(&mut self) -> bool {
+        let Some(mut view) = self.structured_preview.take() else {
+            return false;
+        };
+        let held = view.take_held_text();
+        if !held.trim().is_empty() {
+            self.pending_paste_for_structured_view
+                .entry(view.session_id().to_owned())
+                .or_default()
+                .push_str(&held);
+        }
+        true
+    }
+
     pub fn new(
         active_profile: Option<String>,
         available_tools: AvailableTools,

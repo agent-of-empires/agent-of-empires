@@ -263,6 +263,7 @@ impl PendingStructuredInput {
         (self.completed, self.draft)
     }
 
+    #[cfg(test)]
     pub(super) fn from_parts(completed: Vec<String>, draft: String) -> Self {
         Self { completed, draft }
     }

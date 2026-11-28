@@ -13,7 +13,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use super::home::update_bar::{DrawnBar, UpdateBar};
-use super::home::{bindings, HomeView, PendingStructuredInput, TerminalMode};
+use super::home::{bindings, HomeView, TerminalMode};
 use super::styles::Theme;
 use crate::containers::image_update::ImageUpdate;
 use crate::session::config::AppStateConfig;
@@ -2528,9 +2528,8 @@ impl App {
         // both as one prompt, and a blocked send would take it away, so it waits
         // in the draft the replay ends on.
         let mut draft = draft;
-        // Set when an Enter brought no submit: replaying the next segment would
-        // land on text the composer still holds, so the rest waits for the next
-        // mount. Every segment stays in `unsent` while that is set.
+        // Set when an Enter brought no submit; the rest then lands in the
+        // composer instead of being submitted.
         let mut stopped = false;
         {
             let view = self
@@ -2565,29 +2564,29 @@ impl App {
                 let accepted = view.accepted_submits();
                 view.submit_replayed_segment(&segment).await;
                 if view.accepted_submits() == accepted {
-                    // The daemon kept nothing and the view put the segment back
-                    // in its composer, either refused or held by the submit
-                    // lock. Take that copy so the segment has one owner, and
-                    // keep it here for the next mount instead of leaving a
-                    // second copy the next replay would append to.
+                    // Refused or held by the submit lock: the view put the
+                    // segment back in its composer. Take that copy so `unsent`
+                    // is its only owner.
                     view.take_unsubmitted_text();
                     stopped = true;
                     break;
                 }
                 unsent.remove(0);
             }
-            if !stopped && !draft.is_empty() {
-                view.paste_text_with_file_load(&draft).await;
+            // A stopped replay shows everything unsent, in order, in the
+            // composer.
+            let text = if stopped {
+                [unsent.join("\n"), draft]
+                    .into_iter()
+                    .filter(|part| !part.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            } else {
+                draft
+            };
+            if !text.is_empty() {
+                view.paste_text_with_file_load(&text).await;
             }
-        }
-        if stopped {
-            // Every segment keeps its own Enter for the next mount, so the
-            // buffer holds them all rather than a row switch dropping the one
-            // the composer showed.
-            self.home.pending_paste_for_structured_view.insert(
-                session_id.to_owned(),
-                PendingStructuredInput::from_parts(unsent, draft),
-            );
         }
     }
 
@@ -2710,7 +2709,7 @@ impl App {
 
     /// No `needs_redraw`: the diffed draw covers the pane, a full clear would flash.
     fn close_embedded_structured(&mut self) {
-        self.home.structured_preview = None;
+        self.home.close_structured_preview();
     }
 
     fn clear_preview_mount_pending(&mut self) {
@@ -2793,11 +2792,11 @@ impl App {
             self.structured_mount = None;
             self.structured_mount_activate = None;
             self.structured_mount_failed = None;
-            return self.home.structured_preview.take().is_some();
+            return self.home.close_structured_preview();
         }
         if removed_retained {
             self.home.clear_preview_selection();
-            self.home.structured_preview = None;
+            self.home.close_structured_preview();
         }
         // An active view stays unless a peer deleted, flipped, or archived its
         // session, or the selection moved: it would capture keys invisibly.
@@ -2827,7 +2826,7 @@ impl App {
         }
         let Some(sid) = desired else {
             self.clear_preview_mount_pending();
-            return self.home.structured_preview.take().is_some();
+            return self.home.close_structured_preview();
         };
         if self.structured_mount_failed.as_deref() == Some(sid.as_str()) {
             // The row already failed to connect: keep the "press Enter" page
@@ -2839,7 +2838,7 @@ impl App {
         // placeholder, and a stale mount is dropped.
         let Ok(endpoint) = crate::acp::client::discover() else {
             self.clear_preview_mount_pending();
-            return self.home.structured_preview.take().is_some();
+            return self.home.close_structured_preview();
         };
         self.home.structured_preview_pending = true;
         if self
@@ -2855,7 +2854,7 @@ impl App {
             Some((pending, _)) if *pending == sid => {}
             _ => {
                 self.preview_mount_pending = Some((sid, now));
-                return self.home.structured_preview.take().is_some();
+                return self.home.close_structured_preview();
             }
         }
         let settled = self
@@ -3727,6 +3726,7 @@ pub enum Action {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::home::PendingStructuredInput;
 
     /// An app whose selected row is a previewable structured session, with the
     /// row's id so a mount can name it.
@@ -3954,17 +3954,9 @@ mod tests {
             view.toast_text().is_some(),
             "the Enter submits the draft it restores instead of leaving it unsent"
         );
-        // The fake daemon refuses, so the buffer keeps the prompt on its own
-        // Enter rather than leaving a second copy in the composer.
-        assert_eq!(view.composer_text(), "");
-        assert_eq!(
-            app.home
-                .pending_paste_for_structured_view
-                .get(&id)
-                .map(PendingStructuredInput::text)
-                .as_deref(),
-            Some("quit")
-        );
+        // The fake daemon refuses, so the prompt is back in the composer.
+        assert_eq!(view.composer_text(), "quit");
+        assert!(!app.home.pending_paste_for_structured_view.contains_key(&id));
     }
 
     /// Text typed after Enter must not ride along on that submission: the Enter
@@ -3999,18 +3991,12 @@ mod tests {
             ["send this".to_string()],
             "only the text before Enter is submitted"
         );
-        // The refused prompt and the text typed after Enter both wait in this
-        // row's buffer, each with its own Enter, so the composer holds neither.
-        assert_eq!(view.composer_text(), "");
         assert_eq!(
-            app.home
-                .pending_paste_for_structured_view
-                .get(&id)
-                .map(PendingStructuredInput::text)
-                .as_deref(),
-            Some("send this\n not this"),
-            "the later text waits for the next mount of this row, whitespace intact"
+            view.composer_text(),
+            "send this\n not this",
+            "the refused prompt and the later text wait in the composer, whitespace intact"
         );
+        assert!(!app.home.pending_paste_for_structured_view.contains_key(&id));
     }
 
     /// Two Enter presses while the mount connects are two submissions, not one
@@ -4049,43 +4035,20 @@ mod tests {
         assert_eq!(view.submitted_prompts(), ["first".to_string()]);
         assert_eq!(
             view.composer_text(),
-            "",
-            "the refused prompt has one owner, and it is not the composer"
+            "first\nsecond",
+            "the refused prompt and the one behind it wait in the composer"
         );
-        assert_eq!(
-            app.home
-                .pending_paste_for_structured_view
-                .get(&id)
-                .map(PendingStructuredInput::text)
-                .as_deref(),
-            Some("first\nsecond"),
-            "each segment waits for the next mount with its own Enter"
-        );
+        assert!(!app.home.pending_paste_for_structured_view.contains_key(&id));
 
-        // Reopening the retained view starts the drain again, where the refused
-        // "first" is still buffered. It has to go out as its own prompt rather
-        // than take "second" with it.
+        // Reopening the retained view has nothing buffered to replay.
         app.open_structured_view(&id).await.unwrap();
         let view = app
             .home
             .structured_preview
             .as_ref()
             .expect("the retained view is still on screen");
-        assert_eq!(
-            view.submitted_prompts(),
-            ["first".to_string(), "first".to_string()],
-            "the restored prompt is retried alone, never joined with the next one"
-        );
-        assert_eq!(view.composer_text(), "");
-        assert_eq!(
-            app.home
-                .pending_paste_for_structured_view
-                .get(&id)
-                .map(PendingStructuredInput::text)
-                .as_deref(),
-            Some("first\nsecond"),
-            "both segments still wait, each on its own Enter"
-        );
+        assert_eq!(view.submitted_prompts(), ["first".to_string()]);
+        assert_eq!(view.composer_text(), "first\nsecond");
     }
 
     /// Esc while a mount connects gives up the hold without handing the text to
@@ -4180,14 +4143,9 @@ mod tests {
             "the segment frozen by Enter is submitted whole"
         );
         assert_eq!(
-            app.home
-                .pending_paste_for_structured_view
-                .get(&id)
-                .map(PendingStructuredInput::text)
-                .as_deref(),
-            Some("éa\n界"),
-            "the frozen segment and the multibyte draft both survive for the next mount, got {:?}",
-            view.composer_text()
+            view.composer_text(),
+            "éa\n界",
+            "the refused segment and the multibyte draft both wait in the composer"
         );
     }
 
@@ -4228,39 +4186,22 @@ mod tests {
         );
         assert_eq!(
             view.composer_text(),
-            "",
-            "the held segment is not left in the composer as a second owner"
+            "second",
+            "the held segment waits in the composer, its only owner"
         );
-        assert_eq!(
-            app.home
-                .pending_paste_for_structured_view
-                .get(&id)
-                .map(PendingStructuredInput::text)
-                .as_deref(),
-            Some("second")
-        );
+        assert!(!app.home.pending_paste_for_structured_view.contains_key(&id));
 
-        // The socket's turn-start echo clears the lock; reopening the row then
-        // replays the held segment exactly once.
+        // Reopening after the lock clears has nothing buffered, so the segment
+        // is not submitted behind the reader's back.
         app.home
             .structured_preview
             .as_mut()
             .expect("mounted")
             .end_turn_for_test();
         app.drain_pending_paste_for_structured_view(&id).await;
-
-        let view = app
-            .home
-            .structured_preview
-            .as_ref()
-            .expect("the mount is on screen");
-        assert_eq!(
-            view.submitted_prompts(),
-            ["first".to_string(), "second".to_string()],
-            "the held segment goes out once, not appended to itself"
-        );
-        assert_eq!(view.composer_text(), "");
-        assert!(!app.home.pending_paste_for_structured_view.contains_key(&id));
+        let view = app.home.structured_preview.as_ref().expect("mounted");
+        assert_eq!(view.submitted_prompts(), ["first".to_string()]);
+        assert_eq!(view.composer_text(), "second");
     }
 
     /// Text the reader typed after the last frozen segment is theirs: a replay
@@ -4294,13 +4235,14 @@ mod tests {
         );
         assert_eq!(
             app.home
-                .pending_paste_for_structured_view
-                .get(&id)
-                .map(PendingStructuredInput::text)
-                .as_deref(),
-            Some("frozen\nalso do X"),
-            "the reader's text is kept as the draft after the segment, on its own line"
+                .structured_preview
+                .as_ref()
+                .expect("mounted")
+                .composer_text(),
+            "frozen\nalso do X",
+            "the reader's text follows the segment, on its own line"
         );
+        assert!(!app.home.pending_paste_for_structured_view.contains_key(&id));
     }
 
     /// The held text is parked as the reader typed it: trimming would drop
@@ -4377,8 +4319,8 @@ mod tests {
         );
     }
 
-    /// A refused segment belongs to its row's buffer, so leaving the row takes
-    /// the preview away without taking the text with it.
+    /// A refused segment sits in the composer, and leaving the row keeps it as
+    /// the row's draft: returning shows it again without submitting it.
     #[tokio::test]
     #[serial_test::serial]
     async fn a_refused_segment_survives_leaving_the_row() {
@@ -4405,9 +4347,23 @@ mod tests {
             ["refused".to_string()]
         );
 
+        assert_eq!(
+            app.home
+                .structured_preview
+                .as_ref()
+                .expect("mounted")
+                .composer_text(),
+            "refused",
+            "the refused prompt waits in the composer"
+        );
+        assert!(!app
+            .home
+            .pending_paste_for_structured_view
+            .contains_key(&ids[0]));
+
         // The selection moves to the other row, which drops this preview.
         app.home.selected_session = Some(ids[1].clone());
-        app.home.structured_preview = None;
+        assert!(app.home.close_structured_preview());
         assert_eq!(
             app.home
                 .pending_paste_for_structured_view
@@ -4418,19 +4374,17 @@ mod tests {
             "the refused prompt outlives the preview it failed in"
         );
 
-        // Coming back replays it on its own Enter.
+        // Coming back shows it as a draft; nothing is submitted again.
         app.home.selected_session = Some(ids[0].clone());
         app.home.structured_preview = Some(EmbeddedView::for_test(&ids[0]));
         app.drain_pending_paste_for_structured_view(&ids[0]).await;
-        assert_eq!(
-            app.home
-                .structured_preview
-                .as_ref()
-                .expect("mounted")
-                .submitted_prompts(),
-            ["refused".to_string()],
-            "the retry is one submit of the whole segment"
-        );
+        let view = app.home.structured_preview.as_ref().expect("mounted");
+        assert!(view.submitted_prompts().is_empty());
+        assert_eq!(view.composer_text(), "refused");
+        assert!(!app
+            .home
+            .pending_paste_for_structured_view
+            .contains_key(&ids[0]));
     }
 
     /// Text edited after a refusal is the reader's draft, not the refused
@@ -4516,6 +4470,41 @@ mod tests {
                 "{suffix:?}: the edit is a draft, so reopening submits nothing more"
             );
             assert_eq!(view.composer_text(), expected, "{suffix:?}");
+        }
+    }
+
+    /// A stopped replay leaves every unsent segment and the draft in the
+    /// composer, in order, whitespace intact, with nothing past the stop sent.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_stopped_replay_shows_everything_unsent_in_the_composer() {
+        use crate::tui::structured_view::embedded::EmbeddedView;
+        // Refused by the daemon, then held by the submit lock after an accept.
+        for (accepted, sent) in [(0, Vec::<String>::new()), (1, vec!["first".to_string()])] {
+            let (mut app, _guard, id) = app_on_a_structured_row();
+            let mut view = EmbeddedView::for_test(&id);
+            view.accept_submits_for_test(accepted);
+            app.home.structured_preview = Some(view);
+            let mut segments = vec!["blocked".to_string(), "later".to_string()];
+            if accepted == 1 {
+                segments.insert(0, "first".to_string());
+            }
+            app.home.pending_paste_for_structured_view.insert(
+                id.clone(),
+                PendingStructuredInput::from_parts(segments, "  draft \n".into()),
+            );
+
+            app.drain_pending_paste_for_structured_view(&id).await;
+
+            let view = app.home.structured_preview.as_ref().expect("mounted");
+            assert_eq!(view.submitted_prompts().len(), sent.len() + 1 - accepted);
+            assert_eq!(&view.submitted_prompts()[..sent.len()], &sent[..]);
+            assert_eq!(
+                view.composer_text(),
+                "blocked\nlater\n  draft \n",
+                "accepted={accepted}"
+            );
+            assert!(!app.home.pending_paste_for_structured_view.contains_key(&id));
         }
     }
 
