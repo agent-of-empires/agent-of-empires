@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 import type { ElicitationResolution, UrlElicitation } from "../../lib/acpTypes";
 import { setServerDown } from "../../lib/connectionState";
@@ -81,5 +81,40 @@ describe("UrlElicitationCard", () => {
     await screen.findByText("Could not reach the server. Try again.");
     fireEvent.click(button("Open link"));
     await waitFor(() => expect(onResolve).toHaveBeenCalledTimes(2));
+  });
+
+  describe("focus after a failed submit", () => {
+    function failingSubmit() {
+      let reject!: (e: Error) => void;
+      const onResolve = vi
+        .fn<(r: ElicitationResolution) => Promise<void>>()
+        .mockReturnValue(new Promise<void>((_, r) => (reject = r)));
+      renderCard(URL_, onResolve);
+      return reject;
+    }
+
+    it("returns to the button that was pressed", async () => {
+      const reject = failingSubmit();
+      const cancel = button("Cancel");
+      cancel.focus();
+      fireEvent.click(cancel);
+      // A disabled button drops focus to the body.
+      cancel.blur();
+      await act(async () => reject(new Error("down")));
+      await screen.findByText("Could not reach the server. Try again.");
+      expect(document.activeElement).toBe(cancel);
+    });
+
+    it("leaves focus alone once the user moved it elsewhere", async () => {
+      const reject = failingSubmit();
+      const outside = document.body.appendChild(document.createElement("input"));
+      const decline = button("Decline");
+      fireEvent.click(decline);
+      outside.focus();
+      await act(async () => reject(new Error("down")));
+      await screen.findByText("Could not reach the server. Try again.");
+      expect(document.activeElement).toBe(outside);
+      outside.remove();
+    });
   });
 });

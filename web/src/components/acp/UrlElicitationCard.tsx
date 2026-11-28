@@ -1,7 +1,7 @@
 // Inline card for a pending ACP URL-mode elicitation. "Open link" opens the URL
 // and accepts (consent, not completion); it never opens by itself.
 
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { ExternalLink } from "lucide-react";
 import type { ElicitationResolution, UrlElicitation } from "../../lib/acpTypes";
 import { OFFLINE_TITLE, useServerDown } from "../../lib/connectionState";
@@ -34,9 +34,19 @@ export function UrlElicitationCard({ elicitation, onResolve }: Props) {
   const offline = useServerDown();
   const [phase, setPhase] = useState<"pending" | "submitting" | "rolled-back">("pending");
   const url = useMemo(() => parseWebUrl(elicitation.url), [elicitation.url]);
+  const cardRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLElement | null>(null);
+
+  // A failed submit re-enables the buttons; put focus back unless the user moved it elsewhere.
+  useEffect(() => {
+    if (phase !== "rolled-back") return;
+    const active = document.activeElement;
+    if (active === document.body || cardRef.current?.contains(active)) triggerRef.current?.focus();
+  }, [phase]);
 
   const run = useCallback(
-    async (resolution: ElicitationResolution) => {
+    async (resolution: ElicitationResolution, trigger: HTMLElement) => {
+      triggerRef.current = trigger;
       setPhase("submitting");
       try {
         await onResolve(resolution);
@@ -47,17 +57,21 @@ export function UrlElicitationCard({ elicitation, onResolve }: Props) {
     [onResolve],
   );
 
-  const open = useCallback(() => {
-    if (!url) return;
-    // Synchronous from the click so popup blockers allow it.
-    window.open(url.href, "_blank", "noopener,noreferrer");
-    void run({ action: "accept", answers: {} });
-  }, [url, run]);
+  const open = useCallback(
+    (e: MouseEvent<HTMLButtonElement>) => {
+      if (!url) return;
+      // Synchronous from the click so popup blockers allow it.
+      window.open(url.href, "_blank", "noopener,noreferrer");
+      void run({ action: "accept", answers: {} }, e.currentTarget);
+    },
+    [url, run],
+  );
 
   const disabled = offline || phase === "submitting";
 
   return (
     <div
+      ref={cardRef}
       className={`${PROMPT_CARD} border-surface-700/50 bg-surface-850`}
       role="alertdialog"
       aria-label="Link requested by the agent"
@@ -99,7 +113,7 @@ export function UrlElicitationCard({ elicitation, onResolve }: Props) {
           type="button"
           className={`${PROMPT_SECONDARY} disabled:opacity-60`}
           disabled={disabled}
-          onClick={() => void run({ action: "decline" })}
+          onClick={(e) => void run({ action: "decline" }, e.currentTarget)}
           title="Do not open the link; the agent continues without it"
         >
           Decline
@@ -108,7 +122,7 @@ export function UrlElicitationCard({ elicitation, onResolve }: Props) {
           type="button"
           className={`${PROMPT_REFUSE} disabled:opacity-60`}
           disabled={disabled}
-          onClick={() => void run({ action: "cancel" })}
+          onClick={(e) => void run({ action: "cancel" }, e.currentTarget)}
           title="Cancel the agent's tool call"
         >
           Cancel
