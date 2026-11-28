@@ -67,7 +67,8 @@ pub(super) fn compare_group_paths(order: &[String], a: &str, b: &str) -> std::cm
         }
         return rank(&left[..=i].join("/"))
             .cmp(&rank(&right[..=i].join("/")))
-            .then_with(|| left[i].to_lowercase().cmp(&right[i].to_lowercase()));
+            .then_with(|| left[i].to_lowercase().cmp(&right[i].to_lowercase()))
+            .then_with(|| left[i].cmp(right[i]));
     }
     left.len().cmp(&right.len())
 }
@@ -596,6 +597,9 @@ mod tests {
             ("c", "a", Greater),
             ("D", "c", Greater),
             ("c/x", "d", Less),
+            // Unlisted names tie-break as the web's `groupPathComparator` does.
+            ("1", "_misc", Less),
+            ("Work", "work", Less),
         ] {
             assert_eq!(compare_group_paths(&order, a, b), expected, "{a} vs {b}");
         }

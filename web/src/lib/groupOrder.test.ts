@@ -14,6 +14,8 @@ describe("groupPathComparator", () => {
     const sorted = [...paths].sort(groupPathComparator([]));
     expect([...paths].reverse().sort(groupPathComparator([]))).toEqual(sorted);
     expect(sorted).toEqual(["A/b", "A/z", "a", "a/a"]);
+    // By lowercase code point, as the TUI's `compare_group_paths`.
+    expect(["_misc", "work", "1", "Work"].sort(groupPathComparator([]))).toEqual(["1", "_misc", "Work", "work"]);
   });
 
   it("merges profiles by name, each path where first seen", () => {
@@ -53,7 +55,8 @@ describe("groupMove", () => {
 
 describe("arrangeGroups", () => {
   it("puts each sibling set in order with one move, skipping sets already in order", () => {
-    const moves = arrangeGroups(["zeta", "zeta/b", "zeta/a", "alpha", "mid/x"], ["new"], compareNames);
+    const order = ["zeta", "zeta/b", "zeta/a", "alpha", "mid/x"];
+    const moves = arrangeGroups(order, [...order, "new"], compareNames);
     expect(moves).toEqual([
       {
         path: "alpha",
@@ -72,7 +75,14 @@ describe("arrangeGroups", () => {
         },
       },
     ]);
-    expect(arrangeGroups(["a", "b"], [], compareNames)).toEqual([]);
+    expect(arrangeGroups(["a", "b"], ["a", "b"], compareNames)).toEqual([]);
+  });
+
+  it("leaves a Group with nothing on screen in its slot", () => {
+    const shown = ["b", "a"];
+    expect(arrangeGroups(["h", "a", "b"], shown, groupPathComparator(shown))).toEqual([
+      { path: "b", move: { direction: "up", siblings: ["a", "b"], order: ["h", "b", "a"] } },
+    ]);
   });
 });
 

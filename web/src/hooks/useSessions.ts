@@ -23,12 +23,12 @@ import {
   newWriteHold,
   newWriteQueue,
   pollMayReplace,
+  sameList,
 } from "../lib/sidebarView";
 
 const POLL_INTERVAL = 3000;
 const POLL_DEADLINE_MS = 15000;
 
-const sameList = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((x, i) => x === b[i]);
 const keepIfSame = (next: string[]) => (prev: string[]) => (sameList(prev, next) ? prev : next);
 const keepIfSameOrder = (next: GroupOrder) => (prev: GroupOrder) => {
   const names = Object.keys(next);

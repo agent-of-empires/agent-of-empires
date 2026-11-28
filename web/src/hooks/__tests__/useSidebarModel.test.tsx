@@ -415,7 +415,7 @@ describe("the shared Custom order", () => {
     expect(toasts.undo).toEqual([]);
   });
 
-  it("under Name, a drag's switch to Custom waits for its order, refuses another move, and yields to a newer pick", async () => {
+  it("under Name, a drag's switch to Custom waits for its order and refuses another move or sort until it lands", async () => {
     daemon.sidebar_view = { group_by: "project", sort: "name" };
     const { result } = mount();
     await waitFor(() => expect(rows(result)).toEqual(["/r/Alpha::a1", "/r/beta::b1", "/r/beta::b2"]));
@@ -435,16 +435,20 @@ describe("the shared Custom order", () => {
     act(() => result.current.model.moveRepository("/r/beta", "/r/Alpha", false));
     expect(headers(result)).toEqual(["/r/Alpha", "/r/beta"]);
 
-    // The newer pick waits behind the switch it supersedes, so it reaches the Daemon last.
+    // A sort picked now would supersede the switch and leave the order it wrote as the Custom order.
+    toasts.info.mockClear();
     act(() => result.current.model.selectSort("name"));
-    await pollAt(result, 2);
-    expect(writes).toHaveLength(1);
+    expect(toasts.info).toHaveBeenCalledWith("The last move is still saving");
+    expect(result.current.model.sort).toBe("custom");
     await act(async () => release());
     await waitFor(() => expect(writes).toHaveLength(2));
+    expect(writes[1]).toEqual({ method: "PATCH", body: { sort: "custom", base_sort: "name" } });
     await pollAt(result, 6);
-    expect(writes.map((w) => w.method)).toEqual(["PUT", "PATCH"]);
-    expect(writes[1]!.body).toEqual({ sort: "name" });
-    expect(result.current.model.sort).toBe("name");
+    expect(result.current.model.sort).toBe("custom");
+
+    act(() => result.current.model.selectSort("name"));
+    await waitFor(() => expect(writes).toHaveLength(3));
+    expect(writes[2]!.body).toEqual({ sort: "name" });
   });
 
   it("under Name, a drag's switch to Custom keeps a sort another Client picked while its order saved", async () => {

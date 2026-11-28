@@ -52,6 +52,9 @@ export function pollMayReplace(hold: WriteHold, cursor: RuntimeCursor): boolean 
 
 /** Runs writes of one Daemon value one after another in call order, so an older write never lands after a newer
  *  one. Each write keeps its own deadline, which starts when it is sent. */
+export const sameList = (a: readonly string[], b: readonly string[]) =>
+  a.length === b.length && a.every((x, i) => x === b[i]);
+
 export function newWriteQueue() {
   let tail: Promise<unknown> = Promise.resolve();
   return <T>(write: () => Promise<T>): Promise<T> => {

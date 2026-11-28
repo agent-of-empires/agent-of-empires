@@ -19,7 +19,7 @@ import { usePluginUiEntries } from "../../lib/pluginUiContext";
 import { reportInfo, toastBus } from "../../lib/toastBus";
 import { keepUnshown, moveId, orderStartingWith } from "../../lib/sidebarReorder";
 import { workspaceComparator, type PluginSortContext } from "../../lib/sidebarSort";
-import { GROUP_BY_FEATURE, SORT_FEATURE, type SidebarGroupBy, type SidebarSort } from "../../lib/sidebarView";
+import { GROUP_BY_FEATURE, SORT_FEATURE, sameList, type SidebarGroupBy, type SidebarSort } from "../../lib/sidebarView";
 import type { PathOrder } from "../../lib/sidebarGroups";
 import type { ProjectInfo, Workspace } from "../../lib/types";
 import type { SharedRead } from "../useSessions";
@@ -82,8 +82,6 @@ interface UndoOffer {
   /** What the change left, from its receipt on, and which of those values a read has shown since. */
   watch?: { receipt: RuntimeCursor; left: Shared; seen: Set<keyof Shared> };
 }
-
-const sameList = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((x, i) => x === b[i]);
 
 /** Whether the paths `now` and `wrote` share stand among their siblings in the same order in both. */
 function sameSiblingOrder(now: readonly string[], wrote: readonly string[]): boolean {
@@ -304,13 +302,15 @@ export function useSidebarModel({
   );
   const selectSort = useCallback(
     (next: SidebarSort) => {
+      // A pick during a drag's switch to Custom would supersede it and leave the order that drag wrote.
+      if (next !== sort && refuseWhileSaving()) return;
       reportFeatureUse(SORT_FEATURE[next]);
       setPluginSortRef(null);
       if (next === sort) return;
       dropUndo();
       void changeSidebarView({ sort: next });
     },
-    [sort, dropUndo, changeSidebarView],
+    [sort, refuseWhileSaving, dropUndo, changeSidebarView],
   );
   const selectPluginSort = useCallback((ref: PluginSortRef) => {
     reportFeatureUse("sort_plugin");

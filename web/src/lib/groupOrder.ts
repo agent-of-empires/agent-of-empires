@@ -2,7 +2,6 @@
 // Group's siblings as listed and then moves it one slot.
 
 import { moveId } from "./sidebarReorder";
-import { compareNames } from "./sidebarSort";
 
 export type GroupOrder = Record<string, string[]>;
 
@@ -15,6 +14,13 @@ export const parentPath = (path: string) => {
 export function mergeGroupOrder(byProfile: GroupOrder): string[] {
   const names = Object.keys(byProfile).sort();
   return [...new Set(names.flatMap((name) => byProfile[name] ?? []))];
+}
+
+/** Names by lowercase code points, then as written since paths are case-sensitive: the TUI's `compare_group_paths`. */
+function compareSegments(a: string, b: string): number {
+  const [l, r] = [a.toLowerCase(), b.toLowerCase()];
+  if (l !== r) return l < r ? -1 : 1;
+  return a === b ? 0 : a < b ? -1 : 1;
 }
 
 /**
@@ -31,8 +37,7 @@ export function groupPathComparator(order: readonly string[]): (a: string, b: st
       const l = rank.get(left.slice(0, i + 1).join("/")) ?? Infinity;
       const r = rank.get(right.slice(0, i + 1).join("/")) ?? Infinity;
       if (l !== r) return l - r;
-      // Paths are case-sensitive, so names equal but for case still need an order.
-      return compareNames(left[i]!, right[i]!) || (left[i]! < right[i]! ? -1 : 1);
+      return compareSegments(left[i]!, right[i]!);
     }
     return left.length - right.length;
   };
@@ -49,7 +54,7 @@ export interface GroupMove {
 /** `order` followed by the paths of `shown` it lacks, by name, where the sidebar shows them. */
 function withShown(order: readonly string[], shown: readonly string[]): string[] {
   const listed = new Set(order);
-  return [...order, ...[...new Set(shown)].filter((p) => !listed.has(p)).sort(compareNames)];
+  return [...order, ...[...new Set(shown)].filter((p) => !listed.has(p)).sort(compareSegments)];
 }
 
 /** `full` with the children of `parent` in `within`, or all of them, replaced slot for slot by `siblings`. */
@@ -103,8 +108,8 @@ export function groupMove(
 }
 
 /**
- * The moves, one per sibling set, that put every Group of `order` and `shown` among its siblings in `compare`
- * order. Each move's `order` includes the moves before it.
+ * The moves, one per sibling set, that put the Groups of `shown` among their shown siblings in `compare` order.
+ * Siblings not shown keep their slots, as in `groupMove`. Each move's `order` includes the moves before it.
  */
 export function arrangeGroups(
   order: readonly string[],
@@ -112,12 +117,13 @@ export function arrangeGroups(
   compare: (a: string, b: string) => number,
 ): { path: string; move: GroupMove }[] {
   let full = withShown(order, shown);
+  const visible = new Set(shown);
   const moves = [];
   for (const parent of new Set(full.map(parentPath))) {
-    const siblings = full.filter((p) => parentPath(p) === parent);
+    const siblings = full.filter((p) => parentPath(p) === parent && visible.has(p));
     const sorted = [...siblings].sort(compare);
     if (sorted.every((p, i) => p === siblings[i])) continue;
-    full = placeSiblings(full, parent, sorted);
+    full = placeSiblings(full, parent, sorted, visible);
     moves.push({
       path: sorted[0]!,
       move: { direction: "up" as const, siblings: moveInto(sorted, sorted[0]!, "up"), order: full },
@@ -136,9 +142,9 @@ export function restoreGroups(current: readonly string[], previous: readonly str
     let next = 0;
     return current.map((p) => (owned.has(p) ? arranged[next++]! : p));
   };
-  return arrangeGroups(
-    current.filter((p) => owned.has(p)),
-    [],
-    groupPathComparator(previous),
-  ).map(({ path, move }) => ({ path, move: { ...move, order: fill(move.order) } }));
+  const arranged = current.filter((p) => owned.has(p));
+  return arrangeGroups(arranged, arranged, groupPathComparator(previous)).map(({ path, move }) => ({
+    path,
+    move: { ...move, order: fill(move.order) },
+  }));
 }
