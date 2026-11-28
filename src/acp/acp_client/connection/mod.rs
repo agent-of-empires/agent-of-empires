@@ -41,6 +41,7 @@ use super::errors::{acp_internal_error, AcpError};
 use super::fs_handlers::{handle_read_text_file, handle_write_text_file};
 use super::pending::PendingResponders;
 use super::permission_handlers::{handle_elicitation_request, handle_permission_request};
+use super::pre_assignment::{CarriedPrompts, PreAssignment};
 use super::rate_limit::{
     captured_rate_limit_reset, classify_rate_limit_error, classify_rate_limit_from_message,
 };
@@ -91,6 +92,8 @@ pub(super) struct ConnectionParams {
     pub(super) runner: Option<RunnerLink>,
     pub(super) cancellation: tokio_util::sync::CancellationToken,
     pub(super) shutdown: tokio_util::sync::CancellationToken,
+    pub(super) pre_assignment: Arc<PreAssignment>,
+    pub(super) carried_prompts: CarriedPrompts,
 }
 
 /// Handlers compute an answer without knowing whether the request arrived over
@@ -162,6 +165,8 @@ pub(super) async fn run_connection_task<W, R>(
         runner,
         cancellation,
         shutdown,
+        pre_assignment,
+        carried_prompts,
     } = params;
     let label = resources.label.clone();
     let (lifecycle_tx, lifecycle_rx) = mpsc::channel(128);
@@ -187,7 +192,7 @@ pub(super) async fn run_connection_task<W, R>(
     if control.is_some() && matches!(&mode, ConnectMode::Resume { .. }) {
         ingress.begin();
     }
-    let shared = Arc::new(Shared::new(
+    let mut shared = Shared::new(
         event_tx.clone(),
         label.clone(),
         profile,
@@ -197,7 +202,9 @@ pub(super) async fn run_connection_task<W, R>(
         resources.sandbox.as_ref(),
         ingress.clone(),
         claude_home,
-    ));
+    );
+    shared.pre_assignment = pre_assignment;
+    let shared = Arc::new(shared);
     let ready_tx = Arc::new(Mutex::new(Some(ready_tx)));
 
     let builder = Client
@@ -433,6 +440,7 @@ pub(super) async fn run_connection_task<W, R>(
         agent_cwd: resources.agent_cwd(),
         cmd_rx,
         lifecycle_rx,
+        carried_prompts,
     };
     let result = builder
         .connect_with(

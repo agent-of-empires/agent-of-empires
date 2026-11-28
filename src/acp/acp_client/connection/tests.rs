@@ -114,6 +114,8 @@ async fn cancel_under_flood() {
         winner: Some(winner_tx),
     });
     let params = ConnectionParams {
+        pre_assignment: Default::default(),
+        carried_prompts: Default::default(),
         claude_home: None,
         shutdown: tokio_util::sync::CancellationToken::new(),
         cancellation: tokio_util::sync::CancellationToken::new(),
@@ -251,6 +253,8 @@ async fn auth_events(mode: ConnectMode, reports: bool) -> Vec<bool> {
     let temp = tempfile::tempdir().unwrap();
     let cwd = temp.path().to_path_buf();
     let params = ConnectionParams {
+        pre_assignment: Default::default(),
+        carried_prompts: Default::default(),
         claude_home: None,
         shutdown: tokio_util::sync::CancellationToken::new(),
         cancellation: tokio_util::sync::CancellationToken::new(),
@@ -415,6 +419,8 @@ async fn spawn_fake_connection_inner(
     let (response_tx, responses) = mpsc::unbounded_channel();
     let shutdown = tokio_util::sync::CancellationToken::new();
     let params = ConnectionParams {
+        pre_assignment: Default::default(),
+        carried_prompts: Default::default(),
         claude_home: None,
         event_tx,
         cmd_rx,
@@ -1019,6 +1025,8 @@ async fn child_cancel_targets_the_child_and_requires_the_capability() {
     let temp = tempfile::tempdir().unwrap();
     let cwd = temp.path().to_path_buf();
     let params = ConnectionParams {
+        pre_assignment: Default::default(),
+        carried_prompts: Default::default(),
         claude_home: None,
         shutdown: tokio_util::sync::CancellationToken::new(),
         cancellation: tokio_util::sync::CancellationToken::new(),
@@ -1162,6 +1170,8 @@ async fn reset_waits_for_a_running_subagent() {
     let temp = tempfile::tempdir().unwrap();
     let cwd = temp.path().to_path_buf();
     let params = ConnectionParams {
+        pre_assignment: Default::default(),
+        carried_prompts: Default::default(),
         claude_home: None,
         shutdown: tokio_util::sync::CancellationToken::new(),
         cancellation: tokio_util::sync::CancellationToken::new(),
@@ -1648,4 +1658,108 @@ async fn an_idle_tick_finishes_a_lapsed_background_task() {
     assert_eq!(order, ["started", "finished"]);
     fake.agent.abort();
     fake.connection.abort();
+}
+
+/// #5270: a prompt a restart took must not run on the old worker, even when
+/// its session establishes after the take.
+#[tokio::test]
+async fn a_handed_off_prompt_is_skipped_when_the_old_session_establishes_later() {
+    let (daemon_write, agent_read) = tokio::io::duplex(64 * 1024);
+    let (agent_write, daemon_read) = tokio::io::duplex(64 * 1024);
+    let agent_write: SharedWrite = Arc::new(Mutex::new(agent_write));
+    let (event_tx, mut event_rx) = mpsc::channel(64);
+    let (cmd_tx, cmd_rx) = mpsc::channel::<ClientCmd>(16);
+    let (ready_tx, ready_rx) = oneshot::channel::<Result<(), AcpError>>();
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path().to_path_buf();
+    let pre_assignment = Arc::new(PreAssignment::new(false));
+    let params = ConnectionParams {
+        pre_assignment: pre_assignment.clone(),
+        carried_prompts: Default::default(),
+        claude_home: None,
+        shutdown: tokio_util::sync::CancellationToken::new(),
+        cancellation: tokio_util::sync::CancellationToken::new(),
+        event_tx,
+        cmd_rx,
+        child: None,
+        pending_responders: Arc::new(Mutex::new(HashMap::new())),
+        resources: SessionResources {
+            fs_policy: Arc::new(FsPolicy::new(vec![cwd.clone()])),
+            terminals: TerminalManager::new(),
+            cwd,
+            label: "s-handoff".to_string(),
+            sandbox: None,
+        },
+        mode: ConnectMode::Fresh {
+            stored_acp_session_id: None,
+            seed_history_replay: false,
+            prior_conversation: false,
+            fork_from: None,
+        },
+        ready_tx,
+        profile: &crate::acp::agent_profiles::GEMINI,
+        expected_agent: ExpectedAgent::Gemini,
+        proxy: None,
+        source_profile: None,
+        default_effort: None,
+        default_model_config: Default::default(),
+        default_mode: None,
+        default_model: None,
+        mcp_servers: Vec::new(),
+        runner: None,
+    };
+    let transport = ByteStreams::new(daemon_write.compat_write(), daemon_read.compat());
+    let connection = tokio::spawn(run_connection_task(transport, params));
+    // `session/new` is answered only once the test releases it.
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let (prompt_tx, mut prompt_rx) = mpsc::unbounded_channel::<String>();
+    let agent = tokio::spawn(async move {
+        let mut release_rx = Some(release_rx);
+        let mut lines = BufReader::new(agent_read).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let msg: serde_json::Value = serde_json::from_str(&line).unwrap();
+            let id = &msg["id"];
+            let reply = match msg["method"].as_str() {
+                Some("initialize") => format!(
+                    r#"{{"jsonrpc":"2.0","id":{id},"result":{{"protocolVersion":1,"agentCapabilities":{{}}}}}}"#
+                ),
+                Some("session/new") => {
+                    if let Some(release) = release_rx.take() {
+                        let _ = release.await;
+                    }
+                    format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"sessionId":"s-handoff"}}}}"#)
+                }
+                Some("session/prompt") => {
+                    let text = msg["params"]["prompt"][0]["text"]
+                        .as_str()
+                        .unwrap_or_default();
+                    let _ = prompt_tx.send(text.to_string());
+                    format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"stopReason":"end_turn"}}}}"#)
+                }
+                _ => continue,
+            };
+            write_line(&agent_write, &reply).await;
+        }
+    });
+    ready_rx.await.unwrap().expect("handshake ok");
+
+    let text = |text: &str| PromptInput::from(vec![ContentBlock::Text(TextContent::new(text))]);
+    let handed_off = pre_assignment.register(text("handed off"));
+    cmd_tx.send(ClientCmd::Prompt(handed_off)).await.unwrap();
+    assert_eq!(pre_assignment.take_for_handoff().len(), 1);
+    release_tx.send(()).unwrap();
+    cmd_tx
+        .send(ClientCmd::Prompt(text("sentinel")))
+        .await
+        .unwrap();
+
+    // The handed-off prompt queued first, so an unskipped one would arrive first.
+    let first = tokio::time::timeout(Duration::from_secs(10), prompt_rx.recv())
+        .await
+        .expect("the old worker runs its next prompt");
+    assert_eq!(first.as_deref(), Some("sentinel"));
+    while event_rx.try_recv().is_ok() {}
+    agent.abort();
+    connection.abort();
+    let _ = tokio::join!(agent, connection);
 }
