@@ -353,6 +353,8 @@ jobs:
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || !startsWith(github.head_ref, 'release-plz-')) && (needs.macos-gate.result != 'success' || needs.macos-gate.outputs.run == 'true') && (github.event_name == 'push' || needs.cargo-linux.result == 'success' || needs.cargo-linux.result == 'skipped') }}
     # Fork and Dependabot PRs run untrusted build code, so they stay off the
     # self-hosted Mac minis. The author check covers re-runs by someone else.
+    # merge_group and main runs are trusted: queue entry needs a code-owner
+    # approval after the last push, and main runs the same code after merge.
     # Killswitch: repo variable AOE_MINI_DISABLED=true sends every run to macos-latest.
     runs-on: ${{ ((github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || github.actor == 'dependabot[bot]' || github.event.pull_request.user.login == 'dependabot[bot]')) || vars.AOE_MINI_DISABLED == 'true') && 'macos-latest' || fromJSON('["self-hosted","macOS","ARM64","aoe-mini"]') }}
     permissions:
