@@ -1,6 +1,11 @@
 //! Native runtime identity, immutable snapshots, and stream delivery.
 
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    future::Future,
+    sync::{atomic::Ordering, Arc},
+    time::{Duration, Instant},
+};
 
 use axum::{
     extract::{
@@ -41,8 +46,42 @@ pub(crate) struct NativeRuntime {
     terminal_wake: Notify,
     /// Completed `project_sessions` runs, for tests and benches.
     projection_runs: std::sync::atomic::AtomicU64,
+    /// Bumped by writers of projection inputs that do not wake the publisher.
+    projection_generation: std::sync::atomic::AtomicU64,
+    /// Inputs the last projection started from, and when.
+    projected: std::sync::Mutex<Option<(ProjectionInputs, Instant)>>,
     hooks: crate::status_hooks::StatusHooks,
     pub(crate) work: Arc<RuntimeWork>,
+}
+
+/// A timer tick re-projects at least this often even when no input changed.
+const PROJECTION_SAFETY_NET: Duration = Duration::from_secs(30);
+
+/// What `project_sessions` reads that changes without waking the publisher.
+/// The rest (disk config, wall-clock expiry) is covered by [`PROJECTION_SAFETY_NET`].
+#[derive(Clone, PartialEq)]
+struct ProjectionInputs {
+    generation: u64,
+    mutation_epoch: u64,
+    events: u64,
+    workers: HashMap<
+        String,
+        (
+            crate::daemon::AcpWorkerState,
+            Option<crate::daemon::AcpWorkerStart>,
+        ),
+    >,
+}
+
+/// Whether a timer tick must project. Wake-driven ticks always do.
+fn should_project_on_tick(
+    last: Option<&(ProjectionInputs, Instant)>,
+    current: &ProjectionInputs,
+    now: Instant,
+) -> bool {
+    last.is_none_or(|(inputs, at)| {
+        inputs != current || now.saturating_duration_since(*at) >= PROJECTION_SAFETY_NET
+    })
 }
 
 pub(crate) struct PublishedSnapshot {
@@ -219,6 +258,8 @@ impl NativeRuntime {
             wake: Notify::new(),
             terminal_wake: Notify::new(),
             projection_runs: std::sync::atomic::AtomicU64::new(0),
+            projection_generation: std::sync::atomic::AtomicU64::new(0),
+            projected: std::sync::Mutex::new(None),
             hooks: Default::default(),
             work,
         }
@@ -284,15 +325,13 @@ impl NativeRuntime {
     ) -> anyhow::Result<Arc<PublishedSnapshot>> {
         let _lane = self.publish_lane.lock().await;
         let _publication = state.publication.read().await;
-        let mutation_epoch = state
-            .mutation_epoch
-            .load(std::sync::atomic::Ordering::SeqCst);
+        let inputs = self.projection_inputs(state).await;
+        let mutation_epoch = inputs.mutation_epoch;
         let health = state.canonical_health.read().await.clone();
         let project_started = std::time::Instant::now();
         let mut sessions = super::api::sessions::project_sessions(state).await;
         let project_ms = project_started.elapsed().as_secs_f64() * 1000.0;
-        self.projection_runs
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.projection_runs.fetch_add(1, Ordering::Relaxed);
         let metadata = state.canonical_metadata.read().await;
         let workspace_ordering =
             super::api::sessions::compute_merged_ordering(&sessions, &metadata.workspace_ordering);
@@ -343,6 +382,7 @@ impl NativeRuntime {
                 tracing::debug!(target: "server.runtime", project_ms, changed = false, "projected");
                 self.hooks
                     .reconcile(&contents.sessions, &metadata.status_hooks);
+                self.record_projected(inputs);
                 return Ok(previous.clone());
             }
         }
@@ -367,6 +407,7 @@ impl NativeRuntime {
             mutation_epoch,
         });
         self.snapshots.send_replace(Some(published.clone()));
+        self.record_projected(inputs);
         self.hooks
             .reconcile(&published.value.contents.sessions, &metadata.status_hooks);
         let mut hooks = Vec::new();
@@ -426,6 +467,37 @@ impl NativeRuntime {
             self.work.spawn("status.hook", hook);
         }
         Ok(published)
+    }
+
+    /// Read before projecting, so a change during the projection is seen by the next tick.
+    async fn projection_inputs(&self, state: &AppState) -> ProjectionInputs {
+        ProjectionInputs {
+            generation: self.projection_generation.load(Ordering::SeqCst),
+            mutation_epoch: state.mutation_epoch.load(Ordering::SeqCst),
+            events: state.acp_event_store.revision(),
+            workers: state.acp_supervisor.worker_states_snapshot().await,
+        }
+    }
+
+    fn record_projected(&self, inputs: ProjectionInputs) {
+        *self
+            .projected
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((inputs, Instant::now()));
+    }
+
+    /// Mark a projection input changed by a writer that does not request a publish.
+    pub(crate) fn bump_projection(&self) {
+        self.projection_generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    async fn timer_tick_projects(&self, state: &AppState, now: Instant) -> bool {
+        let current = self.projection_inputs(state).await;
+        let last = self
+            .projected
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        should_project_on_tick(last.as_ref(), &current, now)
     }
 
     pub(crate) async fn snapshot(
@@ -831,10 +903,18 @@ pub(crate) async fn publish_loop(state: Arc<AppState>) {
         } else {
             Duration::from_secs(2)
         };
-        tokio::select! {
+        let woken = tokio::select! {
             _ = state.shutdown.cancelled() => break,
-            _ = tokio::time::sleep(period) => {},
-            _ = state.runtime.wake.notified() => {},
+            _ = tokio::time::sleep(period) => false,
+            _ = state.runtime.wake.notified() => true,
+        };
+        if !woken
+            && !state
+                .runtime
+                .timer_tick_projects(&state, Instant::now())
+                .await
+        {
+            continue;
         }
         if let Err(error) = state.runtime.publish(&state).await {
             tracing::error!(target: "server.runtime", %error, "runtime publication failed");
@@ -845,7 +925,6 @@ pub(crate) async fn publish_loop(state: Arc<AppState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::Ordering;
 
     #[tokio::test]
     #[serial_test::serial]
@@ -1704,6 +1783,99 @@ mod tests {
         let _ = server.await;
     }
 
+    #[test]
+    fn timer_ticks_project_only_on_changed_inputs_or_after_the_safety_net() {
+        let base = Instant::now();
+        let inputs = ProjectionInputs {
+            generation: 1,
+            mutation_epoch: 1,
+            events: 1,
+            workers: HashMap::new(),
+        };
+        let last = Some((inputs.clone(), base));
+        let at = |secs| base + Duration::from_secs(secs);
+        let changed = |change: fn(&mut ProjectionInputs)| {
+            let mut changed = inputs.clone();
+            change(&mut changed);
+            changed
+        };
+        let cases = [
+            ("never projected", None, &inputs, at(0), true),
+            ("nothing changed", last.as_ref(), &inputs, at(29), false),
+            ("safety net", last.as_ref(), &inputs, at(30), true),
+            (
+                "generation bumped",
+                last.as_ref(),
+                &changed(|i| i.generation += 1),
+                at(1),
+                true,
+            ),
+            (
+                "mutation epoch moved",
+                last.as_ref(),
+                &changed(|i| i.mutation_epoch += 1),
+                at(1),
+                true,
+            ),
+            (
+                "event appended",
+                last.as_ref(),
+                &changed(|i| i.events += 1),
+                at(1),
+                true,
+            ),
+            (
+                "worker state changed",
+                last.as_ref(),
+                &changed(|i| {
+                    i.workers
+                        .insert("s".into(), (crate::daemon::AcpWorkerState::Running, None));
+                }),
+                at(1),
+                true,
+            ),
+        ];
+        for (name, last, current, now, want) in cases {
+            assert_eq!(should_project_on_tick(last, current, now), want, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn event_log_and_bump_changes_make_the_next_timer_tick_project() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
+        let mut row = crate::session::Instance::new("planned", "/repo");
+        row.source_profile = "test".into();
+        row.view = crate::session::View::Structured;
+        let id = row.id.clone();
+        let state = crate::server::test_support::build_test_app_state(vec![row]);
+        let runtime = &state.runtime;
+        let runs = || runtime.projection_runs.load(Ordering::Relaxed);
+        let first = runtime.publish(&state).await.unwrap();
+        assert!(first.value.contents.sessions[0].plan_summary.is_none());
+        assert!(!runtime.timer_tick_projects(&state, Instant::now()).await);
+
+        let plan = crate::acp::state::Plan {
+            plan_id: "p".into(),
+            version: 1,
+            steps: Vec::new(),
+        };
+        state
+            .acp_event_store
+            .record(&id, 1, &crate::acp::state::Event::PlanUpdated { plan })
+            .unwrap();
+        assert!(runtime.timer_tick_projects(&state, Instant::now()).await);
+        let before = runs();
+        let second = runtime.publish(&state).await.unwrap();
+        assert_eq!(runs(), before + 1);
+        assert!(second.value.contents.sessions[0].plan_summary.is_some());
+        assert!(!runtime.timer_tick_projects(&state, Instant::now()).await);
+
+        runtime.bump_projection();
+        assert!(runtime.timer_tick_projects(&state, Instant::now()).await);
+    }
+
     /// Idle-daemon cost of the publish timer: 3 simulated minutes of 500ms ticks over 300
     /// sessions (200 terminal, 100 of them archived, and 100 structured).
     /// `cargo test --profile dev-release --lib bench_runtime_idle_publish -- --ignored --nocapture`
@@ -1742,9 +1914,15 @@ mod tests {
         for (name, wake_every) in [("timer only", None), ("timer + 2s status wake", Some(4))] {
             let runs_before = state.runtime.projection_runs.load(Ordering::Relaxed);
             let started = std::time::Instant::now();
+            let mut now = started;
             for tick in 1..=TICKS {
-                let _is_wake = wake_every.is_some_and(|every| tick % every == 0);
-                state.runtime.publish(&state).await.unwrap();
+                now += Duration::from_millis(500);
+                let is_wake = wake_every.is_some_and(|every| tick % every == 0);
+                if is_wake || state.runtime.timer_tick_projects(&state, now).await {
+                    state.runtime.publish(&state).await.unwrap();
+                    // Simulated time: the projection happened at `now`, not at wall time.
+                    state.runtime.projected.lock().unwrap().as_mut().unwrap().1 = now;
+                }
             }
             let total_ms = started.elapsed().as_secs_f64() * 1000.0;
             let runs = state.runtime.projection_runs.load(Ordering::Relaxed) - runs_before;

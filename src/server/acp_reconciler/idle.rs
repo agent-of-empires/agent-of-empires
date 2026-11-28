@@ -201,11 +201,13 @@ fn set_dormant(inst: &mut Instance, dormant: bool) {
 /// Returns false when the session is gone.
 async fn set_dormant_in_memory(state: &AppState, id: &str, dormant: bool) -> bool {
     let mut instances = state.instances.write().await;
-    instances
+    let found = instances
         .iter_mut()
         .find(|i| i.id == id)
         .map(|inst| set_dormant(inst, dormant))
-        .is_some()
+        .is_some();
+    state.runtime.bump_projection();
+    found
 }
 
 async fn persist_dormant(state: &AppState, profile: &str, id: &str, dormant: bool) -> bool {
