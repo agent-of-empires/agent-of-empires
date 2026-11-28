@@ -673,6 +673,20 @@ describe("applyEvent / background tasks", () => {
     const finished = applyReducedState(emptyAcpState(), run("2026-11-06T11:00:00Z", "failed"));
     expect(finished.backgroundTasks[0]).toMatchObject({ status: "failed" });
   });
+
+  it("treats two absent start times as one run only for a stale snapshot", () => {
+    const local = {
+      ...emptyAcpState(),
+      lastSeq: 5,
+      backgroundTasks: [
+        { taskId: "g", command: "cmd", status: "completed", exitCode: 0, startedAt: null, endedAt: null },
+      ],
+    } as AcpState;
+    const snapshot = reducedState({ background_tasks: [{ task_id: "g", command: "cmd", status: "running" }] });
+    expect(applyReducedState(local, snapshot, [], 5).backgroundTasks[0].status).toBe("running");
+    expect(applyReducedState(local, snapshot, [], 9).backgroundTasks[0].status).toBe("running");
+    expect(applyReducedState(local, snapshot, [], 4).backgroundTasks[0].status).toBe("completed");
+  });
 });
 
 describe("applyEvent / workflow runs", () => {
