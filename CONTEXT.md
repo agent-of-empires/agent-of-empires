@@ -199,7 +199,7 @@ A pending permission request from the Agent for one tool call, settled once.
 _Avoid_: permission request, approval card
 
 **Elicitation**:
-A form-style request from the Agent asking the user for structured input. Not an Approval.
+A request from the Agent for the user, either structured input (form mode) or to open a link (URL mode). Accepting a URL-mode Elicitation records consent to open the link, not completion of what the link does. Not an Approval.
 
 **Wakeup**:
 A scheduled re-invocation of an Agent, started by the Agent itself rather than by a user Prompt.
