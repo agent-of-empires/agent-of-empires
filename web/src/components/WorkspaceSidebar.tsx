@@ -115,7 +115,7 @@ interface Props {
   onSwitchView?: (sessionId: string, toStructured: boolean) => void;
   readOnly?: boolean;
   /** False in CityHall client mode, where the Daemon refuses grouping, sort and Custom order writes. Group moves
-   *  stay allowed. */
+   *  stay allowed under Custom. */
   canArrangeView?: boolean;
   /** False in CityHall client mode, which hides project management. */
   canManageProjects?: boolean;
@@ -283,12 +283,19 @@ export function WorkspaceSidebar(props: Props) {
   // Rows reorder within their header and headers among themselves, but not while a plugin sort or facet decides
   // which rows show. A header drag also waits for any filter, which hides headers.
   const viewLocked = !!readOnly || props.canArrangeView === false;
+  const lockReason = readOnly
+    ? "This Daemon is read-only."
+    : props.canArrangeView === false
+      ? "Managed by CityHall."
+      : null;
   const pluginDecides = pluginSortActive || facets.activeFacets.length > 0;
   const rowsDisabled = viewLocked || pluginDecides;
   const drag: DragOptions = {
     rowsDisabled,
     repoHeadersDisabled: rowsDisabled || hasFilter,
-    groupHeadersDisabled: !!readOnly || pluginDecides || hasFilter,
+    // CityHall allows Group moves but not the switch to Custom a drag under another sort makes.
+    groupHeadersDisabled:
+      !!readOnly || pluginDecides || hasFilter || (props.canArrangeView === false && props.sort !== "custom"),
     onMoveWorkspace: props.onMoveWorkspace,
     onMoveRepository: props.onMoveRepository,
     onMoveGroup: props.onMoveGroup,
@@ -359,7 +366,7 @@ export function WorkspaceSidebar(props: Props) {
               sort={props.sort}
               onGroupByChange={props.onGroupByChange}
               onSortChange={props.onSortChange}
-              viewLocked={viewLocked}
+              lockReason={lockReason}
               pluginSorts={pluginSorts}
               pluginSortRef={props.pluginSortRef}
               onPluginSortChange={props.onPluginSortChange}

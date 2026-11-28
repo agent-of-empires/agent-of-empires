@@ -86,23 +86,39 @@ describe("the sidebar view button", () => {
     expect(onGroupByChange).toHaveBeenCalledWith("group");
   });
 
-  it.each<[string, Partial<Props>]>([
-    ["read-only", { readOnly: true }],
-    ["CityHall", { canArrangeView: false }],
-  ])("leaves the shared choices to a viewer who may change them: %s", (_, over) => {
-    renderSidebar([ws("a")], over);
+  it.each<[Partial<Props>, string]>([
+    [{ readOnly: true }, "This Daemon is read-only."],
+    [{ canArrangeView: false }, "Managed by CityHall."],
+  ])("shows a viewer who cannot change the shared choices which ones apply, and why: %j", (over, reason) => {
+    const onSortChange = vi.fn();
+    renderSidebar([ws("a")], { ...over, groupBy: "project", sort: "custom", onSortChange });
     const menu = openMenu();
-    for (const item of within(menu).getAllByRole("menuitemradio"))
-      expect((item as HTMLButtonElement).disabled).toBe(true);
+    const line = screen.getByTestId("sidebar-view-lock-reason");
+    expect(line.textContent).toBe(reason);
+    const radios = within(menu).getAllByRole("menuitemradio");
+    for (const item of radios) {
+      expect(item.getAttribute("aria-disabled")).toBe("true");
+      expect(item.getAttribute("aria-describedby")).toBe(line.id);
+    }
+    // The checked choice takes focus and the arrow keys reach the rest.
+    expect(document.activeElement).toBe(radios[0]);
+    fireEvent.keyDown(document.activeElement!, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(radios[1]);
+    fireEvent.click(radios[3]!);
+    expect(onSortChange).not.toHaveBeenCalled();
   });
 });
 
 describe("arranging in CityHall", () => {
-  it("leaves rows in place but lets Group headers move", () => {
-    renderSidebar([ws("a", { group_path: "team" }), ws("b", { group_path: "team" })], { canArrangeView: false });
+  it.each<[Props["sort"], string | null]>([
+    ["custom", "true"],
+    ["name", null],
+    ["newest", null],
+  ])("leaves rows in place and lets Group headers move only under Custom: %s", (sort, draggable) => {
+    renderSidebar([ws("a", { group_path: "team" }), ws("b", { group_path: "team" })], { canArrangeView: false, sort });
     expect(document.querySelectorAll("[aria-roledescription='Press and hold to reorder']")).toHaveLength(0);
     const headers = screen.getAllByTestId("sidebar-group-header");
-    expect(headers.map((h) => h.getAttribute("data-draggable"))).toEqual(["true"]);
+    expect(headers.map((h) => h.getAttribute("data-draggable"))).toEqual([draggable]);
   });
 });
 

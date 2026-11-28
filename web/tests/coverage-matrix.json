@@ -2742,7 +2742,7 @@
         "web/src/components/sidebar/dnd.ts",
         "web/src/hooks/app/useSidebarModel.ts"
       ],
-      "notes": "One POST /api/reorder carries the Group's shown siblings in their new order, and a sibling the sidebar does not show keeps its saved slot; under Name or Newest first a header drag first commits the headers on screen and switches to Custom. Under Repository a nested header takes its profile and shown siblings from its own Repository. A drop only lands among the dragged header's own siblings, Scratch and Multi-repo headers do not drag, a CityHall client still moves Group headers, and under Groups Ungrouped renders first, as ranges count it."
+      "notes": "One POST /api/reorder carries the Group's shown siblings in their new order, and a sibling the sidebar does not show keeps its saved slot, also when a drag under Name or Newest first commits the headers on screen and switches to Custom. Under Repository a nested header takes its profile and shown siblings from its own Repository. A drop only lands among the dragged header's own siblings, Scratch and Multi-repo headers do not drag, a CityHall client still moves Group headers, and under Groups Ungrouped renders first, as ranges count it."
     },
     {
       "id": "story.sidebar-reorder-reload-persists",
@@ -2880,7 +2880,7 @@
         "web/src/components/Tooltip.tsx",
         "web/src/components/sidebar/SidebarToolbar.tsx"
       ],
-      "notes": "The View options menu holds the shared Group by (Repository, Groups) and Sort by (Custom, Newest first, Name), this browser's plugin sorts, Filter sessions with its Needs you toggle, and Plugin facets; the trigger marks the grouping and sort and shows a dot off the default (#5896). Read-only viewers and CityHall clients cannot change the shared choices, and CityHall drags only Group headers."
+      "notes": "The View options menu holds the shared Group by (Repository, Groups) and Sort by (Custom, Newest first, Name), this browser's plugin sorts, Filter sessions with its Needs you toggle, and Plugin facets; the trigger marks the grouping and sort and shows a dot off the default (#5896). Read-only viewers and CityHall clients cannot change the shared choices: the menu says why, and the choices stay focusable with the current one checked. CityHall drags only Group headers, and only under Custom."
     },
     {
       "id": "sidebar.popup-escape-keeps-selection",
