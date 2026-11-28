@@ -1431,11 +1431,8 @@ pub struct SessionResponse {
     pub favorited_at: Option<String>,
     /// True when the agent has flagged this session as urgent via the
     /// `attention-urgent` hook (read from `/tmp/aoe-hooks-<euid>/{id}/attention.json`
-    /// by `Instance::is_urgent()`). The web sidebar's Attention sort floats
-    /// urgent rows above all non-urgent ones within their triage tier,
-    /// matching the TUI's `attention_session_key` urgent-bias. `is_urgent()`
-    /// returns false for archived/snoozed sessions, so a sunk row never
-    /// claws back to the top. See #1640.
+    /// by `Instance::is_urgent()`). Clients count an urgent row as needing
+    /// you. `is_urgent()` returns false for archived/snoozed sessions. See #1640.
     #[serde(default)]
     pub urgent: bool,
     /// RFC3339 timestamp at which the session was web-pinned, or omitted
@@ -1533,11 +1530,10 @@ pub struct SessionResponse {
     #[serde(default)]
     pub cleanup_defaults: CleanupDefaults,
     pub remote_owner: Option<String>,
-    /// Host-scoped identity for `remote_owner` ("owner@host"), so the web
-    /// sidebar's org axis can bucket by this instead of the bare owner: two
-    /// owners of the same name on different hosts (GitHub "acme" vs GitLab
-    /// "acme") must never merge into one group or one bulk-archive scope.
-    /// `remote_owner` stays the display label. Populated the same way and on
+    /// Host-scoped identity for `remote_owner` ("owner@host"), so two owners
+    /// of the same name on different hosts (GitHub "acme" vs GitLab "acme")
+    /// stay apart, as the web owner avatar needs. `remote_owner` stays the
+    /// display label. Populated the same way and on
     /// the same cadence as `remote_owner` (see the cache fill in
     /// `list_sessions`); `None` whenever `remote_owner` is `None`.
     pub remote_owner_key: Option<String>,

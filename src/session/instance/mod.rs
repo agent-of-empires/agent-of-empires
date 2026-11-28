@@ -607,7 +607,7 @@ pub struct Instance {
     /// renders italic+dim with a `z ` prefix plus a remaining-time readout
     /// in the age column. When the timestamp falls into the past, the
     /// `is_snoozed()` predicate returns false and the row naturally rejoins
-    /// the active attention sort (the stale timestamp stays on disk until
+    /// the active rows (the stale timestamp stays on disk until
     /// the next mutation rewrites it, which is harmless). Mutually compatible with
     /// `favorited_at`: a snoozed favorite keeps its star when it wakes up.
     /// Archive wins over snooze (archiving a snoozed session clears nothing
