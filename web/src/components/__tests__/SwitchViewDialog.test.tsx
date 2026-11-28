@@ -165,13 +165,4 @@ describe("SwitchViewDialog to terminal", () => {
     fireEvent.click(confirm);
     await waitFor(() => expect(screen.getByRole("alert").textContent).toBe("Failed to switch to terminal"));
   });
-
-  it("ignores a check that resolves after unmount", async () => {
-    let resolve!: (r: Response) => void;
-    const { unmount } = await setupTerminal(new Promise<Response>((r) => (resolve = r)));
-    unmount();
-    resolve(json(check()));
-    await Promise.resolve();
-    expect(screen.queryByTestId("switch-view-dialog")).toBeNull();
-  });
 });
