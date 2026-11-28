@@ -1426,8 +1426,24 @@ pub(crate) async fn check_funnel_port(
 
 /// `check_funnel_port` against the installed `tailscale`, for callers that only need the verdict.
 pub(crate) async fn preflight_funnel_port(https_port: u16) -> anyhow::Result<()> {
-    check_funnel_port(std::ffi::OsStr::new("tailscale"), https_port)
+    check_funnel_port_within(std::ffi::OsStr::new("tailscale"), https_port, PROBE_TIMEOUT).await
+}
+
+/// `check_funnel_port` that gives up after `deadline`; dropping it kills the `tailscale` child.
+async fn check_funnel_port_within(
+    program: &std::ffi::OsStr,
+    https_port: u16,
+    deadline: std::time::Duration,
+) -> anyhow::Result<()> {
+    tokio::time::timeout(deadline, check_funnel_port(program, https_port))
         .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "`tailscale` didn't answer within {}s, so aoe couldn't check the Funnel port. \
+                 The running daemon was left untouched.",
+                deadline.as_secs_f32()
+            )
+        })?
         .map(|_| ())
 }
 
@@ -3047,6 +3063,24 @@ esac
         script("exit 1");
         let off = check(443).await.unwrap_err().to_string();
         assert!(off.starts_with("Tailscale Funnel is not enabled"), "{off}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_hung_tailscale_fails_the_funnel_port_check_at_the_deadline() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("tailscale");
+        std::fs::write(&fake, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let started = std::time::Instant::now();
+        let err =
+            check_funnel_port_within(fake.as_os_str(), 443, std::time::Duration::from_millis(200))
+                .await
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains("didn't answer"), "{err}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
     }
 
     #[test]
