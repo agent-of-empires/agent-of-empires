@@ -35,32 +35,20 @@ pub struct DeletionRequest {
     pub keep_scratch: bool,
 }
 
-/// What the caller asked to keep or remove; the daemon fills the rest from config.
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
-pub struct CleanupIntent {
-    #[serde(default)]
-    pub delete_worktree: bool,
-    #[serde(default)]
-    pub delete_branch: bool,
-    #[serde(default)]
-    pub keep_container: bool,
-}
+pub use aoe_daemon_client::CleanupIntent;
 
-impl CleanupIntent {
-    /// Returns `(delete_worktree, delete_branch, delete_sandbox)`.
-    fn resolve(
-        &self,
-        config: &crate::session::config::Config,
-        managed: bool,
-        sandboxed: bool,
-    ) -> (bool, bool, bool) {
-        let delete_worktree = self.delete_worktree && managed;
-        let delete_branch = managed
-            && (self.delete_branch
-                || (delete_worktree && config.worktree.delete_branch_on_cleanup));
-        let delete_sandbox = sandboxed && !self.keep_container && config.sandbox.auto_cleanup;
-        (delete_worktree, delete_branch, delete_sandbox)
-    }
+/// Returns `(delete_worktree, delete_branch, delete_sandbox)`.
+fn resolve_cleanup(
+    intent: &CleanupIntent,
+    config: &crate::session::config::Config,
+    managed: bool,
+    sandboxed: bool,
+) -> (bool, bool, bool) {
+    let delete_worktree = intent.delete_worktree && managed;
+    let delete_branch = managed
+        && (intent.delete_branch || (delete_worktree && config.worktree.delete_branch_on_cleanup));
+    let delete_sandbox = sandboxed && !intent.keep_container && config.sandbox.auto_cleanup;
+    (delete_worktree, delete_branch, delete_sandbox)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -419,7 +407,10 @@ impl<S: SessionStore + 'static> PurgeTransaction<S> {
                     let retained = instances.iter().find(|instance| instance.id == id).cloned();
                     rejected = Some((
                         DeletionDisposition::Busy,
-                        format!("Session {}", holder.already_in_progress_reason()),
+                        format!(
+                            "Session {}",
+                            super::instance::lifecycle_in_progress_reason(holder)
+                        ),
                         retained,
                     ));
                     return Ok(());
@@ -507,7 +498,7 @@ impl<S: SessionStore + 'static> PurgeTransaction<S> {
             .as_ref()
             .is_some_and(|sandbox| sandbox.enabled);
         let (delete_worktree, delete_branch, delete_sandbox) =
-            intent.resolve(&config, managed, sandboxed);
+            resolve_cleanup(intent, &config, managed, sandboxed);
         let request = self.request.as_mut().expect("active purge request");
         request.delete_worktree = delete_worktree;
         request.delete_branch = delete_branch;
@@ -2252,7 +2243,13 @@ fn stage_remove_worktrees_and_branches(
         } else if main_worktree_removed {
             match GitWorktree::new(main_repo.clone()) {
                 Ok(git_wt) => {
-                    if let Err(e) = git_wt.delete_branch(&branch) {
+                    if let Ok(Some(path)) = git_wt.live_checkout_for_branch(&branch) {
+                        tracing::debug!(target: "session.delete", branch = %branch, path = %path.display(), "perform_deletion: branch held by a live worktree, keeping it");
+                        messages.push(format!(
+                            "Branch '{branch}' kept; checked out at {}",
+                            path.display()
+                        ));
+                    } else if let Err(e) = git_wt.delete_branch(&branch) {
                         tracing::debug!(target: "session.delete", branch = %branch, error = %e, "perform_deletion: delete_branch returned error");
                         errors.push(format!("Branch: {}", e));
                     } else {
@@ -2309,7 +2306,15 @@ fn stage_remove_worktrees_and_branches(
                 continue;
             }
             if let Ok(git_wt) = GitWorktree::new(main_repo) {
-                if let Err(e) = git_wt.delete_branch(&repo.branch) {
+                if let Ok(Some(path)) = git_wt.live_checkout_for_branch(&repo.branch) {
+                    tracing::debug!(target: "session.delete", branch = %repo.branch, path = %path.display(), "perform_deletion: workspace branch held by a live worktree, keeping it");
+                    messages.push(format!(
+                        "Branch '{}' ({}) kept; checked out at {}",
+                        repo.branch,
+                        repo.name,
+                        path.display()
+                    ));
+                } else if let Err(e) = git_wt.delete_branch(&repo.branch) {
                     errors.push(format!("Branch ({}): {}", repo.name, e));
                 } else {
                     messages.push(format!("Branch '{}' ({}) deleted", repo.branch, repo.name));
@@ -2461,7 +2466,7 @@ fn run_destroy_hooks(instance: &Instance, detach: bool, config: &crate::session:
 const BEFORE_DESTROY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Client wait for a purge RPC: several `before_destroy` hooks plus teardown.
-pub const PURGE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(600);
+pub use aoe_daemon_client::deadlines::PURGE_DEADLINE;
 
 /// Host-side on every session kind, so it never targets the container.
 fn run_before_destroy_hooks(instance: &Instance, detach: bool, commands: &[String]) {
@@ -2576,9 +2581,12 @@ mod tests {
         let effective = repo_config::merge_repo_config(profile.clone(), &repo);
 
         let intent = CleanupIntent::default();
-        assert_eq!(intent.resolve(&profile, true, true), (false, false, true));
         assert_eq!(
-            intent.resolve(&effective, true, true),
+            resolve_cleanup(&intent, &profile, true, true),
+            (false, false, true)
+        );
+        assert_eq!(
+            resolve_cleanup(&intent, &effective, true, true),
             (false, false, false)
         );
 
@@ -2588,10 +2596,13 @@ mod tests {
             keep_container: true,
             ..Default::default()
         };
-        assert_eq!(intent.resolve(&profile, true, true), (true, true, false));
+        assert_eq!(
+            resolve_cleanup(&intent, &profile, true, true),
+            (true, true, false)
+        );
         // Nothing to delete without a managed worktree or an enabled sandbox.
         assert_eq!(
-            intent.resolve(&profile, false, false),
+            resolve_cleanup(&intent, &profile, false, false),
             (false, false, false)
         );
     }
@@ -5753,6 +5764,134 @@ mod tests {
                 assert!(!main_repo.join(".git/worktrees/worktree").exists());
                 assert!(!branch_exists(&main_repo, "feature/delete-me"));
             }
+        }
+
+        /// A live worktree the session did not create may hold its branch;
+        /// the purge keeps the branch and succeeds instead of retrying forever.
+        #[test]
+        fn branch_held_by_foreign_live_worktree_is_kept() {
+            let _app_guard = crate::session::test_support::isolate_app_dir();
+            crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap())
+                .unwrap();
+            let (tmp, main_repo, worktree_path, instance) =
+                test_worktree_fixture("feature/held-elsewhere");
+            let foreign = tmp.path().join("foreign");
+            test_git_in(
+                &main_repo,
+                &[
+                    "worktree",
+                    "add",
+                    "--force",
+                    foreign.to_str().unwrap(),
+                    "feature/held-elsewhere",
+                ],
+            );
+            let request = DeletionRequest {
+                session_id: instance.id.clone(),
+                instance,
+                delete_worktree: true,
+                delete_branch: true,
+                delete_sandbox: false,
+                force_delete: false,
+                detach_hooks: true,
+                keep_scratch: false,
+            };
+            let result = perform_deletion(&request);
+            assert!(
+                result.success,
+                "perform_deletion failed: {:?}",
+                result.errors
+            );
+            assert!(!worktree_path.exists());
+            assert!(foreign.exists());
+            assert!(branch_exists(&main_repo, "feature/held-elsewhere"));
+            assert!(
+                result
+                    .messages
+                    .iter()
+                    .any(|m| m.contains("kept; checked out at")),
+                "messages: {:?}",
+                result.messages
+            );
+        }
+
+        /// The journaled purge of #6093: a foreign live worktree holds the
+        /// branch, recovery finishes and drops the owner, and no pass retries it.
+        #[test]
+        #[serial_test::serial]
+        fn recovery_keeps_branch_held_by_foreign_worktree_and_does_not_retry() {
+            use crate::session::purge_owners::recovery_plans;
+            use std::collections::HashSet;
+
+            let _app_guard = crate::session::test_support::isolate_app_dir();
+            let root = crate::session::get_app_dir().unwrap();
+            crate::session::purge_owners::initialize(&root).unwrap();
+            crate::tmux::tool_retirement::initialize(&root).unwrap();
+            let (tmp, main_repo, worktree_path, instance) =
+                test_worktree_fixture("feature/held-elsewhere");
+            let foreign = tmp.path().join("foreign");
+            test_git_in(
+                &main_repo,
+                &[
+                    "worktree",
+                    "add",
+                    "--force",
+                    foreign.to_str().unwrap(),
+                    "feature/held-elsewhere",
+                ],
+            );
+            let request = DeletionRequest {
+                session_id: instance.id.clone(),
+                instance: instance.clone(),
+                delete_worktree: true,
+                delete_branch: true,
+                delete_sandbox: false,
+                force_delete: false,
+                detach_hooks: true,
+                keep_scratch: false,
+            };
+            let profile = instance.source_profile.clone();
+            let storage = Storage::new_unwatched(&profile).unwrap();
+            storage
+                .update(|rows, _| {
+                    rows.push(instance.clone());
+                    Ok(())
+                })
+                .unwrap();
+            // Commit the purge, then drop it before cleanup: the owner stays
+            // persisted, as after a crash.
+            let transaction = match PurgeTransaction::reserve(
+                Storage::open_unwatched(&profile).unwrap(),
+                request,
+                None,
+            )
+            .unwrap()
+            {
+                Ok(transaction) => transaction.run_hooks_with(|_, _| {}),
+                Err(_) => panic!("purge rejected"),
+            };
+            match transaction.begin_irreversible(None) {
+                Ok(committed) => drop(committed),
+                Err(_) => panic!("irreversible purge rejected"),
+            }
+            assert_eq!(recovery_plans().unwrap().len(), 1);
+
+            let committed = recover_committed_purge(&mut HashSet::new())
+                .unwrap()
+                .expect("the persisted owner is recovered");
+            let result = committed.finish(|_, _| Ok(()));
+            assert!(result.success, "recovery must finish: {result:?}");
+
+            assert!(!worktree_path.exists());
+            assert!(foreign.exists());
+            assert!(branch_exists(&main_repo, "feature/held-elsewhere"));
+            assert!(recovery_plans().unwrap().is_empty(), "owner not removed");
+            assert!(
+                recover_committed_purge(&mut HashSet::new())
+                    .unwrap()
+                    .is_none(),
+                "a second pass must have nothing to retry"
+            );
         }
 
         /// `git branch --list` answers on stdout; the module's `git_in`

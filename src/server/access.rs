@@ -405,7 +405,6 @@ pub(super) const CITYHALL_MUTATION_ALLOW: &[(&str, &str)] = &[
     ("PATCH", "/api/sessions/{id}/unread"),
     ("PATCH", "/api/sessions/{id}/worktree-name"),
     ("POST", "/api/sessions/{id}/purge/abandon"),
-    ("POST", "/api/sessions/{id}/restart-for-update"),
     ("POST", "/api/sessions/{id}/restore"),
     ("POST", "/api/sessions/{id}/start"),
     ("POST", "/api/sessions/{id}/stop"),
@@ -499,11 +498,20 @@ pub(super) const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
     ("DELETE", "/api/profiles/{name}"),
     ("PATCH", "/api/profiles/{name}/rename"),
     ("PATCH", "/api/default-profile"),
+    // The sandbox login runs a helper container on the host.
+    ("POST", "/api/sandbox/login"),
+    ("DELETE", "/api/sandbox/login"),
+    ("DELETE", "/api/sandbox/login/{login_id}"),
+    ("POST", "/api/sandbox/login/{login_id}/code"),
     // MCP mutations.
     ("POST", "/mcp"),
     ("PUT", "/mcp"),
     ("PATCH", "/mcp"),
     ("DELETE", "/mcp"),
+    ("POST", "/mcp/plugins/{plugin}/{server}"),
+    ("PUT", "/mcp/plugins/{plugin}/{server}"),
+    ("PATCH", "/mcp/plugins/{plugin}/{server}"),
+    ("DELETE", "/mcp/plugins/{plugin}/{server}"),
     ("POST", "/api/mcp/servers"),
     ("PUT", "/api/mcp/servers/{name}"),
     ("DELETE", "/api/mcp/servers/{name}"),
@@ -530,15 +538,18 @@ pub(super) const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
     ("POST", "/api/suggestions/refresh"),
     ("POST", "/api/suggestions/checks/run"),
     ("POST", "/api/suggestions/fix"),
+    ("POST", "/api/suggestions/push"),
     ("POST", "/api/suggestions/dismiss"),
     ("POST", "/api/suggestions/undismiss"),
     ("PATCH", "/api/suggestions/sources"),
+    ("PUT", "/api/suggestions/auto-start"),
     ("PATCH", "/api/suggestions/prefs"),
     ("PUT", "/api/suggestions/presets"),
     ("DELETE", "/api/suggestions/presets"),
     ("PUT", "/api/suggestions/mappings"),
     ("DELETE", "/api/suggestions/mappings"),
     ("POST", "/api/suggestions/start"),
+    ("POST", "/api/suggestions/start-batch"),
     // ACP agent / worker lifecycle + config.
     ("DELETE", "/api/sessions/{id}/acp"),
     ("POST", "/api/sessions/{id}/acp/config-option"),
@@ -555,6 +566,7 @@ pub(super) const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
     ("PUT", "/api/profiles/{name}/acp-defaults/{agent}/model"),
     ("PATCH", "/api/log-level"),
     ("PUT", "/api/workspace-ordering"),
+    ("PATCH", "/api/sidebar-view"),
 ];
 
 #[cfg(test)]
@@ -714,6 +726,17 @@ impl<'a> RouteAudit<'a> {
             syn::Expr::Path(path) => path.path.is_ident("state"),
             syn::Expr::Field(field) => Self::condition(&field.base),
             syn::Expr::Paren(paren) => Self::condition(&paren.expr),
+            // Only `is_some()` on a state field: the plugin route is served when a session
+            // secret exists.
+            syn::Expr::MethodCall(call) => {
+                call.method == "is_some"
+                    && call.args.is_empty()
+                    && matches!(&*call.receiver, syn::Expr::Field(_))
+                    && Self::condition(&call.receiver)
+            }
+            syn::Expr::Binary(binary) if matches!(binary.op, syn::BinOp::Or(_)) => {
+                Self::condition(&binary.left) && Self::condition(&binary.right)
+            }
             _ => false,
         }
     }
@@ -956,6 +979,36 @@ mod tests {
             .collect()
     }
 
+    /// The audit trusts a conditional route only when its guard is one the router really
+    /// uses; any other shape would let a future route pass for the wrong reason.
+    #[test]
+    fn route_conditions_accept_only_the_guards_the_router_uses() {
+        let accepted = |text: &str| {
+            let expression: syn::Expr = syn::parse_str(text).expect("a Rust expression");
+            RouteAudit::condition(&expression)
+        };
+        for text in [
+            "state.core_only",
+            "state.web_config.mcp_enabled",
+            "state.mcp_session_secret.is_some()",
+            "state.web_config.mcp_enabled || state.mcp_session_secret.is_some()",
+        ] {
+            assert!(accepted(text), "{text}");
+        }
+        for text in [
+            "state.anything()",
+            "state.web_config.mcp_enabled()",
+            "state.mcp_session_secret.is_some(true)",
+            "state.mcp_session_secret.unwrap()",
+            "state.core_only && state.web_config.mcp_enabled",
+            "!state.core_only",
+            "state.core_only || other",
+            "other.is_some()",
+        ] {
+            assert!(!accepted(text), "{text}");
+        }
+    }
+
     #[test]
     fn mutation_scan_keeps_chained_methods_and_nested_layers() {
         let routes = mutating_routes(
@@ -1157,22 +1210,27 @@ mod tests {
     #[serial_test::serial]
     async fn cityhall_reorder_preserves_native_rows_and_allows_structured_ordering() {
         use tower::ServiceExt;
-        for (structured, native_peer, group_request, expected) in [
-            (true, false, false, axum::http::StatusCode::OK),
-            (false, true, false, axum::http::StatusCode::FORBIDDEN),
-            (true, true, false, axum::http::StatusCode::FORBIDDEN),
-            (false, true, true, axum::http::StatusCode::FORBIDDEN),
+        // A carry touches only its own row, so a native peer left behind does not refuse it;
+        // headers it reorders are refused like a group move over the same sibling set.
+        for (structured, native_peer, request, expected) in [
+            (true, false, "carry", axum::http::StatusCode::OK),
+            (false, true, "carry", axum::http::StatusCode::FORBIDDEN),
+            (true, true, "carry", axum::http::StatusCode::OK),
+            (false, true, "group", axum::http::StatusCode::FORBIDDEN),
+            (true, true, "headers", axum::http::StatusCode::FORBIDDEN),
         ] {
             let _home = crate::session::test_support::isolate_app_dir();
             let mut a = crate::session::Instance::new("first", "/tmp/first");
             let mut b = crate::session::Instance::new("second", "/tmp/second");
-            for row in [&mut a, &mut b] {
+            // A structured peer at the destination would rank the carry in the shared order.
+            let mut c = crate::session::Instance::new("third", "/tmp/third");
+            for row in [&mut a, &mut b, &mut c] {
                 row.source_profile = "default".into();
                 row.group_path = "work".into();
                 row.status = crate::session::Status::Stopped;
             }
-            a.sort_index = Some(0);
-            b.sort_index = Some(1);
+            c.group_path = String::new();
+            c.view = crate::session::View::Structured;
             if !native_peer {
                 a.view = crate::session::View::Structured;
             }
@@ -1182,23 +1240,29 @@ mod tests {
             let storage = crate::session::Storage::new_unwatched("default").unwrap();
             storage
                 .update(|rows, _| {
-                    *rows = vec![a.clone(), b.clone()];
+                    *rows = vec![a.clone(), b.clone(), c.clone()];
                     Ok(())
                 })
                 .unwrap();
             let before = std::fs::read(storage.sessions_path()).unwrap();
             let state = test_support::build_test_app_state_with_policy_configured(
-                vec![a.clone(), b.clone()],
+                vec![a.clone(), b.clone(), c.clone()],
                 vec!["localhost".into()],
                 Vec::new(),
                 None,
                 |state| state.cityhall_mode = true,
             );
             test_support::refresh_canonical_metadata_for_test(&state).await;
-            let body = if group_request {
-                serde_json::json!({"target":"group","group":{"profile":"default","path":"work"},"direction":"up"})
-            } else {
-                serde_json::json!({"target":"session","id":b.id,"profile":"default","source_group":"work","direction":"up"})
+            let body = match request {
+                "group" => {
+                    serde_json::json!({"target":"group","group":{"profile":"default","path":"work"},"direction":"up"})
+                }
+                "headers" => {
+                    serde_json::json!({"target":"session","id":c.id,"profile":"default","source_group":"","headers":["work"],"direction":"up"})
+                }
+                _ => {
+                    serde_json::json!({"target":"session","id":b.id,"profile":"default","source_group":"work","destination":"","direction":"up"})
+                }
             };
             let response = test_support::build_router_for_test(state)
                 .oneshot(
@@ -1222,15 +1286,24 @@ mod tests {
             assert_eq!(
                 status,
                 expected,
-                "structured={structured}, native_peer={native_peer}, group={group_request}: {}",
+                "structured={structured}, native_peer={native_peer}, {request}: {}",
                 String::from_utf8_lossy(&bytes)
             );
             if expected == axum::http::StatusCode::OK {
-                let mut rows = storage.load().unwrap();
-                rows.sort_by_key(|row| row.sort_index);
-                assert_eq!(
-                    rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
-                    [b.id.as_str(), a.id.as_str()]
+                let rows = storage.load().unwrap();
+                let group_of = |id: &str| {
+                    rows.iter()
+                        .find(|row| row.id == id)
+                        .map(|row| row.group_path.clone())
+                };
+                assert_eq!(group_of(&b.id).as_deref(), Some(""), "the carry landed");
+                assert_eq!(group_of(&a.id).as_deref(), Some("work"));
+                assert!(
+                    !crate::session::get_app_dir()
+                        .unwrap()
+                        .join("workspace-ordering.json")
+                        .exists(),
+                    "CityHall cannot write the shared order"
                 );
             } else {
                 assert_eq!(std::fs::read(storage.sessions_path()).unwrap(), before);

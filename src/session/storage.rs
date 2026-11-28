@@ -476,6 +476,9 @@ pub(crate) fn read_file_no_follow(root: &Path, rel: &Path) -> Result<Option<Stri
 #[cfg(unix)]
 static NO_FOLLOW_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Longest symlink chain followed when resolving a config file.
+pub(crate) const MAX_SYMLINK_HOPS: usize = 32;
+
 /// Resolve `path` through a symlink chain to the underlying target file. Used
 /// for user-facing config files where users symlink to a dotfiles repo:
 /// `rename(2)` would otherwise replace the symlink instead of updating the
@@ -500,7 +503,7 @@ pub(crate) fn resolve_symlink_chain(path: &Path) -> Result<PathBuf> {
             Ok(_) => {}
         }
 
-        if hops >= 32 {
+        if hops >= MAX_SYMLINK_HOPS {
             return Err(anyhow!("Symlink chain too deep: {}", path.display()));
         }
 
@@ -1610,17 +1613,16 @@ impl ProfileFiles {
     }
 }
 
-// Cross-device-syncable sidebar ordering. Workspaces are a client
-// construct (a group of sessions keyed on `repoPath::branch` or
-// `repoPath::__session__::session_id`), so the server treats the entries
-// here as opaque strings. The list is a partial order: workspace ids not
-// in the list fall back to the default newest-first ordering. Persisted
-// globally (not per-profile) because the sidebar shows sessions across
-// all profiles and a per-profile file would fragment the user's layout.
-// See #1169.
+/// The Custom sort every Client shares (#1169, #5896). `order` holds workspace ids
+/// (`repoPath::branch`, or `repoPath::__session__::id` for a session without a worktree);
+/// `repositories` holds repository paths for the Repository headers. Both are partial:
+/// entries never moved sit on top, newest first. Global, not per profile, because the
+/// sidebar shows every profile at once.
 #[derive(serde::Deserialize, serde::Serialize, Default)]
 pub struct WorkspaceOrdering {
     pub order: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repositories: Vec<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -5597,6 +5599,7 @@ mod tests {
 
         let order = |items: &[&str]| WorkspaceOrdering {
             order: items.iter().map(|s| s.to_string()).collect(),
+            repositories: Vec::new(),
         };
         let initial = order(&[
             "/repo/a::main",

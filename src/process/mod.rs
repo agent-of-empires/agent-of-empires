@@ -65,6 +65,20 @@ pub(crate) fn mount_points() -> std::io::Result<std::collections::HashSet<std::p
     }
 }
 
+/// Whether `name` is a TCC-protected folder directly under `home`, so opening
+/// it would prompt. Always false off macOS, where no such prompt exists.
+pub(crate) fn is_tcc_protected_home_dir(parent: &Path, name: &str, home: Option<&Path>) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::is_tcc_protected_home_dir(parent, name, home)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (parent, name, home);
+        false
+    }
+}
+
 #[cfg(target_os = "linux")]
 use linux as platform;
 #[cfg(target_os = "macos")]
@@ -461,7 +475,7 @@ pub fn exec_post_login_opencode_yolo() -> anyhow::Result<()> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use platform::unix_peer_uid;
+pub(crate) use platform::{unix_peer_pid, unix_peer_uid};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use unix::detach_daemon_stdin;
 
@@ -1400,13 +1414,7 @@ pub(crate) fn prime_processes(
     }
 }
 
-#[derive(
-    Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
-)]
-pub struct ProcessBirthIdentity {
-    pub boot_id: String,
-    pub start_id: String,
-}
+pub use aoe_daemon_client::ProcessBirthIdentity;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct ProcessBirthFingerprint {
@@ -1414,13 +1422,13 @@ pub struct ProcessBirthFingerprint {
     process: [u8; 32],
 }
 
-impl ProcessBirthIdentity {
-    pub(crate) fn fingerprint(&self) -> ProcessBirthFingerprint {
-        use sha2::{Digest, Sha256};
-        ProcessBirthFingerprint {
-            boot: Sha256::digest(self.boot_id.as_bytes()).into(),
-            process: Sha256::digest(self.start_id.as_bytes()).into(),
-        }
+pub(crate) fn process_birth_fingerprint(
+    identity: &ProcessBirthIdentity,
+) -> ProcessBirthFingerprint {
+    use sha2::{Digest, Sha256};
+    ProcessBirthFingerprint {
+        boot: Sha256::digest(identity.boot_id.as_bytes()).into(),
+        process: Sha256::digest(identity.start_id.as_bytes()).into(),
     }
 }
 
@@ -1599,7 +1607,7 @@ impl RunnerProcessGuard {
         };
         let obsolete = obsolete_boot
             || before.as_ref().is_some_and(|birth| {
-                Some(birth.fingerprint()) != fingerprint && fingerprint.is_some()
+                Some(process_birth_fingerprint(birth)) != fingerprint && fingerprint.is_some()
             });
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
@@ -1651,7 +1659,7 @@ impl RunnerProcessGuard {
         let before = runner_birth_identity(self.pid)?;
         let root_attested = before
             .as_ref()
-            .is_some_and(|birth| Some(birth.fingerprint()) == self.fingerprint);
+            .is_some_and(|birth| Some(process_birth_fingerprint(birth)) == self.fingerprint);
         anyhow::ensure!(
             self.fingerprint.is_some() || before.is_none(),
             "runner birth identity is unattested; confirm external settlement before recovery"
@@ -2479,6 +2487,34 @@ fn signal_process_tree(pid: u32, signal: Signal) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tcc_protected_home_dirs_are_macos_only() {
+        let home = Path::new("/Users/alice");
+
+        // The TCC prompt is macOS-only, so other platforms probe normally.
+        let macos = cfg!(target_os = "macos");
+
+        // Protected folders directly under $HOME: skipped on macOS.
+        for name in ["Downloads", "Desktop", "Music", "Pictures", "Documents"] {
+            assert_eq!(
+                is_tcc_protected_home_dir(home, name, Some(home)),
+                macos,
+                "unexpected probe decision for ~/{name}"
+            );
+        }
+
+        // A real project directly under $HOME still gets probed, so its git
+        // badge is preserved.
+        assert!(!is_tcc_protected_home_dir(home, "myproject", Some(home)));
+
+        // A system-looking name that is not directly under $HOME is probed.
+        let sub = Path::new("/Users/alice/code");
+        assert!(!is_tcc_protected_home_dir(sub, "Downloads", Some(home)));
+
+        // No home resolved: never skip (falls back to normal probing).
+        assert!(!is_tcc_protected_home_dir(home, "Downloads", None));
+    }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]

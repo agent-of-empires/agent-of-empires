@@ -38,25 +38,16 @@ impl HomeView {
         crate::session::set_unread_enabled(resolved.session.unread_indicator);
         crate::session::set_favorites_first(resolved.session.favorites_first);
         crate::session::set_preview_link_prefixes(&resolved.session.preview_link_prefixes);
+        let keybind_warnings = super::config_refresh::install_keybinds(&resolved);
+        let live_send_chords = live_send::LiveSendChords::from_config(&resolved);
         let sort_order = user_config
             .as_ref()
             .and_then(|c| c.app_state.sort_order)
             .unwrap_or_default();
-        // New users (who haven't dismissed the welcome screen) default to Project grouping
-        // so they see the web dashboard's layout; existing users keep Manual unless they
-        // toggle with `g`.
-        let is_new_user = user_config
-            .as_ref()
-            .is_none_or(|c| !c.app_state.has_seen_welcome);
-        let default_group_by = if is_new_user {
-            GroupByMode::Project
-        } else {
-            GroupByMode::Manual
-        };
         let group_by = user_config
             .as_ref()
             .and_then(|c| c.app_state.group_by)
-            .unwrap_or(default_group_by);
+            .unwrap_or_default();
         // No suggestions snapshot yet, so that signal starts false.
         let tips_config = user_config.clone().unwrap_or_default();
         let tips_unseen = if tips_config.session.show_tips {
@@ -85,6 +76,12 @@ impl HomeView {
             storages,
             active_profile,
             instances: Self::build_instances_map(all_instances),
+            observed_sidebar_view: None,
+            pending_order_change: None,
+            order_undo: None,
+            sort_restore: None,
+            sort_changes: 0,
+            repository_order: Vec::new(),
             observed_workspace_ordering: crate::session::load_workspace_ordering()
                 .map(|ordering| ordering.order)
                 .unwrap_or_default(),
@@ -130,27 +127,6 @@ impl HomeView {
                         .collect()
                 })
                 .unwrap_or_default(),
-            org_group_collapsed: user_config
-                .as_ref()
-                .map(|c| {
-                    c.app_state
-                        .org_group_collapsed
-                        .iter()
-                        .map(|path| (path.clone(), true))
-                        .collect()
-                })
-                .unwrap_or_default(),
-            status_group_collapsed: user_config
-                .as_ref()
-                .map(|c| {
-                    c.app_state
-                        .status_group_collapsed
-                        .iter()
-                        .map(|path| (path.clone(), true))
-                        .collect()
-                })
-                .unwrap_or_default(),
-            remote_owner_cache: std::cell::RefCell::new(HashMap::new()),
             registered_projects: Vec::new(),
             show_help: false,
             help_scroll: 0,
@@ -193,6 +169,11 @@ impl HomeView {
             projects_dialog: None,
             plugin_manager_dialog: None,
             skills_manager_dialog: None,
+            sandbox_login_dialog: None,
+            sandbox_login_poller: None,
+            sandbox_login_retiring: Vec::new(),
+            sandbox_login_clock: Default::default(),
+            sandbox_login_selection: None,
             command_palette: None,
             serve_view: None,
             serve_jobs: super::super::dialogs::ServeJobs::default(),
@@ -246,6 +227,7 @@ impl HomeView {
             pending_paste: None,
             pending_paste_for_structured_view: HashMap::new(),
             pending_attach_after_warning: None,
+            refused_send: None,
             pending_stop_session: None,
             pending_stop_auxiliary: None,
             pending_legacy_tool_preparation: None,
@@ -385,6 +367,8 @@ impl HomeView {
             start_after_trash: None,
             suggestions_feed: crate::tui::suggestions::SuggestionsFeed::new(),
             hide_stopped_in_groups: false,
+            needs_you_only: false,
+            needs_you_kept: None,
             group_totals: HashMap::new(),
             opener_exits: Vec::new(),
             restart_cooldown_at: std::collections::HashMap::new(),
@@ -392,6 +376,7 @@ impl HomeView {
                 .as_ref()
                 .map(|c| c.tools.clone())
                 .unwrap_or_default(),
+            live_send_chords,
             tool_hotkey_cache: Vec::new(),
             tool_picker_dialog: None,
             file_watch,
@@ -404,13 +389,7 @@ impl HomeView {
         };
 
         view.tool_hotkey_cache = input::build_tool_hotkey_cache(&view.tool_configs);
-        let hotkey_warnings = input::validate_tool_hotkeys(&view.tool_configs);
-        if !hotkey_warnings.is_empty() && view.info_dialog.is_none() {
-            view.info_dialog = Some(InfoDialog::new(
-                "Tool hotkey config errors",
-                &hotkey_warnings.join("\n"),
-            ));
-        }
+        view.show_key_config_errors(keybind_warnings);
 
         view.refresh_registered_projects();
         view.refresh_flat_items();
@@ -473,7 +452,7 @@ impl HomeView {
             .iter()
             .flat_map(|(_, _, rows)| rows)
             .filter(|row| reports.iter().all(|report| report.id != row.id))
-            .map(|row| crate::server::api::sessions::session_response_from_instance(row, false))
+            .map(crate::server::api::sessions::session_response_from_instance)
             .collect();
         let default_profile = view
             .active_profile
@@ -527,8 +506,6 @@ impl HomeView {
     }
 
     pub(super) fn refresh_projection_presentation(&mut self) {
-        self.remote_owner_cache.borrow_mut().clear();
-
         let prev_selected_session = self.selected_session.clone();
 
         self.rebuild_flat_items_keeping_cursor();
