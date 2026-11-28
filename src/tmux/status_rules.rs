@@ -152,6 +152,8 @@ pub fn install_from_config(profile: &str, config: &crate::session::Config) {
     {
         return;
     }
+    // A rebuild cut short must not leave a record that makes the next call skip.
+    installed.remove(&profile);
 
     {
         let mut map = aliases().write().unwrap_or_else(|p| p.into_inner());
@@ -281,6 +283,8 @@ impl ProfileRegistryGuard {
     }
 
     fn restore(&mut self) {
+        let mut installed = installed().lock().unwrap_or_else(|p| p.into_inner());
+        installed.remove(&self.profile);
         let mut map = aliases().write().unwrap_or_else(|p| p.into_inner());
         map.retain(|(p, _), _| p != &self.profile);
         map.extend(self.aliases.drain(..));
@@ -288,11 +292,6 @@ impl ProfileRegistryGuard {
         let mut reg = registry().write().unwrap_or_else(|p| p.into_inner());
         reg.retain(|(p, _), _| p != &self.profile);
         reg.extend(self.rules.drain(..));
-        drop(reg);
-        installed()
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&self.profile);
     }
 }
 
@@ -452,11 +451,10 @@ mod tests {
             .agent_detect_as
             .insert("rules-agent".into(), "claude".into());
         install_from_config("default", &config);
-        let alias_key = key.clone();
 
         // Drop both entries behind the installer's back: only a rebuild brings them back.
         registry().write().unwrap().remove(&key);
-        aliases().write().unwrap().remove(&alias_key);
+        aliases().write().unwrap().remove(&key);
         install_from_config("default", &config);
         assert!(!has_rules("default", "rules-agent"), "same inputs rebuilt");
         assert_eq!(effective_detect_as("default", "rules-agent", ""), "");
@@ -480,7 +478,6 @@ mod tests {
             ("alias edit", edited_alias),
             ("rules removed", dropped_rules),
         ] {
-            install_from_config("default", &config);
             registry().write().unwrap().remove(&key);
             install_from_config("default", &edited);
             assert_eq!(
