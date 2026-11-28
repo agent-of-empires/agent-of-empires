@@ -10,7 +10,7 @@ use super::{
     lock_recover, BroadcastSink, Supervisor, SupervisorError, WorkerKind, WORKER_READY_TIMEOUT,
 };
 use crate::acp::acp_client::{
-    AcpClient, AcpError, CancelClaim, CancelOutcome, ResetSessionOutcome,
+    AcpClient, AcpError, CancelClaim, CancelOutcome, ResetSessionOutcome, StopClaim,
 };
 use crate::acp::approvals::{ApprovalDecision, Nonce};
 use crate::acp::elicitations::ElicitationResolution;
@@ -183,11 +183,23 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     /// Claim the live turn `expected` for a stop. A session with no worker has
-    /// no turn left, so the claim is `Stale`.
-    pub async fn claim_stop(&self, session_id: &str, expected: TurnIdentity) -> CancelClaim {
+    /// no turn left, so the claim is `Stale`. The returned guard releases a
+    /// `Proceed` claim unless the stop calls `keep` on it.
+    pub async fn claim_stop(
+        &self,
+        session_id: &str,
+        expected: TurnIdentity,
+    ) -> (CancelClaim, StopClaim) {
         match self.client_for_session(session_id).await {
-            Ok(client) => client.turns().claim_stop(expected),
-            Err(_) => CancelClaim::Stale,
+            Ok(client) => {
+                let claim = client.turns().claim_stop(expected);
+                let guard = match claim {
+                    CancelClaim::Proceed => StopClaim::held(client.turns(), expected),
+                    _ => StopClaim::default(),
+                };
+                (claim, guard)
+            }
+            Err(_) => (CancelClaim::Stale, StopClaim::default()),
         }
     }
 

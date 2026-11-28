@@ -2288,14 +2288,20 @@ pub async fn stop_session(
         };
         (row.source_profile.clone(), view)
     };
-    if let Err(response) =
-        crate::server::api::acp::claim_turn_for_stop(&state, &id, condition.if_turn_seq).await
+    let stop_claim = match crate::server::api::acp::claim_turn_for_stop(
+        &state,
+        &id,
+        condition.if_turn_seq,
+    )
+    .await
     {
-        return response;
-    }
+        Ok(claim) => claim,
+        Err(response) => return response,
+    };
     if let Err(response) = stop_with_commit(&state, profile.clone(), &id).await {
         return response;
     }
+    stop_claim.keep();
     tracing::info!(target: "session.stop", session = %id, %profile, view, "session stopped");
     drop(guard);
     drop(submission);

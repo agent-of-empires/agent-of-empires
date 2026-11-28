@@ -516,13 +516,17 @@ impl Session {
                     let _ = respond_to.send(outcome);
                     return Ok(Flow::Continue);
                 }
+                let claimed = self.shared.turns.current();
                 info!(target: "acp.protocol", "sending session/cancel during in-flight prompt");
                 // Only the first cancel arms escalation and tells the UI. Arm it
                 // before the send, so a control loss during it keeps the deadline.
                 if !turn.flags.cancelling {
                     turn.start_cancel_grace(self.request_cancel().await);
                 }
-                self.send_cancel().await?;
+                if let Err(e) = self.send_cancel().await {
+                    self.shared.turns.release_cancel(claimed);
+                    return Err(e);
+                }
                 let _ = respond_to.send(CancelOutcome::Requested);
             }
             Some(ClientCmd::ForceStop) => {

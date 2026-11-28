@@ -361,6 +361,10 @@ async fn cancel_waits_for_an_in_flight_prompt_submission() {
 
 /// A session whose log holds a running turn that began at seq 2.
 async fn state_with_live_turn(id: &str) -> Arc<AppState> {
+    state_with_turn(id, 1, 7).await
+}
+
+async fn state_with_turn(id: &str, generation: u64, ordinal: u64) -> Arc<AppState> {
     let state = structured_state(id, false).await;
     let at = crate::time::Timestamp::now().as_millis();
     for (seq, event) in [
@@ -379,8 +383,8 @@ async fn state_with_live_turn(id: &str) -> Arc<AppState> {
         (
             2,
             Event::TurnStarted {
-                generation: 1,
-                ordinal: 7,
+                generation,
+                ordinal,
             },
         ),
     ] {
@@ -446,6 +450,45 @@ async fn conditional_cancel_and_stop_refuse_a_turn_that_is_not_live() {
         e,
         Event::CancelRequested { .. }
     )));
+}
+
+/// A stop that fails or is dropped releases its claim, so a later conditional
+/// cancel of the same turn still reaches the agent.
+#[tokio::test]
+async fn a_stop_that_did_not_land_releases_its_turn_claim() {
+    use crate::acp::acp_client::CancelClaim;
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-released-claim".to_string();
+    let state = structured_state(&id, false).await;
+    state.acp_supervisor.test_insert_worker(&id).await;
+    let turns = state.acp_supervisor.test_turns(&id).await;
+    let live = turns.begin_for_test();
+    let event = |seq, event: Event| {
+        state
+            .acp_event_store
+            .record_at(&id, seq, &event, crate::time::Timestamp::now().as_millis())
+            .unwrap()
+    };
+    event(
+        1,
+        Event::TurnStarted {
+            generation: live.generation,
+            ordinal: live.ordinal,
+        },
+    );
+
+    let claim = super::claim_turn_for_stop(&state, &id, Some(1))
+        .await
+        .unwrap_or_else(|_| panic!("the live turn is claimable"));
+    assert_eq!(turns.begin_cancel(Some(live)), CancelClaim::InProgress);
+    drop(claim);
+    assert_eq!(turns.begin_cancel(Some(live)), CancelClaim::Proceed);
+
+    let kept = super::claim_turn_for_stop(&state, &id, Some(1))
+        .await
+        .unwrap_or_else(|_| panic!("a cancelling turn is still claimable"));
+    kept.keep();
+    assert_eq!(turns.begin_cancel(Some(live)), CancelClaim::InProgress);
 }
 
 /// A turn that already ended leaves no token to match.
