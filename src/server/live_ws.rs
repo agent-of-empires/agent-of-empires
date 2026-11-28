@@ -3249,6 +3249,7 @@ mod tests {
                 for case in [
                     "auto_reclaim",
                     "claim_if_vacant",
+                    "resize",
                     "lock_lost_in_window",
                     "lock_lost_after_adoption",
                     "claim_refused_after_adoption",
@@ -3264,20 +3265,35 @@ mod tests {
                         tokio_tungstenite::connect_async(format!("ws://{address}/live"))
                             .await
                             .unwrap();
+                    let own = |v: &serde_json::Value, owner: bool| {
+                        v["type"] == "size_owner" && v["is_owner"] == owner
+                    };
+                    // Auto-reclaim is on by default; these triggers must not lean on it.
+                    let fast_off = matches!(case, "claim_if_vacant" | "resize");
+                    if fast_off {
+                        client
+                            .send(Ws::Text(r#"{"type":"cadence","fast":false}"#.into()))
+                            .await
+                            .unwrap();
+                    }
                     client
                         .send(Ws::Text(r#"{"type":"resize","cols":40,"rows":6}"#.into()))
                         .await
                         .unwrap();
-                    let fallback = until(&mut client, progress_timeout, case, |v| {
-                        v["type"] == "transport"
+                    // The refused resize's reply shows the reader has also applied the cadence.
+                    let (mut refused, mut fallback) = (false, None);
+                    until(&mut client, progress_timeout, case, |v| {
+                        refused |= own(v, false);
+                        if v["type"] == "transport" {
+                            fallback = Some(v.clone());
+                        }
+                        refused && fallback.is_some()
                     })
                     .await;
+                    let fallback = fallback.unwrap();
                     assert_eq!(fallback["reason"], "pipe_owned", "{case}: {fallback}");
 
                     let grid_dir = tempfile::tempdir().unwrap();
-                    let own = |v: &serde_json::Value, owner: bool| {
-                        v["type"] == "size_owner" && v["is_owner"] == owner
-                    };
                     match case {
                         "auto_reclaim" => {
                             client
@@ -3289,10 +3305,12 @@ mod tests {
                         }
                         _ => {
                             session.release_size_owner(tui_size);
-                            client
-                                .send(Ws::Text(r#"{"type":"claim_if_vacant"}"#.into()))
-                                .await
-                                .unwrap();
+                            let trigger = if case == "resize" {
+                                r#"{"type":"resize","cols":40,"rows":6}"#
+                            } else {
+                                r#"{"type":"claim_if_vacant"}"#
+                            };
+                            client.send(Ws::Text(trigger.into())).await.unwrap();
                             until(&mut client, progress_timeout, case, |v| own(v, true)).await;
                         }
                     }
