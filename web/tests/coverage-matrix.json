@@ -1132,7 +1132,8 @@
       "components": [
         "web/src/components/settings/SettingsSearch.tsx",
         "web/src/components/settings/settingsSearchIndex.ts"
-      ]
+      ],
+      "notes": "A row is found by its label, the summary it shows, its section and its field, not by the developer description. #5838."
     },
     {
       "id": "suggestions.review-and-start",
@@ -6679,7 +6680,7 @@
         "web/src/components/settings/FormFields.tsx",
         "web/src/components/setup/steps/SandboxStep.tsx"
       ],
-      "notes": "Each Settings row shows its label, tags (Needs restart, Web dashboard only, Terminal app only, Structured view only, Linux only), a lock on passphrase rows, the summary as its plain line (none without a summary, plugin rows included), and its section.field key with a copy button. The setup wizard hides the key. Every control is named by its row label. #5302."
+      "notes": "Each Settings row shows its label, tags (Needs restart, Web dashboard only, Terminal app only, Structured view only, Linux only), a lock on passphrase rows, the summary as its plain line (none without a summary, plugin rows included), and its section.field key with a copy button. The setup wizard hides the key. Every control is named by its row label and described by its tags, lock and summary; clicking the label focuses a single control, and a composite (list, object list, the logging, smart-rename-model and ACP defaults widgets) is a group named by the label. #5302, #5838."
     },
     {
       "id": "settings.row-key-reveal",

@@ -8,7 +8,6 @@ import { mockSettingsApis } from "./helpers/apiMocks";
 import { copiedBy } from "./helpers/clipboard";
 import type { Locator, Page } from "@playwright/test";
 
-const SHOTS = process.env.SETTINGS_ROW_SHOTS;
 const ELEV = { policy: "requires_elevation", reason: "sandbox config affects host isolation" };
 
 // Labels, summaries and flags copied from the real `#[setting]` attributes.
@@ -91,10 +90,6 @@ async function shown(key: Locator) {
 
 const height = async (l: Locator) => (await l.boundingBox())!.height;
 
-async function shot(page: Page, name: string) {
-  if (SHOTS) await page.screenshot({ path: `${SHOTS}/${name}.png`, fullPage: true });
-}
-
 test.describe("with a mouse", () => {
   test.use({ viewport: { width: 1280, height: 800 }, permissions: ["clipboard-read", "clipboard-write"] });
 
@@ -103,7 +98,6 @@ test.describe("with a mouse", () => {
     const key = keyText(page, "session.favorites_first");
     await expect(page.getByRole("switch", { name: "Favorites first" })).toBeVisible();
     expect(await shown(key)).toBe(false);
-    await shot(page, "1280-session");
 
     // Showing a key moves nothing: the hovered row keeps its height and the row below keeps its place.
     const unread = row(page, "session.unread_indicator");
@@ -116,7 +110,6 @@ test.describe("with a mouse", () => {
 
     await favorites.hover();
     await expect.poll(() => shown(key)).toBe(true);
-    await shot(page, "1280-session-hover");
     await page.mouse.move(0, 0);
     await expect.poll(() => shown(key)).toBe(false);
 
@@ -145,7 +138,6 @@ test.describe("on a phone", () => {
       await open(page, tab);
       await expect(keyText(page, key)).toBeVisible();
       expect(await shown(keyText(page, key))).toBe(true);
-      await shot(page, `375-${tab}`);
     }
   });
 });
