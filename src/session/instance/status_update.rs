@@ -64,12 +64,69 @@ fn capture_for_status(
         .unwrap_or_default()
 }
 
+/// One read of the hook file, taken at `read_at`.
+#[derive(Debug, Clone, Copy)]
+struct HookRead {
+    status: Status,
+    modified: Option<std::time::SystemTime>,
+    read_at: std::time::SystemTime,
+}
+
+impl HookRead {
+    fn load(instance_id: &str) -> Option<Self> {
+        let (status, modified) = crate::hooks::read_hook_observation(instance_id)?;
+        Some(Self {
+            status,
+            modified,
+            read_at: std::time::SystemTime::now(),
+        })
+    }
+
+    fn observation(self) -> tmux::detect::HookObservation {
+        tmux::detect::HookObservation {
+            status: self.status,
+            age: self
+                .modified
+                .and_then(|modified| self.read_at.duration_since(modified).ok()),
+        }
+    }
+
+    fn stamp(self) -> Option<HookStamp> {
+        Some(HookStamp {
+            status: self.status,
+            modified: self.modified?,
+            read_at: self.read_at,
+        })
+    }
+}
+
+/// Whether the hook evidence is unchanged since `last`: the same write, and no
+/// manifest age bound crossed since it was read.
+fn hook_reusable(
+    hook: Option<HookRead>,
+    last: Option<HookStamp>,
+    bounds: impl IntoIterator<Item = std::time::Duration>,
+) -> bool {
+    let Some(hook) = hook else {
+        return last.is_none();
+    };
+    let (Some(modified), Some(last)) = (hook.modified, last) else {
+        return false;
+    };
+    last.status == hook.status
+        && last.modified == modified
+        && !bounds.into_iter().any(|bound| {
+            let crossing = modified + bound;
+            crossing > last.read_at && crossing <= hook.read_at
+        })
+}
+
 /// Whether this poll can reuse the last verdict instead of capturing the pane.
 fn skip_capture(
     activity: Option<i64>,
     last_activity: Option<i64>,
     last_capture_second: Option<i64>,
-    has_hook: bool,
+    hook_reusable: bool,
     pending: bool,
     observation_key: Option<tmux::ObservationKey>,
     last_observation_key: Option<tmux::ObservationKey>,
@@ -79,7 +136,7 @@ fn skip_capture(
     };
     Some(activity) == last_activity
         && last_capture_second.is_some_and(|taken| taken > activity)
-        && !has_hook
+        && hook_reusable
         && !pending
         && observation_key == last_observation_key
 }
@@ -456,6 +513,7 @@ impl Instance {
                     self.detection.activity = None;
                     self.detection.captured_at = None;
                     self.detection.observation_key = None;
+                    self.detection.hook = None;
                     self.detection.ended = false;
                 }
             }
@@ -486,6 +544,7 @@ impl Instance {
             self.detection.activity = None;
             self.detection.captured_at = None;
             self.detection.observation_key = None;
+            self.detection.hook = None;
             self.detection.ended = false;
             self.detection.rule = Some(if reported {
                 crate::plugin::agent_integration::OWNED_RULE
@@ -522,11 +581,7 @@ impl Instance {
         let pane_tool =
             tmux::status_rules::detection_tool(&self.source_profile, &self.tool, &self.detect_as);
 
-        let hook =
-            crate::hooks::read_hook_status(&self.id).map(|status| tmux::detect::HookObservation {
-                status,
-                age: crate::hooks::read_hook_status_age(&self.id),
-            });
+        let hook = HookRead::load(&self.id);
 
         // A dead pane outranks every other signal, and only for a session that
         // reported hooks at all: a hookless agent's pane is allowed to end.
@@ -553,6 +608,7 @@ impl Instance {
         }
 
         // Agents still on hand-written detectors: the hook file decides.
+        let hook = hook.map(HookRead::observation);
         let hook =
             hook.filter(|_| !tmux::status_rules::has_rules(&self.source_profile, &pane_tool));
         if let Some(hook) = hook {
@@ -885,7 +941,7 @@ impl Instance {
         metadata: Option<&tmux::PaneMetadata>,
         agent: &str,
         rules_tool: &str,
-        hook: Option<tmux::detect::HookObservation>,
+        hook: Option<HookRead>,
         is_dead: bool,
     ) {
         // An edited command can make a named remedy stale, or due again, without moving the
@@ -912,13 +968,15 @@ impl Instance {
         };
         let live_owned =
             !policy.observe_ownership || self.live_pane_owned(session, metadata, None, is_dead);
-        let observation = tmux::Observation::new(osc_title, hook, live_owned);
+        let observation =
+            tmux::Observation::new(osc_title, hook.map(HookRead::observation), live_owned);
         let observation_key = plan.observation_key(&observation);
+        let hook_stamp = hook.and_then(HookRead::stamp);
         let screen_unchanged = skip_capture(
             activity,
             self.detection.activity,
             self.detection.captured_at,
-            hook.is_some(),
+            hook_reusable(hook, self.detection.hook, plan.hook_age_bounds()),
             self.detection.pending.is_some(),
             observation_key,
             self.detection.observation_key,
@@ -944,6 +1002,7 @@ impl Instance {
             self.detection.captured_at = Some(captured_at);
             self.detection.rule = Some(detection.rule);
             self.detection.observation_key = observation_key;
+            self.detection.hook = hook_stamp;
             return;
         };
 
@@ -992,6 +1051,7 @@ impl Instance {
         self.detection.captured_at = Some(captured_at);
         self.detection.rule = Some(detection.rule);
         self.detection.observation_key = observation_key;
+        self.detection.hook = hook_stamp;
         tracing::trace!(target: "session.store",
             "status '{}': manifest rule={} candidate={:?} visible={} -> {:?}",
             self.title, detection.rule, candidate, detection.visible, self.status);
@@ -1068,19 +1128,19 @@ mod tests {
 
     #[test]
     fn skip_capture_requires_an_unchanged_pane_captured_past_its_activity_second() {
-        // (activity, last activity, last capture second, has hook, pending) -> skip
+        // (activity, last activity, last capture second, hook reusable, pending) -> skip
         for (args, skip) in [
-            ((Some(100), Some(100), Some(101), false, false), true),
+            ((Some(100), Some(100), Some(101), true, false), true),
             // A pending proposal must be resolved by a capture, not skipped past.
-            ((Some(100), Some(100), Some(101), false, true), false),
-            ((Some(100), Some(100), Some(101), true, false), false),
-            ((Some(101), Some(100), Some(102), false, false), false),
-            ((None, None, Some(101), false, false), false),
-            ((Some(100), None, Some(101), false, false), false),
+            ((Some(100), Some(100), Some(101), true, true), false),
+            ((Some(100), Some(100), Some(101), false, false), false),
+            ((Some(101), Some(100), Some(102), true, false), false),
+            ((None, None, Some(101), true, false), false),
+            ((Some(100), None, Some(101), true, false), false),
             // A capture inside or before the activity second proves nothing (#3624).
-            ((Some(100), Some(100), Some(100), false, false), false),
-            ((Some(100), Some(100), Some(99), false, false), false),
-            ((Some(100), Some(100), None, false, false), false),
+            ((Some(100), Some(100), Some(100), true, false), false),
+            ((Some(100), Some(100), Some(99), true, false), false),
+            ((Some(100), Some(100), None, true, false), false),
         ] {
             let (activity, last, taken, hook, pending) = args;
             assert_eq!(
@@ -1089,6 +1149,131 @@ mod tests {
                 "{args:?}"
             );
         }
+    }
+
+    #[test]
+    fn hook_reusable_only_when_the_same_write_has_crossed_no_age_bound() {
+        use std::time::{Duration, SystemTime};
+        let secs = Duration::from_secs;
+        let t0 = SystemTime::UNIX_EPOCH + secs(1_000_000);
+        let stamp = |status, modified, read_at| HookStamp {
+            status,
+            modified,
+            read_at,
+        };
+        let read = |status, modified, read_at| HookRead {
+            status,
+            modified,
+            read_at,
+        };
+        let last = stamp(Status::Running, t0, t0 + secs(5));
+        let bounds = [secs(30), secs(900)];
+        for (case, hook, last, want) in [
+            (
+                "unchanged",
+                Some(read(Status::Running, Some(t0), t0 + secs(10))),
+                Some(last),
+                true,
+            ),
+            (
+                "rewritten",
+                Some(read(Status::Running, Some(t0 + secs(7)), t0 + secs(10))),
+                Some(last),
+                false,
+            ),
+            (
+                "same status rewritten",
+                Some(read(Status::Running, Some(t0 + secs(1)), t0 + secs(10))),
+                Some(last),
+                false,
+            ),
+            (
+                "status changed",
+                Some(read(Status::Idle, Some(t0), t0 + secs(10))),
+                Some(last),
+                false,
+            ),
+            (
+                "first bound crossed",
+                Some(read(Status::Running, Some(t0), t0 + secs(31))),
+                Some(last),
+                false,
+            ),
+            (
+                "first bound hit exactly",
+                Some(read(Status::Running, Some(t0), t0 + secs(30))),
+                Some(last),
+                false,
+            ),
+            (
+                "bound already crossed at the last read",
+                Some(read(Status::Running, Some(t0), t0 + secs(40))),
+                Some(stamp(Status::Running, t0, t0 + secs(35))),
+                true,
+            ),
+            (
+                "second bound crossed",
+                Some(read(Status::Running, Some(t0), t0 + secs(901))),
+                Some(stamp(Status::Running, t0, t0 + secs(35))),
+                false,
+            ),
+            (
+                "no mtime",
+                Some(read(Status::Running, None, t0 + secs(10))),
+                Some(last),
+                false,
+            ),
+            (
+                "no previous stamp",
+                Some(read(Status::Running, Some(t0), t0 + secs(10))),
+                None,
+                false,
+            ),
+            ("no hook, none before", None, None, true),
+            ("hook removed", None, Some(last), false),
+        ] {
+            assert_eq!(hook_reusable(hook, last, bounds), want, "{case}");
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn unchanged_hooked_session_costs_no_capture_until_the_hook_is_rewritten() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut inst = Instance::new("aoe_test_5788_hook_skip", "/tmp");
+        inst.tool = "claude".into();
+        inst.view = crate::session::View::Terminal;
+        let name = tmux::Session::generate_name(&inst.id, &inst.title);
+        let cache = crate::tmux::SessionCacheGuard::capture();
+        cache.force_present(&[name.as_str()]);
+        let metadata = agent_pane_metadata("claude", Some(100));
+        write_hook_status(&inst.id, "idle");
+
+        let mut poll_forks = |inst: &mut Instance| {
+            let _ = crate::tmux::fork_probe::take();
+            let _probe = crate::tmux::fork_probe::arm();
+            inst.update_status_with_metadata(Some(&metadata), None);
+            crate::tmux::fork_probe::take()
+        };
+
+        assert!(poll_forks(&mut inst) > 0, "the first poll captures");
+        assert_eq!(poll_forks(&mut inst), 0, "an unchanged hook and screen");
+        assert_eq!(poll_forks(&mut inst), 0, "and again");
+
+        let status = crate::hooks::hook_status_dir(&inst.id)
+            .expect("hook dir")
+            .join("status");
+        std::fs::File::options()
+            .write(true)
+            .open(&status)
+            .and_then(|file| {
+                file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(5))
+            })
+            .expect("rewrite the hook mtime");
+        assert!(poll_forks(&mut inst) > 0, "a hook write captures");
+        assert_eq!(poll_forks(&mut inst), 0, "once");
+
+        crate::hooks::cleanup_hook_status_dir(&inst.id);
     }
 
     #[test]
@@ -1119,7 +1304,7 @@ mod tests {
                     Some(100),
                     Some(100),
                     Some(101),
-                    false,
+                    true,
                     false,
                     current,
                     previous

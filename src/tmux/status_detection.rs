@@ -48,6 +48,13 @@ impl<'a> DetectionPlan<'a> {
         )
     }
 
+    /// Hook ages at which a manifest rule's verdict can change without a hook write.
+    pub fn hook_age_bounds(&self) -> impl Iterator<Item = std::time::Duration> + '_ {
+        self.detector
+            .into_iter()
+            .flat_map(|detector| detector.hook_age_bounds())
+    }
+
     pub fn observation_key(&self, observation: &Observation<'_>) -> Option<ObservationKey> {
         self.detector
             .and_then(|detector| detector.observation_key(observation))

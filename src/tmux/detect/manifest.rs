@@ -522,6 +522,14 @@ impl Rule {
 }
 
 impl Manifest {
+    /// Ages at which a hook rule stops matching (`age < max`).
+    pub(super) fn hook_age_bounds(&self) -> impl Iterator<Item = std::time::Duration> + '_ {
+        self.rules
+            .iter()
+            .filter(|rule| rule.is_hook)
+            .filter_map(|rule| rule.max_age)
+    }
+
     pub(super) fn parse(source: &str, evidence_names: &[&str]) -> anyhow::Result<Self> {
         let mut raw: RawManifest = toml::from_str(source)?;
         let templates: RawTemplates = toml::from_str(SHARED_TEMPLATES)?;
