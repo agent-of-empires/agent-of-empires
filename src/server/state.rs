@@ -95,7 +95,13 @@ pub(super) struct ChangedFilesEntry {
     files: Vec<crate::git::diff::DiffFile>,
 }
 
-pub const CHANGED_FILES_TTL: std::time::Duration = std::time::Duration::from_millis(1500);
+/// Freshness for the per-file endpoint, which reads the cached list to decide
+/// diff vs full-file fallback.
+pub const CHANGED_FILES_CONTENTS_TTL: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// Freshness for the list endpoint, just above the web client's 10 s poll
+/// (`web/src/hooks/useDiffFiles.ts`) so a single viewer's polls mostly hit.
+pub const CHANGED_FILES_LIST_TTL: std::time::Duration = std::time::Duration::from_secs(11);
 
 /// Per-profile entry tracking a live `FileWatchService` subscription and the
 /// `tokio::spawn`ed forwarder that drains its receiver into
@@ -431,13 +437,14 @@ impl AppState {
     }
 
     /// Read-through cache over `compute_changed_files`. Returns a fresh scan
-    /// when the cached entry is missing or older than `CHANGED_FILES_TTL`;
+    /// when the cached entry is missing or older than `ttl`;
     /// errors are never cached. Safe to call from `spawn_blocking` (the lock is
     /// a `std::sync::RwLock`, held only across the map lookup/insert).
     pub fn changed_files_cached(
         &self,
         repo_path: &std::path::Path,
         base: crate::git::diff::DiffBase<'_>,
+        ttl: std::time::Duration,
     ) -> crate::git::error::Result<Vec<crate::git::diff::DiffFile>> {
         use crate::git::diff::DiffBase;
         let key = (
@@ -449,16 +456,17 @@ impl AppState {
         );
         if let Ok(cache) = self.changed_files_cache.read() {
             if let Some(entry) = cache.get(&key) {
-                if entry.refreshed_at.elapsed() < CHANGED_FILES_TTL {
+                if entry.refreshed_at.elapsed() < ttl {
                     return Ok(entry.files.clone());
                 }
             }
         }
+        tracing::debug!(target: "server.diff", repo = %key.0, base = %key.1, "changed files scan");
         let files = crate::git::diff::compute_changed_files_against(repo_path, base)?;
         if let Ok(mut cache) = self.changed_files_cache.write() {
             // Drop expired entries while we hold the write lock so the map can't
             // grow without bound across stale (repo, base) combinations.
-            cache.retain(|_, e| e.refreshed_at.elapsed() < CHANGED_FILES_TTL);
+            cache.retain(|_, e| e.refreshed_at.elapsed() < CHANGED_FILES_LIST_TTL);
             cache.insert(
                 key,
                 ChangedFilesEntry {
@@ -607,6 +615,41 @@ mod tests {
                 .contains_key("held-key"),
             "a key with a live holder must survive pruning"
         );
+    }
+
+    #[test]
+    fn changed_files_cache_honors_the_callers_ttl() {
+        use crate::git::diff::{DiffBase, DiffFile, FileStatus};
+        let state = test_support::build_test_app_state(vec![]);
+        let dir = tempfile::tempdir().unwrap();
+        let key = (
+            dir.path().to_string_lossy().into_owned(),
+            "head".to_string(),
+        );
+        state.changed_files_cache.write().unwrap().insert(
+            key,
+            ChangedFilesEntry {
+                refreshed_at: std::time::Instant::now()
+                    - CHANGED_FILES_CONTENTS_TTL
+                    - std::time::Duration::from_secs(1),
+                files: vec![DiffFile {
+                    path: "a.rs".into(),
+                    old_path: None,
+                    status: FileStatus::Modified,
+                    additions: 1,
+                    deletions: 0,
+                }],
+            },
+        );
+
+        let listed = state
+            .changed_files_cached(dir.path(), DiffBase::Head, CHANGED_FILES_LIST_TTL)
+            .unwrap();
+        assert_eq!(listed.len(), 1, "the list TTL still serves the entry");
+        // A miss rescans; the tempdir is not a repository, so the rescan errors.
+        assert!(state
+            .changed_files_cached(dir.path(), DiffBase::Head, CHANGED_FILES_CONTENTS_TTL)
+            .is_err());
     }
 
     #[test]

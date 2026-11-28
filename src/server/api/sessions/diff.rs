@@ -322,7 +322,11 @@ pub async fn session_diff_files(
                 DiffScope::Uncommitted => None,
             };
             let changed = scan_state
-                .changed_files_cached(path, scope_base(query.scope, &base_branch))
+                .changed_files_cached(
+                    path,
+                    scope_base(query.scope, &base_branch),
+                    crate::server::state::CHANGED_FILES_LIST_TTL,
+                )
                 .unwrap_or_default();
 
             for f in changed {
@@ -442,7 +446,11 @@ pub async fn session_diff_file(
             // traversal and containment checks are the security boundary.
             let base = scope_base(query.scope, &base_branch);
             let changed_files = scan_state
-                .changed_files_cached(repo_path, base)
+                .changed_files_cached(
+                    repo_path,
+                    base,
+                    crate::server::state::CHANGED_FILES_CONTENTS_TTL,
+                )
                 .map_err(|e| DiffFileError::Internal(e.into()))?;
             let (canonical_path, is_changed) =
                 match validate_diff_path(repo_path, file_path, &changed_files) {
