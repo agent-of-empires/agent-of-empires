@@ -637,7 +637,23 @@ describe("applyEvent / background tasks", () => {
       },
     } as AcpEvent;
     const state = [start("a"), workflow].reduce((s, e, i) => ev(s, i + 1, e), emptyAcpState());
-    expect(shellTasks(state.backgroundTasks, state.workflowRuns).map((t) => t.taskId)).toEqual(["a"]);
+    expect(shellTasks(state.backgroundTasks).map((t) => t.taskId)).toEqual(["a"]);
+  });
+
+  it("keeps a shell that reuses a finished workflow's id and name", () => {
+    const workflow = {
+      BackgroundTaskStarted: {
+        task_id: "t1",
+        tool_call_id: "toolu_wf",
+        description: "build",
+        workflow: { run_id: "wf_1", name: "build" },
+      },
+    } as AcpEvent;
+    const finish = { BackgroundTaskFinished: { task_id: "t1", status: "completed" } } as AcpEvent;
+    const shell = { BackgroundTaskStarted: { task_id: "t1", description: "build" } } as AcpEvent;
+    const state = [workflow, finish, shell].reduce((s, e, i) => ev(s, i + 1, e), emptyAcpState());
+    expect(state.workflowRuns.toolu_wf).toMatchObject({ taskId: "t1", name: "build" });
+    expect(shellTasks(state.backgroundTasks).map((t) => t.taskId)).toEqual(["t1"]);
   });
 
   it("keeps a finish a stale snapshot would reopen, but lets a reused task id restart", () => {
@@ -758,12 +774,13 @@ describe("applyReducedState / workflow runs", () => {
     let state = applyReducedState(
       { ...emptyAcpState(), backgroundAgents: [agent] },
       reducedState({
-        background_tasks: [{ task_id: "wfx", command: "drafts", status: "running" }],
+        background_tasks: [{ task_id: "wfx", command: "drafts", status: "running", workflow: true }],
         workflow_runs: [{ task_id: "wfx", tool_call_id: "toolu_wf", name: "drafts" }],
       }),
     );
     const live = () => workflowRunning(state.workflowRuns.toolu_wf, state.backgroundTasks, state.backgroundAgents);
     expect(state.workflowRuns.toolu_wf).toMatchObject({ taskId: "wfx", name: "drafts" });
+    expect(shellTasks(state.backgroundTasks)).toEqual([]);
     expect(live()).toBe(true);
     state = ev(state, 1, { BackgroundTaskFinished: { task_id: "wfx", ended_at: "2026-10-30T10:01:00Z" } });
     expect(live()).toBe(false);
