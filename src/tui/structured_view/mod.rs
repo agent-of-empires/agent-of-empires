@@ -20,7 +20,7 @@ use anyhow::{Context, Result};
 use crossterm::event::{
     Event as CrosstermEvent, EventStream, KeyEventKind, KeyModifiers, MouseEventKind,
 };
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use tokio::time::Instant;
@@ -396,6 +396,7 @@ pub async fn run_for_endpoint(
                 match ws_msg {
                     Some(msg) => {
                         apply_ws_message(&mut state, &mut toast_deadline, msg).await;
+                        apply_ready_ws_messages(&mut state, &mut toast_deadline).await;
                         redraw(terminal, theme, &mut state)?;
                     }
                     None => {
@@ -1104,6 +1105,24 @@ pub(super) fn handle_hover(state: &mut StructuredViewState, col: u16, row: u16) 
         None => false,
     };
     changed
+}
+
+/// Messages applied per redraw after the one that woke the loop.
+const WS_COALESCE_MAX: usize = 64;
+
+/// Apply the WS messages already queued, up to [`WS_COALESCE_MAX`], so a burst
+/// costs one redraw. Shared with the embedded variant.
+async fn apply_ready_ws_messages(
+    state: &mut StructuredViewState,
+    toast_deadline: &mut Option<Instant>,
+) {
+    for _ in 0..WS_COALESCE_MAX {
+        let Some(ws) = state.ws.as_mut() else { break };
+        let Some(Some(msg)) = ws.recv().now_or_never() else {
+            break;
+        };
+        apply_ws_message(state, toast_deadline, msg).await;
+    }
 }
 
 /// Async pull from the structured view WebSocket. `None` when no ws handle is

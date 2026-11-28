@@ -20,8 +20,8 @@ use tokio::time::Instant;
 
 use super::state::{StructuredViewState, ToastKind};
 use super::{
-    apply_ws_message, drain_plugin_toast, handle_terminal_event, render, set_toast, setup_view,
-    PluginPoll, ViewSetup,
+    apply_ready_ws_messages, apply_ws_message, drain_plugin_toast, handle_terminal_event, render,
+    set_toast, setup_view, PluginPoll, ViewSetup,
 };
 use crate::acp::client::WsMessage;
 use crate::daemon::DaemonEndpoint;
@@ -608,6 +608,7 @@ impl EmbeddedView {
         match event {
             EmbeddedEvent::Ws(Some(msg)) => {
                 apply_ws_message(&mut self.state, &mut self.toast_deadline, msg).await;
+                apply_ready_ws_messages(&mut self.state, &mut self.toast_deadline).await;
             }
             EmbeddedEvent::Ws(None) => {
                 // Channel closed without an error frame: treat as a disconnect so
