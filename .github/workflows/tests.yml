@@ -351,9 +351,10 @@ jobs:
     name: Cargo Test (macos)
     needs: [macos-gate, cargo-linux]
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || !startsWith(github.head_ref, 'release-plz-')) && (needs.macos-gate.result != 'success' || needs.macos-gate.outputs.run == 'true') && (github.event_name == 'push' || needs.cargo-linux.result == 'success' || needs.cargo-linux.result == 'skipped') }}
-    # Same-repo runs use the self-hosted Mac minis; fork code never runs there.
+    # Fork and Dependabot PRs run untrusted build code, so they stay off the
+    # self-hosted Mac minis. The author check covers re-runs by someone else.
     # Killswitch: repo variable AOE_MINI_DISABLED=true sends every run to macos-latest.
-    runs-on: ${{ ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) || vars.AOE_MINI_DISABLED == 'true') && 'macos-latest' || fromJSON('["self-hosted","macOS","ARM64","aoe-mini"]') }}
+    runs-on: ${{ ((github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || github.actor == 'dependabot[bot]' || github.event.pull_request.user.login == 'dependabot[bot]')) || vars.AOE_MINI_DISABLED == 'true') && 'macos-latest' || fromJSON('["self-hosted","macOS","ARM64","aoe-mini"]') }}
     permissions:
       contents: read
     # Allow cold compilation and both test stages within a bounded job.
