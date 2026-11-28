@@ -3025,6 +3025,12 @@ impl App {
         plan_disk_refresh(live_idle, heartbeat_due, dirty, full_heartbeat_deferred)
     }
 
+    /// Stops the feed first, so the restart's disconnect doesn't replace its takeover.
+    fn restart_connected_daemon(&mut self, daemon: crate::daemon::DaemonIncarnation) {
+        self.home.session_feed.suspend_for_dashboard();
+        self.start_daemon_restart(daemon);
+    }
+
     fn start_daemon_restart(&mut self, daemon: crate::daemon::DaemonIncarnation) {
         let (stage_sender, stage) = tokio::sync::watch::channel("Starting restart".to_owned());
         let (done, result) = tokio::sync::oneshot::channel();
@@ -3204,6 +3210,7 @@ impl App {
         }
         match action {
             Action::StopDashboard => self.request_dashboard_stop(),
+            Action::RestartDaemon(daemon) => self.restart_connected_daemon(daemon),
             Action::Quit => self.should_quit = true,
             Action::RecheckAgents => self.spawn_tool_detection(true),
             Action::AttachSession(id) => {
@@ -3700,6 +3707,8 @@ pub(super) enum DashboardStopRequest {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     StopDashboard,
+    /// Restart the connected, older Daemon from Connections.
+    RestartDaemon(crate::daemon::DaemonIncarnation),
     Quit,
     RecheckAgents,
     AttachSession(String),
@@ -6607,6 +6616,58 @@ mod tests {
         app.home.apply_session_feed();
         assert_eq!(app.home.offline_attention, A::Offline);
         assert!(takeover(&mut app).contains("[ r Reconnect ]"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn r_in_connections_restarts_a_connected_daemon_on_another_version() {
+        use crate::tui::dialogs::{DaemonAttention as A, SkewRemedy};
+        use crate::tui::session_feed::{SidebarSource, VersionMismatch};
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::get_profile_dir("test").unwrap();
+        let mut app = App::new(
+            "test",
+            AvailableTools::with_tools(&[]),
+            true,
+            false,
+            crate::file_watch::FileWatchService::noop(),
+        )
+        .unwrap();
+        let daemon = crate::daemon::DaemonIncarnation::sample("old");
+        app.home
+            .session_feed
+            .set_version_mismatch_for_test(Some(VersionMismatch {
+                attention: A::VersionSkew(SkewRemedy::Restart(daemon)),
+                detail: "v1.0.0, AoE is v1.0.1".into(),
+            }));
+        app.home.set_sidebar_source(SidebarSource::Daemon, None);
+        assert_eq!(
+            app.home.daemon_attention(),
+            Some(A::VersionSkew(SkewRemedy::Restart(daemon)))
+        );
+        app.home
+            .handle_key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SHIFT), None);
+        assert!(app.home.connections_view.is_some());
+        let action = app
+            .home
+            .handle_key(KeyEvent::from(KeyCode::Char('r')), None);
+        assert_eq!(action, Some(Action::RestartDaemon(daemon)));
+        assert!(app.home.connections_view.is_none());
+
+        app.restart_connected_daemon(daemon);
+        assert!(app.daemon_restart.is_some());
+        assert_eq!(app.home.sidebar_source, SidebarSource::Disconnected);
+        assert_eq!(app.home.offline_attention, A::Restarting);
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while app.daemon_restart.is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "restart never settled"
+            );
+            app.poll_daemon_restart();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        app.home.session_feed = crate::tui::session_feed::SessionFeed::new();
     }
 
     #[tokio::test]

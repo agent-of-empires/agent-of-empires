@@ -2649,6 +2649,18 @@ impl HomeView {
             }
         }
 
+        if self.connections_view.is_some()
+            && key.code == KeyCode::Char('r')
+            && key.modifiers == KeyModifiers::NONE
+        {
+            if let Some(daemon) = self
+                .daemon_attention()
+                .and_then(crate::tui::dialogs::DaemonAttention::restartable)
+            {
+                self.connections_view = None;
+                return Some(Action::RestartDaemon(daemon));
+            }
+        }
         if let Some(view) = &mut self.connections_view {
             match view.handle_key(key, self.strict_hotkeys, std::time::Instant::now()) {
                 DialogResult::Continue => {}

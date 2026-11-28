@@ -52,7 +52,7 @@ pub use command_palette::{
     builtin_commands, CommandPaletteDialog, PaletteAction, PaletteCommand, PaletteGroup,
 };
 pub use confirm::ConfirmDialog;
-pub use connections::{ConnectionsView, DaemonAttention, WebState};
+pub use connections::{ConnectionsView, DaemonAttention, SkewRemedy, WebState};
 pub use context_menu::{ContextMenuAction, ContextMenuDialog};
 pub use create_hook_failed::{CreateHookFailedAction, CreateHookFailedDialog};
 pub use custom_instruction::CustomInstructionDialog;

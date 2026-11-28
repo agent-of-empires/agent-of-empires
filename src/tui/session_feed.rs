@@ -46,6 +46,56 @@ fn classify_connect_failure(error: &anyhow::Error) -> SessionFeedResult {
     }
 }
 
+/// A reachable local Daemon on this protocol but another aoe version.
+#[derive(Debug, Clone)]
+pub(crate) struct VersionMismatch {
+    pub attention: crate::tui::dialogs::DaemonAttention,
+    /// Both versions, for the Connections row.
+    pub detail: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum VersionOrder {
+    Older,
+    Newer,
+}
+
+/// `None` when the versions match. An unknown or unparsable Daemon version counts as older.
+fn compare_versions(daemon: Option<&str>, app: &str) -> Option<VersionOrder> {
+    let parse = |version: &str| semver::Version::parse(version).ok();
+    let (Some(daemon), Some(app)) = (daemon.and_then(parse), parse(app)) else {
+        return Some(VersionOrder::Older);
+    };
+    match daemon.cmp(&app) {
+        std::cmp::Ordering::Equal => None,
+        std::cmp::Ordering::Less => Some(VersionOrder::Older),
+        std::cmp::Ordering::Greater => Some(VersionOrder::Newer),
+    }
+}
+
+fn version_mismatch(daemon: Option<&str>) -> Option<VersionMismatch> {
+    use crate::daemon::OutdatedDaemonRemedy as Remedy;
+    use crate::tui::dialogs::{DaemonAttention, SkewRemedy};
+    let app = env!("CARGO_PKG_VERSION");
+    let remedy = match compare_versions(daemon, app)? {
+        VersionOrder::Newer => SkewRemedy::Newer,
+        VersionOrder::Older => match crate::cli::serve::daemon_pid()
+            .map_or(Remedy::External, crate::cli::serve::outdated_daemon_remedy)
+        {
+            Remedy::Restart(daemon) => SkewRemedy::Restart(daemon),
+            Remedy::Command => SkewRemedy::Command,
+            Remedy::External => SkewRemedy::Manual,
+        },
+    };
+    let daemon = daemon.map_or("unknown version".to_owned(), |version| {
+        format!("v{version}")
+    });
+    Some(VersionMismatch {
+        attention: DaemonAttention::VersionSkew(remedy),
+        detail: format!("{daemon}, AoE is v{app}"),
+    })
+}
+
 /// Where the sidebar's daemon-owned state currently comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SidebarSource {
@@ -874,6 +924,7 @@ pub struct SessionFeed {
     cityhall: Arc<AtomicBool>,
     /// Whether the attached Daemon serves read-only, also a handshake property.
     read_only: Arc<AtomicBool>,
+    version_mismatch: Arc<std::sync::Mutex<Option<VersionMismatch>>>,
     commands: Option<tokio::sync::mpsc::Sender<SessionCommand>>,
     pending: HashMap<String, PendingCommand>,
     pending_creations: HashMap<String, PendingCreation>,
@@ -916,6 +967,7 @@ impl SessionFeed {
             native_grant: Arc::new(AtomicU64::new(0)),
             cityhall: Arc::new(AtomicBool::new(false)),
             read_only: Arc::new(AtomicBool::new(false)),
+            version_mismatch: Arc::default(),
             commands: None,
             pending: HashMap::new(),
             pending_creations: HashMap::new(),
@@ -961,6 +1013,8 @@ impl SessionFeed {
         self.cityhall = cityhall.clone();
         let read_only = Arc::new(AtomicBool::new(false));
         self.read_only = read_only.clone();
+        let mismatch_cell = Arc::new(std::sync::Mutex::new(None));
+        self.version_mismatch = mismatch_cell.clone();
         let (commands, requests) = tokio::sync::mpsc::channel::<SessionCommand>(COMMAND_CAPACITY);
         self.commands = Some(commands);
         let (progress, progress_receiver) = tokio::sync::watch::channel(None);
@@ -986,6 +1040,11 @@ impl SessionFeed {
                 diagnostics.send_replace(connection.info().owner_diagnostics.clone());
                 cityhall.store(connection.info().cityhall_mode, Ordering::SeqCst);
                 read_only.store(connection.info().read_only, Ordering::SeqCst);
+                let app_version = connection.info().app_version.clone();
+                let mismatch =
+                    tokio::task::spawn_blocking(move || version_mismatch(app_version.as_deref()))
+                        .await?;
+                *mismatch_cell.lock().unwrap() = mismatch;
                 set_grant(&grant, connection.mutations_allowed());
                 set_grant(&native_grant, connection.native_interaction_allowed());
                 quit_control.send_replace(Some(QuitCancellationHandle {
@@ -1136,6 +1195,10 @@ impl SessionFeed {
     /// True when the attached Daemon was started read-only.
     pub(crate) fn daemon_read_only(&self) -> bool {
         self.read_only.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn version_mismatch(&self) -> Option<VersionMismatch> {
+        self.version_mismatch.lock().unwrap().clone()
     }
 
     pub(crate) fn native_interaction_available(&self) -> bool {
@@ -2704,6 +2767,10 @@ impl SessionFeed {
     }
 
     #[cfg(test)]
+    pub(crate) fn set_version_mismatch_for_test(&self, mismatch: Option<VersionMismatch>) {
+        *self.version_mismatch.lock().unwrap() = mismatch;
+    }
+
     pub(crate) fn set_cityhall_for_test(&self, cityhall: bool) {
         self.cityhall.store(cityhall, Ordering::SeqCst);
     }
@@ -2794,6 +2861,28 @@ impl Drop for SessionFeed {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_daemon_on_another_aoe_version_is_outdated_unless_it_is_newer() {
+        use super::{compare_versions, VersionOrder::*};
+        // (daemon version, this aoe, expected)
+        let cases = [
+            (Some("1.22.1"), "1.22.1", None),
+            (Some("1.22.0"), "1.22.1", Some(Older)),
+            (Some("1.21.9"), "1.22.1", Some(Older)),
+            (Some("1.22.1-rc.1"), "1.22.1", Some(Older)),
+            (None, "1.22.1", Some(Older)),
+            (Some("not a version"), "1.22.1", Some(Older)),
+            (Some("1.23.0"), "1.22.1", Some(Newer)),
+        ];
+        for (daemon, app, expected) in cases {
+            assert_eq!(
+                compare_versions(daemon, app),
+                expected,
+                "{daemon:?} vs {app}"
+            );
+        }
+    }
+
     use super::*;
 
     #[test]

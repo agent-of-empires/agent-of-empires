@@ -170,9 +170,13 @@ impl HomeView {
         {
             return Some(DaemonAttention::OutcomeUnknown);
         }
+        let version_skew = self.version_skew();
         match self.sidebar_source {
             SidebarSource::Connecting => None,
             SidebarSource::Disconnected => Some(self.offline_attention),
+            SidebarSource::Daemon if version_skew.is_some() => {
+                version_skew.map(|skew| skew.attention)
+            }
             SidebarSource::Daemon
                 if self.session_feed.cityhall_mode()
                     || self.session_feed.any_pending()
@@ -187,6 +191,20 @@ impl HomeView {
             }
             SidebarSource::Daemon => Some(DaemonAttention::ReadOnly),
         }
+    }
+
+    /// The Daemon's version skew while it is connected and not serving a City Hall client.
+    fn version_skew(&self) -> Option<crate::tui::session_feed::VersionMismatch> {
+        (self.sidebar_source == crate::tui::session_feed::SidebarSource::Daemon
+            && !self.session_feed.cityhall_mode())
+        .then(|| self.session_feed.version_mismatch())
+        .flatten()
+    }
+
+    /// Both versions, for the Connections row.
+    pub(in crate::tui) fn version_skew_detail(&self) -> Option<String> {
+        let skew = self.version_skew()?;
+        (self.daemon_attention() == Some(skew.attention)).then_some(skew.detail)
     }
 
     /// What the footer used to call "Runtime ready": connected, nothing applying, and native
