@@ -9,6 +9,7 @@ import {
   type ActivityRow,
   type BackgroundAgent,
   type BackgroundShell,
+  type Elicitation,
   type QueuedPrompt,
   type SubagentRecord,
   type LifecycleRun,
@@ -256,6 +257,10 @@ export function loadPersistedState(sessionId: string): AcpState | undefined {
       } else {
         // Merge over defaults so entries from an older bundle gain newly added fields.
         base = { ...emptyAcpState(), ...(state as AcpState) };
+        // Entries cached before URL elicitation have no `mode`; they were all forms.
+        base.pendingElicitations = base.pendingElicitations.map((e) =>
+          (e as Partial<Elicitation>).mode ? e : ({ ...e, mode: "form" } as Elicitation),
+        );
       }
     }
     // Unconfirmed rows outlive a missing or evicted transcript.
