@@ -617,7 +617,8 @@ while True:
                 );
                 control.write_all(b"R").unwrap();
                 let result = receiver
-                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    // Below the grace, so only an early return passes.
+                    .recv_timeout(Duration::from_secs(10))
                     .expect("helper must return once the group settles, not after the grace");
                 worker.join().unwrap();
                 result
