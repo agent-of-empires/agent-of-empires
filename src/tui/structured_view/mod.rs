@@ -2035,6 +2035,7 @@ fn redraw(
     theme: &Theme,
     state: &mut StructuredViewState,
 ) -> Result<()> {
+    crate::tui::draw_rate::note_draw();
     terminal.draw(|f| {
         // Stash the pane geometry this frame draws with so mouse events
         // hit-test against what is actually on screen. The full-screen

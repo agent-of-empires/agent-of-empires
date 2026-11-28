@@ -5196,4 +5196,145 @@ mod tests {
             "{rows:?}"
         );
     }
+
+    fn bench_row(id: usize, group: usize, kind: TranscriptRowKind, text: String) -> TranscriptRow {
+        TranscriptRow {
+            id: format!("r-{id}"),
+            group_id: format!("g-{group}"),
+            kind,
+            at: crate::time::Timestamp::now(),
+            text,
+            tool_call_id: None,
+            tool: None,
+            output: Vec::new(),
+            attachments: Vec::new(),
+            origin_plugin: None,
+            merged_prompt_ids: Vec::new(),
+            diff_comments: None,
+            elicitation_answers: Vec::new(),
+            async_subagent: false,
+            message_start: false,
+        }
+    }
+
+    /// 60% message chunks (groups of 50), 20% tool start/complete pairs (half
+    /// Edit calls with 200-line diffs), 10% thinking, 10% user prompts.
+    fn bench_rows(n: usize) -> Vec<TranscriptRow> {
+        let diff_text = |tag: &str| {
+            (0..200)
+                .map(|i| format!("line {i} {tag}\n"))
+                .collect::<String>()
+        };
+        let mut rows = Vec::with_capacity(n);
+        let (mut msg, mut tool) = (0, 0);
+        while rows.len() < n {
+            let id = rows.len();
+            match id % 10 {
+                0..=5 => {
+                    let group = msg / 50;
+                    let mut row = bench_row(
+                        id,
+                        group,
+                        TranscriptRowKind::Message,
+                        format!("chunk {msg} of the agent reply with some words\n"),
+                    );
+                    row.message_start = msg % 50 == 0;
+                    msg += 1;
+                    rows.push(row);
+                }
+                6 | 7 => {
+                    let call_id = format!("tc-{tool}");
+                    let edit = tool % 2 == 0;
+                    let mut start = bench_row(
+                        id,
+                        id,
+                        TranscriptRowKind::ToolStart,
+                        if edit { "Edit" } else { "Bash" }.into(),
+                    );
+                    start.tool_call_id = Some(call_id.clone());
+                    start.tool = Some(crate::acp::state::ToolCall {
+                        id: call_id.clone(),
+                        name: if edit { "Edit" } else { "Bash" }.into(),
+                        kind: if edit { "edit" } else { "execute" }.into(),
+                        args_preview: String::new(),
+                        prompt: None,
+                        started_at: crate::time::Timestamp::now(),
+                        parent_tool_call_id: None,
+                        memory_recall: None,
+                        diffs: if edit {
+                            vec![crate::acp::state::DiffPreview {
+                                path: format!("src/file_{tool}.rs"),
+                                old_text: Some(diff_text("old")),
+                                new_text: Some(diff_text("new")),
+                                created_at: crate::time::Timestamp::now(),
+                            }]
+                        } else {
+                            Vec::new()
+                        },
+                    });
+                    let mut done =
+                        bench_row(id + 1, id, TranscriptRowKind::ToolComplete, "ok".into());
+                    done.tool_call_id = Some(call_id);
+                    tool += 1;
+                    rows.push(start);
+                    rows.push(done);
+                }
+                8 => rows.push(bench_row(
+                    id,
+                    id,
+                    TranscriptRowKind::Thinking,
+                    "weighing the options".into(),
+                )),
+                _ => rows.push(bench_row(
+                    id,
+                    id,
+                    TranscriptRowKind::UserPrompt,
+                    "please continue".into(),
+                )),
+            }
+        }
+        rows.truncate(n);
+        rows
+    }
+
+    /// `cargo test --profile dev-release --lib bench_structured_render -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_structured_render() {
+        use std::time::Instant;
+        const FRAMES: usize = 200;
+        let theme = crate::tui::styles::load_theme_with_mode("empire", false);
+        for n in [2_000, 20_000] {
+            let mut state = test_state();
+            state.transcript.set_rows(bench_rows(n));
+            let mut terminal = Terminal::new(TestBackend::new(160, 50)).expect("terminal");
+            let mut draw = || {
+                terminal
+                    .draw(|f| {
+                        render(f, f.area(), &theme, &state, true);
+                    })
+                    .expect("draw");
+            };
+            draw();
+            let mut times: Vec<_> = (0..FRAMES)
+                .map(|_| {
+                    let start = Instant::now();
+                    draw();
+                    start.elapsed()
+                })
+                .collect();
+            times.sort();
+            println!(
+                "render rows={n} p50={:?} p99={:?}",
+                times[FRAMES / 2],
+                times[FRAMES * 99 / 100]
+            );
+        }
+
+        let rows = bench_rows(20_000);
+        let mut transcript = AcpTranscript::new("s-1");
+        let start = Instant::now();
+        transcript.merge_server_rows(rows);
+        println!("merge_server_rows rows=20000 took={:?}", start.elapsed());
+    }
 }
