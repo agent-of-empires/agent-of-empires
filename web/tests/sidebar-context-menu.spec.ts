@@ -253,18 +253,24 @@ test.describe("Sidebar Switch view (#2252)", () => {
       (r: Route) => r.fulfill({ status: 500 }),
       (r: Route) => r.abort("failed"),
     ];
-    await page.route("**/api/sessions/*/acp/disable", (r) => failures.shift()!(r));
+    let disableRequests = 0;
+    await page.route("**/api/sessions/*/acp/disable", (r) => {
+      disableRequests++;
+      return failures.shift()!(r);
+    });
 
     await openSwitchMenu(page, "Refused handoff");
     const dialog = page.locator("[data-testid='switch-view-dialog']");
     const confirm = page.locator("[data-testid='switch-view-confirm']");
     await expect(confirm).toBeEnabled();
     await confirm.click();
+    await expect.poll(() => disableRequests).toBe(1);
     await expect(dialog.getByRole("alert").filter({ hasText: guidance })).toBeVisible();
 
     // A 500 with no body, then a network failure: the same dialog shows a generic message.
-    for (const _ of [1, 2]) {
+    for (const attempt of [2, 3]) {
       await confirm.click();
+      await expect.poll(() => disableRequests).toBe(attempt);
       await expect(dialog.getByRole("alert")).toHaveText("Failed to switch to terminal");
       await expect(confirm).toBeEnabled();
     }
