@@ -7,6 +7,7 @@ import {
   type ActivityRow,
   type BackgroundAgent,
   type BackgroundAgentStatus,
+  type BackgroundTask,
   type SubagentRecord,
   type WorkflowRun,
 } from "../../lib/acpTypes";
@@ -24,7 +25,7 @@ export interface BackgroundAgentsContextValue {
   /** Stops one subagent; failures surface as a session error. */
   cancelSubagent?: (childId: string) => Promise<void>;
   workflowRuns?: Record<string, WorkflowRun>;
-  backgroundTasks?: string[];
+  backgroundTasks?: BackgroundTask[];
   /** Opens the Background pane, on one agent's detail when given its id. */
   openPane?: (agentId?: string) => void;
   /** Cancel is unavailable: a read-only server or a trashed/archived session. */
@@ -131,21 +132,23 @@ export function useWorkflowRun(toolCallId: string): WorkflowRun | undefined {
   return useContext(BackgroundAgentsContext).workflowRuns?.[toolCallId];
 }
 
-export function useBackgroundTaskIds(): string[] {
+export function useBackgroundTasksContext(): BackgroundTask[] {
   return useContext(BackgroundAgentsContext).backgroundTasks ?? NO_TASKS;
 }
 
-const NO_TASKS: string[] = [];
+const NO_TASKS: BackgroundTask[] = [];
 
 /** A run is live while its background task is; its agents only fill the phase
  *  counts. A run launched before the replay window has no record, so its
  *  agents decide. */
 export function workflowRunning(
   run: WorkflowRun | undefined,
-  backgroundTasks: string[],
+  backgroundTasks: BackgroundTask[],
   agents: BackgroundAgent[],
 ): boolean {
-  return run ? !run.finished && backgroundTasks.includes(run.taskId) : agents.some(isActiveAgent);
+  return run
+    ? !run.finished && backgroundTasks.some((t) => t.taskId === run.taskId && t.status === "running")
+    : agents.some(isActiveAgent);
 }
 
 export function useOpenBackgroundAgentsPane(): ((agentId?: string) => void) | undefined {
