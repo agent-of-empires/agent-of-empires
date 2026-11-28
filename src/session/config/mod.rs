@@ -2803,7 +2803,7 @@ pub struct ServeConfig {
         widget = "optional_text",
         global_only,
         web = "elevation:chooses where the Daemon is exposed",
-        summary = "Use this named Cloudflare Tunnel for remote access. Leave empty for a quick tunnel. Applies on the next autostart."
+        summary = "Use this named Cloudflare Tunnel for remote access. Leave empty to let AoE pick Tailscale Funnel when available, otherwise a Cloudflare quick tunnel. Applies on the next autostart."
     )]
     pub tunnel_name: Option<String>,
 
