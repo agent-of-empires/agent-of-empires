@@ -1886,7 +1886,7 @@ async fn handle_live_ws_inner(
                     _ = capture_cancelled.cancelled() => break,
                     w = async {
                         match idle_rx {
-                            Some(rx) => wait_for_activity(&capture_nudge, rx, sample_started).await,
+                            Some(rx) => wait_for_activity(&capture_settings, &capture_nudge, rx, sample_started).await,
                             None => {
                                 wait_for_next(
                                     &capture_settings,
@@ -2280,23 +2280,42 @@ fn capture_due(observed: bool, dirty: bool, wake: Wake) -> bool {
     !observed || dirty || wake != Wake::Timeout
 }
 
+/// Capture interval for a viewer: the grid ceiling, the fast cadence for a
+/// screen-sized window, or the idle cadence.
+fn capture_interval_ms(fast: bool, small_window: bool, grid_driven: bool) -> u64 {
+    if grid_driven && fast {
+        GRID_CEILING_MS
+    } else if fast && small_window {
+        CAPTURE_INTERVAL_FAST_MS
+    } else {
+        CAPTURE_INTERVAL_IDLE_MS
+    }
+}
+
 /// Idle wait for an observed pane: no capture is due, so wake on pane output,
-/// an input nudge, or the maintenance ceiling.
+/// an input nudge, or the maintenance ceiling. Output wakes honor the viewer's
+/// capture cadence; a nudge still wakes immediately.
 #[cfg(unix)]
 async fn wait_for_activity(
+    settings: &LiveSettings,
     nudge: &tokio::sync::Notify,
     output: &mut tokio::sync::watch::Receiver<u64>,
     sample_started: Instant,
 ) -> Wake {
-    let since = sample_started.elapsed();
-    let floor = Duration::from_millis(FRAME_MIN_INTERVAL_MS);
-    if since < floor {
-        tokio::time::sleep(floor - since).await;
-    }
+    let screen = (settings.screen_rows.load(Ordering::Relaxed) as usize).max(DEFAULT_WINDOW_LINES);
+    let small_window = settings.window_lines.load(Ordering::Relaxed) <= screen * 4;
+    let fast = settings.fast.load(Ordering::Relaxed);
+    let floor = Duration::from_millis(
+        capture_interval_ms(fast, small_window, false).max(FRAME_MIN_INTERVAL_MS),
+    );
+    let remaining = floor.saturating_sub(sample_started.elapsed());
     tokio::select! {
         _ = tokio::time::sleep(SIZE_OWNER_HEARTBEAT) => Wake::Timeout,
         _ = nudge.notified() => Wake::Nudge,
-        _ = output.changed() => Wake::Output,
+        _ = async {
+            tokio::time::sleep(remaining).await;
+            output.changed().await
+        } => Wake::Output,
     }
 }
 
@@ -2323,13 +2342,7 @@ async fn wait_for_next(
     // nobody is looking at, which on a phone is battery and data. The input
     // nudge is unaffected, so typed echo still wakes immediately.
     let fast = settings.fast.load(Ordering::Relaxed);
-    let ms = if grid_driven && fast {
-        GRID_CEILING_MS
-    } else if fast && small_window {
-        CAPTURE_INTERVAL_FAST_MS
-    } else {
-        CAPTURE_INTERVAL_IDLE_MS
-    };
+    let ms = capture_interval_ms(fast, small_window, grid_driven);
     let since = sample_started.elapsed();
     let floor = Duration::from_millis(FRAME_MIN_INTERVAL_MS);
     if since < floor {
@@ -2424,6 +2437,27 @@ fn frame_json(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_interval_ms_table() {
+        // (fast, small_window, grid_driven, expected)
+        let cases = [
+            (true, true, true, GRID_CEILING_MS),
+            (true, false, true, GRID_CEILING_MS),
+            (true, true, false, CAPTURE_INTERVAL_FAST_MS),
+            (true, false, false, CAPTURE_INTERVAL_IDLE_MS),
+            (false, true, true, CAPTURE_INTERVAL_IDLE_MS),
+            (false, true, false, CAPTURE_INTERVAL_IDLE_MS),
+            (false, false, false, CAPTURE_INTERVAL_IDLE_MS),
+        ];
+        for (fast, small, grid, want) in cases {
+            assert_eq!(
+                capture_interval_ms(fast, small, grid),
+                want,
+                "{fast} {small} {grid}"
+            );
+        }
+    }
 
     #[cfg(unix)]
     #[test]
