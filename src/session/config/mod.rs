@@ -2783,10 +2783,8 @@ pub struct ServeConfig {
     )]
     pub funnel_port: FunnelPort,
 
-    /// Expose a Daemon that AoE starts on its own (a client with none running) over a public
-    /// HTTPS tunnel, as `aoe serve --remote` does. An explicit `aoe serve` uses its own flags.
-    /// The passphrase is never stored; it comes from `AOE_SERVE_PASSPHRASE` or the running
-    /// Daemon's recorded one, and a start without one fails.
+    /// Open a public tunnel for a Daemon that AoE autostarts, as `aoe serve --remote` does.
+    /// An explicit `aoe serve` ignores it. The passphrase comes from `AOE_SERVE_PASSPHRASE`.
     #[serde(default)]
     #[setting(
         label = "Remote access on autostart",

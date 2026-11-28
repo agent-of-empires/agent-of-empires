@@ -570,7 +570,7 @@ no_tailscale = false      # use Cloudflare even when Tailscale is installed
 
 `funnel_port` is the public port of a Tailscale Funnel started by `aoe serve --remote` or the TUI's Remote Access; `--funnel-port` takes precedence. It must be quoted: a bare `funnel_port = 8443` fails to load. A restart keeps the recorded Funnel port while the Daemon stays on Funnel. Global only.
 
-`remote`, `tunnel_name`, `tunnel_url` and `no_tailscale` apply only when AoE autostarts the Daemon for a client and web serving is on; an explicit `aoe serve` uses its own flags. They act like `--remote`, `--tunnel-name`, `--tunnel-url` and `--no-tailscale`, and stay dormant while `remote` is off or web serving is off. The passphrase is never stored: it comes from `AOE_SERVE_PASSPHRASE` or the running Daemon's recorded one, and an autostart with `remote` on and no passphrase fails. Global only; saving them from the web dashboard needs the passphrase step-up.
+`remote`, `tunnel_name`, `tunnel_url` and `no_tailscale` apply only when AoE autostarts the Daemon for a client and web serving is on; an explicit `aoe serve` uses its own flags. They act like `--remote`, `--tunnel-name`, `--tunnel-url` and `--no-tailscale`, and stay dormant while `remote` is off or web serving is off. The passphrase is never stored: it comes from `AOE_SERVE_PASSPHRASE`, and an autostart with `remote` on and no passphrase fails. Global only; saving them from the web dashboard needs the passphrase step-up.
 
 ## Tools
 

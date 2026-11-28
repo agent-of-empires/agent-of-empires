@@ -263,7 +263,11 @@ impl ServeArgs {
         if !configured.remote {
             return;
         }
-        let non_blank = |value: Option<String>| value.filter(|v| !v.trim().is_empty());
+        let non_blank = |value: Option<String>| {
+            value
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
         self.remote = true;
         self.no_tailscale = configured.no_tailscale;
         self.tunnel_name = non_blank(configured.tunnel_name);
@@ -4616,6 +4620,15 @@ mod tests {
             });
             assert!(blank.remote && blank.no_tailscale);
             assert!(blank.tunnel_name.is_none() && blank.tunnel_url.is_none());
+
+            let mut padded = serve_args(&["aoe", "serve", "--daemon"]);
+            padded.fill_tunnel(ServeConfig {
+                tunnel_name: Some(" aoe ".into()),
+                tunnel_url: Some(" aoe.example.com ".into()),
+                ..remote_config()
+            });
+            assert_eq!(padded.tunnel_name.as_deref(), Some("aoe"));
+            assert_eq!(padded.tunnel_url.as_deref(), Some("aoe.example.com"));
         }
 
         #[test]
