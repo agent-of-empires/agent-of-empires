@@ -1,0 +1,85 @@
+// @vitest-environment jsdom
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+
+import type { ElicitationResolution, UrlElicitation } from "../../lib/acpTypes";
+import { setServerDown } from "../../lib/connectionState";
+import { UrlElicitationCard } from "./UrlElicitationCard";
+
+const openSpy = vi.spyOn(window, "open").mockReturnValue(null);
+
+afterEach(() => {
+  setServerDown(false);
+  openSpy.mockClear();
+  cleanup();
+});
+
+const URL_ = "https://auth.example.com/login?x=1";
+
+function renderCard(url = URL_, onResolve = vi.fn<(r: ElicitationResolution) => Promise<void>>().mockResolvedValue()) {
+  const elicitation: UrlElicitation = {
+    mode: "url",
+    nonce: "nonce-1",
+    message: "Sign in to continue",
+    url,
+    elicitation_id: "el-1",
+    requested_at: "2026-01-01T00:00:00Z",
+    resolved: null,
+  };
+  render(<UrlElicitationCard elicitation={elicitation} onResolve={onResolve} />);
+  return onResolve;
+}
+
+const button = (name: string) => screen.getByRole("button", { name });
+
+describe("UrlElicitationCard", () => {
+  it("shows message, host and full URL without opening anything", () => {
+    renderCard();
+    expect(screen.getByText("Sign in to continue")).toBeTruthy();
+    expect(screen.getByText("auth.example.com")).toBeTruthy();
+    expect(screen.getByText(URL_)).toBeTruthy();
+    expect(screen.queryByText(/not encrypted/)).toBeNull();
+    expect(openSpy).not.toHaveBeenCalled();
+  });
+
+  it("opens the link from the click, then accepts with empty answers", async () => {
+    const onResolve = renderCard();
+    fireEvent.click(button("Open link"));
+    expect(openSpy).toHaveBeenCalledWith(URL_, "_blank", "noopener,noreferrer");
+    await waitFor(() => expect(onResolve).toHaveBeenCalledWith({ action: "accept", answers: {} }));
+  });
+
+  it.each(["javascript:alert(1)", "file:///etc/passwd", "/relative/path"])("blocks %s", (url) => {
+    const onResolve = renderCard(url);
+    const openButton = button("Open link") as HTMLButtonElement;
+    expect(openButton.disabled).toBe(true);
+    fireEvent.click(openButton);
+    expect(openSpy).not.toHaveBeenCalled();
+    fireEvent.click(button("Decline"));
+    expect(onResolve).toHaveBeenCalledWith({ action: "decline" });
+  });
+
+  it("declines without opening", () => {
+    const onResolve = renderCard();
+    fireEvent.click(button("Decline"));
+    expect(onResolve).toHaveBeenCalledWith({ action: "decline" });
+    expect(openSpy).not.toHaveBeenCalled();
+  });
+
+  it("warns on plain http", () => {
+    renderCard("http://example.com/a");
+    expect(screen.getByText(/not encrypted/)).toBeTruthy();
+  });
+
+  it("keeps the card with an error when resolution fails, and allows retry", async () => {
+    const onResolve = vi
+      .fn<(r: ElicitationResolution) => Promise<void>>()
+      .mockRejectedValueOnce(new Error("down"))
+      .mockResolvedValue();
+    renderCard(URL_, onResolve);
+    fireEvent.click(button("Open link"));
+    await screen.findByText("Could not reach the server. Try again.");
+    fireEvent.click(button("Open link"));
+    await waitFor(() => expect(onResolve).toHaveBeenCalledTimes(2));
+  });
+});

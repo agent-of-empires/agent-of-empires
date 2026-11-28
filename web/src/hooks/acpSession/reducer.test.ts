@@ -48,6 +48,7 @@ describe("classifyResolveResponse", () => {
 describe("locally resolved cards", () => {
   const approval = (nonce: string) => ({ nonce }) as unknown as Approval;
   const elicitation = (nonce: string, withQuestion = false): Elicitation => ({
+    mode: "form",
     nonce,
     message: "Pick",
     tool_call_id: null,

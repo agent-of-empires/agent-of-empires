@@ -49,7 +49,7 @@ describe("loadPersistedState", () => {
   });
 
   it("preserves stored values", () => {
-    const elicitation = { nonce: "e-1", message: "Pick", questions: [], resolved: null };
+    const elicitation = { mode: "form", nonce: "e-1", message: "Pick", questions: [], resolved: null };
     const activity = [{ id: "u", kind: "user_prompt", text: "u", at: "t" }];
     writeEntry("seq", { ...emptyAcpState(), oldestSeq: 42, activity, pendingElicitations: [elicitation] });
     const loaded = loadPersistedState("seq");

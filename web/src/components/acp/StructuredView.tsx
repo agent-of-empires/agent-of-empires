@@ -10,7 +10,7 @@ import { useIsWideViewport } from "../../hooks/useIsWideViewport";
 import { useMobileKeyboard } from "../../hooks/useMobileKeyboard";
 import { useWebSettings } from "../../hooks/useWebSettings";
 import { lastClearIndex } from "../../lib/acpHistoryWindow";
-import { visibleSessionNotices } from "../../lib/acpTypes";
+import { visibleSessionNotices, type ElicitationResolution } from "../../lib/acpTypes";
 import { useAgentDisplayNames } from "../../lib/agentDisplayName";
 import { isNewSessionStarting, notRunningCopy } from "./startupWait";
 import { AgentProfileProvider, useAgentProfile } from "../../lib/agentProfileContext";
@@ -23,6 +23,7 @@ import { AcpFileRefContext } from "./AcpFileRefContext";
 import { AcpRuntime, type AcpContext } from "./AcpRuntime";
 import { ApprovalCard } from "./ApprovalCard";
 import { AskUserQuestionCard } from "./AskUserQuestionCard";
+import { UrlElicitationCard } from "./UrlElicitationCard";
 import { AttentionChime } from "./AttentionChime";
 import { BackgroundAgentsContext } from "./backgroundAgentsContext";
 import { CompactionReminderBanner } from "./CompactionReminderBanner";
@@ -390,13 +391,20 @@ function AcpChrome({
                 />
               ))}
 
-              {state.pendingElicitations.map((elicitation) => (
-                <AskUserQuestionCard
-                  key={elicitation.nonce}
-                  elicitation={elicitation}
-                  onResolve={(resolution) => ctx.resolveElicitation(elicitation.nonce, resolution)}
-                />
-              ))}
+              {state.pendingElicitations.map((elicitation) => {
+                const onResolve = (resolution: ElicitationResolution) =>
+                  ctx.resolveElicitation(elicitation.nonce, resolution);
+                switch (elicitation.mode) {
+                  case "form":
+                    return (
+                      <AskUserQuestionCard key={elicitation.nonce} elicitation={elicitation} onResolve={onResolve} />
+                    );
+                  case "url":
+                    return (
+                      <UrlElicitationCard key={elicitation.nonce} elicitation={elicitation} onResolve={onResolve} />
+                    );
+                }
+              })}
             </div>
           </ThreadPrimitive.Viewport>
           {isCoarse && !atBottom && (
