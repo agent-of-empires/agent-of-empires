@@ -453,6 +453,8 @@ export interface CreateSessionRequest {
   custom_instruction?: string;
   /** Typed into the agent as its first turn once it is ready. */
   initial_prompt?: string;
+  /** Untrusted source text; the server composes it into the prompt. Omitted when empty. */
+  issue_text?: string;
   /** Links the new Session to the suggestion it starts from; omitted by "Start another". */
   suggestion?: { provider_id: string; id: string };
   profile?: string;

@@ -111,6 +111,8 @@ export interface WizardPrefill {
     title: string;
     url: string;
     kindLabel?: string;
+    /** Untrusted provider text; sent as `issue_text` only when the Issue text toggle is on. */
+    text?: string;
     /** The Start that just failed, so the dialog says why. */
     failure?: { reason: string; hint?: string };
   };
@@ -886,7 +888,11 @@ export function SessionWizard({
           agents.find((a) => a.name === d.tool),
           d,
         ),
-        { skipOnCreate, pullLatest: pullLatestChecked(pullOfferRef.current, d.pullLatestImage) },
+        {
+          skipOnCreate,
+          pullLatest: pullLatestChecked(pullOfferRef.current, d.pullLatestImage),
+          issueText: prefill?.source?.text,
+        },
       ),
       suggestion: prefill?.suggestion ?? restore?.suggestion,
       idempotency_key: newIdempotencyKey(),
@@ -1325,6 +1331,16 @@ export function SessionWizard({
             </p>
           )}
         </FieldRow>
+        {prefill?.source?.text && (
+          <SwitchRow
+            label="Issue text"
+            switchLabel="Add the issue text to the prompt"
+            testId="wizard-issue-text-row"
+            checked={d.includeIssueText}
+            onChange={(v) => handleChange("includeIssueText", v)}
+            summary="Add the GitHub issue to the prompt. Not checked by AoE."
+          />
+        )}
       </RowGroup>
       {pullOffer && (
         <div ref={pullLatestRef} className="mt-3 flex flex-col gap-1" data-testid="wizard-pull-latest">

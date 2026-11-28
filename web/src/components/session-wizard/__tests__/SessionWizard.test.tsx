@@ -2612,6 +2612,37 @@ describe("SessionWizard suggestion source", () => {
     expect(payload()).toMatchObject({ title: "Review RFC 4562" });
   });
 
+  it("shows the Issue text toggle only with source text, and sends it without touching the prompt", async () => {
+    renderWizard({ path: "/tmp/proj", tool: "claude", initialPrompt: "draft", source });
+    expect(screen.queryByTestId("wizard-issue-text-row")).toBeNull();
+    cleanup();
+    renderWizard({
+      path: "/tmp/proj",
+      tool: "claude",
+      initialPrompt: "draft",
+      source: { ...source, text: "issue body" },
+    });
+    const row = screen.getByTestId("wizard-issue-text-row");
+    expect(row.textContent).toContain("Add the GitHub issue to the prompt. Not checked by AoE.");
+    expect(screen.getByTestId("wizard-source").textContent).not.toContain("issue body");
+    expect((screen.getByLabelText("Prompt") as HTMLTextAreaElement).value).toBe("draft");
+    await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+    expect(payload().issue_text).toBeUndefined();
+    cleanup();
+    vi.mocked(createSession).mockClear();
+    renderWizard({
+      path: "/tmp/proj",
+      tool: "claude",
+      initialPrompt: "draft",
+      source: { ...source, text: "issue body" },
+    });
+    fireEvent.click(screen.getByRole("switch", { name: "Add the issue text to the prompt" }));
+    await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+    expect(payload()).toMatchObject({ issue_text: "issue body", initial_prompt: "draft" });
+  });
+
   it("offers Edit preset only for a suggestion prefill", () => {
     const onEditPreset = vi.fn();
     const template = { providerId: "gh", criterion: "review-requested" };

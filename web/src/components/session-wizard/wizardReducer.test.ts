@@ -426,6 +426,13 @@ describe("SEED_PROJECT_OVERRIDES sandbox", () => {
   });
 });
 
+describe("includeIssueText", () => {
+  it("is off by default and set through SET_FIELD", () => {
+    expect(makeState().data.includeIssueText).toBe(false);
+    expect(reducer(makeState(), set("includeIssueText", true)).data.includeIssueText).toBe(true);
+  });
+});
+
 describe("agent list per profile and project", () => {
   const claude = { name: "claude", acp_create_ready: false } as WizardState["agents"][number];
   const failed = (agentsFor: string, missing = false): Action => ({ type: "AGENTS_FAILED", agentsFor, missing });
