@@ -57,7 +57,7 @@ pub use resolve_command::{
 pub(crate) use runner::wrap_in_scope;
 pub use session_sandbox::{effective_launch_env, SessionSandbox};
 pub(crate) use session_sandbox::{known_container_workdir, SandboxLayout};
-pub(crate) use spawn::host_environment_denyreason;
+pub(crate) use spawn::{host_environment_denyreason, provider_env_denyreason};
 pub use spawn::{ProxyFailurePolicy, ProxySpec, SpawnConfig};
 pub use turns::{CancelClaim, CancelOutcome, StopClaim, TurnProbe, TurnTracker};
 
