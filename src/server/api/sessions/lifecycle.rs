@@ -2245,10 +2245,13 @@ async fn stop_with_commit(
     Ok(())
 }
 
-/// Stop resources while retaining the session record for resume.
+/// Stop resources while retaining the session record for resume. An optional
+/// body `{"if_turn_seq": n}` stops only while the turn that began at event `n`
+/// is still running; otherwise it is a 409 `stale_target` and nothing changes.
 pub async fn stop_session(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    body: axum::body::Bytes,
 ) -> impl IntoResponse {
     if let Some(response) = cityhall_block_non_structured(&state, &id).await {
         return response;
@@ -2256,6 +2259,10 @@ pub async fn stop_session(
     if state.read_only {
         return crate::server::api::read_only_response();
     }
+    let condition = match crate::server::api::acp::TurnCondition::from_body(&body) {
+        Ok(condition) => condition,
+        Err(response) => return response,
+    };
     let namespace = state.profile_namespace.read().await;
     if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -2281,6 +2288,11 @@ pub async fn stop_session(
         };
         (row.source_profile.clone(), view)
     };
+    if let Err(response) =
+        crate::server::api::acp::claim_turn_for_stop(&state, &id, condition.if_turn_seq).await
+    {
+        return response;
+    }
     if let Err(response) = stop_with_commit(&state, profile.clone(), &id).await {
         return response;
     }

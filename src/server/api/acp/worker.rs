@@ -696,9 +696,12 @@ async fn validate_restart_agent(
     Ok(())
 }
 
+/// Stop the structured worker. `?if_turn_seq=n` stops only while the turn that
+/// began at event `n` is still running; otherwise it is a 409 `stale_target`.
 pub async fn shutdown_acp(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    axum::extract::Query(condition): axum::extract::Query<TurnCondition>,
 ) -> impl IntoResponse {
     if let Some(resp) = read_only_block(&state) {
         return resp;
@@ -730,6 +733,10 @@ pub async fn shutdown_acp(
             let _namespace = state.profile_namespace.read().await;
             if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+            // Before `begin_stop_request`: a refused stop must leave the worker untouched.
+            if let Err(resp) = claim_turn_for_stop(&state, &id, condition.if_turn_seq).await {
+                return resp;
             }
             let stop_request = state
                 .acp_supervisor
@@ -1630,9 +1637,13 @@ mod tests {
                     crate::acp::runner_lifecycle::RunnerIdentity::from_record(&record),
                 )
                 .await;
-            let response = shutdown_acp(State(state.clone()), Path(row.id.clone()))
-                .await
-                .into_response();
+            let response = shutdown_acp(
+                State(state.clone()),
+                Path(row.id.clone()),
+                axum::extract::Query(Default::default()),
+            )
+            .await
+            .into_response();
             assert_eq!(response.status(), StatusCode::NO_CONTENT);
             let exit = tokio::time::timeout(std::time::Duration::from_secs(5), runner.wait())
                 .await
@@ -1710,9 +1721,13 @@ mod tests {
             let request_state = state.clone();
             let id = row.id.clone();
             let request = tokio::spawn(async move {
-                shutdown_acp(State(request_state), Path(id))
-                    .await
-                    .into_response()
+                shutdown_acp(
+                    State(request_state),
+                    Path(id),
+                    axum::extract::Query(Default::default()),
+                )
+                .await
+                .into_response()
             });
             let change = tokio::time::timeout(std::time::Duration::from_secs(5), changes.recv())
                 .await
@@ -1787,10 +1802,14 @@ mod tests {
         row.view = View::Structured;
         let state = durable_stop_state(row.clone()).await;
         assert_eq!(
-            shutdown_acp(State(state.clone()), Path(row.id.clone()))
-                .await
-                .into_response()
-                .status(),
+            shutdown_acp(
+                State(state.clone()),
+                Path(row.id.clone()),
+                axum::extract::Query(Default::default())
+            )
+            .await
+            .into_response()
+            .status(),
             StatusCode::NO_CONTENT
         );
         let stopped = Storage::open_unwatched("default")
@@ -1821,10 +1840,14 @@ mod tests {
 
         // A subsequent real stop must still cancel both launch paths.
         assert_eq!(
-            shutdown_acp(State(state.clone()), Path(row.id.clone()))
-                .await
-                .into_response()
-                .status(),
+            shutdown_acp(
+                State(state.clone()),
+                Path(row.id.clone()),
+                axum::extract::Query(Default::default())
+            )
+            .await
+            .into_response()
+            .status(),
             StatusCode::NO_CONTENT
         );
         assert!(request.cancellation().is_cancelled());
@@ -1843,10 +1866,14 @@ mod tests {
         row.status = Status::Running;
         let state = durable_stop_state(row.clone()).await;
         assert_eq!(
-            shutdown_acp(State(state.clone()), Path(row.id.clone()))
-                .await
-                .into_response()
-                .status(),
+            shutdown_acp(
+                State(state.clone()),
+                Path(row.id.clone()),
+                axum::extract::Query(Default::default())
+            )
+            .await
+            .into_response()
+            .status(),
             StatusCode::NO_CONTENT
         );
         let observed = Storage::open_unwatched("default")
@@ -1855,10 +1882,14 @@ mod tests {
             .unwrap()
             .remove(0);
         assert_eq!(
-            shutdown_acp(State(state.clone()), Path(row.id.clone()))
-                .await
-                .into_response()
-                .status(),
+            shutdown_acp(
+                State(state.clone()),
+                Path(row.id.clone()),
+                axum::extract::Query(Default::default())
+            )
+            .await
+            .into_response()
+            .status(),
             StatusCode::NO_CONTENT
         );
         let newer = Storage::open_unwatched("default")
@@ -1911,17 +1942,25 @@ mod tests {
         row.status = Status::Running;
         let state = durable_stop_state(row.clone()).await;
         assert_eq!(
-            shutdown_acp(State(state.clone()), Path(row.id.clone()))
-                .await
-                .into_response()
-                .status(),
+            shutdown_acp(
+                State(state.clone()),
+                Path(row.id.clone()),
+                axum::extract::Query(Default::default())
+            )
+            .await
+            .into_response()
+            .status(),
             StatusCode::CONFLICT
         );
         assert_eq!(
-            shutdown_acp(State(state.clone()), Path("missing-stop-target".into()))
-                .await
-                .into_response()
-                .status(),
+            shutdown_acp(
+                State(state.clone()),
+                Path("missing-stop-target".into()),
+                axum::extract::Query(Default::default())
+            )
+            .await
+            .into_response()
+            .status(),
             StatusCode::NOT_FOUND
         );
         let retained = Storage::open_unwatched("default")
@@ -1950,10 +1989,14 @@ mod tests {
             })
             .unwrap();
         assert_eq!(
-            shutdown_acp(State(state.clone()), Path(row.id.clone()))
-                .await
-                .into_response()
-                .status(),
+            shutdown_acp(
+                State(state.clone()),
+                Path(row.id.clone()),
+                axum::extract::Query(Default::default())
+            )
+            .await
+            .into_response()
+            .status(),
             StatusCode::NOT_FOUND
         );
         assert!(!state
@@ -2462,9 +2505,13 @@ mod tests {
             .unwrap();
         assert!(String::from_utf8_lossy(&body).starts_with("restart_in_progress:"));
 
-        let stopped = shutdown_acp(State(Arc::clone(&state)), Path(id.clone()))
-            .await
-            .into_response();
+        let stopped = shutdown_acp(
+            State(Arc::clone(&state)),
+            Path(id.clone()),
+            axum::extract::Query(Default::default()),
+        )
+        .await
+        .into_response();
         assert_eq!(stopped.status(), StatusCode::NO_CONTENT);
         let restart_response = tokio::time::timeout(std::time::Duration::from_secs(1), restarting)
             .await
@@ -2547,7 +2594,11 @@ mod tests {
 
         let stopped = tokio::time::timeout(
             std::time::Duration::from_secs(1),
-            shutdown_acp(State(Arc::clone(&state)), Path(id.clone())),
+            shutdown_acp(
+                State(Arc::clone(&state)),
+                Path(id.clone()),
+                axum::extract::Query(Default::default()),
+            ),
         )
         .await
         .expect("DELETE cancels launch before waiting on the submission guard")
@@ -2582,9 +2633,13 @@ mod tests {
             code: crate::daemon::ReloadFailureCode::Metadata,
             profiles: Vec::new(),
         };
-        let response = shutdown_acp(State(Arc::clone(&state)), Path(id))
-            .await
-            .into_response();
+        let response = shutdown_acp(
+            State(Arc::clone(&state)),
+            Path(id),
+            axum::extract::Query(Default::default()),
+        )
+        .await
+        .into_response();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(!pending.cancellation().is_cancelled());
     }
@@ -2648,7 +2703,15 @@ mod tests {
         let stopping = {
             let state = Arc::clone(&state);
             let id = id.clone();
-            tokio::spawn(async move { shutdown_acp(State(state), Path(id)).await.into_response() })
+            tokio::spawn(async move {
+                shutdown_acp(
+                    State(state),
+                    Path(id),
+                    axum::extract::Query(Default::default()),
+                )
+                .await
+                .into_response()
+            })
         };
         assert_eq!(
             tokio::time::timeout(std::time::Duration::from_secs(1), claims.recv())
@@ -2837,10 +2900,14 @@ mod tests {
         assert!(commands.lock().unwrap().contains(&"shutdown"));
 
         assert_eq!(
-            shutdown_acp(State(Arc::clone(&state)), Path(id.clone()))
-                .await
-                .into_response()
-                .status(),
+            shutdown_acp(
+                State(Arc::clone(&state)),
+                Path(id.clone()),
+                axum::extract::Query(Default::default())
+            )
+            .await
+            .into_response()
+            .status(),
             StatusCode::NO_CONTENT
         );
         let restart_response = tokio::time::timeout(std::time::Duration::from_secs(1), restarting)
@@ -2912,10 +2979,14 @@ mod tests {
         .await
         .expect("replacement runs after request cancellation");
         assert_eq!(
-            shutdown_acp(State(Arc::clone(&state)), Path(id))
-                .await
-                .into_response()
-                .status(),
+            shutdown_acp(
+                State(Arc::clone(&state)),
+                Path(id),
+                axum::extract::Query(Default::default())
+            )
+            .await
+            .into_response()
+            .status(),
             StatusCode::NO_CONTENT
         );
     }

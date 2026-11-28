@@ -343,7 +343,11 @@ async fn cancel_waits_for_an_in_flight_prompt_submission() {
     let cancel = {
         let state = Arc::clone(&state);
         let id = id.clone();
-        async move { acp_cancel(State(state), Path(id)).await.into_response() }
+        async move {
+            acp_cancel(State(state), Path(id), axum::body::Bytes::new())
+                .await
+                .into_response()
+        }
     };
     tokio::pin!(cancel);
     assert!(futures_util::poll!(&mut cancel).is_pending());
@@ -353,6 +357,148 @@ async fn cancel_waits_for_an_in_flight_prompt_submission() {
     tokio::time::timeout(Duration::from_secs(10), cancel)
         .await
         .expect("cancel must finish once the guard drops");
+}
+
+/// A session whose log holds a running turn that began at seq 2.
+async fn state_with_live_turn(id: &str) -> Arc<AppState> {
+    let state = structured_state(id, false).await;
+    let at = crate::time::Timestamp::now().as_millis();
+    for (seq, event) in [
+        (
+            1,
+            Event::UserPromptSent {
+                merged_prompt_ids: Vec::new(),
+                text: "go".into(),
+                attachments: Vec::new(),
+                prompt_id: None,
+                synthesized: false,
+                origin_plugin: None,
+                origin: crate::daemon::PromptOrigin::Unknown,
+            },
+        ),
+        (
+            2,
+            Event::TurnStarted {
+                generation: 1,
+                ordinal: 7,
+            },
+        ),
+    ] {
+        state
+            .acp_event_store
+            .record_at(id, seq, &event, at)
+            .expect("seed the live turn");
+    }
+    state
+}
+
+async fn json_body(response: Response) -> serde_json::Value {
+    let bytes = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+fn if_turn_seq(seq: u64) -> axum::body::Bytes {
+    serde_json::to_vec(&serde_json::json!({ "if_turn_seq": seq }))
+        .unwrap()
+        .into()
+}
+
+/// A cancel or stop naming a turn that is not the live one is a 409
+/// `stale_target` that reaches nothing: no worker is asked and no event lands.
+#[tokio::test]
+async fn conditional_cancel_and_stop_refuse_a_turn_that_is_not_live() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-stale-target".to_string();
+    let state = state_with_live_turn(&id).await;
+    let before = state.acp_event_store.highest_seq(&id);
+    let responses = [
+        acp_cancel(State(state.clone()), Path(id.clone()), if_turn_seq(1))
+            .await
+            .into_response(),
+        crate::server::api::stop_session(State(state.clone()), Path(id.clone()), if_turn_seq(1))
+            .await
+            .into_response(),
+        shutdown_acp(
+            State(state.clone()),
+            Path(id.clone()),
+            axum::extract::Query(super::TurnCondition {
+                if_turn_seq: Some(1),
+            }),
+        )
+        .await
+        .into_response(),
+    ];
+    for response in responses {
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            response.headers()[crate::daemon::ERROR_CODE_HEADER],
+            crate::daemon::ApiErrorCode::StaleTarget.as_str()
+        );
+        let body = json_body(response).await;
+        assert_eq!(body["error"], "stale_target");
+        assert_eq!(body["turn_seq"], 2);
+        assert_eq!(body["highest_seq"], before);
+    }
+    assert_eq!(state.acp_event_store.highest_seq(&id), before);
+    assert!(!published(&state, &id, |e| matches!(
+        e,
+        Event::CancelRequested { .. }
+    )));
+}
+
+/// A turn that already ended leaves no token to match.
+#[tokio::test]
+async fn conditional_cancel_after_the_turn_ended_is_stale_with_no_turn_seq() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-ended-turn".to_string();
+    let state = state_with_live_turn(&id).await;
+    state
+        .acp_event_store
+        .record_at(
+            &id,
+            3,
+            &Event::Stopped {
+                reason: "end_turn".into(),
+            },
+            crate::time::Timestamp::now().as_millis(),
+        )
+        .unwrap();
+    let response = acp_cancel(State(state.clone()), Path(id.clone()), if_turn_seq(2))
+        .await
+        .into_response();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body = json_body(response).await;
+    assert_eq!(body["turn_seq"], serde_json::Value::Null);
+    assert_eq!(body["highest_seq"], 3);
+}
+
+/// With no worker, a matching token passes the gate and reaches the supervisor
+/// like an unconditional cancel; a body that is not JSON is a 400.
+#[tokio::test]
+async fn cancel_body_is_optional_and_a_matching_token_passes_the_gate() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-cancel-body".to_string();
+    let state = state_with_live_turn(&id).await;
+    for body in [
+        axum::body::Bytes::new(),
+        axum::body::Bytes::from_static(b"{}"),
+        if_turn_seq(2),
+    ] {
+        let response = acp_cancel(State(state.clone()), Path(id.clone()), body)
+            .await
+            .into_response();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+    let response = acp_cancel(
+        State(state.clone()),
+        Path(id),
+        axum::body::Bytes::from_static(b"not json"),
+    )
+    .await
+    .into_response();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
 
 /// #3859: both turn-starting handlers claim the submission guard before they
