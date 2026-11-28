@@ -651,7 +651,7 @@ impl EmbeddedView {
         super::next_wake(&self.state, self.toast_deadline).map(Instant::into_std)
     }
 
-    /// Housekeeping run when [`Self::next_deadline`] passes or the App ticks:
+    /// Housekeeping run when [`Self::next_deadline`] passes:
     /// expire the toast and surface the next queued plugin
     /// notification. Returns `true` when something visible changed.
     pub fn tick(&mut self) -> bool {

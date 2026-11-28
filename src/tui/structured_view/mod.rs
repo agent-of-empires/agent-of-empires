@@ -395,7 +395,10 @@ pub async fn run_for_endpoint(
                         redraw(terminal, theme, &mut state)?;
                     }
                     // The channel closed: drop the handle so the arm pends.
-                    None => state.ws = None,
+                    None => {
+                        state.ws = None;
+                        redraw(terminal, theme, &mut state)?;
+                    }
                 }
             }
             Some(poll) = plugin_rx.recv() => {
