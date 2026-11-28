@@ -18,7 +18,7 @@ use tracing::{debug, warn};
 const CLOSE_CODE_GOING_AWAY: u16 = 1001;
 
 use super::{AcpBroadcastFrame, AppState};
-use crate::acp::state::{AcpSessionId, AcpState, AgentName, Event};
+use crate::acp::state::{projects_control_state, AcpSessionId, AcpState, AgentName, Event};
 use crate::acp::transcript::TranscriptModel;
 
 /// Cadence at which the server emits an application-level Ping.
@@ -240,7 +240,9 @@ async fn handle(
                             last_applied_seq = frame.seq;
                             let _ = reduced.apply_event(frame.seq, (*frame.event).clone());
                         }
-                        if !send_reduced_state(&mut socket, &session_id, frame.seq, &reduced, projection, &mut cold).await {
+                        if projects_control_state(&frame.event)
+                            && !send_reduced_state(&mut socket, &session_id, frame.seq, &reduced, projection, &mut cold).await
+                        {
                             break;
                         }
                         // Fold the same event into the transcript render model and push
@@ -1534,6 +1536,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn events_without_control_changes_send_no_reduced_state() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let (mut socket, server) = connect_test_socket(state.clone()).await;
+        receive_kind(&mut socket, "reduced_state").await;
+        receive_kind(&mut socket, "transcript_snapshot").await;
+        for (seq, event) in [
+            (
+                1,
+                Event::AgentMessageChunk {
+                    text: "hi".into(),
+                    message_id: None,
+                },
+            ),
+            (2, Event::ThinkingStarted),
+        ] {
+            publish(
+                &state,
+                AcpBroadcastFrame {
+                    session_id: "s-1".into(),
+                    seq,
+                    event: Arc::new(event),
+                    worker_generation: None,
+                    sidebar_status: None,
+                },
+            );
+        }
+        receive_kind(&mut socket, "transcript_delta").await;
+        let updated = receive_kind(&mut socket, "reduced_state").await;
+        assert_eq!(updated["seq"], 2, "the chunk at seq 1 produced no frame");
+        state.shutdown.cancel();
+        drop(socket);
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
     async fn lagged_broadcast_reports_gap_and_rebuilds_control_state() {
         let _home = crate::session::test_support::isolate_app_dir();
         for query in ["frames=0", "frames=0&projection=web"] {
@@ -1877,7 +1916,11 @@ mod tests {
         let started = std::time::Instant::now();
         for event in events {
             let seq = next();
+            let projects = projects_control_state(&event);
             state.apply_event(seq, event).unwrap();
+            if !projects {
+                continue;
+            }
             if let Some(payload) =
                 reduced_state_payload("s-1", seq, &state, SnapshotProjection::Full, &mut cold)
             {
