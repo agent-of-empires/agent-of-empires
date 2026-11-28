@@ -1,7 +1,7 @@
 //! The live turn of one worker, so a cancel or stop can name the turn it means.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::acp::state::TurnIdentity;
 
@@ -82,6 +82,11 @@ impl TurnTracker {
         identity
     }
 
+    #[cfg(test)]
+    pub(crate) fn begin_for_test(&self) -> TurnIdentity {
+        self.begin()
+    }
+
     pub(super) fn current(&self) -> Option<TurnIdentity> {
         self.live().map(|(identity, _)| identity)
     }
@@ -123,12 +128,53 @@ impl TurnTracker {
         }
     }
 
+    /// Reverts a claim that did not act, only while `identity` is still live
+    /// in the `from` phase, so a failed cancel or stop does not leave later
+    /// conditional cancels refused.
+    fn release(&self, identity: TurnIdentity, from: Phase) {
+        if let Some((current, phase)) = self.live().as_mut() {
+            if *current == identity && *phase == from {
+                *phase = Phase::Active;
+            }
+        }
+    }
+
+    pub(super) fn release_cancel(&self, identity: Option<TurnIdentity>) {
+        if let Some(identity) = identity {
+            self.release(identity, Phase::Cancelling);
+        }
+    }
+
     /// Clears the live turn only when it is still `identity`, so a late
     /// terminal never ends a newer turn.
     pub(super) fn end(&self, identity: Option<TurnIdentity>) {
         let mut live = self.live();
         if identity.is_some() && live.map(|(current, _)| current) == identity {
             *live = None;
+        }
+    }
+}
+
+/// A stop's claim on a turn. Dropped without `keep`, because the stop failed
+/// or its handler was dropped, it releases the claim.
+#[derive(Default)]
+pub struct StopClaim(Option<(Arc<TurnTracker>, TurnIdentity)>);
+
+impl StopClaim {
+    pub(crate) fn held(turns: &Arc<TurnTracker>, identity: TurnIdentity) -> Self {
+        Self(Some((Arc::clone(turns), identity)))
+    }
+
+    /// The stop took effect: the claim stays.
+    pub fn keep(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for StopClaim {
+    fn drop(&mut self) {
+        if let Some((turns, identity)) = self.0.take() {
+            turns.release(identity, Phase::Stopping);
         }
     }
 }
@@ -193,6 +239,29 @@ mod tests {
         let live = tracker.begin();
         assert_eq!(tracker.begin_cancel(Some(live)), CancelClaim::Proceed);
         assert_eq!(tracker.claim_stop(live), CancelClaim::Proceed);
+    }
+
+    #[test]
+    fn a_released_claim_lets_a_later_cancel_proceed() {
+        let tracker = Arc::new(tracker());
+        let live = tracker.begin();
+        assert_eq!(tracker.claim_stop(live), CancelClaim::Proceed);
+        drop(StopClaim::held(&tracker, live));
+        assert_eq!(tracker.begin_cancel(Some(live)), CancelClaim::Proceed);
+
+        // A kept claim stays, and a release never undoes another phase.
+        let next = tracker.begin();
+        assert_eq!(tracker.claim_stop(next), CancelClaim::Proceed);
+        StopClaim::held(&tracker, next).keep();
+        assert_eq!(tracker.begin_cancel(Some(next)), CancelClaim::InProgress);
+        tracker.release_cancel(Some(next));
+        assert_eq!(tracker.begin_cancel(Some(next)), CancelClaim::InProgress);
+
+        // A failed cancel send reverts to Active so the cancel can be retried.
+        let last = tracker.begin();
+        assert_eq!(tracker.begin_cancel(Some(last)), CancelClaim::Proceed);
+        tracker.release_cancel(Some(last));
+        assert_eq!(tracker.begin_cancel(Some(last)), CancelClaim::Proceed);
     }
 
     #[test]

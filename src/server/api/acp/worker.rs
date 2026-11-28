@@ -735,9 +735,10 @@ pub async fn shutdown_acp(
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
             // Before `begin_stop_request`: a refused stop must leave the worker untouched.
-            if let Err(resp) = claim_turn_for_stop(&state, &id, condition.if_turn_seq).await {
-                return resp;
-            }
+            let stop_claim = match claim_turn_for_stop(&state, &id, condition.if_turn_seq).await {
+                Ok(claim) => claim,
+                Err(resp) => return resp,
+            };
             let stop_request = state
                 .acp_supervisor
                 .begin_stop_request(&id, "user_stopped", None, false)
@@ -775,6 +776,7 @@ pub async fn shutdown_acp(
             .await
             {
                 Ok(()) => {
+                    stop_claim.keep();
                     tracing::info!(
                         target: "session.stop",
                         session = %id,

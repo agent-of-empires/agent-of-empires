@@ -59,7 +59,7 @@ pub use session_sandbox::{effective_launch_env, SessionSandbox};
 pub(crate) use session_sandbox::{known_container_workdir, SandboxLayout};
 pub(crate) use spawn::host_environment_denyreason;
 pub use spawn::{ProxyFailurePolicy, ProxySpec, SpawnConfig};
-pub use turns::{CancelClaim, CancelOutcome, TurnTracker};
+pub use turns::{CancelClaim, CancelOutcome, StopClaim, TurnTracker};
 
 use crate::acp::agent_compat::ExpectedAgent;
 use crate::acp::agent_profiles;

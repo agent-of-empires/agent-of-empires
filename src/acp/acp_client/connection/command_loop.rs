@@ -212,13 +212,17 @@ impl Session {
                         let _ = respond_to.send(outcome);
                         continue;
                     }
+                    let claimed = shared.turns.current();
                     if shared.adopted_turn_active.load(Ordering::Relaxed)
                         && shared.prompt_in_flight.load(Ordering::Relaxed)
                         && !shared.terminal_claim.claimed()
                     {
                         // Arm first: a control loss during the send keeps the deadline.
                         self.request_cancel().await;
-                        self.send_cancel().await?;
+                        if let Err(e) = self.send_cancel().await {
+                            shared.turns.release_cancel(claimed);
+                            return Err(e);
+                        }
                         let _ = respond_to.send(CancelOutcome::Requested);
                         continue;
                     }

@@ -111,19 +111,20 @@ pub(crate) async fn resolve_turn(
 /// Resolve `if_turn_seq` and claim that turn for a stop. No condition always
 /// passes. A turn already claimed by an earlier cancel or stop still passes:
 /// that claimant acts on the same turn, and this stop ends it either way.
+/// The guard releases the claim if the stop fails; call `keep` once it lands.
 pub(crate) async fn claim_turn_for_stop(
     state: &AppState,
     id: &str,
     if_turn_seq: Option<u64>,
-) -> Result<(), Response> {
-    use crate::acp::acp_client::CancelClaim;
+) -> Result<crate::acp::acp_client::StopClaim, Response> {
+    use crate::acp::acp_client::{CancelClaim, StopClaim};
     let Some(seq) = if_turn_seq else {
-        return Ok(());
+        return Ok(StopClaim::default());
     };
     let identity = resolve_turn(state, id, seq).await?;
     match state.acp_supervisor.claim_stop(id, identity).await {
-        CancelClaim::Proceed | CancelClaim::InProgress => Ok(()),
-        CancelClaim::Stale => Err(stale_target_response(state, id).await),
+        (CancelClaim::Proceed | CancelClaim::InProgress, guard) => Ok(guard),
+        (CancelClaim::Stale, _) => Err(stale_target_response(state, id).await),
     }
 }
 
