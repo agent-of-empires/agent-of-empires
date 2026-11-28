@@ -66,6 +66,7 @@ export function PairedShellPane({
         </div>
       ) : session.trashed_at ? (
         <TrashedWorkerStoppedBanner
+          key={session.id}
           sessionId={session.id}
           terminal
           onRestore={onRestoreTrashed && (() => onRestoreTrashed(session.id))}
