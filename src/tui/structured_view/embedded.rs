@@ -502,7 +502,7 @@ impl EmbeddedView {
         let restored = self.state.restored_prompt.take();
         self.state.submit_rejected = false;
         match restored {
-            Some(text) if text == self.state.composer.lines().join("\n").trim() => {
+            Some(text) if text == self.state.composer.lines().join("\n") => {
                 self.state.take_composer_text()
             }
             _ => String::new(),

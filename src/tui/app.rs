@@ -4483,6 +4483,42 @@ mod tests {
         assert!(!app.home.pending_paste_for_structured_view.contains_key(&id));
     }
 
+    /// Whitespace-only edits to a refused prompt still make it a draft.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn whitespace_edits_to_a_refused_prompt_keep_it_a_draft() {
+        use crate::tui::structured_view::embedded::EmbeddedView;
+        use crossterm::event::Event;
+        for (suffix, expected) in [(" ", "refused "), ("\n", "refused\n")] {
+            let (mut app, _guard, id) = app_on_a_structured_row();
+            app.home.structured_preview = Some(EmbeddedView::for_test(&id));
+            let view = app.home.structured_preview.as_mut().expect("mounted");
+            view.paste_text_with_file_load("refused").await;
+            view.handle_event(Event::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+            )))
+            .await
+            .unwrap();
+            assert!(view.last_submit_rejected());
+            view.paste_text_with_file_load(suffix).await;
+            assert_eq!(view.composer_text(), expected);
+
+            app.home
+                .pending_paste_for_structured_view
+                .insert(id.clone(), PendingStructuredInput::default());
+            app.drain_pending_paste_for_structured_view(&id).await;
+
+            let view = app.home.structured_preview.as_ref().expect("mounted");
+            assert_eq!(
+                view.submitted_prompts(),
+                ["refused".to_string()],
+                "{suffix:?}: the edit is a draft, so reopening submits nothing more"
+            );
+            assert_eq!(view.composer_text(), expected, "{suffix:?}");
+        }
+    }
+
     /// A click can move the selection before the mount is reconciled, so the
     /// next paste must not still be buffered for the row the user left.
     #[tokio::test]
