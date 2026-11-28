@@ -1424,6 +1424,8 @@ If a write commits but canonical publication fails, the stop remains durable and
 
 A cancel answers `202` with `{"disposition": "requested"}`, or `{"disposition": "cancelling"}` when the turn was already being cancelled or stopped and nothing more was sent.
 
+A stop is session-wide, so a turn that begins while the stop is committing is not covered by `if_turn_seq`.
+
 ## POST /api/sessions/{id}/acp/subagents/{child_id}/cancel
 
 Stops one Claude subagent session without ending the root turn. `202` when `session/cancel` was sent to the child, `409` when the child is unknown or did not announce the `cancel` capability (`SubagentRecord.cancel_capable`). `POST /api/sessions/{id}/acp/cancel` still cancels the whole turn.
