@@ -17681,3 +17681,57 @@ async fn snooze_use_default_resolves_profile_config_on_the_daemon() -> anyhow::R
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn snooze_refuses_while_a_lifecycle_reservation_is_held() -> anyhow::Result<()> {
+    let _guard = crate::session::test_support::isolate_app_dir();
+    let mut row = Instance::new("snooze-busy", "/tmp/snooze-busy");
+    row.source_profile = "receipt".into();
+    let id = row.id.clone();
+    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+    let storage = Storage::new("receipt", state.file_watch.clone())?;
+    storage.update(|rows, _| {
+        rows.push(row);
+        Ok(())
+    })?;
+    *state.canonical_metadata.write().await =
+        crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
+    state.runtime.publish(&state).await?;
+    state.instances.write().await[0].try_acquire_lifecycle_reservation(
+        crate::session::LifecycleOperation::Purge,
+        Instance::LIFECYCLE_RESERVATION_TTL,
+        crate::time::Timestamp::now(),
+    )?;
+
+    let snooze = |state: Arc<AppState>, id: String| async move {
+        update_session_snooze(
+            State(state),
+            Path(id),
+            Ok(Json(UpdateSnoozeBody {
+                minutes: Some(5),
+                use_default: false,
+            })),
+        )
+        .await
+        .into_response()
+    };
+    let response = snooze(state.clone(), id.clone()).await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        crate::daemon::ApiErrorCode::from_headers(response.status(), response.headers(), false),
+        Some(crate::daemon::ApiErrorCode::LifecycleLocked)
+    );
+    assert!(storage
+        .load()?
+        .iter()
+        .all(|row| row.snoozed_until.is_none()));
+
+    state.instances.write().await[0].lifecycle_reservation = None;
+    let response = snooze(state.clone(), id).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(storage
+        .load()?
+        .iter()
+        .all(|row| row.snoozed_until.is_some()));
+    Ok(())
+}

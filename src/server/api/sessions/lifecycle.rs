@@ -5134,6 +5134,17 @@ pub async fn update_session_snooze(
         let Some(inst) = instances.iter().find(|i| i.id == id) else {
             return crate::server::api::session_not_found();
         };
+        if inst.has_fresh_lifecycle_reservation(crate::time::Timestamp::now()) {
+            let error: anyhow::Error = inst.lifecycle_reservation.as_ref().map_or(
+                LifecycleTargetError::Busy.into(),
+                |reservation| {
+                    crate::session::LifecycleReservationError::Busy(reservation.op).into()
+                },
+            );
+            if let Some(response) = lifecycle_rejection(&state, &error) {
+                return response;
+            }
+        }
 
         let structured_view = inst.is_structured();
         (structured_view, inst.source_profile.clone())
