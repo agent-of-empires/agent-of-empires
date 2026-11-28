@@ -2782,6 +2782,59 @@ pub struct ServeConfig {
         summary = "Public port for a Tailscale Funnel, so two Daemons on one machine can each have one. In config.toml write it quoted, as funnel_port = \"8443\"."
     )]
     pub funnel_port: FunnelPort,
+
+    /// Expose a Daemon that AoE starts on its own (a client with none running) over a public
+    /// HTTPS tunnel, as `aoe serve --remote` does. An explicit `aoe serve` uses its own flags.
+    /// The passphrase is never stored; it comes from `AOE_SERVE_PASSPHRASE` or the running
+    /// Daemon's recorded one, and a start without one fails.
+    #[serde(default)]
+    #[setting(
+        label = "Remote access on autostart",
+        widget = "toggle",
+        global_only,
+        restart,
+        web = "elevation:exposes the Daemon to the public internet",
+        summary = "Open a public tunnel when AoE starts the Daemon for you. Needs AOE_SERVE_PASSPHRASE."
+    )]
+    pub remote: bool,
+
+    /// Named Cloudflare Tunnel for an autostarted Daemon with `remote` on. Requires
+    /// `tunnel_url`. Blank means unset.
+    #[serde(default)]
+    #[setting(
+        label = "Tunnel name",
+        widget = "optional_text",
+        global_only,
+        restart,
+        web = "elevation:chooses where the Daemon is exposed",
+        summary = "Use this named Cloudflare Tunnel for remote access. Leave empty for a quick tunnel."
+    )]
+    pub tunnel_name: Option<String>,
+
+    /// Hostname of the named tunnel, such as `aoe.example.com`. Used with `tunnel_name`.
+    /// Blank means unset.
+    #[serde(default)]
+    #[setting(
+        label = "Tunnel hostname",
+        widget = "optional_text",
+        global_only,
+        restart,
+        web = "elevation:chooses where the Daemon is exposed",
+        summary = "Public hostname of the named tunnel, such as aoe.example.com."
+    )]
+    pub tunnel_url: Option<String>,
+
+    /// Skip Tailscale Funnel and use Cloudflare for an autostarted Daemon with `remote` on.
+    #[serde(default)]
+    #[setting(
+        label = "Skip Tailscale",
+        widget = "toggle",
+        global_only,
+        restart,
+        web = "elevation:chooses where the Daemon is exposed",
+        summary = "Use Cloudflare for remote access even when Tailscale is installed."
+    )]
+    pub no_tailscale: bool,
 }
 
 impl Default for ServeConfig {
@@ -2789,6 +2842,10 @@ impl Default for ServeConfig {
         Self {
             port: DEFAULT_SERVE_PORT,
             funnel_port: FunnelPort::default(),
+            remote: false,
+            tunnel_name: None,
+            tunnel_url: None,
+            no_tailscale: false,
         }
     }
 }
