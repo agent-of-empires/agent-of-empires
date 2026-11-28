@@ -3046,9 +3046,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unknown_trash_restore_purge_outcome_is_sent_once_and_follows_the_next_snapshot() {
+    async fn unknown_outcome_is_sent_once_and_follows_the_next_snapshot() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let requests: [fn() -> SessionRequest; 3] = [
+        let requests: [fn() -> SessionRequest; 7] = [
             || SessionRequest::Trash {
                 body: crate::daemon::TrashSessionBody {
                     kill_pane: true,
@@ -3059,6 +3059,29 @@ mod tests {
             },
             || SessionRequest::Restore,
             || SessionRequest::Purge(crate::daemon::DeleteSessionBody::default()),
+            || {
+                SessionRequest::Mutation(SessionMutation::Archive(
+                    crate::daemon::UpdateArchiveBody {
+                        archived: true,
+                        kill_pane: true,
+                    },
+                ))
+            },
+            || {
+                SessionRequest::Mutation(SessionMutation::Snooze(crate::daemon::UpdateSnoozeBody {
+                    minutes: Some(30),
+                }))
+            },
+            || {
+                SessionRequest::Mutation(SessionMutation::Unread(crate::daemon::UpdateUnreadBody {
+                    unread: true,
+                }))
+            },
+            || {
+                SessionRequest::Mutation(SessionMutation::Favorite(
+                    crate::daemon::UpdateFavoriteBody::Unscoped { favorited: true },
+                ))
+            },
         ];
         for request in requests {
             let hits = Arc::new(AtomicUsize::new(0));

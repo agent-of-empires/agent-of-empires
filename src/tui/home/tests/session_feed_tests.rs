@@ -2792,6 +2792,63 @@ fn snooze_refusal_preserves_target_duration_and_requires_explicit_resubmit() {
     }
 }
 
+#[test]
+#[serial]
+fn toggling_a_snoozed_row_submits_an_unsnooze_without_a_local_write() {
+    let mut env = create_test_env_with_sessions(1);
+    let id = env.view.instance_at(0).id.clone();
+    env.view.mutate_instance(&id, |row| row.snooze(30));
+    env.view.select_session_by_id(&id);
+    let mut respond = env.view.session_feed.command_driver_for_test();
+    let before = payload_bytes("test");
+    env.view.toggle_snooze_at_cursor().unwrap();
+    let (submitted, mutation) = respond(Err("test completion".into())).unwrap();
+    assert_eq!(submitted, id);
+    assert!(
+        matches!(mutation, crate::daemon::SessionMutation::Snooze(body) if body.minutes.is_none())
+    );
+    assert!(env.view.snooze_duration_dialog.is_none());
+    assert!(env.view.get_instance(&id).unwrap().is_snoozed());
+    assert_eq!(payload_bytes("test"), before);
+}
+
+#[tokio::test]
+#[serial]
+async fn snooze_shows_only_after_the_canonical_snapshot_follows_the_receipt() {
+    let mut env = create_test_env_with_sessions(1);
+    let id = env.view.instance_at(0).id.clone();
+    seed_profile("test", &env.view.cloned_instances());
+    let state = native_state(&["test"]).await;
+    apply_published(&mut env.view, &state).await;
+    let epoch = env.view.session_feed.applied_epoch().unwrap().to_owned();
+    let mut respond = env.view.session_feed.command_driver_for_test();
+
+    env.view.snooze_session_for(&id, 30).unwrap();
+    let (status, headers, value) = request_at_epoch_with_headers(
+        &state,
+        "PATCH",
+        &format!("/api/sessions/{id}/snooze"),
+        serde_json::json!({ "minutes": 30 }),
+        &epoch,
+    )
+    .await;
+    assert!(status.is_success(), "{status} {value}");
+    let cursor = pickers_groups_sort::receipt_cursor(&headers);
+    let (submitted, mutation) = respond(Ok(cursor.clone())).unwrap();
+    assert_eq!(submitted, id);
+    assert!(
+        matches!(mutation, crate::daemon::SessionMutation::Snooze(body) if body.minutes == Some(30))
+    );
+
+    env.view.apply_session_feed();
+    assert!(!env.view.get_instance(&id).unwrap().is_snoozed());
+    assert!(!env.view.session_feed.can_submit(&id));
+
+    apply_published(&mut env.view, &state).await;
+    assert!(env.view.get_instance(&id).unwrap().is_snoozed());
+    assert!(env.view.session_feed.can_submit(&id));
+}
+
 fn diff_admission_fixture() -> (TestEnv, String, tempfile::TempDir) {
     let mut env = create_test_env_with_sessions(1);
     let id = env.view.instance_at(0).id.clone();
