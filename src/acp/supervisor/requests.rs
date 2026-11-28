@@ -9,12 +9,12 @@ use super::launch::{apply_mode, set_spawn_model};
 use super::{
     lock_recover, BroadcastSink, Supervisor, SupervisorError, WorkerKind, WORKER_READY_TIMEOUT,
 };
-use crate::acp::acp_client::{AcpClient, AcpError, ResetSessionOutcome};
+use crate::acp::acp_client::{AcpClient, AcpError, CancelOutcome, ResetSessionOutcome};
 use crate::acp::approvals::{ApprovalDecision, Nonce};
 use crate::acp::elicitations::ElicitationResolution;
 use crate::acp::event_store::AttachmentBlob;
 use crate::acp::runner_lifecycle::WorkerPhase;
-use crate::acp::state::Event;
+use crate::acp::state::{Event, TurnIdentity};
 
 impl<S: BroadcastSink> Supervisor<S> {
     /// Wait until the session's worker is installed; false once no resume is
@@ -162,12 +162,18 @@ impl<S: BroadcastSink> Supervisor<S> {
         Ok(())
     }
 
-    /// Cancel the current turn; an already-exited agent has no turn to cancel.
-    pub async fn cancel_prompt(&self, session_id: &str) -> Result<(), SupervisorError> {
+    /// Cancel the current turn, or only the turn `expect` names. An
+    /// already-exited agent has no turn left, so the cancel is `Stale`.
+    pub async fn cancel_prompt(
+        &self,
+        session_id: &str,
+        expect: Option<TurnIdentity>,
+    ) -> Result<CancelOutcome, SupervisorError> {
         debug!(target: "acp.supervisor", session = %session_id, "turn cancel requested");
         let client = self.ready_client(session_id).await?;
-        match client.cancel_prompt().await {
-            Ok(()) | Err(AcpError::AgentExited) => Ok(()),
+        match client.cancel_prompt(expect).await {
+            Ok(outcome) => Ok(outcome),
+            Err(AcpError::AgentExited) => Ok(CancelOutcome::Stale),
             Err(e) => Err(SupervisorError::Acp(e)),
         }
     }
@@ -404,7 +410,7 @@ mod tests {
         .await;
 
         assert!(
-            sup.cancel_prompt("s-3401").await.is_ok(),
+            sup.cancel_prompt("s-3401", None).await.is_ok(),
             "the turn a cancel would have ended is already over"
         );
         assert!(

@@ -876,8 +876,8 @@ pub async fn acp_cancel(
              progress for that long"
         );
     }
-    match state.acp_supervisor.cancel_prompt(&id).await {
-        Ok(()) => {
+    match state.acp_supervisor.cancel_prompt(&id, None).await {
+        Ok(_) => {
             tracing::info!(
                 target: "acp.supervisor",
                 session = %id,

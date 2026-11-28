@@ -35,6 +35,7 @@ use crate::acp::acp_client::reset::{
     await_reset_request, ResetRequestError, ResetSessionOutcome, SESSION_RESET_IN_TASK_TIMEOUT,
 };
 use crate::acp::acp_client::session_identity::ordered_session_request;
+use crate::acp::acp_client::turns::CancelOutcome;
 
 pub(super) struct Session {
     pub(super) connection: ConnectionTo<Agent>,
@@ -206,7 +207,11 @@ impl Session {
                 }) => {
                     let _ = respond_to.send(self.cancel_child(session_id).await);
                 }
-                Some(ClientCmd::Cancel) => {
+                Some(ClientCmd::Cancel { expect, respond_to }) => {
+                    if let Some(outcome) = shared.turns.begin_cancel(expect).refusal() {
+                        let _ = respond_to.send(outcome);
+                        continue;
+                    }
                     if shared.adopted_turn_active.load(Ordering::Relaxed)
                         && shared.prompt_in_flight.load(Ordering::Relaxed)
                         && !shared.terminal_claim.claimed()
@@ -214,6 +219,7 @@ impl Session {
                         // Arm first: a control loss during the send keeps the deadline.
                         self.request_cancel().await;
                         self.send_cancel().await?;
+                        let _ = respond_to.send(CancelOutcome::Requested);
                         continue;
                     }
                     info!(target: "acp.protocol", "sending session/cancel (no prompt in flight)");
@@ -232,6 +238,7 @@ impl Session {
                     self.shared
                         .publish_terminal("cancelled".into(), vec![])
                         .await;
+                    let _ = respond_to.send(CancelOutcome::CancelledIdle);
                 }
                 Some(ClientCmd::ForceStop) => {
                     // The supervisor publishes the terminal here (#1100).
