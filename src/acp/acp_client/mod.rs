@@ -151,6 +151,7 @@ struct ReattachSpec {
     proxy: Option<ProxySpec>,
     /// A `neutral_boot` fallback ran the adapter raw; it keeps the neutral profile.
     degraded: bool,
+    adapter_compat: Option<crate::acp::agent_compat::DeclaredCompat>,
     state: Arc<SessionState>,
 }
 
@@ -735,6 +736,7 @@ impl AcpClient {
                 claude_home: launch.claude_home.clone(),
                 proxy: launch.proxy.clone(),
                 degraded: config.degraded.is_some(),
+                adapter_compat: launch.adapter_compat.clone(),
                 state: launch.state.clone(),
             };
             let mut client =
@@ -871,6 +873,7 @@ impl AcpClient {
         claude_home: Option<PathBuf>,
         proxy: Option<ProxySpec>,
         degraded: bool,
+        adapter_compat: Option<crate::acp::agent_compat::DeclaredCompat>,
     ) -> Result<Self, AcpError> {
         let spec = ReattachSpec {
             socket_path,
@@ -882,6 +885,7 @@ impl AcpClient {
             claude_home,
             proxy,
             degraded,
+            adapter_compat,
             state: Arc::default(),
         };
         let mode = ConnectMode::Resume {
@@ -916,14 +920,6 @@ impl AcpClient {
                 .as_ref()
                 .and_then(|(sandbox, _)| sandbox.sandbox_info.workspace_root_identity),
         )?;
-        // A degraded launch has no proxy on record; its adapter still answers to the declaration.
-        let adapter_compat = match &spec.proxy {
-            Some(proxy) => Some(proxy.adapter.clone()),
-            None if spec.degraded => agent
-                .and_then(|agent| agent.proxy.as_ref())
-                .map(|proxy| proxy.adapter.clone()),
-            None => None,
-        };
         let launch = Launch {
             session_id,
             mode,
@@ -932,7 +928,7 @@ impl AcpClient {
             sandbox: spec.sandbox.clone(),
             profile: launch_profile(&spec.agent_key, spec.degraded),
             install_binary,
-            adapter_compat,
+            adapter_compat: spec.adapter_compat.clone(),
             proxy: spec.proxy.clone(),
             source_profile: spec.source_profile.clone(),
             // Resume sends no session/new or load, so defaults and MCP servers
