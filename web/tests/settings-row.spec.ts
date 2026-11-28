@@ -124,6 +124,13 @@ test.describe("with a mouse", () => {
 
     expect(await copiedBy(page, () => page.keyboard.press("Enter"))).toBe("session.favorites_first");
   });
+
+  test("clicking a single control's label focuses it", async ({ page }) => {
+    await open(page, "sandbox");
+    const image = row(page, "sandbox.default_image");
+    await image.getByText("Image", { exact: true }).click();
+    await expect(image.getByRole("textbox", { name: "Image" })).toBeFocused();
+  });
 });
 
 test.describe("on a phone", () => {
