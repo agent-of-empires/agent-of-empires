@@ -3303,6 +3303,7 @@ mod tests {
                     }
 
                     // The grid an attempt adopts, sized to the pane as an armed channel seeds.
+                    let registered = Instant::now();
                     let grid = crate::tmux::vt::register_live_for_test(
                         pane.name(),
                         grid_dir.path(),
@@ -3322,21 +3323,27 @@ mod tests {
                     let viewer = Arc::clone(&grid);
 
                     if case == "lock_lost_in_window" {
-                        // Two frames captured after the grid appeared: the second began after
-                        // the first, so any attempt this socket would make has run.
-                        for marker in ["FIRST", "SECOND"] {
+                        // Keep watching until a retry was due, and at least two frames: the
+                        // second began after the first, so any attempt this socket would
+                        // make has run.
+                        let mut frames = 0;
+                        while frames < 2 || registered.elapsed() < GRID_REARM_RETRY {
+                            let marker = format!("MARK{frames}");
+                            frames += 1;
                             let typed = crate::tmux::tmux_command()
-                                .args(["send-keys", "-t", &target, "-l", marker])
+                                .args(["send-keys", "-t", &target, "-l", &marker])
                                 .output()
                                 .expect("type into pane");
                             assert!(typed.status.success());
-                            until(&mut client, progress_timeout, marker, |v| {
+                            until(&mut client, progress_timeout, &marker, |v| {
                                 assert!(
                                     !(v["type"] == "transport" && v["grid"] == true),
                                     "a socket without the lock adopted the grid: {v}"
                                 );
                                 v["type"] == "frame"
-                                    && v["content"].as_str().is_some_and(|c| c.contains(marker))
+                                    && v["content"]
+                                        .as_str()
+                                        .is_some_and(|c| c.contains(marker.as_str()))
                             })
                             .await;
                         }
