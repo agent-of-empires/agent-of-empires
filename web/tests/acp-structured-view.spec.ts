@@ -19,6 +19,9 @@ import { iPhone13 } from "./helpers/viewports";
 const composerBox = (page: Page) => page.getByRole("textbox", { name: /Send a message/i });
 const acpViewport = (page: Page) => page.getByTestId("acp-viewport");
 
+// A frame is ~16ms at 60fps, so this caps a stability wait near 10s.
+const MAX_STABLE_FRAMES = 600;
+
 /** The element's horizontal overflow, in px. */
 const overflowX = (locator: Locator) =>
   locator.evaluate((el) => (el as HTMLElement).scrollWidth - (el as HTMLElement).clientWidth);
@@ -508,12 +511,15 @@ test.describe("tool run folding", () => {
   // transcript's resize correction runs, so a one-shot read can land on the transient position.
   const settledY = (locator: Locator) =>
     locator.evaluate(
-      (el) =>
-        new Promise<number>((resolve) => {
+      (el, maxFrames) =>
+        new Promise<number>((resolve, reject) => {
           let last = Number.NaN;
+          let frames = 0;
           const sample = () => {
             const y = el.getBoundingClientRect().y;
             if (y === last) resolve(y);
+            else if (++frames > maxFrames)
+              reject(new Error(`y not stable after ${maxFrames} frames: y=${y}, last=${last}`));
             else {
               last = y;
               requestAnimationFrame(() => requestAnimationFrame(sample));
@@ -521,6 +527,7 @@ test.describe("tool run folding", () => {
           };
           sample();
         }),
+      MAX_STABLE_FRAMES,
     );
 
   // An unfinished turn: the agent is busy, so its trailing run may still grow.
