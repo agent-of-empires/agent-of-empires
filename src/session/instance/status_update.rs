@@ -1249,7 +1249,7 @@ mod tests {
         let metadata = agent_pane_metadata("claude", Some(100));
         write_hook_status(&inst.id, "idle");
 
-        let mut poll_forks = |inst: &mut Instance| {
+        let poll_forks = |inst: &mut Instance| {
             let _ = crate::tmux::fork_probe::take();
             let _probe = crate::tmux::fork_probe::arm();
             inst.update_status_with_metadata(Some(&metadata), None);
