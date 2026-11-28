@@ -25,5 +25,5 @@ export function selectedFileRevision(
       (f) => f.path === selectedFile.path && (f.repo_name ?? undefined) === (selectedFile.repoName ?? undefined),
     );
   if (!entry) return `${revision}:${filesRevision}`;
-  return `${revision}:${entry.status}:${entry.additions}:${entry.deletions}:${entry.content_token ?? ""}`;
+  return `${revision}:${entry.old_path ?? ""}:${entry.status}:${entry.additions}:${entry.deletions}:${entry.content_token ?? ""}`;
 }
