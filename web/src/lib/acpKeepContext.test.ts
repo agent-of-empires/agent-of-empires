@@ -12,7 +12,7 @@ const check = (context: TerminalCheck["context"], reason: TerminalSwitchReason |
 describe("switchViewCopy", () => {
   it("non-resumable agents restart with a fresh conversation", () => {
     expect(switchViewCopy(false).body).toContain("fresh conversation");
-    expect(switchViewCopy(true).body).toContain("continues in structured view");
+    expect(switchViewCopy(true).body).toContain("when it has a saved transcript, otherwise it starts fresh");
   });
 
   it("never names tmux or the daemon", () => {
@@ -53,12 +53,5 @@ describe("terminalSwitchPlan", () => {
   it("names a stopped sandbox", () => {
     const plan = terminalSwitchPlan({ ...check("blocked", "sandboxed"), container: "stopped" });
     expect(plan.body).toMatch(/is stopped/);
-  });
-
-  it("resumable agents qualify the continuity promise in both directions", () => {
-    expect(switchViewCopy(true, true).body).toContain("when it has a saved transcript, otherwise it starts fresh");
-    expect(switchViewCopy(false, true).body).toContain(
-      "when it can be resumed with `--resume`, otherwise the agent starts fresh",
-    );
   });
 });
