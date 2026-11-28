@@ -1810,9 +1810,7 @@ pub fn projects_control_state(event: &Event) -> bool {
         | Event::ModeSwitchFailed { .. }
         | Event::RawAgentUpdate { .. }
         | Event::ConversationSummary { .. }
-        | Event::ConversationCompactionSummary { .. }
-        | Event::WakeupScheduled { .. }
-        | Event::MonitorArmed { .. } => false,
+        | Event::ConversationCompactionSummary { .. } => false,
         Event::PlanUpdated { .. }
         | Event::PlanRemoved { .. }
         | Event::TodoListUpdated { .. }
@@ -1843,6 +1841,11 @@ pub fn projects_control_state(event: &Event) -> bool {
         | Event::SubagentUpdated { .. }
         | Event::BackgroundTaskStarted { .. }
         | Event::BackgroundTaskFinished { .. }
+        | Event::WorkflowRunStarted { .. }
+        | Event::WorkflowRunProgress { .. }
+        | Event::WorkflowRunFinished { .. }
+        | Event::WakeupScheduled { .. }
+        | Event::MonitorArmed { .. }
         | Event::PromptRuntimeError { .. }
         | Event::AgentThoughtChunk { .. }
         | Event::CancelRequested { .. }
@@ -1991,10 +1994,21 @@ mod tests {
                     at: Timestamp::now(),
                     reason: None,
                 },
-                false,
+                true,
             ),
-            (Event::MonitorArmed { description: None }, false),
+            (Event::MonitorArmed { description: None }, true),
             (Event::ThinkingStarted, true),
+            (
+                Event::WorkflowRunProgress {
+                    run_id: "r-1".into(),
+                    progress: WorkflowProgress {
+                        label: None,
+                        completed: Some(1),
+                        total: Some(3),
+                    },
+                },
+                true,
+            ),
             (
                 Event::AgentThoughtChunk {
                     text: "hm".into(),
