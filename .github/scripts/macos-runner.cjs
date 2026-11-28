@@ -31,7 +31,9 @@ module.exports = async function macosRunner({ github, context, core }) {
     if (!group) return hosted('no merge_group payload', core.warning);
     if (context.actor === 'dependabot[bot]') return hosted('queued by Dependabot');
     const branch = group.base_ref.replace(/^refs\/heads\//, '');
-    const { repository } = await github.graphql(QUERY, { ...context.repo, branch });
+    const { repository } = await github.graphql(QUERY, {
+      owner: context.repo.owner, name: context.repo.repo, branch,
+    });
     const entries = repository?.mergeQueue?.entries;
     if (!entries || entries.totalCount > entries.nodes.length) {
       return hosted('merge queue entries unavailable or truncated', core.warning);

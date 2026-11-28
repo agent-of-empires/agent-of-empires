@@ -15,9 +15,10 @@ const queue = () => [
 async function decide({ nodes = queue(), totalCount, actor = 'maintainer', baseStatus = 'identical', aheadBy = 3, graphql } = {}) {
   let runner, message;
   const github = {
-    graphql: graphql ?? (async () => ({
-      repository: { mergeQueue: { entries: { totalCount: totalCount ?? nodes.length, nodes } } },
-    })),
+    graphql: graphql ?? (async (_query, vars) => {
+      assert.deepEqual(vars, { owner: 'o', name: 'r', branch: 'main' });
+      return { repository: { mergeQueue: { entries: { totalCount: totalCount ?? nodes.length, nodes } } } };
+    }),
     rest: {
       repos: {
         compareCommitsWithBasehead: async ({ basehead }) => {
