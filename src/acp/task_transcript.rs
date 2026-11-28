@@ -1250,7 +1250,8 @@ mod tests {
         let _ = tailer.spawn(None).await;
         // The tailer task has not run yet on this runtime. Holding the
         // publication lock keeps it from reporting until the stop has landed.
-        let publication = f.active.publication.lock().await;
+        let active = f.active.clone();
+        let publication = active.publication.lock().await;
         // The agent settles only after tracking gave up and the run ended.
         assert!(matches!(
             f.next().await,
