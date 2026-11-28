@@ -468,10 +468,21 @@ fn double_click_tears_down_live_send_before_tmux_attach() {
     setup_inner(&mut env);
 
     let t0 = std::time::Instant::now();
-    assert!(env.view.handle_click_at(t0, 5, 3).is_none());
-    setup_inner(&mut env);
+    env.view.last_click = Some(crate::tui::home::RowClick {
+        at: t0,
+        row: 3,
+        target: crate::tui::home::RowClickTarget::Session("another-session".into()),
+    });
     let t1 = t0 + std::time::Duration::from_millis(100);
-    let action = env.view.handle_click_at(t1, 5, 3);
+    assert_ne!(
+        env.view.handle_click_at(t1, 5, 3),
+        Some(crate::tui::app::Action::AttachSession(expected_id.clone())),
+        "a row that now holds another session is not a double-click"
+    );
+    setup_inner(&mut env);
+    let action = env
+        .view
+        .handle_click_at(t1 + std::time::Duration::from_millis(100), 5, 3);
 
     assert_eq!(
         action,
