@@ -191,7 +191,7 @@ describe("SendCommentsDialog", () => {
         fetchMock.mockResolvedValue({
           ok: false,
           status: 409,
-          text: () => Promise.resolve('{"error":"input_line_busy","message":""}'),
+          text: () => Promise.resolve('{"message":""}'),
         }),
       ["Failed to send (409)"],
     ],
