@@ -97,17 +97,17 @@ describe("SwitchViewDialog to structured", () => {
 });
 
 describe("SwitchViewDialog to terminal", () => {
-  it("disables confirm while the check loads, then focuses it; Enter and Escape work", async () => {
+  it("disables confirm and focuses Cancel while the check loads; Enter is ignored and Escape works", async () => {
     let resolve!: (r: Response) => void;
     const { confirm, onCancel } = await setupTerminal(new Promise<Response>((r) => (resolve = r)));
     expect(confirm.disabled).toBe(true);
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Cancel" }));
     expect(screen.getByRole("dialog").textContent).toMatch(/Checking/);
     fireEvent.keyDown(document, { key: "Enter" });
     expect(disableCall()).toBeUndefined();
 
     resolve(json(check()));
     await waitFor(() => expect(confirm.disabled).toBe(false));
-    expect(document.activeElement).toBe(confirm);
     expect(String(fetchSpy.mock.calls[0]![0])).toBe("/api/sessions/s-1/acp/terminal-check");
     fireEvent.keyDown(document, { key: "Escape" });
     expect(onCancel).toHaveBeenCalledTimes(1);
@@ -155,6 +155,7 @@ describe("SwitchViewDialog to terminal", () => {
     const { confirm } = await setupTerminal(json(check({ context: "blocked", reason: "handoff_pending" })));
     await waitFor(() => expect(screen.getByRole("dialog").textContent).toMatch(/still finishing/));
     expect(confirm.disabled).toBe(true);
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Cancel" }));
     fireEvent.keyDown(document, { key: "Enter" });
     expect(disableCall()).toBeUndefined();
   });

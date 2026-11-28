@@ -42,6 +42,7 @@ function Frame({
   switching,
   confirmDisabled,
   buttonRef,
+  cancelRef,
   onConfirm,
   onCancel,
   children,
@@ -51,6 +52,7 @@ function Frame({
   switching: boolean;
   confirmDisabled: boolean;
   buttonRef: React.RefObject<HTMLButtonElement | null>;
+  cancelRef?: React.RefObject<HTMLButtonElement | null>;
   onConfirm: () => void;
   onCancel: () => void;
   children: ReactNode;
@@ -62,7 +64,7 @@ function Frame({
       onDismiss={onCancel}
       footer={
         <>
-          <CancelButton onClick={onCancel} disabled={switching} />
+          <CancelButton buttonRef={cancelRef} onClick={onCancel} disabled={switching} />
           <ConfirmButton
             buttonRef={buttonRef}
             onClick={onConfirm}
@@ -134,6 +136,7 @@ function ToTerminalDialog({
   const [switching, setSwitching] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const confirmButtonRef = useRef<HTMLButtonElement | null>(null);
+  const cancelButtonRef = useRef<HTMLButtonElement | null>(null);
   const plan = check.status === "ready" ? check.plan : null;
   const canConfirm = plan !== null && !plan.confirmDisabled;
 
@@ -176,7 +179,7 @@ function ToTerminalDialog({
     setError(result.message ?? "Failed to switch to terminal");
   };
 
-  useDialogFocus(confirmButtonRef);
+  useDialogFocus(cancelButtonRef);
   useConfirmKeys(onCancel, handleConfirm, switching || !canConfirm);
 
   const body =
@@ -188,6 +191,7 @@ function ToTerminalDialog({
       switching={switching}
       confirmDisabled={!canConfirm}
       buttonRef={confirmButtonRef}
+      cancelRef={cancelButtonRef}
       onConfirm={handleConfirm}
       onCancel={onCancel}
     >
