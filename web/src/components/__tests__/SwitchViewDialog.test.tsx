@@ -113,6 +113,16 @@ describe("SwitchViewDialog to terminal", () => {
     expect(onCancel).toHaveBeenCalledTimes(1);
   });
 
+  it("keeps an explicit focus choice when the check lands", async () => {
+    let resolve!: (r: Response) => void;
+    const { confirm } = await setupTerminal(new Promise<Response>((r) => (resolve = r)));
+    const cancel = screen.getByRole("button", { name: "Cancel" });
+    cancel.focus();
+    resolve(json(check()));
+    await waitFor(() => expect(confirm.disabled).toBe(false));
+    expect(document.activeElement).toBe(cancel);
+  });
+
   it.each([
     ["continues", check(), /conversation continues in the terminal/, { conversation: "continue" }],
     [

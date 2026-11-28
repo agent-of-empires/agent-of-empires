@@ -146,7 +146,9 @@ function ToTerminalDialog({
         : { status: "failed", message: result.message ?? "Couldn't check whether the conversation carries over." };
       // The button stays disabled, and unfocusable, until the check lands.
       flushSync(() => setCheck(next));
-      if (next.status === "ready" && !next.plan.confirmDisabled) confirmButtonRef.current?.focus();
+      const active = document.activeElement;
+      const unfocused = !active || active === document.body || active.getAttribute("role") === "dialog";
+      if (unfocused && next.status === "ready" && !next.plan.confirmDisabled) confirmButtonRef.current?.focus();
     });
     return () => controller.abort();
   }, [sessionId]);
