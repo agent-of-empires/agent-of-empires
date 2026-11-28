@@ -516,11 +516,13 @@ fn test_new_from_selection_starts_on_the_selected_sessions_agent() {
             let rest = &line[line.find("Tool: [")? + "Tool: [".len()..];
             let (digit, rest) = rest.split_once("] ")?;
             digit.parse::<u8>().ok()?;
-            Some(rest.split_whitespace().next()?.to_lowercase())
+            Some(rest.to_lowercase())
         });
-        assert_eq!(
-            tool_row.as_deref(),
-            Some(tool),
+        // The row shows the display label ("Fake Agent" for `fake-agent`), then dialog chrome.
+        assert!(
+            tool_row
+                .as_deref()
+                .is_some_and(|row| row.starts_with(&tool.replace('-', " "))),
             "N on the {row} row should show {tool} on the numbered tool row\nscreen:\n{screen}"
         );
         assert!(
