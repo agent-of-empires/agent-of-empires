@@ -96,7 +96,6 @@ import {
 } from "./lib/paneLayout";
 import { isPluginPaneId, resolvePaneIcon, usePluginPanes, type PluginPane } from "./lib/pluginPanes";
 import { PluginPaneBody } from "./components/plugin/PluginPane";
-import { PluginPageView } from "./components/plugin/PluginPageView";
 import { SuggestionsView } from "./components/SuggestionsView";
 import { PluginSessionMenu, type SessionMenuRequest } from "./components/plugin/PluginSessionMenu";
 import {
@@ -180,10 +179,7 @@ import { TrashReadFailed } from "./components/TrashReadFailed";
 import { ContentSplit } from "./components/ContentSplit";
 import { StructuredSessionStack } from "./components/StructuredSessionStack";
 import { TerminalSessionStack } from "./components/TerminalSessionStack";
-// Lazy-load the acp surface so non-acp users never download
-// the @assistant-ui/react, shiki, and in-house StringDiff/DiffLine
-// dependency tree. Cuts ~hundreds of KB off the cold-start bundle
-// for the (currently default) tmux-only flow. The fallback covers the brief
+// Views a user may never open load on demand; the fallback covers the brief
 // load while the chunk arrives.
 const StructuredView = lazyView(
   () => import("./components/acp/StructuredView").then((m) => m.StructuredView),
@@ -197,6 +193,20 @@ const DiffFileViewer = lazyView(
   () => import("./components/diff/DiffFileViewer").then((m) => m.DiffFileViewer),
   <LazyFallback label="Loading diff…" />,
 );
+const SessionWizard = lazyView(
+  () => import("./components/session-wizard/SessionWizard").then((m) => m.SessionWizard),
+  <LazyFallback label="Loading wizard…" />,
+);
+const SetupWizardPage = lazyView(
+  () => import("./components/setup/SetupWizardPage").then((m) => m.SetupWizardPage),
+  <LazyFallback label="Loading setup…" />,
+);
+const PluginPageView = lazyView(
+  () => import("./components/plugin/PluginPageView").then((m) => m.PluginPageView),
+  <LazyFallback label="Loading page…" />,
+);
+const HelpOverlay = lazyView(() => import("./components/HelpOverlay").then((m) => m.HelpOverlay), null);
+const AboutModal = lazyView(() => import("./components/AboutModal").then((m) => m.AboutModal), null);
 const SettingsView = lazyView(
   () => import("./components/SettingsView").then((m) => m.SettingsView),
   <LazyFallback label="Loading settings…" />,
@@ -254,14 +264,11 @@ import { MobileRightPanelPicker } from "./components/MobileRightPanelPicker";
 import { MobileMainPane } from "./components/MobileMainPane";
 import { ProjectFormModal } from "./components/ProjectFormModal";
 import { ScratchOverridesModal } from "./components/ScratchOverridesModal";
-import { HelpOverlay } from "./components/HelpOverlay";
 import { useTour } from "./hooks/useTour";
 import { useSetupStatus } from "./hooks/useSetupStatus";
 import { bannerSteps, shouldRedirectToSetup } from "./lib/setup";
-import { SetupWizardPage } from "./components/setup/SetupWizardPage";
 import { SetupBanner } from "./components/setup/SetupBanner";
 import type { TourScope } from "./lib/tourSteps";
-import { SessionWizard } from "./components/session-wizard/SessionWizard";
 import type { WizardPrefill } from "./components/session-wizard/SessionWizard";
 import type { NewSessionLike } from "./components/acp/ContainerGoneBanner";
 import type { ProjectInfo, RepoGroup, SessionResponse, Workspace } from "./lib/types";
@@ -269,7 +276,6 @@ import { Dashboard } from "./components/Dashboard";
 import { LoginPage } from "./components/LoginPage";
 import { TokenEntryPage } from "./components/TokenEntryPage";
 import { LOGIN_REQUIRED_EVENT, TOKEN_EXPIRED_EVENT, resetTokenExpired } from "./lib/fetchInterceptor";
-import { AboutModal } from "./components/AboutModal";
 import { TipsModal } from "./components/TipsModal";
 import { useTips, shouldAutoPopTips } from "./hooks/useTips";
 import type { CommandAction } from "./components/command-palette/types";
