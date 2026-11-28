@@ -50,11 +50,13 @@ export function TerminalSessionStack({
           >
             {session.trashed_at ? (
               // The Daemon refuses a trashed Session, so no live terminal (and no ensure) mounts for it.
-              <TrashedWorkerStoppedBanner
-                sessionId={session.id}
-                terminal
-                onRestore={onRestoreTrashed && !readOnly ? () => onRestoreTrashed(session.id) : undefined}
-              />
+              <div className="flex-1 min-h-0 overflow-y-auto">
+                <TrashedWorkerStoppedBanner
+                  sessionId={session.id}
+                  terminal
+                  onRestore={onRestoreTrashed && !readOnly ? () => onRestoreTrashed(session.id) : undefined}
+                />
+              </div>
             ) : (
               <TerminalView session={session} readOnly={readOnly} active={active && selected} />
             )}

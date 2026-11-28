@@ -65,12 +65,14 @@ export function PairedShellPane({
           <p className="text-xs">Select a session</p>
         </div>
       ) : session.trashed_at ? (
-        <TrashedWorkerStoppedBanner
-          key={session.id}
-          sessionId={session.id}
-          terminal
-          onRestore={onRestoreTrashed && !readOnly ? () => onRestoreTrashed(session.id) : undefined}
-        />
+        <div className="flex-1 min-h-0 overflow-y-auto">
+          <TrashedWorkerStoppedBanner
+            key={session.id}
+            sessionId={session.id}
+            terminal
+            onRestore={onRestoreTrashed && !readOnly ? () => onRestoreTrashed(session.id) : undefined}
+          />
+        </div>
       ) : (
         <LiveTerminalView
           key={`${session.id}-${effectiveMode}-${terminalIndex}`}
