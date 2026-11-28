@@ -1099,6 +1099,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_spawned_tailer_emits_the_notification_status_and_exit_code() {
+        let line = notification_line("t-1", Some("failed")).replace(
+            "</task-notification>",
+            "<summary>build failed (exit code 2)</summary>\\n</task-notification>",
+        );
+        let mut f = fixture(&line);
+        f.spawn(TailerStart::Live).await;
+        match f.next().await {
+            Event::BackgroundTaskFinished {
+                task_id,
+                status,
+                exit_code,
+                ..
+            } => {
+                assert_eq!(task_id, "t-1");
+                assert_eq!(status, Some(BackgroundTaskStatus::Failed));
+                assert_eq!(exit_code, Some(2));
+            }
+            other => panic!("expected BackgroundTaskFinished, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
     async fn a_notification_before_the_tailer_started_is_still_found() {
         let mut f = fixture(&notification_line("t-1", Some("failed")));
         f.spawn(TailerStart::Live).await;
