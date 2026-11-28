@@ -32,7 +32,7 @@ import { ModeSwitchFailedNotice, QueuedPromptsStrip, RejectedPromptsStrip, Sessi
 import type { NewSessionLike } from "./ContainerGoneBanner";
 import { SessionBanners } from "./SessionBanners";
 import { composerBlockedReason, containerGoneRemedy } from "./containerGone";
-import type { RecreateContainerBlock } from "../sidebar/sessionActionTargets";
+import type { RecreateContainer } from "../sidebar/sessionActionTargets";
 import { ConfigOptionSwitchFailedNotice } from "./SessionConfigControls";
 import { StartupErrorScreen } from "./StartupErrorScreen";
 import { SystemNotices } from "./SystemNotices";
@@ -86,10 +86,8 @@ interface Props {
   onOpenFileRef?: (ref: FileRef) => void;
   fileRefSession?: FileRefSession | null;
   isSandboxed?: boolean;
-  /** The Session's title when the dashboard may recreate its container. */
-  recreateContainerTitle?: string;
-  /** Why the dashboard can't recreate its container, or null when it can. */
-  recreateContainerBlock: RecreateContainerBlock | null;
+  /** Whether the dashboard may recreate the container, and the title the dialog names. */
+  recreateContainer: RecreateContainer;
   onOpenAgentsPane?: (agentId?: string) => void;
   /** The server is read-only, so the session cannot be interrupted. */
   serverReadOnly?: boolean;
@@ -257,7 +255,7 @@ function AcpChrome({
           detail={state.incompatibleAgent}
           sessionId={sessionId}
           isSandboxed={view.isSandboxed}
-          recreateContainerTitle={view.recreateContainerTitle}
+          recreateContainer={view.recreateContainer}
         />
       </div>
     );
@@ -305,8 +303,7 @@ function AcpChrome({
           canRestart={!!view.canRestartAgent}
           onRestarted={ctx.markRestartStarted}
           onRestartFailed={ctx.markRestartFailed}
-          recreateContainerTitle={view.recreateContainerTitle}
-          recreateContainerBlock={view.recreateContainerBlock}
+          recreateContainer={view.recreateContainer}
           newSession={view.newSessionLike}
         />
       </div>
@@ -474,7 +471,7 @@ function ComposerDock({
   // A send would start the Session, which rebuilds the container without Recreate's warning.
   const blockedReason =
     state.startupError && state.startupCause?.kind === "container_missing"
-      ? composerBlockedReason(containerGoneRemedy(!!view.canRestartAgent, view.recreateContainerBlock))
+      ? composerBlockedReason(containerGoneRemedy(!!view.canRestartAgent, view.recreateContainer.block))
       : null;
   return (
     <>

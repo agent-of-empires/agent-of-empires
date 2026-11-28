@@ -3,7 +3,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { useRespawnSession } from "../../hooks/useRespawnSession";
 import type { AcpState } from "../../lib/acpTypes";
 import { RATTLES } from "../../lib/rattles";
-import type { RecreateContainerBlock } from "../sidebar/sessionActionTargets";
+import type { RecreateContainer } from "../sidebar/sessionActionTargets";
 import { IntegrationLostBanner } from "./IntegrationLostBanner";
 import { ContainerGoneBanner, type NewSessionLike } from "./ContainerGoneBanner";
 import { BUTTON_SECONDARY_SM, BUTTON_WARNING_SM } from "../../lib/surfaces";
@@ -28,8 +28,7 @@ export function SessionBanners({
   canRestart,
   onRestarted,
   onRestartFailed,
-  recreateContainerTitle,
-  recreateContainerBlock,
+  recreateContainer,
   newSession,
 }: {
   sessionId: string;
@@ -42,10 +41,7 @@ export function SessionBanners({
   canRestart: boolean;
   onRestarted?: (epoch: number, stoppedSent: boolean, retriedError?: string) => void;
   onRestartFailed?: (epoch: number, message: string, stoppedSent: boolean) => void;
-  /** The Session's title when the dashboard may recreate its container. */
-  recreateContainerTitle?: string;
-  /** Why Recreate container isn't offered, or null when it is. */
-  recreateContainerBlock: RecreateContainerBlock | null;
+  recreateContainer: RecreateContainer;
   /** Opens the wizard for a Session like this one; omitted on a read-only server. */
   newSession?: NewSessionLike;
   acpWorkerState: "absent" | "resuming" | "running" | "stopping";
@@ -73,8 +69,7 @@ export function SessionBanners({
           sessionId={sessionId}
           message={state.startupError}
           canRestart={canRestart}
-          recreateContainerTitle={recreateContainerTitle}
-          recreateBlock={recreateContainerBlock}
+          recreateContainer={recreateContainer}
           newSession={newSession}
           onRestore={onRestore}
           // As a Retry does, so the startup line replaces the banner until the Agent starts or fails again.
