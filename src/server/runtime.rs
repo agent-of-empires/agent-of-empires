@@ -505,9 +505,11 @@ pub(super) async fn mutation_scope(
         .await
     {
         Ok(response) => response,
-        Err(RuntimeWorkError::ShuttingDown) => {
-            axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response()
-        }
+        Err(RuntimeWorkError::ShuttingDown) => (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "runtime_shutting_down",
+        )
+            .into_response(),
         Err(RuntimeWorkError::Interrupted) => {
             axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
