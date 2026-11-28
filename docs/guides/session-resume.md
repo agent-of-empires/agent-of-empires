@@ -20,7 +20,7 @@ A cached tmux session snapshot cannot suppress recreation of a missing pane.
 | Hermes | Yes | Yes | `pre_llm_call` hook of the CLI or TUI foreground agent (host; subagents and background tasks are never adopted), isolated managed store (sandbox) |
 | Gemini CLI, Kimi CLI | No | Yes | Isolated managed store |
 | Prime Agent | No | Yes | Native daemon root observation and isolated managed store |
-| Vibe, Droid, Copilot CLI, Settl, Qwen Code, Kiro CLI, Antigravity | No | No | None verified |
+| Vibe, Droid, Copilot CLI, Settl, Qwen Code, Kiro CLI, Antigravity, Pax, Code Puppy | No | No | None verified |
 
 `No` means automatic discovery is unsupported there, not that resume is: a user-provided exact id stays authoritative for any agent with a verified resume contract, and agents with no such contract reject automatic resume entirely. OpenCode host capture also needs `session.opencode_preassign_session_id = true`. AoE never scans a shared store or infers an identity from recency. [Importing](#importing-an-existing-conversation) is different: you pick the conversation, and its recency only drives a warning.
 
@@ -49,6 +49,7 @@ Literal leading `NAME=value` assignments and a shell-quoted executable are suppo
 - **Prime:** the resolved agent root and session directory, including a verified `--cwd`. A declared wrapper can resume an explicitly bound conversation but does not gain capture or fork capability.
 - **Hermes:** an explicitly declared configuration root and local `state.db`. Stored lineage and working directory must match the launch context.
 - **Vibe:** an explicitly declared configuration root and default session store. Remote and alternate-store selectors are refused.
+- **Pax and Code Puppy:** none yet, so `set-session-id` and managed resume are refused. Their own `aoe` plugin reopens the conversation when AoE restarts the pane; see [Configuration](configuration.md#session).
 
 Target validation supports official OpenCode `1.16.0`, `1.16.2`, `1.17.0` through `1.17.20`, and `1.18.0` through `1.18.35` with `session`; official `2.0.0` through `2.0.26` and the verified [`2.0.24+31bdd8e` build](https://github.com/anomalyco/opencode/blob/31bdd8e8f7134c3a9c4f0e167ae9a62715276234/packages/core/src/session/sql.ts#L22-L35) use `session_v2`. Unlisted versions, previews and local builds refuse managed resume and fork, including Default restarts, until their schema is verified. This relies on the trusted executable's truthful `--version` identity, not cryptographic verification of its source. CLI generation and table presence alone do not identify the active schema. Fresh launches without a target do not perform this row validation.
 
@@ -179,7 +180,7 @@ Launch success requires confirmation that the adopted child is durably published
 A returned parent, missing child, or unsupported route preserves the pending fork.
 Automatic recovery still depends on the agent's capture capability and supported execution context; dispatching a native fork adds no new child-ID discovery path.
 
-Forking needs an agent that can branch a conversation: claude, codex, opencode, pi, prime-agent, and omp in the supported managed contexts, and the Claude adapter for structured sessions. Resume-only agents (gemini, vibe, copilot, cursor, hermes, kimi) and agents without resume in AoE (droid, kiro, qwen, antigravity, settl) hide or refuse the action.
+Forking needs an agent that can branch a conversation: claude, codex, opencode, pi, prime-agent, and omp in the supported managed contexts, and the Claude adapter for structured sessions. Resume-only agents (gemini, vibe, copilot, cursor, hermes, kimi, pax, code-puppy) and agents without resume in AoE (droid, kiro, qwen, antigravity, settl) hide or refuse the action.
 
 Pi terminal forks require the same working directory and an attested host `pi` on `PATH` that supports both `--fork` and `--session-id`. AoE assigns the child id before launch. A sandboxed Pi, an unattestable wrapper, or a Pi without either flag refuses the fork rather than creating an untracked conversation. The child copies the parent's saved transcript, starting from the last persisted message. Stopping the child saves its launch-scoped transcript before clearing publication evidence; later starts resume that exact child rather than forking the parent again. Forking into a new worktree is not supported for Pi.
 

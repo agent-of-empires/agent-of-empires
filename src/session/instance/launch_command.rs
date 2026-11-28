@@ -2745,6 +2745,10 @@ sandbox = "unsupported"
             ("copilot", true, format!("--session-id {sid}")),
             ("pi", true, format!("--session {sid}")),
             ("pi", false, format!("--session-id {sid}")),
+            ("pax", true, format!("--resume {sid}")),
+            ("pax", false, format!("--session-id {sid}")),
+            ("code-puppy", true, format!("--resume {sid}")),
+            ("code-puppy", false, format!("--session-id {sid}")),
             ("mistral", false, String::new()),
         ] {
             assert_eq!(

@@ -50,7 +50,7 @@ Adapters supply borrowed `Evidence` slices with original bottom offsets. A manif
 
 Evidence may also borrow a diagnostic from the original capture. Extract only the message owned by that surface, preserving captured line breaks and rejecting ambiguous boundaries. Keep its matching text and bottom offset unchanged. Only a selected Error rule's own evidence region can supply `Detection::diagnostic`; skipped updates, nested clauses, and other winners cannot inherit it. The poller uses this text when first recording an error, with the existing display-length limit, and otherwise keeps the pane-summary fallback.
 
-**4. Hooks**: for non-Claude formats add an installer in `src/hooks/mod.rs` (see `install_hermes_hooks_with_events`), wire it into `SidecarHooks::install`, and add the agent to `status_hook_env_prefix()` so `AOE_INSTANCE_ID` and `AOE_PROFILE` reach the hook. Without the instance id, hooks write nothing. Use `HookStatus` rather than raw strings, and keep installers pure file IO: any subprocess work belongs in a separate function so `cargo test` cannot mutate a developer's real environment.
+**4. Hooks**: for non-Claude formats add an installer in `src/hooks/mod.rs` (see `install_hermes_hooks_with_events`), and wire it into `SidecarHooks::install`; `host_launch_env_prefix()` then passes `AOE_INSTANCE_ID` and `AOE_PROFILE` to the agent. An agent whose own integration writes the status file (Pax's `aoe` plugin) sets `reports_own_hook_status` instead. Without the instance id, hooks write nothing. Use `HookStatus` rather than raw strings, and keep installers pure file IO: any subprocess work belongs in a separate function so `cargo test` cannot mutate a developer's real environment.
 
 **5. Container mount**: add an `AgentConfigMount` (`tool_name`, `host_rel`, `container_suffix`, `skip_entries`) so the resolved config store is mounted where the containerized binary reads it, and install hooks and session-id sidecars into that mounted store. Declare a sandbox capture context only after this path is proven.
 
@@ -105,7 +105,7 @@ Each `HookEvent` carries:
 
 ## Common pitfalls
 
-- **Missing `status_hook_env_prefix`**: without `AOE_INSTANCE_ID` hooks write nothing. Test by sending a message and checking `/tmp/aoe-hooks-$(id -u)/*/status` on the host, or `/tmp/aoe-hooks/*/status` inside the sandbox.
+- **Missing instance id**: without `AOE_INSTANCE_ID` hooks write nothing. Test by sending a message and checking `/tmp/aoe-hooks-$(id -u)/*/status` on the host, or `/tmp/aoe-hooks/*/status` inside the sandbox.
 - **Sandbox hooks are separate**: host installation skips containers, so wire into `build_container_config` too.
 - **Waiting status needs its own event**: not every agent exposes an approval event. Document the gap and consider filing upstream.
 - **Sidebar quick permission response**: the TUI's `a` / `A` action needs each agent's exact keystroke sequence, not detection. Set `AgentDef.permission_response` only once you have confirmed by hand how the agent's prompt is answered (bare digit, arrow plus Enter, no assumed trailing Enter). Set `allow_always: None` when the prompt offers no "don't ask again" choice, and leave the whole field `None` until verified: the action then tells the user the agent is not supported yet.

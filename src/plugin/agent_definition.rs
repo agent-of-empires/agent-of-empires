@@ -164,6 +164,7 @@ impl<'a> DefinitionData<'a> {
                     AgentHookFormat::JsonSettings => HookFormat::JsonSettings,
                 },
             }),
+            reports_own_hook_status: false,
             trust: entry.trust.as_ref(),
             sidecar_hooks: None,
             session_support: support,

@@ -18,7 +18,7 @@ pub(super) fn host_launch_env_prefix(
     agent: Option<&crate::agents::AgentDef>,
     program: Option<&str>,
 ) -> String {
-    let has_hooks = agent.is_some_and(|a| a.hook_config.is_some() || a.sidecar_hooks.is_some());
+    let has_hooks = agent.is_some_and(crate::agents::AgentDef::launch_carries_instance_id);
 
     if has_hooks {
         let hook_bin = std::env::current_exe()
@@ -2552,7 +2552,16 @@ mod tests {
 
     #[test]
     fn host_launch_env_prefix_adds_identity_only_for_hooks() {
-        for agent in ["codex", "hermes", "settl", "claude", "kiro", "kimi"] {
+        for agent in [
+            "codex",
+            "hermes",
+            "settl",
+            "claude",
+            "kiro",
+            "kimi",
+            "pax",
+            "code-puppy",
+        ] {
             let binary = crate::agents::get_agent(agent).unwrap().binary;
             for program in [None, Some(binary)] {
                 assert_eq!(

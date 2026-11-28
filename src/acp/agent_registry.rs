@@ -196,6 +196,8 @@ pub fn display_name_for(agent: &str) -> Option<&'static str> {
         "omp" => "Oh My Pi",
         "kimi" => "Kimi Code",
         "prime-agent" => "Prime Agent",
+        "pax" => "Pax",
+        "code-puppy" => "Code Puppy",
         "aoe-agent" => "aoe-agent",
         #[cfg(feature = "e2e-tests")]
         "fake-agent" => "Fake Agent",

@@ -68,7 +68,7 @@ const ORPHAN_SCAN_MIN_SID_LEN: usize = 8;
 /// True when aoe injects `AOE_INSTANCE_ID` into this agent's environment.
 fn agent_injects_instance_id_env(inst: &Instance) -> bool {
     inst.status_agent()
-        .is_some_and(|agent| agent.hook_config.is_some() || agent.sidecar_hooks.is_some())
+        .is_some_and(crate::agents::AgentDef::launch_carries_instance_id)
 }
 
 /// The identity needles used to detect a live agent process for `inst`.

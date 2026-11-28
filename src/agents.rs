@@ -420,6 +420,9 @@ pub struct AgentDef<'a> {
     pub detect_status: fn(&str) -> Status,
     pub container_env: &'a [(&'a str, &'a str)],
     pub hook_config: Option<AgentHookConfig<'a>>,
+    /// The agent's own integration writes AoE's hook status file, so AoE installs
+    /// nothing but still has to hand it `AOE_INSTANCE_ID`.
+    pub reports_own_hook_status: bool,
     /// Plugin-declared folder trust; built-in agents write theirs through `trust_host_project`.
     pub trust: Option<&'a aoe_plugin_api::agent_integration::AgentTrustDeclaration>,
     pub sidecar_hooks: Option<SidecarHooks>,
@@ -652,6 +655,7 @@ const fn agent(
         detect_status: status_detection::detect_hook_only_status,
         container_env: &[],
         hook_config: None,
+        reports_own_hook_status: false,
         trust: None,
         sidecar_hooks: None,
         session_support: None,
@@ -1028,6 +1032,32 @@ pub const AGENTS: &[AgentDef<'static>] = &[
             "curl -fsSL https://app.primeintellect.ai/prime-agent/install.sh | sh",
         )
     },
+    AgentDef {
+        oneshot_flag: Some("-p"),
+        model_flag: Some("-m"),
+        aliases: &["pydantic-ai-pax", "clai2", "pydantic-clai2"],
+        // Pax's opt-in `aoe` plugin (`/plugins enable aoe`) writes the status file.
+        reports_own_hook_status: true,
+        host_only: true,
+        session_support: resume_only(ResumeStrategy::FlagPair {
+            existing: "--resume",
+            new_session: "--session-id",
+        }),
+        ..agent("pax", "pax", "uv tool install pydantic-ai-pax")
+    },
+    AgentDef {
+        oneshot_flag: Some("-p"),
+        model_flag: Some("-m"),
+        aliases: &["pup"],
+        // Built on Pax from 1.0, so it ships the same `aoe` plugin and flags.
+        reports_own_hook_status: true,
+        host_only: true,
+        session_support: resume_only(ResumeStrategy::FlagPair {
+            existing: "--resume",
+            new_session: "--session-id",
+        }),
+        ..agent("code-puppy", "code-puppy", "uv tool install code-puppy")
+    },
     // Neutral stand-in for core tests; keep last so settings indices stay stable.
     #[cfg(feature = "e2e-tests")]
     AgentDef {
@@ -1103,10 +1133,13 @@ impl AgentDef<'_> {
         }
     }
 
-    /// Value-binding `-p` (copilot, gemini, kimi, vibe) takes the prompt as its value, so model
-    /// args must trail the prompt.
+    /// Value-binding `-p` (copilot, gemini, kimi, vibe, pax, code-puppy) takes the prompt as its
+    /// value, so model args must trail the prompt.
     pub fn oneshot_flag_binds_prompt(&self) -> bool {
-        matches!(self.name, "copilot" | "gemini" | "kimi" | "vibe")
+        matches!(
+            self.name,
+            "copilot" | "gemini" | "kimi" | "vibe" | "pax" | "code-puppy"
+        )
     }
 
     /// Documented flag naming the agent's own session at launch. Gated by
@@ -1162,6 +1195,11 @@ impl AgentDef<'_> {
             }
         }
         agent_help_advertises(command, flag).then_some(flag)
+    }
+
+    /// Whether a host launch carries `AOE_INSTANCE_ID`, which hook-reported status needs.
+    pub(crate) fn launch_carries_instance_id(&self) -> bool {
+        self.hook_config.is_some() || self.sidecar_hooks.is_some() || self.reports_own_hook_status
     }
 
     pub fn launch_base_command(&self) -> String {
@@ -2697,6 +2735,11 @@ if [ "$PROBE_MODE" = legacy ]; then printf '%s\n' 'FLAGS --fork fork session'; e
             ("kiro-cli", Some("kiro")),
             ("agy", Some("antigravity")),
             ("kimi-code", Some("kimi")),
+            ("pydantic-ai-pax", Some("pax")),
+            ("clai2", Some("pax")),
+            ("pydantic-clai2", Some("pax")),
+            ("pup", Some("code-puppy")),
+            ("code-puppy -m openai:gpt-5", Some("code-puppy")),
             ("", Some("claude")),
             ("agent", Some("cursor")),
             // Longest token wins: prime-agent contains cursor's "agent" alias.
