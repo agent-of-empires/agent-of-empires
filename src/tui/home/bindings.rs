@@ -26,7 +26,6 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::keybinds::{self, Keymap};
 use super::ViewMode;
-use crate::session::config::SortOrder;
 use crate::tui::dialogs::PaletteGroup;
 
 /// Logical action. Each variant is dispatched by `HomeView::run_action`.
@@ -63,6 +62,7 @@ pub enum ActionId {
     ToggleFavorite,
     MoveRowUp,
     MoveRowDown,
+    UndoOrderChange,
     JumpPrevFinished,
     JumpNextFinished,
     ToggleSnooze,
@@ -77,6 +77,7 @@ pub enum ActionId {
     /// `session.show_diagnostics_pane` so it survives restarts.
     ToggleDiagnostics,
     ToggleHideStopped,
+    ToggleNeedsYou,
     /// Open the read-only host and running-agent resource view.
     OpenSystemHealth,
     SortPicker,
@@ -276,10 +277,9 @@ pub enum Context {
     /// that session, and must not claim the chord on a group header, where `h` still
     /// collapses the group.
     SessionSelected,
-    /// Favorites are actionable: either the Attention sort is active, where
-    /// favorite is a within-tier tiebreak, or `session.favorites_first` is on,
-    /// where it pins in every sort order. With neither, toggling a favorite
-    /// would have no visible effect, so the key stays inert.
+    /// Favorites are actionable: `session.favorites_first` is on, where they pin under
+    /// the Name and Newest first sorts. Otherwise toggling a favorite would have no visible effect, so the
+    /// key stays inert.
     FavoritesUsable,
     SearchActive,
     /// The cursor is on a real (non-synthetic) project header in project view.
@@ -288,9 +288,6 @@ pub enum Context {
     /// off, the binding is removed from dispatch so the key isn't swallowed by
     /// a dead action; help and the command palette skip it separately.
     UnreadEnabled,
-    /// Rows can be arranged by hand. Under a computed sort the action still resolves, so
-    /// the keys are not silently swallowed by cursor movement: it explains itself instead.
-    CustomSortable,
     /// Preview scrolling is available for live-send and visible retained history.
     PreviewScroll,
     /// `App` dispatches the chord before the home view, so it never resolves here and the
@@ -330,7 +327,6 @@ pub struct Binding {
 /// Runtime state the guards consult.
 pub struct Ctx {
     pub view_mode: ViewMode,
-    pub sort_order: SortOrder,
     pub has_search: bool,
     /// True when the cursor sits on a session row rather than a group or suggestion header.
     pub session_selected: bool,
@@ -358,13 +354,10 @@ fn context_holds(context: Context, ctx: &Ctx) -> bool {
         Context::Always => true,
         Context::TerminalView => ctx.view_mode == ViewMode::Terminal,
         Context::SessionSelected => ctx.session_selected,
-        Context::FavoritesUsable => {
-            ctx.sort_order == SortOrder::Attention || crate::session::favorites_first()
-        }
+        Context::FavoritesUsable => crate::session::favorites_first(),
         Context::SearchActive => ctx.has_search,
         Context::ProjectGroupSelected => ctx.project_group_selected,
         Context::UnreadEnabled => crate::session::unread_enabled(),
-        Context::CustomSortable => true,
         Context::PreviewScroll => ctx.preview_scroll,
         Context::AppOnly => false,
     }
@@ -655,10 +648,10 @@ pub static BINDINGS: &[Binding] = &[
         id: ActionId::MoveRowUp,
         non_strict: &[ctrl_code(KeyCode::Up)],
         strict: &[ctrl_code(KeyCode::Up)],
-        context: Context::CustomSortable,
+        context: Context::Always,
         help: Some(HelpMeta {
             section: HelpSection::Actions,
-            desc: "Move row up (Custom sort)",
+            desc: "Move row up (switches to Custom)",
         }),
         palette: Some(PaletteMeta {
             title: "Move row up",
@@ -670,10 +663,10 @@ pub static BINDINGS: &[Binding] = &[
         id: ActionId::MoveRowDown,
         non_strict: &[ctrl_code(KeyCode::Down)],
         strict: &[ctrl_code(KeyCode::Down)],
-        context: Context::CustomSortable,
+        context: Context::Always,
         help: Some(HelpMeta {
             section: HelpSection::Actions,
-            desc: "Move row down (Custom sort)",
+            desc: "Move row down (switches to Custom)",
         }),
         palette: Some(PaletteMeta {
             title: "Move row down",
@@ -1283,6 +1276,18 @@ pub static BINDINGS: &[Binding] = &[
         }),
     },
     Binding {
+        id: ActionId::ToggleNeedsYou,
+        non_strict: &[],
+        strict: &[],
+        context: Context::Always,
+        help: None,
+        palette: Some(PaletteMeta {
+            title: "Show only sessions that need you",
+            keywords: &["needs", "attention", "waiting", "error", "filter"],
+            group: PaletteGroup::Views,
+        }),
+    },
+    Binding {
         id: ActionId::SortPicker,
         // Shift+O sorts in both modes; bare `o` only outside strict.
         non_strict: &[k('o'), k('O'), ctrl('o')],
@@ -1320,11 +1325,11 @@ pub static BINDINGS: &[Binding] = &[
         context: Context::Always,
         help: Some(HelpMeta {
             section: HelpSection::Attention,
-            desc: "Jump to next waiting/idle",
+            desc: "Jump to next waiting/error/idle",
         }),
         palette: Some(PaletteMeta {
-            title: "Jump to next waiting / idle session",
-            keywords: &["jump", "next", "waiting", "idle"],
+            title: "Jump to next session that needs you or just finished",
+            keywords: &["jump", "next", "waiting", "idle", "error", "needs"],
             group: PaletteGroup::Views,
         }),
     },
@@ -1383,6 +1388,18 @@ pub static BINDINGS: &[Binding] = &[
         palette: Some(PaletteMeta {
             title: "Fork session (resume context, diverge)",
             keywords: &["fork", "branch", "duplicate", "clone", "context", "resume"],
+            group: PaletteGroup::Actions,
+        }),
+    },
+    Binding {
+        id: ActionId::UndoOrderChange,
+        non_strict: &[],
+        strict: &[],
+        context: Context::Always,
+        help: None,
+        palette: Some(PaletteMeta {
+            title: "Undo switch to Custom",
+            keywords: &["sort", "order", "custom", "undo"],
             group: PaletteGroup::Actions,
         }),
     },
@@ -1518,6 +1535,7 @@ pub fn palette_id(id: ActionId) -> &'static str {
         ActionId::ToggleFavorite => "favorite",
         ActionId::MoveRowUp => "move-row-up",
         ActionId::MoveRowDown => "move-row-down",
+        ActionId::UndoOrderChange => "undo-order-change",
         ActionId::JumpPrevFinished => "previous-finished",
         ActionId::JumpNextFinished => "next-finished",
         ActionId::ToggleSnooze => "snooze",
@@ -1525,6 +1543,7 @@ pub fn palette_id(id: ActionId) -> &'static str {
         ActionId::TogglePreviewInfo => "toggle-preview-info",
         ActionId::ToggleSplitTerminal => "toggle-split-terminal",
         ActionId::ToggleHideStopped => "toggle-hide-stopped",
+        ActionId::ToggleNeedsYou => "toggle-needs-you",
         ActionId::ToggleDiagnostics => "toggle-diagnostics",
         ActionId::OpenSystemHealth => "open-system-health",
         ActionId::SortPicker => "pick-sort",
@@ -1564,7 +1583,6 @@ mod tests {
     fn ctx() -> Ctx {
         Ctx {
             view_mode: ViewMode::Structured,
-            sort_order: SortOrder::Newest,
             has_search: false,
             session_selected: true,
             project_group_selected: false,
@@ -1792,9 +1810,8 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn context_guards_gate_attention_and_terminal_actions() {
-        // Snooze resolves on a session row in any sort. Favorite resolves there regardless
-        // of `session.favorites_first`, which only opens it outside Attention.
+    fn context_guards_gate_favorite_and_terminal_actions() {
+        // Favorite resolves only with `session.favorites_first` on; snooze resolves on a session row.
         let original = crate::session::favorites_first();
         crate::session::set_favorites_first(false);
 
@@ -1808,16 +1825,8 @@ mod tests {
         crate::session::set_favorites_first(true);
         assert_eq!(
             resolve(&key('f'), false, &c),
-            Some(ActionId::ToggleFavorite),
-            "favorites-first on: 'f' must work outside the Attention sort"
-        );
-        crate::session::set_favorites_first(false);
-        c.sort_order = SortOrder::Attention;
-        assert_eq!(
-            resolve(&key('f'), false, &c),
             Some(ActionId::ToggleFavorite)
         );
-        assert_eq!(resolve(&key('h'), false, &c), Some(ActionId::ToggleSnooze));
 
         crate::session::set_favorites_first(original);
 

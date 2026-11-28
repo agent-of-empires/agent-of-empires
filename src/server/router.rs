@@ -54,6 +54,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             "/api/workspace-ordering",
             put(api::update_workspace_ordering).layer(read_only.clone()),
         )
+        .route(
+            "/api/sidebar-view",
+            patch(api::update_sidebar_view).layer(read_only.clone()),
+        )
         // Atomic multi-session workspace delete.
         .route(
             "/api/workspaces",
