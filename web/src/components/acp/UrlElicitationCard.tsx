@@ -1,7 +1,8 @@
 // Inline card for a pending ACP URL-mode elicitation. "Open link" opens the URL
 // and accepts (consent, not completion); it never opens by itself.
 
-import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
+import { useCallback, useMemo, useRef, useState, type MouseEvent } from "react";
+import { flushSync } from "react-dom";
 import { ExternalLink } from "lucide-react";
 import type { ElicitationResolution, UrlElicitation } from "../../lib/acpTypes";
 import { OFFLINE_TITLE, useServerDown } from "../../lib/connectionState";
@@ -35,23 +36,17 @@ export function UrlElicitationCard({ elicitation, onResolve }: Props) {
   const [phase, setPhase] = useState<"pending" | "submitting" | "rolled-back">("pending");
   const url = useMemo(() => parseWebUrl(elicitation.url), [elicitation.url]);
   const cardRef = useRef<HTMLDivElement>(null);
-  const triggerRef = useRef<HTMLElement | null>(null);
-
-  // A failed submit re-enables the buttons; put focus back unless the user moved it elsewhere.
-  useEffect(() => {
-    if (phase !== "rolled-back") return;
-    const active = document.activeElement;
-    if (active === document.body || cardRef.current?.contains(active)) triggerRef.current?.focus();
-  }, [phase]);
 
   const run = useCallback(
     async (resolution: ElicitationResolution, trigger: HTMLElement) => {
-      triggerRef.current = trigger;
       setPhase("submitting");
       try {
         await onResolve(resolution);
       } catch {
-        setPhase("rolled-back");
+        flushSync(() => setPhase("rolled-back"));
+        // The buttons are enabled again; give focus back unless the user moved it elsewhere.
+        const active = document.activeElement;
+        if (active === document.body || cardRef.current?.contains(active)) trigger.focus();
       }
     },
     [onResolve],
