@@ -115,7 +115,6 @@ import {
   stopSession,
   startSession,
   acpEnable,
-  acpDisable,
   fetchAbout,
   fetchSettings,
   reportTelemetrySeen,
@@ -1614,26 +1613,22 @@ function AppContent({
 
   const handleConfirmSwitchView = useCallback(async () => {
     if (!switchViewTarget) return;
-    const { sessionId, toStructured } = switchViewTarget;
     // Keep the dialog mounted through the request so its "Switching..." spinner
     // shows; close it once the switch resolves.
-    if (toStructured) {
-      const enabled = await acpEnable(sessionId);
-      setSwitchViewTarget(null);
-      if (!enabled) {
-        toastBus.handler?.error("Failed to switch to structured view");
-        return;
-      }
-    } else {
-      const disabled = await acpDisable(sessionId);
-      setSwitchViewTarget(null);
-      if (!disabled.ok) {
-        toastBus.handler?.error(disabled.message ?? "Failed to switch to terminal");
-        return;
-      }
+    const enabled = await acpEnable(switchViewTarget.sessionId);
+    setSwitchViewTarget(null);
+    if (!enabled) {
+      toastBus.handler?.error("Failed to switch to structured view");
+      return;
     }
-    toastBus.handler?.info(`Switched to ${toStructured ? "structured view" : "terminal"}`);
+    toastBus.handler?.info("Switched to structured view");
   }, [switchViewTarget]);
+
+  // The dialog runs the switch to terminal itself and stays open on a refusal.
+  const handleSwitchedToTerminal = useCallback(() => {
+    setSwitchViewTarget(null);
+    toastBus.handler?.info("Switched to terminal");
+  }, []);
 
   const handleStartSession = useCallback(
     async (sessionId: string) => {
@@ -3491,10 +3486,18 @@ function AppContent({
 
             {switchViewTarget && switchViewSession && (
               <SwitchViewDialog
+                {...(switchViewTarget.toStructured
+                  ? {
+                      toStructured: true as const,
+                      keepsContext: switchViewSession.keeps_context ?? false,
+                      onConfirm: handleConfirmSwitchView,
+                    }
+                  : {
+                      toStructured: false as const,
+                      sessionId: switchViewTarget.sessionId,
+                      onSwitched: handleSwitchedToTerminal,
+                    })}
                 sessionTitle={switchViewSession.title}
-                toStructured={switchViewTarget.toStructured}
-                keepsContext={switchViewSession.keeps_context ?? false}
-                onConfirm={handleConfirmSwitchView}
                 onCancel={() => setSwitchViewTarget(null)}
               />
             )}

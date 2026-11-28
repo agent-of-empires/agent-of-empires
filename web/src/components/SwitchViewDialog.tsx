@@ -1,47 +1,191 @@
-import { useRef } from "react";
-import { switchViewCopy } from "../lib/acpKeepContext";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { switchViewCopy, terminalSwitchPlan, type TerminalSwitchPlan } from "../lib/acpKeepContext";
+import { acpDisable, acpTerminalCheck } from "../lib/api";
 import { CancelButton, ConfirmButton, Dialog } from "./Dialog";
 import { useBusyAction, useConfirmKeys, useDialogFocus } from "./dialogHooks";
 
-interface Props {
+type Props = {
   sessionTitle: string;
-  /** true switches terminal to structured, false the reverse. */
-  toStructured: boolean;
-  /** Whether the pairing preserves the conversation; drives the copy. */
-  keepsContext: boolean;
-  onConfirm: () => Promise<void>;
   onCancel: () => void;
+} & (
+  | {
+      toStructured: true;
+      /** Whether the pairing preserves the conversation; drives the copy. */
+      keepsContext: boolean;
+      onConfirm: () => Promise<void>;
+    }
+  | {
+      toStructured: false;
+      sessionId: string;
+      /** The switch succeeded; the caller closes the dialog. */
+      onSwitched: () => void;
+    }
+);
+
+export function SwitchViewDialog(props: Props) {
+  return props.toStructured ? (
+    <ToStructuredDialog {...props} />
+  ) : (
+    <ToTerminalDialog
+      sessionTitle={props.sessionTitle}
+      sessionId={props.sessionId}
+      onSwitched={props.onSwitched}
+      onCancel={props.onCancel}
+    />
+  );
 }
 
-export function SwitchViewDialog({ sessionTitle, toStructured, keepsContext, onConfirm, onCancel }: Props) {
-  const [switching, handleConfirm] = useBusyAction(onConfirm);
-  const confirmButtonRef = useRef<HTMLButtonElement | null>(null);
-  const copy = switchViewCopy(toStructured, keepsContext);
-  useDialogFocus(confirmButtonRef);
-  useConfirmKeys(onCancel, handleConfirm, switching);
-
+function Frame({
+  title,
+  confirmLabel,
+  switching,
+  confirmDisabled,
+  buttonRef,
+  onConfirm,
+  onCancel,
+  children,
+}: {
+  title: string;
+  confirmLabel: string;
+  switching: boolean;
+  confirmDisabled: boolean;
+  buttonRef: React.RefObject<HTMLButtonElement | null>;
+  onConfirm: () => void;
+  onCancel: () => void;
+  children: ReactNode;
+}) {
   return (
     <Dialog
       id="switch-view-dialog"
-      title={copy.title}
+      title={title}
       onDismiss={onCancel}
       footer={
         <>
           <CancelButton onClick={onCancel} disabled={switching} />
           <ConfirmButton
-            buttonRef={confirmButtonRef}
-            onClick={handleConfirm}
+            buttonRef={buttonRef}
+            onClick={onConfirm}
             busy={switching}
+            disabled={confirmDisabled}
             testId="switch-view-confirm"
           >
-            {switching ? "Switching..." : copy.confirmLabel}
+            {switching ? "Switching..." : confirmLabel}
           </ConfirmButton>
         </>
       }
     >
+      {children}
+    </Dialog>
+  );
+}
+
+function ToStructuredDialog({
+  sessionTitle,
+  keepsContext,
+  onConfirm,
+  onCancel,
+}: {
+  sessionTitle: string;
+  keepsContext: boolean;
+  onConfirm: () => Promise<void>;
+  onCancel: () => void;
+}) {
+  const [switching, handleConfirm] = useBusyAction(onConfirm);
+  const confirmButtonRef = useRef<HTMLButtonElement | null>(null);
+  const copy = switchViewCopy(keepsContext);
+  useDialogFocus(confirmButtonRef);
+  useConfirmKeys(onCancel, handleConfirm, switching);
+
+  return (
+    <Frame
+      title={copy.title}
+      confirmLabel={copy.confirmLabel}
+      switching={switching}
+      confirmDisabled={false}
+      buttonRef={confirmButtonRef}
+      onConfirm={handleConfirm}
+      onCancel={onCancel}
+    >
       <p className="text-[13px] text-text-secondary">
         <span className="font-mono text-text-primary">{sessionTitle}</span>: {copy.body}
       </p>
-    </Dialog>
+    </Frame>
+  );
+}
+
+type Check =
+  | { status: "loading" }
+  | { status: "failed"; message: string }
+  | { status: "ready"; plan: TerminalSwitchPlan };
+
+function ToTerminalDialog({
+  sessionTitle,
+  sessionId,
+  onSwitched,
+  onCancel,
+}: {
+  sessionTitle: string;
+  sessionId: string;
+  onSwitched: () => void;
+  onCancel: () => void;
+}) {
+  const [check, setCheck] = useState<Check>({ status: "loading" });
+  const [switching, setSwitching] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const confirmButtonRef = useRef<HTMLButtonElement | null>(null);
+  const plan = check.status === "ready" ? check.plan : null;
+  const canConfirm = plan !== null && !plan.confirmDisabled;
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void acpTerminalCheck(sessionId, controller.signal).then((result) => {
+      if (controller.signal.aborted) return;
+      setCheck(
+        result.ok
+          ? { status: "ready", plan: terminalSwitchPlan(result.data) }
+          : { status: "failed", message: result.message ?? "Couldn't check whether the conversation carries over." },
+      );
+    });
+    return () => controller.abort();
+  }, [sessionId]);
+
+  useEffect(() => {
+    if (canConfirm) confirmButtonRef.current?.focus();
+  }, [canConfirm]);
+
+  const handleConfirm = async () => {
+    if (!plan || !canConfirm || switching) return;
+    setSwitching(true);
+    setError(null);
+    const result = await acpDisable(sessionId, plan.conversation);
+    if (result.ok) return onSwitched();
+    setSwitching(false);
+    setError(result.message ?? "Failed to switch to terminal");
+  };
+
+  useDialogFocus(confirmButtonRef);
+  useConfirmKeys(onCancel, handleConfirm, switching || !canConfirm);
+
+  const body =
+    plan?.body ?? (check.status === "failed" ? check.message : "Checking whether the conversation carries over...");
+  return (
+    <Frame
+      title="Switch to terminal"
+      confirmLabel={plan?.confirmLabel ?? "Switch to terminal"}
+      switching={switching}
+      confirmDisabled={!canConfirm}
+      buttonRef={confirmButtonRef}
+      onConfirm={handleConfirm}
+      onCancel={onCancel}
+    >
+      <p className="text-[13px] text-text-secondary" role={check.status === "failed" ? "alert" : undefined}>
+        <span className="font-mono text-text-primary">{sessionTitle}</span>: {body}
+      </p>
+      {error && (
+        <p role="alert" className="mt-2 text-[13px] text-status-error">
+          {error}
+        </p>
+      )}
+    </Frame>
   );
 }

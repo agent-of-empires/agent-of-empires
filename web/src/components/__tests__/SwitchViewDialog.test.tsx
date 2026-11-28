@@ -1,20 +1,36 @@
 // @vitest-environment jsdom
 
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 import { SwitchViewDialog } from "../SwitchViewDialog";
+import type { TerminalCheck } from "../../lib/api";
 
-function setup({
-  toStructured = false,
-  keepsContext = true,
-  onConfirm = vi.fn().mockResolvedValue(undefined),
-}: { toStructured?: boolean; keepsContext?: boolean; onConfirm?: () => Promise<void> } = {}) {
+const fetchSpy = vi.fn();
+
+const json = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+const check = (over: Partial<TerminalCheck> = {}): TerminalCheck => ({
+  context: "continues",
+  reason: null,
+  agent: "claude",
+  container: null,
+  ...over,
+});
+
+beforeEach(() => vi.stubGlobal("fetch", fetchSpy));
+afterEach(() => {
+  cleanup();
+  fetchSpy.mockReset();
+  vi.unstubAllGlobals();
+});
+
+function setupStructured({ keepsContext = true, onConfirm = vi.fn().mockResolvedValue(undefined) } = {}) {
   const onCancel = vi.fn();
   const utils = render(
     <SwitchViewDialog
       sessionTitle="my-session"
-      toStructured={toStructured}
+      toStructured
       keepsContext={keepsContext}
       onConfirm={onConfirm}
       onCancel={onCancel}
@@ -23,28 +39,36 @@ function setup({
   return { ...utils, onConfirm, onCancel, confirm: screen.getByTestId("switch-view-confirm") as HTMLButtonElement };
 }
 
-afterEach(cleanup);
+async function setupTerminal(checkResponse: Response | Promise<Response> = json(check())) {
+  fetchSpy.mockResolvedValueOnce(checkResponse);
+  const onCancel = vi.fn();
+  const onSwitched = vi.fn();
+  const utils = render(
+    <SwitchViewDialog
+      sessionTitle="my-session"
+      toStructured={false}
+      sessionId="s-1"
+      onSwitched={onSwitched}
+      onCancel={onCancel}
+    />,
+  );
+  const confirm = screen.getByTestId("switch-view-confirm") as HTMLButtonElement;
+  return { ...utils, onCancel, onSwitched, confirm };
+}
 
-describe("SwitchViewDialog", () => {
+const disableCall = () => fetchSpy.mock.calls.find(([url]) => String(url).endsWith("/acp/disable"));
+
+describe("SwitchViewDialog to structured", () => {
   it.each([
-    [
-      false,
-      true,
-      /Switch to terminal[\s\S]*continues in the terminal when it can be resumed with `--resume`, otherwise the agent starts fresh/,
-    ],
-    [
-      true,
-      true,
-      /Switch to structured view[\s\S]*continues in structured view when it has a saved transcript, otherwise it starts fresh/,
-    ],
-    [false, false, /fresh terminal pane/],
-  ])("toStructured=%s keepsContext=%s copy", (toStructured, keepsContext, copy) => {
-    expect(setup({ toStructured, keepsContext }).container.textContent).toMatch(copy);
+    [true, /Switch to structured view[\s\S]*continues in structured view when it has a saved transcript, otherwise it starts fresh/],
+    [false, /fresh conversation/],
+  ])("keepsContext=%s copy", (keepsContext, copy) => {
+    expect(setupStructured({ keepsContext }).container.textContent).toMatch(copy);
   });
 
-  it("is a focused modal named by its title; Enter confirms and Escape cancels", () => {
-    const { confirm, onConfirm, onCancel } = setup();
-    expect(screen.getByRole("dialog", { name: /Switch to terminal/ }).getAttribute("aria-modal")).toBe("true");
+  it("is a focused modal; Enter confirms and Escape cancels", () => {
+    const { confirm, onConfirm, onCancel } = setupStructured();
+    expect(screen.getByRole("dialog", { name: /Switch to structured view/ }).getAttribute("aria-modal")).toBe("true");
     expect(document.activeElement).toBe(confirm);
     fireEvent.keyDown(document, { key: "Enter" });
     expect(onConfirm).toHaveBeenCalledTimes(1);
@@ -53,7 +77,7 @@ describe("SwitchViewDialog", () => {
   });
 
   it("cancels on an overlay click but not a panel click", () => {
-    const { onCancel } = setup();
+    const { onCancel } = setupStructured();
     const dialog = screen.getByTestId("switch-view-dialog");
     fireEvent.click(dialog.firstElementChild!);
     expect(onCancel).not.toHaveBeenCalled();
@@ -62,9 +86,92 @@ describe("SwitchViewDialog", () => {
   });
 
   it("re-enables confirm when onConfirm rejects", async () => {
-    const { confirm, onConfirm } = setup({ onConfirm: vi.fn().mockRejectedValue(new Error("boom")) });
+    const { confirm, onConfirm } = setupStructured({ onConfirm: vi.fn().mockRejectedValue(new Error("boom")) });
     fireEvent.click(confirm);
     expect(onConfirm).toHaveBeenCalledTimes(1);
     await waitFor(() => expect(confirm.disabled).toBe(false));
+  });
+});
+
+describe("SwitchViewDialog to terminal", () => {
+  it("disables confirm while the check loads, then focuses it; Enter and Escape work", async () => {
+    let resolve!: (r: Response) => void;
+    const { confirm, onCancel } = await setupTerminal(new Promise<Response>((r) => (resolve = r)));
+    expect(confirm.disabled).toBe(true);
+    expect(screen.getByRole("dialog").textContent).toMatch(/Checking/);
+    fireEvent.keyDown(document, { key: "Enter" });
+    expect(disableCall()).toBeUndefined();
+
+    resolve(json(check()));
+    await waitFor(() => expect(confirm.disabled).toBe(false));
+    expect(document.activeElement).toBe(confirm);
+    expect(String(fetchSpy.mock.calls[0]![0])).toBe("/api/sessions/s-1/acp/terminal-check");
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(onCancel).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["continues", check(), /conversation continues in the terminal/, { conversation: "continue" }],
+    [
+      "starts_fresh",
+      check({ context: "starts_fresh", reason: "agent_not_resumable" }),
+      /new conversation starts/,
+      { conversation: "fresh" },
+    ],
+    [
+      "command_decides",
+      check({ context: "command_decides", reason: "command_selects_conversation" }),
+      /own command picks/,
+      undefined,
+    ],
+  ])("%s shows its copy and sends the matching request", async (_name, response, copy, body) => {
+    const { confirm, onSwitched } = await setupTerminal(json(response));
+    await waitFor(() => expect(confirm.disabled).toBe(false));
+    expect(screen.getByRole("dialog").textContent).toMatch(copy);
+    fetchSpy.mockResolvedValueOnce(json({ session_id: "s-1", view: "terminal" }));
+    fireEvent.click(confirm);
+    await waitFor(() => expect(onSwitched).toHaveBeenCalledTimes(1));
+    const [url, init] = disableCall()!;
+    expect(String(url)).toBe("/api/sessions/s-1/acp/disable");
+    expect(init.method).toBe("POST");
+    expect(init.body === undefined ? undefined : JSON.parse(init.body)).toEqual(body);
+  });
+
+  it("blocked explains why and cannot be confirmed", async () => {
+    const { confirm } = await setupTerminal(json(check({ context: "blocked", reason: "handoff_pending" })));
+    await waitFor(() => expect(screen.getByRole("dialog").textContent).toMatch(/still finishing/));
+    expect(confirm.disabled).toBe(true);
+    fireEvent.keyDown(document, { key: "Enter" });
+    expect(disableCall()).toBeUndefined();
+  });
+
+  it("shows the check failure and keeps confirm disabled", async () => {
+    const { confirm } = await setupTerminal(new Response("This Session isn't in Structured view", { status: 409 }));
+    expect((await screen.findByRole("alert")).textContent).toMatch(/isn't in Structured view/);
+    expect(confirm.disabled).toBe(true);
+  });
+
+  it("stays open and shows the server message when the switch fails, then allows a retry", async () => {
+    const { confirm, onSwitched, onCancel } = await setupTerminal();
+    await waitFor(() => expect(confirm.disabled).toBe(false));
+    fetchSpy.mockResolvedValueOnce(new Response("Run set-session-id first", { status: 409 }));
+    fireEvent.click(confirm);
+    expect((await screen.findByRole("alert")).textContent).toBe("Run set-session-id first");
+    expect(confirm.disabled).toBe(false);
+    expect(onSwitched).not.toHaveBeenCalled();
+    expect(onCancel).not.toHaveBeenCalled();
+
+    fetchSpy.mockResolvedValueOnce(new Response("", { status: 500 }));
+    fireEvent.click(confirm);
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toBe("Failed to switch to terminal"));
+  });
+
+  it("ignores a check that resolves after unmount", async () => {
+    let resolve!: (r: Response) => void;
+    const { unmount } = await setupTerminal(new Promise<Response>((r) => (resolve = r)));
+    unmount();
+    resolve(json(check()));
+    await Promise.resolve();
+    expect(screen.queryByTestId("switch-view-dialog")).toBeNull();
   });
 });
