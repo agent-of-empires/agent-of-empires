@@ -44,10 +44,10 @@ test("Restart on the startup line replaces a start stuck in session/new, again i
   const restart = line.getByRole("button", { name: "Restart Claude Code" });
   await expect(restart).toHaveCount(0);
 
-  // The line says the composer is open; a prompt the daemon accepts now is stopped by a restart.
+  // The line says the composer is open; a prompt the daemon accepts now is carried across a restart.
   const composer = page.locator('textarea[name="input"]');
   await composer.fill(PROMPT);
-  // Stop and the caption are optimistic; the response proves the daemon took the prompt before Restart.
+  // The response proves the daemon took the prompt before Restart.
   const admitted = page.waitForResponse(
     (r) => r.url().endsWith("/acp/prompt") && r.request().postDataJSON()?.text === PROMPT,
   );
@@ -57,13 +57,8 @@ test("Restart on the startup line replaces a start stuck in session/new, again i
   const dispatch = (await admission.json()) as { disposition?: string; queued_id?: string };
   expect(dispatch.disposition).toBe("sent");
   expect(dispatch.queued_id).toBeUndefined();
-  const stopButton = page.getByRole("button", { name: "Stop", exact: true });
-  await expect(stopButton).toBeVisible();
 
   await page.clock.fastForward(31_000);
-  await expect(line.getByTestId("startup-wait-restart-cost")).toHaveText(
-    "Restarting stops the message you sent. Send it again once Claude Code is ready.",
-  );
   // Freeze the page clock so the replacement's line cannot reach 30 s on its own before the checks below.
   await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1_000));
   const restarted = page.waitForResponse((r) => r.url().endsWith("/acp/restart") && r.request().method() === "POST");
@@ -72,8 +67,7 @@ test("Restart on the startup line replaces a start stuck in session/new, again i
   expect(res.request().postDataJSON()).toEqual({});
   expect(res.status(), await res.text()).toBe(200);
 
-  // The restart's own stop has reached this dashboard, and the replacement is stuck as well.
-  await expect(stopButton).toHaveCount(0, { timeout: 15_000 });
+  // The replacement is stuck as well.
   await expect.poll(stalls, { timeout: 30_000 }).toBe(2);
   await expect(line).toBeVisible();
   await expect(page.getByText("Structured view worker stopped")).toHaveCount(0);
@@ -85,10 +79,6 @@ test("Restart on the startup line replaces a start stuck in session/new, again i
     await page.clock.fastForward(31_000);
     await expect(restart).toBeVisible({ timeout: 1_000 });
   }).toPass({ timeout: 15_000 });
-  // The restart's stop unmounted the line before the restart answered; the stopped message is still named.
-  await expect(line.getByTestId("startup-wait-restart-cost")).toHaveText(
-    "The message you sent was stopped. Send it again once Claude Code is ready.",
-  );
   const again = page.waitForResponse((r) => r.url().endsWith("/acp/restart") && r.request().method() === "POST");
   await restart.click();
   expect((await again).status()).toBe(200);
@@ -106,33 +96,17 @@ test("Restart on the startup line replaces a start stuck in session/new, again i
   expect(status).not.toBe("error");
   await expect(page.getByText(PROMPT)).toBeVisible();
   await expect(composer).toBeEnabled();
-  // The transcript's row for that empty turn doesn't carry the stop reason, so the event log is the check.
-  const events = (JSON.parse(await replayJson(serve.baseUrl, session!.id)) as { event: Record<string, unknown> }[]).map(
-    ({ event }) => event,
-  );
-  const sent = events.findIndex((e) => (e.UserPromptSent as { text?: string } | undefined)?.text === PROMPT);
-  expect(sent).toBeGreaterThanOrEqual(0);
-  const after = events.slice(sent + 1);
-  const stop = after.findIndex((e) => "Stopped" in e);
-  expect(after[stop]).toEqual({ Stopped: { reason: "user_stopped" } });
-  // The replacement's initialize can log before the stop does; nothing else may.
-  expect(after.slice(0, stop).every((e) => "AuthStatusUpdated" in e || "PromptCapabilities" in e)).toBe(true);
-  expect(after.some((e) => "AcpSessionAssigned" in e)).toBe(true);
-  expect(deliveries()).toBe(0);
-
-  // The caption's advice: sending again reaches the replacement once, counted after its turn ends.
-  await composer.fill(PROMPT);
-  await composer.press("Enter");
+  // The prompt accepted during the stalled start reaches the replacement once, with no resend.
   await expect
     .poll(
       async () => {
         const log = (
           JSON.parse(await replayJson(serve.baseUrl, session!.id)) as { event: Record<string, unknown> }[]
         ).map(({ event }) => event);
-        const resent = log.findLastIndex((e) => (e.UserPromptSent as { text?: string } | undefined)?.text === PROMPT);
+        const sent = log.findIndex((e) => (e.UserPromptSent as { text?: string } | undefined)?.text === PROMPT);
         return (
-          resent > sent &&
-          log.slice(resent).some((e) => (e.Stopped as { reason?: string } | undefined)?.reason === "prompt_complete")
+          sent >= 0 &&
+          log.slice(sent).some((e) => (e.Stopped as { reason?: string } | undefined)?.reason === "prompt_complete")
         );
       },
       { timeout: 15_000 },
