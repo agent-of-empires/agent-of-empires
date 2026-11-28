@@ -1849,9 +1849,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn connect_snapshot_folds_history_longer_than_one_replay_page() {
+    async fn connect_replays_and_folds_history_longer_than_one_replay_page() {
+        use futures_util::StreamExt;
         let _home = crate::session::test_support::isolate_app_dir();
-        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        // The default test store caps retention at 100 rows, far below one replay page.
+        let store =
+            Arc::new(crate::acp::event_store::EventStore::temporary_for_test(10_000).unwrap());
+        let state = crate::server::test_support::build_test_app_state_impl_with_event_store(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            Some(store),
+            |_| {},
+            |supervisor| supervisor,
+        );
         let total = REPLAY_PAGE_ROWS as u64 * 2 + 3;
         for seq in 1..=total {
             state
@@ -1859,9 +1871,26 @@ mod tests {
                 .record("s-1", seq, &Event::ThinkingStarted)
                 .unwrap();
         }
-        let (mut socket, server) = connect_test_socket_since(state.clone(), total).await;
-        let snapshot = receive_kind(&mut socket, "reduced_state").await;
-        assert_eq!(snapshot["seq"], total);
+        let (mut socket, server) = connect_test_socket_query(state.clone(), "since=0").await;
+        let (forwarded, snapshot_seq) =
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                let mut forwarded = 0u64;
+                loop {
+                    let message = socket.next().await.expect("socket remains open").unwrap();
+                    if let tokio_tungstenite::tungstenite::Message::Text(text) = message {
+                        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        match value["kind"].as_str() {
+                            None if value.get("event").is_some() => forwarded += 1,
+                            Some("reduced_state") => return (forwarded, value["seq"].as_u64()),
+                            _ => {}
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("expected websocket frames");
+        assert_eq!(forwarded, total, "every page is forwarded");
+        assert_eq!(snapshot_seq, Some(total), "the fold reached past page one");
         drop(socket);
         server.abort();
         let _ = server.await;
