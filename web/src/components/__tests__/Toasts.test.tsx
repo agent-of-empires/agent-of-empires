@@ -473,9 +473,16 @@ describe("focus after a linked toast is activated", () => {
       toastBus.handler?.openLink("second", "https://example.com/2");
       toastBus.handler?.openLink("third", "https://example.com/3");
     });
+    // jsdom has no scrollIntoView; the handed-to opener must be revealed in the scrolling column.
+    const scrolled = vi.fn();
+    Element.prototype.scrollIntoView = function () {
+      scrolled(this);
+    };
     openerOf("second").focus();
     act(() => fireEvent.click(openerOf("second")));
     expect(document.activeElement).toBe(openerOf("third"));
+    expect(scrolled).toHaveBeenLastCalledWith(openerOf("third"));
+    delete (Element.prototype as Partial<Element>).scrollIntoView;
     act(() => fireEvent.click(openerOf("third")));
     expect(document.activeElement).toBe(openerOf("first"));
     act(() => fireEvent.click(openerOf("first")));

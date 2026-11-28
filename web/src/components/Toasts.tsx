@@ -125,7 +125,12 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       !prev.closest("[inert]") &&
       !(prev as HTMLButtonElement).disabled &&
       !(coarse && prev.matches("input, textarea, select, [contenteditable]"));
-    (openers.find(Boolean) ?? (prevUsable ? prev : null))?.focus({ preventScroll: true });
+    const next = openers.find(Boolean);
+    if (next) {
+      // The column scrolls, so an opener past the intervening toasts may be clipped.
+      next.focus({ preventScroll: true });
+      next.scrollIntoView?.({ block: "nearest" });
+    } else if (prevUsable) prev.focus({ preventScroll: true });
   }, []);
 
   useEffect(() => {
