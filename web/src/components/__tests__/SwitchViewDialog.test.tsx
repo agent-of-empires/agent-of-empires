@@ -98,19 +98,28 @@ describe("SwitchViewDialog to structured", () => {
 
 describe("SwitchViewDialog to terminal", () => {
   it("disables confirm and focuses Cancel while the check loads; Enter is ignored and Escape works", async () => {
-    let resolve!: (r: Response) => void;
-    const { confirm, onCancel } = await setupTerminal(new Promise<Response>((r) => (resolve = r)));
+    const { confirm, onCancel } = await setupTerminal(new Promise<Response>(() => {}));
     expect(confirm.disabled).toBe(true);
     expect(document.activeElement).toBe(screen.getByRole("button", { name: "Cancel" }));
     expect(screen.getByRole("dialog").textContent).toMatch(/Checking/);
-    fireEvent.keyDown(document, { key: "Enter" });
-    expect(disableCall()).toBeUndefined();
-
-    resolve(json(check()));
-    await waitFor(() => expect(confirm.disabled).toBe(false));
     expect(String(fetchSpy.mock.calls[0]![0])).toBe("/api/sessions/s-1/acp/terminal-check");
+    fireEvent.keyDown(document.body, { key: "Enter" });
+    expect(disableCall()).toBeUndefined();
     fireEvent.keyDown(document, { key: "Escape" });
     expect(onCancel).toHaveBeenCalledTimes(1);
+  });
+
+  it("Enter confirms once the check has resolved", async () => {
+    const { confirm, onSwitched } = await setupTerminal();
+    await waitFor(() => expect(confirm.disabled).toBe(false));
+    fetchSpy.mockResolvedValueOnce(json(check()));
+    fetchSpy.mockResolvedValueOnce(json({ session_id: "s-1", view: "terminal" }));
+    fireEvent.keyDown(document.body, { key: "Enter" });
+    await waitFor(() => expect(onSwitched).toHaveBeenCalledTimes(1));
+    const [url, init] = disableCall()!;
+    expect(String(url)).toBe("/api/sessions/s-1/acp/disable");
+    expect(init.method).toBe("POST");
+    expect(JSON.parse(init.body)).toEqual({ conversation: "continue" });
   });
 
   it("keeps an explicit focus choice when the check lands", async () => {
