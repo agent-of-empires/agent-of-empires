@@ -413,7 +413,7 @@ pub struct WorkspaceOrderingPatch {
     pub base: Option<WorkspaceOrderingBase>,
     /// The sort this write was built under, refused with 409 like `base` once it changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub base_sort: Option<crate::session::config::SortOrder>,
+    pub base_sort: Option<crate::SortOrder>,
     /// Group paths per profile in the order this write was built under, refused with 409
     /// once the paths both it and the stored order name stand among their siblings in
     /// another order.
@@ -569,7 +569,7 @@ pub enum ReorderBody {
         /// The sort the move was built under; the move is refused as stale once the shared
         /// sort is another.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        base_sort: Option<crate::session::config::SortOrder>,
+        base_sort: Option<crate::SortOrder>,
     },
 }
 
