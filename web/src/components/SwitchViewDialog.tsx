@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { flushSync } from "react-dom";
 import { switchViewCopy, terminalSwitchPlan, type TerminalSwitchPlan } from "../lib/acpKeepContext";
-import { acpDisable, acpTerminalCheck } from "../lib/api";
+import { acpDisable, acpTerminalCheck, type TerminalCheck } from "../lib/api";
 import { CancelButton, ConfirmButton, Dialog } from "./Dialog";
 import { useBusyAction, useConfirmKeys, useDialogFocus } from "./dialogHooks";
 
@@ -117,7 +117,7 @@ function ToStructuredDialog({
 type Check =
   | { status: "loading" }
   | { status: "failed"; message: string }
-  | { status: "ready"; plan: TerminalSwitchPlan };
+  | { status: "ready"; data: TerminalCheck; plan: TerminalSwitchPlan };
 
 function ToTerminalDialog({
   sessionTitle,
@@ -142,7 +142,7 @@ function ToTerminalDialog({
     void acpTerminalCheck(sessionId, controller.signal).then((result) => {
       if (controller.signal.aborted) return;
       const next: Check = result.ok
-        ? { status: "ready", plan: terminalSwitchPlan(result.data) }
+        ? { status: "ready", data: result.data, plan: terminalSwitchPlan(result.data) }
         : { status: "failed", message: result.message ?? "Couldn't check whether the conversation carries over." };
       // The button stays disabled, and unfocusable, until the check lands.
       flushSync(() => setCheck(next));
@@ -155,6 +155,19 @@ function ToTerminalDialog({
     if (!plan || !canConfirm || switching) return;
     setSwitching(true);
     setError(null);
+    const fresh = await acpTerminalCheck(sessionId);
+    if (!fresh.ok) {
+      setSwitching(false);
+      return setError(fresh.message ?? "Couldn't check whether the conversation carries over.");
+    }
+    if (
+      check.status === "ready" &&
+      (fresh.data.context !== check.data.context || fresh.data.reason !== check.data.reason)
+    ) {
+      setCheck({ status: "ready", data: fresh.data, plan: terminalSwitchPlan(fresh.data) });
+      setSwitching(false);
+      return;
+    }
     const result = await acpDisable(sessionId, plan.conversation);
     if (result.ok) return onSwitched();
     setSwitching(false);

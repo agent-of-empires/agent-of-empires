@@ -60,7 +60,10 @@ const disableCall = () => fetchSpy.mock.calls.find(([url]) => String(url).endsWi
 
 describe("SwitchViewDialog to structured", () => {
   it.each([
-    [true, /Switch to structured view[\s\S]*continues in structured view when it has a saved transcript, otherwise it starts fresh/],
+    [
+      true,
+      /Switch to structured view[\s\S]*continues in structured view when it has a saved transcript, otherwise it starts fresh/,
+    ],
     [false, /fresh conversation/],
   ])("keepsContext=%s copy", (keepsContext, copy) => {
     expect(setupStructured({ keepsContext }).container.textContent).toMatch(copy);
@@ -128,6 +131,7 @@ describe("SwitchViewDialog to terminal", () => {
     const { confirm, onSwitched } = await setupTerminal(json(response));
     await waitFor(() => expect(confirm.disabled).toBe(false));
     expect(screen.getByRole("dialog").textContent).toMatch(copy);
+    fetchSpy.mockResolvedValueOnce(json(response));
     fetchSpy.mockResolvedValueOnce(json({ session_id: "s-1", view: "terminal" }));
     fireEvent.click(confirm);
     await waitFor(() => expect(onSwitched).toHaveBeenCalledTimes(1));
@@ -151,9 +155,41 @@ describe("SwitchViewDialog to terminal", () => {
     expect(confirm.disabled).toBe(true);
   });
 
+  it("re-checks before switching and asks again when the conversation outcome changed", async () => {
+    const { confirm, onSwitched } = await setupTerminal(
+      json(check({ context: "starts_fresh", reason: "no_conversation_yet" })),
+    );
+    await waitFor(() => expect(confirm.disabled).toBe(false));
+    expect(screen.getByRole("dialog").textContent).toMatch(/new conversation starts/);
+    fetchSpy.mockResolvedValueOnce(json(check()));
+    fireEvent.click(confirm);
+    await waitFor(() =>
+      expect(screen.getByRole("dialog").textContent).toMatch(/conversation continues in the terminal/),
+    );
+    expect(disableCall()).toBeUndefined();
+    expect(confirm.disabled).toBe(false);
+
+    fetchSpy.mockResolvedValueOnce(json(check()));
+    fetchSpy.mockResolvedValueOnce(json({ session_id: "s-1", view: "terminal" }));
+    fireEvent.click(confirm);
+    await waitFor(() => expect(onSwitched).toHaveBeenCalledTimes(1));
+    expect(JSON.parse(disableCall()![1].body)).toEqual({ conversation: "continue" });
+  });
+
+  it("shows the re-check failure in the dialog and does not switch", async () => {
+    const { confirm, onSwitched } = await setupTerminal();
+    await waitFor(() => expect(confirm.disabled).toBe(false));
+    fetchSpy.mockResolvedValueOnce(new Response("Session is gone", { status: 409 }));
+    fireEvent.click(confirm);
+    expect((await screen.findByRole("alert")).textContent).toBe("Session is gone");
+    expect(disableCall()).toBeUndefined();
+    expect(onSwitched).not.toHaveBeenCalled();
+  });
+
   it("stays open and shows the server message when the switch fails, then allows a retry", async () => {
     const { confirm, onSwitched, onCancel } = await setupTerminal();
     await waitFor(() => expect(confirm.disabled).toBe(false));
+    fetchSpy.mockResolvedValueOnce(json(check()));
     fetchSpy.mockResolvedValueOnce(new Response("Run set-session-id first", { status: 409 }));
     fireEvent.click(confirm);
     expect((await screen.findByRole("alert")).textContent).toBe("Run set-session-id first");
@@ -161,6 +197,7 @@ describe("SwitchViewDialog to terminal", () => {
     expect(onSwitched).not.toHaveBeenCalled();
     expect(onCancel).not.toHaveBeenCalled();
 
+    fetchSpy.mockResolvedValueOnce(json(check()));
     fetchSpy.mockResolvedValueOnce(new Response("", { status: 500 }));
     fireEvent.click(confirm);
     await waitFor(() => expect(screen.getByRole("alert").textContent).toBe("Failed to switch to terminal"));
