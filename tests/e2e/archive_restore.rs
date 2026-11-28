@@ -1397,8 +1397,9 @@ fn trash_management_retry_finishes_or_keeps_unverified_files() {
             .then_some(())
             .ok_or_else(|| format!("unverified retry not settled: {row}"))
     });
-    h.wait_for_processed_mutations();
+    h.wait_for("Runtime change");
     h.send_keys("Escape");
+    h.wait_for_processed_mutations();
     trash_management_menu(&mut h, "RetryUnverified");
     h.send_keys("Enter");
     crate::harness::wait_until(Duration::from_secs(10), Duration::from_millis(20), || {
@@ -1414,6 +1415,8 @@ fn trash_management_retry_finishes_or_keeps_unverified_files() {
             .then_some(())
             .ok_or_else(|| format!("second unverified retry not settled: {row}"))
     });
+    h.wait_for("Runtime change");
+    h.send_keys("Escape");
     h.wait_for_processed_mutations();
     let before_purge = h.read_sessions();
     let refused = h.run_cli(&["rm", "--purge", &failed_id]);
