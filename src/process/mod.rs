@@ -1796,7 +1796,7 @@ impl RunnerProcessGuard {
         let attested = !self.obsolete
             && self.fingerprint.is_some()
             && runner_birth_identity(self.pid)?
-                .is_some_and(|birth| Some(birth.fingerprint()) == self.fingerprint);
+                .is_some_and(|birth| Some(process_birth_fingerprint(&birth)) == self.fingerprint);
         if !attested {
             return Ok(Vec::new());
         }
@@ -2736,7 +2736,9 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         let birth = runner_birth_identity(runner.id()).unwrap().unwrap();
-        let guard = RunnerProcessGuard::capture(runner.id(), Some(birth.fingerprint())).unwrap();
+        let guard =
+            RunnerProcessGuard::capture(runner.id(), Some(process_birth_fingerprint(&birth)))
+                .unwrap();
         guard.settle(Duration::from_secs(2)).unwrap();
         let _ = runner.wait();
         assert!(!process_executing(child).unwrap(), "setsid child survived");
