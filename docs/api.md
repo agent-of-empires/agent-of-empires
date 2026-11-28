@@ -1422,7 +1422,7 @@ If a write commits but canonical publication fails, the stop remains durable and
 
 `POST /api/sessions/{id}/acp/cancel` and `POST /api/sessions/{id}/stop` take an optional JSON body `{"if_turn_seq": n}`; `DELETE /api/sessions/{id}/acp` takes it as `?if_turn_seq=n`. `n` is the seq of the `turn_started` event of the turn the caller saw. The action runs only while that turn is still the live one. Otherwise the answer is `409` with header `aoe-error-code: stale_target` and `{"error": "stale_target", "turn_seq", "highest_seq", "message"}` (`turn_seq` is the live turn's seq or `null`), and nothing was sent or stopped. Without the body the action is unconditional, as before.
 
-A cancel answers `202` with `{"disposition": "requested"}`, or `{"disposition": "cancelling"}` when the turn was already being cancelled or stopped and nothing more was sent.
+A cancel answers `202` with `{"disposition": "requested"}`. A conditional cancel answers `{"disposition": "cancelling"}` instead when the turn was already being cancelled or stopped and nothing more was sent; an unconditional cancel always sends.
 
 A stop is session-wide, so a turn that begins while the stop is committing is not covered by `if_turn_seq`.
 
