@@ -2771,6 +2771,7 @@ impl SessionFeed {
         *self.version_mismatch.lock().unwrap() = mismatch;
     }
 
+    #[cfg(test)]
     pub(crate) fn set_cityhall_for_test(&self, cityhall: bool) {
         self.cityhall.store(cityhall, Ordering::SeqCst);
     }
