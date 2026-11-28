@@ -574,7 +574,7 @@ impl HttpClient {
                 + std::time::Duration::from_secs(10);
         let url = format!("{}{path}", self.endpoint.base_url);
         let res = self
-            .execute_elevated(|| self.http.post(&url).json(params).timeout(transport))
+            .execute(self.http.post(&url).json(params).timeout(transport))
             .await?;
         if !res.status().is_success() {
             let error = status_error(&res, None, false);
