@@ -732,7 +732,7 @@ Snooze a session for a duration (temporary archive, auto wakes)
 
 ###### **Options:**
 
-* `--minutes <MINUTES>` — Snooze duration in minutes; if omitted, uses `session.snooze_duration_minutes` from the active config (default 30)
+* `--minutes <MINUTES>` — Snooze duration in minutes; if omitted, the Daemon uses `session.snooze_duration_minutes` from the session's profile config (default 30)
 
 
 

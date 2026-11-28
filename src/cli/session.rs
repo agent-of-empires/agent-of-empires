@@ -160,8 +160,8 @@ pub struct SnoozeArgs {
     /// Session ID or title
     pub identifier: String,
 
-    /// Snooze duration in minutes; if omitted, uses `session.snooze_duration_minutes`
-    /// from the active config (default 30)
+    /// Snooze duration in minutes; if omitted, the Daemon uses `session.snooze_duration_minutes`
+    /// from the session's profile config (default 30)
     #[arg(long)]
     pub minutes: Option<u32>,
 }
