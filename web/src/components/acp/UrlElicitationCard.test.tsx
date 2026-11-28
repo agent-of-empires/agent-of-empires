@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 import type { ElicitationResolution, UrlElicitation } from "../../lib/acpTypes";
-import { setServerDown } from "../../lib/connectionState";
+import { OFFLINE_TITLE, setServerDown } from "../../lib/connectionState";
 import { UrlElicitationCard } from "./UrlElicitationCard";
 
 const openSpy = vi.spyOn(window, "open").mockReturnValue(null);
@@ -16,7 +16,11 @@ afterEach(() => {
 
 const URL_ = "https://auth.example.com/login?x=1";
 
-function renderCard(url = URL_, onResolve = vi.fn<(r: ElicitationResolution) => Promise<void>>().mockResolvedValue()) {
+function renderCard(
+  url = URL_,
+  onResolve = vi.fn<(r: ElicitationResolution) => Promise<void>>().mockResolvedValue(),
+  extra: Partial<UrlElicitation> = {},
+) {
   const elicitation: UrlElicitation = {
     mode: "url",
     nonce: "nonce-1",
@@ -25,6 +29,7 @@ function renderCard(url = URL_, onResolve = vi.fn<(r: ElicitationResolution) => 
     elicitation_id: "el-1",
     requested_at: "2026-01-01T00:00:00Z",
     resolved: null,
+    ...extra,
   };
   render(<UrlElicitationCard elicitation={elicitation} onResolve={onResolve} />);
   return onResolve;
@@ -59,11 +64,28 @@ describe("UrlElicitationCard", () => {
     expect(onResolve).toHaveBeenCalledWith({ action: "decline" });
   });
 
-  it("declines without opening", () => {
+  it.each([
+    ["Decline", { action: "decline" }],
+    ["Cancel", { action: "cancel" }],
+  ])("%s resolves without opening", (name, resolution) => {
     const onResolve = renderCard();
-    fireEvent.click(button("Decline"));
-    expect(onResolve).toHaveBeenCalledWith({ action: "decline" });
+    fireEvent.click(button(name));
+    expect(onResolve).toHaveBeenCalledWith(resolution);
     expect(openSpy).not.toHaveBeenCalled();
+  });
+
+  it("shows the optional title and description", () => {
+    renderCard(URL_, undefined, { title: "Acme sign-in", description: "Needed once per session" });
+    expect(screen.getByText("Acme sign-in")).toBeTruthy();
+    expect(screen.getByText("Needed once per session")).toBeTruthy();
+  });
+
+  it("disables every action and explains why while the server is unreachable", () => {
+    renderCard();
+    act(() => setServerDown(true));
+    expect(screen.getByText(OFFLINE_TITLE)).toBeTruthy();
+    for (const name of ["Open link", "Decline", "Cancel"])
+      expect((button(name) as HTMLButtonElement).disabled).toBe(true);
   });
 
   it("warns on plain http", () => {
