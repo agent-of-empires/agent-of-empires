@@ -4058,6 +4058,7 @@
       "specs": [
         "src/components/acp/AskUserQuestionCard.test.tsx",
         "src/components/acp/UrlElicitationCard.test.tsx",
+        "tests/acp-url-elicitation.spec.ts",
         "src/lib/acpTypes.test.ts"
       ],
       "components": [
