@@ -463,6 +463,24 @@ async fn cancelling_turn_recovers_with_only_the_original_grace_remaining() {
         .is_none());
 }
 
+/// An unconditional cancel does not wait for the connection loop's reply, so a
+/// stalled cancel send cannot hold the caller.
+#[tokio::test]
+async fn unconditional_cancel_returns_while_the_send_is_stalled() {
+    let _env = crate::session::test_support::EnvGuard::read_lock();
+    let mut runner = Runner::new();
+    let first = runner.attach(false).await;
+    let state = Arc::clone(&first.reattach.as_ref().unwrap().state);
+    first.send_prompt("run", &[]).await.unwrap();
+    assert!(matches!(runner.frame().await, ControlBody::Prompt { .. }));
+    let _gate = state.cancel_send_gate.write().await;
+    let outcome = timeout(Duration::from_secs(5), first.cancel_prompt(None))
+        .await
+        .expect("an unconditional cancel must not await the stalled send")
+        .unwrap();
+    assert_eq!(outcome, CancelOutcome::Requested);
+}
+
 /// A control loss while the first cancel is still being sent keeps its
 /// escalation: the recovered turn ends at the original deadline.
 #[tokio::test]

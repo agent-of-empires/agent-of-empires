@@ -999,7 +999,9 @@ impl AcpClient {
     }
 
     /// Best-effort `session/cancel`; Ok even with no turn in flight. With
-    /// `expect`, only that turn is cancelled and any other is `Stale`.
+    /// `expect`, only that turn is cancelled and any other is `Stale`, which
+    /// needs the connection's reply. Without it the cancel is fire-and-forget
+    /// and reports `Requested` once enqueued.
     pub async fn cancel_prompt(
         &self,
         expect: Option<TurnIdentity>,
@@ -1007,6 +1009,9 @@ impl AcpClient {
         let (respond_to, outcome) = oneshot::channel();
         self.send_cmd(ClientCmd::Cancel { expect, respond_to })
             .await?;
+        if expect.is_none() {
+            return Ok(CancelOutcome::Requested);
+        }
         outcome.await.map_err(|_| AcpError::AgentExited)
     }
 
