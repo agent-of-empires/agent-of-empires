@@ -179,19 +179,6 @@ enum Rearm {
     Retry,
 }
 
-/// Drops a re-armed grid on demotion. Other viewers keep their own handles.
-#[cfg(unix)]
-fn release_rearmed_vt(
-    vt: &mut Option<Arc<crate::tmux::vt::VtChannel>>,
-    rx: &mut Option<tokio::sync::watch::Receiver<()>>,
-    slot: &std::sync::Mutex<Option<Arc<crate::tmux::vt::VtChannel>>>,
-    rearmed: &mut bool,
-) {
-    *vt = None;
-    *rx = None;
-    *slot.lock().unwrap() = None;
-    *rearmed = false;
-}
 /// How often the grid path re-checks the window's pane count. A split window
 /// is composited from `capture-pane`, which the single-pane grid cannot do.
 const PANE_COUNT_PROBE_INTERVAL: Duration = Duration::from_secs(1);
@@ -1219,11 +1206,20 @@ async fn handle_live_ws_inner(
             if capture_cancelled.is_cancelled() {
                 break;
             }
+            // Whatever demoted this socket, a re-armed grid is not its to keep.
+            // Other viewers keep their own handles.
+            #[cfg(unix)]
+            if rearmed_vt && !capture_settings.is_owner.load(Ordering::Relaxed) {
+                capture_vt = None;
+                vt_rx = None;
+                *capture_slot.lock().unwrap() = None;
+                rearmed_vt = false;
+            }
             // A take-over freed the pipe another process held when this socket
             // opened: arm the grid here rather than make the client reconnect,
             // which would release the lock it just took.
             #[cfg(unix)]
-            if vt_pipe_owned
+            if rearm_eligible
                 && capture_vt.is_none()
                 && capture_settings.is_owner.load(Ordering::Relaxed)
                 && capture_settings.grid_rearm_pending()
@@ -1432,15 +1428,6 @@ async fn handle_live_ws_inner(
                         .unwrap_or(false);
                         if !still_owner {
                             capture_settings.is_owner.store(false, Ordering::Relaxed);
-                            #[cfg(unix)]
-                            if rearmed_vt {
-                                release_rearmed_vt(
-                                    &mut capture_vt,
-                                    &mut vt_rx,
-                                    &capture_slot,
-                                    &mut rearmed_vt,
-                                );
-                            }
                             send_size_owner(
                                 &capture_tx,
                                 &capture_settings,
@@ -1576,15 +1563,6 @@ async fn handle_live_ws_inner(
                                 capture_settings.record_owner_resize(still_owner);
                                 if !still_owner {
                                     capture_settings.is_owner.store(false, Ordering::Relaxed);
-                                    #[cfg(unix)]
-                                    if rearmed_vt {
-                                        release_rearmed_vt(
-                                            &mut capture_vt,
-                                            &mut vt_rx,
-                                            &capture_slot,
-                                            &mut rearmed_vt,
-                                        );
-                                    }
                                     send_size_owner(
                                         &capture_tx,
                                         &capture_settings,
@@ -3277,6 +3255,7 @@ mod tests {
                     "claim_if_vacant",
                     "lock_lost_in_window",
                     "lock_lost_after_adoption",
+                    "claim_refused_after_adoption",
                 ] {
                     // The TUI in live mode holds the size lock and a fresh pipe lease, so an
                     // arming attempt fails on the lease instead of forking a pipe helper.
@@ -3373,17 +3352,39 @@ mod tests {
                         assert!(armed.get("reason").is_none(), "{case}: {armed}");
                     }
                     let mut after_demotion = None;
-                    if case == "lock_lost_after_adoption" {
+                    if case.ends_with("_after_adoption") {
                         assert!(session.steal_size_owner(tui_size));
+                        if case == "claim_refused_after_adoption" {
+                            // The reader task demotes the socket; the capture loop must notice.
+                            client
+                                .send(Ws::Text(r#"{"type":"claim_if_vacant"}"#.into()))
+                                .await
+                                .unwrap();
+                        }
                         until(&mut client, progress_timeout, case, |v| {
                             v["type"] == "transport" && v["grid"] == false
                         })
                         .await;
                         after_demotion = Some(Arc::strong_count(&grid));
                         assert!(viewer.is_alive());
+
+                        // Demotion must not end re-arming: the same socket regains the lock.
+                        session.release_size_owner(tui_size);
+                        client
+                            .send(Ws::Text(r#"{"type":"claim_if_vacant"}"#.into()))
+                            .await
+                            .unwrap();
+                        until(&mut client, progress_timeout, case, |v| own(v, true)).await;
+                        let rearmed = until(&mut client, progress_timeout, case, |v| {
+                            v["type"] == "transport" && v["grid"] == true
+                        })
+                        .await;
+                        assert!(rearmed.get("reason").is_none(), "{case}: {rearmed}");
                     }
                     let close = tokio::time::timeout(progress_timeout, client.close(None)).await;
-                    closed_rx.recv().await;
+                    tokio::time::timeout(progress_timeout, closed_rx.recv())
+                        .await
+                        .expect("upgraded handler exits");
                     // Once the handler is gone no socket handle is left, so a demotion that
                     // already released the grid leaves the same count behind.
                     if let Some(count) = after_demotion {
