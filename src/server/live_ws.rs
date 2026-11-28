@@ -129,6 +129,7 @@ use crate::daemon::live::{
     LiveClientMessage, LiveCursor, LiveOwnerKind, LivePane0, LivePaneMeta, LiveServerMessage,
     LiveTransportReason,
 };
+use crate::daemon::NativePreparationIdentityExt;
 use crate::tmux::{SIZE_OWNER_HEARTBEAT, SIZE_OWNER_TTL};
 
 /// Capture cadence while the client is at the live edge. Matches the
