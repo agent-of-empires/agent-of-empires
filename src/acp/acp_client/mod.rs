@@ -140,7 +140,7 @@ pub struct AcpClient {
     control_loss: Option<control::ControlLossHandle>,
     reattach: Option<Box<ReattachSpec>>,
     turns: Arc<TurnTracker>,
-    /// Prompts accepted before the session exists (#5270).
+    /// Prompts accepted before the session exists.
     pre_assignment: Arc<PreAssignment>,
 }
 
@@ -1088,7 +1088,7 @@ impl AcpClient {
 
     /// Prompts accepted before this client's session was assigned, in order.
     /// Each is delivered by the replacement or skipped by this client's own
-    /// command loop, never both (#5270).
+    /// command loop, never both.
     pub(crate) fn take_unassigned_prompts(&self) -> Vec<PromptInput> {
         self.pre_assignment.take_for_handoff()
     }
