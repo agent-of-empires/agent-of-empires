@@ -22,6 +22,9 @@ test("sending a prompt re-pins the transcript and follows the reply", async ({ p
   const viewport = page.getByTestId("acp-viewport");
   const isPinned = () => viewport.evaluate((el) => el.scrollTop + el.clientHeight >= el.scrollHeight - 16);
   await expect.poll(() => viewport.evaluate((el) => el.scrollHeight > el.clientHeight + 40)).toBe(true);
+  await expect
+    .poll(() => viewport.evaluate((el) => el.scrollTop > 0 && el.scrollHeight - el.clientHeight - el.scrollTop <= 1))
+    .toBe(true);
   await viewport.evaluate((el) => {
     el.dispatchEvent(new WheelEvent("wheel", { deltaY: -300, bubbles: true }));
     el.scrollTop = 0;
