@@ -1037,7 +1037,7 @@ impl ReportFailureKind {
         match self {
             Self::Missing => "start the session and let its provider publish a report",
             Self::Stale => "restart the session so its provider republishes",
-            Self::Rejected => "check for another writer or an older plugin publishing this report",
+            Self::Rejected => "remove the report and let this session's provider publish a new one",
         }
     }
 }
