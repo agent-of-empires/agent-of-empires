@@ -1204,7 +1204,7 @@ async fn handle_live_ws_inner(
         #[cfg(unix)]
         let mut pane0: Option<String> = None;
         // Pane count of the window, re-probed at most once per PANE_COUNT_PROBE_INTERVAL
-        // while the grid path is in use.
+        // while the grid path or the snapshot observer is in use.
         #[cfg(unix)]
         let mut pane_count: (Option<u16>, Instant) =
             (None, Instant::now() - PANE_COUNT_PROBE_INTERVAL);
@@ -1345,7 +1345,11 @@ async fn handle_live_ws_inner(
                         .resize_settle_until_ms
                         .load(Ordering::Relaxed)
                         != 0;
-                let due = capture_due(output_rx.is_some(), dirty, wake);
+                let due = capture_due(
+                    pane_observed(output_rx.is_some(), pane_count.0),
+                    dirty,
+                    wake,
+                );
                 wake = Wake::Timeout;
                 if due {
                     if let Some(rx) = output_rx.as_mut() {
@@ -1374,7 +1378,7 @@ async fn handle_live_ws_inner(
             let mut grid_incomplete = false;
             #[cfg(unix)]
             {
-                if (live_grid.is_some() || vt_pipe_owned)
+                if (live_grid.is_some() || vt_pipe_owned || output_rx.is_some())
                     && pane_count.1.elapsed() >= PANE_COUNT_PROBE_INTERVAL
                 {
                     let name = capture_tmux.clone();
@@ -1880,7 +1884,8 @@ async fn handle_live_ws_inner(
 
             #[cfg(unix)]
             {
-                let idle_rx = output_rx.as_mut().filter(|_| !dirty);
+                let observed = pane_observed(output_rx.is_some(), pane_count.0);
+                let idle_rx = output_rx.as_mut().filter(|_| observed && !dirty);
                 wake = tokio::select! {
                     biased;
                     _ = capture_cancelled.cancelled() => break,
@@ -2280,6 +2285,12 @@ fn capture_due(observed: bool, dirty: bool, wake: Wake) -> bool {
     !observed || dirty || wake != Wake::Timeout
 }
 
+/// The observer pipes pane 0 only, so only a single-pane window is skippable.
+#[cfg(unix)]
+fn pane_observed(has_observer: bool, pane_count: Option<u16>) -> bool {
+    has_observer && pane_count == Some(1)
+}
+
 /// Capture interval for a viewer: the grid ceiling, the fast cadence for a
 /// screen-sized window, or the idle cadence.
 fn capture_interval_ms(fast: bool, small_window: bool, grid_driven: bool) -> u64 {
@@ -2437,6 +2448,24 @@ fn frame_json(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn pane_observed_table() {
+        let cases = [
+            (true, None, false),
+            (true, Some(1), true),
+            (true, Some(2), false),
+            (false, Some(1), false),
+        ];
+        for (observer, count, expected) in cases {
+            assert_eq!(
+                pane_observed(observer, count),
+                expected,
+                "{observer} {count:?}"
+            );
+        }
+    }
 
     #[test]
     fn capture_interval_ms_table() {
