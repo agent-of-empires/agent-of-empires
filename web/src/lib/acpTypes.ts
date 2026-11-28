@@ -587,7 +587,7 @@ export interface ReducedState {
   background_tasks?: {
     task_id: string;
     command: string;
-    status?: BackgroundTaskStatus;
+    status: BackgroundTaskStatus;
     exit_code?: number | null;
     started_at?: string | null;
     ended_at?: string | null;
@@ -1828,20 +1828,23 @@ function restoreBackgroundTasks(
   local: BackgroundTask[],
   records: NonNullable<ReducedState["background_tasks"]>,
 ): BackgroundTask[] {
-  return records.map((r) => {
-    const startedAt = r.started_at ?? null;
-    const status = r.status ?? "running";
-    const done = local.find((t) => t.taskId === r.task_id && t.status !== "running" && t.startedAt === startedAt);
-    if (done && status === "running") return done;
-    return {
-      taskId: r.task_id,
-      command: r.command,
-      status,
-      exitCode: r.exit_code ?? null,
-      startedAt,
-      endedAt: r.ended_at ?? null,
-    };
-  });
+  // An older daemon sent plain ids.
+  return records
+    .filter((r) => typeof r === "object")
+    .map((r) => {
+      const startedAt = r.started_at ?? null;
+      const status = r.status;
+      const done = local.find((t) => t.taskId === r.task_id && t.status !== "running" && t.startedAt === startedAt);
+      if (done && status === "running") return done;
+      return {
+        taskId: r.task_id,
+        command: r.command,
+        status,
+        exitCode: r.exit_code ?? null,
+        startedAt,
+        endedAt: r.ended_at ?? null,
+      };
+    });
 }
 
 /** The replay window can miss a run's launch or finish. Adopts runs it

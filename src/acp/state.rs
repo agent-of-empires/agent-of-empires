@@ -561,10 +561,9 @@ pub struct ArmedMonitor {
 pub const MAX_FINISHED_BACKGROUND_TASKS: usize = 20;
 
 /// How a background task stands. Everything but `Running` is terminal.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BackgroundTaskStatus {
-    #[default]
     Running,
     Completed,
     Failed,
@@ -578,7 +577,6 @@ pub struct BackgroundTaskRecord {
     pub task_id: String,
     /// The Bash command, or the workflow's name.
     pub command: String,
-    #[serde(default)]
     pub status: BackgroundTaskStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
