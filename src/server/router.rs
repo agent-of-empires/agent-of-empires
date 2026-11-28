@@ -374,9 +374,11 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/plugins/{id}/action", post(api::invoke_plugin_action))
         .route(
             "/api/plugins/{id}/provider-calls/{name}",
-            post(api::invoke_plugin_provider_call).layer(axum::extract::DefaultBodyLimit::max(
-                2 * aoe_plugin_api::PROVIDER_CALL_MAX_BYTES,
-            )),
+            post(api::invoke_plugin_provider_call)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    2 * aoe_plugin_api::PROVIDER_CALL_MAX_BYTES,
+                ))
+                .layer(read_only.clone()),
         )
         .route("/api/plugins/{id}/sessions", get(api::plugin_sessions))
         .route("/api/plugins/{id}/panes/{pane_id}", get(api::plugin_pane))
