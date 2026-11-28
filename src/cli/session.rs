@@ -515,7 +515,7 @@ async fn set_archived(
     daemon
         .mutate_session(&row.id, &mutation, &info.epoch)
         .await
-        .map_err(|error| refusal(error, identifier))?;
+        .map_err(refusal)?;
     println!("{verb}: {}", super::terminal_text(&row.title));
     Ok(())
 }
@@ -526,7 +526,7 @@ async fn restore_session(profile: &str, args: SessionIdArgs) -> Result<()> {
     let receipt = daemon
         .restore_session(&row.id, &info.epoch)
         .await
-        .map_err(|error| refusal(error, &args.identifier))?;
+        .map_err(restore_refusal)?;
     println!("Restored: {}", super::terminal_text(&row.title));
     if let RestoreOutcome::Restored {
         warning: Some(warning),
@@ -654,7 +654,7 @@ async fn snooze_session(profile: &str, args: SnoozeArgs) -> Result<()> {
     daemon
         .mutate_session(&row.id, &mutation, &info.epoch)
         .await
-        .map_err(|error| refusal(error, &args.identifier))?;
+        .map_err(refusal)?;
     println!(
         "Snoozed for {minutes}m: {}",
         super::terminal_text(&row.title)
@@ -669,13 +669,13 @@ async fn unsnooze_session(profile: &str, args: SessionIdArgs) -> Result<()> {
     daemon
         .mutate_session(&row.id, &mutation, &info.epoch)
         .await
-        .map_err(|error| refusal(error, &args.identifier))?;
+        .map_err(refusal)?;
     println!("Woke: {}", super::terminal_text(&row.title));
     Ok(())
 }
 
 /// Maps the Daemon refusals these commands can hit that carry no readable wording.
-fn refusal(error: DaemonClientError, identifier: &str) -> anyhow::Error {
+fn refusal(error: DaemonClientError) -> anyhow::Error {
     match error {
         DaemonClientError::Status {
             code: Some(ApiErrorCode::SessionTrashed),
@@ -685,15 +685,26 @@ fn refusal(error: DaemonClientError, identifier: &str) -> anyhow::Error {
             code: Some(ApiErrorCode::SessionArchived),
             ..
         } => anyhow::anyhow!(crate::session::StartBlocked::Archived),
-        DaemonClientError::Status {
-            status: reqwest::StatusCode::CONFLICT,
-            code: None,
-            ..
-        } => anyhow::anyhow!(
-            "Cannot restore worktree for '{identifier}': its original location is occupied or unavailable"
-        ),
         error => anyhow::anyhow!("{}", super::terminal_text(&error.to_string())),
     }
+}
+
+/// Names the worktree reason the Daemon's refusal body carries, when it is readable.
+fn restore_refusal(error: DaemonClientError) -> anyhow::Error {
+    if let DaemonClientError::Status {
+        code: Some(ApiErrorCode::WorktreeRestoreFailed),
+        body,
+        ..
+    } = &error
+    {
+        let message = serde_json::from_str::<serde_json::Value>(body)
+            .ok()
+            .and_then(|value| value["message"].as_str().map(str::to_owned));
+        if let Some(message) = message {
+            return anyhow::anyhow!("{}", super::terminal_text(&message));
+        }
+    }
+    refusal(error)
 }
 
 async fn start_session(profile: &str, args: SessionIdArgs) -> Result<()> {
@@ -3761,11 +3772,11 @@ mod account_swap_tests {
 
 #[cfg(test)]
 mod daemon_route_tests {
-    use super::{pick_trashed, refusal, snooze_minutes};
+    use super::{pick_trashed, restore_refusal, snooze_minutes};
     use crate::daemon::{ApiErrorCode, SessionResponse};
     use crate::server::api::{api_error_with_code_header, start_blocked_response};
     use crate::session::StartBlocked;
-    use axum::{extract::Path, response::IntoResponse, routing::post, Router};
+    use axum::{extract::Path, routing::post, Router};
 
     #[test]
     fn snooze_minutes_prefers_flag_then_config_and_validates() {
@@ -3800,11 +3811,10 @@ mod daemon_route_tests {
                 match id.as_str() {
                     "archived" => start_blocked_response(StartBlocked::Archived),
                     "trashed" => start_blocked_response(StartBlocked::Trashed),
-                    "worktree" => (
-                        axum::http::StatusCode::CONFLICT,
-                        axum::Json(serde_json::json!({"error": "worktree_restore_failed"})),
-                    )
-                        .into_response(),
+                    "worktree" => api_error_with_code_header(
+                        ApiErrorCode::WorktreeRestoreFailed,
+                        "Could not restore the worktree: path is occupied",
+                    ),
                     _ => api_error_with_code_header(ApiErrorCode::LifecycleLocked, "busy"),
                 }
             }),
@@ -3819,14 +3829,14 @@ mod daemon_route_tests {
             ("trashed", "session is in trash; restore it first"),
             (
                 "worktree",
-                "Cannot restore worktree for 'worktree': its original location is occupied or unavailable",
+                "Could not restore the worktree: path is occupied",
             ),
         ] {
             let error = client.restore_session(id, "epoch").await.unwrap_err();
-            assert_eq!(refusal(error, id).to_string(), expected);
+            assert_eq!(restore_refusal(error).to_string(), expected);
         }
         let error = client.restore_session("busy", "epoch").await.unwrap_err();
-        assert!(refusal(error, "busy").to_string().contains("busy"));
+        assert!(restore_refusal(error).to_string().contains("busy"));
         server.abort();
     }
 }

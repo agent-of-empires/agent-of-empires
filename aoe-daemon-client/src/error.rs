@@ -71,6 +71,8 @@ pub enum ApiErrorCode {
     ProviderMethodNotFound,
     ProviderRejected,
     ProviderQueueFull,
+    /// Restore could not recreate the session's worktree.
+    WorktreeRestoreFailed,
     TerminalSwitchRefused(TerminalSwitchReason),
 }
 
@@ -134,6 +136,7 @@ impl ApiErrorCode {
             Self::ProviderMethodNotFound => "provider_method_not_found",
             Self::ProviderRejected => "provider_rejected",
             Self::ProviderQueueFull => "provider_queue_full",
+            Self::WorktreeRestoreFailed => "worktree_restore_failed",
             Self::TerminalSwitchRefused(reason) => reason.as_str(),
         }
     }
@@ -170,7 +173,8 @@ impl ApiErrorCode {
             | Self::SessionTrashed
             | Self::DiffBaseSuperseded
             | Self::AccountSwapUnavailable
-            | Self::ModelPinned => StatusCode::CONFLICT,
+            | Self::ModelPinned
+            | Self::WorktreeRestoreFailed => StatusCode::CONFLICT,
             Self::PendingTargetGone => StatusCode::NOT_FOUND,
             Self::ProviderPluginInactive | Self::ProviderCallUndeclared => StatusCode::NOT_FOUND,
             Self::ProviderRequestTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
@@ -285,6 +289,7 @@ impl ApiErrorCode {
             b"provider_method_not_found" => Self::ProviderMethodNotFound,
             b"provider_rejected" => Self::ProviderRejected,
             b"provider_queue_full" => Self::ProviderQueueFull,
+            b"worktree_restore_failed" => Self::WorktreeRestoreFailed,
             other => Self::TerminalSwitchRefused(
                 TerminalSwitchReason::ALL
                     .into_iter()
@@ -640,6 +645,12 @@ mod tests {
                 "account_swap_unavailable",
                 false,
                 Some(ApiErrorCode::AccountSwapUnavailable),
+            ),
+            (
+                StatusCode::CONFLICT,
+                "worktree_restore_failed",
+                false,
+                Some(ApiErrorCode::WorktreeRestoreFailed),
             ),
             (
                 StatusCode::CONFLICT,

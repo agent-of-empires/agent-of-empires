@@ -1250,9 +1250,8 @@ pub async fn restore_session(
             }
             if let Some(WorktreeFailure(reason)) = error.downcast_ref::<WorktreeFailure>() {
                 tracing::warn!(target: "session.restore", session = %id, %reason, "restore rejected: worktree conflict");
-                return api_error(
-                    StatusCode::CONFLICT,
-                    "worktree_restore_failed",
+                return crate::server::api::api_error_with_code_header(
+                    crate::daemon::ApiErrorCode::WorktreeRestoreFailed,
                     format!("Could not restore the worktree: {reason}"),
                 );
             }
