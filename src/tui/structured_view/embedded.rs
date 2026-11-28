@@ -646,7 +646,12 @@ impl EmbeddedView {
         self.active && super::handle_hover(&mut self.state, col, row)
     }
 
-    /// Periodic housekeeping driven by the App's refresh ticker:
+    /// When the view next changes without an event (toast or notice expiry).
+    pub fn next_deadline(&self) -> Option<std::time::Instant> {
+        super::next_wake(&self.state, self.toast_deadline).map(Instant::into_std)
+    }
+
+    /// Housekeeping run when [`Self::next_deadline`] passes or the App ticks:
     /// expire the toast and surface the next queued plugin
     /// notification. Returns `true` when something visible changed.
     pub fn tick(&mut self) -> bool {

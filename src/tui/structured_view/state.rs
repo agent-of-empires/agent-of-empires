@@ -402,6 +402,26 @@ impl StructuredViewState {
         })
     }
 
+    /// The next instant the policy will hide a notice now on screen, if any.
+    /// Errors, dismissed notices and policies that never hide later give none.
+    pub fn next_notice_deadline(&self) -> Option<Instant> {
+        let policy = self.notice_policy;
+        let timeout = std::time::Duration::from_secs(u64::from(policy.timeout_secs));
+        let now = Instant::now();
+        let first_seen = self.notice_first_seen.borrow();
+        self.transcript
+            .session_notices
+            .iter()
+            .filter(|n| {
+                !self.dismissed_notices.contains(&n.id)
+                    && !policy.hides(&n.severity, std::time::Duration::ZERO)
+                    && policy.hides(&n.severity, std::time::Duration::MAX)
+            })
+            .filter_map(|n| first_seen.get(&n.id).map(|seen| *seen + timeout))
+            .filter(|deadline| *deadline > now)
+            .min()
+    }
+
     /// Drops dismissal and first-seen ids the daemon no longer reports, so the
     /// sets cannot grow across a long session. Call after adopting a
     /// `reduced_state` frame.
@@ -780,6 +800,53 @@ mod tests {
         assert!(!state.transcript.turn_active);
         assert!(!state.in_flight);
         assert!(state.is_busy());
+    }
+
+    #[test]
+    fn next_notice_deadline_follows_the_policy() {
+        use crate::acp::state::SessionNotice;
+        use crate::session::config::NoticeDisplay;
+        use std::time::Duration;
+
+        let notice = |id: &str, severity: &str| SessionNotice {
+            id: id.into(),
+            severity: severity.into(),
+            title: id.into(),
+            description: None,
+        };
+        let mut state = test_state(None);
+        assert_eq!(
+            state.next_notice_deadline(),
+            None,
+            "a clean view never wakes"
+        );
+
+        state.transcript.session_notices = vec![notice("warn", "warning"), notice("err", "error")];
+        let first_seen = Instant::now();
+        {
+            let mut seen = state.notice_first_seen.borrow_mut();
+            seen.insert("warn".into(), first_seen);
+            seen.insert("err".into(), first_seen);
+        }
+        let policy = |display| NoticePolicy {
+            display,
+            timeout_secs: 600,
+        };
+
+        state.notice_policy = policy(NoticeDisplay::Persistent);
+        assert_eq!(state.next_notice_deadline(), None);
+        state.notice_policy = policy(NoticeDisplay::Hidden);
+        assert_eq!(state.next_notice_deadline(), None);
+
+        state.notice_policy = policy(NoticeDisplay::Timeout);
+        assert_eq!(
+            state.next_notice_deadline(),
+            Some(first_seen + Duration::from_secs(600)),
+            "only the warning times out; the error never does"
+        );
+
+        state.dismissed_notices.insert("warn".into());
+        assert_eq!(state.next_notice_deadline(), None, "dismissed is skipped");
     }
 
     fn composer_text(state: &StructuredViewState) -> String {

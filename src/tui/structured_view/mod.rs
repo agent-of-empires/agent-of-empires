@@ -44,9 +44,6 @@ use crate::session::config::{resolve_theme_name, resolve_theme_palette_mode};
 use crate::tui::styles::Theme;
 use crate::util::open_url::open_url;
 
-/// Per-keystroke redraw interval: fast enough for the blinking caret without
-/// burning CPU.
-const REDRAW_INTERVAL: Duration = Duration::from_millis(120);
 /// Toasts auto-clear after this long.
 const TOAST_TTL: Duration = Duration::from_secs(4);
 /// Plugin UI-state poll cadence (#2402). The fetch runs on its own task so a
@@ -358,10 +355,8 @@ pub async fn run_for_endpoint(
     #[cfg(feature = "e2e-tests")]
     crate::tui::app::e2e_render_ack(true)?;
 
-    let mut redraw_ticker = tokio::time::interval(REDRAW_INTERVAL);
-    redraw_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
     loop {
+        let wake = next_wake(&state, toast_deadline);
         tokio::select! {
             biased;
             evt = event_stream.next() => {
@@ -418,13 +413,15 @@ pub async fn run_for_endpoint(
                 apply_side_info(&mut state, side);
                 redraw(terminal, theme, &mut state)?;
             }
-            _ = redraw_ticker.tick() => {
-                let now = Instant::now();
-                if let Some(deadline) = toast_deadline {
-                    if now >= deadline {
-                        state.toast = None;
-                        toast_deadline = None;
-                    }
+            _ = async {
+                match wake {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                if toast_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                    state.toast = None;
+                    toast_deadline = None;
                 }
                 // A freed slot lets the next buffered plugin notification show.
                 drain_plugin_toast(&mut state, &mut toast_deadline);
@@ -1105,6 +1102,13 @@ pub(super) fn handle_hover(state: &mut StructuredViewState, col: u16, row: u16) 
         None => false,
     };
     changed
+}
+
+/// The earliest instant the view changes without an event: the toast clearing
+/// or a notice timing out. Shared with the embedded variant.
+fn next_wake(state: &StructuredViewState, toast_deadline: Option<Instant>) -> Option<Instant> {
+    let notice = state.next_notice_deadline().map(Instant::from_std);
+    [toast_deadline, notice].into_iter().flatten().min()
 }
 
 /// Messages applied per redraw after the one that woke the loop.

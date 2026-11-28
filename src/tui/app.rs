@@ -724,6 +724,12 @@ impl App {
 
             // True for a preview too: it streams into the pane.
             let embedded_mounted = self.home.structured_preview.is_some();
+            let embedded_deadline = self
+                .home
+                .structured_preview
+                .as_ref()
+                .and_then(|v| v.next_deadline());
+            let mut woke_via_embedded_deadline = false;
 
             tokio::select! {
                 event = self.event_stream.as_mut().expect("event_stream missing").next() => {
@@ -1210,6 +1216,14 @@ impl App {
                         self.draw(terminal)?;
                 }
                 _ = refresh_interval.tick() => {}
+                _ = async {
+                    match embedded_deadline {
+                        Some(at) => tokio::time::sleep_until(at.into()).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    woke_via_embedded_deadline = true;
+                }
                 _ = preview_wake.notified() => {
                     woke_via_preview = true;
                 }
@@ -1486,13 +1500,8 @@ impl App {
             needs_full_refresh |= self.poll_structured_mount();
             self.drain_structured_paste().await;
 
-            // Same cadence keeps the embedded composer caret blinking.
             if let Some(view) = self.home.structured_preview.as_mut() {
-                let toast_changed = view.tick();
-                if toast_changed || last_spinner_redraw.elapsed() >= SPINNER_REDRAW_INTERVAL {
-                    last_spinner_redraw = std::time::Instant::now();
-                    needs_full_refresh = true;
-                }
+                needs_full_refresh |= view.tick() || woke_via_embedded_deadline;
             }
 
             // Live-send refreshes on every tick; preview wakes carry changed content.
