@@ -273,17 +273,38 @@ pub fn resolve_conflict(
             if let Some(def) = promote {
                 if let Err(e) = super::mcp_overrides::upsert_global_server(&def) {
                     // Keep the conflict open when the global write is refused.
-                    with_locked_state(|state| {
-                        if let Some(snapshot) = state.native_snapshots.get_mut(&conflict.agent) {
-                            snapshot.insert(name, conflict.previous.clone());
-                        }
-                    })?;
+                    rollback_provisional(
+                        &conflict.agent,
+                        &name,
+                        &conflict.current,
+                        &conflict.previous,
+                    )?;
                     return Err(e.into());
                 }
             }
             Ok(ResolveStatus::Applied)
         }
     }
+}
+
+/// Restore `previous` only while this attempt's `current` still owns the entry;
+/// a newer baseline from a competing resolver is left alone.
+fn rollback_provisional(
+    agent: &str,
+    name: &str,
+    current: &ProjectMcpServer,
+    previous: &ProjectMcpServer,
+) -> Result<()> {
+    with_locked_state(|state| {
+        if let Some(entry) = state
+            .native_snapshots
+            .get_mut(agent)
+            .and_then(|snapshot| snapshot.get_mut(name))
+            .filter(|entry| *entry == current)
+        {
+            *entry = previous.clone();
+        }
+    })
 }
 
 /// Commit under the sidecar lock, preserving peer edits and owner-only secrets.
@@ -301,7 +322,7 @@ fn with_locked_state<R>(f: impl FnOnce(&mut McpState) -> R) -> Result<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::mcp::project_mcp::parse_standard_mcp_servers;
+    use crate::session::mcp::project_mcp::{parse_standard_mcp_servers, ProjectMcpTransport};
 
     /// Keep the HOME-derived drift store isolated until the test finishes.
     fn set_tmp_home() -> crate::session::test_support::AppDirGuard {
@@ -481,6 +502,42 @@ mod tests {
             ))
         ));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), managed);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn rollback_keeps_a_newer_baseline() {
+        let _home = set_tmp_home();
+        let conflict = make_conflict("claude");
+        let name = conflict.current.name.clone();
+        let mut newer = conflict.current.clone();
+        newer.transport = ProjectMcpTransport::Stdio {
+            command: "newer".into(),
+            args: vec![],
+            env: BTreeMap::new(),
+        };
+
+        let snapshot_entry =
+            || with_locked_state(|state| state.native_snapshots["claude"][&name].clone()).unwrap();
+        let rollback = || {
+            rollback_provisional("claude", &name, &conflict.current, &conflict.previous).unwrap()
+        };
+
+        for (committed, expected) in [
+            (newer.clone(), newer.clone()),
+            (conflict.current.clone(), conflict.previous.clone()),
+        ] {
+            with_locked_state(|state| {
+                state
+                    .native_snapshots
+                    .entry("claude".into())
+                    .or_default()
+                    .insert(name.clone(), committed);
+            })
+            .unwrap();
+            rollback();
+            assert_eq!(snapshot_entry(), expected);
+        }
     }
 
     #[test]
