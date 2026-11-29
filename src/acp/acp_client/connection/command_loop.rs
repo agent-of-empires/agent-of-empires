@@ -248,9 +248,14 @@ impl Session {
                         continue;
                     }
                     info!(target: "acp.protocol", "sending session/cancel (no prompt in flight)");
-                    // Not `?`: a dead connection is when the UI most needs
-                    // the synthetic Stopped below.
-                    if let Err(e) = self.send_cancel().await {
+                    // Not `?` for an unconditional cancel: a dead connection is
+                    // when the UI most needs the synthetic Stopped below. A named
+                    // cancel must not report a frame the runner never got.
+                    if let Err(e) = self.send_cancel_for(expect).await {
+                        if expect.is_some() {
+                            shared.turns.release_cancel(claimed);
+                            return Err(e);
+                        }
                         warn!(
                             target: "acp.protocol",
                             error = %e,

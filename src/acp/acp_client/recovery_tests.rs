@@ -481,6 +481,56 @@ async fn unconditional_cancel_returns_while_the_send_is_stalled() {
     assert_eq!(outcome, CancelOutcome::Requested);
 }
 
+/// A named cancel of an agent-initiated turn (a token, no prompt in flight)
+/// whose runner write fails reports no success and publishes no `Stopped`.
+#[tokio::test]
+async fn a_named_cancel_of_an_agent_turn_reports_a_failed_runner_write() {
+    let _env = crate::session::test_support::EnvGuard::read_lock();
+    let runner = Runner::new();
+    let mut first = runner.attach(false).await;
+    runner
+        .send(ControlBody::Notify {
+            method: "session/update".into(),
+            params: serde_json::json!({"sessionId": "native", "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "progress"}
+            }}),
+        })
+        .await;
+    let live = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(live) = first.turns().current() {
+                return live;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the agent-initiated turn must start");
+    let state = Arc::clone(&first.reattach.as_ref().unwrap().state);
+    // The runner is gone, so the control write fails.
+    runner.send.send(None).await.unwrap();
+    timeout(Duration::from_secs(5), async {
+        while first.control_loss().is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the client must see the runner go");
+    let outcome = first.cancel_prompt(Some(live)).await;
+    assert!(
+        !matches!(
+            outcome,
+            Ok(CancelOutcome::CancelledIdle | CancelOutcome::Requested)
+        ),
+        "{outcome:?}"
+    );
+    while let Ok(Some(event)) = timeout(Duration::from_millis(200), first.next_event()).await {
+        assert!(!matches!(event, Event::Stopped { .. }), "{event:?}");
+    }
+    assert_eq!(state.turns.current(), Some(live));
+}
+
 /// A control loss while the first cancel is still being sent keeps its
 /// escalation: the recovered turn ends at the original deadline.
 #[tokio::test]
