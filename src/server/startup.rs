@@ -2209,6 +2209,8 @@ mod tests {
         })
         .await
         .expect("an unanswered status is marked");
+        // The marker lands before the URL for a reach that is not ours (`publish_order`).
+        wait_for("http://127.0.0.1:8080/?token=").await;
         assert!(!read().contains("ts.net"), "{}", read());
 
         reach.send_replace(FunnelReach::Ours);
