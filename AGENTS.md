@@ -17,7 +17,7 @@
 cargo build                         # TUI + daemon, no Node needed
 cargo build --features web          # web dashboard, requires Node and npm
 cargo build --profile dev-release   # optimized local build without LTO
-cargo test --workspace
+cargo nextest run --workspace                # needs cargo-nextest, as CI does
 cargo fmt --all
 cargo clippy --workspace
 AGENT_OF_EMPIRES_DEBUG=1 cargo run
@@ -31,7 +31,7 @@ For web commands and tests, read `web/AGENTS.md`.
 
 Stay on one feature set per worktree. Each distinct combination of features is a
 separate build hash, so cargo keeps a full extra copy of the crate in `target/`
-for every one you run: plain `cargo test` and `cargo test --features web` cost
+for every one you run: plain `cargo nextest run` and `cargo nextest run --features web` cost
 roughly twice the disk of either alone. Pick the narrowest set that covers your
 change rather than running several to be thorough. `--all-targets` links all
 twenty-odd test binaries separately; keep it for a pre-push check, not routine
