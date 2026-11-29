@@ -151,7 +151,7 @@ describe("SwitchViewDialog to terminal", () => {
       "command_decides",
       check({ context: "command_decides", reason: "command_selects_conversation" }),
       /own command picks/,
-      undefined,
+      { expected: { context: "command_decides", reason: "command_selects_conversation" } },
     ],
   ])("%s shows its copy and sends the matching request", async (_name, response, copy, body) => {
     const { confirm, onSwitched } = await setupTerminal(json(response));
@@ -163,7 +163,7 @@ describe("SwitchViewDialog to terminal", () => {
     const [url, init] = disableCall()!;
     expect(String(url)).toBe("/api/sessions/s-1/acp/disable");
     expect(init.method).toBe("POST");
-    expect(init.body === undefined ? undefined : JSON.parse(init.body)).toEqual(body);
+    expect(JSON.parse(init.body)).toEqual(body);
   });
 
   it("blocked explains why and cannot be confirmed", async () => {
@@ -211,6 +211,25 @@ describe("SwitchViewDialog to terminal", () => {
       conversation: "continue",
       expected: { context: "continues", reason: null },
     });
+  });
+
+  it("asks again with the new plan when a command-decides switch is refused as changed", async () => {
+    const { confirm, onSwitched } = await setupTerminal(
+      json(check({ context: "command_decides", reason: "command_selects_conversation" })),
+    );
+    await waitFor(() => expect(confirm.disabled).toBe(false));
+    fetchSpy.mockResolvedValueOnce(
+      new Response("What this switch does changed", { status: 409, headers: { "AoE-Error-Code": "plan_changed" } }),
+    );
+    fetchSpy.mockResolvedValueOnce(json(check({ context: "starts_fresh", reason: "agent_not_resumable" })));
+    fireEvent.click(confirm);
+    await waitFor(() => expect(screen.getByRole("dialog").textContent).toMatch(/new conversation starts/));
+    expect(JSON.parse(disableCall()![1].body)).toEqual({
+      expected: { context: "command_decides", reason: "command_selects_conversation" },
+    });
+    expect(fetchSpy.mock.calls.filter(([url]) => String(url).endsWith("/acp/disable"))).toHaveLength(1);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(onSwitched).not.toHaveBeenCalled();
   });
 
   it("shows the check failure in the dialog when the plan changed and the new check fails", async () => {

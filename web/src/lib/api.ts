@@ -2114,8 +2114,8 @@ export async function acpTerminalCheck(
 }
 
 /** Switch a session into terminal view. Without `conversation` the server picks. `expected` is the
- *  plan the user confirmed; the server refuses with `plan_changed` when it no longer holds. `code` is
- *  the `AoE-Error-Code` of a refusal. */
+ *  plan the user confirmed; the server refuses with `plan_changed` when it no longer holds. A body is
+ *  sent only when `conversation` or `expected` is given. `code` is the `AoE-Error-Code` of a refusal. */
 export async function acpDisable(
   sessionId: string,
   conversation?: "continue" | "fresh",
@@ -2124,7 +2124,7 @@ export async function acpDisable(
   try {
     const response = await fetch("/api/sessions/" + encodeURIComponent(sessionId) + "/acp/disable", {
       method: "POST",
-      ...(conversation && {
+      ...((conversation || expected) && {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ conversation, expected }),
       }),

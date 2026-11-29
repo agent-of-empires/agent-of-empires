@@ -1118,6 +1118,21 @@ describe("acpDisable", () => {
     });
   });
 
+  it("sends no body without a conversation or an expected plan", async () => {
+    fetchSpy.mockResolvedValueOnce(json({ session_id: "s-1", view: "terminal" }));
+    await api.acpDisable("s-1");
+    expect(lastCall().init?.body).toBeUndefined();
+    expect(lastCall().init?.headers).toBeUndefined();
+  });
+
+  it("sends the expected plan alone when the server picks the conversation", async () => {
+    fetchSpy.mockResolvedValueOnce(json({ session_id: "s-1", view: "terminal" }));
+    const expected = { context: "command_decides", reason: "command_selects_conversation" } as const;
+    await api.acpDisable("s-1", undefined, expected);
+    expect(lastCall().init?.headers).toEqual({ "Content-Type": "application/json" });
+    expect(JSON.parse(lastCall().init?.body as string)).toEqual({ expected });
+  });
+
   it("surfaces recovery guidance and the error code from a refusal", async () => {
     fetchSpy.mockResolvedValueOnce(
       new Response("Run set-session-id --store /path to pin the native store", {
