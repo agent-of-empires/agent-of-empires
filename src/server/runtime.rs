@@ -1923,8 +1923,57 @@ mod tests {
         assert!(wake_pending().await, "a changed row requested no publish");
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_poll_that_only_restamps_detection_requests_no_publish() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut row = crate::session::Instance::new("hooked", "/repo");
+        row.source_profile = "test".into();
+        let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+        let wake_pending = || async {
+            tokio::time::timeout(Duration::ZERO, state.runtime.wake.notified())
+                .await
+                .is_ok()
+        };
+        // A poll of an idle terminal restamps the capture time and nothing else.
+        let poll = |row: crate::session::Instance, captured_at: i64| {
+            let state = state.clone();
+            async move {
+                let mut polled = row;
+                polled.detection.captured_at = Some(captured_at);
+                polled.detection.activity = Some(captured_at);
+                let read_epoch = state.mutation_epoch.load(Ordering::SeqCst);
+                let metadata = state.canonical_metadata.read().await.clone();
+                crate::server::reload::reload_state_instances_from_disk(
+                    &state,
+                    vec![polled].into(),
+                    Vec::new(),
+                    crate::server::state::StatusSource::TmuxApplied,
+                    read_epoch,
+                    Ok(metadata),
+                    Default::default(),
+                )
+                .await;
+            }
+        };
+        poll(row.clone(), 100).await;
+        wake_pending().await;
+        poll(row.clone(), 101).await;
+        poll(row.clone(), 102).await;
+        assert!(
+            !wake_pending().await,
+            "a poll that only restamped detection requested a publish"
+        );
+
+        let mut renamed = row;
+        renamed.title = "after".into();
+        poll(renamed, 103).await;
+        assert!(wake_pending().await, "a changed row requested no publish");
+    }
+
     /// Idle-daemon cost of the publish loop with a subscriber: 3 simulated minutes of 500ms ticks over 300
-    /// sessions (200 terminal, 100 of them archived, and 100 structured).
+    /// sessions (200 terminal, 100 of them archived, and 100 structured). The status poll restamps
+    /// `detection.captured_at` on every live terminal each tick, as a hooked idle terminal does.
     /// `cargo test --profile dev-release --lib bench_runtime_idle_publish -- --ignored --nocapture`
     #[tokio::test]
     #[serial_test::serial]
@@ -1966,18 +2015,21 @@ mod tests {
             let mut now = started;
             let mut reload_time = Duration::ZERO;
             state.runtime.projected.lock().unwrap().as_mut().unwrap().1 = now;
-            for _ in 1..=TICKS {
+            for tick in 1..=TICKS {
                 now += Duration::from_millis(500);
                 {
                     let reload_started = std::time::Instant::now();
-                    let fresh = state.instances.read().await.clone();
+                    let mut fresh = state.instances.read().await.clone();
+                    for row in fresh.iter_mut().filter(|row| !row.is_structured()) {
+                        row.detection.captured_at = Some(i64::from(tick));
+                    }
                     let metadata = state.canonical_metadata.read().await.clone();
                     let read_epoch = state.mutation_epoch.load(Ordering::SeqCst);
                     crate::server::reload::reload_state_instances_from_disk(
                         &state,
                         fresh.into(),
                         Vec::new(),
-                        crate::server::state::StatusSource::DiskOnly,
+                        crate::server::state::StatusSource::TmuxApplied,
                         read_epoch,
                         Ok(metadata),
                         Default::default(),

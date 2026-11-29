@@ -1456,6 +1456,8 @@ pub(super) async fn reload_state_instances_from_disk(
 }
 
 /// Hash of everything a reload can change that the projection reads from rows and the cache.
+/// The `Debug` output covers every field by default; the poll bookkeeping the projection never
+/// reads (`detection.captured_at` is restamped on every poll) is cleared first.
 fn projection_fingerprint(rows: &[Instance], cache: &RuntimeReadCache) -> u64 {
     use std::fmt::Write as _;
     use std::hash::{Hash as _, Hasher as _};
@@ -1467,10 +1469,23 @@ fn projection_fingerprint(rows: &[Instance], cache: &RuntimeReadCache) -> u64 {
         }
     }
     let mut out = HashWriter(std::collections::hash_map::DefaultHasher::new());
+    let projected = |rows: &[Instance]| -> Vec<Instance> {
+        rows.iter()
+            .map(|row| {
+                let mut row = row.clone();
+                row.detection = Default::default();
+                row.unknown_since = None;
+                row.last_error_check = None;
+                row
+            })
+            .collect()
+    };
     let _ = write!(
         out,
-        "{rows:?}{:?}{:?}",
-        cache.inventory, cache.alias_only_instances
+        "{:?}{:?}{:?}",
+        projected(rows),
+        cache.inventory,
+        projected(&cache.alias_only_instances)
     );
     cache.health.enumeration_failed.hash(&mut out.0);
     let mut unreadable: Vec<_> = cache.health.unreadable_profiles.iter().collect();
