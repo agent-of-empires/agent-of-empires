@@ -247,11 +247,7 @@ pub(crate) fn resolve_declared_tool<'a>(
     let basename = std::path::Path::new(executable).file_name()?.to_str()?;
     let mut best: Option<(&str, usize)> = None;
     let mut ambiguous = false;
-    for candidate in catalog(
-        registry,
-        crate::agents::AGENTS.iter().map(|agent| agent.name),
-        custom_names,
-    ) {
+    for candidate in catalog(registry, crate::agents::builtin_tool_names(), custom_names) {
         let plugin = registry.get(candidate.plugin)?;
         let entry = plugin
             .manifest

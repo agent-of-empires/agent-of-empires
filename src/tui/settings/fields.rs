@@ -535,7 +535,7 @@ fn installed_oneshot_agents() -> Vec<String> {
     let registry = crate::plugin::registry();
     for plugin in crate::plugin::agent_integration::catalog(
         &registry,
-        crate::agents::AGENTS.iter().map(|agent| agent.name),
+        crate::agents::builtin_tool_names(),
         config
             .session
             .custom_agents

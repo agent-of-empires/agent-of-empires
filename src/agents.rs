@@ -1533,6 +1533,12 @@ pub(crate) fn declared_trust<'a>(
     agent.trust.filter(|_| !is_native(agent))
 }
 
+/// Names of the built-in tools. Bundled fallbacks are deliberately excluded: a
+/// reserved takeover would otherwise be dropped as a builtin collision.
+pub(crate) fn builtin_tool_names() -> impl Iterator<Item = &'static str> {
+    AGENTS.iter().map(|agent| agent.name)
+}
+
 /// `native_agents` minus the bundled fallbacks an active plugin has taken over.
 pub(crate) fn listed_agents() -> impl Iterator<Item = &'static AgentDef<'static>> {
     let registry = crate::plugin::registry();

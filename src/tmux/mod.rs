@@ -3564,7 +3564,7 @@ impl AvailableTools {
         let registry = crate::plugin::registry();
         let plugin_agents = crate::plugin::agent_integration::catalog(
             &registry,
-            crate::agents::AGENTS.iter().map(|agent| agent.name),
+            crate::agents::builtin_tool_names(),
             custom_agents
                 .iter()
                 .filter(|(_, command)| !command.trim().is_empty())
