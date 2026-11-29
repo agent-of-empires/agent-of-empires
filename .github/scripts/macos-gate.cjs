@@ -28,7 +28,7 @@ const FILE_LIMIT = 300;
 const CLIENT_PORTABLE = ['wire', 'error', 'values', 'time', 'suggestions', 'scope', 'runtime']
   .map(m => `aoe-daemon-client/src/${m}.rs`);
 // A changed line like these means a portable module is no longer portable.
-const NOT_PORTABLE = /\bcfg(?:_attr)?\s*!?\s*\((?!\s*test\s*\))|\bstd::os\b|\blibc\b/;
+const NOT_PORTABLE = /\bcfg(?:_attr)?\s*!?\s*\((?!\s*test\s*\))|\bstd\s*::\s*os\b|\bstd\s*::\s*\{[^;]*\bos\s*::|\blibc\b/;
 const CFG = /target_os\s*=\s*"macos"/;
 const MACOS_CHECK = 'Cargo Test (macos)';
 
