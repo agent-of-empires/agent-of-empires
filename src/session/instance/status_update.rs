@@ -99,20 +99,22 @@ impl HookRead {
         }
     }
 
-    fn stamp(self) -> Option<HookStamp> {
+    fn stamp(self, detector: Option<usize>) -> Option<HookStamp> {
         Some(HookStamp {
             status: self.status,
             modified: self.modified?,
             read_at: self.read_at,
+            detector,
         })
     }
 }
 
 /// Whether the hook evidence is unchanged since `last`: the same write, and no
-/// manifest age bound crossed since it was read.
+/// manifest age bound crossed since it was read, under the same detector.
 fn hook_reusable(
     hook: Option<HookRead>,
     last: Option<HookStamp>,
+    detector: Option<usize>,
     bounds: impl IntoIterator<Item = std::time::Duration>,
 ) -> bool {
     let Some(hook) = hook else {
@@ -121,7 +123,8 @@ fn hook_reusable(
     let (Some(modified), Some(last)) = (hook.modified, last) else {
         return false;
     };
-    last.status == hook.status
+    last.detector == detector
+        && last.status == hook.status
         && last.modified == modified
         && hook.read_at >= last.read_at
         && !bounds.into_iter().any(|bound| {
@@ -982,14 +985,18 @@ impl Instance {
         let observation_key = plan.observation_key(&observation);
         // Configured rules never reuse a hook stamp, so removing them recaptures.
         let hook_stamp = hook
-            .and_then(HookRead::stamp)
+            .and_then(|hook| hook.stamp(plan.detector_id()))
             .filter(|_| !plan.uses_configured_rules());
         let screen_unchanged = skip_capture(
             activity,
             self.detection.activity,
             self.detection.captured_at,
-            hook_reusable(hook, self.detection.hook, plan.hook_age_bounds())
-                && !(hook.is_some() && plan.uses_configured_rules()),
+            hook_reusable(
+                hook,
+                self.detection.hook,
+                plan.detector_id(),
+                plan.hook_age_bounds(),
+            ) && !(hook.is_some() && plan.uses_configured_rules()),
             self.detection.pending.is_some(),
             observation_key,
             self.detection.observation_key,
@@ -1176,6 +1183,7 @@ mod tests {
             status,
             modified,
             read_at,
+            detector: Some(1),
         };
         let read = |status, modified, read_at| HookRead {
             status,
@@ -1254,8 +1262,17 @@ mod tests {
             ("no hook, none before", None, None, true),
             ("hook removed", None, Some(last), false),
         ] {
-            assert_eq!(hook_reusable(hook, last, bounds), want, "{case}");
+            assert_eq!(hook_reusable(hook, last, Some(1), bounds), want, "{case}");
         }
+        assert!(
+            !hook_reusable(
+                Some(read(Status::Running, Some(t0), t0 + secs(10))),
+                Some(last),
+                Some(2),
+                bounds
+            ),
+            "detector changed"
+        );
     }
 
     #[test]
@@ -1299,6 +1316,61 @@ mod tests {
             .expect("rewrite the hook mtime");
         assert!(poll_forks(&mut inst) > 0, "a hook write captures");
         assert_eq!(poll_forks(&mut inst), 0, "once");
+
+        crate::hooks::cleanup_hook_status_dir(&inst.id);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn alias_only_detector_swap_recaptures_a_hooked_session() {
+        const PROFILE: &str = "hooked-alias-swap-recapture-test";
+        let install_alias = |target: &str| {
+            let mut config = crate::session::Config::default();
+            config
+                .session
+                .agent_detect_as
+                .insert("claude".to_string(), target.to_string());
+            crate::tmux::status_rules::install_from_config(PROFILE, &config);
+        };
+        let _registry = crate::tmux::status_rules::ProfileRegistryGuard::take(PROFILE);
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut inst = Instance::new("aoe_test_hook_alias_swap", "/tmp");
+        inst.tool = "claude".into();
+        inst.source_profile = PROFILE.to_string();
+        inst.view = crate::session::View::Terminal;
+        let name = tmux::Session::generate_name(&inst.id, &inst.title);
+        let cache = crate::tmux::SessionCacheGuard::capture();
+        cache.force_present(&[name.as_str()]);
+        if !tmux_available() {
+            eprintln!("skipping: tmux not available");
+            return;
+        }
+        let _pane = spawn_pane(
+            &name,
+            "printf '\\342\\234\\266 Working\\342\\200\\246\\n'; sleep 300",
+        );
+        assert!(wait_for_pane(&name, "Working"));
+        let metadata = agent_pane_metadata("claude", Some(100));
+        write_hook_status(&inst.id, "idle");
+
+        let poll_forks = |inst: &mut Instance| {
+            let _ = crate::tmux::fork_probe::take();
+            let _probe = crate::tmux::fork_probe::arm();
+            inst.update_status_with_metadata(Some(&metadata), None);
+            crate::tmux::fork_probe::take()
+        };
+
+        install_alias("claude");
+        assert!(poll_forks(&mut inst) > 0, "the first poll captures");
+        assert_eq!(poll_forks(&mut inst), 0, "an unchanged hook and screen");
+        assert_eq!(inst.status, Status::Running);
+
+        install_alias("codex");
+        assert!(poll_forks(&mut inst) > 0, "an alias edit recaptures");
+        // A move to Idle is proposed first and published by the next agreeing poll.
+        assert!(poll_forks(&mut inst) > 0, "the proposal is confirmed");
+        assert_eq!(inst.status, Status::Idle, "the new detector decides");
+        assert_eq!(poll_forks(&mut inst), 0, "and the new verdict is reused");
 
         crate::hooks::cleanup_hook_status_dir(&inst.id);
     }

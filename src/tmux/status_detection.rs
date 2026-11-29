@@ -46,6 +46,12 @@ impl<'a> DetectionPlan<'a> {
         self.detector.is_none()
     }
 
+    /// Identifies the detector in force; differs when an alias edit swaps it.
+    pub fn detector_id(&self) -> Option<usize> {
+        self.detector
+            .map(|detector| std::ptr::from_ref(detector) as usize)
+    }
+
     pub fn capture_policy(&self) -> CapturePolicy {
         self.detector.map_or_else(
             super::detect::plain_capture_policy,
