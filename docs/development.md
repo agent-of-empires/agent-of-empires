@@ -7,7 +7,7 @@ cargo build                         # debug: TUI + daemon, no Node
 cargo build --release               # shipping build with LTO
 cargo build --profile dev-release   # optimized, without LTO
 cargo build --features web          # include the web dashboard
-cargo test --workspace
+cargo nextest run --workspace
 cargo fmt --all
 cargo clippy --workspace
 ```

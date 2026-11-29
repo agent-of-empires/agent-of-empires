@@ -17,7 +17,7 @@
 cargo build                         # TUI + daemon, no Node needed
 cargo build --features web          # web dashboard, requires Node and npm
 cargo build --profile dev-release   # optimized local build without LTO
-cargo nextest run --workspace                # needs cargo-nextest, as CI does
+cargo nextest run --workspace       # needs cargo-nextest, as CI does
 cargo fmt --all
 cargo clippy --workspace
 AGENT_OF_EMPIRES_DEBUG=1 cargo run
