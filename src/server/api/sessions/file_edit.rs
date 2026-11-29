@@ -77,7 +77,10 @@ fn project_file(roots: &[PathBuf], path: &FsPath) -> Result<Confined, FileError>
     file_provenance::confine_path(&roots, Default::default, path)
 }
 
+#[cfg(not(test))]
 const INSPECT_TTL: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const INSPECT_TTL: Duration = Duration::from_secs(3600);
 // Polls only: a save always inspects the container fresh.
 static INSPECTS: LazyLock<
     parking_lot::Mutex<HashMap<String, (Instant, Option<InspectedContainer>)>>,
@@ -836,6 +839,14 @@ mod tests {
         let poll =
             read_file_snapshot(&roots, &confined, Some(&instance), false, true, true).unwrap();
         assert!(poll.edit_disabled_reason.is_none(), "cached within the TTL");
+        INSPECTS.lock().get_mut(&instance.id).unwrap().0 =
+            Instant::now().checked_sub(INSPECT_TTL * 2).unwrap();
+        let poll =
+            read_file_snapshot(&roots, &confined, Some(&instance), false, true, true).unwrap();
+        assert!(
+            poll.edit_disabled_reason.is_some(),
+            "expired entries re-inspect"
+        );
         assert_eq!(fs::read_to_string(roots[0].join("a.txt")).unwrap(), "saved");
     }
 
