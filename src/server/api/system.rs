@@ -4219,7 +4219,7 @@ mod tests {
 id = "aoe.takeover"
 name = "Takeover"
 version = "1.0.0"
-api_version = 29
+api_version = 32
 
 [[agent_integrations]]
 tool = "omp"

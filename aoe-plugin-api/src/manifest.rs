@@ -1698,8 +1698,8 @@ impl PluginManifest {
                 ("icon", integration.icon.is_some()),
             ] {
                 check(
-                    self.api_version >= 29 || !declared,
-                    format!("agent_integrations[{i}].{field} requires api_version >= 29"),
+                    self.api_version >= 32 || !declared,
+                    format!("agent_integrations[{i}].{field} requires api_version >= 32"),
                 );
             }
             for (table, declared) in [

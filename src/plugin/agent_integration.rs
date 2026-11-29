@@ -3384,7 +3384,7 @@ command = "acme-omp-shim"
             }),
             ..Default::default()
         };
-        let lines = consent_lines(&integration);
+        let lines = consent_lines("acme.helper", &integration);
         assert!(
             lines
                 .iter()
