@@ -427,7 +427,8 @@ impl EmbeddedView {
     #[cfg(test)]
     pub(crate) fn for_test(session_id: &str) -> Self {
         let endpoint = crate::daemon::DaemonEndpoint::new(
-            "http://127.0.0.1:8080".into(),
+            // Port 1 is never served, so a submit refuses offline instead of hitting a real daemon.
+            "http://127.0.0.1:1".into(),
             None,
             crate::daemon::Source::Env,
         );
