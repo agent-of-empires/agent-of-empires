@@ -455,10 +455,15 @@ pub fn reconcile_cityhall_servers(wanted: &[ProjectMcpServer]) -> Result<()> {
             };
             match servers.get_mut(&name) {
                 Some(Value::Object(existing)) => {
+                    let mut merged = existing.clone();
                     for key in TRANSPORT_KEYS {
-                        existing.remove(key);
+                        merged.remove(key);
                     }
-                    existing.extend(fresh);
+                    merged.extend(fresh);
+                    // Key order is not content: an unchanged entry must not rewrite the file.
+                    if merged != *existing {
+                        *existing = merged;
+                    }
                 }
                 _ => {
                     servers.insert(name, Value::Object(fresh));
