@@ -27,6 +27,8 @@ const FILE_LIMIT = 300;
 // including new ones, runs macOS.
 const CLIENT_PORTABLE = ['wire', 'error', 'values', 'time', 'suggestions', 'scope', 'runtime']
   .map(m => `aoe-daemon-client/src/${m}.rs`);
+// A changed line like these means a portable module is no longer portable.
+const NOT_PORTABLE = /\bcfg(?:_attr)?\s*!?\s*\((?!\s*test\s*\))|\bstd::os\b|\blibc\b/;
 const CFG = /target_os\s*=\s*"macos"/;
 const MACOS_CHECK = 'Cargo Test (macos)';
 
@@ -44,7 +46,8 @@ function sensitiveFile(files, queue) {
     // Only Rust and TOML hold the cfg; binaries have no patch.
     (!f.patch && /\.(rs|toml)$/.test(f.filename)) ||
     f.patch?.split('\n').some(line =>
-      /^[+-](?![+-]{2} )/.test(line) && CFG.test(line)));
+      /^[+-](?![+-]{2} )/.test(line) &&
+      (CFG.test(line) || (CLIENT_PORTABLE.includes(f.filename) && NOT_PORTABLE.test(line)))));
 }
 
 // Whether the entry sits directly on its target branch. Each entry's base_sha

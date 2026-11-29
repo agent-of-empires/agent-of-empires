@@ -58,6 +58,11 @@ test('path and cfg rules', async () => {
     ['new daemon client module', [{ filename: 'aoe-daemon-client/src/new.rs', patch: '+x' }], 'true'],
     ['daemon client manifest and build script', [{ filename: 'aoe-daemon-client/Cargo.toml', patch: '+x' }, { filename: 'aoe-daemon-client/build.rs', patch: '+x' }], 'true'],
     ['cfg(unix) outside the client crate', [{ filename: 'src/a.rs', patch: '@@\n+#[cfg(unix)]' }], 'false'],
+    ['cfg(unix) added to a portable module', [{ filename: 'aoe-daemon-client/src/wire.rs', patch: '@@\n+#[cfg(unix)]' }], 'true'],
+    ['std::os import added to a portable module', [{ filename: 'aoe-daemon-client/src/wire.rs', patch: '@@\n+use std::os::linux::fs::MetadataExt;' }], 'true'],
+    ['multiline cfg added to a portable module', [{ filename: 'aoe-daemon-client/src/wire.rs', patch: '@@\n+#[cfg(\n+    unix\n+)]' }], 'true'],
+    ['spaced cfg added to a portable module', [{ filename: 'aoe-daemon-client/src/wire.rs', patch: '@@\n+#[cfg (unix)]' }], 'true'],
+    ['cfg(test) added to a portable module', [{ filename: 'aoe-daemon-client/src/wire.rs', patch: '@@\n+#[cfg(test)]' }], 'false'],
     ['PR lockfile bump', [{ filename: 'Cargo.lock', patch: '+x' }], 'false'],
   ];
   for (const [name, files, run] of cases) {
