@@ -176,7 +176,7 @@ pub struct AppState {
     /// lifetime. Never the token or passphrase itself, only the mode.
     pub auth_mode: &'static str,
     /// Coarse exposure mode resolved once at launch from the active transport
-    /// (`"tunnel"` / `"tailscale"` / `"local"`), fed to the telemetry snapshot.
+    /// (`"tunnel"` / `"tailscale"` / `"tailnet"` / `"local"`), fed to the telemetry snapshot.
     /// Never a tunnel name, hostname, or `.ts.net` URL, only the mode.
     pub serve_mode: &'static str,
     /// DNS-rebinding gate: accepted `Host` values, port-stripped,

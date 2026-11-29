@@ -18,6 +18,7 @@ The dashboard ships in release binaries. Source builds need the `web` Cargo feat
 ```bash
 aoe serve                       # Localhost only (default)
 aoe serve --remote              # Remote over HTTPS (Tailscale Funnel, else Cloudflare quick tunnel)
+aoe serve --tailnet             # HTTPS at https://<machine>.<tailnet>.ts.net, reachable only inside your tailnet
 aoe serve --host 0.0.0.0        # LAN/VPN bind; plain-HTTP peers get 426 unless --dangerously-allow-plaintext-remote
 aoe serve --daemon              # Run in the background (--stop to stop it)
 aoe daemon start                # Same; also stop, status, restart
@@ -96,7 +97,7 @@ A degraded runtime can still provide its last complete canonical list read-only.
 
 ### Retrieving the live URL
 
-In `--remote` mode the token rotates every four hours. Use `aoe url` for the live URL (`--all` for labeled URLs, `--token-only` for scripted login); it exits non-zero if no Daemon runs. Remote mode also prints a phone-pairing QR code.
+In `--remote` and `--tailnet` modes the token rotates every four hours. Use `aoe url` for the live URL (`--all` for labeled URLs, `--token-only` for scripted login); it exits non-zero if no Daemon runs. Remote mode also prints a phone-pairing QR code.
 
 ## Remote access
 
@@ -126,6 +127,7 @@ In `--remote` mode the token rotates every four hours. Use `aoe url` for the liv
 | `--allowed-host` | | Extra `Host` the [DNS-rebinding gate](#dns-rebinding) accepts (repeatable) |
 | `--allowed-origin` | | Extra browser `Origin` to accept (repeatable, full `scheme://host[:port]`); only needed for a proxy on a nonstandard port |
 | `--remote` | off | Expose over an HTTPS tunnel |
+| `--tailnet` | off | Serve HTTPS at `https://<machine>.<tailnet>.ts.net` with `tailscale serve`, reachable only from inside your tailnet; see [Tailnet-only HTTPS](#tailnet-only-https). Conflicts with `--remote` and `--behind-proxy` |
 | `--tunnel-name` / `--tunnel-url` | | Use a named Cloudflare tunnel and its hostname (with `--remote`) |
 | `--no-tailscale` | off | Skip Tailscale auto-detection and use Cloudflare |
 | `--read-only` | off | View terminals but send no keystrokes |
@@ -164,6 +166,12 @@ Export with `aoe cityhall export --out cityhall.toml` or **Settings > CityHall**
 `AOE_CITYHALL_BUNDLE_URL` fetches a bundle before config loading; `AOE_CITYHALL_BUNDLE_TOKEN` supplies its bearer token. Without a cached bundle, fetch failure aborts startup. After a successful application, later fetch failure warns and uses the cache. Malformed bundles or unknown settings remain fatal.
 
 The serving host can compose a per-user `[git]` identity and credential for clone, pull and push. Export never writes that section.
+
+### Tailnet-only HTTPS
+
+`aoe serve --tailnet` runs `tailscale serve --bg --https=443 http://127.0.0.1:<port>`. It is not Funnel, so only devices in your tailnet reach the URL. The daemon binds loopback, treats the connection as TLS-terminated, and allows the `.ts.net` host automatically. `--auth=passphrase` and `--auth=none` are allowed as with `--behind-proxy`. HTTPS certificates must be enabled for the tailnet.
+
+AoE refuses to start when port 443 has any Serve or Funnel config, or `tailscale serve status` can't be read. After a crash that left AoE's route behind, clear it with `tailscale serve --https=443 off`. On stop, AoE removes the route only while port 443 still holds just its own `/` proxy and no Funnel.
 
 ### Behind a reverse proxy
 
@@ -240,7 +248,7 @@ native clients on the owner-verified Unix API retain the local-owner exemption.
 - **Plugin icons**: with a passphrase configured, `/plugin-icons/{id}` needs a live login session but not its device binding, because an `<img>` load cannot send that header. Callers without a session get `401`. With token auth alone, the token is required as on any route.
 - **Plaintext refusal**: plain HTTP from a non-loopback peer gets `426` before authentication, so tokens and passphrases never cross a network in the clear. A TLS proxy or tunnel in front of a loopback bind is unaffected. A direct bind to a LAN or tailnet IP needs `--dangerously-allow-plaintext-remote` (per bind, logged at every start). Native clients likewise refuse to send a token or passphrase to a plaintext non-loopback endpoint.
 - **Rate limiting**: 5 failed logins from an IP trigger a 15-minute lockout.
-- **Token rotation**: in `--remote` mode the token rotates every 4 hours with a 5-minute grace period for active sessions.
+- **Token rotation**: in `--remote` and `--tailnet` modes the token rotates every 4 hours with a 5-minute grace period for active sessions.
 - **Device tracking**: connected devices (the signed-in login sessions, with browser, origin IP, and last seen) are visible in Settings > Devices (in the Dashboard group), where you can revoke one device or sign every device out.
 - **Session persistence**: login sessions are persisted to an owner-only `login_sessions.toml` in the app dir, so signed-in devices survive an `aoe serve` restart instead of being re-prompted for the passphrase. A passphrase change drops every persisted session; set `auth.persist_sessions = false` to force re-authentication on every restart.
 - **Passkeys**: with a passphrase configured, enrol one under Settings > Devices. Sign-in needs HTTPS or `localhost` and an allowlisted origin; a passkey works only on its enrolled origin. Public keys live in owner-only `passkeys.json`. Changing the passphrase removes all passkeys and login sessions. Adding or removing a passkey requires step-up passphrase confirmation; passkey sign-in does not satisfy step-up.
@@ -282,6 +290,7 @@ Both flags are repeatable and replayed across `aoe serve --restart`.
 - **Localhost** (`aoe serve`): same security as the TUI.
 - **Remote via tunnel** (`aoe serve --remote`): encrypted via HTTPS. Recommended for phone access.
 - **Over Tailscale/WireGuard** (`aoe serve --host 0.0.0.0 --dangerously-allow-plaintext-remote`): the VPN encrypts traffic, but aoe cannot verify that, so the opt-out is required; reach it at `http://<tailnet-or-lan-ip>:8080`.
+- **Tailnet only** (`aoe serve --tailnet`): HTTPS from `tailscale serve`, reachable only inside your tailnet.
 - **Behind a reverse proxy** (`--auth=passphrase --behind-proxy`): TLS terminated upstream; passphrase is the only human gate.
 - **Read-only** (`aoe serve --remote --read-only`): monitor without input.
 

@@ -3031,6 +3031,7 @@ mod tests {
                 tunnel_url: None,
                 no_tailscale: true,
                 funnel_port: 443,
+                tailnet: false,
                 is_daemon: true,
                 passphrase: None,
                 behind_proxy: false,

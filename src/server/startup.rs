@@ -306,6 +306,8 @@ pub(crate) struct ServerConfig<'a> {
     pub no_tailscale: bool,
     /// The public HTTPS port a Tailscale Funnel listens on.
     pub funnel_port: u16,
+    /// Serve through a private `tailscale serve` route instead of a public tunnel.
+    pub tailnet: bool,
     pub is_daemon: bool,
     pub passphrase: Option<&'a str>,
     /// True when the server sits behind an external reverse proxy
@@ -507,6 +509,7 @@ pub(crate) async fn start_server(
         tunnel_url,
         no_tailscale,
         funnel_port,
+        tailnet,
         is_daemon,
         passphrase,
         behind_proxy,
@@ -590,7 +593,7 @@ pub(crate) async fn start_server(
     }
 
     let token_lifetime = test_token_lifetime_override().unwrap_or_else(|| {
-        if remote {
+        if remote || tailnet {
             Duration::from_secs(4 * 60 * 60) // 4 hours
         } else {
             Duration::from_secs(24 * 60 * 60) // 24 hours (existing behavior)
@@ -812,9 +815,13 @@ pub(crate) async fn start_server(
     }
 
     let mut remote_serve_url: Option<Arc<RemoteServeUrl>> = None;
-    let tunnel_handle = if remote {
+    let tunnel_handle = if remote || tailnet {
         // Choosing and starting the tunnel is the part that can hang, so it shares one deadline.
         let handle = until_terminated(&terminated, within_tunnel_deadline(tunnel_deadline, async {
+            if tailnet {
+                info!("Serving privately inside the tailnet with `tailscale serve`");
+                return tunnel::TunnelHandle::spawn_tailnet(local_port).await;
+            }
             let tailscale_ok = if tunnel::skips_tailscale(no_tailscale, tunnel_name, tunnel_url) {
                 tracing::debug!(target: "http.middleware", "tunnel: --no-tailscale or a named tunnel, skipping Tailscale auto-detection");
                 false
@@ -866,6 +873,7 @@ pub(crate) async fn start_server(
                 "Remote access via {} (URL is {}).",
                 match handle.mode_label() {
                     "tailscale" => "Tailscale Funnel",
+                    "tailnet" => "Tailscale Serve (tailnet only)",
                     "tunnel" => "Cloudflare tunnel",
                     other => other,
                 },
@@ -1101,7 +1109,7 @@ pub(crate) async fn start_server(
         mcp_session_secret,
         passkey_manager,
         rate_limiter: Arc::clone(&rate_limiter),
-        behind_tunnel: remote || behind_proxy,
+        behind_tunnel: remote || tailnet || behind_proxy,
         trust_cf_header: tunnel_handle
             .as_ref()
             .is_some_and(tunnel::TunnelHandle::sets_cf_connecting_ip),
@@ -1429,7 +1437,7 @@ pub(crate) async fn start_server(
     rate_limiter.spawn_cleanup_task(state.shutdown.clone());
     login_manager.spawn_cleanup_task(state.shutdown.clone());
 
-    if remote {
+    if remote || tailnet {
         if let Some(serve_url) = remote_serve_url.clone() {
             state.runtime.work.spawn(
                 "server.funnel_reach",
