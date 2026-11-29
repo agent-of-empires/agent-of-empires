@@ -207,12 +207,31 @@ fn run_update(fixture: &FixtureServer, args: &[&str]) -> std::process::Output {
         .expect("running aoe update")
 }
 
-/// A stable build's `--check` hints at a newer nightly on stderr and leaves stdout alone.
+/// Copies the test binary to `$HOME/.local/bin/aoe` under a fresh HOME, where install
+/// detection sees an install-script tarball install.
+fn tarball_install() -> (tempfile::TempDir, std::path::PathBuf) {
+    let home = tempfile::TempDir::new().unwrap();
+    let bin_dir = home.path().join(".local").join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let installed = bin_dir.join("aoe");
+    std::fs::copy(aoe_binary(), &installed).unwrap();
+    (home, installed)
+}
+
+/// A stable tarball install's `--check` hints at a newer nightly on stderr and leaves stdout
+/// alone; other install methods get no hint, since `--channel` would refuse them.
 #[test]
 #[serial_test::parallel]
 fn update_check_hints_newer_nightly_on_stderr_only() {
     let fixture = stable_and_nightly_fixture();
-    let output = run_update(&fixture, &["--check"]);
+    let (home, installed) = tarball_install();
+    let output = Command::new(&installed)
+        .args(["update", "--check"])
+        .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path())
+        .env("AOE_UPDATE_API_BASE", &fixture.base_url)
+        .output()
+        .expect("running aoe update");
 
     assert!(output.status.success());
     let stdout = String::from_utf8(output.stdout).unwrap();
@@ -228,6 +247,11 @@ fn update_check_hints_newer_nightly_on_stderr_only() {
         1,
         "the nightly hint must reuse the update check's release list"
     );
+
+    let other = run_update(&fixture, &["--check"]);
+    assert!(other.status.success());
+    let stderr = String::from_utf8(other.stderr).unwrap();
+    assert!(!stderr.contains("nightly"), "stderr was: {stderr}");
 }
 
 /// `--channel` and `--version` resolve the target from the release list.
@@ -403,16 +427,20 @@ fn update_explicit_target_refuses_non_tarball_install_without_network() {
 
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stderr.contains("tarball"), "stderr was: {stderr}");
+    assert!(
+        stderr.contains("tarball") && stderr.contains("curl -fsSL"),
+        "stderr was: {stderr}"
+    );
 }
 
-/// With update checks off, `aoe update --check` makes no nightly lookup and prints no hint.
+/// With update checks off, `aoe update --check` makes no nightly lookup and prints no hint,
+/// even on a tarball install.
 #[test]
 #[serial_test::parallel]
 fn update_check_hint_respects_disabled_update_checks() {
     let fixture = stable_and_nightly_fixture();
-    let tmp = tempfile::TempDir::new().unwrap();
-    let config_dir = tmp
+    let (home, installed) = tarball_install();
+    let config_dir = home
         .path()
         .join(".config")
         .join(agent_of_empires::session::APP_DIR_NAME_XDG);
@@ -422,10 +450,10 @@ fn update_check_hint_respects_disabled_update_checks() {
         "[updates]\nupdate_check_mode = \"off\"\n",
     )
     .unwrap();
-    let output = Command::new(aoe_binary())
+    let output = Command::new(&installed)
         .args(["update", "--check"])
-        .env("HOME", tmp.path())
-        .env("XDG_CONFIG_HOME", tmp.path().join(".config"))
+        .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path().join(".config"))
         .env("AOE_UPDATE_API_BASE", &fixture.base_url)
         .output()
         .expect("running aoe update");
@@ -433,6 +461,7 @@ fn update_check_hint_respects_disabled_update_checks() {
     assert!(output.status.success());
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(!stderr.contains("nightly"), "stderr was: {stderr}");
+    assert_eq!(fixture.list_hits.load(Ordering::SeqCst), 0);
 }
 
 /// Serves `bytes` at `route` on a fixture thread; returns the base URL.
@@ -493,11 +522,7 @@ fn update_channel_nightly_replaces_a_tarball_install() {
         std::fs::read(&tarball).unwrap(),
     );
 
-    let home = tempfile::TempDir::new().unwrap();
-    let bin_dir = home.path().join(".local").join("bin");
-    std::fs::create_dir_all(&bin_dir).unwrap();
-    let installed = bin_dir.join("aoe");
-    std::fs::copy(aoe_binary(), &installed).unwrap();
+    let (home, installed) = tarball_install();
 
     let fixture = stable_and_nightly_fixture();
     let output = Command::new(&installed)

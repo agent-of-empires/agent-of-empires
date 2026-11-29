@@ -79,7 +79,9 @@ pub async fn run(args: UpdateArgs) -> Result<()> {
             let (info, nightly) = check_for_update_with_nightly(current_version)
                 .await
                 .context("checking for updates")?;
-            if let Some(nightly) = nightly {
+            // Only a tarball install can act on the hint: `--channel` refuses the rest.
+            let tarball = matches!(detect_install_method(), Ok(InstallMethod::Tarball { .. }));
+            if let Some(nightly) = nightly.filter(|_| tarball) {
                 eprintln!(
                     "A newer nightly is available (v{nightly}, less tested than a stable \
                      release): aoe update --channel nightly"
