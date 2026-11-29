@@ -118,7 +118,7 @@ alone does not reopen completed or elicited tools. After broadcast lag, both
 projections rebuild from retained history before processing queued frames.
 
 A non-zero `since` outside the retained window makes the daemon send one `cursor_outside_retained_history` frame (`since`, `lowest_seq`, `highest_seq`) before `reduced_state`; the snapshot is rebuilt from retained rows.
-The client then drops its cursor, reloads the tail once and adopts the daemon's `highest_seq`.
+The web client ignores that frame's `highest_seq`: it drops its cursor, reloads the tail once and resumes from the head the tail reload returns.
 
 Trash inspection orders unfinished snapshots by their first content event rather
 than tool start order. Replacement snapshots keep that order. Turn endings move
