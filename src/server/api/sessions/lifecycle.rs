@@ -1523,6 +1523,9 @@ pub(super) enum LifecycleTargetError {
     /// A requested account swap that would not keep the conversation.
     #[error("{0}")]
     AccountSwapRefused(String),
+    /// A sandboxed restart onto an agent that only runs on the host.
+    #[error("{0}")]
+    HostOnlyRefused(String),
     /// An archived or trashed session refuses to launch or resume (#4116).
     #[error(transparent)]
     Blocked(#[from] crate::session::StartBlocked),
@@ -1553,6 +1556,12 @@ pub(crate) fn lifecycle_rejection(
         Some(LifecycleTargetError::AccountSwapRefused(message)) => {
             return Some(crate::server::api::api_error_with_code_header(
                 crate::daemon::ApiErrorCode::AccountSwapUnavailable,
+                message.clone(),
+            ))
+        }
+        Some(LifecycleTargetError::HostOnlyRefused(message)) => {
+            return Some(crate::server::api::api_error_with_code_header(
+                crate::daemon::ApiErrorCode::HostOnlyAgentInSandbox,
                 message.clone(),
             ))
         }
@@ -3553,6 +3562,7 @@ async fn prepare_agent_session_inner(
         .then_some(instance.lifecycle_generation)
         .or(expected_generation);
     let worker_restart = restart.clone();
+    let explicit_restart = matches!(restart_origin, RestartOrigin::Explicit);
     let worker_state = state.clone();
     let worker_claim = failover_claim.clone();
     let result = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
@@ -3659,6 +3669,12 @@ async fn prepare_agent_session_inner(
             let mut probe = outgoing.clone();
             if let Some(target) = target {
                 probe.source_profile = target.into();
+            }
+            // The early check ran on an unlocked row and a profile that may have changed since.
+            if explicit_restart {
+                if let Some(message) = host_only_sandbox_refusal(&probe, body) {
+                    return Err(LifecycleTargetError::HostOnlyRefused(message).into());
+                }
             }
             admit_restart(&mut probe, body, account_swap)?;
             if probe.is_sandboxed() && !instance.is_structured() {
