@@ -498,11 +498,30 @@ impl AcpClient {
         mpsc::Sender<Event>,
         Arc<std::sync::Mutex<Vec<&'static str>>>,
     ) {
+        Self::fake_for_test_cmd_recording_with_prompts(session_id, Arc::default())
+    }
+
+    /// [`Self::fake_for_test_cmd_recording`] that also appends each prompt's text to `prompts`.
+    #[cfg(test)]
+    pub fn fake_for_test_cmd_recording_with_prompts(
+        session_id: AcpSessionId,
+        prompts: Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> (
+        Self,
+        mpsc::Sender<Event>,
+        Arc<std::sync::Mutex<Vec<&'static str>>>,
+    ) {
         let cmds = Arc::new(std::sync::Mutex::new(Vec::new()));
         let record = cmds.clone();
         let (client, event_tx) = Self::fake_with_consumer(session_id, move |cmd| {
             let name = match cmd {
-                ClientCmd::Prompt(_) => "prompt",
+                ClientCmd::Prompt(input) => {
+                    prompts
+                        .lock()
+                        .expect("prompt record mutex")
+                        .push(input.text());
+                    "prompt"
+                }
                 ClientCmd::Cancel => "cancel",
                 ClientCmd::CancelChild { .. } => "cancel_child",
                 ClientCmd::ForceStop => "force_stop",

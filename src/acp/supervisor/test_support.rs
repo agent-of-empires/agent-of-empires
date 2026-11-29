@@ -211,6 +211,21 @@ impl<S: BroadcastSink> Supervisor<S> {
         cmds
     }
 
+    /// A fake worker that records the text of every prompt it receives.
+    pub(crate) async fn test_insert_worker_prompt_recording(
+        &self,
+        session_id: &str,
+    ) -> Arc<std::sync::Mutex<Vec<String>>> {
+        let prompts = Arc::default();
+        let (client, _tx, _cmds) = AcpClient::fake_for_test_cmd_recording_with_prompts(
+            AcpSessionId(format!("acp-{session_id}")),
+            Arc::clone(&prompts),
+        );
+        self.test_install_handle(session_id, client, WorkerKind::Stdio, None)
+            .await;
+        prompts
+    }
+
     /// The event a fresh worker publishes once attached; it clears a startup error.
     pub(crate) fn test_publish_worker_attached(&self, session_id: &str) {
         self.publish_next(

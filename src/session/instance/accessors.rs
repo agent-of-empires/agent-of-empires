@@ -23,6 +23,7 @@ impl Instance {
             terminal_scopes: Some(Vec::new()),
             last_auto_title: None,
             first_launch_names_agent: false,
+            default_instructions_sent: false,
             sort_index: None,
             smart_rename_attempted: false,
             project_path: project_path.to_string(),

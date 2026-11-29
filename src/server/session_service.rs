@@ -96,6 +96,8 @@ struct MirroredFields {
     queued_prompts: Vec<crate::daemon::QueuedPromptEntry>,
     queued_prompt_next_seq: u64,
     idle_dormant_since: Option<crate::time::Timestamp>,
+    /// Mirrored as `disk || memory`: the flag only ever turns on.
+    default_instructions_sent: bool,
     /// Mirrored as `disk = max(disk, memory)`, not copied, because the field is
     /// documented monotone non-decreasing and disk can legitimately lead memory
     /// when a peer process touched the row.
@@ -1514,8 +1516,19 @@ impl SessionService {
     }
 
     /// `text` with the configured default instructions prepended when it is the
-    /// session's first user prompt (`seq`); `text` unchanged otherwise.
-    async fn with_default_instructions(&self, id: &str, text: &str, seq: Option<u64>) -> String {
+    /// session's first eligible prompt; `text` unchanged otherwise.
+    ///
+    /// The first eligible prompt consumes `default_instructions_sent` whether or
+    /// not instructions are set, so a later setting never reaches a running
+    /// session, and only the claim's winner prepends. A session whose history
+    /// predates the flag consumes it without prepending, because `seq` is not
+    /// its first retained prompt.
+    async fn with_default_instructions(
+        self: &Arc<Self>,
+        id: &str,
+        text: &str,
+        seq: Option<u64>,
+    ) -> String {
         let Some(seq) = seq else {
             tracing::warn!(target: "server.session_service", session = %id, "default instructions skipped: prompt not persisted");
             return text.to_string();
@@ -1525,6 +1538,9 @@ impl SessionService {
             let Some(inst) = instances.iter().find(|i| i.id == id) else {
                 return text.to_string();
             };
+            if inst.default_instructions_sent {
+                return text.to_string();
+            }
             (
                 inst.source_profile.clone(),
                 std::path::PathBuf::from(&inst.project_path),
@@ -1532,16 +1548,25 @@ impl SessionService {
         };
         let store = Arc::clone(&self.acp_event_store);
         let sid = id.to_string();
-        let joined = tokio::task::spawn_blocking(move || {
-            if store.first_user_prompt_seq(&sid) != Some(seq) {
-                return None;
-            }
+        let is_first =
+            tokio::task::spawn_blocking(move || store.first_user_prompt_seq(&sid) == Some(seq))
+                .await;
+        let claimed = self
+            .mutate_instance_persisted(id, |inst| {
+                !std::mem::replace(&mut inst.default_instructions_sent, true)
+            })
+            .await
+            .unwrap_or(false);
+        if !claimed || !matches!(is_first, Ok(true)) {
+            return text.to_string();
+        }
+        let loaded = tokio::task::spawn_blocking(move || {
             crate::session::resolve_config_with_repo_or_warn(&profile, &project_path)
                 .session
                 .default_instructions
         })
         .await;
-        match joined {
+        match loaded {
             Ok(instructions) => prepend_instructions(instructions.as_deref(), true, text),
             Err(e) => {
                 tracing::warn!(target: "server.session_service", session = %id, error = %e, "default instructions skipped: config load failed");
@@ -2144,6 +2169,7 @@ impl SessionService {
                     queued_prompts: inst.queued_prompts.clone(),
                     queued_prompt_next_seq: inst.queued_prompt_next_seq,
                     idle_dormant_since: inst.idle_dormant_since,
+                    default_instructions_sent: inst.default_instructions_sent,
                     last_accessed_at: inst.last_accessed_at,
                 },
                 transaction,
@@ -2178,6 +2204,7 @@ impl SessionService {
                             inst.queued_prompts = mirrored.queued_prompts;
                             inst.queued_prompt_next_seq = mirrored.queued_prompt_next_seq;
                             inst.idle_dormant_since = mirrored.idle_dormant_since;
+                            inst.default_instructions_sent |= mirrored.default_instructions_sent;
                             // Monotone max, never `touch_last_accessed()`.
                             inst.last_accessed_at =
                                 inst.last_accessed_at.max(mirrored.last_accessed_at);
@@ -3893,6 +3920,93 @@ mod tests {
                 "{instructions:?} first={is_first}"
             );
         }
+    }
+
+    /// The first-prompt decision survives event retention: once the first
+    /// `UserPromptSent` is pruned, a later prompt is not treated as the first.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn default_instructions_apply_once_across_event_retention() {
+        let home = crate::session::test_support::isolate_app_dir();
+        let config = crate::session::get_app_dir().unwrap().join("config.toml");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(&config, "[session]\ndefault_instructions = \"Be terse.\"\n").unwrap();
+        let id = "retained";
+        let row = structured_idle_row(id, "claude");
+        let storage = crate::session::Storage::new_unwatched("default").unwrap();
+        storage
+            .update(|instances, _| {
+                instances.push(row.clone());
+                Ok(())
+            })
+            .unwrap();
+        let store = Arc::new(crate::acp::event_store::EventStore::temporary_for_test(3).unwrap());
+        let service = crate::server::test_support::build_test_app_state_impl_with_event_store(
+            vec![row],
+            Vec::new(),
+            Vec::new(),
+            None,
+            Some(Arc::clone(&store)),
+            |_| {},
+            |supervisor| supervisor,
+        )
+        .session_service
+        .clone();
+        let prompts = service
+            .acp_supervisor
+            .test_insert_worker_prompt_recording(id)
+            .await;
+        let _live = save_agent_record(id, "claude", true);
+        let send = |text: &'static str| {
+            let service = Arc::clone(&service);
+            async move {
+                service
+                    .send_classified_turn(
+                        &SessionCaller::User,
+                        id,
+                        SendTurnRequest {
+                            resume_authority:
+                                crate::process::worker_registry::ResumeAuthority::Automatic,
+                            text,
+                            attachments: &[],
+                            woke_idle_dormant: false,
+                            prompt_ids: Vec::new(),
+                            synthesized: false,
+                            no_revive: false,
+                            origin: crate::daemon::PromptOrigin::Unknown,
+                        },
+                        None,
+                    )
+                    .await
+                    .ok()
+                    .expect("the turn is delivered")
+                    .expect("the prompt is persisted")
+            }
+        };
+
+        let first_seq = send("one").await;
+        assert_eq!(store.first_user_prompt("retained").as_deref(), Some("one"));
+
+        // Far above the supervisor's own seqs so the later prompt never collides.
+        for n in 1..=3 {
+            let chunk = crate::acp::state::Event::AgentMessageChunk {
+                text: "x".into(),
+                message_id: None,
+            };
+            store.record(id, first_seq + 1000 + n, &chunk).unwrap();
+        }
+        assert_eq!(store.first_user_prompt_seq(id), None);
+
+        send("two").await;
+        service.acp_supervisor.test_flush_worker_commands(id).await;
+        assert_eq!(*prompts.lock().unwrap(), ["Be terse.\n\none", "two"]);
+
+        let on_disk = storage.load().unwrap();
+        assert!(on_disk
+            .iter()
+            .any(|i| i.id == id && i.default_instructions_sent));
+        crate::process::worker_registry::delete(id).ok();
+        drop(home);
     }
 
     fn plugin_instance(plugin_id: &str, key: &str, payload_hash: &str) -> Instance {
