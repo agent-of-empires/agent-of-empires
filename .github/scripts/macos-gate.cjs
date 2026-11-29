@@ -18,24 +18,21 @@ const EXACT = [
   'src/session/instance/container.rs',
   'src/session/sandbox_store_reclaim.rs',
   'build.rs', 'rust-toolchain.toml',
-  // Unix socket transport, its clients and peer fixtures; the other client
-  // modules are portable data types.
-  'aoe-daemon-client/Cargo.toml', 'aoe-daemon-client/build.rs',
-  'aoe-daemon-client/src/endpoint.rs',
-  'aoe-daemon-client/src/lib.rs', 'aoe-daemon-client/src/tests.rs',
-  'aoe-daemon-client/src/transport.rs', 'aoe-daemon-client/src/transport_tests.rs',
 ];
 // A PR lockfile bump runs post-merge; the queue still checks it.
 const QUEUE_ONLY = ['Cargo.lock'];
 // The compare API lists at most 300 files.
 const FILE_LIMIT = 300;
+// Verified free of Unix-only code. Every other file of the client crate,
+// including new ones, runs macOS.
+const CLIENT_PORTABLE = ['wire', 'error', 'values', 'time', 'suggestions', 'scope', 'runtime']
+  .map(m => `aoe-daemon-client/src/${m}.rs`);
 const CFG = /target_os\s*=\s*"macos"/;
-// Unix-gated code in the otherwise portable client crate also builds on macOS.
-const CLIENT_UNIX_CFG = /\bcfg(?:_attr)?!?\(.*\bunix\b/;
 const MACOS_CHECK = 'Cargo Test (macos)';
 
 function sensitivePath(path, queue) {
   if (!path || LINUX_ONLY.includes(path)) return false;
+  if (path.startsWith('aoe-daemon-client/')) return !CLIENT_PORTABLE.includes(path);
   return EXACT.includes(path) || (queue && QUEUE_ONLY.includes(path)) ||
     PREFIXES.some(p => path.startsWith(p));
 }
@@ -47,9 +44,7 @@ function sensitiveFile(files, queue) {
     // Only Rust and TOML hold the cfg; binaries have no patch.
     (!f.patch && /\.(rs|toml)$/.test(f.filename)) ||
     f.patch?.split('\n').some(line =>
-      /^[+-](?![+-]{2} )/.test(line) &&
-      (CFG.test(line) ||
-        (f.filename.startsWith('aoe-daemon-client/') && CLIENT_UNIX_CFG.test(line)))));
+      /^[+-](?![+-]{2} )/.test(line) && CFG.test(line)));
 }
 
 // Whether the entry sits directly on its target branch. Each entry's base_sha
