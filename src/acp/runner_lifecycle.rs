@@ -354,7 +354,7 @@ impl Lease {
                 debt.done = false;
                 debt.terminal = StopTerminal::Publish;
             }
-            // An inline publish settles a Publish debt recorded before it.
+            // An inline publish settles a Publish debt; a Handoff debt never records it.
             Some(debt)
                 if terminal == StopTerminal::Published
                     && debt.terminal == StopTerminal::Publish

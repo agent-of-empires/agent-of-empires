@@ -843,9 +843,9 @@ impl<S: BroadcastSink> Supervisor<S> {
             terminal,
         } = policy;
         // A real stop owns the Stopped of prompts a restart is still carrying.
-        // The winner claims it on the debt before writing, so a stop arriving
-        // meanwhile publishes nothing; a failed write reopens the debt for the
-        // retry.
+        // The winner claims it on the debt (a Handoff debt keeps its own) before
+        // writing, so a stop arriving meanwhile publishes nothing; a failed
+        // write reopens the debt for the retry.
         let lease = lock_recover(&self.lifecycle).current_lease(session_id);
         let debt_publishes = lease
             .as_ref()
@@ -2022,6 +2022,37 @@ mod tests {
             })
             .collect();
         assert_eq!(stopped, ["user_stopped"]);
+    }
+
+    /// The winner's claim is reopened for the retry when its write fails.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_failed_inline_write_reopens_the_claim_for_the_retry() {
+        let _home = isolate_home();
+        let (inner, store, _rx, _store_tmp) = channel_sink();
+        let sink = Arc::new(CompletionAppendFailure {
+            inner,
+            fail_stopped: true,
+            failed: std::sync::atomic::AtomicBool::new(false),
+        });
+        let sup = Supervisor::new(sink.clone());
+        let id = "reopened-claim";
+        let (client, _client_tx) =
+            crate::acp::acp_client::AcpClient::fake_for_test(AcpSessionId(id.into()));
+        sup.test_install_handle(id, client, WorkerKind::Attached, None)
+            .await
+            .set_carried_prompts(crate::acp::acp_client::CarriedPrompts::for_test(&["a"]));
+        sup.shutdown(id).await.unwrap();
+        assert!(sink.failed.load(std::sync::atomic::Ordering::SeqCst));
+        sup.retry_pending_teardowns().await;
+        let stopped = store
+            .replay_from(id, 0)
+            .into_iter()
+            .filter(
+                |(_, event)| matches!(event, Event::Stopped { reason } if reason == "user_stopped"),
+            )
+            .count();
+        assert_eq!(stopped, 1);
     }
 
     #[tokio::test]
