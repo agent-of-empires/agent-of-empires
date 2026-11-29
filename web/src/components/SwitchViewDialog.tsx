@@ -167,7 +167,10 @@ function ToTerminalDialog({
       const fresh = await acpTerminalCheck(sessionId);
       setSwitching(false);
       if (fresh.ok) return setCheck({ status: "ready", data: fresh.data, plan: terminalSwitchPlan(fresh.data) });
-      return setError(fresh.message ?? "Couldn't check whether the conversation carries over.");
+      return setCheck({
+        status: "failed",
+        message: fresh.message ?? "Couldn't check whether the conversation carries over.",
+      });
     }
     setSwitching(false);
     setError(result.message ?? "Failed to switch to terminal");

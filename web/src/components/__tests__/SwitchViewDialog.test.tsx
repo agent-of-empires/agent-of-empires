@@ -219,7 +219,8 @@ describe("SwitchViewDialog to terminal", () => {
     fetchSpy.mockResolvedValueOnce(new Response("", { status: 409, headers: { "AoE-Error-Code": "plan_changed" } }));
     fetchSpy.mockResolvedValueOnce(new Response("Session is gone", { status: 409 }));
     fireEvent.click(confirm);
-    expect((await screen.findByRole("alert")).textContent).toBe("Session is gone");
+    expect((await screen.findByRole("alert")).textContent).toContain("Session is gone");
+    expect(confirm.disabled).toBe(true);
     expect(onSwitched).not.toHaveBeenCalled();
   });
 
