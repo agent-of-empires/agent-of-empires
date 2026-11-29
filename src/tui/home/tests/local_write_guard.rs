@@ -65,7 +65,7 @@ async fn native_group_rpc_admission_waits_for_real_commit_and_applied_snapshot()
 #[serial]
 async fn local_unapplied_readonly_and_lost_authority_never_write_rows_or_groups() {
     for mode in ["local", "unapplied", "readonly", "lost"] {
-        for action in ["group", "workdir", "attach", "trash"] {
+        for action in ["group", "workdir", "attach", "trash", "rename", "archive"] {
             if mode == "unapplied" && action != "group" {
                 continue;
             }
@@ -130,6 +130,18 @@ async fn local_unapplied_readonly_and_lost_authority_never_write_rows_or_groups(
                 ),
                 "trash" => {
                     view.trash_session_by_id(&row.id);
+                }
+                "rename" => {
+                    assert!(
+                        view.rename_selected("renamed", None, None, false).is_err(),
+                        "{mode}"
+                    );
+                    assert_ne!(view.get_instance(&row.id).unwrap().title, "renamed");
+                }
+                "archive" => {
+                    assert!(view.toggle_archive_at_cursor().is_err(), "{mode}");
+                    assert!(view.pending_archive_cursor.is_none(), "{mode}");
+                    assert!(!view.get_instance(&row.id).unwrap().is_archived());
                 }
                 _ => unreachable!(),
             }

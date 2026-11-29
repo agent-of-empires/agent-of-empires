@@ -272,7 +272,7 @@ pub(super) fn fixture_profiles() -> Vec<crate::daemon::ProfileSnapshot> {
         .collect()
 }
 
-pub(super) fn fixture_snapshot(
+pub(in crate::tui) fn fixture_snapshot(
     sessions: Vec<crate::daemon::SessionResponse>,
     default_profile: &str,
     epoch: &str,
@@ -802,7 +802,7 @@ fn env_running_then_idle() -> (TestEnv, usize, usize) {
 fn rendered_row_text(view: &HomeView, item: &Item) -> String {
     use crate::tui::styles::Theme;
     let theme = Theme::default();
-    view.render_item_line(item, false, false, &theme, 200, view.favorite_gutter())
+    view.render_item_line(item, false, false, &theme, 200, view.pin_gutter())
         .spans
         .iter()
         .map(|s| s.content.as_ref())
@@ -952,6 +952,7 @@ fn creation_data(project_dir: &std::path::Path, title: &str, group: &str) -> New
         fork_seed: None,
         structured: false,
         initial_prompt: None,
+        issue_text: None,
         suggestion: None,
     }
 }

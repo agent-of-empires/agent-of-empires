@@ -52,7 +52,7 @@ export async function pushModeFrame(
 /** The scroller's side insets inside the pane frame, the frame's inset ring width, and the cell maths. */
 export async function gridGeometry(page: Page) {
   return page.evaluate(() => {
-    const frame = document.querySelector<HTMLElement>("[data-pane-frame]")!;
+    const frame = document.querySelector<HTMLElement>("[data-term] > [data-pane-frame]")!;
     const grid = document.querySelector<HTMLElement>("[data-live-terminal] > div")!;
     const f = frame.getBoundingClientRect();
     const g = grid.getBoundingClientRect();

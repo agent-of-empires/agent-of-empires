@@ -251,7 +251,8 @@ fn acp_recovers_orphaned_runner_after_failed_first_handshake() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
             stderr.contains("not found on the daemon") || stderr.contains("worker_not_ready"),
-            "acp prompt failed with an unexpected error before recovery.\nstderr: {stderr}"
+            "acp prompt failed with an unexpected error before recovery.\nstderr: {stderr}\nsession log:\n{}",
+            String::from_utf8_lossy(&h.run_cli(&["acp", "logs", "--session", &session_id]).stdout)
         );
         Err(format!("worker never recovered.\nstderr: {stderr}"))
     });

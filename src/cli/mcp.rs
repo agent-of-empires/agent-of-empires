@@ -814,6 +814,7 @@ mod tests {
             funnel_port: None,
             allowed_host: Vec::new(),
             allowed_origin: Vec::new(),
+            birth: None,
             additional_fields: serde_json::Map::new(),
         }
     }

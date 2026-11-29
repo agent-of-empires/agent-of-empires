@@ -78,6 +78,10 @@ pub struct PluginManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hooks: Option<HooksSpec>,
 
+    /// Worker methods the host may call on the plugin's behalf (`api_version >= 30`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provider_calls: Vec<ProviderCall>,
+
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aoe_version: Option<String>,
 }
@@ -660,6 +664,9 @@ pub struct UiContribution {
     /// `page` only: the dashboard hands the page the `?link=` value of its URL.
     #[serde(default, skip_serializing_if = "is_false")]
     pub deep_link: bool,
+    /// `pane` only: the worker pushes a stub and renders the content on `ui.pane.render`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub lazy: bool,
 }
 
 /// An opaque page deep-link value: 1 to 128 URL-safe characters, so it never needs escaping.
@@ -668,6 +675,34 @@ pub fn deep_link_value_ok(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
+}
+
+pub const PROVIDER_CALL_DEFAULT_TIMEOUT_MS: u64 = 5_000;
+pub const PROVIDER_CALL_MAX_TIMEOUT_MS: u64 = 60_000;
+pub const PROVIDER_CALL_DEFAULT_MAX_BYTES: usize = 1024 * 1024;
+pub const PROVIDER_CALL_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// Prefix of the JSON-RPC method the host sends the worker for a provider call.
+pub const PROVIDER_CALL_METHOD_PREFIX: &str = "provider.";
+
+/// A worker method callable through the daemon as `provider.<name>` (`api_version >= 30`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderCall {
+    /// `[a-z0-9_.-]+`, unique within the manifest.
+    pub name: String,
+    #[serde(default = "default_provider_call_timeout_ms")]
+    pub timeout_ms: u64,
+    /// Bounds both the serialized request params and the serialized reply result.
+    #[serde(default = "default_provider_call_max_bytes")]
+    pub max_bytes: usize,
+}
+
+fn default_provider_call_timeout_ms() -> u64 {
+    PROVIDER_CALL_DEFAULT_TIMEOUT_MS
+}
+
+fn default_provider_call_max_bytes() -> usize {
+    PROVIDER_CALL_DEFAULT_MAX_BYTES
 }
 
 pub const MCP_REWRITE_DEFAULT_TIMEOUT_MS: u64 = 5_000;
@@ -1306,6 +1341,13 @@ impl PluginManifest {
         self.ui
             .iter()
             .any(|u| u.slot == UiSlot::Page && u.id == id && u.deep_link)
+    }
+
+    /// Whether pane `id` is lazy: the host asks the worker for its content when it is opened.
+    pub fn pane_lazy(&self, id: &str) -> bool {
+        self.ui
+            .iter()
+            .any(|u| u.slot == UiSlot::Pane && u.id == id && u.lazy)
     }
 
     pub fn validate(&self) -> Result<(), ManifestError> {
@@ -1951,6 +1993,55 @@ impl PluginManifest {
                 format!("hooks.mcp_rewrite.timeout_ms must be 1..={MCP_REWRITE_MAX_TIMEOUT_MS}"),
             );
         }
+        if !self.provider_calls.is_empty() {
+            check(
+                self.api_version >= 30,
+                "provider_calls requires api_version >= 30".into(),
+            );
+            check(
+                self.runtime.is_some(),
+                "provider_calls requires a runtime worker".into(),
+            );
+            check(
+                self.capabilities
+                    .iter()
+                    .any(|c| c.as_str() == "runtime.worker"),
+                "provider_calls requires the runtime.worker capability".into(),
+            );
+            let mut seen = std::collections::HashSet::new();
+            for call in &self.provider_calls {
+                let name = &call.name;
+                check(
+                    !name.is_empty()
+                        && name.bytes().all(|b| {
+                            b.is_ascii_lowercase() || b.is_ascii_digit() || b"_.-".contains(&b)
+                        }),
+                    format!("provider_calls name {name:?} must match [a-z0-9_.-]+"),
+                );
+                check(
+                    !matches!(name.as_str(), "." | ".."),
+                    format!("provider_calls name {name:?} is a dot segment and cannot be routed"),
+                );
+                check(
+                    !name.starts_with(PROVIDER_CALL_METHOD_PREFIX),
+                    format!("provider_calls name {name:?} must not start with \"provider.\""),
+                );
+                check(
+                    seen.insert(name.as_str()),
+                    format!("duplicate provider_calls name {name:?}"),
+                );
+                check(
+                    (1..=PROVIDER_CALL_MAX_TIMEOUT_MS).contains(&call.timeout_ms),
+                    format!("provider_calls {name:?} timeout_ms must be 1..={PROVIDER_CALL_MAX_TIMEOUT_MS}"),
+                );
+                check(
+                    (1..=PROVIDER_CALL_MAX_BYTES).contains(&call.max_bytes),
+                    format!(
+                        "provider_calls {name:?} max_bytes must be 1..={PROVIDER_CALL_MAX_BYTES}"
+                    ),
+                );
+            }
+        }
         if self
             .capabilities
             .iter()
@@ -1965,6 +2056,12 @@ impl PluginManifest {
                 "the mcp.serve capability requires a runtime worker".into(),
             );
         }
+        if self.api_version < 29 {
+            check(
+                self.ui.iter().all(|u| !u.lazy),
+                "lazy requires api_version >= 29".into(),
+            );
+        }
         for key in self.setting_defaults.keys() {
             check(
                 key.contains('.') && !key.starts_with('.') && !key.ends_with('.'),
@@ -1974,6 +2071,10 @@ impl PluginManifest {
         let mut page_ids = std::collections::HashSet::new();
         for (i, u) in self.ui.iter().enumerate() {
             check(!u.id.is_empty(), format!("ui[{i}].id must not be empty"));
+            check(
+                !u.lazy || u.slot == UiSlot::Pane,
+                format!("ui[{i}]: lazy is only valid on a pane slot"),
+            );
             if u.slot != UiSlot::Page {
                 check(
                     u.title.is_none() && u.icon.is_none() && u.entry.is_none() && !u.deep_link,
@@ -2086,6 +2187,117 @@ mod tests {
              [runtime]\nkind = \"command\"\ncommand = [\"bin/worker\"]\n\n\
              [hooks.mcp_rewrite]\n{hook_body}"
         )
+    }
+
+    fn provider_calls_toml(api_version: u32, caps: &str, calls: &str) -> String {
+        format!(
+            "id = \"acme.gate\"\nname = \"Gate\"\nversion = \"1.0.0\"\napi_version = {api_version}\n\
+             capabilities = [{caps}]\n\n\
+             [runtime]\nkind = \"command\"\ncommand = [\"bin/worker\"]\n\n{calls}"
+        )
+    }
+
+    #[test]
+    fn provider_calls_parse_with_defaults_and_explicit_values() {
+        let m = PluginManifest::from_toml_str(&provider_calls_toml(
+            30,
+            "\"runtime.worker\"",
+            "[[provider_calls]]\nname = \"status\"\n\n\
+             [[provider_calls]]\nname = \"x.y_z-1\"\ntimeout_ms = 60000\nmax_bytes = 10\n",
+        ))
+        .expect("v30 provider_calls parse");
+        assert_eq!(
+            m.provider_calls[0].timeout_ms,
+            PROVIDER_CALL_DEFAULT_TIMEOUT_MS
+        );
+        assert_eq!(
+            m.provider_calls[0].max_bytes,
+            PROVIDER_CALL_DEFAULT_MAX_BYTES
+        );
+        assert_eq!(m.provider_calls[1].timeout_ms, 60_000);
+        assert_eq!(m.provider_calls[1].max_bytes, 10);
+    }
+
+    #[test]
+    fn provider_calls_are_validated() {
+        let caps = "\"runtime.worker\"";
+        let call = |body: &str| format!("[[provider_calls]]\n{body}");
+        let no_runtime =
+            "id = \"acme.gate\"\nname = \"Gate\"\nversion = \"1.0.0\"\napi_version = 30\n\
+             capabilities = [\"runtime.worker\"]\n\n[[provider_calls]]\nname = \"a\"\n"
+                .to_string();
+        rejects(&[
+            (
+                "below v30",
+                provider_calls_toml(29, caps, &call("name = \"a\"\n")),
+                "api_version >= 30",
+            ),
+            (
+                "missing capability",
+                provider_calls_toml(30, "", &call("name = \"a\"\n")),
+                "runtime.worker capability",
+            ),
+            ("missing runtime", no_runtime, "runtime worker"),
+            (
+                "empty name",
+                provider_calls_toml(30, caps, &call("name = \"\"\n")),
+                "[a-z0-9_.-]+",
+            ),
+            (
+                "uppercase name",
+                provider_calls_toml(30, caps, &call("name = \"Foo\"\n")),
+                "[a-z0-9_.-]+",
+            ),
+            (
+                "dot segment",
+                provider_calls_toml(30, caps, &call("name = \".\"\n")),
+                "dot segment",
+            ),
+            (
+                "double dot segment",
+                provider_calls_toml(30, caps, &call("name = \"..\"\n")),
+                "dot segment",
+            ),
+            (
+                "reserved prefix",
+                provider_calls_toml(30, caps, &call("name = \"provider.x\"\n")),
+                "must not start with",
+            ),
+            (
+                "duplicate",
+                provider_calls_toml(
+                    30,
+                    caps,
+                    &format!("{}\n{}", call("name = \"a\"\n"), call("name = \"a\"\n")),
+                ),
+                "duplicate provider_calls",
+            ),
+            (
+                "zero timeout",
+                provider_calls_toml(30, caps, &call("name = \"a\"\ntimeout_ms = 0\n")),
+                "timeout_ms",
+            ),
+            (
+                "huge timeout",
+                provider_calls_toml(30, caps, &call("name = \"a\"\ntimeout_ms = 60001\n")),
+                "timeout_ms",
+            ),
+            (
+                "zero max_bytes",
+                provider_calls_toml(30, caps, &call("name = \"a\"\nmax_bytes = 0\n")),
+                "max_bytes",
+            ),
+            (
+                "huge max_bytes",
+                provider_calls_toml(30, caps, &call("name = \"a\"\nmax_bytes = 16777217\n")),
+                "max_bytes",
+            ),
+            (
+                "unknown key",
+                provider_calls_toml(30, caps, &call("name = \"a\"\nbogus = 1\n")),
+                "bogus",
+            ),
+        ]);
     }
 
     #[test]
@@ -2421,6 +2633,30 @@ mod tests {
         ] {
             assert!(!deep_link_value_ok(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn lazy_is_a_pane_only_opt_in() {
+        let pane = |api: u32, extra: &str| {
+            format!("{HEAD}{api}\n\n[[ui]]\nslot = \"pane\"\nid = \"p\"\n{extra}")
+        };
+        let m = PluginManifest::from_toml_str(&pane(29, "lazy = true\n")).expect("parses");
+        assert!(m.pane_lazy("p"));
+        let m = PluginManifest::from_toml_str(&pane(29, "")).expect("parses");
+        assert!(!m.pane_lazy("p"));
+        assert!(!m.pane_lazy("other"));
+        rejects(&[
+            (
+                "lazy before api_version 29",
+                pane(28, "lazy = true\n"),
+                "lazy requires api_version >= 29",
+            ),
+            (
+                "lazy on another slot",
+                format!("{HEAD}29\n\n[[ui]]\nslot = \"card\"\nid = \"c\"\nlazy = true\n"),
+                "lazy is only valid on a pane slot",
+            ),
+        ]);
     }
 
     #[test]
