@@ -93,6 +93,10 @@ export function useSidebarSelection({
     triage,
     readOnly,
     onSelect,
+    byKey,
+    orderedIds,
+    activeId,
+    activeSessionId,
     onBulkPin,
     onBulkArchive,
     onBulkSnooze,
@@ -139,28 +143,26 @@ export function useSidebarSelection({
   }, [selection.selectedIds.size]);
 
   // Selection uses row identity; navigation uses the clicked row's workspace and session.
-  const handleRowActivate = useCallback<RowActivate>(
-    (rowKey, e, sessionId) => {
-      const intent = readOnly ? "navigate" : classifyClick(e);
-      if (intent === "navigate") {
-        dispatch(readOnly ? { type: "clear" } : { type: "navigate", id: rowKey });
-        // Rows outside the group lists (the Trash panel) key themselves by workspace id.
-        const workspaceId = byKey.get(rowKey)?.workspace.id ?? rowKey;
-        setOptimisticActive({
-          id: workspaceId,
-          sessionId,
-          fromActiveId: activeId,
-          fromActiveSessionId: activeSessionId,
-        });
-        liveRef.current.onSelect(workspaceId, sessionId);
-      } else if (intent === "toggle") {
-        dispatch({ type: "toggle", id: rowKey });
-      } else {
-        dispatch({ type: "range", targetId: rowKey, orderedIds, additive: intent === "additive-range" });
-      }
-    },
-    [activeId, activeSessionId, byKey, orderedIds, readOnly],
-  );
+  const handleRowActivate = useCallback<RowActivate>((rowKey, e, sessionId) => {
+    const { readOnly, byKey, orderedIds, activeId, activeSessionId } = liveRef.current;
+    const intent = readOnly ? "navigate" : classifyClick(e);
+    if (intent === "navigate") {
+      dispatch(readOnly ? { type: "clear" } : { type: "navigate", id: rowKey });
+      // Rows outside the group lists (the Trash panel) key themselves by workspace id.
+      const workspaceId = byKey.get(rowKey)?.workspace.id ?? rowKey;
+      setOptimisticActive({
+        id: workspaceId,
+        sessionId,
+        fromActiveId: activeId,
+        fromActiveSessionId: activeSessionId,
+      });
+      liveRef.current.onSelect(workspaceId, sessionId);
+    } else if (intent === "toggle") {
+      dispatch({ type: "toggle", id: rowKey });
+    } else {
+      dispatch({ type: "range", targetId: rowKey, orderedIds, additive: intent === "additive-range" });
+    }
+  }, []);
 
   const isSelected = (key: string) => !readOnly && selection.selectedIds.has(key);
   return {
