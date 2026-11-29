@@ -715,6 +715,45 @@ async fn stop_cancelling_an_unfenced_foreground_launch_refuses_the_prompt() {
         .is_empty());
 }
 
+/// A foreground prompt that arrives while a stop is still in flight is refused as
+/// stop-fenced, even though no durable stop exists yet and the stop counted before the
+/// prompt took its baseline.
+#[tokio::test]
+#[serial_test::serial]
+async fn prompt_entering_while_stop_is_in_flight_refuses_the_prompt() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-stop-in-flight-at-entry";
+    let launcher: crate::acp::supervisor::Launcher = Arc::new(|_config, _session_id| {
+        Box::pin(async {
+            Err::<crate::acp::acp_client::AcpClient, _>(AcpError::Spawn("never launched".into()))
+        })
+    });
+    let mut inst = structured_instance(id, false);
+    inst.mark_idle_dormant();
+    let state =
+        crate::server::test_support::build_test_app_state_with_launcher(vec![inst], launcher);
+    seed_native_row(&state).await;
+    let _stop = state
+        .acp_supervisor
+        .begin_stop_request(id, "user_stopped", None, false)
+        .await;
+
+    let response = acp_prompt(
+        State(Arc::clone(&state)),
+        Path(id.to_string()),
+        dashboard_headers(),
+        prompt_req("wake up"),
+    )
+    .await
+    .into_response();
+
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        crate::daemon::ApiErrorCode::from_headers(response.status(), response.headers(), false),
+        Some(crate::daemon::ApiErrorCode::ResumeFailed)
+    );
+}
+
 /// A prompt without a foreground origin keeps the retryable 503 when a stop lands during
 /// its launch.
 #[tokio::test]

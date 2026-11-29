@@ -563,6 +563,7 @@ pub(crate) async fn submit_prompt(
             | SendTurnError::ResumeFailed(SupervisorError::SpawnCancelled(_)),
         ) if stop_baseline.is_some()
             && (state.acp_supervisor.launch_cancelling_stops(id) != stops_before
+                || state.acp_supervisor.stop_in_flight(id)
                 || stop_moved_past(id, stop_baseline.as_ref())) =>
         {
             return Err(PromptSubmitError::StopFenced);
