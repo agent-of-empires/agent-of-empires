@@ -1189,7 +1189,7 @@ pub(crate) async fn create_session_with(
     local_owner: bool,
     reference: &str,
     wait_ready: bool,
-    body: CreateSessionBody,
+    mut body: CreateSessionBody,
     origin: CreateOrigin,
 ) -> axum::response::Response {
     let CreateOrigin {
@@ -1207,6 +1207,10 @@ pub(crate) async fn create_session_with(
         }
     }
 
+    body.initial_prompt = crate::session::compose_initial_prompt(
+        body.initial_prompt.as_deref(),
+        body.issue_text.as_deref(),
+    );
     if body
         .initial_prompt
         .as_deref()

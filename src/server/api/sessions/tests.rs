@@ -11502,12 +11502,19 @@ async fn create_rejects_blank_or_oversized_initial_prompt() {
         |supervisor| supervisor,
     );
     let oversized = "x".repeat(crate::session::MAX_INITIAL_PROMPT_BYTES + 1);
-    for prompt in ["  \n", oversized.as_str()] {
+    let at_limit = "x".repeat(crate::session::MAX_INITIAL_PROMPT_BYTES);
+    // (prompt, issue_text): the limit applies to the composed prompt.
+    for (prompt, issue_text) in [
+        ("  \n", None),
+        (oversized.as_str(), None),
+        (at_limit.as_str(), Some("issue")),
+    ] {
         let (status, body) = post_create(
             &state,
             serde_json::json!({
                 "title": "bad-prompt", "path": "", "tool": "claude",
                 "scratch": true, "view": "structured", "initial_prompt": prompt,
+                "issue_text": issue_text,
             }),
         )
         .await;

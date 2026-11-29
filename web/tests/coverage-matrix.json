@@ -1757,6 +1757,24 @@
       "notes": "acp.structured_view = auto or structured preselects structured in the wizard, while terminal preselects terminal; off hides the wizard toggle and sidebar switch to structured view, including across profile changes, import exit and pin responses."
     },
     {
+      "id": "wizard.issue-text",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": [
+        "src/components/session-wizard/__tests__/SessionWizard.test.tsx",
+        "src/components/session-wizard/createRequest.test.ts",
+        "src/components/session-wizard/wizardReducer.test.ts",
+        "src/components/__tests__/SuggestionsView.test.tsx"
+      ],
+      "components": [
+        "web/src/components/session-wizard/SessionWizard.tsx",
+        "web/src/components/session-wizard/createRequest.ts",
+        "web/src/components/session-wizard/wizardReducer.ts",
+        "web/src/components/SuggestionsView.tsx"
+      ],
+      "notes": "The Issue text switch shows only when the prefill source carries text, starts off, and its hint wraps under the row. On sends issue_text without changing the prompt; off omits it. The From strip never shows the source text, and Start with changes keeps it out of initial_prompt. A background failure's Reopen restores the switch and a retry sends the same issue_text."
+    },
+    {
       "id": "wizard.create-progress",
       "kind": "mocked-playwright",
       "risk": "high",
