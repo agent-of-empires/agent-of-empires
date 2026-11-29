@@ -178,11 +178,27 @@ fn wait_for_agent_session_id(h: &TuiTestHarness, title: &str, expected: &str) {
     });
 }
 
-fn install_toggling_fake_omp(h: &mut TuiTestHarness, project: &Path, omp_store: &Path) -> PathBuf {
+/// `resume_aware` publishes the id given to `--resume`, as OMP does, so a
+/// relaunch keeps the conversation it was told to resume.
+fn install_toggling_fake_omp(
+    h: &mut TuiTestHarness,
+    project: &Path,
+    omp_store: &Path,
+    resume_aware: bool,
+) -> PathBuf {
     let control = h.home_path().join("omp-toggle-control");
     fs::create_dir_all(&control).expect("create fake OMP control directory");
     let bin = h.install_path_command("omp");
     install_path_preserving_test_shell(h, &bin);
+    let resume = if resume_aware {
+        "prev=''\n\
+         for arg in \"$@\"; do\n\
+           if [ \"$prev\" = \"--resume\" ]; then sid=$arg; fi\n\
+           prev=$arg\n\
+         done\n"
+    } else {
+        ""
+    };
     let script = format!(
         "#!/bin/sh\n\
          control={control}\n\
@@ -193,6 +209,7 @@ fn install_toggling_fake_omp(h: &mut TuiTestHarness, project: &Path, omp_store: 
          else\n\
            slot=third; sid={third}\n\
          fi\n\
+         {resume}\n\
          received={store}\n\
          sessions_dir=\"$received/sessions/home-project\"\n\
          terminal_dir=\"$received/terminal-sessions\"\n\
@@ -206,6 +223,7 @@ fn install_toggling_fake_omp(h: &mut TuiTestHarness, project: &Path, omp_store: 
          printf '%s\\n' \"$@\" > \"$control/argv-$slot\"\n\
          : > \"$control/ready-$slot\"\n\
          exec sleep 300\n",
+        resume = resume,
         control = sh_quote(&control),
         first = OMP_SID_FIRST,
         second = OMP_SID_SECOND,
@@ -302,7 +320,7 @@ fn omp_routing_restart_generation_and_same_cwd_pane_attribution_are_preserved() 
     fs::create_dir_all(omp_store.join("sessions/decoy")).expect("create OMP store");
     write_project_omp_dotenv(&project, &omp_store);
     configure_fresh_restart_capture(&h);
-    let control = install_toggling_fake_omp(&mut h, &project, &omp_store);
+    let control = install_toggling_fake_omp(&mut h, &project, &omp_store, false);
 
     fs::write(
         omp_store
@@ -381,7 +399,7 @@ fn omp_positional_startup_prompt_captures_and_is_not_replayed() {
     let omp_store = h.home_path().join("startup-prompt-omp-store");
     fs::create_dir_all(omp_store.join("sessions/decoy")).expect("create OMP store");
     write_project_omp_dotenv(&project, &omp_store);
-    let control = install_toggling_fake_omp(&mut h, &project, &omp_store);
+    let control = install_toggling_fake_omp(&mut h, &project, &omp_store, true);
 
     h.run_cli_ok(&[
         "add",
@@ -429,6 +447,7 @@ fn omp_positional_startup_prompt_captures_and_is_not_replayed() {
             .any(|pair| pair == ["--resume", OMP_SID_FIRST]),
         "the relaunch resumes the captured conversation: {relaunch:?}"
     );
+    wait_for_agent_session_id(&h, title, OMP_SID_FIRST);
 }
 
 #[test]
@@ -505,7 +524,7 @@ fn declared_omp_wrapper_can_resume_without_gaining_automatic_capture() {
     fs::create_dir_all(&effective).unwrap();
     let store = h.home_path().join("wrapper-store");
     fs::create_dir_all(&store).unwrap();
-    let control = install_toggling_fake_omp(&mut h, &effective, &store);
+    let control = install_toggling_fake_omp(&mut h, &effective, &store, false);
     let bin = h.install_path_command("my-omp");
     let recorded = control.join("argv");
     fs::write(
