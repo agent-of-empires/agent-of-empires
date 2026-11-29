@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 
 import { act, renderHook, waitFor } from "@testing-library/react";
+import { createElement, useLayoutEffect } from "react";
+import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { useFileContents, __resetFileContentsCache } from "./useFileContents";
@@ -196,5 +198,40 @@ describe("useFileContents", () => {
     rerender({ path: "b.ts", rev: 1 });
     expect(shown()).toBe("beta");
     expect(spy).toHaveBeenCalledTimes(4);
+  });
+
+  it("drops a superseded response that resolves between the commit and the passive effects", async () => {
+    const env = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
+    let resolveB: (v: RichFileContentsResponse | null) => void = () => {};
+    let latest: ReturnType<typeof useFileContents> | null = null;
+    const seen: (string | undefined)[] = [];
+    // Resolves the old request during the commit of the switch to the cached file.
+    let onCommitA = () => {};
+    function Probe({ path }: { path: string }) {
+      latest = useFileContents("s1", path, undefined);
+      seen.push(latest.contents?.new_content);
+      useLayoutEffect(() => {
+        if (path === "a.ts") onCommitA();
+      }, [path]);
+      return null;
+    }
+    spy.mockResolvedValueOnce(contents("a.ts", "alpha"));
+    const root = createRoot(document.createElement("div"));
+    env.IS_REACT_ACT_ENVIRONMENT = false;
+    try {
+      root.render(createElement(Probe, { path: "a.ts" }));
+      await waitFor(() => expect(latest?.contents?.new_content).toBe("alpha"));
+      spy.mockImplementationOnce(() => new Promise((r) => (resolveB = r)));
+      root.render(createElement(Probe, { path: "b.ts" }));
+      await waitFor(() => expect(spy).toHaveBeenCalledTimes(2));
+
+      onCommitA = () => resolveB(contents("b.ts", "beta-late"));
+      root.render(createElement(Probe, { path: "a.ts" }));
+      await new Promise((r) => setTimeout(r, 20));
+      expect(seen).not.toContain("beta-late");
+    } finally {
+      root.unmount();
+      env.IS_REACT_ACT_ENVIRONMENT = true;
+    }
   });
 });

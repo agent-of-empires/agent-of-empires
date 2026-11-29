@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { getSessionFileContents } from "../lib/api";
 import type { DiffScope } from "../lib/diffScope";
 import type { RichFileContentsResponse } from "../lib/types";
@@ -142,7 +142,8 @@ export function useFileContents(
     [sessionId, filePath, repoName, externalRevision, scope],
   );
 
-  useEffect(() => {
+  // Layout effect: the cleanup must invalidate the old request in the commit, before any passive-effect gap.
+  useLayoutEffect(() => {
     const requestId = requestIdRef;
     const timer = setTimeout(() => {
       void fetchContents();
