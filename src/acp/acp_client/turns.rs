@@ -206,6 +206,11 @@ impl TurnProbe {
     pub fn is_live(&self) -> bool {
         self.0.current() == Some(self.1)
     }
+
+    /// The lifecycle epoch of the worker that runs the turn.
+    pub fn generation(&self) -> u64 {
+        self.1.generation
+    }
 }
 
 impl Drop for StopClaim {
@@ -351,6 +356,7 @@ mod tests {
         let live = tracker.begin();
         let (_, owner) = tracker.claim_stop(live);
         let probe = owner.probe().unwrap();
+        assert_eq!(probe.generation(), 7, "the probe names the worker epoch");
         assert!(probe.is_live());
         tracker.begin();
         assert!(!probe.is_live() && !owner.holds());
