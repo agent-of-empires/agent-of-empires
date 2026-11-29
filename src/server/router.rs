@@ -138,7 +138,7 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         )
         .route(
             "/api/sessions/{id}/diff-base",
-            patch(api::update_session_diff_base),
+            patch(api::update_session_diff_base).post(api::set_session_diff_base),
         )
         .route(
             "/api/sessions/{id}/worktree-name",

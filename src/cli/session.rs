@@ -1108,12 +1108,27 @@ async fn row_from_snapshot(
     profile: Option<&str>,
     pick: impl FnOnce(&[SessionResponse]) -> Result<SessionResponse>,
 ) -> Result<(DaemonClient, RuntimeInfo, SessionResponse)> {
+    let (daemon, info, _, row) = row_and_cursor_from_snapshot(daemon, profile, pick).await?;
+    Ok((daemon, info, row))
+}
+
+async fn row_and_cursor_from_snapshot(
+    daemon: DaemonClient,
+    profile: Option<&str>,
+    pick: impl FnOnce(&[SessionResponse]) -> Result<SessionResponse>,
+) -> Result<(
+    DaemonClient,
+    RuntimeInfo,
+    crate::daemon::RuntimeCursor,
+    SessionResponse,
+)> {
     let info = daemon.runtime_info().await?;
     anyhow::ensure!(
         info.protocol_version == RUNTIME_PROTOCOL_VERSION && info.health == RuntimeHealth::Healthy,
         "Daemon runtime is not ready"
     );
-    let contents = daemon.runtime_snapshot(&info.epoch).await?.contents;
+    let snapshot = daemon.runtime_snapshot(&info.epoch).await?;
+    let contents = snapshot.contents;
     let mut sessions = contents.sessions;
     if let Some(profile) = profile {
         let profile = if profile.is_empty() {
@@ -1126,7 +1141,7 @@ async fn row_from_snapshot(
         sessions.retain(|row| row.profile == profile);
     }
     let row = pick(&sessions)?;
-    Ok((daemon, info, row))
+    Ok((daemon, info, snapshot.cursor, row))
 }
 
 fn pick_by_identifier(
@@ -2873,15 +2888,6 @@ async fn set_base(profile: &str, args: SetBaseArgs) -> Result<()> {
     if !args.clear && args.branch.is_none() {
         bail!("Provide a branch ref or pass --clear to remove the override.");
     }
-    let storage = Storage::open_unwatched(profile)?;
-    let instances = storage.load()?;
-
-    let inst = super::resolve_session(&args.identifier, &instances)?;
-    let id = inst.id.clone();
-    let title = inst.title.clone();
-
-    let target = resolve_base_target(inst, args.repo.as_deref())?;
-
     let new_value = if args.clear {
         None
     } else {
@@ -2889,86 +2895,60 @@ async fn set_base(profile: &str, args: SetBaseArgs) -> Result<()> {
         if trimmed.is_empty() {
             bail!("Branch name is empty. Pass --clear to remove the override.");
         }
-        if let Err(e) =
-            crate::git::diff::validate_ref(std::path::Path::new(&target.validate_path), &trimmed)
-        {
-            bail!(
-                "Branch '{}' does not resolve in {}: {}",
-                trimmed,
-                target.validate_path,
-                e
-            );
-        }
         Some(trimmed)
     };
 
-    let repo_name = target.repo_name.clone();
-    let expected_generation = args.expected_generation;
-    storage.update(|instances, _groups| {
-        crate::session::diff_base::apply_diff_base_update(
-            instances,
-            &id,
-            repo_name.as_deref(),
-            new_value.clone(),
-            expected_generation,
-        )?;
-        Ok(())
+    let client = crate::acp::client::HttpClient::new(crate::acp::client::require_daemon().await?)?;
+    let (daemon, info, cursor, row) = row_and_cursor_from_snapshot(
+        client.daemon_client().await?,
+        Some(profile),
+        pick_by_identifier(&args.identifier),
+    )
+    .await?;
+    anyhow::ensure!(
+        info.cli_set_base,
+        "Daemon does not support strict set-base; upgrade the Daemon"
+    );
+    anyhow::ensure!(
+        info.interaction_capabilities.mutations,
+        "Daemon does not allow mutations"
+    );
+    let body = crate::daemon::SetBaseBody {
+        profile: row.profile,
+        selected_repo: args
+            .repo
+            .clone()
+            .or_else(|| match row.workspace_repos.as_slice() {
+                [only] => Some(only.name.clone()),
+                _ => None,
+            }),
+        update: crate::daemon::UpdateDiffBaseBody {
+            base_branch: new_value,
+            repo: args.repo,
+            expected_generation: args.expected_generation,
+        },
+    };
+    let outcome = daemon.set_base(&row.id, &body, &cursor).await.map_err(|error| {
+        use crate::daemon::DaemonClientError;
+        match error {
+            DaemonClientError::Status { code: Some(crate::daemon::ApiErrorCode::BranchNotFound), .. } =>
+                anyhow::anyhow!("Branch does not resolve in the selected checkout"),
+            DaemonClientError::Status { .. } => anyhow::anyhow!("{}", super::terminal_text(&error.to_string())),
+            _ => anyhow::Error::new(error).context(
+                "Set-base outcome may be unknown; check the session before running the command again",
+            ),
+        }
     })?;
-
-    let label = match target.repo_name {
-        Some(ref name) => format!("'{title}' / '{name}'"),
+    let title = super::terminal_text(&outcome.title);
+    let label = match &outcome.repo {
+        Some(name) => format!("'{title}' / '{}'", super::terminal_text(name)),
         None => format!("'{title}'"),
     };
-    match new_value {
-        Some(ref v) => println!("✓ Set diff base for {}: {}", label, v),
+    match &outcome.base_branch {
+        Some(v) => println!("✓ Set diff base for {}: {}", label, super::terminal_text(v)),
         None => println!("✓ Cleared diff base override for {}", label),
     }
     Ok(())
-}
-
-#[derive(Debug)]
-struct BaseTarget {
-    repo_name: Option<String>,
-    validate_path: String,
-}
-
-fn resolve_base_target(inst: &crate::session::Instance, repo: Option<&str>) -> Result<BaseTarget> {
-    let names = || {
-        inst.all_repos()
-            .iter()
-            .map(|r| r.name.as_str())
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    match repo {
-        Some(name) => match inst.all_repos().iter().find(|r| r.name == name) {
-            Some(r) => Ok(BaseTarget {
-                repo_name: Some(r.name.clone()),
-                validate_path: r.worktree_path.clone(),
-            }),
-            None if inst.all_repos().is_empty() => bail!(
-                "This session has no workspace repos, so --repo does not apply. Drop it to set \
-                 the session's own diff base."
-            ),
-            None => bail!("Unknown repo '{}'. This session has: {}", name, names()),
-        },
-        None => match inst.all_repos() {
-            // A single-repo workspace has one unambiguous entry.
-            [only] => Ok(BaseTarget {
-                repo_name: Some(only.name.clone()),
-                validate_path: only.worktree_path.clone(),
-            }),
-            _ if inst.workspace_info.is_some() => bail!(
-                "This session is a multi-repo workspace, and each repo has its own diff base.\nPass \
-                 --repo <name> to pick one. Available: {}",
-                names()
-            ),
-            _ => Ok(BaseTarget {
-                repo_name: None,
-                validate_path: inst.project_path.clone(),
-            }),
-        },
-    }
 }
 
 #[cfg(test)]
@@ -3095,117 +3075,6 @@ mod restart_args_tests {
         assert_eq!(parse(&[]).unwrap(), None);
         assert_eq!(parse(&["--expected-generation", "7"]).unwrap(), Some(7));
         assert!(parse(&["--expected-generation", "x"]).is_err());
-    }
-}
-
-#[cfg(test)]
-mod set_base_target_tests {
-    use super::resolve_base_target;
-    use crate::session::{Instance, WorkspaceInfo, WorkspaceRepo};
-
-    fn workspace_instance() -> Instance {
-        let mut inst = Instance::new("ws", "/ws");
-        inst.workspace_info = Some(WorkspaceInfo {
-            branch: "feature/x".to_string(),
-            workspace_dir: "/ws".to_string(),
-            repos: ["api", "web"]
-                .iter()
-                .map(|n| WorkspaceRepo {
-                    name: n.to_string(),
-                    source_path: format!("/src/{n}"),
-                    branch: "feature/x".to_string(),
-                    worktree_path: format!("/ws/{n}"),
-                    main_repo_path: format!("/src/{n}"),
-                    managed_by_aoe: true,
-                    branch_preexisting: false,
-                    base_branch: None,
-                    base_branch_override: None,
-                    diff_base_generation: 0,
-                })
-                .collect(),
-            created_at: crate::time::Timestamp::now(),
-            cleanup_on_delete: true,
-        });
-        inst
-    }
-
-    #[test]
-    fn workspace_requires_a_known_repo_and_targets_its_own_worktree() {
-        let inst = workspace_instance();
-        let target = resolve_base_target(&inst, Some("web")).expect("named repo resolves");
-        assert_eq!(target.repo_name.as_deref(), Some("web"));
-        assert_eq!(target.validate_path, "/ws/web");
-
-        let err = resolve_base_target(&inst, Some("nope"))
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("api, web"),
-            "should list the repos, got: {err}"
-        );
-
-        let err = resolve_base_target(&inst, None).unwrap_err().to_string();
-        assert!(
-            err.contains("--repo") && err.contains("api, web"),
-            "should demand a repo and list them, got: {err}"
-        );
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn stale_expected_generation_is_refused_with_both_generations() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let storage = crate::session::Storage::new_unwatched("default").unwrap();
-        let inst = Instance::new("t", "/p");
-        let id = inst.id.clone();
-        storage
-            .update(|rows, _| {
-                rows.push(inst);
-                Ok(())
-            })
-            .unwrap();
-        let write = |value: &str, expected| {
-            storage.update(|rows, _| {
-                crate::session::diff_base::apply_diff_base_update(
-                    rows,
-                    &id,
-                    None,
-                    Some(value.into()),
-                    expected,
-                )?;
-                Ok(())
-            })
-        };
-        write("main", Some(0)).unwrap();
-        let err = write("dev", Some(0)).unwrap_err().to_string();
-        assert_eq!(err, "diff base changed since generation 0, current is 1");
-        let rows = storage.load().unwrap();
-        assert_eq!(rows[0].base_branch_override.as_deref(), Some("main"));
-    }
-
-    #[test]
-    fn single_repo_workspace_needs_no_repo_name() {
-        let mut inst = workspace_instance();
-        inst.workspace_info.as_mut().unwrap().repos.truncate(1);
-        let target = resolve_base_target(&inst, None).expect("the only repo resolves");
-        assert_eq!(target.repo_name.as_deref(), Some("api"));
-        assert_eq!(target.validate_path, "/ws/api");
-    }
-
-    #[test]
-    fn single_repo_session_targets_its_own_checkout() {
-        let inst = Instance::new("solo", "/tmp/solo");
-        let target = resolve_base_target(&inst, None).expect("single repo resolves");
-        assert_eq!(target.repo_name, None);
-        assert_eq!(target.validate_path, "/tmp/solo");
-
-        let err = resolve_base_target(&inst, Some("api"))
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("no workspace repos"),
-            "should explain --repo does not apply, got: {err}"
-        );
     }
 }
 

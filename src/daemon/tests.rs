@@ -13,6 +13,7 @@ async fn native_admission_preserves_degraded_reads_without_relaxing_identity() {
         protocol_version: RUNTIME_PROTOCOL_VERSION,
         app_version: None,
         cli_creation: true,
+        cli_set_base: true,
         epoch: "native-epoch".into(),
         namespace: root.path().to_str().unwrap().into(),
         tmux_socket: None,

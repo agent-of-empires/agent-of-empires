@@ -270,6 +270,72 @@ async fn pin_requires_a_newer_receipt_in_the_selected_epoch() {
     }
 }
 
+#[tokio::test]
+async fn strict_set_base_requires_a_matching_commit_receipt() {
+    let baseline = RuntimeCursor {
+        epoch: "one".into(),
+        revision: 7,
+    };
+    let body = SetBaseBody {
+        profile: "default".into(),
+        selected_repo: Some("api".into()),
+        update: UpdateDiffBaseBody {
+            base_branch: None,
+            repo: None,
+            expected_generation: Some(2),
+        },
+    };
+    for (epoch, revision, repo, valid) in [
+        ("one", None, "api", false),
+        ("two", Some("8"), "api", false),
+        ("one", Some("7"), "api", false),
+        ("one", Some("8"), "web", false),
+        ("one", Some("8"), "api", true),
+    ] {
+        let mut headers = vec![(RUNTIME_EPOCH_HEADER, epoch)];
+        if let Some(revision) = revision {
+            headers.push((RUNTIME_REVISION_HEADER, revision));
+        }
+        let payload = if repo == "api" {
+            r#"{"session_id":"sess-1","title":"Title","repo":"api","base_branch":null,"generation":3}"#
+        } else {
+            r#"{"session_id":"sess-1","title":"Title","repo":"web","base_branch":null,"generation":3}"#
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let base =
+            serve_mutation_once("/api/sessions/sess-1/diff-base", 200, headers, payload, tx).await;
+        let result = DaemonClient::new(&base, None)
+            .unwrap()
+            .set_base("sess-1", &body, &baseline)
+            .await;
+        if valid {
+            assert_eq!(result.unwrap().title, "Title");
+        } else {
+            assert!(matches!(
+                result,
+                Err(DaemonClientError::InvalidMutationReceipt)
+            ));
+        }
+        let request = next_request(rx).await;
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.epoch.as_deref(), Some("one"));
+    }
+}
+
+#[test]
+fn strict_set_base_clear_receipt_requires_explicit_nulls() {
+    let mut receipt = serde_json::json!({
+        "session_id": "sess-1", "title": "Title", "repo": null, "base_branch": null, "generation": 3,
+    });
+    let clear: SetBaseOutcome = serde_json::from_value(receipt.clone()).unwrap();
+    assert_eq!((clear.repo, clear.base_branch), (None, None));
+    for field in ["repo", "base_branch"] {
+        let value = receipt.as_object_mut().unwrap().remove(field).unwrap();
+        assert!(serde_json::from_value::<SetBaseOutcome>(receipt.clone()).is_err());
+        receipt[field] = value;
+    }
+}
+
 #[test]
 fn pin_wire_rejects_partial_and_mixed_selectors() {
     for malformed in [

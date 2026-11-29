@@ -1097,6 +1097,25 @@ pub struct UpdateDiffBaseBody {
     pub expected_generation: Option<u64>,
 }
 
+#[derive(Serialize, Deserialize)]
+pub struct SetBaseBody {
+    pub profile: String,
+    pub selected_repo: Option<String>,
+    #[serde(flatten)]
+    pub update: UpdateDiffBaseBody,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct SetBaseOutcome {
+    pub session_id: String,
+    pub title: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub repo: Option<String>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub base_branch: Option<String>,
+    pub generation: u64,
+}
+
 /// Missing fields preserve overrides; null restores inherited defaults.
 #[derive(Serialize, Deserialize, Default)]
 pub struct UpdateNotificationsBody {

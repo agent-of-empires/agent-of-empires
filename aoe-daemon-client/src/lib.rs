@@ -603,6 +603,36 @@ impl DaemonClient {
         Ok(receipt.outcome)
     }
 
+    pub async fn set_base(
+        &self,
+        session_id: &str,
+        body: &SetBaseBody,
+        baseline: &RuntimeCursor,
+    ) -> Result<SetBaseOutcome, DaemonClientError> {
+        let url = format!(
+            "{}/{}/diff-base",
+            self.sessions_url,
+            transport::path_segment(session_id)?
+        );
+        let receipt: MutationReceipt<SetBaseOutcome> = self
+            .request_mutation_with_outcome(self.http.post(url).json(body), &baseline.epoch)
+            .await?;
+        let outcome = receipt.outcome;
+        if receipt.cursor.revision <= baseline.revision
+            || outcome.session_id != session_id
+            || outcome.base_branch != body.update.base_branch
+            || outcome.repo != body.selected_repo
+            || outcome.generation == 0
+            || body
+                .update
+                .expected_generation
+                .is_some_and(|generation| generation.checked_add(1) != Some(outcome.generation))
+        {
+            return Err(DaemonClientError::InvalidMutationReceipt);
+        }
+        Ok(outcome)
+    }
+
     /// Returns only the cursor; row state is adopted from the runtime stream.
     pub async fn mutate_session(
         &self,
