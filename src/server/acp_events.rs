@@ -58,7 +58,7 @@ fn log_frame(frame: &crate::acp::protocol::AcpBroadcastFrame) {
             session = %frame.session_id,
             nonce = %elicitation.nonce.0,
             url_mode = matches!(elicitation.kind, crate::acp::elicitations::ElicitationKind::Url { .. }),
-            "question asked"
+            "elicitation requested"
         ),
         Event::ElicitationResolved { nonce, outcome, .. } => tracing::info!(
             target: "acp.event_listener",
