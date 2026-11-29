@@ -429,6 +429,8 @@ fn omp_positional_startup_prompt_captures_and_is_not_replayed() {
         "the first launch sends the startup prompt: {launched:?}"
     );
     wait_for_agent_session_id(&h, title, OMP_SID_FIRST);
+    let first_generation = session_field(&h, title, "omp_capture_generation")
+        .expect("the first OMP launch persists a capture generation");
 
     h.run_cli_ok(&["session", "restart", title]);
     wait_for_path(&control.join("ready-second"));
@@ -446,6 +448,18 @@ fn omp_positional_startup_prompt_captures_and_is_not_replayed() {
             .windows(2)
             .any(|pair| pair == ["--resume", OMP_SID_FIRST]),
         "the relaunch resumes the captured conversation: {relaunch:?}"
+    );
+    wait_until(
+        Duration::from_secs(15),
+        Duration::from_millis(100),
+        || {
+            match session_field(&h, title, "omp_capture_generation") {
+            Some(generation) if generation != first_generation => Ok(()),
+            other => Err(format!(
+                "the restarted launch has generation {other:?}, want one other than {first_generation}"
+            )),
+        }
+        },
     );
     wait_for_agent_session_id(&h, title, OMP_SID_FIRST);
 }
