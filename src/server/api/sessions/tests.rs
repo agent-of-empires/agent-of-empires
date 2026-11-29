@@ -10512,11 +10512,7 @@ fn a_create_cancelled_during_its_container_setup_pull_reads_as_cancelled() {
              exit 1\n",
         )
         .unwrap();
-        std::fs::set_permissions(
-            &script,
-            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755),
-        )
-        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     let _path = crate::session::test_support::path_prepended(bin.path());
     let project = project_with_on_create_hooks(&["true"]);
@@ -11502,11 +11498,7 @@ async fn create_refuses_to_pull_an_unconfigured_image() {
     for runtime in ["docker", "podman", "container"] {
         let path = dir.path().join(runtime);
         std::fs::write(&path, &script).unwrap();
-        std::fs::set_permissions(
-            path,
-            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755),
-        )
-        .unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     let _path = crate::session::test_support::path_prepended(dir.path());
     let state = crate::server::test_support::build_test_app_state_configured(Vec::new(), |_| {});
@@ -15039,11 +15031,7 @@ async fn cli_shell_validation_preserves_owner_literals_and_remote_word_boundarie
         ),
     )
     .unwrap();
-    std::fs::set_permissions(
-        &script,
-        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755),
-    )
-    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     crate::session::config::update_config(|config| {
         config.session.default_tool = Some("lenovo-claude".into());
         config.session.custom_agents.insert(
@@ -18015,6 +18003,7 @@ async fn snooze_refuses_while_a_lifecycle_reservation_is_held() -> anyhow::Resul
 #[tokio::test]
 #[serial_test::serial]
 async fn a_sandboxed_restart_onto_a_host_only_agent_is_refused_before_anything_changes() {
+    use std::os::unix::fs::PermissionsExt;
     let home = crate::session::test_support::isolate_app_dir();
     let _unset = crate::session::test_support::EnvGuard::unset(&[
         "ANTHROPIC_API_KEY",
@@ -18042,11 +18031,7 @@ async fn a_sandboxed_restart_onto_a_host_only_agent_is_refused_before_anything_c
     for binary in ["docker", "podman", "container"] {
         let script = bin.path().join(binary);
         std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(
-            &script,
-            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755),
-        )
-        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     let _path = crate::session::test_support::path_prepended(bin.path());
     let marker = project.path().join("hook-ran");
