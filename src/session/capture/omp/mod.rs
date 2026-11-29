@@ -37,7 +37,9 @@ pub(crate) use layout::{
     resolve_omp_store_layout_in_container_with_environment,
     resolve_omp_store_layout_with_environment,
 };
-pub(crate) use options::{reject_omp_secret_args, strip_startup_messages, OmpCliCaptureOptions};
+pub(crate) use options::{
+    command_awaits_value, reject_omp_secret_args, strip_startup_messages, OmpCliCaptureOptions,
+};
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_DOTENV_BYTES: usize = 1024 * 1024;

@@ -1333,9 +1333,9 @@ impl Instance {
         let Ok(command) = shell_words::split(&self.get_launch_command()) else {
             return self.extra_args.clone();
         };
-        let after = command.last().map(String::as_str);
+        let awaits = crate::session::capture::command_awaits_value(&command);
         let Some(stripped) =
-            crate::session::capture::strip_startup_messages(&self.extra_args, after)
+            crate::session::capture::strip_startup_messages(&self.extra_args, awaits)
         else {
             return self.extra_args.clone();
         };
@@ -3817,6 +3817,12 @@ sandbox = "unsupported"
             None,
         );
         assert_eq!(custom.launch_extra_args(), "haiku");
+        // A command whose last word is a consumed value leaves no pending option,
+        // so the message here is still a message.
+        let mut consumed = custom.clone();
+        consumed.command = "omp --system-prompt --model".into();
+        consumed.extra_args = "'Reply with exactly: ok'".into();
+        assert_eq!(consumed.launch_extra_args(), "");
 
         resumed.set_agent_conversation(Some(sid.into()), Some(binding), None);
         let prepared = resumed

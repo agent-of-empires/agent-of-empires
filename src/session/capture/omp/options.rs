@@ -92,12 +92,13 @@ impl OmpCliCaptureOptions {
 /// Drops the positional messages OMP sends as turns. A relaunch of a conversation
 /// that already received them would deliver the prompt again.
 ///
-/// `after` is the last word of the command these arguments are appended to, so an
-/// option there keeps its value here (`omp --model` + `haiku 'hi'`).
+/// `command_awaits` says the command these arguments are appended to ends on an
+/// option waiting for its value, which the first word here supplies
+/// (`omp --model` + `haiku 'hi'`).
 ///
 /// `None` means the argv could not be read, so the caller keeps it verbatim.
 /// Everything after `--` is a message, matching `OmpCliCaptureOptions::parse`.
-pub(crate) fn strip_startup_messages(extra_args: &str, after: Option<&str>) -> Option<String> {
+pub(crate) fn strip_startup_messages(extra_args: &str, command_awaits: bool) -> Option<String> {
     let words = inspect_shell_syntax(extra_args).ok()?;
     let argv = shell_words::split(extra_args).ok()?;
     if words.len() != argv.len() {
@@ -106,11 +107,9 @@ pub(crate) fn strip_startup_messages(extra_args: &str, after: Option<&str>) -> O
     let word = |index: usize| -> &str { &extra_args[words[index].start..words[index].end] };
     let mut kept: Vec<&str> = Vec::new();
     let mut index = 0;
-    if let Some(after) = after {
-        if omp_flag_takes_value(after, argv.first().map(String::as_str)) {
-            kept.push(word(0));
-            index = 1;
-        }
+    if command_awaits && !argv.is_empty() {
+        kept.push(word(0));
+        index = 1;
     }
     while let Some(arg) = argv.get(index).map(String::as_str) {
         if arg == "--" {
@@ -157,79 +156,15 @@ pub(crate) fn reject_omp_secret_args(extra_args: &str) -> Result<()> {
     Ok(())
 }
 
-/// Whether a non-store flag takes the next word as its value (OMP 18.16.0 CLI).
+/// Whether `flag` takes the next word as its value (OMP 18.16.0 CLI).
 /// Deliberately fail-open: store flags are matched before this runs and all
 /// start with `-`, which an unknown flag never swallows. New store-affecting
 /// flags belong in `OmpCliCaptureOptions::parse`, not here.
 pub(super) fn omp_flag_consumes_next(flag: &str, next: Option<&str>) -> bool {
-    const STRING_FLAGS: &[&str] = &[
-        "--config",
-        "--add-dir",
-        "--mode",
-        "--fork",
-        "--provider",
-        "--model",
-        "--smol",
-        "--slow",
-        "--prewalk-into",
-        "--plan-yolo-into",
-        "--max-time",
-        "--service-tier",
-        "--api-key",
-        "--system-prompt",
-        "--append-system-prompt",
-        "--provider-session-id",
-        "--prompt-cache-key",
-        "--models",
-        "--tools",
-        "--thinking",
-        "--export",
-        "--hook",
-        "--extension",
-        "-e",
-        "--plugin-dir",
-        "--skills",
-        "--approval-mode",
-        "--trusted-extension",
-        "--alias",
-        "--goal",
-        "--system-prompt-template",
-        "--warn-cost",
-        "--max-cost",
-    ];
-    const VALUELESS_FLAGS: &[&str] = &[
-        "--help",
-        "--version",
-        "--allow-home",
-        "-c",
-        "--continue",
-        "--from-claude",
-        "--from-codex",
-        "--no-tools",
-        "--no-lsp",
-        "--no-pty",
-        "--hide-thinking",
-        "--advisor",
-        "--prewalk",
-        "--no-prewalk",
-        "--plan-yolo",
-        "--print",
-        "--print-thoughts",
-        "--no-extensions",
-        "--no-skills",
-        "--no-rules",
-        "--no-title",
-        "--auto-approve",
-        "--yolo",
-        "--no-ui",
-        "--wait-async",
-        "--external-thinking",
-        "--no-context-files",
-    ];
     let Some(next) = next else {
         return false;
     };
-    if flag == "--plan" || matches!(flag, "--resume" | "-r" | "--session" | "--restore") {
+    if omp_flag_has_optional_value(flag) {
         return !next.starts_with('-') && !next.is_empty();
     }
     if STRING_FLAGS.contains(&flag) {
@@ -240,6 +175,107 @@ pub(super) fn omp_flag_consumes_next(flag: &str, next: Option<&str>) -> bool {
         && !VALUELESS_FLAGS.contains(&flag)
         && !next.starts_with('-')
 }
+
+/// Whether `flag` takes a value at all, so a command ending on it is waiting for
+/// the first word of the string appended to it.
+pub(super) fn omp_flag_awaits_value(flag: &str) -> bool {
+    omp_flag_has_optional_value(flag)
+        || STRING_FLAGS.contains(&flag)
+        || (flag.starts_with("--") && !flag.contains('=') && !VALUELESS_FLAGS.contains(&flag))
+}
+
+/// Whether the words of a launch command end on an option still waiting for its
+/// value. A flag-shaped value (`--system-prompt '--model'`) has already been
+/// consumed and is not waiting.
+pub(crate) fn command_awaits_value(command: &[String]) -> bool {
+    let mut awaits = false;
+    let mut index = 0;
+    while let Some(word) = command.get(index) {
+        if !word.starts_with('-') || word == "-" {
+            awaits = false;
+            index += 1;
+            continue;
+        }
+        let consumed = omp_flag_takes_value(word, command.get(index + 1).map(String::as_str));
+        awaits = !consumed && omp_flag_awaits_value(word);
+        index += if consumed { 2 } else { 1 };
+    }
+    awaits
+}
+
+/// Flags whose value `--resume`-style is optional: OMP falls back to a picker.
+fn omp_flag_has_optional_value(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--plan" | "--resume" | "-r" | "--session" | "--restore"
+    )
+}
+
+const STRING_FLAGS: &[&str] = &[
+    "--config",
+    "--add-dir",
+    "--mode",
+    "--fork",
+    "--provider",
+    "--model",
+    "--smol",
+    "--slow",
+    "--prewalk-into",
+    "--plan-yolo-into",
+    "--max-time",
+    "--service-tier",
+    "--api-key",
+    "--system-prompt",
+    "--append-system-prompt",
+    "--provider-session-id",
+    "--prompt-cache-key",
+    "--models",
+    "--tools",
+    "--thinking",
+    "--export",
+    "--hook",
+    "--extension",
+    "-e",
+    "--plugin-dir",
+    "--skills",
+    "--approval-mode",
+    "--trusted-extension",
+    "--alias",
+    "--goal",
+    "--system-prompt-template",
+    "--warn-cost",
+    "--max-cost",
+];
+
+const VALUELESS_FLAGS: &[&str] = &[
+    "--help",
+    "--version",
+    "--allow-home",
+    "-c",
+    "--continue",
+    "--from-claude",
+    "--from-codex",
+    "--no-tools",
+    "--no-lsp",
+    "--no-pty",
+    "--hide-thinking",
+    "--advisor",
+    "--prewalk",
+    "--no-prewalk",
+    "--plan-yolo",
+    "--print",
+    "--print-thoughts",
+    "--no-extensions",
+    "--no-skills",
+    "--no-rules",
+    "--no-title",
+    "--auto-approve",
+    "--yolo",
+    "--no-ui",
+    "--wait-async",
+    "--external-thinking",
+    "--no-context-files",
+];
 
 #[derive(Default)]
 pub(super) struct ShellWordInspection {
@@ -402,18 +438,39 @@ mod tests {
             ("--cwd --model 'reply ok'", "--cwd --model"),
         ] {
             assert_eq!(
-                strip_startup_messages(args, None).as_deref(),
+                strip_startup_messages(args, false).as_deref(),
                 Some(expected),
                 "{args}"
             );
         }
         // An option ending the stored command keeps its value here.
         assert_eq!(
-            strip_startup_messages("haiku 'Reply with exactly: ok'", Some("--model")).as_deref(),
+            strip_startup_messages("haiku 'Reply with exactly: ok'", true).as_deref(),
             Some("haiku")
         );
         // Opaque argv is left verbatim rather than guessed at.
-        assert_eq!(strip_startup_messages("--model $MODEL 'hi'", None), None);
+        assert_eq!(strip_startup_messages("--model $MODEL 'hi'", false), None);
+    }
+
+    #[test]
+    fn command_tail_awaits_a_value_only_when_the_option_is_unfilled() {
+        let awaits = |command: &[&str]| {
+            let words: Vec<String> = command.iter().map(|word| (*word).to_string()).collect();
+            command_awaits_value(&words)
+        };
+        for (command, expected) in [
+            (vec!["omp"], false),
+            (vec!["omp", "--model"], true),
+            (vec!["omp", "--cwd"], true),
+            (vec!["omp", "--yolo"], false),
+            (vec!["omp", "--model", "haiku"], false),
+            (vec!["--cwd", "/work", "omp"], false),
+            // A flag-shaped value is already consumed, not waiting.
+            (vec!["omp", "--system-prompt", "--model"], false),
+            (vec!["omp", "--model=haiku"], false),
+        ] {
+            assert_eq!(awaits(&command), expected, "{command:?}");
+        }
     }
 
     #[test]
