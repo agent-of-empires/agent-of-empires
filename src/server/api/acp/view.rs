@@ -3,7 +3,7 @@
 use serde::Serialize;
 
 use crate::acp::protocol::{
-    ContainerState, TerminalCheckResponse, TerminalContext, TerminalConversation,
+    ContainerState, TerminalCheckResponse, TerminalContext, TerminalConversation, TerminalExpected,
     TerminalSwitchReason, TerminalSwitchRequest,
 };
 use crate::acp::state::StartupCause;
@@ -652,6 +652,7 @@ fn terminal_refusal(reason: TerminalSwitchReason, agent: &str) -> Response {
         }
         ContextUnconfirmed => "The conversation is still being saved; retry shortly".into(),
         SessionChanged => "The Session changed during the switch; retry".into(),
+        PlanChanged => "What this switch does changed since you checked; review it and confirm again".into(),
         NotStructured => "This Session isn't in Structured view".into(),
         CommandSelectsConversation => {
             "This Session's command picks its own conversation; switch without a choice, or remove the session flag from its command".into()
@@ -847,6 +848,26 @@ async fn agent_terminal_plan(
     })
 }
 
+impl TerminalPlan {
+    /// What the check reports, and what a switch's `expected` is compared with.
+    fn summary(&self) -> TerminalExpected {
+        let (context, reason) = match self {
+            TerminalPlan::Continues { .. } => (TerminalContext::Continues, None),
+            TerminalPlan::ResumesEarlier => (
+                TerminalContext::Continues,
+                Some(TerminalSwitchReason::EarlierConversation),
+            ),
+            TerminalPlan::StartsFresh(reason) => (TerminalContext::StartsFresh, Some(*reason)),
+            TerminalPlan::Blocked(reason) => (TerminalContext::Blocked, Some(*reason)),
+            TerminalPlan::CommandDecides(_) => (
+                TerminalContext::CommandDecides,
+                Some(TerminalSwitchReason::CommandSelectsConversation),
+            ),
+        };
+        TerminalExpected { context, reason }
+    }
+}
+
 /// `GET /api/sessions/{id}/acp/terminal-check`: what a switch to Terminal view
 /// would do with the conversation, read before the dialog opens. Advisory: the
 /// switch decides again under its locks.
@@ -879,19 +900,7 @@ pub async fn acp_terminal_check(
             Err(error) => return switch_unavailable(&error, CHECK_UNAVAILABLE),
         }
     };
-    let (context, reason) = match plan {
-        TerminalPlan::Continues { .. } => (TerminalContext::Continues, None),
-        TerminalPlan::ResumesEarlier => (
-            TerminalContext::Continues,
-            Some(TerminalSwitchReason::EarlierConversation),
-        ),
-        TerminalPlan::StartsFresh(reason) => (TerminalContext::StartsFresh, Some(reason)),
-        TerminalPlan::Blocked(reason) => (TerminalContext::Blocked, Some(reason)),
-        TerminalPlan::CommandDecides(_) => (
-            TerminalContext::CommandDecides,
-            Some(TerminalSwitchReason::CommandSelectsConversation),
-        ),
-    };
+    let TerminalExpected { context, reason } = plan.summary();
     let container = if instance.is_sandboxed() {
         Some(if super::install::container_running(&id).await {
             ContainerState::Running
@@ -1372,14 +1381,12 @@ fn finish_handoff_in(
     })
 }
 
-/// An empty body keeps the pre-check behaviour: no `conversation` choice.
-fn terminal_switch_conversation(body: &[u8]) -> Result<Option<TerminalConversation>, Response> {
+/// An empty body keeps the pre-check behaviour: no `conversation` choice, no `expected` plan.
+fn terminal_switch_request(body: &[u8]) -> Result<TerminalSwitchRequest, Response> {
     if body.is_empty() {
-        return Ok(None);
+        return Ok(TerminalSwitchRequest::default());
     }
-    serde_json::from_slice::<TerminalSwitchRequest>(body)
-        .map(|request| request.conversation)
-        .map_err(|_| {
+    serde_json::from_slice::<TerminalSwitchRequest>(body).map_err(|_| {
             crate::server::api::api_error(
                 StatusCode::BAD_REQUEST,
                 "invalid_body",
@@ -1399,14 +1406,14 @@ pub async fn acp_disable(
     if let Some(response) = cityhall_block(&state) {
         return response;
     }
-    let conversation = match terminal_switch_conversation(&body) {
-        Ok(conversation) => conversation,
+    let request = match terminal_switch_request(&body) {
+        Ok(request) => request,
         Err(response) => return response,
     };
     let work = state.runtime.work.clone();
     match work
         .run("server.acp_disable", async move {
-            terminal_handoff_request(state, id, conversation).await
+            terminal_handoff_request(state, id, request).await
         })
         .await
     {
@@ -1418,8 +1425,12 @@ pub async fn acp_disable(
 async fn terminal_handoff_request(
     state: Arc<AppState>,
     id: String,
-    conversation: Option<TerminalConversation>,
+    request: TerminalSwitchRequest,
 ) -> Response {
+    let TerminalSwitchRequest {
+        conversation,
+        expected,
+    } = request;
     if let Some(response) = read_only_block(&state) {
         return response;
     }
@@ -1501,6 +1512,9 @@ async fn terminal_handoff_request(
             Ok(plan) => plan,
             Err(error) => return switch_unavailable(&error, SWITCH_UNAVAILABLE),
         };
+        if expected.is_some_and(|expected| expected != plan.summary()) {
+            return terminal_refusal(TerminalSwitchReason::PlanChanged, &agent);
+        }
         let recorded = recorded_outcome(&plan, conversation);
         let context = match handoff_context(plan, conversation) {
             Ok(context) => context,
@@ -4769,20 +4783,78 @@ mod tests {
 
     #[test]
     fn terminal_switch_body_is_optional_and_strict() {
-        assert_eq!(terminal_switch_conversation(b"").unwrap(), None);
-        assert_eq!(terminal_switch_conversation(b"{}").unwrap(), None);
+        let request = |body: &[u8]| terminal_switch_request(body).unwrap();
+        assert_eq!(request(b""), TerminalSwitchRequest::default());
+        assert_eq!(request(b"{}"), TerminalSwitchRequest::default());
         assert_eq!(
-            terminal_switch_conversation(br#"{"conversation":"fresh"}"#).unwrap(),
+            request(br#"{"conversation":"fresh"}"#).conversation,
             Some(TerminalConversation::Fresh)
+        );
+        assert_eq!(
+            request(br#"{"expected":{"context":"starts_fresh","reason":"no_conversation_yet"}}"#)
+                .expected,
+            Some(TerminalExpected {
+                context: TerminalContext::StartsFresh,
+                reason: Some(TerminalSwitchReason::NoConversationYet),
+            })
         );
         for invalid in [
             &b"{"[..],
             br#"{"conversation":"resume"}"#,
             br#"{"convesation":"fresh"}"#,
+            br#"{"expected":{"context":"nope","reason":null}}"#,
         ] {
-            let refused = terminal_switch_conversation(invalid).unwrap_err();
+            let refused = terminal_switch_request(invalid).unwrap_err();
             assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
         }
+    }
+
+    /// A conversation that becomes preservable after the check must not be discarded by a
+    /// `fresh` choice made against the old plan.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn switch_refuses_a_plan_that_changed_after_the_check() -> anyhow::Result<()> {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir()?;
+        let path = project.path().to_str().unwrap();
+        let row = structured_claude_row("raced plan", path, None);
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let checked = acp_terminal_check(State(state.clone()), Path(row.id.clone())).await;
+        let checked = response_json(checked).await?.1;
+        assert_eq!(checked["context"], "starts_fresh");
+        assert_eq!(checked["reason"], "no_conversation_yet");
+
+        let mut bound = row.clone();
+        bound.acp_session_id = Some("sid-late".into());
+        bound.resume_intent = ResumeIntent::Use("sid-late".into());
+        bound.resume_binding = Some(asserted_claude_binding("sid-late", path));
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![bound]);
+        crate::server::test_support::accept_runtime_read_cache_for_test(&state).await;
+
+        let stale = br#"{"conversation":"fresh","expected":{"context":"starts_fresh","reason":"no_conversation_yet"}}"#;
+        let response = acp_disable(
+            State(state.clone()),
+            Path(row.id.clone()),
+            axum::body::Bytes::from_static(stale),
+        )
+        .await
+        .into_response();
+        assert_eq!(
+            response.headers().get(crate::daemon::ERROR_CODE_HEADER),
+            Some(&axum::http::HeaderValue::from_static("plan_changed"))
+        );
+        let (status, json) = response_json(response).await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{json}");
+        assert_eq!(json["error"], "plan_changed");
+        let stored = crate::session::Storage::open_unwatched("default")?.load()?;
+        let stored = stored.iter().find(|r| r.id == row.id).unwrap();
+        assert_eq!(stored.view, View::Structured);
+        assert!(stored.terminal_handoff.is_none());
+        assert_eq!(stored.acp_session_id.as_deref(), Some("sid-late"));
+        assert_eq!(stored.resume_intent, ResumeIntent::Use("sid-late".into()));
+        Ok(())
     }
 
     /// The check is advisory: a binding lost between the check and the switch
@@ -6064,10 +6136,19 @@ mod tests {
             if body.is_empty() {
                 assert_eq!(resumed, before == "continues", "{}", row.title);
             }
+            // A choice carries the plan the check reported, which the switch then still matches.
+            let body = if body.is_empty() {
+                Vec::new()
+            } else {
+                let mut request: serde_json::Value = serde_json::from_slice(body)?;
+                request["expected"] =
+                    serde_json::json!({"context": checked["context"], "reason": checked["reason"]});
+                serde_json::to_vec(&request)?
+            };
             let response = acp_disable(
                 State(state.clone()),
                 Path(row.id.clone()),
-                axum::body::Bytes::from_static(body),
+                axum::body::Bytes::from(body),
             )
             .await
             .into_response();
