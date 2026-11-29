@@ -354,6 +354,14 @@ impl Lease {
                 debt.done = false;
                 debt.terminal = StopTerminal::Publish;
             }
+            // An inline publish settles a Publish debt recorded before it.
+            Some(debt)
+                if terminal == StopTerminal::Published
+                    && debt.terminal == StopTerminal::Publish
+                    && !debt.done =>
+            {
+                debt.terminal = StopTerminal::Published;
+            }
             Some(_) => {}
         }
     }
@@ -1905,6 +1913,18 @@ mod tests {
     use super::*;
 
     const ID: &str = "s-1";
+
+    #[test]
+    fn an_inline_publish_settles_a_pending_publish_debt() {
+        let mut table = LifecycleTable::new(1);
+        let lease = table.admit(ID, ResumeKind::Spawn).unwrap();
+        lease.owe_stop_completion_with(Some("user_stopped"), StopTerminal::Publish);
+        lease.owe_stop_completion_with(Some("user_stopped"), StopTerminal::Published);
+        assert_eq!(
+            lease.pending_stop_completion().map(|debt| debt.terminal),
+            Some(StopTerminal::Published)
+        );
+    }
 
     #[test]
     fn a_debt_upgraded_after_the_snapshot_stays_pending() {
