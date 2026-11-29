@@ -281,6 +281,16 @@ function seededStructuredView(data: WizardData, action: { useStructuredView?: bo
 
 const NO_AGENTS: AgentInfo[] = [];
 
+/** The loaded agent list, when it answers for `profile`; a list for another profile is still loading. */
+function listFor(state: WizardState, profile: string): AgentInfo[] | null {
+  return state.agentsStatus === "ready" && state.agentsFor === profile ? state.agents : null;
+}
+
+/** `tool` when the list offers it. An unloaded list offers nothing yet, so it keeps the name. */
+function offeredTool(listed: AgentInfo[] | null, tool: string | undefined): string | undefined {
+  return tool && (!listed || listed.some((a) => a.name === tool)) ? tool : undefined;
+}
+
 /** The agent list for `profile`: one loaded for another profile reads as still loading. One loaded
  *  for another `project` keeps its agents but not their `acp_create_ready`, which may differ there. */
 export function agentsView(
@@ -319,8 +329,9 @@ function reduce(state: WizardState, action: Action): WizardState {
         return state;
       const projectWorktreeOverride = action.overrides?.worktree_enabled;
       const projectSandboxOverride = action.overrides?.sandbox_enabled;
-      const projectToolOverride = action.overrides?.default_tool;
       const { data } = state;
+      // An agent this profile does not offer cannot run here, so the project reads as having none.
+      const projectToolOverride = offeredTool(listFor(state, data.profile), action.overrides?.default_tool);
       // A project with no agent inherits the profile's, which may still be loading. With neither,
       // fall back to what the session would run outside a project, not to the one being left.
       const fallback = data.profileToolDefault || data.baseTool || data.tool;
@@ -363,19 +374,46 @@ function reduce(state: WizardState, action: Action): WizardState {
     case "SET_AGENTS": {
       // A remembered agent the list drops must not survive as the fallback a departed project
       // restores, whether or not a project's agent is the one showing.
-      const offered = (tool: string) => !tool || action.agents.some((a) => a.name === tool);
-      const baseTool = offered(state.data.baseTool) ? state.data.baseTool : (action.resetTool ?? "claude");
+      const offered = (tool: string | undefined) => !tool || action.agents.some((a) => a.name === tool);
+      const baseTool = offered(state.data.baseTool)
+        ? state.data.baseTool
+        : (action.resetTool ?? action.agents[0]?.name ?? "claude");
       // Same for a profile default already applied by a settings response that beat the list: a
       // project seed or Scratch would otherwise restore an agent this profile cannot run.
       const profileToolDefault =
         action.agentsFor === state.data.profile && !offered(state.data.profileToolDefault)
           ? ""
           : state.data.profileToolDefault;
-      const reconciled = baseTool !== state.data.baseTool || profileToolDefault !== state.data.profileToolDefault;
+      // A project's agent this list drops is not one the session can run: drop the override with it
+      // and show what the session would run instead, as a project seed would.
+      const projectToolOverride =
+        action.agentsFor === state.data.profile && !offered(state.data.projectToolOverride)
+          ? undefined
+          : state.data.projectToolOverride;
+      const lostProjectTool =
+        projectToolOverride !== state.data.projectToolOverride && state.data.tool === state.data.projectToolOverride;
+      const reconciled =
+        baseTool !== state.data.baseTool ||
+        profileToolDefault !== state.data.profileToolDefault ||
+        projectToolOverride !== state.data.projectToolOverride;
       const data = action.resetTool
-        ? { ...state.data, tool: action.resetTool, baseTool, profileToolDefault, agentModel: "", agentEffort: "" }
+        ? {
+            ...state.data,
+            tool: action.resetTool,
+            baseTool,
+            profileToolDefault,
+            projectToolOverride,
+            agentModel: "",
+            agentEffort: "",
+          }
         : reconciled
-          ? { ...state.data, baseTool, profileToolDefault }
+          ? {
+              ...state.data,
+              baseTool,
+              profileToolDefault,
+              projectToolOverride,
+              ...(lostProjectTool && { tool: profileToolDefault || baseTool, agentModel: "", agentEffort: "" }),
+            }
           : state.data;
       return {
         ...state,
@@ -426,7 +464,7 @@ function reduce(state: WizardState, action: Action): WizardState {
       const keepTool = !!action.skipIfDirty && state.data.toolDirty;
       // The list can already be loaded for this profile when the settings response arrives, so a
       // default it does not offer is not a tool this session can run: keep the fallback instead.
-      const known = state.agentsStatus === "ready" && state.agentsFor === state.data.profile;
+      const known = !!listFor(state, state.data.profile);
       const seededTool =
         known && action.tool && !state.agents.some((a) => a.name === action.tool)
           ? state.data.baseTool || state.data.tool

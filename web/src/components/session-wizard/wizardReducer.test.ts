@@ -332,12 +332,36 @@ describe("tool ownership across profile loads", () => {
     expect(reducer(seeded, defaults({ tool: "claude" })).data.tool).toBe("opencode");
   });
 
-  it("replaces a vanished fallback even while a project's agent is showing", () => {
+  it("drops a project's agent the list that arrives afterwards does not offer", () => {
     const state = makeState({ tool: "codex", baseTool: "ghost", projectToolOverride: "codex" });
     const claude = { name: "claude" } as WizardState["agents"][number];
     const loaded = reducer(state, { type: "SET_AGENTS", agents: [claude], agentsFor: "", agentsProject: "" });
-    expect(loaded.data).toMatchObject({ tool: "codex", baseTool: "claude" });
+    expect(loaded.data).toMatchObject({ tool: "claude", baseTool: "claude", projectToolOverride: undefined });
     expect(reducer(loaded, { type: "SEED_PROJECT_OVERRIDES", overrides: undefined }).data.tool).toBe("claude");
+  });
+
+  it("ignores a project agent the list already loaded for the profile does not offer", () => {
+    const claude = { name: "claude" } as WizardState["agents"][number];
+    const state = run(
+      makeState({ path: "/repo" }),
+      { type: "SET_AGENTS", agents: [claude], agentsFor: "", agentsProject: "" },
+      defaults({ tool: "claude" }),
+    );
+    const seeded = reducer(state, { type: "SEED_PROJECT_OVERRIDES", overrides: { default_tool: "codex" } });
+    expect(seeded.data).toMatchObject({ tool: "claude", baseTool: "claude", projectToolOverride: undefined });
+  });
+
+  it("leaves Scratch on an agent the profile offers when the remembered one is gone", () => {
+    const gemini = { name: "gemini" } as WizardState["agents"][number];
+    const state = reducer(
+      makeState({ path: "/repo", tool: "claude", baseTool: "gone" }),
+      defaults({
+        tool: "claude",
+      }),
+    );
+    const loaded = reducer(state, { type: "SET_AGENTS", agents: [gemini], agentsFor: "", agentsProject: "" });
+    expect(loaded.data.baseTool).toBe("gemini");
+    expect(reducer(loaded, set("scratch", true)).data.tool).toBe("gemini");
   });
 
   it("keeps the fallback in step with a late profile default under a dirty profile", () => {
@@ -397,9 +421,10 @@ describe("tool ownership across profile loads", () => {
 
   it("leaves a project for Scratch with a fallback a late settings response cannot poison", () => {
     const claude = { name: "claude" } as WizardState["agents"][number];
+    const codex = { name: "codex" } as WizardState["agents"][number];
     const state = run(
       makeState({ path: "/repo" }),
-      { type: "SET_AGENTS", agents: [claude], agentsFor: "", agentsProject: "" },
+      { type: "SET_AGENTS", agents: [claude, codex], agentsFor: "", agentsProject: "" },
       defaults({ tool: "claude" }),
       { type: "SEED_PROJECT_OVERRIDES", overrides: { default_tool: "codex" } },
     );

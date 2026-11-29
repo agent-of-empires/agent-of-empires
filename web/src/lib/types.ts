@@ -771,6 +771,8 @@ export interface SuggestionPrepared {
   source_ref: string;
   project: { name: string; path: string } | null;
   tool: string;
+  /** True when a saved preset supplied these values; otherwise `tool` is only the fallback. */
+  customized: boolean;
   /** The view a new session opens in, resolved like the wizard's default. */
   view: "structured" | "terminal";
   yolo: boolean;

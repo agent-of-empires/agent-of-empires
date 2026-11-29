@@ -500,7 +500,9 @@ export function SessionWizard({
           const stored = storedToolRef.current;
           storedToolRef.current = null;
           const resetTool =
-            stored && dataRef.current.tool === stored && !list.some((a) => a.name === stored) ? "claude" : undefined;
+            stored && dataRef.current.tool === stored && !list.some((a) => a.name === stored)
+              ? (list[0]?.name ?? "claude")
+              : undefined;
           return dispatch({
             type: "SET_AGENTS",
             agents: list,

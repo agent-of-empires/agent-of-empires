@@ -2567,6 +2567,20 @@ describe("SessionWizard suggestion source", () => {
     ).toBe(true);
   });
 
+  it("prefills an agent only when a saved preset chose it", async () => {
+    const prepared = {
+      title: "t",
+      initial_prompt: "p",
+      project: null,
+      tool: "claude",
+      customized: false,
+    } as SuggestionPrepared;
+    const source = { label: "G", title: "t", url: "" };
+    // The prepared tool is only the profile fallback here, so a project picked later may replace it.
+    expect(toWizardPrefill(prepared, source).tool).toBeUndefined();
+    expect(toWizardPrefill({ ...prepared, customized: true }, source).tool).toBe("claude");
+  });
+
   it("keeps the preset's worktree over the profile default", async () => {
     const prepared = {
       title: "t",
