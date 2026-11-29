@@ -5210,12 +5210,12 @@ async fn list_sessions_derives_keeps_context_from_the_cached_config() {
         .collect();
     // The row constructor reads no config; only the list overlay can know this wrapper's identity.
     let bare = super::model::session_response_from_instance_with_plan(
+        &crate::acp::AgentRegistry::with_defaults(),
         &sessions[0],
         &crate::json_probe::Memo::default(),
         None,
         crate::daemon::AcpWorkerState::Absent,
-        None,
-        None,
+        (None, None),
         None,
     );
     assert!(!bare.keeps_context);

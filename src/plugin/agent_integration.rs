@@ -3813,7 +3813,7 @@ command = "acme-omp-shim"
                 proxy: AcpProxy {
                     command: "bin/pro\u{1b}xy".into(),
                     protocol_version: 1,
-                    primitive_schema_version: 1,
+                    primitive_schema_version: 2,
                 },
                 adapter: Some(AcpAdapter {
                     upstream_package: "@acme/helper-acp".into(),
