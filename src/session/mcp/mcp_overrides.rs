@@ -88,46 +88,15 @@ fn read_root(content: &str) -> Result<Map<String, Value>> {
     }
 }
 
-/// Apply a mutation to the `mcpServers` object of the global `mcp.json` under an
-/// exclusive lock, preserving every other server and any unknown top-level keys.
-/// The closure's return value is passed back to the caller, so an existence
-/// check and the mutation it gates run inside the same lock (no check-then-act
-/// race against a concurrent surface write).
-fn mutate_servers<T>(mutate: impl FnOnce(&mut Map<String, Value>) -> T) -> Result<T> {
-    let path = global_mcp_path()?;
-    crate::session::storage::LockedDataFile::open(&path)?
-        .update(
-            read_root,
-            |root| Ok(serde_json::to_string_pretty(root)?),
-            |root| -> Result<T> {
-                let mut servers = take_servers(root)?;
-                let out = mutate(&mut servers);
-                root.insert("mcpServers".into(), Value::Object(servers));
-                Ok(out)
-            },
-        )?
-        .map(|(result, _)| result)
-}
-
-/// Take the `mcpServers` object out of the parsed root, defaulting a missing key
-/// to an empty map and rejecting a non-object value.
-fn take_servers(root: &mut Map<String, Value>) -> Result<Map<String, Value>> {
-    match root.remove("mcpServers") {
-        Some(Value::Object(m)) => Ok(m),
-        Some(_) => anyhow::bail!("mcpServers in global mcp.json is not an object"),
-        None => Ok(Map::new()),
-    }
-}
-
 /// Insert or replace a server in the global `mcp.json` by name. Used by both
 /// keep-on-removal ("keep") and conflict resolution ("AoE wins"): the promoted
 /// definition then resolves with provenance `global` and shadows any
 /// same-named agent-native server.
-pub fn upsert_global_server(server: &ProjectMcpServer) -> Result<()> {
+pub fn upsert_global_server(server: &ProjectMcpServer) -> std::result::Result<(), McpWriteError> {
     let entry = server_to_entry(server);
-    let name = server.name.clone();
-    mutate_servers(move |servers| {
-        servers.insert(name, entry);
+    with_user_server(&server.name, |servers| {
+        servers.insert(server.name.clone(), entry);
+        Ok(())
     })
 }
 
@@ -150,6 +119,22 @@ fn with_global_servers<R, E: From<anyhow::Error>>(
             },
         )?
         .map(|(result, _)| result)
+}
+
+/// `with_global_servers` for user-driven writes of `name`: a bundle-owned entry is refused
+/// before any mutation. Only `reconcile_cityhall_servers` may write managed entries.
+fn with_user_server<R>(
+    name: &str,
+    mutate: impl FnOnce(&mut Map<String, Value>) -> std::result::Result<R, McpWriteError>,
+) -> std::result::Result<R, McpWriteError> {
+    with_global_servers(|servers| {
+        if servers.get(name).is_some_and(is_cityhall_managed) {
+            return Err(McpWriteError::ReadOnly(format!(
+                "\"{name}\" is owned by the CityHall config bundle; change it there"
+            )));
+        }
+        mutate(servers)
+    })
 }
 
 /// A secret-bearing key/value. `value: None` keeps the stored value on edit.
@@ -183,16 +168,21 @@ pub enum McpServerInput {
     },
 }
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum McpWriteError {
     /// The caller's input is wrong.
+    #[error("{0}")]
     Invalid(String),
     /// A global server with that name already exists.
+    #[error("{0}")]
     Exists(String),
     /// No such server in any layer.
+    #[error("{0}")]
     NotFound(String),
     /// The server exists but lives in a layer AoE does not own.
+    #[error("{0}")]
     ReadOnly(String),
+    #[error(transparent)]
     Io(anyhow::Error),
 }
 
@@ -321,7 +311,7 @@ pub fn create_global_server(
     input: &McpServerInput,
 ) -> std::result::Result<ProjectMcpServer, McpWriteError> {
     validate_name(name)?;
-    with_global_servers(|servers| {
+    with_user_server(name, |servers| {
         if servers.contains_key(name) {
             return Err(McpWriteError::Exists(name.to_string()));
         }
@@ -345,8 +335,8 @@ pub fn update_global_server_with(
     name: &str,
     input: impl FnOnce(Option<&ProjectMcpServer>) -> std::result::Result<McpServerInput, McpWriteError>,
 ) -> std::result::Result<ProjectMcpServer, McpWriteError> {
-    with_global_servers(|servers| {
-        refuse_if_managed(servers, name)?;
+    with_user_server(name, |servers| {
+        require_present(servers, name)?;
         let stored = stored_server(servers, name);
         let input = input(stored.as_ref())?;
         let server = build_server(name, &input, stored.as_ref())?;
@@ -484,24 +474,21 @@ pub fn reconcile_cityhall_servers(wanted: &[ProjectMcpServer]) -> Result<Vec<Str
 
 /// Removes a global server, leaving everything else in the file as is.
 pub fn delete_global_server(name: &str) -> std::result::Result<(), McpWriteError> {
-    with_global_servers(|servers| {
-        refuse_if_managed(servers, name)?;
+    with_user_server(name, |servers| {
+        require_present(servers, name)?;
         servers.remove(name);
         Ok(())
     })
 }
 
-/// `NotFound` for an absent name, `ReadOnly` for a bundle-owned entry the next apply would revert.
-fn refuse_if_managed(
-    servers: &serde_json::Map<String, Value>,
+fn require_present(
+    servers: &Map<String, Value>,
     name: &str,
 ) -> std::result::Result<(), McpWriteError> {
-    match servers.get(name) {
-        None => Err(missing(name)),
-        Some(entry) if is_cityhall_managed(entry) => Err(McpWriteError::ReadOnly(format!(
-            "\"{name}\" is owned by the CityHall config bundle; change it there"
-        ))),
-        Some(_) => Ok(()),
+    if servers.contains_key(name) {
+        Ok(())
+    } else {
+        Err(missing(name))
     }
 }
 
@@ -570,7 +557,7 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn bundle_managed_servers_cannot_be_edited_or_deleted() {
+    fn bundle_managed_servers_refuse_every_user_write() {
         let _home = set_tmp_home();
         let path = global_mcp_path().unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -582,9 +569,13 @@ mod tests {
         std::fs::write(&path, before).unwrap();
         let input = stdio_input("x", vec![]);
 
-        let update = update_global_server("owned", &input).unwrap_err();
-        let delete = delete_global_server("owned").unwrap_err();
-        for err in [update, delete] {
+        let errors = [
+            create_global_server("owned", &input).unwrap_err(),
+            update_global_server("owned", &input).unwrap_err(),
+            delete_global_server("owned").unwrap_err(),
+            upsert_global_server(&stdio("owned", "x")).unwrap_err(),
+        ];
+        for err in errors {
             let McpWriteError::ReadOnly(m) = err else {
                 panic!("expected ReadOnly, got {err:?}");
             };
@@ -592,6 +583,7 @@ mod tests {
         }
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
 
+        upsert_global_server(&stdio("mine", "m1")).unwrap();
         update_global_server("mine", &stdio_input("m2", vec![])).unwrap();
         delete_global_server("mine").unwrap();
         assert!(matches!(

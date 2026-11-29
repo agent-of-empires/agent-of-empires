@@ -428,6 +428,44 @@ mod tests {
         assert!(r.conflicts.is_empty());
     }
 
+    fn write_managed_fs() -> (std::path::PathBuf, String) {
+        let path = crate::session::get_app_dir().unwrap().join("mcp.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let managed = r#"{ "mcpServers": { "fs": { "command": "bundle",
+            "_aoe": {"managed_by": "cityhall"} } } }"#
+            .to_string();
+        std::fs::write(&path, &managed).unwrap();
+        (path, managed)
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn keep_and_resolve_refuse_a_bundle_owned_name() {
+        let _home = set_tmp_home();
+        let conflict = make_conflict("claude");
+        let fp = conflict.fingerprint();
+        let (path, managed) = write_managed_fs();
+
+        let err = resolve_conflict(&conflict, ConflictWinner::Aoe, &fp).unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<crate::session::mcp::mcp_overrides::McpWriteError>(),
+            Some(crate::session::mcp::mcp_overrides::McpWriteError::ReadOnly(
+                _
+            ))
+        ));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), managed);
+
+        reconcile_agent("claude", &read(r#"{ "mcpServers": {} }"#)).unwrap();
+        let err = keep_removed("claude", "fs").unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<crate::session::mcp::mcp_overrides::McpWriteError>(),
+            Some(crate::session::mcp::mcp_overrides::McpWriteError::ReadOnly(
+                _
+            ))
+        ));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), managed);
+    }
+
     #[test]
     #[serial_test::serial]
     fn resolve_conflict_native_wins_clears_without_global_write() {
