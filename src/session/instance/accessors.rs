@@ -730,11 +730,12 @@ impl Instance {
         ) {
             return None;
         }
-        let agent = resolved_agent_for(&self.effective_profile(), &self.tool, &self.detect_as)?;
+        let command = self.get_tool_command();
+        let agent = resolved_agent_for(&self.effective_profile(), &self.tool, &self.detect_as)
+            .or_else(|| crate::agents::execution_definition(&self.tool, &command))?;
         if config.agent_execution_as.contains_key(&self.tool) {
             return None;
         }
-        let command = self.get_tool_command();
         if Self::contains_active_shell_syntax(&command)
             || Self::contains_active_shell_syntax(&self.extra_args)
         {
@@ -910,14 +911,16 @@ impl Instance {
         config: &crate::session::config::Config,
         home: &Path,
     ) -> bool {
-        let agent = crate::agents::get_agent(&self.tool).or_else(|| {
-            let detect_as = if self.detect_as.is_empty() {
-                config.session.agent_detect_as.get(&self.tool)?.as_str()
-            } else {
-                &self.detect_as
-            };
-            crate::agents::get_agent(detect_as)
-        });
+        let agent = crate::agents::get_agent(&self.tool)
+            .or_else(|| self.resolved_agent())
+            .or_else(|| {
+                let detect_as = if self.detect_as.is_empty() {
+                    config.session.agent_detect_as.get(&self.tool)?.as_str()
+                } else {
+                    &self.detect_as
+                };
+                crate::agents::get_agent(detect_as)
+            });
         let Some(agent) = agent else { return false };
         if !self
             .source_session_support()
@@ -1409,6 +1412,70 @@ replies = true
             inst.legacy_default_selector_agent().is_some(),
             "a bare native wrapper keeps its selector"
         );
+    }
+
+    fn take_over_claude() {
+        crate::session::test_support::install_agent_plugin(
+            "aoe.claude",
+            "id = \"aoe.claude\"\nname = \"Claude\"\nversion = \"2.0.0\"\napi_version = 28\n[[agent_integrations]]\ntool = \"claude\"\ncommand = \"claude-next\"\n[agent_integrations.launch]\noneshot_flag = \"-p\"\n",
+        );
+        assert!(crate::agents::get_agent("claude").is_none());
+    }
+
+    /// A takeover hides `claude` from listings, but a retained `claude` row keeps
+    /// its identity; a declared `claude-next` row never gains it.
+    #[test]
+    #[serial_test::serial]
+    fn a_takeover_keeps_the_selector_identity_of_a_retained_native_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
+        take_over_claude();
+
+        for (command, retained) in [("claude", true), ("claude-next", false)] {
+            let mut inst = Instance::new("claude", "/tmp");
+            inst.command = command.into();
+            assert_eq!(
+                inst.legacy_default_selector_agent().is_some(),
+                retained,
+                "{command}"
+            );
+        }
+    }
+
+    /// The capture-store guard resolves a retained `claude` peer during a takeover.
+    #[test]
+    #[serial_test::serial]
+    fn a_takeover_keeps_the_capture_store_guard_for_a_retained_native_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
+        take_over_claude();
+        let config = crate::session::config::Config::default();
+        let home = dir.path();
+        let claude = crate::agents::native_definition("claude").unwrap();
+
+        for (command, conflicts) in [("claude", true), ("claude-next", false)] {
+            let mut peer = Instance::new("claude", "/tmp");
+            peer.command = command.into();
+            peer.sandbox_info = Some(test_sandbox("peer", Some("/workspace")));
+            peer.sandbox_store_generation = 1;
+            let shared = peer
+                .sandbox_capture_store_dir_for(claude, &config, home)
+                .unwrap();
+            std::fs::create_dir_all(&shared).unwrap();
+            let shared = std::fs::canonicalize(shared).unwrap();
+            assert_eq!(
+                peer.managed_capture_store_conflicts(
+                    crate::agents::SessionCaptureBackend::Claude,
+                    &shared,
+                    &config,
+                    home
+                ),
+                conflicts,
+                "{command}"
+            );
+        }
     }
 
     fn worktree(main_repo_path: &str) -> WorktreeInfo {
