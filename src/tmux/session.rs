@@ -2396,6 +2396,33 @@ impl Session {
         armed
     }
 
+    /// Release the lease and pipe-owner marker without closing the pane pipe,
+    /// for a channel whose reader already lost its pipe: any pipe now on the
+    /// pane belongs to someone else.
+    pub(crate) fn release_vt_pipe_lease_with_deadline(
+        &self,
+        owner_id: &str,
+        deadline: &crate::tmux::TmuxCommandDeadline,
+    ) {
+        let owner_format = Self::tmux_format_literal(owner_id);
+        let pipe_owned_condition = format!("#{{==:#{{{VT_PIPE_OWNER_OPT}}},{owner_format}}}");
+        let session_target = Self::tmux_command_string_literal(&format!("={}:", self.name));
+        let clear_marker = format!("set-option -u -t {session_target} {VT_PIPE_OWNER_OPT}");
+        let mut command = crate::tmux::tmux_command();
+        command.args([
+            "if-shell",
+            "-t",
+            &format!("={}:", self.name),
+            "-F",
+            &pipe_owned_condition,
+            &clear_marker,
+        ]);
+        if let Err(error) = deadline.run(&mut command) {
+            tracing::debug!(target: "tmux.command", %error, "pipe marker release failed");
+        }
+        self.release_vt_owner_with_deadline(owner_id, deadline);
+    }
+
     /// Release the lease and close the pane pipe iff this exact channel
     /// generation still owns them. The pipe closes only when the pipe-owner
     /// option matches, so a rejected arm over a user's own pipe-pane, or a

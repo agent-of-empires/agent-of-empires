@@ -3709,14 +3709,17 @@ impl Osc52Channel {
             .refresh_vt_owner_with_deadline(&self.owner_id, deadline);
     }
     pub(crate) fn shutdown_with_deadline(&self, deadline: &crate::tmux::TmuxCommandDeadline) {
+        let pipe_lost = !self.alive.load(Ordering::Relaxed);
         if self.stop.swap(true, Ordering::Relaxed) {
             return;
         }
-        crate::tmux::Session::from_name(&self.name).release_vt_pipe_owner_with_deadline(
-            &self.owner_id,
-            &self.target,
-            deadline,
-        );
+        let session = crate::tmux::Session::from_name(&self.name);
+        if pipe_lost {
+            // The reader hit EOF, so a pipe on the pane is now the user's.
+            session.release_vt_pipe_lease_with_deadline(&self.owner_id, deadline);
+        } else {
+            session.release_vt_pipe_owner_with_deadline(&self.owner_id, &self.target, deadline);
+        }
         let _ = UnixStream::connect(&self.sock_path);
         if let Some(reader) = self.reader.lock().unwrap().take() {
             let _ = reader.join();
@@ -6776,6 +6779,90 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         drop(conn);
         let _ = reader.join();
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn osc52_shutdown_closes_a_live_pipe_but_not_a_replaced_one() {
+        if !crate::tmux::test_helpers::tmux_available() {
+            eprintln!("Skipping test: tmux not available");
+            return;
+        }
+        let guard = crate::tmux::test_helpers::TmuxTestSession::new("aoe_test_osc52_replaced");
+        let mut args: Vec<String> = ["new-session", "-d", "-s", guard.name(), "cat"]
+            .iter()
+            .map(|arg| arg.to_string())
+            .collect();
+        crate::tmux::utils::append_pane_base_index_args(&mut args, guard.name());
+        let created = crate::tmux::tmux_command()
+            .args(&args)
+            .output()
+            .expect("tmux new-session");
+        assert!(created.status.success());
+        let pane = crate::tmux::test_helpers::only_pane_id(guard.name());
+        let show = |format: &str| {
+            let output = crate::tmux::tmux_command()
+                .args(["display-message", "-p", "-t", &pane, format])
+                .output()
+                .expect("tmux display-message");
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        };
+        let session = crate::tmux::Session::from_name(guard.name());
+        let deadline = crate::tmux::TmuxCommandDeadline::new();
+
+        // `pipe_lost` mirrors the reader hitting EOF after a foreign pipe-pane.
+        for (pipe_lost, owner, pane_pipe) in [(false, "osc-live", "0"), (true, "osc-lost", "1")] {
+            assert_eq!(
+                session.claim_vt_owner_with_deadline(
+                    owner,
+                    crate::tmux::session::VT_OWNER_TTL,
+                    &deadline
+                ),
+                OwnerClaim::Claimed
+            );
+            assert!(session.arm_vt_pipe_if_owner_with_deadline(
+                owner,
+                &pane,
+                "-O",
+                "cat >/dev/null",
+                true,
+                &deadline,
+            ));
+            if pipe_lost {
+                let replaced = crate::tmux::tmux_command()
+                    .args(["pipe-pane", "-O", "-t", &pane, "cat >/dev/null"])
+                    .output()
+                    .expect("user pipe-pane");
+                assert!(replaced.status.success());
+            }
+            let dir = tempfile::tempdir().expect("tempdir");
+            let channel = Osc52Channel {
+                name: guard.name().to_string(),
+                owner_id: owner.to_string(),
+                target: pane.clone(),
+                clipboard: Arc::new(Mutex::new(None)),
+                clipboard_seq: Arc::new(AtomicU64::new(0)),
+                alive: Arc::new(AtomicBool::new(!pipe_lost)),
+                output: Arc::new(tokio::sync::watch::channel(0u64).0),
+                stop: Arc::new(AtomicBool::new(false)),
+                reader: Mutex::new(None),
+                sock_dir: dir.path().join("sock"),
+                sock_path: dir.path().join("sock").join("s.sock"),
+                last_owner_hb: Mutex::new(Instant::now()),
+            };
+            channel.shutdown_with_deadline(&deadline);
+            assert_eq!(show("#{pane_pipe}"), pane_pipe, "pipe_lost={pipe_lost}");
+            for opt in ["@aoe_vt_owner", "@aoe_vt_pipe_owner"] {
+                assert_eq!(
+                    show(&format!("#{{{opt}}}")),
+                    "",
+                    "{opt} pipe_lost={pipe_lost}"
+                );
+            }
+            let _ = crate::tmux::tmux_command()
+                .args(["pipe-pane", "-t", &pane])
+                .output();
+        }
     }
 
     #[test]
