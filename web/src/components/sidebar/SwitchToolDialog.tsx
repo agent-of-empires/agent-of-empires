@@ -53,13 +53,17 @@ export function SwitchToolDialog({
       setError(result.message ?? "please try again.");
     }
   };
-  useConfirmKeys(onClose, () => void confirm(), busy);
+  // Closing mid-request would hide a refusal.
+  const dismiss = () => {
+    if (!busy) onClose();
+  };
+  useConfirmKeys(dismiss, () => void confirm(), busy);
 
   return (
     <Dialog
       id="switch-tool-dialog"
       title="Switch agent"
-      onDismiss={onClose}
+      onDismiss={dismiss}
       footer={
         <>
           <CancelButton onClick={onClose} disabled={busy} />
