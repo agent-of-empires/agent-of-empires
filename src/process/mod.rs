@@ -2706,10 +2706,11 @@ fn signal_process_tree(pid: u32, signal: Signal) {
 mod tests {
     use super::*;
 
-    /// Settles a runner whose Agent started `escapee_perl` in a session of its own, and says
-    /// whether that process is still executing afterwards.
+    /// Settles a runner whose Agent started a perl child in a session of its own, and says
+    /// whether that child is still executing afterwards. The child runs `setup`, prints
+    /// `ready`, then runs `block`; settlement starts only after `ready`.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn escapee_survives_settle(escapee_perl: &str, grace: Duration) -> bool {
+    fn escapee_survives_settle(setup: &str, block: &str, grace: Duration) -> bool {
         use std::io::{BufRead, BufReader};
         use std::os::unix::process::CommandExt;
         use std::process::{Command, Stdio};
@@ -2726,17 +2727,30 @@ mod tests {
             .arg("-c")
             .arg(r#"perl -MPOSIX -e "$1" & echo $!; exec cat"#)
             .arg("sh")
-            .arg(format!("POSIX::setsid(); {escapee_perl}"))
+            .arg(format!(
+                r#"$|=1; POSIX::setsid(); {setup} print "ready\n"; {block}"#
+            ))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .process_group(0)
             .spawn()
             .unwrap();
-        let mut line = String::new();
-        BufReader::new(runner.stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap();
-        let child: u32 = line.trim().parse().unwrap();
+        // The shell prints the child's pid and the child prints `ready`, in either order.
+        let mut lines = BufReader::new(runner.stdout.take().unwrap());
+        let (mut child, mut ready) = (None, false);
+        while child.is_none() || !ready {
+            let mut line = String::new();
+            assert_ne!(
+                lines.read_line(&mut line).unwrap(),
+                0,
+                "runner output ended"
+            );
+            match line.trim() {
+                "ready" => ready = true,
+                pid => child = Some(pid.parse::<u32>().unwrap()),
+            }
+        }
+        let child = child.unwrap();
         let _child_guard = KillOnDrop(child);
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -2764,7 +2778,7 @@ mod tests {
     #[test]
     fn settle_stops_a_setsid_descendant_outside_the_runner_group() {
         assert!(
-            !escapee_survives_settle(r#"exec "sleep", "600""#, Duration::from_secs(2)),
+            !escapee_survives_settle("", r#"exec "sleep", "600""#, Duration::from_secs(2)),
             "setsid child survived"
         );
     }
@@ -2773,9 +2787,9 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn settle_kills_a_descendant_that_execs_instead_of_dying_on_term() {
-        let script = r#"$SIG{TERM} = sub { exec "sleep", "600" }; sleep 600"#;
+        let handler = r#"$SIG{TERM} = sub { exec "sleep", "600" };"#;
         assert!(
-            !escapee_survives_settle(script, Duration::from_secs(1)),
+            !escapee_survives_settle(handler, "sleep 600", Duration::from_secs(1)),
             "a descendant that execed on TERM survived"
         );
     }
