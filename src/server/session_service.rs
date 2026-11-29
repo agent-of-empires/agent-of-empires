@@ -1455,9 +1455,9 @@ impl SessionService {
             published.disposition,
             crate::acp::supervisor::PromptDisposition::Forward
         ) && receiver_ready
-            && takes_default_instructions(text, synthesized, origin)
         {
-            self.with_default_instructions(id, text, published.seq)
+            let eligible = takes_default_instructions(text, synthesized, origin);
+            self.with_default_instructions(id, text, published.seq, eligible)
                 .await
         } else {
             text.to_string()
@@ -1516,10 +1516,10 @@ impl SessionService {
     }
 
     /// `text` with the configured default instructions prepended when it is the
-    /// session's first eligible prompt; `text` unchanged otherwise.
+    /// session's first prompt and `eligible`; `text` unchanged otherwise.
     ///
-    /// The first eligible prompt consumes `default_instructions_sent` whether or
-    /// not instructions are set, so a later setting never reaches a running
+    /// The first prompt of any kind consumes `default_instructions_sent`, set or
+    /// not, so a later setting or retention pruning never reaches a running
     /// session, and only the claim's winner prepends. A session whose history
     /// predates the flag consumes it without prepending, because `seq` is not
     /// its first retained prompt.
@@ -1528,6 +1528,7 @@ impl SessionService {
         id: &str,
         text: &str,
         seq: Option<u64>,
+        eligible: bool,
     ) -> String {
         let Some(seq) = seq else {
             tracing::warn!(target: "server.session_service", session = %id, "default instructions skipped: prompt not persisted");
@@ -1551,13 +1552,18 @@ impl SessionService {
         let is_first =
             tokio::task::spawn_blocking(move || store.first_user_prompt_seq(&sid) == Some(seq))
                 .await;
-        let claimed = self
-            .mutate_instance_persisted(id, |inst| {
-                !std::mem::replace(&mut inst.default_instructions_sent, true)
+        let claim = self
+            .mutate_instance_persisted_with(id, false, |inst| {
+                let claimed = !std::mem::replace(&mut inst.default_instructions_sent, true);
+                let undo: Option<Undo> = claimed.then(|| {
+                    Box::new(|inst: &mut crate::session::Instance| {
+                        inst.default_instructions_sent = false
+                    }) as Undo
+                });
+                (claimed, undo)
             })
-            .await
-            .unwrap_or(false);
-        if !claimed || !matches!(is_first, Ok(true)) {
+            .await;
+        if !(eligible && matches!(claim, Some((true, true))) && matches!(is_first, Ok(true))) {
             return text.to_string();
         }
         let loaded = tokio::task::spawn_blocking(move || {
@@ -3927,11 +3933,25 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn default_instructions_apply_once_across_event_retention() {
+        // (first text, session id, expected payloads)
+        let cases = [
+            ("one", "retained", ["Be terse.\n\none", "two"]),
+            ("/compact", "retained-cmd", ["/compact", "two"]),
+        ];
+        for (first, id, expected) in cases {
+            default_instructions_once_after_retention(first, id, expected).await;
+        }
+    }
+
+    async fn default_instructions_once_after_retention(
+        first: &'static str,
+        id: &'static str,
+        expected: [&str; 2],
+    ) {
         let home = crate::session::test_support::isolate_app_dir();
         let config = crate::session::get_app_dir().unwrap().join("config.toml");
         std::fs::create_dir_all(config.parent().unwrap()).unwrap();
         std::fs::write(&config, "[session]\ndefault_instructions = \"Be terse.\"\n").unwrap();
-        let id = "retained";
         let row = structured_idle_row(id, "claude");
         let storage = crate::session::Storage::new_unwatched("default").unwrap();
         storage
@@ -3984,22 +4004,22 @@ mod tests {
             }
         };
 
-        let first_seq = send("one").await;
-        assert_eq!(store.first_user_prompt("retained").as_deref(), Some("one"));
+        send(first).await;
+        assert_eq!(store.first_user_prompt(id).as_deref(), Some(first));
 
-        // Far above the supervisor's own seqs so the later prompt never collides.
-        for n in 1..=3 {
-            let chunk = crate::acp::state::Event::AgentMessageChunk {
-                text: "x".into(),
-                message_id: None,
-            };
-            store.record(id, first_seq + 1000 + n, &chunk).unwrap();
-        }
+        // Retention pruning the first prompt, with the next prompt still retained.
+        store
+            .hold_writer()
+            .execute(
+                "DELETE FROM acp_events WHERE session_id = ?1 AND discriminant = 'UserPromptSent'",
+                [id],
+            )
+            .unwrap();
         assert_eq!(store.first_user_prompt_seq(id), None);
 
         send("two").await;
         service.acp_supervisor.test_flush_worker_commands(id).await;
-        assert_eq!(*prompts.lock().unwrap(), ["Be terse.\n\none", "two"]);
+        assert_eq!(*prompts.lock().unwrap(), expected);
 
         let on_disk = storage.load().unwrap();
         assert!(on_disk
