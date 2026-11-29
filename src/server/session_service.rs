@@ -1521,8 +1521,7 @@ impl SessionService {
     /// not, so a later setting or retention pruning never reaches a running
     /// session, and only the claim's winner prepends. A failed claim write keeps
     /// the flag consumed in memory rather than undoing it, so the next prompt
-    /// cannot look first. A session whose history predates the flag consumes it
-    /// without prepending, because `seq` is not its first retained prompt.
+    /// cannot look first. Migration v071 sets the flag on sessions that predate it.
     async fn with_default_instructions(
         self: &Arc<Self>,
         id: &str,
@@ -1530,10 +1529,10 @@ impl SessionService {
         seq: Option<u64>,
         eligible: bool,
     ) -> String {
-        let Some(seq) = seq else {
+        if seq.is_none() {
             tracing::warn!(target: "server.session_service", session = %id, "default instructions skipped: prompt not persisted");
             return text.to_string();
-        };
+        }
         let (profile, project_path) = {
             let instances = self.instances.read().await;
             let Some(inst) = instances.iter().find(|i| i.id == id) else {
@@ -1547,11 +1546,6 @@ impl SessionService {
                 std::path::PathBuf::from(&inst.project_path),
             )
         };
-        let store = Arc::clone(&self.acp_event_store);
-        let sid = id.to_string();
-        let is_first =
-            tokio::task::spawn_blocking(move || store.first_user_prompt_seq(&sid) == Some(seq))
-                .await;
         let claim = self
             .mutate_instance_persisted_with(id, false, |inst| {
                 (
@@ -1560,7 +1554,7 @@ impl SessionService {
                 )
             })
             .await;
-        if !(eligible && matches!(claim, Some((true, true))) && matches!(is_first, Ok(true))) {
+        if !(eligible && matches!(claim, Some((true, true)))) {
             return text.to_string();
         }
         let loaded = tokio::task::spawn_blocking(move || {
@@ -1570,7 +1564,7 @@ impl SessionService {
         })
         .await;
         match loaded {
-            Ok(instructions) => prepend_instructions(instructions.as_deref(), true, text),
+            Ok(instructions) => prepend_instructions(instructions.as_deref(), text),
             Err(e) => {
                 tracing::warn!(target: "server.session_service", session = %id, error = %e, "default instructions skipped: config load failed");
                 text.to_string()
@@ -3876,10 +3870,10 @@ fn takes_default_instructions(
 }
 
 /// `instructions` and a blank line before `text`, when the instructions are
-/// non-blank and `text` is the session's first prompt.
-fn prepend_instructions(instructions: Option<&str>, is_first: bool, text: &str) -> String {
+/// non-blank.
+fn prepend_instructions(instructions: Option<&str>, text: &str) -> String {
     match instructions.map(str::trim) {
-        Some(i) if is_first && !i.is_empty() => format!("{i}\n\n{text}"),
+        Some(i) if !i.is_empty() => format!("{i}\n\n{text}"),
         _ => text.to_string(),
     }
 }
@@ -3908,50 +3902,53 @@ mod tests {
             );
         }
 
-        // (instructions, is_first, text, expected)
+        // (instructions, text, expected)
         let cases = [
-            (Some("Be terse."), true, "hi", "Be terse.\n\nhi"),
-            (Some("  Be terse.\n"), true, "hi", "Be terse.\n\nhi"),
-            (Some("Be terse."), false, "hi", "hi"),
-            (Some("  \n"), true, "hi", "hi"),
-            (None, true, "hi", "hi"),
+            (Some("Be terse."), "hi", "Be terse.\n\nhi"),
+            (Some("  Be terse.\n"), "hi", "Be terse.\n\nhi"),
+            (Some("  \n"), "hi", "hi"),
+            (None, "hi", "hi"),
         ];
-        for (instructions, is_first, text, expected) in cases {
+        for (instructions, text, expected) in cases {
             assert_eq!(
-                prepend_instructions(instructions, is_first, text),
+                prepend_instructions(instructions, text),
                 expected,
-                "{instructions:?} first={is_first}"
+                "{instructions:?}"
             );
         }
     }
 
-    /// The first-prompt decision survives event retention: once the first
-    /// `UserPromptSent` is pruned, a later prompt is not treated as the first.
+    /// The default instructions decision is durable: once the first
+    /// `UserPromptSent` is pruned, a later prompt is not prefixed.
     #[tokio::test]
     #[serial_test::serial]
     async fn default_instructions_apply_once_across_event_retention() {
         // (first text, session id, expected payloads)
-        let cases: [(&str, &str, &[&str]); 3] = [
-            ("one", "retained", &["Be terse.\n\none", "two"]),
-            ("/compact", "retained-cmd", &["/compact", "two"]),
+        let cases: [(&str, &str, bool, &[&str]); 4] = [
+            ("one", "retained", false, &["Be terse.\n\none", "two"]),
+            ("/compact", "retained-cmd", false, &["/compact", "two"]),
             // A driven reset forwards no prompt, but still consumes the flag.
-            ("/clear", "retained-clear", &["two"]),
+            ("/clear", "retained-clear", false, &["two"]),
+            // A session that predates the setting arrives with the flag set (v071).
+            ("one", "retained-legacy", true, &["one", "two"]),
         ];
-        for (first, id, expected) in cases {
-            default_instructions_once_after_retention(first, id, expected).await;
+        for (first, id, sent, expected) in cases {
+            default_instructions_once_after_retention(first, id, sent, expected).await;
         }
     }
 
     async fn default_instructions_once_after_retention(
         first: &'static str,
         id: &'static str,
+        sent_at_creation: bool,
         expected: &[&str],
     ) {
         let home = crate::session::test_support::isolate_app_dir();
         let config = crate::session::get_app_dir().unwrap().join("config.toml");
         std::fs::create_dir_all(config.parent().unwrap()).unwrap();
         std::fs::write(&config, "[session]\ndefault_instructions = \"Be terse.\"\n").unwrap();
-        let row = structured_idle_row(id, "claude");
+        let mut row = structured_idle_row(id, "claude");
+        row.default_instructions_sent = sent_at_creation;
         let storage = crate::session::Storage::new_unwatched("default").unwrap();
         storage
             .update(|instances, _| {
@@ -4020,7 +4017,6 @@ mod tests {
                 [id],
             )
             .unwrap();
-        assert_eq!(store.first_user_prompt_seq(id), None);
 
         send("two").await;
         service.acp_supervisor.test_flush_worker_commands(id).await;

@@ -240,27 +240,6 @@ impl EventStore {
         }
     }
 
-    /// Seq of the session's first `UserPromptSent`.
-    pub fn first_user_prompt_seq(&self, session_id: &str) -> Option<u64> {
-        logged(
-            self.conn()
-                .query_row(
-                    "SELECT seq FROM acp_events
-                     WHERE session_id = ?1
-                       AND discriminant = 'UserPromptSent'
-                     ORDER BY seq ASC
-                     LIMIT 1",
-                    params![session_id],
-                    |row| row.get::<_, i64>(0),
-                )
-                .optional(),
-            "first_user_prompt_seq query",
-            session_id,
-        )
-        .flatten()
-        .and_then(|seq| u64::try_from(seq).ok())
-    }
-
     /// The first prompt and the agent prose of its turn (up to the first
     /// `Stopped`, whatever the reason), capped at `max_agent_bytes`.
     pub fn first_turn_context(
@@ -974,8 +953,6 @@ mod tests {
             Some("first prompt")
         );
         assert!(store.first_user_prompt("s-2").is_none());
-        assert_eq!(store.first_user_prompt_seq("s-1"), Some(1));
-        assert_eq!(store.first_user_prompt_seq("s-2"), None);
 
         // (events, expected agent prose)
         let cases = [
