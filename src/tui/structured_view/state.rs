@@ -19,7 +19,7 @@ use crate::acp::state::{AvailableCommand, SessionNotice};
 use crate::daemon::DaemonEndpoint;
 use crate::daemon::QueuedPromptEntry;
 use crate::plugin::ui_state::{Notification, UiSnapshot};
-use crate::session::config::NoticePolicy;
+use crate::session::config::{NoticeDisplay, NoticePolicy};
 use crate::tui::components::hover::HoverState;
 use crate::tui::plugin_ui;
 use crate::tui::styles::Theme;
@@ -414,8 +414,8 @@ impl StructuredViewState {
             .iter()
             .filter(|n| {
                 !self.dismissed_notices.contains(&n.id)
-                    && !policy.hides(&n.severity, std::time::Duration::ZERO)
-                    && policy.hides(&n.severity, std::time::Duration::MAX)
+                    && n.severity != "error"
+                    && policy.display == NoticeDisplay::Timeout
             })
             .filter_map(|n| first_seen.get(&n.id).map(|seen| *seen + timeout))
             .filter(|deadline| *deadline > now)
@@ -852,7 +852,6 @@ mod tests {
     #[test]
     fn next_notice_deadline_follows_the_policy() {
         use crate::acp::state::SessionNotice;
-        use crate::session::config::NoticeDisplay;
         use std::time::Duration;
 
         let notice = |id: &str, severity: &str| SessionNotice {
