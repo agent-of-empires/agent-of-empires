@@ -736,6 +736,32 @@ mod tests {
     }
 
     #[test]
+    fn a_cached_stamp_is_invalidated_by_ctime_alone() {
+        use std::os::unix::fs::MetadataExt;
+        let (_dir, roots, instance) = fixture();
+        let target = roots[0].join("a.txt");
+        fs::write(&target, "original").unwrap();
+        let modified = fs::metadata(&target).unwrap().modified().unwrap();
+        let before = poll_at(&roots, &instance, "a.txt", cacheable()).unwrap();
+        let ctime = |m: &fs::Metadata| (m.ctime(), m.ctime_nsec());
+        let cached = ctime(&fs::metadata(&target).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // A coarse clock may not have ticked since the cached write.
+        while ctime(&fs::metadata(&target).unwrap()) == cached {
+            assert!(Instant::now() < deadline, "ctime never advanced");
+            fs::write(&target, "0riginal").unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&target)
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_modified(modified))
+                .unwrap();
+        }
+        let after = poll_at(&roots, &instance, "a.txt", cacheable()).unwrap();
+        assert_ne!(after.version, before.version);
+    }
+
+    #[test]
     fn stamps_inside_or_after_the_racy_window_are_not_trusted() {
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
         let stamp = |mtime: u64, ctime: u64| Stamp {
