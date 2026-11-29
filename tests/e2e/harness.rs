@@ -1822,6 +1822,7 @@ fn tui_launch_sets_autostart_policy_on_a_running_tmux_server() {
             .env("XDG_CONFIG_HOME", harness.home_path().join(".config"))
             .env("PATH", harness.env_path())
             .env_remove("AOE_NO_AUTOSTART")
+            .env_remove("CLAUDE_CONFIG_DIR")
             .envs(harness.extra_env.iter().map(|(key, value)| (key, value)));
         for key in &harness.extra_env_remove {
             tmux.env_remove(key);
@@ -1907,7 +1908,8 @@ fn tui_launch_isolates_daemon_endpoint_from_the_tmux_server() {
             let mut tmux = harness.tmux();
             tmux.env("HOME", harness.home_path())
                 .env("XDG_CONFIG_HOME", harness.home_path().join(".config"))
-                .env("PATH", harness.env_path());
+                .env("PATH", harness.env_path())
+                .env_remove("CLAUDE_CONFIG_DIR");
             for (key, value) in &harness.extra_env {
                 tmux.env(key, value);
             }
