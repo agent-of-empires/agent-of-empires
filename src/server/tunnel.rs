@@ -18,6 +18,8 @@ pub struct TunnelHandle {
     cancel: CancellationToken,
     /// Tailscale only: whether `/` on the Funnel port still routes to this daemon.
     funnel: Option<FunnelRoute>,
+    /// Tailnet only: removes the route if the handle is dropped without `shutdown`.
+    tailnet_route: Option<TailnetRouteGuard>,
 }
 
 struct FunnelRoute {
@@ -71,16 +73,14 @@ enum TunnelKind {
     },
     Tailscale,
     /// A private `tailscale serve` route on :443, removed on shutdown.
-    Tailnet {
-        program: std::ffi::OsString,
-    },
+    Tailnet,
 }
 
 impl TunnelKind {
     /// Cloudflare tunnels set `cf-connecting-ip`; Tailscale Funnel and Serve rewrite
     /// `x-forwarded-for` but pass a caller's `cf-connecting-ip` through.
     fn sets_cf_connecting_ip(&self) -> bool {
-        !matches!(self, Self::Tailscale | Self::Tailnet { .. })
+        !matches!(self, Self::Tailscale | Self::Tailnet)
     }
 
     /// Short label for `serve.mode` and the TUI status bar.
@@ -88,7 +88,7 @@ impl TunnelKind {
         match self {
             Self::Quick | Self::Named { .. } => "tunnel",
             Self::Tailscale => "tailscale",
-            Self::Tailnet { .. } => "tailnet",
+            Self::Tailnet => "tailnet",
         }
     }
 }
@@ -103,7 +103,7 @@ impl TunnelHandle {
     }
 
     pub fn is_tailnet(&self) -> bool {
-        matches!(self.kind, TunnelKind::Tailnet { .. })
+        matches!(self.kind, TunnelKind::Tailnet)
     }
 
     /// Tailscale only: whether `/` on the Funnel port routes to this daemon, so its URL may be advertised.
@@ -165,6 +165,7 @@ impl TunnelHandle {
             kind: TunnelKind::Quick,
             cancel: CancellationToken::new(),
             funnel: None,
+            tailnet_route: None,
         })
     }
 
@@ -227,6 +228,7 @@ impl TunnelHandle {
             },
             cancel: CancellationToken::new(),
             funnel: None,
+            tailnet_route: None,
         })
     }
 
@@ -437,6 +439,7 @@ impl TunnelHandle {
                 https_port,
                 reach: tokio::sync::watch::Sender::new(FunnelReach::Ours),
             }),
+            tailnet_route: None,
         })
     }
 
@@ -469,7 +472,8 @@ impl TunnelHandle {
                 )
             })??;
 
-        let lock = lock_funnel_starts(lock).await?;
+        // Held until this start finishes; declared before the guard so a failed start removes its route first.
+        let _lock = lock_funnel_starts(lock).await?;
         let status = Command::new(program)
             .args(["serve", "status", "--json"])
             .stdin(std::process::Stdio::null())
@@ -483,11 +487,11 @@ impl TunnelHandle {
         let target = format!("http://127.0.0.1:{local_port}");
         info!("Running `tailscale serve --bg --https={TAILNET_HTTPS_PORT} {target}`");
         // Port 443 was empty, so a start that fails or is cancelled removes whatever it left there.
-        let mut guard = TailnetStartGuard {
+        // The guard then moves into the handle, so a later startup failure removes it too.
+        let mut guard = TailnetRouteGuard {
             program: program.to_owned(),
             port: local_port,
             armed: true,
-            _lock: lock,
         };
         let serve = Command::new(program)
             .args([
@@ -518,7 +522,6 @@ impl TunnelHandle {
         if let Some(error) = error {
             return Err(guard.fail(error).await);
         }
-        guard.disarm();
         let url = format!("https://{host}");
         info!(url = %url, "Tailnet route established");
 
@@ -526,11 +529,10 @@ impl TunnelHandle {
             child: None,
             url,
             port: local_port,
-            kind: TunnelKind::Tailnet {
-                program: program.to_owned(),
-            },
+            kind: TunnelKind::Tailnet,
             cancel: CancellationToken::new(),
             funnel: None,
+            tailnet_route: Some(guard),
         })
     }
 
@@ -541,26 +543,18 @@ impl TunnelHandle {
         // Brief yield to let the monitor task observe cancellation
         tokio::task::yield_now().await;
 
-        if let TunnelKind::Tailnet { program } = self.kind {
-            let port = self.port;
-            match tokio::task::spawn_blocking(move || {
-                remove_tailnet_route(&program, port, TAILNET_REMOVE_BUDGET)
-            })
-            .await
-            {
-                Ok(Ok(true)) => tracing::info!(target: "serve.tunnel", "Removed the tailnet route"),
-                Ok(Ok(false)) => tracing::warn!(
+        if let Some(mut route) = self.tailnet_route {
+            match route.remove().await {
+                Ok(true) => tracing::info!(target: "serve.tunnel", "Removed the tailnet route"),
+                Ok(false) => tracing::warn!(
                     target: "serve.tunnel",
                     "The tailnet route on :443 is no longer this daemon's, so it was left in place"
                 ),
-                Ok(Err(why)) => tracing::warn!(
+                Err(why) => tracing::warn!(
                     target: "serve.tunnel",
                     %why,
                     "Couldn't remove the tailnet route; run `tailscale serve --https=443 off`"
                 ),
-                Err(error) => {
-                    tracing::warn!(target: "serve.tunnel", %error, "tailnet route removal task failed")
-                }
             }
             return;
         }
@@ -704,7 +698,7 @@ async fn restart_tunnel(kind: &TunnelKind, port: u16) -> anyhow::Result<Child> {
                 .spawn()?;
             Ok(child)
         }
-        TunnelKind::Tailscale | TunnelKind::Tailnet { .. } => {
+        TunnelKind::Tailscale | TunnelKind::Tailnet => {
             // Unreachable in practice.
             anyhow::bail!("restart_tunnel called for Tailscale; no child process exists")
         }
@@ -1228,44 +1222,44 @@ fn remove_tailnet_route(
     }
 }
 
-/// Removes the route a `--tailnet` start added unless the start finishes. `fail` covers error
-/// returns; `Drop` covers a cancelled start.
-struct TailnetStartGuard {
+/// Removes the route `--tailnet` added unless `remove` or `fail` already did. It lives in the
+/// `TunnelHandle`, so any start that fails or is cancelled after the route exists, and a handle
+/// dropped without `shutdown`, take the route down through `Drop`.
+struct TailnetRouteGuard {
     program: std::ffi::OsString,
     port: u16,
     armed: bool,
-    /// The cross-daemon start lock; a field, so it is released only after `Drop::drop` runs.
-    _lock: std::fs::File,
 }
 
-impl TailnetStartGuard {
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-
-    async fn fail(&mut self, error: anyhow::Error) -> anyhow::Error {
+impl TailnetRouteGuard {
+    /// Disarms, then removes the route if it is still this daemon's; see `remove_tailnet_route`.
+    async fn remove(&mut self) -> Result<bool, String> {
         self.armed = false;
         let (program, port) = (self.program.clone(), self.port);
-        match tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             remove_tailnet_route(&program, port, TAILNET_REMOVE_BUDGET)
         })
         .await
-        {
-            Ok(Err(why)) => anyhow::anyhow!(
+        .unwrap_or_else(|e| Err(format!("removal task failed: {e}")))
+    }
+
+    async fn fail(&mut self, error: anyhow::Error) -> anyhow::Error {
+        match self.remove().await {
+            Err(why) => anyhow::anyhow!(
                 "{error:#}. Couldn't remove the tailnet route ({why}); run `tailscale serve \
                  --https=443 off`"
             ),
-            _ => error,
+            Ok(_) => error,
         }
     }
 }
 
-impl Drop for TailnetStartGuard {
+impl Drop for TailnetRouteGuard {
     fn drop(&mut self) {
         if self.armed {
             if let Err(why) = remove_tailnet_route(&self.program, self.port, TAILNET_REMOVE_BUDGET)
             {
-                warn!(target: "serve.tunnel", %why, "Couldn't remove the route a cancelled tailnet start added");
+                warn!(target: "serve.tunnel", %why, "Couldn't remove the tailnet route on drop; run `tailscale serve --https=443 off`");
             }
         }
     }
@@ -2109,12 +2103,7 @@ mod tests {
                 true,
             ),
             (TunnelKind::Tailscale, false),
-            (
-                TunnelKind::Tailnet {
-                    program: "tailscale".into(),
-                },
-                false,
-            ),
+            (TunnelKind::Tailnet, false),
         ] {
             assert_eq!(
                 kind.sets_cf_connecting_ip(),
@@ -3151,13 +3140,7 @@ esac
             "tunnel",
         );
         assert_eq!(TunnelKind::Tailscale.mode_label(), "tailscale");
-        assert_eq!(
-            TunnelKind::Tailnet {
-                program: "tailscale".into()
-            }
-            .mode_label(),
-            "tailnet"
-        );
+        assert_eq!(TunnelKind::Tailnet.mode_label(), "tailnet");
     }
 
     #[test]
@@ -3610,6 +3593,46 @@ esac
                 "{what}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_handle_dropped_without_shutdown_removes_its_route_unless_it_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let handle = start_tailnet(dir.path(), Some("{}"), "").await.unwrap();
+        std::fs::write(dir.path().join("serve-state"), TAILNET_ROUTE).unwrap();
+        drop(handle);
+        assert_eq!(
+            argv_log(dir.path()).last().map(String::as_str),
+            Some(SERVE_OFF)
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("serve-state"))
+                .unwrap()
+                .trim(),
+            "{}"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let handle = start_tailnet(dir.path(), Some("{}"), "").await.unwrap();
+        std::fs::write(
+            dir.path().join("serve-state"),
+            TAILNET_ROUTE.replace("8081", "9999"),
+        )
+        .unwrap();
+        drop(handle);
+        assert!(!argv_log(dir.path()).iter().any(|c| c == SERVE_OFF));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_removes_the_route_once_and_drop_does_not_repeat_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let handle = start_tailnet(dir.path(), Some("{}"), "").await.unwrap();
+        std::fs::write(dir.path().join("serve-state"), TAILNET_ROUTE).unwrap();
+        handle.shutdown().await;
+        let calls = argv_log(dir.path());
+        assert_eq!(calls.iter().filter(|c| *c == SERVE_OFF).count(), 1);
     }
 
     #[cfg(unix)]
