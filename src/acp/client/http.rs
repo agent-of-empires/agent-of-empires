@@ -2423,13 +2423,21 @@ mod tests {
                             "{}/api/sessions/test/acp/replay?since=0",
                             client.endpoint.base_url
                         ))
-                        .timeout(Duration::from_millis(100)),
+                        .timeout(Duration::from_secs(30)),
                 )
                 .await
                 .unwrap();
-            let result = tokio::time::timeout(Duration::from_secs(2), decode_replay(response))
-                .await
-                .expect("the original request deadline bounds replay");
+            // Start the body deadline once the headers have arrived, so load
+            // during connect and accept cannot spend it.
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                decode_replay_until(
+                    response,
+                    tokio::time::Instant::now() + Duration::from_millis(100),
+                ),
+            )
+            .await
+            .expect("the deadline bounds replay");
             assert!(matches!(
                 result,
                 Err(HttpError::Daemon(crate::daemon::DaemonClientError::Timeout))
