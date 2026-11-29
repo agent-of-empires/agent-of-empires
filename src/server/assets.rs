@@ -68,7 +68,7 @@ pub(super) fn serve_embedded_file(
     match StaticAssets::get(path) {
         Some(file) => respond(
             path,
-            file.data.into_owned(),
+            file.data,
             &file.metadata.sha256_hash(),
             request_headers,
         ),
@@ -82,7 +82,7 @@ pub(super) fn serve_embedded_file(
 /// from mixing them.
 fn respond(
     path: &str,
-    data: Vec<u8>,
+    data: std::borrow::Cow<'_, [u8]>,
     hash: &[u8],
     request_headers: &axum::http::HeaderMap,
 ) -> axum::response::Response {
@@ -122,7 +122,7 @@ fn respond(
             (header::CACHE_CONTROL, cache_control),
             (header::VARY, "Accept-Encoding".to_string()),
         ],
-        data,
+        data.into_owned(),
     )
         .into_response()
 }
@@ -167,7 +167,7 @@ mod tests {
             if let Some(v) = inm {
                 headers.insert(header::IF_NONE_MATCH, HeaderValue::from_str(v).unwrap());
             }
-            respond("index.html", b"<html>".to_vec(), &hash, &headers)
+            respond("index.html", b"<html>".as_slice().into(), &hash, &headers)
         };
         for (inm, status) in [
             (None, StatusCode::OK),
