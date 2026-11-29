@@ -1330,7 +1330,12 @@ impl Instance {
         {
             return self.extra_args.clone();
         }
-        let Some(stripped) = crate::session::capture::strip_startup_messages(&self.extra_args)
+        let Ok(command) = shell_words::split(&self.get_launch_command()) else {
+            return self.extra_args.clone();
+        };
+        let after = command.last().map(String::as_str);
+        let Some(stripped) =
+            crate::session::capture::strip_startup_messages(&self.extra_args, after)
         else {
             return self.extra_args.clone();
         };
@@ -3797,6 +3802,22 @@ sandbox = "unsupported"
         let binding = resumed
             .asserted_resume_binding(sid, Some(&transcript))
             .unwrap();
+        // A custom command that ends on a value-taking option keeps the value
+        // that this session supplies in its extra args.
+        let mut custom = resumed.clone();
+        custom.command = "omp --model".into();
+        custom.extra_args = "haiku 'Reply with exactly: ok'".into();
+        custom.set_agent_conversation(
+            Some(sid.into()),
+            Some(
+                resumed
+                    .asserted_resume_binding(sid, Some(&transcript))
+                    .unwrap(),
+            ),
+            None,
+        );
+        assert_eq!(custom.launch_extra_args(), "haiku");
+
         resumed.set_agent_conversation(Some(sid.into()), Some(binding), None);
         let prepared = resumed
             .prepare_launch_command(resumed.conversation_state())

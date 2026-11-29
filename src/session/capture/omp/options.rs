@@ -92,9 +92,12 @@ impl OmpCliCaptureOptions {
 /// Drops the positional messages OMP sends as turns. A relaunch of a conversation
 /// that already received them would deliver the prompt again.
 ///
+/// `after` is the last word of the command these arguments are appended to, so an
+/// option there keeps its value here (`omp --model` + `haiku 'hi'`).
+///
 /// `None` means the argv could not be read, so the caller keeps it verbatim.
 /// Everything after `--` is a message, matching `OmpCliCaptureOptions::parse`.
-pub(crate) fn strip_startup_messages(extra_args: &str) -> Option<String> {
+pub(crate) fn strip_startup_messages(extra_args: &str, after: Option<&str>) -> Option<String> {
     let words = inspect_shell_syntax(extra_args).ok()?;
     let argv = shell_words::split(extra_args).ok()?;
     if words.len() != argv.len() {
@@ -103,6 +106,12 @@ pub(crate) fn strip_startup_messages(extra_args: &str) -> Option<String> {
     let word = |index: usize| -> &str { &extra_args[words[index].start..words[index].end] };
     let mut kept: Vec<&str> = Vec::new();
     let mut index = 0;
+    if let Some(after) = after {
+        if omp_flag_takes_value(after, argv.first().map(String::as_str)) {
+            kept.push(word(0));
+            index = 1;
+        }
+    }
     while let Some(arg) = argv.get(index).map(String::as_str) {
         if arg == "--" {
             break;
@@ -112,7 +121,7 @@ pub(crate) fn strip_startup_messages(extra_args: &str) -> Option<String> {
             continue;
         }
         kept.push(word(index));
-        if omp_flag_consumes_next(arg, argv.get(index + 1).map(String::as_str)) {
+        if omp_flag_takes_value(arg, argv.get(index + 1).map(String::as_str)) {
             index += 1;
             if index < argv.len() {
                 kept.push(word(index));
@@ -121,6 +130,17 @@ pub(crate) fn strip_startup_messages(extra_args: &str) -> Option<String> {
         index += 1;
     }
     Some(kept.join(" "))
+}
+
+/// Whether `flag` takes the next word as its value, including the store flags
+/// `OmpCliCaptureOptions::parse` consumes unconditionally: reading a flag-shaped
+/// value as an option would leave the message behind it in the relaunch.
+pub(super) fn omp_flag_takes_value(flag: &str, next: Option<&str>) -> bool {
+    match flag {
+        "--cwd" | "--session-dir" => next.is_some(),
+        "--profile" => next.is_some_and(|value| !value.starts_with('-')),
+        _ => omp_flag_consumes_next(flag, next),
+    }
 }
 
 /// Rejects `--api-key`, which would persist in the pane's start command and argv.
@@ -377,15 +397,23 @@ mod tests {
             // `--restore` resumes like `--resume`, so a following flag survives.
             ("--restore --cwd /work 'reply ok'", "--restore --cwd /work"),
             ("--warn-cost 5 'reply ok'", "--warn-cost 5"),
+            // Store flags take the next word even when it looks like a flag.
+            ("--session-dir --model 'reply ok'", "--session-dir --model"),
+            ("--cwd --model 'reply ok'", "--cwd --model"),
         ] {
             assert_eq!(
-                strip_startup_messages(args).as_deref(),
+                strip_startup_messages(args, None).as_deref(),
                 Some(expected),
                 "{args}"
             );
         }
+        // An option ending the stored command keeps its value here.
+        assert_eq!(
+            strip_startup_messages("haiku 'Reply with exactly: ok'", Some("--model")).as_deref(),
+            Some("haiku")
+        );
         // Opaque argv is left verbatim rather than guessed at.
-        assert_eq!(strip_startup_messages("--model $MODEL 'hi'"), None);
+        assert_eq!(strip_startup_messages("--model $MODEL 'hi'", None), None);
     }
 
     #[test]
