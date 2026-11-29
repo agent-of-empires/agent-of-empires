@@ -2605,6 +2605,8 @@
         "src/components/__tests__/WorkspaceSidebarTrash.test.tsx",
         "src/components/__tests__/TrashReadFailed.test.tsx",
         "tests/session-trash-read-failure.spec.ts",
+        "tests/session-trash.spec.ts",
+        "tests/live/session-list-revalidation.spec.ts",
         "tests/plugin-pages.spec.ts"
       ],
       "components": [
