@@ -2354,7 +2354,19 @@ async fn a_carried_prompt_reaches_the_agent_before_a_newer_one() {
         .await
         .expect("the agent receives a prompt");
     assert_eq!(first.as_deref(), Some("carried"));
-    while event_rx.try_recv().is_ok() {}
+    // "newer" met a busy turn, so it is rejected, not run.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(event) = event_rx.recv().await {
+            if matches!(&event, Event::PromptRejected { reason, text, .. }
+                if reason == "agent_busy" && text == "newer")
+            {
+                return;
+            }
+        }
+        panic!("event stream closed");
+    })
+    .await
+    .expect("newer is rejected as agent_busy");
     agent.abort();
     connection.abort();
     let _ = tokio::join!(agent, connection);

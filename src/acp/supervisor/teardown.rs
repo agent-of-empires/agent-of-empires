@@ -842,9 +842,9 @@ impl<S: BroadcastSink> Supervisor<S> {
             cancel_pending,
             terminal,
         } = policy;
-        // A real stop owns the Stopped of prompts a restart is still carrying,
-        // so no later path publishes it again.
-        // An outstanding debt publishes it, once; so does a failed write.
+        // A real stop owns the Stopped of prompts a restart is still carrying.
+        // It publishes inline unless a Publish debt is pending or the write
+        // fails; then the debt or its retry publishes, once.
         let debt_publishes = lock_recover(&self.lifecycle)
             .current_lease(session_id)
             .and_then(|lease| lease.pending_stop_completion())
