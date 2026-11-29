@@ -203,6 +203,7 @@ fn install_toggling_fake_omp(h: &mut TuiTestHarness, project: &Path, omp_store: 
          tty_path=$(tty) || exit 1\n\
          terminal_id=$(printf '%s' \"${{tty_path#/dev/}}\" | tr '/' '-')\n\
          printf '%s\\n%s\\nfresh\\n' {cwd} \"$session_path\" > \"$terminal_dir/$terminal_id\"\n\
+         printf '%s\\n' \"$@\" > \"$control/argv-$slot\"\n\
          : > \"$control/ready-$slot\"\n\
          exec sleep 300\n",
         control = sh_quote(&control),
@@ -364,6 +365,69 @@ fn omp_routing_restart_generation_and_same_cwd_pane_attribution_are_preserved() 
         agent_session_id(&h, OMP_TITLE_FIRST).as_deref(),
         Some(OMP_SID_SECOND),
         "the second same-cwd launch must not steal the restarted pane's SID2"
+    );
+}
+
+/// A positional OMP argument is a startup turn. It must not silence capture, and
+/// a restart must resume the captured conversation instead of sending it again.
+#[test]
+#[parallel]
+fn omp_positional_startup_prompt_captures_and_is_not_replayed() {
+    require_tmux!();
+    let mut h = TuiTestHarness::new_in_tmp("cli_sid_omp_startup_prompt");
+    let title = "OmpStartupPromptE2E";
+    let prompt = "start on the parser bug";
+    let project = h.project_path();
+    let omp_store = h.home_path().join("startup-prompt-omp-store");
+    fs::create_dir_all(omp_store.join("sessions/decoy")).expect("create OMP store");
+    write_project_omp_dotenv(&project, &omp_store);
+    let control = install_toggling_fake_omp(&mut h, &project, &omp_store);
+
+    h.run_cli_ok(&[
+        "add",
+        project.to_str().unwrap(),
+        "-c",
+        "omp",
+        "-t",
+        title,
+        &format!("--extra-args=--thinking low '{prompt}'"),
+    ]);
+    let _stop = StopSessionOnDrop { h: &h, title };
+    let argv = |slot: &str| {
+        fs::read_to_string(control.join(format!("argv-{slot}")))
+            .expect("fake OMP writes its argv")
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+
+    h.run_cli_ok(&["session", "start", title]);
+    wait_for_path(&control.join("ready-first"));
+    let launched = argv("first");
+    assert!(
+        launched
+            .windows(3)
+            .any(|words| words == ["--thinking", "low", prompt]),
+        "the first launch sends the startup prompt: {launched:?}"
+    );
+    wait_for_agent_session_id(&h, title, OMP_SID_FIRST);
+
+    h.run_cli_ok(&["session", "restart", title]);
+    wait_for_path(&control.join("ready-second"));
+    let relaunch = argv("second");
+    assert!(
+        !relaunch.iter().any(|arg| arg == prompt),
+        "a relaunch must not deliver the startup prompt again: {relaunch:?}"
+    );
+    assert!(
+        relaunch.iter().any(|arg| arg == "--thinking"),
+        "native flags survive the relaunch: {relaunch:?}"
+    );
+    assert!(
+        relaunch
+            .windows(2)
+            .any(|pair| pair == ["--resume", OMP_SID_FIRST]),
+        "the relaunch resumes the captured conversation: {relaunch:?}"
     );
 }
 

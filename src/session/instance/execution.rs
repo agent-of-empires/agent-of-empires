@@ -3010,6 +3010,12 @@ pub(super) fn validate_managed_arguments(
     let mut session_dir = None;
     while index < words.len() {
         let word = &words[index];
+        // OMP sends a bare word as a turn and selects no store with it, so a
+        // positional startup prompt stays attestable.
+        if policy == ManagedArgumentPolicy::Omp && !word.starts_with('-') {
+            index += 1;
+            continue;
+        }
         let (key, inline) = word
             .split_once('=')
             .map_or((word.as_str(), None), |(key, value)| (key, Some(value)));
@@ -5089,6 +5095,25 @@ sandbox = "unsupported"
             assert!(
                 validate_managed_arguments(agent, &[String::from("--verbose=x")]).is_err(),
                 "{name} must refuse a valued verbosity override"
+            );
+        }
+    }
+
+    #[test]
+    fn managed_omp_startup_message_is_attested() {
+        let agent = crate::agents::get_agent("omp").unwrap();
+        for (arguments, allowed) in [
+            ("--model haiku 'Reply with exactly: ok'", true),
+            ("hello there", true),
+            ("--resume abc123", false),
+            ("--no-session", false),
+            ("--settings foreign.json", false),
+        ] {
+            let words = shell_words::split(arguments).unwrap();
+            assert_eq!(
+                validate_managed_arguments(agent, &words).is_ok(),
+                allowed,
+                "{arguments}"
             );
         }
     }

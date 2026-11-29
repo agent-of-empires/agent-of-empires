@@ -89,6 +89,40 @@ impl OmpCliCaptureOptions {
     }
 }
 
+/// Drops the positional messages OMP sends as turns. A relaunch of a conversation
+/// that already received them would deliver the prompt again.
+///
+/// `None` means the argv could not be read, so the caller keeps it verbatim.
+/// Everything after `--` is a message, matching `OmpCliCaptureOptions::parse`.
+pub(crate) fn strip_startup_messages(extra_args: &str) -> Option<String> {
+    let words = inspect_shell_syntax(extra_args).ok()?;
+    let argv = shell_words::split(extra_args).ok()?;
+    if words.len() != argv.len() {
+        return None;
+    }
+    let word = |index: usize| -> &str { &extra_args[words[index].start..words[index].end] };
+    let mut kept: Vec<&str> = Vec::new();
+    let mut index = 0;
+    while let Some(arg) = argv.get(index).map(String::as_str) {
+        if arg == "--" {
+            break;
+        }
+        if !arg.starts_with('-') || arg == "-" {
+            index += 1;
+            continue;
+        }
+        kept.push(word(index));
+        if omp_flag_consumes_next(arg, argv.get(index + 1).map(String::as_str)) {
+            index += 1;
+            if index < argv.len() {
+                kept.push(word(index));
+            }
+        }
+        index += 1;
+    }
+    Some(kept.join(" "))
+}
+
 /// Rejects `--api-key`, which would persist in the pane's start command and argv.
 pub(crate) fn reject_omp_secret_args(extra_args: &str) -> Result<()> {
     // Expansions first: `--api-key$EMPTY` only becomes `--api-key` in the launch shell.
@@ -180,6 +214,9 @@ pub(super) fn omp_flag_consumes_next(flag: &str, next: Option<&str>) -> bool {
 
 #[derive(Default)]
 pub(super) struct ShellWordInspection {
+    /// Byte range of the word in the input, so a caller can keep its own quoting.
+    pub(super) start: usize,
+    pub(super) end: usize,
     unquoted_tilde: bool,
     unquoted_glob: bool,
 }
@@ -190,7 +227,10 @@ pub(super) fn inspect_shell_syntax(input: &str) -> Result<Vec<ShellWordInspectio
     let mut in_word = false;
     let mut word = ShellWordInspection::default();
     let mut words = Vec::new();
-    for byte in input.bytes() {
+    for (index, byte) in input.bytes().enumerate() {
+        if !in_word && !matches!(byte, b' ' | b'\t') {
+            word.start = index;
+        }
         if escaped {
             escaped = false;
             in_word = true;
@@ -215,6 +255,7 @@ pub(super) fn inspect_shell_syntax(input: &str) -> Result<Vec<ShellWordInspectio
             None => match byte {
                 b' ' | b'\t' => {
                     if in_word {
+                        word.end = index;
                         words.push(word);
                         in_word = false;
                         word = ShellWordInspection::default();
@@ -243,6 +284,7 @@ pub(super) fn inspect_shell_syntax(input: &str) -> Result<Vec<ShellWordInspectio
         }
     }
     if in_word {
+        word.end = input.len();
         words.push(word);
     }
     Ok(words)
@@ -303,6 +345,28 @@ mod tests {
             "--add-dir src/* --system-prompt prompts/*.md --cwd=~/project"
         )
         .is_ok());
+    }
+
+    #[test]
+    fn startup_messages_strip_but_options_keep_their_values() {
+        for (args, expected) in [
+            ("--model haiku 'Reply with exactly: ok'", "--model haiku"),
+            ("hello there", ""),
+            (
+                "--profile work --system-prompt 'fix the flaky test' --yolo",
+                "--profile work --system-prompt 'fix the flaky test' --yolo",
+            ),
+            ("--model=haiku 'one' 'two'", "--model=haiku"),
+            ("-- 'reply ok'", ""),
+        ] {
+            assert_eq!(
+                strip_startup_messages(args).as_deref(),
+                Some(expected),
+                "{args}"
+            );
+        }
+        // Opaque argv is left verbatim rather than guessed at.
+        assert_eq!(strip_startup_messages("--model $MODEL 'hi'"), None);
     }
 
     #[test]
