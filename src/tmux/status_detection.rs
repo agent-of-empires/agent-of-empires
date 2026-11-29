@@ -41,6 +41,11 @@ impl<'a> DetectionPlan<'a> {
         })
     }
 
+    /// Configured rules carry no identity or age bound, so a verdict from them cannot be reused.
+    pub fn uses_configured_rules(&self) -> bool {
+        self.detector.is_none()
+    }
+
     pub fn capture_policy(&self) -> CapturePolicy {
         self.detector.map_or_else(
             super::detect::plain_capture_policy,

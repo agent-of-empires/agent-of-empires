@@ -985,7 +985,8 @@ impl Instance {
             activity,
             self.detection.activity,
             self.detection.captured_at,
-            hook_reusable(hook, self.detection.hook, plan.hook_age_bounds()),
+            hook_reusable(hook, self.detection.hook, plan.hook_age_bounds())
+                && !(hook.is_some() && plan.uses_configured_rules()),
             self.detection.pending.is_some(),
             observation_key,
             self.detection.observation_key,
@@ -1291,6 +1292,51 @@ mod tests {
             .expect("rewrite the hook mtime");
         assert!(poll_forks(&mut inst) > 0, "a hook write captures");
         assert_eq!(poll_forks(&mut inst), 0, "once");
+
+        crate::hooks::cleanup_hook_status_dir(&inst.id);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn hooked_session_with_configured_rules_recaptures_every_poll() {
+        use crate::agents::HookStatus;
+        const PROFILE: &str = "hooked-configured-rules-recapture-test";
+        let rule = |status| {
+            vec![crate::session::config::StatusRule {
+                status,
+                contains: Some("rules-marker".to_string()),
+                regex: None,
+            }]
+        };
+        let _registry = install_status_rules(PROFILE, "claude", rule(HookStatus::Running));
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut inst = Instance::new("aoe_test_hook_rules_recapture", "/tmp");
+        inst.tool = "claude".into();
+        inst.source_profile = PROFILE.to_string();
+        inst.view = crate::session::View::Terminal;
+        let name = tmux::Session::generate_name(&inst.id, &inst.title);
+        let cache = crate::tmux::SessionCacheGuard::capture();
+        cache.force_present(&[name.as_str()]);
+        let _pane = spawn_pane(&name, "echo rules-marker; sleep 300");
+        assert!(wait_for_pane(&name, "rules-marker"));
+        let metadata = agent_pane_metadata("claude", Some(100));
+        write_hook_status(&inst.id, "idle");
+
+        let poll_forks = |inst: &mut Instance| {
+            let _ = crate::tmux::fork_probe::take();
+            let _probe = crate::tmux::fork_probe::arm();
+            inst.update_status_with_metadata(Some(&metadata), None);
+            crate::tmux::fork_probe::take()
+        };
+
+        for poll in ["first", "unchanged", "unchanged again"] {
+            assert!(poll_forks(&mut inst) > 0, "{poll} poll recaptures");
+        }
+        assert_eq!(inst.status, Status::Running);
+
+        let _edited = install_status_rules(PROFILE, "claude", rule(HookStatus::Waiting));
+        assert!(poll_forks(&mut inst) > 0, "a rule edit recaptures");
+        assert_eq!(inst.status, Status::Waiting);
 
         crate::hooks::cleanup_hook_status_dir(&inst.id);
     }
