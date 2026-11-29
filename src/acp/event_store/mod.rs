@@ -11,6 +11,7 @@ mod turns;
 mod wakeups;
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use anyhow::{Context, Result};
@@ -104,6 +105,8 @@ pub struct EventStore {
     db_path: std::path::PathBuf,
     schema: events::Schema,
     max_events_per_session: usize,
+    /// Bumped after every committed write a projection of the log can see.
+    revision: AtomicU64,
     #[cfg(test)]
     retained_read_gate: Mutex<Option<test_support::RetainedReadGate>>,
     #[cfg(any(test, debug_assertions))]
@@ -182,6 +185,7 @@ impl EventStore {
             db_path: db_path.to_path_buf(),
             schema,
             max_events_per_session,
+            revision: AtomicU64::new(0),
             #[cfg(test)]
             retained_read_gate: Mutex::new(None),
             #[cfg(any(test, debug_assertions))]
@@ -198,6 +202,15 @@ impl EventStore {
         )?;
         store._temp_directory = Some(directory);
         Ok(store)
+    }
+
+    /// Changes whenever a write commits that a read of the log could observe.
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn bump_revision(&self) {
+        self.revision.fetch_add(1, Ordering::SeqCst);
     }
 
     fn conn(&self) -> MutexGuard<'_, Connection> {
@@ -296,6 +309,7 @@ impl EventStore {
             }
         }
         tx.commit()?;
+        self.bump_revision();
         trace!(
             target: "acp.event_store",
             session = %session_id,
@@ -429,6 +443,7 @@ impl EventStore {
             )?;
         }
         tx.commit()?;
+        self.bump_revision();
         Ok(())
     }
 
@@ -454,6 +469,7 @@ impl EventStore {
     /// Drop every event for a session, cascading to its attachment blobs.
     pub fn delete_session(&self, session_id: &str) {
         let deleted = events::delete_topic(&self.conn(), &self.schema, session_id);
+        self.bump_revision();
         debug!(
             target: "acp.event_store",
             session = %session_id,

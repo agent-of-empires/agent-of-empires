@@ -105,6 +105,31 @@ export function newestPathComparator(workspaces: readonly Workspace[]): (a: stri
   };
 }
 
+// A rebuilt slice keeps the previous object while nothing in it changed, so memoized rows skip unrelated updates.
+const groupSlices = new WeakMap<SessionResponse, Workspace>();
+function sliceWorkspace(ws: Workspace, sessions: SessionResponse[], idleDecayWindowMs: number): Workspace {
+  const next: Workspace = {
+    ...ws,
+    sessions,
+    status: sessions.some((s) => isSessionActive(s, idleDecayWindowMs)) ? "active" : "idle",
+  };
+  const prev = groupSlices.get(sessions[0]!);
+  const keys = Object.keys(next) as (keyof Workspace)[];
+  const same =
+    prev !== undefined &&
+    keys.length === Object.keys(prev).length &&
+    keys.every((k) =>
+      k === "sessions"
+        ? prev.sessions.length === sessions.length && prev.sessions.every((row, i) => row === sessions[i])
+        : k === "agents"
+          ? prev.agents.length === next.agents.length && prev.agents.every((a, i) => a === next.agents[i])
+          : prev[k] === next[k],
+    );
+  const out = same ? prev : next;
+  groupSlices.set(sessions[0]!, out);
+  return out;
+}
+
 // Split workspaces by per-session `group_path`; a workspace spanning groups appears once per group.
 export function buildSessionGroups(
   workspaces: Workspace[],
@@ -134,11 +159,7 @@ export function buildSessionGroups(
     }
 
     for (const [gp, sessions] of sessionsByGroup) {
-      const sliced: Workspace = {
-        ...ws,
-        sessions,
-        status: sessions.some((s) => isSessionActive(s, opts.idleDecayWindowMs)) ? "active" : "idle",
-      };
+      const sliced = sliceWorkspace(ws, sessions, opts.idleDecayWindowMs);
       const view: SidebarWorkspaceView = {
         key: `${gp}::${ws.id}`,
         workspace: sliced,

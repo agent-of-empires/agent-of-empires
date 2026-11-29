@@ -19,6 +19,7 @@ use crate::session::config::AppStateConfig;
 use crate::session::{get_update_settings, update_app_state, Config};
 use crate::tmux::AvailableTools;
 use crate::update::{check_for_update, UpdateInfo};
+use crate::util::open_url::open_url;
 
 /// Gap between periodic update re-check evaluations, keeping the config read off the ~20Hz loop.
 const UPDATE_CHECK_THROTTLE_GAP: Duration = Duration::from_secs(60);
@@ -1115,14 +1116,14 @@ impl App {
                                     // an open that did not happen: when no browser
                                     // the user could see is reachable, the
                                     // clipboard still reaches their machine.
-                                    let status =
-                                        match crate::tui::open_url::open_url(&url) {
-                                            Ok(()) => format!("opened {url}"),
-                                            Err(e) => {
-                                                let copy = crate::tui::clipboard::copy_to_clipboard(&url);
-                                                format!("{e}; {copy}")
-                                            }
-                                        };
+                                    let status = match open_url(&url) {
+                                        Ok(()) => format!("opened {url}"),
+                                        Err(e) => {
+                                            let copy =
+                                                crate::tui::clipboard::copy_to_clipboard(&url);
+                                            format!("{e}; {copy}")
+                                        }
+                                    };
                                     self.home.flash_status(status);
                                     let _ = self.home.clear_preview_selection();
                                     // Otherwise clicking the link again counts as a double-click.
