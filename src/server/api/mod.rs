@@ -2176,4 +2176,214 @@ mod tests {
         assert!(validate_profile_name("profile_2").is_ok());
         assert!(validate_profile_name("A").is_ok());
     }
+
+    /// Blocking work on the served profile keeps the profile namespace until it ends, even when its
+    /// request is cancelled, so a rename queued behind it can't move the profile mid-read or write.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
+    async fn served_profile_work_holds_the_namespace_until_it_ends() -> anyhow::Result<()> {
+        use crate::server::state::{ServedProfilePause, SERVED_PROFILE_PAUSE};
+        use axum::extract::{Path, Query, State};
+        use axum::response::IntoResponse;
+        use axum::Json;
+        use futures_util::future::BoxFuture;
+        use futures_util::FutureExt;
+        use std::sync::Arc;
+        use tower::ServiceExt;
+
+        /// Resumes the paused work when dropped, so a failing row can't leave it parked.
+        struct Resume(Option<std::sync::mpsc::Sender<()>>);
+        impl Drop for Resume {
+            fn drop(&mut self) {
+                if let Some(resume) = self.0.take() {
+                    let _ = resume.send(());
+                }
+            }
+        }
+
+        type Call = fn(Arc<AppState>) -> BoxFuture<'static, Response>;
+        let option = |source: OptionSourceRow| -> Call {
+            match source {
+                OptionSourceRow::Agents => |state| {
+                    async move { options(&state, OptionSource::AcpAgents, &[]).await }.boxed()
+                },
+                OptionSourceRow::Models => |state| {
+                    // An unknown agent, so no capability probe is spawned after the pin check.
+                    let depends = ["definitely-not-an-agent-xyz".to_string()];
+                    async move { options(&state, OptionSource::AcpModels, &depends).await }.boxed()
+                },
+                OptionSourceRow::Projects => |state| {
+                    async move { options(&state, OptionSource::Projects, &[]).await }.boxed()
+                },
+            }
+        };
+        enum OptionSourceRow {
+            Agents,
+            Models,
+            Projects,
+        }
+        use crate::session::config::settings_schema::OptionSource;
+        async fn options(
+            state: &Arc<AppState>,
+            source: OptionSource,
+            depends: &[String],
+        ) -> Response {
+            match plugin_settings::resolve_option_source(state, source, depends).await {
+                Ok(_) => StatusCode::OK.into_response(),
+                Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")).into_response(),
+            }
+        }
+        let rows: [(&str, Call, StatusCode); 6] = [
+            (
+                "get_mcp_servers",
+                |state| {
+                    async move {
+                        let query =
+                            Query::try_from_uri(&"/?agent=claude".parse().unwrap()).unwrap();
+                        mcp::get_mcp_servers(State(state), query)
+                            .await
+                            .into_response()
+                    }
+                    .boxed()
+                },
+                StatusCode::OK,
+            ),
+            (
+                "resolve_mcp_conflict",
+                |state| {
+                    async move {
+                        let body = serde_json::from_value(serde_json::json!({
+                            "agent": "claude", "winner": "aoe", "fingerprint": "f",
+                        }))
+                        .unwrap();
+                        mcp::resolve_mcp_conflict(State(state), Path("srv".into()), Ok(Json(body)))
+                            .await
+                            .into_response()
+                    }
+                    .boxed()
+                },
+                // No conflict in the fixture, so the resolution is stale once the work ends.
+                StatusCode::CONFLICT,
+            ),
+            (
+                "run_write (delete_mcp_server)",
+                |state| {
+                    async move {
+                        mcp::delete_mcp_server(
+                            State(state),
+                            mutation_guard::ElevatedMutationGuard,
+                            Path("missing".into()),
+                        )
+                        .await
+                        .into_response()
+                    }
+                    .boxed()
+                },
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                "acp_agents options",
+                option(OptionSourceRow::Agents),
+                StatusCode::OK,
+            ),
+            (
+                "acp_models pin check",
+                option(OptionSourceRow::Models),
+                StatusCode::OK,
+            ),
+            (
+                "projects options",
+                option(OptionSourceRow::Projects),
+                StatusCode::OK,
+            ),
+        ];
+        let deadline = || tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        for (handler, call, status) in rows {
+            for cancelled in [false, true] {
+                let row = format!("{handler}{}", if cancelled { ", cancelled" } else { "" });
+                // A fresh app dir per row: the rename moves the served profile.
+                let _home = crate::session::test_support::isolate_app_dir();
+                crate::session::purge_owners::initialize(&crate::session::get_app_dir()?)?;
+                crate::session::create_profile("held")?;
+                let state = crate::server::test_support::build_test_app_state_configured(
+                    Vec::new(),
+                    |state| state.profile = std::sync::RwLock::new("held".into()),
+                );
+                crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+                let (entered, reached) = tokio::sync::oneshot::channel();
+                let (resume, paused) = std::sync::mpsc::channel();
+                *SERVED_PROFILE_PAUSE.lock().unwrap() = Some(ServedProfilePause {
+                    profile: "held".into(),
+                    entered,
+                    resume: paused,
+                });
+                let mut resume = Resume(Some(resume));
+                let mut op = tokio::spawn(call(state.clone()));
+                let early = tokio::select! {
+                    reached = reached => reached.err().map(|_| "dropped its pause".to_string()),
+                    answer = &mut op => Some(format!(
+                        "answered before its pause: {:?}",
+                        answer.map(|r| r.status())
+                    )),
+                    () = tokio::time::sleep_until(deadline()) => {
+                        Some("never reached its pause".into())
+                    }
+                };
+                if let Some(early) = early {
+                    SERVED_PROFILE_PAUSE.lock().unwrap().take();
+                    panic!("{row} {early}");
+                }
+                let op = if cancelled {
+                    op.abort();
+                    assert!(op.await.unwrap_err().is_cancelled(), "{row}");
+                    None
+                } else {
+                    Some(op)
+                };
+                assert!(
+                    state.profile_namespace.try_write().is_err(),
+                    "{row}: the namespace must stay held while the blocking work runs"
+                );
+
+                let rename = tokio::spawn(
+                    axum::Router::new()
+                        .route(
+                            "/api/profiles/{name}/rename",
+                            axum::routing::patch(rename_profile),
+                        )
+                        .with_state(state.clone())
+                        .oneshot(
+                            axum::http::Request::builder()
+                                .method("PATCH")
+                                .uri("/api/profiles/held/rename")
+                                .header("content-type", "application/json")
+                                .body(axum::body::Body::from(r#"{"new_name":"renamed"}"#))?,
+                        ),
+                );
+                // With the namespace held, a failed read means the rename is queued for it.
+                let queued = deadline();
+                while state.profile_namespace.try_read().is_ok() {
+                    assert!(
+                        tokio::time::Instant::now() < queued,
+                        "{row}: the rename never queued"
+                    );
+                    tokio::task::yield_now().await;
+                }
+                assert!(!rename.is_finished(), "{row}");
+                resume.0.take().expect("not yet resumed").send(())?;
+                if let Some(op) = op {
+                    assert_eq!(op.await?.status(), status, "{row}");
+                }
+                let renamed = tokio::time::timeout_at(deadline(), rename).await??;
+                assert_eq!(
+                    renamed.map_err(|e| anyhow::anyhow!("{e}"))?.status(),
+                    StatusCode::OK,
+                    "{row}"
+                );
+                assert_eq!(*state.served_profile(), "renamed", "{row}");
+            }
+        }
+        Ok(())
+    }
 }
