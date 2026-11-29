@@ -2912,6 +2912,18 @@ fn running_shows_the_same_funnel_reach_as_a_reread() {
             FunnelReach::Lost,
         ),
         (
+            ServeMode::Tunnel,
+            "http://127.0.0.1:8080/?token=t",
+            FunnelReach::Tailnet,
+            FunnelReach::Unknown,
+        ),
+        (
+            ServeMode::Tunnel,
+            "https://node.ts.net/?token=t",
+            FunnelReach::Tailnet,
+            FunnelReach::Tailnet,
+        ),
+        (
             ServeMode::Local,
             "http://127.0.0.1:8080/?token=t",
             FunnelReach::Lost,

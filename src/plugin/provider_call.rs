@@ -47,6 +47,7 @@ impl ProviderCallError {
                 ApiErrorCode::ProviderMethodNotFound
             }
             Self::Worker(WorkerRequestError::Rejected) => ApiErrorCode::ProviderRejected,
+            Self::Worker(WorkerRequestError::QueueFull) => ApiErrorCode::ProviderQueueFull,
         }
     }
 }
@@ -268,13 +269,14 @@ mod tests {
     #[tokio::test]
     async fn worker_errors_are_preserved() {
         type Make = fn() -> WorkerRequestError;
-        let cases: [(Make, &str); 6] = [
+        let cases: [(Make, &str); 7] = [
             (|| WorkerRequestError::NoWorker, "NoWorker"),
             (|| WorkerRequestError::Timeout, "Timeout"),
             (|| WorkerRequestError::WorkerGone, "WorkerGone"),
             (|| WorkerRequestError::Superseded, "Superseded"),
             (|| WorkerRequestError::MethodNotFound, "MethodNotFound"),
             (|| WorkerRequestError::Rejected, "Rejected"),
+            (|| WorkerRequestError::QueueFull, "QueueFull"),
         ];
         for (make, label) in cases {
             let fake = Fake::replying(Err(make()));
