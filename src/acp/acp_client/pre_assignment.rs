@@ -118,6 +118,14 @@ impl CarriedPrompts {
         std::mem::take(&mut self.0.lock().expect("carried prompts mutex").prompts)
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0
+            .lock()
+            .expect("carried prompts mutex")
+            .prompts
+            .is_empty()
+    }
+
     /// Drops the prompts and reports whether any remained.
     pub(crate) fn clear(&self) -> bool {
         !self.take().is_empty()

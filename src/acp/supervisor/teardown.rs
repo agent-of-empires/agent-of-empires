@@ -1746,6 +1746,42 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn a_failed_stopped_write_for_abandoned_carried_prompts_is_retried_once() {
+        let _home = isolate_home();
+        for with_lease in [false, true] {
+            let (inner, store, _rx, _store_tmp) = channel_sink();
+            let sink = Arc::new(CompletionAppendFailure {
+                inner,
+                fail_stopped: true,
+                failed: std::sync::atomic::AtomicBool::new(false),
+            });
+            let sup = Supervisor::new(sink);
+            let id = "abandoned-carried";
+            let carried = crate::acp::acp_client::CarriedPrompts::for_test(&["a"]);
+            if with_lease {
+                let (client, _client_tx) =
+                    crate::acp::acp_client::AcpClient::fake_for_test(AcpSessionId(id.into()));
+                sup.test_install_handle(id, client, WorkerKind::Attached, None)
+                    .await;
+            }
+            sup.abandon_carried_prompts(id, &carried);
+            sup.abandon_carried_prompts(id, &carried);
+            if with_lease {
+                sup.shutdown(id).await.unwrap();
+                sup.retry_pending_teardowns().await;
+            }
+            let stopped = store
+                .replay_from(id, 0)
+                .into_iter()
+                .filter(|(_, event)| matches!(event, Event::Stopped { .. }))
+                .count();
+            assert_eq!(stopped, 1, "with_lease: {with_lease}");
+            assert!(carried.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn a_failed_stopped_write_for_carried_prompts_is_retried() {
         let _home = isolate_home();
         let (inner, store, _rx, _store_tmp) = channel_sink();
