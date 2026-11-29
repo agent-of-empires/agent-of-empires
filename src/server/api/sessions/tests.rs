@@ -9693,6 +9693,7 @@ async fn rename_session_quiesces_structured_worker_only_on_profile_move() -> any
                         woke_idle_dormant: false,
                         prompt_ids: Vec::new(),
                         synthesized: false,
+                        origin_session: None,
                         no_revive: false,
                         origin: crate::daemon::PromptOrigin::Unknown,
                     },

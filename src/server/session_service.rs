@@ -508,6 +508,9 @@ pub(crate) struct SendTurnRequest<'a> {
     /// whether to resume, rather than by a separate liveness probe that
     /// would race it.
     pub no_revive: bool,
+    /// Sender recorded on the turn, for a stored queue row's session. Overrides the
+    /// caller's own, which keeps deciding admission and launch origin.
+    pub origin_session: Option<String>,
 }
 
 impl std::fmt::Display for SendTurnError {
@@ -1244,6 +1247,7 @@ impl SessionService {
             synthesized,
             origin,
             no_revive,
+            origin_session,
         } = turn;
         use crate::server::acp_reconciler::ResumeTrigger;
         // Ownership gate, before ANY side effect (no wake, resume, publish, or forward for
@@ -1431,7 +1435,8 @@ impl SessionService {
                     synthesized,
                     origin,
                     origin_plugin: caller.message_origin().map(str::to_string),
-                    origin_session: caller.origin_session().map(str::to_string),
+                    origin_session: origin_session
+                        .or_else(|| caller.origin_session().map(str::to_string)),
                     classified_as: profile,
                 },
             )
@@ -1835,6 +1840,7 @@ impl SessionService {
                     prompt_ids: Vec::new(),
                     synthesized,
                     origin,
+                    origin_session: None,
                     no_revive: false,
                 },
             )
@@ -2643,15 +2649,13 @@ impl SessionService {
         if classified.profile.is_clear_command(&combined) && control.has_active_background_agent() {
             return;
         }
-        let caller = match (&sub[0].origin_plugin, &sub[0].origin_session) {
-            (Some(plugin_id), _) => SessionCaller::PluginMessage {
+        let caller = match &sub[0].origin_plugin {
+            Some(plugin_id) => SessionCaller::PluginMessage {
                 plugin_id: plugin_id.clone(),
             },
-            (None, Some(session_id)) => SessionCaller::Session {
-                session_id: session_id.clone(),
-            },
-            (None, None) => caller,
+            None => caller,
         };
+        let origin_session = sub[0].origin_session.clone();
         let origin = sub[0].origin;
         let sent_ids: Vec<String> = sub.iter().map(|e| e.id.clone()).collect();
         // Reload every buffered attachment blob for the batch, in queue order, so a queued
@@ -2697,6 +2701,7 @@ impl SessionService {
                     prompt_ids: sent_ids.clone(),
                     synthesized: false,
                     origin,
+                    origin_session,
                     no_revive: false,
                 },
                 Some(classified),
@@ -4141,6 +4146,7 @@ mod tests {
                         woke_idle_dormant: false,
                         prompt_ids: Vec::new(),
                         synthesized: false,
+                        origin_session: None,
                         no_revive: false,
                         origin: crate::daemon::PromptOrigin::Unknown,
                     },
@@ -4161,6 +4167,7 @@ mod tests {
                         woke_idle_dormant: false,
                         prompt_ids: Vec::new(),
                         synthesized: false,
+                        origin_session: None,
                         no_revive: false,
                         origin: crate::daemon::PromptOrigin::Unknown,
                     },
@@ -4181,6 +4188,7 @@ mod tests {
                         woke_idle_dormant: false,
                         prompt_ids: Vec::new(),
                         synthesized: false,
+                        origin_session: None,
                         no_revive: false,
                         origin: crate::daemon::PromptOrigin::Unknown,
                     },
@@ -4205,6 +4213,7 @@ mod tests {
                         woke_idle_dormant: false,
                         prompt_ids: Vec::new(),
                         synthesized: false,
+                        origin_session: None,
                         no_revive: false,
                         origin: crate::daemon::PromptOrigin::Unknown,
                     },
@@ -4225,6 +4234,7 @@ mod tests {
                         woke_idle_dormant: false,
                         prompt_ids: Vec::new(),
                         synthesized: false,
+                        origin_session: None,
                         no_revive: false,
                         origin: crate::daemon::PromptOrigin::Unknown,
                     },
@@ -4460,6 +4470,7 @@ mod tests {
                     woke_idle_dormant: false,
                     prompt_ids: Vec::new(),
                     synthesized: false,
+                    origin_session: None,
                     no_revive: false,
                     origin: crate::daemon::PromptOrigin::Unknown,
                 },
@@ -4691,6 +4702,7 @@ mod tests {
                             woke_idle_dormant: false,
                             prompt_ids: Vec::new(),
                             synthesized: false,
+                            origin_session: None,
                             no_revive: false,
                             origin: crate::daemon::PromptOrigin::Unknown,
                         },
@@ -4790,6 +4802,7 @@ mod tests {
                     woke_idle_dormant: false,
                     prompt_ids: Vec::new(),
                     synthesized: false,
+                    origin_session: None,
                     no_revive: false,
                     origin: crate::daemon::PromptOrigin::Unknown,
                 },
@@ -8270,6 +8283,7 @@ mod tests {
                     woke_idle_dormant: false,
                     prompt_ids: Vec::new(),
                     synthesized: false,
+                    origin_session: None,
                     no_revive: false,
                     origin: crate::daemon::PromptOrigin::Mcp,
                 },
@@ -8307,6 +8321,53 @@ mod tests {
             .unwrap();
         service.drain_queued_prompts_once(id).await;
         assert_eq!(sent(&service, id), Some(expected));
+        crate::process::worker_registry::delete(id).ok();
+    }
+
+    /// A session-sent row drained on a plugin-created session keeps the creator's caller (mode
+    /// reassertion) while the sender is still recorded.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn draining_a_session_row_keeps_the_creator_caller() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let id = "session-sender-plugin-drain";
+        let mut row = structured_idle_row(id, "claude");
+        row.created_by_plugin = Some("cron".into());
+        row.acp_mode_id = Some("plan".into());
+        let service = crate::server::test_support::build_test_app_state(vec![row])
+            .session_service
+            .clone();
+        let cmds = service
+            .acp_supervisor
+            .test_insert_worker_cmd_recording(id)
+            .await;
+        let _live = save_agent_record(id, "claude", true);
+        service
+            .enqueue_prompt(
+                id,
+                "a".into(),
+                "queued".into(),
+                vec![],
+                None,
+                QueueSender {
+                    plugin: None,
+                    session: Some("peer-1".into()),
+                    origin: crate::daemon::PromptOrigin::Mcp,
+                },
+            )
+            .await
+            .unwrap();
+        service.drain_queued_prompts_once(id).await;
+        assert!(cmds.lock().unwrap().contains(&"set_mode"));
+        let sender = service
+            .acp_event_store
+            .replay_from(id, 0)
+            .into_iter()
+            .find_map(|(_, e)| match e {
+                crate::acp::Event::UserPromptSent { origin_session, .. } => Some(origin_session),
+                _ => None,
+            });
+        assert_eq!(sender, Some(Some("peer-1".to_string())));
         crate::process::worker_registry::delete(id).ok();
     }
 
@@ -8496,6 +8557,7 @@ mod tests {
                         woke_idle_dormant: false,
                         prompt_ids: Vec::new(),
                         synthesized: false,
+                        origin_session: None,
                         no_revive: false,
                         origin: crate::daemon::PromptOrigin::Unknown,
                     },
@@ -8570,6 +8632,7 @@ mod tests {
                     prompt_ids: Vec::new(),
                     synthesized: false,
                     origin: crate::daemon::PromptOrigin::Unknown,
+                    origin_session: None,
                     no_revive: false,
                 },
             )
@@ -8633,6 +8696,7 @@ mod tests {
                     woke_idle_dormant: false,
                     prompt_ids: Vec::new(),
                     synthesized: false,
+                    origin_session: None,
                     no_revive: false,
                     origin: crate::daemon::PromptOrigin::Unknown,
                 },
@@ -8703,6 +8767,7 @@ mod tests {
                         woke_idle_dormant: false,
                         prompt_ids: Vec::new(),
                         synthesized: false,
+                        origin_session: None,
                         no_revive: false,
                         origin: crate::daemon::PromptOrigin::Unknown,
                     },

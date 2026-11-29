@@ -786,6 +786,7 @@ async fn sessions_turn_send(
                 prompt_ids: Vec::new(),
                 synthesized: false,
                 origin: crate::daemon::PromptOrigin::Plugin,
+                origin_session: None,
                 no_revive: false, },
             )
             .await;
@@ -1048,6 +1049,7 @@ async fn deliver_structured(
                 prompt_ids: Vec::new(),
                 synthesized: false,
                 origin: crate::daemon::PromptOrigin::Plugin,
+                origin_session: None,
                 no_revive: false,
             },
         )

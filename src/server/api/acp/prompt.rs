@@ -473,20 +473,14 @@ pub(crate) async fn submit_prompt(
         None => attachments,
     };
     let row_caller;
-    let caller = match (&origin_plugin, &origin_session) {
-        (Some(plugin_id), _) => {
+    let caller = match &origin_plugin {
+        Some(plugin_id) => {
             row_caller = SessionCaller::PluginMessage {
                 plugin_id: plugin_id.clone(),
             };
             &row_caller
         }
-        (None, Some(session_id)) => {
-            row_caller = SessionCaller::Session {
-                session_id: session_id.clone(),
-            };
-            &row_caller
-        }
-        (None, None) => caller,
+        None => caller,
     };
     let outcome = state
         .session_service
@@ -510,6 +504,7 @@ pub(crate) async fn submit_prompt(
                 synthesized: false,
                 origin,
                 no_revive: req.no_revive,
+                origin_session: origin_session.clone(),
             },
             observed_stop.clone(),
         )

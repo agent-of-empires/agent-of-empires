@@ -538,6 +538,7 @@ async fn stop_newer_than_the_observed_one_refuses_the_prompt_start() {
                 prompt_ids: Vec::new(),
                 synthesized: false,
                 origin: crate::daemon::PromptOrigin::Unknown,
+                origin_session: None,
                 no_revive: false,
             },
             Some(observed),
