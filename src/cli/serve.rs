@@ -248,11 +248,30 @@ impl ServeArgs {
             self.passphrase = resolve_launch_passphrase(self.passphrase.take(), None, || {
                 std::env::var("AOE_SERVE_PASSPHRASE").ok()
             });
+            if requested.is_none() {
+                self.fill_tunnel(crate::session::config::ServeConfig::load()?);
+            }
             self.resolve_port()?;
             self.resolve_funnel_port()?;
         }
         self.cityhall = self.cityhall || std::env::var_os("AOE_CITYHALL_MODE").is_some();
         Ok(())
+    }
+
+    /// Fresh autostart only: copy `[serve]` tunnel settings, which are inert while `remote` is off.
+    fn fill_tunnel(&mut self, configured: crate::session::config::ServeConfig) {
+        if !configured.remote {
+            return;
+        }
+        let non_blank = |value: Option<String>| {
+            value
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        self.remote = true;
+        self.no_tailscale = configured.no_tailscale;
+        self.tunnel_name = non_blank(configured.tunnel_name);
+        self.tunnel_url = non_blank(configured.tunnel_url);
     }
 
     /// Resolve the port: explicit `--port` wins; otherwise the build default
@@ -1544,11 +1563,18 @@ async fn validate_launch_args(profile: &str, args: &ServeArgs) -> Result<AuthMod
     validate_allowed_hosts(&args.allowed_host)?;
     validate_allowed_origins(&args.allowed_origin)?;
     if args.tunnel_name.is_some() && args.tunnel_url.is_none() {
-        bail!("Named tunnels require --tunnel-url to specify the hostname");
+        bail!("Named tunnels require --tunnel-url (`[serve] tunnel_url`) to specify the hostname");
+    }
+    if args.tunnel_url.is_some() && args.tunnel_name.is_none() {
+        bail!("--tunnel-url (`[serve] tunnel_url`) requires --tunnel-name (`[serve] tunnel_name`)");
     }
     if args.remote {
-        if args.passphrase.is_none() {
-            bail!("Remote exposure requires --passphrase or AOE_SERVE_PASSPHRASE");
+        if args
+            .passphrase
+            .as_deref()
+            .is_none_or(|p| p.trim().is_empty())
+        {
+            bail!("Remote exposure (`--remote` or `[serve] remote`) requires a non-empty --passphrase or AOE_SERVE_PASSPHRASE");
         }
         let dev_plugins: Vec<String> = crate::plugin::registry()
             .active()
@@ -3792,6 +3818,7 @@ mod tests {
             Ok(ServeConfig {
                 port: 9000,
                 funnel_port: Port10000,
+                ..ServeConfig::default()
             })
         };
         let mut funnel = sample_launch();
@@ -4746,6 +4773,178 @@ mod tests {
             if let Err(err) = validate_launch_args("default", &remote).await {
                 assert!(!err.to_string().contains("dev plugins"), "{err}");
             }
+        }
+    }
+    mod autostart_tunnel_settings {
+        use super::super::{validate_launch_args, ServeArgs};
+        use crate::cli::{Cli, Commands};
+        use crate::session::config::{FunnelPort, ServeConfig};
+        use clap::Parser;
+        use serial_test::serial;
+
+        fn serve_args(argv: &[&str]) -> ServeArgs {
+            match Cli::try_parse_from(argv).expect("argv parses").command {
+                Some(Commands::Serve(args)) => args,
+                _ => panic!("expected a serve invocation"),
+            }
+        }
+
+        fn remote_config() -> ServeConfig {
+            ServeConfig {
+                remote: true,
+                ..ServeConfig::default()
+            }
+        }
+
+        #[test]
+        fn config_fills_tunnel_fields_only_while_remote_is_on() {
+            let mut off = serve_args(&["aoe", "serve", "--daemon"]);
+            off.fill_tunnel(ServeConfig {
+                no_tailscale: true,
+                tunnel_name: Some("aoe".into()),
+                tunnel_url: Some("aoe.example.com".into()),
+                ..ServeConfig::default()
+            });
+            assert!(!off.remote && !off.no_tailscale);
+            assert!(off.tunnel_name.is_none() && off.tunnel_url.is_none());
+
+            let mut named = serve_args(&["aoe", "serve", "--daemon"]);
+            named.fill_tunnel(ServeConfig {
+                tunnel_name: Some("aoe".into()),
+                tunnel_url: Some("aoe.example.com".into()),
+                ..remote_config()
+            });
+            assert!(named.remote && !named.no_tailscale);
+            assert_eq!(named.tunnel_name.as_deref(), Some("aoe"));
+            assert_eq!(named.tunnel_url.as_deref(), Some("aoe.example.com"));
+
+            let mut blank = serve_args(&["aoe", "serve", "--daemon"]);
+            blank.fill_tunnel(ServeConfig {
+                no_tailscale: true,
+                tunnel_name: Some("  ".into()),
+                tunnel_url: Some(String::new()),
+                ..remote_config()
+            });
+            assert!(blank.remote && blank.no_tailscale);
+            assert!(blank.tunnel_name.is_none() && blank.tunnel_url.is_none());
+
+            let mut padded = serve_args(&["aoe", "serve", "--daemon"]);
+            padded.fill_tunnel(ServeConfig {
+                tunnel_name: Some(" aoe ".into()),
+                tunnel_url: Some(" aoe.example.com ".into()),
+                ..remote_config()
+            });
+            assert_eq!(padded.tunnel_name.as_deref(), Some("aoe"));
+            assert_eq!(padded.tunnel_url.as_deref(), Some("aoe.example.com"));
+        }
+
+        #[test]
+        fn filled_tunnel_fields_drop_the_funnel_port() {
+            // (config, keeps a Funnel port)
+            for (config, funnel) in [
+                (remote_config(), true),
+                (
+                    ServeConfig {
+                        no_tailscale: true,
+                        ..remote_config()
+                    },
+                    false,
+                ),
+                (
+                    ServeConfig {
+                        tunnel_name: Some("aoe".into()),
+                        tunnel_url: Some("aoe.example.com".into()),
+                        ..remote_config()
+                    },
+                    false,
+                ),
+            ] {
+                let mut args = serve_args(&["aoe", "serve", "--daemon"]);
+                args.fill_tunnel(config);
+                args.fill_funnel_port(|| Ok(FunnelPort::Port8443)).unwrap();
+                assert_eq!(args.funnel_port.is_some(), funnel);
+            }
+        }
+
+        fn write_config(toml: &str) {
+            std::fs::write(crate::session::config::config_path().unwrap(), toml).unwrap();
+        }
+
+        const CONFIG: &str =
+            "[web]\nmcp_enabled = true\n[serve]\nremote = true\nno_tailscale = true\n";
+
+        #[test]
+        #[serial]
+        fn only_a_fresh_web_autostart_reads_the_tunnel_settings() {
+            let _guard = crate::session::test_support::isolate_app_dir();
+            write_config(CONFIG);
+            let _env = crate::session::test_support::EnvGuard::unset(&["AOE_SERVE_PASSPHRASE"]);
+
+            let mut fresh = serve_args(&["aoe", "serve", "--daemon"]);
+            fresh.resolve_launch(None).unwrap();
+            assert!(!fresh.core_only && fresh.remote && fresh.no_tailscale);
+
+            for requested in [
+                super::super::LaunchMode::Tcp,
+                super::super::LaunchMode::CoreOnly,
+            ] {
+                let mut explicit = serve_args(&["aoe", "serve", "--daemon"]);
+                explicit.resolve_launch(Some(requested)).unwrap();
+                assert!(!explicit.remote && !explicit.no_tailscale);
+            }
+
+            write_config("[serve]\nremote = true\n");
+            let mut core = serve_args(&["aoe", "serve", "--daemon"]);
+            core.resolve_launch(None).unwrap();
+            assert!(core.core_only && !core.remote);
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn config_filled_tunnel_settings_are_validated_like_flags() {
+            let _guard = crate::session::test_support::isolate_app_dir();
+            std::fs::create_dir_all(
+                crate::session::get_app_dir()
+                    .unwrap()
+                    .join("profiles/default"),
+            )
+            .unwrap();
+            let fill = |config: ServeConfig, passphrase: Option<&str>| {
+                let mut args = serve_args(&["aoe", "serve", "--daemon"]);
+                args.passphrase = passphrase.map(str::to_string);
+                args.fill_tunnel(config);
+                args
+            };
+
+            let url_only = fill(
+                ServeConfig {
+                    tunnel_url: Some("aoe.example.com".into()),
+                    ..remote_config()
+                },
+                Some("pw"),
+            );
+            let err = validate_launch_args("default", &url_only)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("requires --tunnel-name"), "{err}");
+
+            let name_only = fill(
+                ServeConfig {
+                    tunnel_name: Some("aoe".into()),
+                    ..remote_config()
+                },
+                Some("pw"),
+            );
+            let err = validate_launch_args("default", &name_only)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("require --tunnel-url"), "{err}");
+
+            let no_passphrase = fill(remote_config(), None);
+            let err = validate_launch_args("default", &no_passphrase)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("[serve] remote"), "{err}");
         }
     }
     mod profile_guard {
