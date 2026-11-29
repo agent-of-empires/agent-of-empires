@@ -132,6 +132,33 @@ describe("SwitchToolDialog", () => {
     expect(document.activeElement).toBe(focused);
   });
 
+  it("keeps Tab inside the dialog and hands focus back to its opener on close", async () => {
+    stubApi(jsonResponse({}, 200));
+    const opener = document.createElement("button");
+    document.body.append(opener);
+    opener.focus();
+    const { unmount } = render(
+      <SwitchToolDialog
+        sessionId="s1"
+        sessionTitle="work"
+        currentTool="claude"
+        isSandboxed={false}
+        profile="p"
+        onClose={vi.fn()}
+      />,
+    );
+    fireEvent.click(await screen.findByTestId("switch-tool-option-codex"));
+    const confirm = screen.getByTestId("switch-tool-confirm");
+    confirm.focus();
+    fireEvent.keyDown(confirm, { key: "Tab" });
+    expect(document.activeElement).toBe(screen.getByTestId("switch-tool-option-codex"));
+    fireEvent.keyDown(document.activeElement!, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(confirm);
+    unmount();
+    expect(document.activeElement).toBe(opener);
+    opener.remove();
+  });
+
   it("warns about container loss only for a sandboxed session", async () => {
     stubApi(jsonResponse({}, 200));
     const props = {

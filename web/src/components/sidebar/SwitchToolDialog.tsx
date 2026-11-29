@@ -3,6 +3,7 @@ import { fetchAgents, restartSession } from "../../lib/api";
 import type { AgentInfo } from "../../lib/types";
 import { reportError, reportInfo } from "../../lib/toastBus";
 import { CancelButton, ConfirmButton, Dialog } from "../Dialog";
+import { useFocusTrap } from "../../hooks/useFocusTrap";
 import { useConfirmKeys, useDialogFocus } from "../dialogHooks";
 
 // The Daemon persists the tool swap before launch hooks, so a failed restart may still have switched.
@@ -77,12 +78,16 @@ export function SwitchToolDialog({
   // Confirm starts disabled, so focus lands on Cancel.
   const cancelRef = useRef<HTMLButtonElement | null>(null);
   useDialogFocus(cancelRef);
+  // useDialogFocus already hands focus back to the opener on close.
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useFocusTrap(() => dialogRef.current);
   useConfirmKeys(onClose, () => void confirm(), busy);
 
   return (
     <Dialog
       id="switch-tool-dialog"
       title="Switch agent"
+      rootRef={dialogRef}
       onDismiss={onClose}
       footer={
         <>
