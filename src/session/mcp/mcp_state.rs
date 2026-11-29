@@ -271,7 +271,15 @@ pub fn resolve_conflict(
         Some(promote) => {
             // Publish globally only after the locked snapshot write commits.
             if let Some(def) = promote {
-                super::mcp_overrides::upsert_global_server(&def)?;
+                if let Err(e) = super::mcp_overrides::upsert_global_server(&def) {
+                    // Keep the conflict open when the global write is refused.
+                    with_locked_state(|state| {
+                        if let Some(snapshot) = state.native_snapshots.get_mut(&conflict.agent) {
+                            snapshot.insert(name, conflict.previous.clone());
+                        }
+                    })?;
+                    return Err(e.into());
+                }
             }
             Ok(ResolveStatus::Applied)
         }
@@ -454,6 +462,15 @@ mod tests {
             ))
         ));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), managed);
+
+        // The refused resolve leaves the conflict open with the same sides.
+        let r = reconcile_agent(
+            "claude",
+            &read(r#"{ "mcpServers": { "fs": { "command": "new" } } }"#),
+        )
+        .unwrap();
+        assert_eq!(r.conflicts.len(), 1);
+        assert_eq!(r.conflicts[0].fingerprint(), fp);
 
         reconcile_agent("claude", &read(r#"{ "mcpServers": {} }"#)).unwrap();
         let err = keep_removed("claude", "fs").unwrap_err();
