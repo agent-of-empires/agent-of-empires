@@ -70,6 +70,9 @@ test('path and cfg rules', async () => {
     ['grouped std::os import in a patch', [{ filename: 'aoe-daemon-client/src/wire.rs', patch: '@@\n+use std::{io, os::unix::fs::PermissionsExt};' }], 'true'],
     ['bare os item in a grouped import', [{ filename: 'aoe-daemon-client/src/wire.rs', patch: '@@\n+use std::{fs, os};' }], 'true'],
     ['aliased os item in a grouped import', [{ filename: 'aoe-daemon-client/src/wire.rs', patch: '@@\n+use std::{fs, os as o};' }], 'true'],
+    ['std root glob in a patch', [{ filename: 'aoe-daemon-client/src/wire.rs', patch: '@@\n+use std::*;' }], 'true'],
+    ['glob in a std group in a patch', [{ filename: 'aoe-daemon-client/src/wire.rs', patch: '@@\n+use std::{fmt, *};' }], 'true'],
+    ['submodule glob in a patch', [{ filename: 'aoe-daemon-client/src/wire.rs', patch: '@@\n+use std::io::*;' }], 'false'],
     ['cfg(test) added to a portable module', [{ filename: 'aoe-daemon-client/src/wire.rs', patch: '@@\n+#[cfg(test)]' }], 'false'],
     ['PR lockfile bump', [{ filename: 'Cargo.lock', patch: '+x' }], 'false'],
   ];
@@ -122,6 +125,7 @@ test('an exempt module is read at the tested head', async () => {
     ['body-only edit in a clean module', { [path]: '#[cfg(test)]\nmod tests {}\n' }, 'false'],
     ['body-only edit below a grouped os import', { [path]: 'use std::{\n    io,\n    os::unix::fs::PermissionsExt,\n};\n' }, 'true'],
     ['body-only edit below a bare os group item', { [path]: 'use std::{\n    fs,\n    os,\n};\n' }, 'true'],
+    ['body-only edit below a std root glob', { [path]: 'use std::*;\n' }, 'true'],
     ['clean grouped std import', { [path]: 'use std::{fmt, io};\n' }, 'false'],
     ['unreadable module', {}, 'true'],
   ];
