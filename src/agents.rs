@@ -1571,6 +1571,15 @@ pub(crate) fn native_definition(name: &str) -> Option<&'static AgentDef<'static>
     native_agents().find(|agent| agent.name == name)
 }
 
+/// The native definition a stored command runs, even while a declaration hides it.
+pub(crate) fn execution_definition(
+    tool: &str,
+    command: &str,
+) -> Option<&'static AgentDef<'static>> {
+    get_agent(tool)
+        .or_else(|| native_definition(tool).filter(|a| command.is_empty() || command == a.binary))
+}
+
 pub(crate) fn registry_lifecycle(name: &str) -> AgentLifecycle {
     get_agent(name)
         .map(|def| def.lifecycle)
