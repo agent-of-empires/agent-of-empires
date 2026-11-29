@@ -1511,6 +1511,7 @@ pub(super) fn merge_loaded_rows(
             let prior_status = prior.status;
             let prior_last_accessed = prior.last_accessed_at;
             let prior_idle_entered = prior.idle_entered_at;
+            let prior_captured_at = prior.detection.captured_at;
             let prior_generation = prior.lifecycle_generation;
             if matches!(status_source, StatusSource::TmuxApplied) && !row.is_structured() {
                 merge_process_runtime_fields(prior, &mut row);
@@ -1533,6 +1534,7 @@ pub(super) fn merge_loaded_rows(
                 {
                     row.status = prior_status;
                     row.idle_entered_at = prior_idle_entered;
+                    row.detection.captured_at = prior_captured_at;
                 }
             }
             row.last_accessed_at = prior_last_accessed.max(row.last_accessed_at);
