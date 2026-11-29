@@ -463,6 +463,7 @@ impl ReplayDrain {
             let Ok((baseline, floor, highest, page)) = read else {
                 warn!(target: "acp.ws", session_id = %self.session_id, "replay page read task failed");
                 self.done = true;
+                self.incomplete = true;
                 return None;
             };
             let started_at = *self.pass_floor.get_or_insert(baseline.unwrap_or(floor));
@@ -1954,6 +1955,16 @@ mod tests {
             drain.restarts,
             drain.incomplete,
         )
+    }
+
+    #[tokio::test]
+    async fn paged_drain_is_incomplete_when_a_page_read_fails() {
+        let store = Arc::new(crate::acp::event_store::EventStore::temporary_for_test(10).unwrap());
+        for seq in 1..=4 {
+            store.record("s-1", seq, &Event::ThinkingStarted).unwrap();
+        }
+        let (_, _, _, incomplete) = drain_history(store, |_| panic!("injected read failure")).await;
+        assert!(incomplete);
     }
 
     #[tokio::test]
