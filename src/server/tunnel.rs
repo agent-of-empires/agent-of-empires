@@ -491,6 +491,7 @@ impl TunnelHandle {
         let mut guard = TailnetRouteGuard {
             program: program.to_owned(),
             port: local_port,
+            vhost: format!("{host}:{TAILNET_HTTPS_PORT}"),
             armed: true,
         };
         let serve = Command::new(program)
@@ -1158,9 +1159,9 @@ fn tailnet_port_refusal(status: Option<&std::process::Output>) -> Option<String>
         })
 }
 
-/// Whether :443 holds only this daemon's private route: one `/` proxy to exactly
-/// `http://127.0.0.1:<port>` (one trailing `/` allowed), no Funnel.
-fn tailnet_route_is_ours(status: Option<&std::process::Output>, port: u16) -> bool {
+/// Whether :443 holds only this daemon's private route: one `/` proxy on exactly `vhost` to
+/// exactly `http://127.0.0.1:<port>` (one trailing `/` allowed), no Funnel.
+fn tailnet_route_is_ours(status: Option<&std::process::Output>, port: u16, vhost: &str) -> bool {
     let Some(parsed) =
         status.and_then(|out| serde_json::from_slice::<serde_json::Value>(&out.stdout).ok())
     else {
@@ -1179,9 +1180,14 @@ fn tailnet_route_is_ours(status: Option<&std::process::Output>, port: u16) -> bo
         .and_then(|w| w.as_object())
         .into_iter()
         .flatten()
-        .filter(|(vhost, _)| on_port(vhost, TAILNET_HTTPS_PORT))
-        .filter_map(|(_, cfg)| cfg.pointer("/Handlers/~1/Proxy")?.as_str())
-        .all(|proxy| proxy.strip_suffix('/').unwrap_or(proxy) == target);
+        .filter(|(key, _)| on_port(key, TAILNET_HTTPS_PORT))
+        .all(|(key, cfg)| {
+            key == vhost
+                && cfg
+                    .pointer("/Handlers/~1/Proxy")
+                    .and_then(|p| p.as_str())
+                    .is_some_and(|proxy| proxy.strip_suffix('/').unwrap_or(proxy) == target)
+        });
     !public
         && proxy_is_exact
         && funnel_ownership(status, port, TAILNET_HTTPS_PORT) == FunnelOwnership::Ours
@@ -1199,6 +1205,7 @@ const TAILNET_REMOVE_BUDGET: std::time::Duration = std::time::Duration::from_mil
 fn remove_tailnet_route(
     program: &std::ffi::OsStr,
     port: u16,
+    vhost: &str,
     budget: std::time::Duration,
 ) -> Result<bool, String> {
     let deadline = std::time::Instant::now() + budget;
@@ -1223,7 +1230,7 @@ fn remove_tailnet_route(
     if serde_json::from_slice::<serde_json::Value>(&status.stdout).is_err() {
         return Err("serve status was not valid JSON".into());
     }
-    if !tailnet_route_is_ours(Some(&status), port) {
+    if !tailnet_route_is_ours(Some(&status), port, vhost) {
         return Ok(false);
     }
     match run(&["serve", &format!("--https={TAILNET_HTTPS_PORT}"), "off"]) {
@@ -1244,6 +1251,8 @@ fn remove_tailnet_route(
 struct TailnetRouteGuard {
     program: std::ffi::OsString,
     port: u16,
+    /// The `host:443` key our route was created under; a route on another vhost is not ours.
+    vhost: String,
     armed: bool,
 }
 
@@ -1251,9 +1260,9 @@ impl TailnetRouteGuard {
     /// Disarms, then removes the route if it is still this daemon's; see `remove_tailnet_route`.
     async fn remove(&mut self) -> Result<bool, String> {
         self.armed = false;
-        let (program, port) = (self.program.clone(), self.port);
+        let (program, port, vhost) = (self.program.clone(), self.port, self.vhost.clone());
         tokio::task::spawn_blocking(move || {
-            remove_tailnet_route(&program, port, TAILNET_REMOVE_BUDGET)
+            remove_tailnet_route(&program, port, &vhost, TAILNET_REMOVE_BUDGET)
         })
         .await
         .unwrap_or_else(|e| Err(format!("removal task failed: {e}")))
@@ -1273,7 +1282,8 @@ impl TailnetRouteGuard {
 impl Drop for TailnetRouteGuard {
     fn drop(&mut self) {
         if self.armed {
-            if let Err(why) = remove_tailnet_route(&self.program, self.port, TAILNET_REMOVE_BUDGET)
+            if let Err(why) =
+                remove_tailnet_route(&self.program, self.port, &self.vhost, TAILNET_REMOVE_BUDGET)
             {
                 warn!(target: "serve.tunnel", %why, "Couldn't remove the tailnet route on drop; run `tailscale serve --https=443 off`");
             }
@@ -3683,7 +3693,21 @@ esac
             ("https://127.0.0.1:8081", false),
         ] {
             let out = status_output(&TAILNET_ROUTE.replace("http://127.0.0.1:8081", proxy));
-            assert_eq!(tailnet_route_is_ours(Some(&out), 8081), ours, "{proxy}");
+            assert_eq!(
+                tailnet_route_is_ours(Some(&out), 8081, "node.ts.net:443"),
+                ours,
+                "{proxy}"
+            );
+        }
+
+        // The same backend under another vhost (a renamed node) is not ours.
+        for (vhost, ours) in [("node.ts.net:443", true), ("renamed.ts.net:443", false)] {
+            let out = status_output(&TAILNET_ROUTE.replace("node.ts.net:443", vhost));
+            assert_eq!(
+                tailnet_route_is_ours(Some(&out), 8081, "node.ts.net:443"),
+                ours,
+                "{vhost}"
+            );
         }
 
         // Funnel's check stays prefix-tolerant on the path.
@@ -3707,8 +3731,12 @@ esac
         std::fs::write(&fake, script).unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let result =
-            remove_tailnet_route(fake.as_os_str(), 8081, std::time::Duration::from_secs(5));
+        let result = remove_tailnet_route(
+            fake.as_os_str(),
+            8081,
+            "node.ts.net:443",
+            std::time::Duration::from_secs(5),
+        );
         let err = result.expect_err("an unparsable status must be an error");
         assert!(err.contains("valid JSON"), "{err}");
         assert_eq!(argv_log(dir.path()), ["serve status --json"]);
@@ -3737,7 +3765,7 @@ esac
         // Each call alone fits a fixed per-call timeout; together they must not exceed the budget.
         let budget = std::time::Duration::from_millis(900);
         let started = std::time::Instant::now();
-        let result = remove_tailnet_route(fake.as_os_str(), 8081, budget);
+        let result = remove_tailnet_route(fake.as_os_str(), 8081, "node.ts.net:443", budget);
         let elapsed = started.elapsed();
         assert!(result.is_err(), "{result:?}");
         assert!(
