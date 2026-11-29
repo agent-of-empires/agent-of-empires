@@ -1084,6 +1084,9 @@ pub struct UpdateSnoozeBody {
     /// Positive minutes within the shared snooze bounds, or null to unsnooze.
     #[serde(default)]
     pub minutes: Option<u32>,
+    /// Snooze for the session profile's configured duration. Excludes `minutes`.
+    #[serde(default)]
+    pub use_default: bool,
 }
 
 #[derive(Serialize, Deserialize)]
