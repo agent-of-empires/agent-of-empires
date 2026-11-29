@@ -61,4 +61,22 @@ describe("WorkspaceSidebar row memoization", () => {
     rerender(sidebar([workspace(0, "renamed"), ...list.slice(1)]));
     expect(derive).toHaveBeenCalledTimes(1);
   });
+
+  it("keeps the rows of an untouched Group when a worktree spanning Groups is rebuilt", () => {
+    const sessions = [
+      makeSession({ id: "a1", title: "a1", project_path: "/repo", group_path: "A" }),
+      makeSession({ id: "a2", title: "a2", project_path: "/repo", group_path: "A" }),
+      makeSession({ id: "b1", title: "b1", project_path: "/repo", group_path: "B" }),
+      makeSession({ id: "b2", title: "b2", project_path: "/repo", group_path: "B" }),
+    ];
+    const { rerender } = render(sidebar([makeWorkspace("w", sessions, { projectPath: "/repo" })]));
+    const derive = vi.mocked(rowModel.deriveRowModel);
+
+    derive.mockClear();
+    const changed = { ...sessions[0]!, title: "renamed" };
+    rerender(
+      sidebar([makeWorkspace("w", [changed, ...sessions.slice(1)], { projectPath: "/repo", agents: ["claude"] })]),
+    );
+    expect(derive).toHaveBeenCalledTimes(1);
+  });
 });

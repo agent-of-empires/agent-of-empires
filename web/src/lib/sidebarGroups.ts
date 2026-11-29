@@ -121,7 +121,9 @@ function sliceWorkspace(ws: Workspace, sessions: SessionResponse[], idleDecayWin
     keys.every((k) =>
       k === "sessions"
         ? prev.sessions.length === sessions.length && prev.sessions.every((row, i) => row === sessions[i])
-        : prev[k] === next[k],
+        : k === "agents"
+          ? prev.agents.length === next.agents.length && prev.agents.every((a, i) => a === next.agents[i])
+          : prev[k] === next[k],
     );
   const out = same ? prev : next;
   groupSlices.set(sessions[0]!, out);
