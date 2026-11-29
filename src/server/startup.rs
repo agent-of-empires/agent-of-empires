@@ -1472,6 +1472,8 @@ pub(crate) async fn start_server(
         token_manager.spawn_rotation_task();
     }
 
+    let tunnel_handle = Arc::new(tokio::sync::Mutex::new(tunnel_handle));
+    let signal_tunnel = Arc::clone(&tunnel_handle);
     // Both listeners drain on the same cancellation signal and deadline.
     let shutdown_state = state.clone();
     let shutdown_signal = async move {
@@ -1491,7 +1493,17 @@ pub(crate) async fn start_server(
                         host.shutdown().await;
                     }
                 };
-                tokio::join!(reap_plugins, sandbox_login.shutdown());
+                // The route is persistent, so remove it inside the grace window, before a
+                // forced exit can skip the final cleanup.
+                let remove_tailnet_route = async {
+                    let mut slot = signal_tunnel.lock().await;
+                    if slot.as_ref().is_some_and(tunnel::TunnelHandle::is_tailnet) {
+                        if let Some(handle) = slot.take() {
+                            handle.shutdown().await;
+                        }
+                    }
+                };
+                tokio::join!(reap_plugins, sandbox_login.shutdown(), remove_tailnet_route);
             },
             || std::process::exit(0),
         )
@@ -1555,7 +1567,7 @@ pub(crate) async fn start_server(
     acp_supervisor.detach_all().await;
 
     // Clean up tunnel (cancels health monitor, then sends SIGTERM to cloudflared)
-    if let Some(handle) = tunnel_handle {
+    if let Some(handle) = tunnel_handle.lock().await.take() {
         handle.shutdown().await;
     }
 

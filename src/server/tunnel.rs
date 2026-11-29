@@ -102,6 +102,10 @@ impl TunnelHandle {
         self.kind.mode_label()
     }
 
+    pub fn is_tailnet(&self) -> bool {
+        matches!(self.kind, TunnelKind::Tailnet { .. })
+    }
+
     /// Tailscale only: whether `/` on the Funnel port routes to this daemon, so its URL may be advertised.
     pub fn funnel_reach(&self) -> Option<tokio::sync::watch::Receiver<FunnelReach>> {
         self.funnel.as_ref().map(|route| route.reach.subscribe())
