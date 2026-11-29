@@ -1073,6 +1073,16 @@ pub struct SessionConfig {
     )]
     pub default_tool: Option<String>,
 
+    /// Text prepended once to the first prompt of every structured (ACP)
+    /// session, skipped when that prompt is a slash command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[setting(
+        label = "Default instructions",
+        widget = "optional_text",
+        summary = "Added once, before the first message of every Structured view Session. Skipped when that message is a slash command."
+    )]
+    pub default_instructions: Option<String>,
+
     /// Enable YOLO mode by default for new sessions (skip permission prompts).
     #[serde(default)]
     #[setting(
@@ -2235,6 +2245,7 @@ impl Default for SessionConfig {
     fn default() -> Self {
         Self {
             default_tool: None,
+            default_instructions: None,
             yolo_mode_default: false,
             pre_trust_agent_folders: false,
             plugin_staging_sandbox: false,
