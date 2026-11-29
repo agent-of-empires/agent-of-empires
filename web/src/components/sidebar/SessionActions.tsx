@@ -188,6 +188,7 @@ export function SessionActionsMenu({
             sessionId={switchingTool.id}
             sessionTitle={switchingTool.title}
             currentTool={switchingTool.tool}
+            isSandboxed={switchingTool.is_sandboxed}
             onClose={() => setSwitchingTool(null)}
           />,
           document.body,

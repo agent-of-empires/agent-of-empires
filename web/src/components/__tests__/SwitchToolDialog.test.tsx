@@ -42,7 +42,16 @@ describe("SwitchToolDialog", () => {
     const info = vi.fn();
     toastBus.handler = { error: vi.fn(), info, push: vi.fn(), openLink: vi.fn() };
     const onClose = vi.fn();
-    render(<SwitchToolDialog sessionId="s1" sessionTitle="work" currentTool="claude" onClose={onClose} />);
+    render(
+      <SwitchToolDialog
+        sessionId="s1"
+        sessionTitle="work"
+        currentTool="claude"
+        isSandboxed={false}
+
+        onClose={onClose}
+      />,
+    );
 
     expect(await screen.findByTestId("switch-tool-option-codex")).toBeTruthy();
     expect(screen.queryByTestId("switch-tool-option-gemini")).toBeNull();
@@ -63,13 +72,38 @@ describe("SwitchToolDialog", () => {
   it("stays open and shows the server message on a refusal", async () => {
     const spy = stubApi(jsonResponse({ error: "start_failed", message: "codex is not installed" }, 500));
     const onClose = vi.fn();
-    render(<SwitchToolDialog sessionId="s1" sessionTitle="work" currentTool="claude" onClose={onClose} />);
+    render(
+      <SwitchToolDialog
+        sessionId="s1"
+        sessionTitle="work"
+        currentTool="claude"
+        isSandboxed={false}
+
+        onClose={onClose}
+      />,
+    );
 
     fireEvent.click(await screen.findByTestId("switch-tool-option-codex"));
     fireEvent.click(screen.getByTestId("switch-tool-confirm"));
     expect((await screen.findByRole("alert")).textContent).toContain("codex is not installed");
     expect(restartCalls(spy)).toHaveLength(1);
     expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("warns about container loss only for a sandboxed session", async () => {
+    stubApi(jsonResponse({}, 200));
+    const props = {
+      sessionId: "s1",
+      sessionTitle: "work",
+      currentTool: "claude",
+      profile: "default",
+      onClose: vi.fn(),
+    };
+    const { rerender } = render(<SwitchToolDialog {...props} isSandboxed={false} />);
+    await screen.findByTestId("switch-tool-option-codex");
+    expect(screen.queryByTestId("switch-tool-container-warning")).toBeNull();
+    rerender(<SwitchToolDialog {...props} isSandboxed />);
+    expect(screen.getByTestId("switch-tool-container-warning").textContent).toContain("anything installed");
   });
 
   it("opens from the row menu of a terminal session", async () => {

@@ -10,11 +10,13 @@ export function SwitchToolDialog({
   sessionId,
   sessionTitle,
   currentTool,
+  isSandboxed,
   onClose,
 }: {
   sessionId: string;
   sessionTitle: string;
   currentTool: string;
+  isSandboxed: boolean;
   onClose: () => void;
 }) {
   // Null while loading or when the list could not be read.
@@ -77,6 +79,12 @@ export function SwitchToolDialog({
         <span className="font-mono text-text-primary">{sessionTitle}</span> restarts on the tool you pick and starts a
         fresh conversation. The previous agent&apos;s conversation is kept, so you can switch back to resume it.
       </p>
+      {isSandboxed && (
+        <p data-testid="switch-tool-container-warning" className="mt-2 text-[13px] text-text-subtle">
+          Switching discards this Session&apos;s container. Files outside the Working directory and the Sandbox&apos;s
+          mounted folders are lost, including anything installed inside the container.
+        </p>
+      )}
       {!loaded && <p className="mt-3 text-[13px] text-text-subtle">Loading agents…</p>}
       {loaded && !agents && (
         <p role="alert" className="mt-3 text-[13px] text-text-primary">
