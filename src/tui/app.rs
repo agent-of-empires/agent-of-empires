@@ -1501,7 +1501,10 @@ impl App {
             self.drain_structured_paste().await;
 
             if let Some(view) = self.home.structured_preview.as_mut() {
-                needs_full_refresh |= view.tick() || woke_via_embedded_deadline;
+                // Another arm can win while the deadline has also elapsed; paint it once.
+                let deadline_elapsed =
+                    embedded_deadline.is_some_and(|d| d <= std::time::Instant::now());
+                needs_full_refresh |= view.tick() || woke_via_embedded_deadline || deadline_elapsed;
             }
 
             // Live-send refreshes on every tick; preview wakes carry changed content.
