@@ -443,7 +443,7 @@ pub(super) async fn run_connection_task<W, R>(
         agent_cwd: resources.agent_cwd(),
         cmd_rx,
         lifecycle_rx,
-        carried_prompts,
+        carried_prompts: carried_prompts.clone(),
     };
     let result = builder
         .connect_with(
@@ -471,7 +471,18 @@ pub(super) async fn run_connection_task<W, R>(
 
     let control_lost = control_for_report.is_some_and(|control| control.lost());
     if let Err(e) = &result {
+        let spawn_pending = ready_tx.lock().await.is_some();
         report_connection_error(e, &shared, &ready_tx, control_lost).await;
+        // A failed spawn is the restart handler's to report. Otherwise the
+        // prompts this worker never ran end their turn here, once.
+        if !spawn_pending && !control_lost && carried_prompts.clear() {
+            let _ = shared
+                .event_tx
+                .send(Event::Stopped {
+                    reason: "user_stopped".into(),
+                })
+                .await;
+        }
     } else {
         info!(target: "acp.protocol", session = %label, "ACP connection task ended cleanly");
     }

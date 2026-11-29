@@ -118,6 +118,13 @@ impl CarriedPrompts {
         std::mem::take(&mut self.0.lock().expect("carried prompts mutex").prompts)
     }
 
+    /// The oldest prompt, left in the list until the worker takes it so a
+    /// stop or a second restart still sees it.
+    pub(crate) fn pop_front(&self) -> Option<PromptInput> {
+        let mut state = self.0.lock().expect("carried prompts mutex");
+        (!state.prompts.is_empty()).then(|| state.prompts.remove(0))
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.0
             .lock()

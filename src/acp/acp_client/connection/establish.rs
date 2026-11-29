@@ -288,7 +288,6 @@ pub(super) async fn establish(
         &init.agent_capabilities.mcp_capabilities,
         &label,
     );
-    let carried_prompts = ctx.carried_prompts;
     let mut session = Session {
         connection,
         shared: shared.clone(),
@@ -308,6 +307,7 @@ pub(super) async fn establish(
         cmd_rx: ctx.cmd_rx,
         lifecycle_rx: ctx.lifecycle_rx,
         pending_prompts: VecDeque::new(),
+        carried_prompts: ctx.carried_prompts,
     };
     session.acp_session_id = match ctx.mode {
         ConnectMode::Resume { acp_session_id, .. } => {
@@ -336,8 +336,6 @@ pub(super) async fn establish(
     session.apply_default_model().await;
     session.apply_default_effort().await;
     session.apply_default_model_config().await;
-    // Ahead of anything on `cmd_rx`: they were accepted before it.
-    session.pending_prompts.extend(carried_prompts.take());
     if adopted_turn && live_recovery.is_none() {
         spawn_resume_idle_watchdog(
             shared,
