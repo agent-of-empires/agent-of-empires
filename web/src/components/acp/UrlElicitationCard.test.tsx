@@ -42,6 +42,14 @@ describe("UrlElicitationCard", () => {
     expect(openSpy).not.toHaveBeenCalled();
   });
 
+  it("shows the normalized href that Open link opens", () => {
+    renderCard("https://Example.com:443/a b");
+    fireEvent.click(button("Open link"));
+    const opened = openSpy.mock.calls[0][0] as string;
+    expect(opened).toBe("https://example.com/a%20b");
+    expect(screen.getByText(opened)).toBeTruthy();
+  });
+
   it("opens the link from the click, then accepts with empty answers", async () => {
     const onResolve = renderCard();
     fireEvent.click(button("Open link"));
