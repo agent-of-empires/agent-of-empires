@@ -191,6 +191,8 @@ async fn check(
         }
     };
 
+    let nightly = nightly.filter(|v| is_newer_version(v, current_version));
+
     let latest_version = releases
         .first()
         .map(|r| r.version.clone())
@@ -217,7 +219,7 @@ async fn check(
             current_version: current_version.to_string(),
             latest_version: version,
         };
-        return Ok((info, None));
+        return Ok((info, nightly));
     }
 
     let cache = UpdateCache {
@@ -244,7 +246,6 @@ async fn check(
         current_version: current_version.to_string(),
         latest_version,
     };
-    let nightly = nightly.filter(|v| is_newer_version(v, current_version));
     Ok((info, nightly))
 }
 

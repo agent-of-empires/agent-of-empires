@@ -254,6 +254,46 @@ fn update_check_hints_newer_nightly_on_stderr_only() {
     assert!(!stderr.contains("nightly"), "stderr was: {stderr}");
 }
 
+/// A list holding only nightlies sends a stable build to `releases/latest`; the nightly hint
+/// survives that fallback.
+#[test]
+#[serial_test::parallel]
+fn update_check_hints_nightly_when_the_list_has_no_stable_release() {
+    let stable = env!("CARGO_PKG_VERSION");
+    let release = |tag: &str, name: &str, prerelease: bool| {
+        serde_json::json!({
+            "tag_name": tag,
+            "name": name,
+            "body": "",
+            "published_at": "2026-04-29T00:00:00Z",
+            "prerelease": prerelease,
+        })
+    };
+    let fixture = spawn_fixture_with(
+        release(&format!("v{stable}"), &format!("v{stable}"), false),
+        serde_json::json!([release(
+            "nightly-29990102",
+            "Agent of Empires v999.0.0-nightly.29990102",
+            true
+        )]),
+    );
+    let (home, installed) = tarball_install();
+    let output = Command::new(&installed)
+        .args(["update", "--check"])
+        .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path())
+        .env("AOE_UPDATE_API_BASE", &fixture.base_url)
+        .output()
+        .expect("running aoe update");
+
+    assert!(output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("v999.0.0-nightly.29990102"),
+        "stderr was: {stderr}"
+    );
+}
+
 /// `--channel` and `--version` resolve the target from the release list.
 #[test]
 #[serial_test::parallel]
