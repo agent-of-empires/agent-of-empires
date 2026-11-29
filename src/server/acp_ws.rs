@@ -17,6 +17,7 @@ use tracing::{debug, warn};
 /// WebSocket close code 1001 ("going away").
 const CLOSE_CODE_GOING_AWAY: u16 = 1001;
 
+use super::pane::CLOSE_CODE_TRY_AGAIN_LATER;
 use super::{AcpBroadcastFrame, AppState};
 use crate::acp::state::{projects_control_state, AcpSessionId, AcpState, AgentName, Event};
 use crate::acp::transcript::TranscriptModel;
@@ -164,7 +165,14 @@ async fn handle(
         forward_frames,
         seed.clone(),
     );
-    let replay_count = drain_replay_into_socket(&mut socket, drain, projection, &mut folds).await;
+    let Some(replay_count) =
+        drain_replay_into_socket(&mut socket, drain, projection, &mut folds).await
+    else {
+        let _ = socket
+            .send(Message::Close(Some(replay_incomplete_close())))
+            .await;
+        return;
+    };
     // Carried out of `folds` so the live loop can keep the control fold
     // idempotent against the drain/broadcast overlap.
     let mut last_applied_seq = folds.last_applied_seq;
@@ -184,6 +192,7 @@ async fn handle(
     let mut last_pong_at = Instant::now();
 
     let mut shutting_down = false;
+    let mut replay_incomplete = false;
     loop {
         select! {
             _ = shutdown.cancelled() => {
@@ -311,6 +320,10 @@ async fn handle(
                             seed.clone(),
                         );
                         while drain.next_page(&mut folds).await.is_some() {}
+                        if drain.incomplete {
+                            replay_incomplete = true;
+                            break;
+                        }
                         let highest = folds.last_applied_seq;
                         reduced = rebuilt;
                         transcript = rebuilt_transcript;
@@ -352,10 +365,20 @@ async fn handle(
             code: CLOSE_CODE_GOING_AWAY,
             reason: "server shutdown".into(),
         })
+    } else if replay_incomplete {
+        Some(replay_incomplete_close())
     } else {
         None
     };
     let _ = socket.send(Message::Close(close_frame)).await;
+}
+
+/// Close frame telling the client to reconnect and replay again.
+fn replay_incomplete_close() -> CloseFrame {
+    CloseFrame {
+        code: CLOSE_CODE_TRY_AGAIN_LATER,
+        reason: "replay incomplete".into(),
+    }
 }
 
 /// Retention may pass the cursor mid-drain; each restart refolds from the new floor.
@@ -375,6 +398,8 @@ struct ReplayDrain {
     through: Option<u64>,
     restarts: u8,
     done: bool,
+    /// Set when retention kept passing the cursor; the folds are partial and must not be published.
+    incomplete: bool,
     /// Floor from the first read of the current pass; a gap that predates the pass is not pruning.
     pass_floor: Option<Option<u64>>,
     /// Runs between the page read and the floor read, with the page's `after`.
@@ -401,6 +426,7 @@ impl ReplayDrain {
             through: None,
             restarts: 0,
             done: false,
+            incomplete: false,
             pass_floor: None,
             #[cfg(test)]
             between_reads: None,
@@ -446,9 +472,10 @@ impl ReplayDrain {
                     warn!(
                         target: "acp.ws",
                         session_id = %self.session_id,
-                        "retention kept passing the replay cursor; publishing the partial fold"
+                        "retention kept passing the replay cursor; closing the feed"
                     );
                     self.done = true;
+                    self.incomplete = true;
                     return None;
                 }
                 self.restarts += 1;
@@ -494,7 +521,7 @@ async fn drain_replay_into_socket(
     mut drain: ReplayDrain,
     projection: SnapshotProjection,
     folds: &mut ConnectionFolds<'_>,
-) -> usize {
+) -> Option<usize> {
     let mut sent = 0usize;
     let session_id = drain.session_id.clone();
     let session_id = session_id.as_str();
@@ -517,10 +544,13 @@ async fn drain_replay_into_socket(
                 }
             };
             if socket.send(Message::Text(payload.into())).await.is_err() {
-                return sent;
+                return Some(sent);
             }
             sent += 1;
         }
+    }
+    if drain.incomplete {
+        return None;
     }
     let snapshot_seq = folds.last_applied_seq.max(since);
     // Connect snapshot.
@@ -535,7 +565,7 @@ async fn drain_replay_into_socket(
     .await;
     // Transcript connect snapshot.
     let _ = send_transcript_snapshot(socket, session_id, snapshot_seq, folds.transcript).await;
-    sent
+    Some(sent)
 }
 
 /// State fields large enough, and static enough, to be worth suppressing when they have not
@@ -1898,7 +1928,7 @@ mod tests {
     async fn drain_history(
         store: Arc<crate::acp::event_store::EventStore>,
         between: impl Fn(u64) + Send + Sync + 'static,
-    ) -> (Vec<u64>, u64, u8) {
+    ) -> (Vec<u64>, u64, u8, bool) {
         let seed = (AgentName(String::new()), None);
         let mut drain = ReplayDrain::new(store, "s-1", 0, true, seed.clone());
         drain.page_rows = 2;
@@ -1916,7 +1946,12 @@ mod tests {
         while let Some(page) = drain.next_page(&mut folds).await {
             forwarded.extend(page.into_iter().map(|(seq, _)| seq));
         }
-        (forwarded, folds.last_applied_seq, drain.restarts)
+        (
+            forwarded,
+            folds.last_applied_seq,
+            drain.restarts,
+            drain.incomplete,
+        )
     }
 
     #[tokio::test]
@@ -1931,7 +1966,7 @@ mod tests {
             store.record("s-1", seq, &Event::ThinkingStarted).unwrap();
         }
         // Rows 3 and 4 were pruned before the drain; the first page holds only pinned rows.
-        let (forwarded, last, restarts) = drain_history(store, |_| {}).await;
+        let (forwarded, last, restarts, _) = drain_history(store, |_| {}).await;
         assert_eq!((forwarded, last, restarts), (vec![1, 2, 5, 6], 6, 0));
     }
 
@@ -1942,12 +1977,12 @@ mod tests {
             store.record("s-1", seq, &Event::ThinkingStarted).unwrap();
         }
         // No pruning: every row folds once from a fixed head.
-        let (forwarded, last, restarts) = drain_history(Arc::clone(&store), |_| {}).await;
+        let (forwarded, last, restarts, _) = drain_history(Arc::clone(&store), |_| {}).await;
         assert_eq!((forwarded, last, restarts), (vec![1, 2, 3, 4], 4, 0));
 
         // Rows 5..8 push 1..4 out after the first page is read.
         let writer = Arc::clone(&store);
-        let (forwarded, last, restarts) = drain_history(store, move |after| {
+        let (forwarded, last, restarts, incomplete) = drain_history(store, move |after| {
             if after == 2 {
                 for seq in 5..=8 {
                     writer.record("s-1", seq, &Event::ThinkingStarted).unwrap();
@@ -1956,12 +1991,35 @@ mod tests {
         })
         .await;
         assert_eq!(restarts, 1);
+        assert!(!incomplete);
         assert_eq!(last, 8);
         assert_eq!(
             forwarded,
             vec![1, 2, 5, 6, 7, 8],
             "no retained row is skipped"
         );
+    }
+
+    #[tokio::test]
+    async fn paged_drain_reports_incomplete_when_retention_keeps_passing_it() {
+        let store = Arc::new(crate::acp::event_store::EventStore::temporary_for_test(4).unwrap());
+        for seq in 1..=4 {
+            store.record("s-1", seq, &Event::ThinkingStarted).unwrap();
+        }
+        // Every pass loses its cursor: each read past the first page prunes the whole window.
+        let writer = Arc::clone(&store);
+        let next_seq = std::sync::atomic::AtomicU64::new(5);
+        let (_, _, restarts, incomplete) = drain_history(store, move |after| {
+            if after > 0 {
+                for _ in 0..4 {
+                    let seq = next_seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    writer.record("s-1", seq, &Event::ThinkingStarted).unwrap();
+                }
+            }
+        })
+        .await;
+        assert_eq!(restarts, MAX_DRAIN_RESTARTS);
+        assert!(incomplete);
     }
 
     /// Text frame kinds up to and including the first `transcript_snapshot`.
