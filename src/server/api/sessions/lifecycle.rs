@@ -1743,10 +1743,25 @@ struct StructuredStopCommit {
     publication: anyhow::Result<()>,
 }
 
+/// A conditional stop's turn ended before the worker was captured.
+#[derive(Debug)]
+struct StaleStopTarget;
+
+impl std::fmt::Display for StaleStopTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the turn a conditional stop named is no longer running")
+    }
+}
+
+impl std::error::Error for StaleStopTarget {}
+
+/// `turn` is the claimed turn of a conditional stop, rechecked where the worker
+/// is captured so a turn that ended since the claim is not stopped.
 fn commit_structured_user_stop(
     state: Arc<AppState>,
     profile: &str,
     id: &str,
+    turn: Option<crate::acp::acp_client::TurnProbe>,
 ) -> anyhow::Result<StructuredStopCommit> {
     use crate::session::SessionStore;
     let native = crate::server::session_store::NativeSessionStore::open(
@@ -1758,6 +1773,9 @@ fn commit_structured_user_stop(
     let _lifecycle = native.storage().acquire_instance_lifecycle_lock(id)?;
     // Capture after the birth flock: a child born before this fence is ours to settle.
     let target = state.acp_supervisor.capture_retirement(id)?;
+    if turn.is_some_and(|turn| !turn.is_live()) {
+        return Err(StaleStopTarget.into());
+    }
     let mut generation = None;
     let publication = match (&native as &dyn SessionStore).update(|rows, _| {
         let row = rows
@@ -1859,16 +1877,23 @@ pub(crate) async fn stop_structured_with_commit(
     state: &Arc<AppState>,
     profile: String,
     id: &str,
+    turn: Option<crate::acp::acp_client::TurnProbe>,
 ) -> Result<(), axum::response::Response> {
     let worker_state = state.clone();
     let stop_id = id.to_owned();
     let committed = tokio::task::spawn_blocking(move || {
-        commit_structured_user_stop(worker_state, &profile, &stop_id)
+        commit_structured_user_stop(worker_state, &profile, &stop_id, turn)
     })
     .await
     .map_err(anyhow::Error::from)
-    .and_then(|result| result)
-    .map_err(|error| structured_lifecycle_error(state, error))?;
+    .and_then(|result| result);
+    let committed = match committed {
+        Ok(committed) => committed,
+        Err(error) if error.is::<StaleStopTarget>() => {
+            return Err(crate::server::api::acp::stale_target_response(state, id).await)
+        }
+        Err(error) => return Err(structured_lifecycle_error(state, error)),
+    };
     finish_structured_user_stop(state, id, committed).await
 }
 
@@ -2005,6 +2030,7 @@ async fn stop_with_commit(
     state: &Arc<AppState>,
     profile: String,
     id: &str,
+    turn: Option<crate::acp::acp_client::TurnProbe>,
 ) -> Result<(), axum::response::Response> {
     if state
         .instances
@@ -2013,7 +2039,7 @@ async fn stop_with_commit(
         .iter()
         .any(|row| row.id == id && row.is_structured())
     {
-        return stop_structured_with_commit(state, profile, id).await;
+        return stop_structured_with_commit(state, profile, id, turn).await;
     }
     let stop_profile = profile.clone();
     let stop_id = id.to_owned();
@@ -2298,7 +2324,8 @@ pub async fn stop_session(
         Ok(claim) => claim,
         Err(response) => return response,
     };
-    if let Err(response) = stop_with_commit(&state, profile.clone(), &id).await {
+    if let Err(response) = stop_with_commit(&state, profile.clone(), &id, stop_claim.probe()).await
+    {
         return response;
     }
     stop_claim.keep();
@@ -5004,7 +5031,7 @@ mod durable_stop_tests {
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
         let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
         crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-        stop_structured_with_commit(&state, "default".into(), &row.id)
+        stop_structured_with_commit(&state, "default".into(), &row.id, None)
             .await
             .unwrap_or_else(|response| panic!("stop failed: {}", response.status()));
         let stop = Storage::open_unwatched("default")
@@ -5076,7 +5103,7 @@ mod durable_stop_tests {
             let worker_state = state.clone();
             let id = row.id.clone();
             let mut committed = tokio::task::spawn_blocking(move || {
-                commit_structured_user_stop(worker_state, "default", &id)
+                commit_structured_user_stop(worker_state, "default", &id, None)
             })
             .await
             .unwrap()
@@ -5131,7 +5158,7 @@ mod durable_stop_tests {
         let (_runner, mut record) = live_runner(&row).await;
         record.runner_identity = None;
         worker_registry::save(&record).unwrap();
-        let response = stop_structured_with_commit(&state, "default".into(), &row.id)
+        let response = stop_structured_with_commit(&state, "default".into(), &row.id, None)
             .await
             .expect_err("unproven retirement must not report success");
         assert_eq!(response.status(), StatusCode::CONFLICT);
@@ -5141,6 +5168,56 @@ mod durable_stop_tests {
                 .is_empty(),
             "the container must not be stopped before retirement is proven"
         );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn conditional_stop_rechecks_its_turn_where_the_worker_is_captured() {
+        use crate::acp::acp_client::TurnTracker;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir().unwrap();
+        let mut row = Instance::new("stale stop", project.path().to_str().unwrap());
+        row.source_profile = "default".into();
+        row.view = crate::session::View::Structured;
+        row.status = Status::Running;
+        row.tool = "claude".into();
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+        let tracker = Arc::new(TurnTracker::default());
+        let claimed = tracker.begin_for_test();
+        let (_, claim) = tracker.claim_stop(claimed);
+        let probe = claim.probe();
+        // The claimed turn is replaced between the claim and the capture.
+        tracker.begin_for_test();
+        let response = stop_structured_with_commit(&state, "default".into(), &row.id, probe)
+            .await
+            .expect_err("a stale turn must refuse the stop");
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            response.headers().get("aoe-error-code").unwrap(),
+            "stale_target"
+        );
+        let stored = Storage::open_unwatched("default")
+            .unwrap()
+            .load()
+            .unwrap()
+            .remove(0);
+        assert_eq!(stored.status, Status::Running);
+        assert_eq!(stored.lifecycle_generation, row.lifecycle_generation);
+        assert!(stored.lifecycle_reservation.is_none());
+
+        // An observer of an already-stopping turn is rechecked the same way.
+        let live = tracker.begin_for_test();
+        let (_, owner) = tracker.claim_stop(live);
+        let (_, observer) = tracker.claim_stop(live);
+        assert!(
+            stop_structured_with_commit(&state, "default".into(), &row.id, observer.probe())
+                .await
+                .is_ok()
+        );
+        drop(owner);
     }
 
     #[tokio::test]
@@ -5176,7 +5253,7 @@ mod durable_stop_tests {
                             .clear();
                     });
                 }
-                commit_structured_user_stop(worker_state, "default", &id)
+                commit_structured_user_stop(worker_state, "default", &id, None)
             })
             .await
             .unwrap();

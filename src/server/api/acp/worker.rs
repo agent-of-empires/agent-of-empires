@@ -782,6 +782,7 @@ pub async fn shutdown_acp(
                 &state,
                 instance.source_profile,
                 &id,
+                stop_claim.probe(),
             )
             .await
             {
