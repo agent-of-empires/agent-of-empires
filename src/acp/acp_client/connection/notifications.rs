@@ -218,6 +218,10 @@ impl Shared {
     /// first event.
     pub(super) async fn start_turn(&self) -> TurnIdentity {
         let identity = self.turns.begin();
+        // An adopted turn inherits the cancel grace its predecessor armed.
+        if self.cancel_deadline.lock().unwrap().is_some() {
+            self.turns.begin_cancel(None);
+        }
         self.emit(Event::TurnStarted {
             generation: identity.generation,
             ordinal: identity.ordinal,

@@ -1221,6 +1221,42 @@ async fn a_late_terminal_never_ends_a_newer_turn() {
     assert_eq!(state.turns.current(), None);
 }
 
+/// A turn adopted while a cancel grace is armed stays cancelling, so a repeat
+/// named cancel does not resend `session/cancel`.
+#[tokio::test]
+async fn an_adopted_turn_keeps_the_armed_cancel_grace() {
+    let (event_tx, _events) = tokio::sync::mpsc::channel(16);
+    let (lifecycle_tx, _lifecycle) = tokio::sync::mpsc::channel(16);
+    let state = Arc::<SessionState>::default();
+    let shared = Shared::new(
+        event_tx,
+        "adopted".into(),
+        &crate::acp::agent_profiles::CLAUDE,
+        lifecycle_tx,
+        state.clone(),
+        Arc::new(AtomicBool::new(false)),
+        None,
+        Arc::new(
+            crate::acp::acp_client::session_identity::SessionIngress::new(Some(
+                "root".to_string().into(),
+            )),
+        ),
+        None,
+    );
+    *shared.cancel_deadline.lock().unwrap() = Some(tokio::time::Instant::now());
+    let adopted = shared.start_turn().await;
+    assert_eq!(
+        state.turns.begin_cancel(Some(adopted)),
+        crate::acp::acp_client::CancelClaim::InProgress
+    );
+    *shared.cancel_deadline.lock().unwrap() = None;
+    let fresh = shared.start_turn().await;
+    assert_eq!(
+        state.turns.begin_cancel(Some(fresh)),
+        crate::acp::acp_client::CancelClaim::Proceed
+    );
+}
+
 /// A finished turn no longer answers to its identity.
 #[tokio::test]
 async fn a_finished_turn_is_stale() {
