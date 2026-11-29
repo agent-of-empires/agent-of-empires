@@ -2548,6 +2548,17 @@ fn read_children_map() -> Option<(HashMap<u32, Vec<u32>>, bool)> {
     Some((children_map, complete))
 }
 
+/// Pidfds capture may hold: half the free descriptors, so group settlement keeps the rest.
+pub(super) fn descriptor_budget() -> usize {
+    let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) } != 0 {
+        return 0;
+    }
+    let soft = unsafe { limit.assume_init() }.rlim_cur;
+    let open = fs::read_dir("/proc/self/fd").map_or(0, |entries| entries.count()) as u64;
+    usize::try_from(soft.saturating_sub(open) / 2).unwrap_or(usize::MAX)
+}
+
 pub(super) fn build_children_map() -> HashMap<u32, Vec<u32>> {
     read_children_map().map(|(map, _)| map).unwrap_or_default()
 }

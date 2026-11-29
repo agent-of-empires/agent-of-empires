@@ -1857,6 +1857,11 @@ fn try_children_map() -> Option<HashMap<u32, Vec<u32>>> {
     Some(children_map)
 }
 
+/// Capture holds audit tokens, not descriptors.
+pub(super) fn descriptor_budget() -> usize {
+    usize::MAX
+}
+
 pub(super) fn build_children_map() -> HashMap<u32, Vec<u32>> {
     try_children_map().unwrap_or_default()
 }

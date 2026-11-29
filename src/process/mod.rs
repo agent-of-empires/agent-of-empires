@@ -1586,7 +1586,7 @@ pub(crate) struct RunnerProcessGuard {
     group_anchor: Option<platform::ProcessHandle>,
 }
 
-/// Pidfds kept for escaped descendants, so capture leaves descriptors for TERM and KILL.
+/// Upper bound on handles kept for escaped descendants.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const MAX_DESCENDANT_HANDLES: usize = 256;
 
@@ -1809,6 +1809,7 @@ impl RunnerProcessGuard {
         let mut owned: std::collections::HashMap<u32, Option<usize>> =
             std::collections::HashMap::from([(self.pid, None)]);
         let mut unproven = false;
+        let budget = MAX_DESCENDANT_HANDLES.min(platform::descriptor_budget());
         // The walk is in parent-first order, so a parent is accepted before its children.
         let Some(tree) = platform::collect_descendant_pids(self.pid) else {
             return Ok((handles, true));
@@ -1817,7 +1818,7 @@ impl RunnerProcessGuard {
             if pid == self.pid {
                 continue;
             }
-            if handles.len() == MAX_DESCENDANT_HANDLES {
+            if handles.len() >= budget {
                 unproven = true;
                 break;
             }
