@@ -206,8 +206,7 @@ mod tests {
     }
 
     #[test]
-    fn discarded_prompts_are_not_handed_off_and_later_ones_are_tracked() {
-        let tracker = PreAssignment::new(false);
+    fn discarded_prompts_are_skipped_and_later_ones_are_tracked() {
         let tracker = PreAssignment::new(false);
         let one = tracker.register(input("one"));
         tracker.discard_unassigned();
