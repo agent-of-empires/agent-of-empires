@@ -454,7 +454,7 @@ case "$1" in
     exec) exit 1 ;;
     run)
         shift
-        name= workdir= generation= agent= fingerprint=
+        name= workdir= generation= agent= fingerprint= wsroot=
         while [ "$#" -gt 0 ]; do
             case "$1" in
                 --name) name=$2; shift 2 ;;
@@ -464,6 +464,7 @@ case "$1" in
                         com.agent-of-empires.sandbox-store-generation=*) generation=${2#*=} ;;
                         com.agent-of-empires.agent-tool=*) agent=${2#*=} ;;
                         com.agent-of-empires.mount-fingerprint=*) fingerprint=${2#*=} ;;
+                        com.agent-of-empires.workspace-root=*) wsroot=${2#*=} ;;
                     esac
                     shift 2 ;;
                 *) shift ;;
@@ -482,6 +483,7 @@ case "$1" in
         printf '%s' "$generation" > "$resource/generation"
         printf '%s' "$agent" > "$resource/agent"
         printf '%s' "$fingerprint" > "$resource/fingerprint"
+        printf '%s' "$wsroot" > "$resource/root"
         printf '%s' true > "$resource/running"
         printf '%s\n' "$id"
         ;;
@@ -500,7 +502,7 @@ case "$1" in
                 *sandbox-store-generation*) cat "$resource/generation" ;;
                 *agent-tool*) cat "$resource/agent" ;;
                 *mount-fingerprint*) cat "$resource/fingerprint" ;;
-                *workspace-root*) echo ;;
+                *workspace-root*) cat "$resource/root" 2>/dev/null || echo ;;
                 *) echo 'unsupported inspect format' >&2; exit 64 ;;
             esac
         fi
@@ -551,27 +553,35 @@ esac
     #[serial_test::serial]
     #[serial_test::serial(hook_base)]
     async fn reusing_a_container_replaces_a_stale_stored_id() {
-        let _app = crate::session::test_support::isolate_app_dir();
-        crate::session::config::update_config(|config| {
-            config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
-        })
-        .unwrap();
-        let (runtime, _path) = construction_runtime();
-        let project = runtime.path().join("project");
-        std::fs::create_dir(&project).unwrap();
-        let mut instance = construction_instance(&project);
-        let _hooks = ConstructionHookCleanup(instance.id.clone());
-        let sandbox = instance.sandbox_info.as_mut().unwrap();
-        sandbox.container_id = Some("replaced-long-ago".into());
-        let name = sandbox.container_name.clone();
-        seed_running_resource(runtime.path(), "live-id", &name);
-        let (_state, store) = native(&instance).await;
-        let (built, _container, created) = construct_for_test(store, instance).await;
-        assert!(!created);
-        assert_eq!(
-            built.sandbox_info.unwrap().container_id.as_deref(),
-            Some("live-id")
-        );
+        use crate::session::DirectoryIdentity;
+        let stale = DirectoryIdentity { dev: 1, ino: 2 };
+        let labelled = DirectoryIdentity { dev: 7, ino: 42 };
+        // Adoption takes the identity from the container's own label: a labelled
+        // container restores it, an unlabelled one clears the stored value.
+        for (label, expected) in [("7:42", Some(labelled)), ("", None)] {
+            let _app = crate::session::test_support::isolate_app_dir();
+            crate::session::config::update_config(|config| {
+                config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+            })
+            .unwrap();
+            let (runtime, _path) = construction_runtime();
+            let project = runtime.path().join("project");
+            std::fs::create_dir(&project).unwrap();
+            let mut instance = construction_instance(&project);
+            let _hooks = ConstructionHookCleanup(instance.id.clone());
+            let sandbox = instance.sandbox_info.as_mut().unwrap();
+            sandbox.container_id = Some("replaced-long-ago".into());
+            sandbox.workspace_root_identity = Some(stale);
+            let name = sandbox.container_name.clone();
+            seed_running_resource(runtime.path(), "live-id", &name);
+            std::fs::write(runtime.path().join("resources/live-id/root"), label).unwrap();
+            let (_state, store) = native(&instance).await;
+            let (built, _container, created) = construct_for_test(store, instance).await;
+            assert!(!created);
+            let sandbox = built.sandbox_info.unwrap();
+            assert_eq!(sandbox.container_id.as_deref(), Some("live-id"));
+            assert_eq!(sandbox.workspace_root_identity, expected, "{label:?}");
+        }
     }
 
     #[cfg(unix)]
