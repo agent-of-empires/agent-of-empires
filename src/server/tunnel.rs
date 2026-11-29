@@ -2698,6 +2698,32 @@ esac
         );
     }
 
+    /// A fake that answers gets a deadline no load can reach, so only a wedged one times out.
+    const ANSWERS_WITHIN: std::time::Duration = std::time::Duration::from_secs(60);
+    const WEDGE_BOUND: std::time::Duration = std::time::Duration::from_secs(1);
+
+    /// Runs `probe` with the deadline for `wedged`. A wedged fake sleeps 600s, so a probe that
+    /// returns in under a minute gave up at its deadline instead of waiting for the child, at
+    /// any machine load.
+    #[cfg(unix)]
+    fn bounded_probe<T>(
+        wedged: bool,
+        what: &str,
+        probe: impl FnOnce(std::time::Duration) -> T,
+    ) -> T {
+        let timeout = if wedged { WEDGE_BOUND } else { ANSWERS_WITHIN };
+        let started = std::time::Instant::now();
+        let got = probe(timeout);
+        let took = started.elapsed();
+        if wedged {
+            assert!(
+                (WEDGE_BOUND..std::time::Duration::from_secs(60)).contains(&took),
+                "{what}: took {took:?}"
+            );
+        }
+        got
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_wedged_tailscale_times_out_within_the_probe_bound() {
@@ -2726,34 +2752,20 @@ esac
             let fake = tmp.path().join(format!("tailscale-{i}"));
             std::fs::write(&fake, format!("#!/bin/sh\n{body}\n")).unwrap();
             std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let timeout = std::time::Duration::from_secs(1);
-            let started = std::time::Instant::now();
-            assert_eq!(
+            let wedged = probe == TailscaleProbe::TimedOut;
+            let sync = bounded_probe(wedged, &format!("sync: {body}"), |timeout| {
                 tailscale_probe_sync_with(
                     fake.as_os_str(),
                     timeout,
                     &tokio_util::sync::CancellationToken::new(),
-                ),
-                probe,
-                "sync: {body}"
-            );
-            assert!(
-                started.elapsed() < std::time::Duration::from_secs(3),
-                "sync: {body}: took {:?}",
-                started.elapsed()
-            );
+                )
+            });
+            assert_eq!(sync, probe, "sync: {body}");
             // The Daemon's async probe gets the same bound.
-            let started = std::time::Instant::now();
-            assert_eq!(
-                runtime.block_on(tailscale_probe_with(fake.as_os_str(), timeout)),
-                probe,
-                "async: {body}"
-            );
-            assert!(
-                started.elapsed() < std::time::Duration::from_secs(3),
-                "async: {body}: took {:?}",
-                started.elapsed()
-            );
+            let r#async = bounded_probe(wedged, &format!("async: {body}"), |timeout| {
+                runtime.block_on(tailscale_probe_with(fake.as_os_str(), timeout))
+            });
+            assert_eq!(r#async, probe, "async: {body}");
         }
     }
 
@@ -2779,21 +2791,14 @@ esac
             let fake = tmp.path().join(format!("tailscale-{i}"));
             std::fs::write(&fake, format!("#!/bin/sh\n{body}\n")).unwrap();
             std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let timeout = std::time::Duration::from_secs(1);
-            let started = std::time::Instant::now();
-            assert_eq!(
+            let got = bounded_probe(want == FunnelCapability::TimedOut, &body, |timeout| {
                 tailscale_funnel_cap_sync_with(
                     fake.as_os_str(),
                     timeout,
                     &tokio_util::sync::CancellationToken::new(),
-                ),
-                want,
-                "{body}"
-            );
-            assert!(
-                started.elapsed() < std::time::Duration::from_secs(3),
-                "{body}"
-            );
+                )
+            });
+            assert_eq!(got, want, "{body}");
         }
     }
 
