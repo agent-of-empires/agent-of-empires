@@ -1329,12 +1329,15 @@ Set or clear the diff base override of a session or one of its workspace repos. 
 Read the override and its generation as `base_branch_override` and `diff_base_generation` in the session response, and in each `workspace_repos` entry. `aoe session show --json` returns the same fields. The generation belongs to the target: the top-level value for a session without workspace repos, the repo's value for a workspace session. It starts at 0 and increases on every accepted write, including a clear and a repeat of the current value, so a client holding a token cannot overwrite a change that was made and reverted. `aoe session set-base --expected-generation <n>` applies the same rule, and both paths bump the same counter. A session in trash refuses the write with `409 session_trashed`.
 
 `aoe session set-base` uses `POST /api/sessions/{id}/diff-base`. This route requires the
-runtime epoch, the selected `profile`, and `selected_repo` (the resolved repo name,
-or `null` for the session-level override). A non-null ref must resolve on the
-Daemon's target checkout. `null` clears without consulting Git.
+runtime epoch, the selected `profile`, and explicit `selected_repo` and `base_branch`
+fields. Set `selected_repo` to the resolved repo name, or `null` for the session-level
+override. A non-null `base_branch` must resolve on the Daemon's target checkout.
+Explicit `null` clears without consulting Git.
 The Daemon advertises support as `cli_set_base` in its runtime info. The successful
 response carries an epoch and revision plus the committed session ID, title, repo,
-override and target generation. The PATCH route does not validate Git refs.
+override and target generation. Repo selection refusals return `400 set_base_repo_refused`;
+target changes or stale generations return `409 diff_base_superseded`. Both include a
+typed `reason`. The PATCH route does not validate Git refs.
 
 ## Explicit structured worker stop
 

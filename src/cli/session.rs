@@ -1108,21 +1108,17 @@ async fn row_from_snapshot(
     profile: Option<&str>,
     pick: impl FnOnce(&[SessionResponse]) -> Result<SessionResponse>,
 ) -> Result<(DaemonClient, RuntimeInfo, SessionResponse)> {
-    let (daemon, info, _, row) = row_and_cursor_from_snapshot(daemon, profile, pick).await?;
+    let info = daemon.runtime_info().await?;
+    let (_, row) = snapshot_row(&daemon, &info, profile, pick).await?;
     Ok((daemon, info, row))
 }
 
-async fn row_and_cursor_from_snapshot(
-    daemon: DaemonClient,
+async fn snapshot_row(
+    daemon: &DaemonClient,
+    info: &RuntimeInfo,
     profile: Option<&str>,
     pick: impl FnOnce(&[SessionResponse]) -> Result<SessionResponse>,
-) -> Result<(
-    DaemonClient,
-    RuntimeInfo,
-    crate::daemon::RuntimeCursor,
-    SessionResponse,
-)> {
-    let info = daemon.runtime_info().await?;
+) -> Result<(crate::daemon::RuntimeCursor, SessionResponse)> {
     anyhow::ensure!(
         info.protocol_version == RUNTIME_PROTOCOL_VERSION && info.health == RuntimeHealth::Healthy,
         "Daemon runtime is not ready"
@@ -1141,7 +1137,7 @@ async fn row_and_cursor_from_snapshot(
         sessions.retain(|row| row.profile == profile);
     }
     let row = pick(&sessions)?;
-    Ok((daemon, info, snapshot.cursor, row))
+    Ok((snapshot.cursor, row))
 }
 
 fn pick_by_identifier(
@@ -2898,13 +2894,20 @@ async fn set_base(profile: &str, args: SetBaseArgs) -> Result<()> {
         Some(trimmed)
     };
 
-    let client = crate::acp::client::HttpClient::new(crate::acp::client::require_daemon().await?)?;
-    let (daemon, info, cursor, row) = row_and_cursor_from_snapshot(
-        client.daemon_client().await?,
-        Some(profile),
-        pick_by_identifier(&args.identifier),
-    )
-    .await?;
+    use crate::acp::client::{discovery::discover_env, require_daemon, HttpClient};
+
+    anyhow::ensure!(
+        !matches!(
+            std::env::var("AOE_DAEMON_URL"),
+            Err(std::env::VarError::NotUnicode(_))
+        ),
+        "AOE_DAEMON_URL must be valid UTF-8"
+    );
+    let endpoint = match discover_env() {
+        Some(endpoint) => endpoint,
+        None => require_daemon().await?,
+    };
+    let (daemon, info, _) = HttpClient::new(endpoint)?.runtime_mutation_client().await?;
     anyhow::ensure!(
         info.cli_set_base,
         "Daemon does not support strict set-base; upgrade the Daemon"
@@ -2913,6 +2916,13 @@ async fn set_base(profile: &str, args: SetBaseArgs) -> Result<()> {
         info.interaction_capabilities.mutations,
         "Daemon does not allow mutations"
     );
+    let (cursor, row) = snapshot_row(
+        &daemon,
+        &info,
+        Some(profile),
+        pick_by_identifier(&args.identifier),
+    )
+    .await?;
     let body = crate::daemon::SetBaseBody {
         profile: row.profile,
         selected_repo: args
@@ -2922,23 +2932,14 @@ async fn set_base(profile: &str, args: SetBaseArgs) -> Result<()> {
                 [only] => Some(only.name.clone()),
                 _ => None,
             }),
-        update: crate::daemon::UpdateDiffBaseBody {
-            base_branch: new_value,
-            repo: args.repo,
-            expected_generation: args.expected_generation,
-        },
+        base_branch: new_value,
+        repo: args.repo,
+        expected_generation: args.expected_generation,
     };
-    let outcome = daemon.set_base(&row.id, &body, &cursor).await.map_err(|error| {
-        use crate::daemon::DaemonClientError;
-        match error {
-            DaemonClientError::Status { code: Some(crate::daemon::ApiErrorCode::BranchNotFound), .. } =>
-                anyhow::anyhow!("Branch does not resolve in the selected checkout"),
-            DaemonClientError::Status { .. } => anyhow::anyhow!("{}", super::terminal_text(&error.to_string())),
-            _ => anyhow::Error::new(error).context(
-                "Set-base outcome may be unknown; check the session before running the command again",
-            ),
-        }
-    })?;
+    let outcome = daemon
+        .set_base(&row.id, &body, &cursor)
+        .await
+        .map_err(|error| set_base_error(error, &body))?;
     let title = super::terminal_text(&outcome.title);
     let label = match &outcome.repo {
         Some(name) => format!("'{title}' / '{}'", super::terminal_text(name)),
@@ -2949,6 +2950,68 @@ async fn set_base(profile: &str, args: SetBaseArgs) -> Result<()> {
         None => println!("✓ Cleared diff base override for {}", label),
     }
     Ok(())
+}
+
+fn set_base_error(error: DaemonClientError, body: &crate::daemon::SetBaseBody) -> anyhow::Error {
+    use crate::daemon::SetBaseRefusal;
+    let choices = |available: &[String]| {
+        available
+            .iter()
+            .map(|name| super::terminal_text(name))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match error {
+        DaemonClientError::SetBaseRefused(refusal) => match refusal {
+            SetBaseRefusal::RepoNotApplicable => anyhow::anyhow!(
+                "This session has no workspace repos. Drop --repo to set its own diff base."
+            ),
+            SetBaseRefusal::UnknownRepo { available } => anyhow::anyhow!(
+                "Unknown repo '{}'. This session has: {}",
+                super::terminal_text(body.repo.as_deref().unwrap_or_default()),
+                choices(&available),
+            ),
+            SetBaseRefusal::RepoRequired { available } => anyhow::anyhow!(
+                "Pass --repo <name> to pick a workspace repo. Available: {}",
+                choices(&available),
+            ),
+            SetBaseRefusal::TargetChanged => anyhow::anyhow!(
+                "Diff base target changed; check the session before running the command again"
+            ),
+            SetBaseRefusal::GenerationMismatch { expected, actual } => anyhow::anyhow!(
+                "Diff base changed since generation {expected}, current is {actual}"
+            ),
+        },
+        DaemonClientError::Status {
+            status: reqwest::StatusCode::GATEWAY_TIMEOUT,
+            ..
+        } => unknown_set_base_outcome(error),
+        DaemonClientError::Status {
+            code: Some(ApiErrorCode::BranchNotFound),
+            ..
+        } => {
+            anyhow::anyhow!(
+                "Branch '{}' does not resolve in the selected checkout",
+                super::terminal_text(body.base_branch.as_deref().unwrap_or_default())
+            )
+        }
+        DaemonClientError::Status {
+            code: Some(ApiErrorCode::SessionTrashed),
+            ..
+        } => {
+            anyhow::anyhow!("A session in trash cannot change its diff base; restore it first")
+        }
+        DaemonClientError::Status { .. } => {
+            anyhow::anyhow!("{}", super::terminal_text(&error.to_string()))
+        }
+        _ => unknown_set_base_outcome(error),
+    }
+}
+
+fn unknown_set_base_outcome(error: DaemonClientError) -> anyhow::Error {
+    anyhow::Error::new(error).context(
+        "Set-base outcome may be unknown; check the session before running the command again",
+    )
 }
 
 #[cfg(test)]
@@ -3675,6 +3738,44 @@ mod daemon_route_tests {
         routing::{get, post},
         Json, Router,
     };
+
+    #[tokio::test]
+    async fn set_base_gateway_timeout_does_not_claim_refusal() {
+        use crate::daemon::{RuntimeCursor, SetBaseBody};
+        let app = Router::new().route(
+            "/api/sessions/id/diff-base",
+            post(|| async { axum::http::StatusCode::GATEWAY_TIMEOUT }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = crate::daemon::DaemonClient::new(&format!("http://{address}"), None).unwrap();
+        let body = SetBaseBody {
+            profile: "main".into(),
+            selected_repo: None,
+            base_branch: None,
+            repo: None,
+            expected_generation: None,
+        };
+        let result = client
+            .set_base(
+                "id",
+                &body,
+                &RuntimeCursor {
+                    epoch: "epoch".into(),
+                    revision: 1,
+                },
+            )
+            .await;
+        let Err(error) = result else {
+            panic!("gateway timeout cannot acknowledge a commit");
+        };
+        assert_eq!(
+            super::set_base_error(error, &body).to_string(),
+            "Set-base outcome may be unknown; check the session before running the command again",
+        );
+        server.abort();
+    }
 
     #[test]
     fn restore_resolves_only_trashed_rows() {

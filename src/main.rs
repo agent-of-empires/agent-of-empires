@@ -411,6 +411,13 @@ async fn run(
                 cli::session::run(cli.profile.as_deref().unwrap_or_default(), command).await,
             )
         }
+        Some(Commands::Session {
+            command: command @ cli::session::SessionCommands::SetBase(_),
+        }) if read_source.explicit_url.is_some() || read_source.env_url_is_set() => {
+            return exit_zero(
+                cli::session::run(cli.profile.as_deref().unwrap_or_default(), command).await,
+            );
+        }
         Some(Commands::Stop { .. }) => return exit_zero(cli::killall::stop_trap()),
         // Before the startup lock and migrations: see `cli::serve::run_control`.
         Some(Commands::Serve(ref args)) => {

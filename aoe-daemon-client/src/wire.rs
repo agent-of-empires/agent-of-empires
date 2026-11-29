@@ -1100,9 +1100,36 @@ pub struct UpdateDiffBaseBody {
 #[derive(Serialize, Deserialize)]
 pub struct SetBaseBody {
     pub profile: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub selected_repo: Option<String>,
-    #[serde(flatten)]
-    pub update: UpdateDiffBaseBody,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub base_branch: Option<String>,
+    pub repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_generation: Option<u64>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum SetBaseRefusal {
+    RepoNotApplicable,
+    UnknownRepo { available: Vec<String> },
+    RepoRequired { available: Vec<String> },
+    TargetChanged,
+    GenerationMismatch { expected: u64, actual: u64 },
+}
+
+impl SetBaseRefusal {
+    pub fn code(&self) -> crate::ApiErrorCode {
+        match self {
+            Self::RepoNotApplicable | Self::UnknownRepo { .. } | Self::RepoRequired { .. } => {
+                crate::ApiErrorCode::SetBaseRepoRefused
+            }
+            Self::TargetChanged | Self::GenerationMismatch { .. } => {
+                crate::ApiErrorCode::DiffBaseSuperseded
+            }
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]

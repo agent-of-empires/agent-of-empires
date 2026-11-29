@@ -294,6 +294,85 @@ fn run_cli(
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn set_base_remote_neither_depends_on_local_schema_nor_login_cache() -> anyhow::Result<()> {
+    use agent_of_empires::server::{login::LoginManager, test_support};
+    use agent_of_empires::session::{Instance, APP_DIR_NAME_XDG};
+    use std::os::unix::ffi::OsStringExt;
+
+    let _daemon_home = TempAppDir::new();
+    let mut row = Instance::new("Selected session", "/no-local-checkout");
+    row.source_profile = "main".into();
+    row.base_branch_override = Some("old".into());
+    let state = test_support::build_test_app_state_with_policy_configured(
+        vec![row],
+        hosts(),
+        Vec::new(),
+        Some(TOKEN.into()),
+        |state| state.login_manager = Arc::new(LoginManager::new(Some("set-base test phrase"))),
+    );
+    test_support::seed_native_rows_for_test(&state).await;
+    let address = serve(state.clone()).await;
+
+    let home = tempfile::tempdir()?;
+    let xdg = home.path().join(".config");
+    let app = xdg.join(APP_DIR_NAME_XDG);
+    std::fs::create_dir_all(&app)?;
+    let schema = (agent_of_empires::migrations::current_schema_version() + 1).to_string();
+    let marker = app.join(".schema_version");
+    std::fs::write(&marker, &schema)?;
+    std::fs::write(app.join("remote-passphrase-sessions"), b"not a directory")?;
+
+    let run = |endpoint: OsString| {
+        let home = home.path().to_path_buf();
+        let xdg = xdg.clone();
+        tokio::task::spawn_blocking(move || {
+            Command::new(env!("CARGO_BIN_EXE_aoe"))
+                .current_dir(&home)
+                .env("HOME", &home)
+                .env("XDG_CONFIG_HOME", xdg)
+                .env("XDG_DATA_HOME", home.join(".local/share"))
+                .env("AOE_DAEMON_URL", endpoint)
+                .env("AOE_DAEMON_TOKEN", TOKEN)
+                .env("AOE_DAEMON_PASSPHRASE", "set-base test phrase")
+                .env("DO_NOT_TRACK", "1")
+                .env_remove("AGENT_OF_EMPIRES_PROFILE")
+                .args([
+                    "--no-autostart",
+                    "--profile",
+                    "main",
+                    "session",
+                    "set-base",
+                    "Selected session",
+                    "--clear",
+                ])
+                .output()
+        })
+    };
+    let invalid = run(OsString::from_vec(vec![0xff])).await??;
+    assert!(!invalid.status.success());
+    assert!(invalid.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("AOE_DAEMON_URL must be valid UTF-8"));
+
+    let output = run(format!("http://{address}").into()).await??;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout)?,
+        "✓ Cleared diff base override for 'Selected session'\n"
+    );
+    assert_eq!(std::fs::read_to_string(marker)?, schema);
+    let rows = test_support::load_instances_from_disk_for_test("main");
+    assert_eq!(rows[0].base_branch_override, None);
+    assert_eq!(rows[0].diff_base_generation, 1);
+    Ok(())
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn a_failed_host_hook_does_not_poison_runtime_reads() {

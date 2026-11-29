@@ -1,6 +1,7 @@
 //! Group/notification/diff-base updates and the shared persist helper.
 
 use super::*;
+use crate::daemon::SetBaseRefusal;
 use crate::server::api::api_error_with_code_header;
 use crate::session::diff_base::{apply_diff_base_update, DiffBaseUpdateError};
 
@@ -439,7 +440,7 @@ pub async fn set_session_diff_base(
         Err(rejection) => return rejection.into_response(),
     };
     let profile = body.profile;
-    let value = body.update.base_branch;
+    let value = body.base_branch;
     if value
         .as_deref()
         .is_some_and(|value| value.trim().is_empty() || value.trim() != value)
@@ -450,8 +451,8 @@ pub async fn set_session_diff_base(
             "Provide a trimmed ref or null to clear",
         );
     }
-    let repo = body.update.repo;
-    let expected = body.update.expected_generation;
+    let repo = body.repo;
+    let expected = body.expected_generation;
     let cityhall = state.cityhall_mode;
     let select = move |rows: &[Instance], id: &str, repo: Option<&str>, selected: Option<&str>| {
         let row = rows
@@ -464,14 +465,9 @@ pub async fn set_session_diff_base(
         if row.is_trashed() {
             return Err(diff_base_refusal(DiffBaseUpdateError::Trashed));
         }
-        let target = resolve_base_target(row, repo).map_err(|error| {
-            api_error(StatusCode::BAD_REQUEST, "bad_request", error.to_string())
-        })?;
+        let target = resolve_base_target(row, repo).map_err(strict_diff_base_refusal)?;
         if target.repo_name.as_deref() != selected {
-            return Err(api_error_with_code_header(
-                ApiErrorCode::DiffBaseSuperseded,
-                "Diff base target changed",
-            ));
+            return Err(strict_diff_base_refusal(SetBaseRefusal::TargetChanged));
         }
         Ok(target)
     };
@@ -541,15 +537,7 @@ pub async fn set_session_diff_base(
         "strict diff-base update",
         move |rows| {
             let target = select(rows, &id, repo.as_deref(), selected_repo.as_deref())?;
-            if validated
-                .as_ref()
-                .is_some_and(|validated| *validated != target)
-            {
-                return Err(api_error_with_code_header(
-                    ApiErrorCode::DiffBaseSuperseded,
-                    "Diff base target changed",
-                ));
-            }
+            check_validated_target(validated.as_ref(), &target)?;
             let generation = apply_diff_base_update(
                 rows,
                 &id,
@@ -557,7 +545,15 @@ pub async fn set_session_diff_base(
                 value.clone(),
                 expected,
             )
-            .map_err(diff_base_refusal)?;
+            .map_err(|error| match error {
+                DiffBaseUpdateError::GenerationMismatch { expected, actual } => {
+                    strict_diff_base_refusal(SetBaseRefusal::GenerationMismatch {
+                        expected,
+                        actual,
+                    })
+                }
+                error => diff_base_refusal(error),
+            })?;
             let title = rows
                 .iter()
                 .find(|row| row.id == id)
@@ -589,55 +585,91 @@ pub async fn set_session_diff_base(
     }
 }
 
-use anyhow::bail;
+fn strict_diff_base_refusal(refusal: SetBaseRefusal) -> axum::response::Response {
+    let code = refusal.code();
+    (code.status(), code.header(), Json(refusal)).into_response()
+}
+
+fn check_validated_target(
+    validated: Option<&BaseTarget>,
+    current: &BaseTarget,
+) -> Result<(), axum::response::Response> {
+    if validated.is_some_and(|target| target != current) {
+        return Err(strict_diff_base_refusal(SetBaseRefusal::TargetChanged));
+    }
+    Ok(())
+}
 
 #[derive(Debug, PartialEq, Eq)]
 struct BaseTarget {
     repo_name: Option<String>,
     validate_path: String,
+    branch: Option<String>,
+    main_repo_path: Option<String>,
 }
 
-fn resolve_base_target(inst: &Instance, repo: Option<&str>) -> anyhow::Result<BaseTarget> {
+fn resolve_base_target(inst: &Instance, repo: Option<&str>) -> Result<BaseTarget, SetBaseRefusal> {
+    let repos = inst.all_repos();
     let names = || {
-        inst.all_repos()
+        // Bound worst-case JSON escaping within the client error body limit.
+        let mut remaining = 1000;
+        repos
             .iter()
-            .map(|r| r.name.as_str())
-            .collect::<Vec<_>>()
-            .join(", ")
+            .take(16)
+            .map_while(|repo| {
+                let end = repo.name.floor_char_boundary(remaining);
+                if end == 0 {
+                    return None;
+                }
+                remaining -= end;
+                let name = &repo.name[..end];
+                Some(if end == repo.name.len() {
+                    name.to_owned()
+                } else {
+                    format!("{name}…")
+                })
+            })
+            .collect()
     };
-    match repo {
-        Some(name) => match inst.all_repos().iter().find(|r| r.name == name) {
-            Some(r) => Ok(BaseTarget {
-                repo_name: Some(r.name.clone()),
-                validate_path: r.worktree_path.clone(),
-            }),
-            None if inst.all_repos().is_empty() => bail!(
-                "This session has no workspace repos, so --repo does not apply. Drop it to set \
-                 the session's own diff base."
-            ),
-            None => bail!("Unknown repo '{}'. This session has: {}", name, names()),
+    let member = match repo {
+        Some(_) if repos.is_empty() => return Err(SetBaseRefusal::RepoNotApplicable),
+        Some(name) => Some(
+            repos
+                .iter()
+                .find(|repo| repo.name == name)
+                .ok_or_else(|| SetBaseRefusal::UnknownRepo { available: names() })?,
+        ),
+        None => match repos {
+            [only] => Some(only),
+            [] if inst.workspace_info.is_none() => None,
+            _ => return Err(SetBaseRefusal::RepoRequired { available: names() }),
         },
-        None => match inst.all_repos() {
-            // A single-repo workspace has one unambiguous entry.
-            [only] => Ok(BaseTarget {
-                repo_name: Some(only.name.clone()),
-                validate_path: only.worktree_path.clone(),
-            }),
-            _ if inst.workspace_info.is_some() => bail!(
-                "This session is a multi-repo workspace, and each repo has its own diff base.\nPass \
-                 --repo <name> to pick one. Available: {}",
-                names()
-            ),
-            _ => Ok(BaseTarget {
-                repo_name: None,
-                validate_path: inst.project_path.clone(),
-            }),
+    };
+    Ok(match member {
+        Some(repo) => BaseTarget {
+            repo_name: Some(repo.name.clone()),
+            validate_path: repo.worktree_path.clone(),
+            branch: Some(repo.branch.clone()),
+            main_repo_path: Some(repo.main_repo_path.clone()),
         },
-    }
+        None => BaseTarget {
+            repo_name: None,
+            validate_path: inst.project_path.clone(),
+            branch: inst
+                .worktree_info
+                .as_ref()
+                .map(|worktree| worktree.branch.clone()),
+            main_repo_path: inst
+                .worktree_info
+                .as_ref()
+                .map(|worktree| worktree.main_repo_path.clone()),
+        },
+    })
 }
 #[cfg(test)]
 mod set_base_target_tests {
     use super::resolve_base_target;
+    use crate::daemon::SetBaseRefusal;
     use crate::session::{Instance, WorkspaceInfo, WorkspaceRepo};
 
     fn workspace_instance() -> Instance {
@@ -673,25 +705,24 @@ mod set_base_target_tests {
         assert_eq!(target.repo_name.as_deref(), Some("web"));
         assert_eq!(target.validate_path, "/ws/web");
 
-        let err = resolve_base_target(&inst, Some("nope"))
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("api, web"),
-            "should list the repos, got: {err}"
+        let available = vec!["api".into(), "web".into()];
+        assert_eq!(
+            resolve_base_target(&inst, Some("nope")).unwrap_err(),
+            SetBaseRefusal::UnknownRepo {
+                available: available.clone()
+            },
         );
-
-        let err = resolve_base_target(&inst, None).unwrap_err().to_string();
-        assert!(
-            err.contains("--repo") && err.contains("api, web"),
-            "should demand a repo and list them, got: {err}"
+        assert_eq!(
+            resolve_base_target(&inst, None).unwrap_err(),
+            SetBaseRefusal::RepoRequired { available },
         );
     }
 
     #[tokio::test]
     #[serial_test::serial]
     async fn strict_set_base_validates_target_and_clears_without_git() -> anyhow::Result<()> {
-        use crate::daemon::{ApiErrorCode, SetBaseBody, RUNTIME_EPOCH_HEADER};
+        use crate::daemon::{ApiErrorCode, RUNTIME_EPOCH_HEADER};
+        use tower::ServiceExt;
 
         let _home = crate::session::test_support::isolate_app_dir();
         crate::session::purge_owners::initialize(&crate::session::get_app_dir()?)?;
@@ -705,8 +736,16 @@ mod set_base_target_tests {
         row.source_profile = "default".into();
         row.workspace_info.as_mut().unwrap().repos[0].worktree_path =
             dir.path().to_str().unwrap().into();
+        let non_repo = tempfile::tempdir()?;
+        row.workspace_info.as_mut().unwrap().repos[1].worktree_path =
+            non_repo.path().to_str().unwrap().into();
         let id = row.id.clone();
-        let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+        let state = crate::server::test_support::build_test_app_state_with_policy(
+            vec![row.clone()],
+            vec!["localhost".into()],
+            Vec::new(),
+            None,
+        );
         let storage = super::Storage::new("default", state.file_watch.clone())?;
         storage.update(|rows, _| {
             rows.push(row);
@@ -714,49 +753,131 @@ mod set_base_target_tests {
         })?;
         *state.canonical_metadata.write().await =
             crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
-        let request = |repo: &str, reference: Option<&str>, generation| {
-            let state = state.clone();
-            let id = id.clone();
-            let mut headers = axum::http::HeaderMap::new();
-            headers.insert(RUNTIME_EPOCH_HEADER, "test".parse().unwrap());
-            let body = SetBaseBody {
-                profile: "default".into(),
-                selected_repo: Some(repo.into()),
-                update: super::UpdateDiffBaseBody {
-                    base_branch: reference.map(str::to_owned),
-                    repo: Some(repo.into()),
-                    expected_generation: Some(generation),
-                },
-            };
-            async move {
-                super::set_session_diff_base(
-                    super::State(state),
-                    super::Path(id),
-                    headers,
-                    Ok(super::Json(body)),
-                )
-                .await
+        let epoch = state
+            .runtime
+            .publish(&state)
+            .await?
+            .value
+            .cursor
+            .epoch
+            .clone();
+        let app = crate::server::test_support::build_router_for_test(state);
+        let request = |epoch: Option<&str>, body: serde_json::Value| {
+            let mut builder = axum::http::Request::builder()
+                .method("POST")
+                .uri(format!("/api/sessions/{id}/diff-base"))
+                .header("host", "localhost")
+                .header("content-type", "application/json")
+                .extension(axum::extract::ConnectInfo(
+                    crate::server::peer::ConnectionPeer::UnixOwner {
+                        uid: nix::unistd::geteuid().as_raw(),
+                    },
+                ));
+            if let Some(epoch) = epoch {
+                builder = builder.header(RUNTIME_EPOCH_HEADER, epoch);
             }
+            app.clone().oneshot(
+                builder
+                    .body(axum::body::Body::from(body.to_string()))
+                    .unwrap(),
+            )
         };
-        let wrong = request("web", Some("HEAD"), 0).await;
+        let body = |repo: &str, reference: Option<&str>, generation| {
+            serde_json::json!({
+                "profile": "default", "selected_repo": repo, "repo": repo,
+                "base_branch": reference, "expected_generation": generation,
+            })
+        };
+        let saved = std::fs::read(storage.sessions_path())?;
+        for field in ["base_branch", "selected_repo"] {
+            let mut malformed = body("api", None, 0);
+            malformed.as_object_mut().unwrap().remove(field);
+            assert_eq!(request(Some(&epoch), malformed).await?.status(), 422);
+        }
+        for invalid in [None, Some("replaced")] {
+            let refused = request(invalid, body("api", None, 0)).await?;
+            assert_eq!(
+                refused.headers()[crate::daemon::ERROR_CODE_HEADER],
+                ApiErrorCode::RuntimeEpochMismatch.as_str()
+            );
+        }
+        let ambiguous = request(
+            Some(&epoch),
+            serde_json::json!({
+                "profile": "default", "selected_repo": null, "base_branch": null,
+            }),
+        )
+        .await?;
+        assert_eq!(ambiguous.status(), 400);
+        assert_eq!(
+            ambiguous.headers()[crate::daemon::ERROR_CODE_HEADER],
+            ApiErrorCode::SetBaseRepoRefused.as_str()
+        );
+        assert_eq!(
+            route_refusal(ambiguous).await?,
+            SetBaseRefusal::RepoRequired {
+                available: vec!["api".into(), "web".into()]
+            }
+        );
+        let wrong = request(Some(&epoch), body("web", Some("HEAD"), 0)).await?;
         assert_eq!(
             wrong.headers()[crate::daemon::ERROR_CODE_HEADER],
             ApiErrorCode::BranchNotFound.as_str()
         );
-        assert_eq!(request("api", Some("HEAD"), 0).await.status(), 200);
-        let stale = request("api", None, 0).await;
+        assert_eq!(std::fs::read(storage.sessions_path())?, saved);
+        assert_eq!(
+            request(Some(&epoch), body("api", Some("HEAD"), 0))
+                .await?
+                .status(),
+            200
+        );
+        let stale = request(Some(&epoch), body("api", None, 0)).await?;
         assert_eq!(
             stale.headers()[crate::daemon::ERROR_CODE_HEADER],
             ApiErrorCode::DiffBaseSuperseded.as_str()
         );
+        assert_eq!(
+            route_refusal(stale).await?,
+            SetBaseRefusal::GenerationMismatch {
+                expected: 0,
+                actual: 1
+            }
+        );
         drop(tree);
         drop(git);
         dir.close()?;
-        assert_eq!(request("api", None, 1).await.status(), 200);
+        assert_eq!(
+            request(Some(&epoch), body("api", None, 1)).await?.status(),
+            200
+        );
         let rows = storage.load()?;
         assert_eq!(rows[0].all_repos()[0].base_branch_override, None);
         assert_eq!(rows[0].all_repos()[0].diff_base_generation, 2);
         assert_eq!(rows[0].all_repos()[1].diff_base_generation, 0);
+        Ok(())
+    }
+
+    async fn route_refusal(response: axum::response::Response) -> anyhow::Result<SetBaseRefusal> {
+        let bytes = axum::body::to_bytes(response.into_body(), 8192).await?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    #[tokio::test]
+    async fn set_base_rejects_same_path_branch_rename_after_validation() -> anyhow::Result<()> {
+        let mut inst = Instance::new("solo", "/tmp/solo");
+        inst.worktree_info = Some(crate::session::WorktreeInfo {
+            branch: "old".into(),
+            main_repo_path: "/tmp/repo".into(),
+            managed_by_aoe: true,
+            created_at: crate::time::Timestamp::now(),
+            base_branch: None,
+        });
+        let validated = resolve_base_target(&inst, None).unwrap();
+        inst.worktree_info.as_mut().unwrap().branch = "new".into();
+        let current = resolve_base_target(&inst, None).unwrap();
+        let refused = super::check_validated_target(Some(&validated), &current).unwrap_err();
+        assert_eq!(refused.status(), 409);
+        assert_eq!(route_refusal(refused).await?, SetBaseRefusal::TargetChanged);
         Ok(())
     }
 
@@ -776,12 +897,9 @@ mod set_base_target_tests {
         assert_eq!(target.repo_name, None);
         assert_eq!(target.validate_path, "/tmp/solo");
 
-        let err = resolve_base_target(&inst, Some("api"))
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("no workspace repos"),
-            "should explain --repo does not apply, got: {err}"
+        assert_eq!(
+            resolve_base_target(&inst, Some("api")).unwrap_err(),
+            SetBaseRefusal::RepoNotApplicable,
         );
     }
 }

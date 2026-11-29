@@ -57,6 +57,7 @@ pub enum ApiErrorCode {
     SessionTrashed,
     /// A conditional diff-base write named a generation that is no longer current.
     DiffBaseSuperseded,
+    SetBaseRepoRefused,
     AccountSwapUnavailable,
     ModelPinned,
     UnknownAgent,
@@ -124,6 +125,7 @@ impl ApiErrorCode {
             Self::SessionArchived => "session_archived",
             Self::SessionTrashed => "session_trashed",
             Self::DiffBaseSuperseded => "diff_base_superseded",
+            Self::SetBaseRepoRefused => "set_base_repo_refused",
             Self::AccountSwapUnavailable => "account_swap_unavailable",
             Self::ModelPinned => "model_pinned",
             Self::UnknownAgent => "unknown_agent",
@@ -192,6 +194,7 @@ impl ApiErrorCode {
             Self::CreateHookFailed
             | Self::WorkingDirMissing
             | Self::BranchNotFound
+            | Self::SetBaseRepoRefused
             | Self::GroupSessionsRequired
             | Self::UnknownAgent
             | Self::InvalidSnoozeDuration => StatusCode::BAD_REQUEST,
@@ -279,6 +282,7 @@ impl ApiErrorCode {
             b"session_archived" => Self::SessionArchived,
             b"session_trashed" => Self::SessionTrashed,
             b"diff_base_superseded" => Self::DiffBaseSuperseded,
+            b"set_base_repo_refused" => Self::SetBaseRepoRefused,
             b"account_swap_unavailable" => Self::AccountSwapUnavailable,
             b"model_pinned" => Self::ModelPinned,
             b"unknown_agent" => Self::UnknownAgent,

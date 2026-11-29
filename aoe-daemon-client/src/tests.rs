@@ -279,11 +279,9 @@ async fn strict_set_base_requires_a_matching_commit_receipt() {
     let body = SetBaseBody {
         profile: "default".into(),
         selected_repo: Some("api".into()),
-        update: UpdateDiffBaseBody {
-            base_branch: None,
-            repo: None,
-            expected_generation: Some(2),
-        },
+        base_branch: None,
+        repo: None,
+        expected_generation: Some(2),
     };
     for (epoch, revision, repo, valid) in [
         ("one", None, "api", false),
@@ -333,6 +331,58 @@ fn strict_set_base_clear_receipt_requires_explicit_nulls() {
         let value = receipt.as_object_mut().unwrap().remove(field).unwrap();
         assert!(serde_json::from_value::<SetBaseOutcome>(receipt.clone()).is_err());
         receipt[field] = value;
+    }
+}
+
+#[tokio::test]
+async fn strict_set_base_preserves_typed_refusals_with_credentials() {
+    let baseline = RuntimeCursor {
+        epoch: "one".into(),
+        revision: 7,
+    };
+    let body = SetBaseBody {
+        profile: "default".into(),
+        selected_repo: None,
+        base_branch: None,
+        repo: None,
+        expected_generation: Some(2),
+    };
+    for (status, code, payload, expected) in [
+        (
+            409,
+            "diff_base_superseded",
+            r#"{"reason":"generation_mismatch","expected":2,"actual":3}"#,
+            SetBaseRefusal::GenerationMismatch {
+                expected: 2,
+                actual: 3,
+            },
+        ),
+        (
+            400,
+            "set_base_repo_refused",
+            r#"{"reason":"repo_required","available":["api","web"]}"#,
+            SetBaseRefusal::RepoRequired {
+                available: vec!["api".into(), "web".into()],
+            },
+        ),
+    ] {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let base = serve_mutation_once(
+            "/api/sessions/sess-1/diff-base",
+            status,
+            vec![(ERROR_CODE_HEADER, code)],
+            payload,
+            tx,
+        )
+        .await;
+        let result = DaemonClient::new(&base, Some("token"))
+            .unwrap()
+            .set_base("sess-1", &body, &baseline)
+            .await;
+        assert!(
+            matches!(result, Err(DaemonClientError::SetBaseRefused(refusal)) if refusal == expected)
+        );
+        next_request(rx).await;
     }
 }
 
