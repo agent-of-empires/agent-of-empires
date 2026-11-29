@@ -90,6 +90,23 @@ describe("SwitchToolDialog", () => {
     expect(onClose).not.toHaveBeenCalled();
   });
 
+  it("lists the agents of the session's profile", async () => {
+    const spy = stubApi(jsonResponse({}, 200));
+    render(
+      <SwitchToolDialog
+        sessionId="s1"
+        sessionTitle="work"
+        currentTool="claude"
+        isSandboxed={false}
+        profile="work-profile"
+        onClose={vi.fn()}
+      />,
+    );
+    await screen.findByTestId("switch-tool-option-codex");
+    const [[url]] = spy.mock.calls.filter(([u]) => String(u).startsWith("/api/agents"));
+    expect(new URL(String(url), "http://x").searchParams.get("profile")).toBe("work-profile");
+  });
+
   it("warns about container loss only for a sandboxed session", async () => {
     stubApi(jsonResponse({}, 200));
     const props = {

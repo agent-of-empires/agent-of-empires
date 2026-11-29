@@ -11,12 +11,14 @@ export function SwitchToolDialog({
   sessionTitle,
   currentTool,
   isSandboxed,
+  profile,
   onClose,
 }: {
   sessionId: string;
   sessionTitle: string;
   currentTool: string;
   isSandboxed: boolean;
+  profile: string;
   onClose: () => void;
 }) {
   // Null while loading or when the list could not be read.
@@ -30,7 +32,7 @@ export function SwitchToolDialog({
 
   useEffect(() => {
     let live = true;
-    void fetchAgents().then((list) => {
+    void fetchAgents(profile).then((list) => {
       if (!live) return;
       setAgents(list?.filter((a) => a.installed) ?? null);
       setLoaded(true);
@@ -38,7 +40,7 @@ export function SwitchToolDialog({
     return () => {
       live = false;
     };
-  }, []);
+  }, [profile]);
 
   const confirm = async () => {
     if (!picked || sendingRef.current) return;
