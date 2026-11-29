@@ -104,8 +104,18 @@ pub fn upsert_global_server(server: &ProjectMcpServer) -> std::result::Result<()
 fn with_global_servers<R, E: From<anyhow::Error>>(
     mutate: impl FnOnce(&mut Map<String, Value>) -> std::result::Result<R, E>,
 ) -> std::result::Result<R, E> {
+    with_locked_global(|_| Ok(()), mutate)
+}
+
+/// Like `with_global_servers`, running `before` on the locked file first.
+fn with_locked_global<R, E: From<anyhow::Error>>(
+    before: impl FnOnce(&crate::session::storage::LockedDataFile) -> Result<()>,
+    mutate: impl FnOnce(&mut Map<String, Value>) -> std::result::Result<R, E>,
+) -> std::result::Result<R, E> {
     let path = global_mcp_path()?;
-    crate::session::storage::LockedDataFile::open(&path)?
+    let locked = crate::session::storage::LockedDataFile::open(&path)?;
+    before(&locked)?;
+    locked
         .update(
             read_root,
             |root| Ok(serde_json::to_string_pretty(root)?),
@@ -421,55 +431,50 @@ pub fn reconcile_cityhall_servers(wanted: &[ProjectMcpServer]) -> Result<Vec<Str
     if !path.exists() && entries.is_empty() {
         return Ok(Vec::new());
     }
-    // An unchanged file is never rewritten, so a looser mode would survive; the file holds
-    // tokens. Anything else at the path is left for the locked open to reject.
-    #[cfg(unix)]
-    if path.is_file() {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("restricting {}", path.display()))?;
-    }
-
-    with_global_servers(|servers| -> Result<Vec<String>> {
-        for (name, _) in &entries {
-            if servers.get(name).is_some_and(|e| !is_cityhall_managed(e)) {
-                anyhow::bail!("MCP server \"{name}\" already exists and is not bundle-managed");
-            }
-        }
-        let mut removed = Vec::new();
-        servers.retain(|name, entry| {
-            let keep =
-                !is_cityhall_managed(entry) || entries.iter().any(|(wanted, _)| wanted == name);
-            if !keep {
-                removed.push(name.clone());
-            }
-            keep
-        });
-        for (name, entry) in entries {
-            let Value::Object(mut fresh) = entry else {
-                unreachable!("entries hold objects")
-            };
-            match servers.get_mut(&name) {
-                Some(Value::Object(existing)) => {
-                    let mut merged = existing.clone();
-                    for key in TRANSPORT_KEYS {
-                        merged.remove(key);
-                    }
-                    // The retained marker keeps its other keys (e.g. an audit id).
-                    fresh.remove(MANAGED_KEY);
-                    merged.extend(fresh);
-                    // Key order is not content: an unchanged entry must not rewrite the file.
-                    if merged != *existing {
-                        *existing = merged;
-                    }
-                }
-                _ => {
-                    servers.insert(name, Value::Object(fresh));
+    // An unchanged file is never rewritten, so a looser mode would survive; the file holds tokens.
+    with_locked_global(
+        |locked| locked.restrict_to_owner(),
+        |servers| -> Result<Vec<String>> {
+            for (name, _) in &entries {
+                if servers.get(name).is_some_and(|e| !is_cityhall_managed(e)) {
+                    anyhow::bail!("MCP server \"{name}\" already exists and is not bundle-managed");
                 }
             }
-        }
-        Ok(removed)
-    })
+            let mut removed = Vec::new();
+            servers.retain(|name, entry| {
+                let keep =
+                    !is_cityhall_managed(entry) || entries.iter().any(|(wanted, _)| wanted == name);
+                if !keep {
+                    removed.push(name.clone());
+                }
+                keep
+            });
+            for (name, entry) in entries {
+                let Value::Object(mut fresh) = entry else {
+                    unreachable!("entries hold objects")
+                };
+                match servers.get_mut(&name) {
+                    Some(Value::Object(existing)) => {
+                        let mut merged = existing.clone();
+                        for key in TRANSPORT_KEYS {
+                            merged.remove(key);
+                        }
+                        // The retained marker keeps its other keys (e.g. an audit id).
+                        fresh.remove(MANAGED_KEY);
+                        merged.extend(fresh);
+                        // Key order is not content: an unchanged entry must not rewrite the file.
+                        if merged != *existing {
+                            *existing = merged;
+                        }
+                    }
+                    _ => {
+                        servers.insert(name, Value::Object(fresh));
+                    }
+                }
+            }
+            Ok(removed)
+        },
+    )
 }
 
 /// Removes a global server, leaving everything else in the file as is.
@@ -653,6 +658,29 @@ mod tests {
 
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o755, "mode was {:o}", mode & 0o777);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn reconcile_refuses_a_symlinked_file_and_leaves_its_target_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let _home = set_tmp_home();
+        let path = global_mcp_path().unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let target = path.parent().unwrap().join("elsewhere.json");
+        std::fs::write(&target, r#"{ "mcpServers": {} }"#).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+
+        assert!(reconcile_cityhall_servers(&[http("a", "https://a", &[])]).is_err());
+
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o644, "mode was {:o}", mode & 0o777);
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            r#"{ "mcpServers": {} }"#
+        );
     }
 
     #[test]
