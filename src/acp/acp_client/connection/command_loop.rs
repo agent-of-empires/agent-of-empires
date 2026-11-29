@@ -1,7 +1,7 @@
 //! The between-prompt command loop over an established session, including
 //! the driven conversation reset.
 
-use crate::acp::state::Event;
+use crate::acp::state::{Event, TurnIdentity};
 use agent_client_protocol::v1::schema::{
     CancelNotification, McpServer, NewSessionRequest, NewSessionResponse, SessionConfigId,
     SessionConfigOption, SessionConfigValueId, SessionId, SetSessionConfigOptionRequest,
@@ -67,13 +67,27 @@ pub(super) struct Session {
 
 impl Session {
     pub(super) async fn send_cancel(&self) -> Result<(), agent_client_protocol::Error> {
+        self.send_cancel_checked(false).await
+    }
+
+    /// A cancel naming a turn must not report `Requested` for a frame the
+    /// runner never got, so its failed control write is an error. An
+    /// unconditional cancel ignores it.
+    pub(super) async fn send_cancel_for(
+        &self,
+        expect: Option<TurnIdentity>,
+    ) -> Result<(), agent_client_protocol::Error> {
+        self.send_cancel_checked(expect.is_some()).await
+    }
+
+    async fn send_cancel_checked(&self, strict: bool) -> Result<(), agent_client_protocol::Error> {
         #[cfg(test)]
         let _gate = self.shared.cancel_send_gate.read().await;
         match self.control.as_ref() {
-            Some(control) => {
-                control.cancel().await;
-                Ok(())
-            }
+            Some(control) => match control.cancel().await {
+                Err(e) if strict => Err(acp_internal_error(e.to_string())),
+                _ => Ok(()),
+            },
             None => self
                 .connection
                 .send_notification(CancelNotification::new(self.acp_session_id.clone())),
@@ -226,7 +240,7 @@ impl Session {
                     {
                         // Arm first: a control loss during the send keeps the deadline.
                         self.request_cancel().await;
-                        if let Err(e) = self.send_cancel().await {
+                        if let Err(e) = self.send_cancel_for(expect).await {
                             shared.turns.release_cancel(claimed);
                             return Err(e);
                         }
