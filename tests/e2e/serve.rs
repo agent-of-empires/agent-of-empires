@@ -1263,6 +1263,78 @@ async fn native_creation_progress_reports_phases_to_the_local_stream() {
 }
 
 #[cfg(unix)]
+#[test]
+#[parallel]
+fn native_agent_ensure_uses_reused_daemon_launch_environment() {
+    require_tmux!();
+    let mut h = TuiTestHarness::new_in_tmp("daemon_pane_env");
+    h.stop_daemon_on_drop();
+    h.set_env("AOE_NO_AUTOSTART", "1");
+    h.set_env("AOE_TEST_PANE_SOURCE", "later-tui-marker");
+    h.append_config(r#"environment = ["AOE_TEST_PANE_VALUE=global-marker"]"#);
+
+    let profile = app_dir_in(h.home_path()).join("profiles/launch-env");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(
+        profile.join("config.toml"),
+        r#"environment = ["AOE_TEST_PANE_VALUE=$AOE_TEST_PANE_SOURCE"]"#,
+    )
+    .unwrap();
+
+    let record = h.home_path().join("pane-environment");
+    let bin = h.install_path_command("fake-agent");
+    std::fs::write(
+        bin.join("fake-agent"),
+        format!(
+            r#"#!/bin/sh
+set -eu
+record={}
+printf '%s\n' "${{AOE_TEST_PANE_VALUE-unset}}" > "$record.tmp"
+mv "$record.tmp" "$record"
+exec cat
+"#,
+            shell_words::quote(record.to_str().unwrap()),
+        ),
+    )
+    .unwrap();
+
+    // Seed tmux with the later TUI's marker. Only the Daemon gets a different value.
+    h.tmux_new_detached("client-environment", "exec cat");
+    let daemon = h
+        .cli_command(&["serve", "--core-only", "--daemon"])
+        .env("AOE_TEST_PANE_SOURCE", "daemon-marker")
+        .output()
+        .expect("start core daemon");
+    assert!(
+        daemon.status.success(),
+        "{}",
+        String::from_utf8_lossy(&daemon.stderr)
+    );
+    let owner = daemon_pid(&h).expect("core daemon PID");
+
+    let project = h.project_path();
+    h.run_cli_ok(&[
+        "-p",
+        "launch-env",
+        "add",
+        project.to_str().unwrap(),
+        "-t",
+        "Environment probe",
+    ]);
+    h.spawn(&["-p", "launch-env"]);
+    h.wait_for_runtime_ready();
+    h.wait_for("Environment probe");
+    assert!(!record.exists(), "agent ran before the ensure gesture");
+
+    h.send_keys("Tab");
+    let observed = wait_until(Duration::from_secs(10), Duration::from_millis(50), || {
+        std::fs::read_to_string(&record).map_err(|error| format!("waiting for agent: {error}"))
+    });
+    assert_eq!(observed, "daemon-marker\n");
+    assert_eq!(daemon_pid(&h), Some(owner), "TUI replaced the daemon");
+}
+
+#[cfg(unix)]
 #[tokio::test]
 #[parallel]
 async fn native_agent_hooks_can_reenter_without_releasing_launch_ownership() {
