@@ -2085,6 +2085,7 @@ export type TerminalSwitchReason =
   | "no_terminal_tool"
   | "context_unconfirmed"
   | "session_changed"
+  | "plan_changed"
   | "not_structured"
   | "command_selects_conversation"
   | "command_selector_conflict";
@@ -2112,18 +2113,20 @@ export async function acpTerminalCheck(
   }
 }
 
-/** Switch a session into terminal view. Without `conversation` the server picks. `code` is the
- *  `AoE-Error-Code` of a refusal. */
+/** Switch a session into terminal view. Without `conversation` the server picks. `expected` is the
+ *  plan the user confirmed; the server refuses with `plan_changed` when it no longer holds. `code` is
+ *  the `AoE-Error-Code` of a refusal. */
 export async function acpDisable(
   sessionId: string,
   conversation?: "continue" | "fresh",
+  expected?: Pick<TerminalCheck, "context" | "reason">,
 ): Promise<{ ok: true; data: ViewSwitchResponse } | { ok: false; message?: string; code?: string }> {
   try {
     const response = await fetch("/api/sessions/" + encodeURIComponent(sessionId) + "/acp/disable", {
       method: "POST",
       ...(conversation && {
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ conversation }),
+        body: JSON.stringify({ conversation, expected }),
       }),
     });
     if (response.ok) return { ok: true, data: (await response.json()) as ViewSwitchResponse };

@@ -275,7 +275,11 @@ const requestCases: RequestCase[] = [
     { respond: json({ view: "structured" }), result: { view: "structured" } },
   ],
   ["POST /api/sessions/a%2Fb/acp/disable", () => api.acpDisable("a/b")],
-  ["POST /api/sessions/s-1/acp/disable", () => api.acpDisable("s-1", "fresh"), { body: { conversation: "fresh" } }],
+  [
+    "POST /api/sessions/s-1/acp/disable",
+    () => api.acpDisable("s-1", "fresh", { context: "starts_fresh", reason: "no_conversation_yet" }),
+    { body: { conversation: "fresh", expected: { context: "starts_fresh", reason: "no_conversation_yet" } } },
+  ],
   [
     "GET /api/sessions/a%2Fb/acp/terminal-check",
     () => api.acpTerminalCheck("a/b"),

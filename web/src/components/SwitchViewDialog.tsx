@@ -157,24 +157,18 @@ function ToTerminalDialog({
   }, [sessionId]);
 
   const handleConfirm = async () => {
-    if (!plan || !canConfirm || switching) return;
+    if (check.status !== "ready" || !plan || !canConfirm || switching) return;
     setSwitching(true);
     setError(null);
-    const fresh = await acpTerminalCheck(sessionId);
-    if (!fresh.ok) {
+    const { context, reason } = check.data;
+    const result = await acpDisable(sessionId, plan.conversation, { context, reason });
+    if (result.ok) return onSwitched();
+    if (result.code === "plan_changed") {
+      const fresh = await acpTerminalCheck(sessionId);
       setSwitching(false);
+      if (fresh.ok) return setCheck({ status: "ready", data: fresh.data, plan: terminalSwitchPlan(fresh.data) });
       return setError(fresh.message ?? "Couldn't check whether the conversation carries over.");
     }
-    if (
-      check.status === "ready" &&
-      (fresh.data.context !== check.data.context || fresh.data.reason !== check.data.reason)
-    ) {
-      setCheck({ status: "ready", data: fresh.data, plan: terminalSwitchPlan(fresh.data) });
-      setSwitching(false);
-      return;
-    }
-    const result = await acpDisable(sessionId, plan.conversation);
-    if (result.ok) return onSwitched();
     setSwitching(false);
     setError(result.message ?? "Failed to switch to terminal");
   };

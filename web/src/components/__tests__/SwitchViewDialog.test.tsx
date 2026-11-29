@@ -112,14 +112,16 @@ describe("SwitchViewDialog to terminal", () => {
   it("Enter confirms once the check has resolved", async () => {
     const { confirm, onSwitched } = await setupTerminal();
     await waitFor(() => expect(confirm.disabled).toBe(false));
-    fetchSpy.mockResolvedValueOnce(json(check()));
     fetchSpy.mockResolvedValueOnce(json({ session_id: "s-1", view: "terminal" }));
     fireEvent.keyDown(document.body, { key: "Enter" });
     await waitFor(() => expect(onSwitched).toHaveBeenCalledTimes(1));
     const [url, init] = disableCall()!;
     expect(String(url)).toBe("/api/sessions/s-1/acp/disable");
     expect(init.method).toBe("POST");
-    expect(JSON.parse(init.body)).toEqual({ conversation: "continue" });
+    expect(JSON.parse(init.body)).toEqual({
+      conversation: "continue",
+      expected: { context: "continues", reason: null },
+    });
   });
 
   it("keeps an explicit focus choice when the check lands", async () => {
@@ -133,12 +135,17 @@ describe("SwitchViewDialog to terminal", () => {
   });
 
   it.each([
-    ["continues", check(), /conversation continues in the terminal/, { conversation: "continue" }],
+    [
+      "continues",
+      check(),
+      /conversation continues in the terminal/,
+      { conversation: "continue", expected: { context: "continues", reason: null } },
+    ],
     [
       "starts_fresh",
       check({ context: "starts_fresh", reason: "agent_not_resumable" }),
       /new conversation starts/,
-      { conversation: "fresh" },
+      { conversation: "fresh", expected: { context: "starts_fresh", reason: "agent_not_resumable" } },
     ],
     [
       "command_decides",
@@ -150,7 +157,6 @@ describe("SwitchViewDialog to terminal", () => {
     const { confirm, onSwitched } = await setupTerminal(json(response));
     await waitFor(() => expect(confirm.disabled).toBe(false));
     expect(screen.getByRole("dialog").textContent).toMatch(copy);
-    fetchSpy.mockResolvedValueOnce(json(response));
     fetchSpy.mockResolvedValueOnce(json({ session_id: "s-1", view: "terminal" }));
     fireEvent.click(confirm);
     await waitFor(() => expect(onSwitched).toHaveBeenCalledTimes(1));
@@ -175,34 +181,45 @@ describe("SwitchViewDialog to terminal", () => {
     expect(confirm.disabled).toBe(true);
   });
 
-  it("re-checks before switching and asks again when the conversation outcome changed", async () => {
+  it("asks again with the new plan when the daemon refuses the confirmed one as changed", async () => {
     const { confirm, onSwitched } = await setupTerminal(
       json(check({ context: "starts_fresh", reason: "no_conversation_yet" })),
     );
     await waitFor(() => expect(confirm.disabled).toBe(false));
     expect(screen.getByRole("dialog").textContent).toMatch(/new conversation starts/);
+    fetchSpy.mockResolvedValueOnce(
+      new Response("What this switch does changed", { status: 409, headers: { "AoE-Error-Code": "plan_changed" } }),
+    );
     fetchSpy.mockResolvedValueOnce(json(check()));
     fireEvent.click(confirm);
     await waitFor(() =>
       expect(screen.getByRole("dialog").textContent).toMatch(/conversation continues in the terminal/),
     );
-    expect(disableCall()).toBeUndefined();
+    expect(JSON.parse(disableCall()![1].body)).toEqual({
+      conversation: "fresh",
+      expected: { context: "starts_fresh", reason: "no_conversation_yet" },
+    });
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(onSwitched).not.toHaveBeenCalled();
     expect(confirm.disabled).toBe(false);
 
-    fetchSpy.mockResolvedValueOnce(json(check()));
     fetchSpy.mockResolvedValueOnce(json({ session_id: "s-1", view: "terminal" }));
     fireEvent.click(confirm);
     await waitFor(() => expect(onSwitched).toHaveBeenCalledTimes(1));
-    expect(JSON.parse(disableCall()![1].body)).toEqual({ conversation: "continue" });
+    const disables = fetchSpy.mock.calls.filter(([url]) => String(url).endsWith("/acp/disable"));
+    expect(JSON.parse(disables[1]![1].body)).toEqual({
+      conversation: "continue",
+      expected: { context: "continues", reason: null },
+    });
   });
 
-  it("shows the re-check failure in the dialog and does not switch", async () => {
+  it("shows the check failure in the dialog when the plan changed and the new check fails", async () => {
     const { confirm, onSwitched } = await setupTerminal();
     await waitFor(() => expect(confirm.disabled).toBe(false));
+    fetchSpy.mockResolvedValueOnce(new Response("", { status: 409, headers: { "AoE-Error-Code": "plan_changed" } }));
     fetchSpy.mockResolvedValueOnce(new Response("Session is gone", { status: 409 }));
     fireEvent.click(confirm);
     expect((await screen.findByRole("alert")).textContent).toBe("Session is gone");
-    expect(disableCall()).toBeUndefined();
     expect(onSwitched).not.toHaveBeenCalled();
   });
 
@@ -210,7 +227,6 @@ describe("SwitchViewDialog to terminal", () => {
     const { confirm, onCancel } = await setupTerminal();
     await waitFor(() => expect(confirm.disabled).toBe(false));
     let resolveDisable!: (r: Response) => void;
-    fetchSpy.mockResolvedValueOnce(json(check()));
     fetchSpy.mockReturnValueOnce(new Promise<Response>((r) => (resolveDisable = r)));
     fireEvent.click(confirm);
     await waitFor(() => expect(disableCall()).toBeDefined());
@@ -227,7 +243,6 @@ describe("SwitchViewDialog to terminal", () => {
   it("stays open and shows the server message when the switch fails, then allows a retry", async () => {
     const { confirm, onSwitched, onCancel } = await setupTerminal();
     await waitFor(() => expect(confirm.disabled).toBe(false));
-    fetchSpy.mockResolvedValueOnce(json(check()));
     fetchSpy.mockResolvedValueOnce(new Response("Run set-session-id first", { status: 409 }));
     fireEvent.click(confirm);
     expect((await screen.findByRole("alert")).textContent).toBe("Run set-session-id first");
@@ -235,7 +250,6 @@ describe("SwitchViewDialog to terminal", () => {
     expect(onSwitched).not.toHaveBeenCalled();
     expect(onCancel).not.toHaveBeenCalled();
 
-    fetchSpy.mockResolvedValueOnce(json(check()));
     fetchSpy.mockResolvedValueOnce(new Response("", { status: 500 }));
     fireEvent.click(confirm);
     await waitFor(() => expect(screen.getByRole("alert").textContent).toBe("Failed to switch to terminal"));
