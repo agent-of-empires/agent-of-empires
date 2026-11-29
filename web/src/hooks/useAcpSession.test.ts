@@ -579,13 +579,17 @@ describe("recent-first cold open + loadOlder (#2236)", () => {
       activity: [staleRow],
     });
     let hangForward = false;
+    let hungForwardRequests = 0;
     const tailCalls: string[] = [];
     installAcpFakes(({ url }) => {
       if (!url.includes("/acp/replay")) return undefined;
       const params = new URL(url, "http://x").searchParams;
       const rows = params.get("view") === "rows";
       if (params.has("since")) {
-        if (hangForward) return new Promise<Response>(() => {});
+        if (hangForward) {
+          hungForwardRequests += 1;
+          return new Promise<Response>(() => {});
+        }
         return json({ frames: [], rows: rows ? [] : null, lost: false, highest_seq: 900 });
       }
       if (rows) tailCalls.push(url);
@@ -622,12 +626,16 @@ describe("recent-first cold open + loadOlder (#2236)", () => {
     });
     hangForward = true;
     lastSocket().message({ kind: "lagged", skipped: 3 });
+    await vi.waitFor(() => expect(hungForwardRequests).toBeGreaterThan(0));
     await flushAsync();
     expect(result.current.state).toMatchObject({ lagged: true, turnActive: true });
     expect(result.current.state.activity.map((r) => r.id)).toEqual(["stale-row"]);
 
     lastSocket().message({ kind: "cursor_outside_retained_history", since: 900 });
-    await flushAsync();
+    await vi.waitFor(async () => {
+      await flushAsync();
+      expect(result.current.state.activity.map((r) => r.id)).toEqual(["tail-row"]);
+    });
     expect(tailCalls).toHaveLength(1);
     expect(result.current.state).toMatchObject({ lagged: false, turnActive: false });
     expect(result.current.state.activity.map((r) => r.id)).toEqual(["tail-row"]);
