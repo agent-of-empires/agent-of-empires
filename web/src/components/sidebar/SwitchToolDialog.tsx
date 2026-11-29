@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type RefObject } from "react";
 import { fetchAgents, restartSession } from "../../lib/api";
 import type { AgentInfo } from "../../lib/types";
 import { reportError, reportInfo } from "../../lib/toastBus";
@@ -17,6 +17,7 @@ export function SwitchToolDialog({
   isSandboxed,
   profile,
   onClose,
+  returnFocusTo,
 }: {
   sessionId: string;
   sessionTitle: string;
@@ -24,6 +25,8 @@ export function SwitchToolDialog({
   isSandboxed: boolean;
   profile: string;
   onClose: () => void;
+  /** Restores focus here on close; the menu item that opened the dialog is already gone. */
+  returnFocusTo?: RefObject<HTMLElement | null>;
 }) {
   // Null while loading or when the list could not be read.
   const [agents, setAgents] = useState<AgentInfo[] | null>(null);
@@ -77,8 +80,8 @@ export function SwitchToolDialog({
   };
   // Confirm starts disabled, so focus lands on Cancel.
   const cancelRef = useRef<HTMLButtonElement | null>(null);
-  useDialogFocus(cancelRef);
-  // useDialogFocus already hands focus back to the opener on close.
+  useDialogFocus(cancelRef, false, returnFocusTo);
+  // useDialogFocus hands focus back on close.
   const dialogRef = useRef<HTMLDivElement | null>(null);
   useFocusTrap(() => dialogRef.current);
   useConfirmKeys(onClose, () => void confirm(), busy);

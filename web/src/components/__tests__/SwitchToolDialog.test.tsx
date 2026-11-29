@@ -241,6 +241,16 @@ describe("SwitchToolDialog", () => {
     expect(await screen.findByTestId("switch-tool-option-codex")).toBeTruthy();
   });
 
+  it("returns focus to the row after the row menu's dialog closes", async () => {
+    stubApi(jsonResponse({}, 200));
+    openRowMenu(makeWorkspace("w", [makeSession({ id: "s1", view: "terminal", tool: "claude" })]));
+    fireEvent.click(screen.getByTestId("sidebar-context-menu-switch-agent"));
+    await screen.findByTestId("switch-tool-option-codex");
+    fireEvent.click(screen.getByText("Cancel"));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.activeElement).toBe(screen.getByTestId("sidebar-session-row"));
+  });
+
   it("hides host-only agents for a sandboxed session and lists them otherwise", async () => {
     vi.stubGlobal(
       "fetch",

@@ -191,6 +191,7 @@ export function SessionActionsMenu({
             isSandboxed={switchingTool.is_sandboxed}
             profile={switchingTool.profile}
             onClose={() => setSwitchingTool(null)}
+            returnFocusTo={returnFocusTo}
           />,
           document.body,
         )}
