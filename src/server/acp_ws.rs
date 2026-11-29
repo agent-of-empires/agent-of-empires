@@ -358,8 +358,6 @@ async fn handle(
     let _ = socket.send(Message::Close(close_frame)).await;
 }
 
-/// Replay the retained history page by page, fold it into both projections, and (unless the
-/// client opted out with `frames=0`) forward events with `seq > since` as `AcpBroadcastFrame`s.
 /// Retention may pass the cursor mid-drain; each restart refolds from the new floor.
 const MAX_DRAIN_RESTARTS: u8 = 2;
 
@@ -377,8 +375,9 @@ struct ReplayDrain {
     through: Option<u64>,
     restarts: u8,
     done: bool,
+    /// Runs between the page read and the floor read, with the page's `after`.
     #[cfg(test)]
-    before_page: Option<Box<dyn FnMut(u64) + Send>>,
+    between_reads: Option<std::sync::Arc<dyn Fn(u64) + Send + Sync>>,
 }
 
 impl ReplayDrain {
@@ -401,7 +400,7 @@ impl ReplayDrain {
             restarts: 0,
             done: false,
             #[cfg(test)]
-            before_page: None,
+            between_reads: None,
         }
     }
 
@@ -411,19 +410,24 @@ impl ReplayDrain {
             if self.done {
                 return None;
             }
-            #[cfg(test)]
-            if let Some(hook) = self.before_page.as_mut() {
-                hook(self.after);
-            }
             let store = Arc::clone(&self.store);
             let session = self.session_id.clone();
             let (after, through, page_rows) = (self.after, self.through, self.page_rows);
+            #[cfg(test)]
+            let between = self.between_reads.clone();
             let read = tokio::task::spawn_blocking(move || {
+                let page = through
+                    .is_none_or(|t| after < t)
+                    .then(|| store.replay_page(&session, after, Some(page_rows)));
+                #[cfg(test)]
+                if let Some(hook) = &between {
+                    hook(after);
+                }
+                // Read after the page: the floor only rises, so a floor still at or below
+                // `after + 1` proves the page started without a gap.
                 let (floor, highest) = store.retained_bounds(&session);
                 let passed =
                     after > 0 && floor.is_some_and(|floor| after < floor.saturating_sub(1));
-                let page = (!passed && through.is_none_or(|t| after < t))
-                    .then(|| store.replay_page(&session, after, Some(page_rows)));
                 (passed, highest, page)
             })
             .await;
@@ -477,6 +481,8 @@ impl ReplayDrain {
     }
 }
 
+/// Replay the retained history page by page, fold it into both projections, and (unless the
+/// client opted out with `frames=0`) forward events with `seq > since` as `AcpBroadcastFrame`s.
 async fn drain_replay_into_socket(
     socket: &mut WebSocket,
     mut drain: ReplayDrain,
@@ -1882,15 +1888,15 @@ mod tests {
         let _ = server.await;
     }
 
-    /// Drain a 4-row history two rows at a time; `between` runs before each page read.
+    /// Drain a 4-row history two rows at a time; `between` runs between each page read and floor read.
     async fn drain_history(
         store: Arc<crate::acp::event_store::EventStore>,
-        between: impl FnMut(u64) + Send + 'static,
+        between: impl Fn(u64) + Send + Sync + 'static,
     ) -> (Vec<u64>, u64, u8) {
         let seed = (AgentName(String::new()), None);
         let mut drain = ReplayDrain::new(store, "s-1", 0, true, seed.clone());
         drain.page_rows = 2;
-        drain.before_page = Some(Box::new(between));
+        drain.between_reads = Some(Arc::new(between));
         let mut reduced = AcpState::new(AcpSessionId("s-1".into()), seed.0, seed.1);
         let mut transcript = TranscriptModel::new();
         let mut cold = ColdFieldCache::default();
