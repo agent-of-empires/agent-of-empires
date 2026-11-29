@@ -125,7 +125,16 @@ fn render_choice_picker(
         |(_, label)| vec![label.clone()],
     );
     let rows = lines.len();
-    let context_cap = CHOICE_CONTEXT_MAX_ROWS.min(budget.saturating_sub(rows + detail_rows));
+    let free_rows = budget.saturating_sub(rows + detail_rows);
+    // A link is shown whole: cutting it would hide what the user is approving.
+    let context_cap = if matches!(
+        picker.purpose,
+        super::state::ChoicePurpose::ElicitationUrl { .. }
+    ) {
+        free_rows
+    } else {
+        CHOICE_CONTEXT_MAX_ROWS.min(free_rows)
+    };
     let context_rows = picker.context.as_deref().map_or(0, |context| {
         let style = Style::default().fg(theme.hint);
         let mut wrapped = Vec::new();
@@ -3907,6 +3916,34 @@ mod tests {
             ),
             Some((PickerKind::Choice, 0))
         );
+    }
+
+    #[test]
+    fn url_picker_shows_a_long_link_in_full() {
+        use super::super::state::{ChoicePicker, ChoicePurpose};
+        let url = format!("https://example.com/{}", "a".repeat(280));
+        let mut state = test_state();
+        state.choice = Some(ChoicePicker {
+            title: " Open this link? ".into(),
+            context: Some(format!("{url}\nSign in")),
+            options: vec![
+                ("open".into(), "Open link".into()),
+                ("decline".into(), "Decline".into()),
+            ],
+            details: Vec::new(),
+            selected: 0,
+            purpose: ChoicePurpose::ElicitationUrl {
+                nonce: "n-1".into(),
+                url: url.clone(),
+            },
+        });
+        let dump = render_dump(&state, 80, 40);
+        let shown: String = dump
+            .lines()
+            .flat_map(|line| line.chars())
+            .filter(|c| *c == 'a')
+            .collect();
+        assert!(shown.len() >= 281, "link was cut:\n{dump}");
     }
 
     /// The approval shelf has to show the request itself: the tool name and an
