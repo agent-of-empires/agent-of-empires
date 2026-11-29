@@ -1763,3 +1763,99 @@ async fn a_handed_off_prompt_is_skipped_when_the_old_session_establishes_later()
     connection.abort();
     let _ = tokio::join!(agent, connection);
 }
+
+/// A prompt carried from the previous worker was accepted before any
+/// prompt queued on the new one, so it reaches the agent first.
+#[tokio::test]
+async fn a_carried_prompt_reaches_the_agent_before_a_newer_one() {
+    let (daemon_write, agent_read) = tokio::io::duplex(64 * 1024);
+    let (agent_write, daemon_read) = tokio::io::duplex(64 * 1024);
+    let agent_write: SharedWrite = Arc::new(Mutex::new(agent_write));
+    let (event_tx, mut event_rx) = mpsc::channel(64);
+    let (cmd_tx, cmd_rx) = mpsc::channel::<ClientCmd>(16);
+    let (ready_tx, ready_rx) = oneshot::channel::<Result<(), AcpError>>();
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path().to_path_buf();
+    let pre_assignment = Arc::new(PreAssignment::new(false));
+    let params = ConnectionParams {
+        pre_assignment: pre_assignment.clone(),
+        carried_prompts: CarriedPrompts::for_test(&["carried"]),
+        claude_home: None,
+        shutdown: tokio_util::sync::CancellationToken::new(),
+        cancellation: tokio_util::sync::CancellationToken::new(),
+        event_tx,
+        cmd_rx,
+        child: None,
+        pending_responders: Arc::new(Mutex::new(HashMap::new())),
+        resources: SessionResources {
+            fs_policy: Arc::new(FsPolicy::new(vec![cwd.clone()])),
+            terminals: TerminalManager::new(),
+            cwd,
+            label: "s-carried".to_string(),
+            sandbox: None,
+        },
+        mode: ConnectMode::Fresh {
+            stored_acp_session_id: None,
+            seed_history_replay: false,
+            prior_conversation: false,
+            fork_from: None,
+        },
+        ready_tx,
+        profile: &crate::acp::agent_profiles::GEMINI,
+        expected_agent: ExpectedAgent::Gemini,
+        proxy: None,
+        source_profile: None,
+        default_effort: None,
+        default_model_config: Default::default(),
+        default_mode: None,
+        default_model: None,
+        mcp_servers: Vec::new(),
+        runner: None,
+    };
+    let transport = ByteStreams::new(daemon_write.compat_write(), daemon_read.compat());
+    let connection = tokio::spawn(run_connection_task(transport, params));
+    // `session/new` is answered only once the test releases it.
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let (prompt_tx, mut prompt_rx) = mpsc::unbounded_channel::<String>();
+    let agent = tokio::spawn(async move {
+        let mut release_rx = Some(release_rx);
+        let mut lines = BufReader::new(agent_read).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let msg: serde_json::Value = serde_json::from_str(&line).unwrap();
+            let id = &msg["id"];
+            let reply = match msg["method"].as_str() {
+                Some("initialize") => format!(
+                    r#"{{"jsonrpc":"2.0","id":{id},"result":{{"protocolVersion":1,"agentCapabilities":{{}}}}}}"#
+                ),
+                Some("session/new") => {
+                    if let Some(release) = release_rx.take() {
+                        let _ = release.await;
+                    }
+                    format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"sessionId":"s-carried"}}}}"#)
+                }
+                Some("session/prompt") => {
+                    let text = msg["params"]["prompt"][0]["text"]
+                        .as_str()
+                        .unwrap_or_default();
+                    let _ = prompt_tx.send(text.to_string());
+                    format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"stopReason":"end_turn"}}}}"#)
+                }
+                _ => continue,
+            };
+            write_line(&agent_write, &reply).await;
+        }
+    });
+    let text = |text: &str| PromptInput::from(vec![ContentBlock::Text(TextContent::new(text))]);
+    cmd_tx.send(ClientCmd::Prompt(text("newer"))).await.unwrap();
+    release_tx.send(()).unwrap();
+    ready_rx.await.unwrap().expect("handshake ok");
+
+    let first = tokio::time::timeout(Duration::from_secs(10), prompt_rx.recv())
+        .await
+        .expect("the agent receives a prompt");
+    assert_eq!(first.as_deref(), Some("carried"));
+    while event_rx.try_recv().is_ok() {}
+    agent.abort();
+    connection.abort();
+    let _ = tokio::join!(agent, connection);
+}
