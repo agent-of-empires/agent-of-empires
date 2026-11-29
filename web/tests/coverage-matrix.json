@@ -4262,10 +4262,19 @@
     },
     {
       "id": "acp.switch-agent-context-menu",
-      "kind": "vitest",
+      "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["src/components/__tests__/SessionRowTriage.test.tsx", "src/lib/__tests__/switchAgentTrigger.test.ts"],
-      "components": ["web/src/components/WorkspaceSidebar.tsx", "web/src/components/acp/Composer.tsx"]
+      "specs": [
+        "src/components/__tests__/SessionRowTriage.test.tsx",
+        "src/components/__tests__/SwitchToolDialog.test.tsx",
+        "src/lib/__tests__/switchAgentTrigger.test.ts",
+        "tests/sidebar-context-menu.spec.ts"
+      ],
+      "components": [
+        "web/src/components/WorkspaceSidebar.tsx",
+        "web/src/components/acp/Composer.tsx",
+        "web/src/components/sidebar/SwitchToolDialog.tsx"
+      ]
     },
     {
       "id": "acp.switch-account",

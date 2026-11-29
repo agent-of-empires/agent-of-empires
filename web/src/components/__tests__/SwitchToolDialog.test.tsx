@@ -1,0 +1,82 @@
+// @vitest-environment jsdom
+
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+
+import { SwitchToolDialog } from "../sidebar/SwitchToolDialog";
+import { toastBus } from "../../lib/toastBus";
+import { jsonResponse, makeSession, makeWorkspace, openRowMenu } from "./fixtures";
+
+const agent = (name: string, installed: boolean) => ({
+  name,
+  display_name: name.toUpperCase(),
+  kind: "builtin",
+  binary: name,
+  host_only: false,
+  installed,
+  install_hint: "",
+});
+
+function stubApi(restart: Response) {
+  const spy = vi.fn<typeof fetch>(async (url) =>
+    String(url).startsWith("/api/agents")
+      ? jsonResponse([agent("claude", true), agent("codex", true), agent("gemini", false)])
+      : restart,
+  );
+  vi.stubGlobal("fetch", spy);
+  return spy;
+}
+
+const restartCalls = (spy: ReturnType<typeof stubApi>) =>
+  spy.mock.calls.filter(([url]) => String(url).endsWith("/restart"));
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  toastBus.handler = null;
+});
+
+describe("SwitchToolDialog", () => {
+  it("lists installed tools, locks the current one, and restarts with only the chosen tool", async () => {
+    const spy = stubApi(jsonResponse({}, 200));
+    const info = vi.fn();
+    toastBus.handler = { error: vi.fn(), info, push: vi.fn(), openLink: vi.fn() };
+    const onClose = vi.fn();
+    render(<SwitchToolDialog sessionId="s1" sessionTitle="work" currentTool="claude" onClose={onClose} />);
+
+    expect(await screen.findByTestId("switch-tool-option-codex")).toBeTruthy();
+    expect(screen.queryByTestId("switch-tool-option-gemini")).toBeNull();
+    expect((screen.getByTestId("switch-tool-option-claude") as HTMLInputElement).disabled).toBe(true);
+    expect((screen.getByTestId("switch-tool-confirm") as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByRole("dialog").textContent).toContain("fresh conversation");
+
+    fireEvent.click(screen.getByTestId("switch-tool-option-codex"));
+    fireEvent.click(screen.getByTestId("switch-tool-confirm"));
+    await vi.waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+    const [[url, init]] = restartCalls(spy);
+    expect(url).toBe("/api/sessions/s1/restart");
+    expect(init?.method).toBe("POST");
+    expect(JSON.parse(init!.body as string)).toEqual({ tool: "codex" });
+    expect(info).toHaveBeenCalled();
+  });
+
+  it("stays open and shows the server message on a refusal", async () => {
+    const spy = stubApi(jsonResponse({ error: "start_failed", message: "codex is not installed" }, 500));
+    const onClose = vi.fn();
+    render(<SwitchToolDialog sessionId="s1" sessionTitle="work" currentTool="claude" onClose={onClose} />);
+
+    fireEvent.click(await screen.findByTestId("switch-tool-option-codex"));
+    fireEvent.click(screen.getByTestId("switch-tool-confirm"));
+    expect((await screen.findByRole("alert")).textContent).toContain("codex is not installed");
+    expect(restartCalls(spy)).toHaveLength(1);
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("opens from the row menu of a terminal session", async () => {
+    stubApi(jsonResponse({}, 200));
+    openRowMenu(makeWorkspace("w", [makeSession({ id: "s1", view: "terminal", tool: "claude" })]));
+    fireEvent.click(screen.getByTestId("sidebar-context-menu-switch-agent"));
+    expect(screen.getByRole("dialog", { name: "Switch agent" })).toBeTruthy();
+    expect(await screen.findByTestId("switch-tool-option-codex")).toBeTruthy();
+  });
+});
