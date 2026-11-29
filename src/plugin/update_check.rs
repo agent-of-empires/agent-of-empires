@@ -2,6 +2,7 @@
 
 use serde::Serialize;
 
+use super::fetch::FetchedPlugin;
 use super::install::ReservedNamespaceRefusal;
 use super::lockfile::{LockedPlugin, Lockfile};
 use super::source::PluginSource;
@@ -93,52 +94,33 @@ async fn github_available(
     source: &PluginSource,
     locked: &LockedPlugin,
 ) -> Result<Option<String>, String> {
+    let PluginSource::Github {
+        owner,
+        repo,
+        reference,
+    } = source
+    else {
+        return Ok(None);
+    };
     let Some(url) = source.github_clone_url() else {
         return Err("github source without a clone url".to_string());
     };
     let Some(current_commit) = locked.resolved_commit.clone() else {
         return Err("lockfile has no resolved commit".to_string());
     };
-    match source.reference() {
-        Some(reference) => {
-            let reference = reference.to_string();
-            let remote = tokio::task::spawn_blocking(move || {
-                super::fetch::ls_remote(&url, Some(&reference))
-            })
+    // The manifest version is authoritative, so a release tag only serves as
+    // the ref to fetch; never decode it as a version.
+    let target_ref = match reference {
+        Some(reference) => reference.clone(),
+        None => match super::fetch::latest_release_tag(owner, repo)
             .await
-            .map_err(|e| format!("ls-remote task failed: {e}"))?
-            .map_err(|e| format!("{e:#}"))?;
-            Ok((!remote.eq_ignore_ascii_case(&current_commit)).then(|| short(&remote)))
-        }
-        None => release_available(target, source, locked).await,
-    }
-}
-
-/// The version a release-based update would install, or `None` when this build
-/// would not install it. Runs the same featured verification and reserved
-/// namespace gate as the update path so the check never advertises a release
-/// `aoe plugin update` then refuses.
-async fn release_available(
-    target: &Target,
-    source: &PluginSource,
-    locked: &LockedPlugin,
-) -> Result<Option<String>, String> {
-    let PluginSource::Github { owner, repo, .. } = source else {
-        return Ok(None);
+            .map_err(|e| format!("{e:#}"))?
+        {
+            Some(tag) => tag,
+            None => return Ok(None),
+        },
     };
-    let Some(tag) = super::fetch::latest_release_tag(owner, repo)
-        .await
-        .map_err(|e| format!("{e:#}"))?
-    else {
-        return Ok(None);
-    };
-    // The manifest version is authoritative, so the tag only serves as the ref
-    // to fetch. Compare the tag's commit instead of decoding it as a version.
-    let Some(url) = source.github_clone_url() else {
-        return Err("github source without a clone url".to_string());
-    };
-    let current_commit = locked.resolved_commit.clone().unwrap_or_default();
-    let probe = tag.clone();
+    let probe = target_ref.clone();
     let remote = tokio::task::spawn_blocking(move || super::fetch::ls_remote(&url, Some(&probe)))
         .await
         .map_err(|e| format!("ls-remote task failed: {e}"))?
@@ -150,21 +132,26 @@ async fn release_available(
     let candidate = PluginSource::Github {
         owner: owner.clone(),
         repo: repo.clone(),
-        reference: Some(tag),
+        reference: Some(target_ref),
     };
     let fetched = super::fetch::fetch(&candidate, None)
         .await
         .map_err(|e| format!("{e:#}"))?;
-    let verdict = candidate_version(target, &fetched, &locked.version);
+    let version = candidate_version(target, &fetched);
     fetched.cleanup().await.map_err(|e| format!("{e:#}"))?;
-    verdict.map_err(|e| format!("{e:#}"))
+    let Some(version) = version.map_err(|e| format!("{e:#}"))? else {
+        return Ok(None);
+    };
+    match reference {
+        // A moving ref keeps reporting the commit it resolved.
+        Some(_) => Ok(Some(short(&remote))),
+        None => Ok(is_newer_version(&version, &locked.version).then_some(version)),
+    }
 }
 
-fn candidate_version(
-    target: &Target,
-    fetched: &super::fetch::FetchedPlugin,
-    current_version: &str,
-) -> anyhow::Result<Option<String>> {
+/// The fetched candidate's version, or `None` when the update path would refuse
+/// it: an uninstallable candidate is not an update, and not a check error.
+fn candidate_version(target: &Target, fetched: &FetchedPlugin) -> anyhow::Result<Option<String>> {
     anyhow::ensure!(
         fetched.manifest.id.as_str() == target.id,
         "source now resolves to plugin {:?}, not {}",
@@ -172,13 +159,10 @@ fn candidate_version(
         target.id
     );
     match super::install::review_update_candidate(fetched, false) {
-        Ok(_) => {}
-        // The update path refuses this candidate, so it is not an update.
-        Err(error) if error.is::<ReservedNamespaceRefusal>() => return Ok(None),
-        Err(error) => return Err(error),
+        Ok(_) => Ok(Some(fetched.manifest.version.clone())),
+        Err(error) if error.is::<ReservedNamespaceRefusal>() => Ok(None),
+        Err(error) => Err(error),
     }
-    let version = &fetched.manifest.version;
-    Ok(is_newer_version(version, current_version).then(|| version.clone()))
 }
 
 async fn local_available(
