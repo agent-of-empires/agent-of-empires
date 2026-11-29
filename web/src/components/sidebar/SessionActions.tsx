@@ -24,6 +24,7 @@ import { BulkTriageMenuItems, SingleRowMenuItems, type SingleRowActions } from "
 import type { SessionAction } from "./sessionActionTargets";
 import { RecreateContainerDialog } from "./RecreateContainerDialog";
 import { SnoozeModal } from "./SnoozeModal";
+import { SwitchToolDialog } from "./SwitchToolDialog";
 import type { RowBulkApi, RowContextScope } from "./types";
 import { WorkdirNameModal } from "./WorkdirNameModal";
 import { useSessionActions } from "./usePendingSetting";
@@ -81,14 +82,24 @@ export function SessionActionsMenu({
 }) {
   const [modal, setModal] = useState<Modal>(null);
   const [recreating, setRecreating] = useState<SessionResponse | null>(null);
+  const [switchingTool, setSwitchingTool] = useState<SessionResponse | null>(null);
   const owner = useSessionActions();
   const unreadEnabled = useUnreadIndicatorEnabled();
   // An installed dashboard on a phone cannot open a second window.
   const canOpenWindows = !useIsCoarsePointer();
   const { label } = model;
-  const rowActions = buildRowActions(workspace, handlers, model, closeMenu, setModal, setRecreating, () => {
-    if (model.firstSession) owner.openAttach(model.firstSession);
-  });
+  const rowActions = buildRowActions(
+    workspace,
+    handlers,
+    model,
+    closeMenu,
+    setModal,
+    setRecreating,
+    setSwitchingTool,
+    () => {
+      if (model.firstSession) owner.openAttach(model.firstSession);
+    },
+  );
   const actions = {
     ...rowActions,
     openOwnWindow: canOpenWindows ? rowActions.openOwnWindow : undefined,
@@ -171,6 +182,16 @@ export function SessionActionsMenu({
           />,
           document.body,
         )}
+      {switchingTool &&
+        createPortal(
+          <SwitchToolDialog
+            sessionId={switchingTool.id}
+            sessionTitle={switchingTool.title}
+            currentTool={switchingTool.tool}
+            onClose={() => setSwitchingTool(null)}
+          />,
+          document.body,
+        )}
     </>
   );
 }
@@ -184,6 +205,7 @@ function buildRowActions(
   closeMenu: () => void,
   setModal: (m: Modal) => void,
   setRecreating: (session: SessionResponse) => void,
+  setSwitchingTool: (session: SessionResponse) => void,
   openAttach: () => void,
 ): Omit<SingleRowActions, "rename" | "notify"> {
   const after = (fn: () => unknown) => () => {
@@ -211,6 +233,7 @@ function buildRowActions(
     switchView: afterTarget("switchView", (s) => props.onSwitchView?.(s.id, s.view !== "structured")),
     // The dialog lives in the session's Composer, so navigate first; a pending latch opens it on mount.
     switchAgent: afterTarget("switchAgent", (s) => {
+      if (s.view !== "structured") return setSwitchingTool(s);
       requestOpenSession(s.id);
       requestSwitchAgent(s.id);
     }),

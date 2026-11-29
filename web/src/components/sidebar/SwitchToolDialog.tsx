@@ -1,0 +1,116 @@
+import { useEffect, useRef, useState } from "react";
+import { fetchAgents, restartSession } from "../../lib/api";
+import type { AgentInfo } from "../../lib/types";
+import { reportInfo } from "../../lib/toastBus";
+import { CancelButton, ConfirmButton, Dialog } from "../Dialog";
+import { useConfirmKeys } from "../dialogHooks";
+
+/** Restarts a terminal session on another installed tool; it stays open on a refusal. */
+export function SwitchToolDialog({
+  sessionId,
+  sessionTitle,
+  currentTool,
+  onClose,
+}: {
+  sessionId: string;
+  sessionTitle: string;
+  currentTool: string;
+  onClose: () => void;
+}) {
+  // Null while loading or when the list could not be read.
+  const [agents, setAgents] = useState<AgentInfo[] | null>(null);
+  const [loaded, setLoaded] = useState(false);
+  const [picked, setPicked] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  // A ref, not state, so an Enter+click double fire sends one request.
+  const sendingRef = useRef(false);
+
+  useEffect(() => {
+    let live = true;
+    void fetchAgents().then((list) => {
+      if (!live) return;
+      setAgents(list?.filter((a) => a.installed) ?? null);
+      setLoaded(true);
+    });
+    return () => {
+      live = false;
+    };
+  }, []);
+
+  const confirm = async () => {
+    if (!picked || sendingRef.current) return;
+    sendingRef.current = true;
+    setBusy(true);
+    setError(null);
+    const result = await restartSession(sessionId, { tool: picked });
+    sendingRef.current = false;
+    setBusy(false);
+    if (result.ok) {
+      reportInfo(`Restarting ${sessionTitle} on ${picked}…`);
+      onClose();
+    } else {
+      setError(result.message ?? "please try again.");
+    }
+  };
+  useConfirmKeys(onClose, () => void confirm(), busy);
+
+  return (
+    <Dialog
+      id="switch-tool-dialog"
+      title="Switch agent"
+      onDismiss={onClose}
+      footer={
+        <>
+          <CancelButton onClick={onClose} disabled={busy} />
+          <ConfirmButton onClick={() => void confirm()} busy={busy} disabled={!picked} testId="switch-tool-confirm">
+            {busy ? "Switching…" : "Switch agent"}
+          </ConfirmButton>
+        </>
+      }
+    >
+      <p className="text-[13px] text-text-subtle">
+        <span className="font-mono text-text-primary">{sessionTitle}</span> restarts on the tool you pick and starts a
+        fresh conversation. The previous agent&apos;s conversation is kept, so you can switch back to resume it.
+      </p>
+      {!loaded && <p className="mt-3 text-[13px] text-text-subtle">Loading agents…</p>}
+      {loaded && !agents && (
+        <p role="alert" className="mt-3 text-[13px] text-text-primary">
+          Couldn&apos;t list the installed agents. Please try again.
+        </p>
+      )}
+      {agents && (
+        <div role="radiogroup" aria-label="Agent" className="mt-3 flex flex-col gap-1">
+          {agents.map((a) => {
+            const current = a.name === currentTool;
+            return (
+              <label
+                key={a.name}
+                className={`flex items-center gap-2 rounded-md px-2 py-1.5 text-[13px] ${
+                  current ? "text-text-subtle" : "cursor-pointer text-text-primary hover:bg-surface-700/30"
+                }`}
+              >
+                <input
+                  type="radio"
+                  name="switch-tool"
+                  value={a.name}
+                  data-testid={`switch-tool-option-${a.name}`}
+                  checked={picked === a.name}
+                  disabled={current || busy}
+                  onChange={() => setPicked(a.name)}
+                />
+                <span>{a.display_name}</span>
+                {current && <span className="text-text-subtle">(current)</span>}
+              </label>
+            );
+          })}
+        </div>
+      )}
+      {error && (
+        <p role="alert" className="mt-3 text-[13px] text-text-primary">
+          Couldn&apos;t switch the agent: {error}
+        </p>
+      )}
+    </Dialog>
+  );
+}
