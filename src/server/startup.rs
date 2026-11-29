@@ -607,7 +607,6 @@ pub(crate) async fn start_server(
     let config = crate::session::config::profile_config::resolve_config_or_warn(profile);
     // Feed the unread-feature gate from this daemon's resolved config.
     crate::session::set_unread_enabled(config.session.unread_indicator);
-    crate::session::set_favorites_first(config.session.favorites_first);
 
     // Login sessions persist across daemon restarts by default so signed-in devices are not
     // re-prompted for the passphrase on every bounce.
@@ -804,7 +803,7 @@ pub(crate) async fn start_server(
         .map(|listener| listener.local_addr().map(|addr| addr.port()))
         .transpose()?
         .unwrap_or(0);
-    let socket_path = crate::daemon::transport::local_socket_path()?;
+    let socket_path = crate::daemon::host_transport::local_socket_path()?;
     let (unix_listener, _socket_lease) = super::peer::bind_private(&socket_path).await?;
 
     {
@@ -1085,6 +1084,8 @@ pub(crate) async fn start_server(
         profile_namespace: Arc::new(RwLock::new(())),
         publication: Arc::new(RwLock::new(())),
         reload_lane: tokio::sync::Mutex::new(()),
+        sidebar_view_lane: Arc::new(tokio::sync::Mutex::new(())),
+        web_plugin_sort: std::sync::Mutex::new(None),
         canonical_metadata: RwLock::new(canonical_metadata),
         canonical_health: RwLock::new(canonical_health),
         canonical_diagnostics: std::sync::RwLock::new(canonical_diagnostics),

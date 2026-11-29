@@ -538,6 +538,7 @@ async fn stop_newer_than_the_observed_one_refuses_the_prompt_start() {
                 prompt_ids: Vec::new(),
                 synthesized: false,
                 origin: crate::daemon::PromptOrigin::Unknown,
+                origin_session: None,
                 no_revive: false,
             },
             Some(observed),
@@ -641,6 +642,7 @@ async fn send_now_on_a_stop_fenced_session_stays_behind_the_fence() {
             None,
             crate::server::session_service::QueueSender {
                 plugin: Some("cron".into()),
+                session: None,
                 origin: crate::daemon::PromptOrigin::Unknown,
             },
         )
@@ -1144,6 +1146,7 @@ fn seed_elapsed_rate_limit_park(state: &AppState, id: &str, busy: bool) {
             prompt_id: None,
             synthesized: false,
             origin_plugin: None,
+            origin_session: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         },
         Event::RateLimit {
@@ -1378,6 +1381,7 @@ async fn sending_a_queued_plugin_row_now_keeps_its_stored_sender() {
             None,
             crate::server::session_service::QueueSender {
                 plugin: Some("cron".into()),
+                session: None,
                 origin: crate::daemon::PromptOrigin::Unknown,
             },
         )
@@ -1414,6 +1418,48 @@ async fn sending_a_queued_plugin_row_now_keeps_its_stored_sender() {
     assert_eq!(again.status(), StatusCode::CONFLICT);
 }
 
+/// Send now on a queued row from another session keeps the stored sender, not the invoker's.
+#[tokio::test]
+async fn sending_a_queued_session_row_now_keeps_its_stored_sender() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-send-now-peer";
+    let state = structured_state(id, true).await;
+    let _cmds = state
+        .acp_supervisor
+        .test_insert_worker_cmd_recording(id)
+        .await;
+    state
+        .session_service
+        .enqueue_prompt(
+            id,
+            "q1".into(),
+            "from a peer".into(),
+            vec![],
+            None,
+            crate::server::session_service::QueueSender {
+                plugin: None,
+                session: Some("peer-1".into()),
+                origin: crate::daemon::PromptOrigin::Mcp,
+            },
+        )
+        .await
+        .expect("session exists");
+
+    let response = acp_prompt(
+        State(Arc::clone(&state)),
+        Path(id.to_string()),
+        axum::http::HeaderMap::new(),
+        send_now_req("from a peer", "q1"),
+    )
+    .await
+    .into_response();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert!(published(&state, id, |e| matches!(
+        e,
+        Event::UserPromptSent { origin_plugin: None, origin_session: Some(s), .. } if s == "peer-1"
+    )));
+}
+
 /// A human-edited plugin row keeps its `Plugin` origin but delivers as a user turn, by
 /// queue drain and by send now alike.
 #[tokio::test]
@@ -1437,6 +1483,7 @@ async fn an_edited_plugin_row_delivers_as_a_user_turn() {
                 None,
                 crate::server::session_service::QueueSender {
                     plugin: Some("cron".into()),
+                    session: None,
                     origin: crate::daemon::PromptOrigin::Plugin,
                 },
             )
@@ -1562,6 +1609,7 @@ async fn the_recorded_origin_is_server_derived() {
             None,
             crate::server::session_service::QueueSender {
                 plugin: None,
+                session: None,
                 origin: PromptOrigin::Dashboard,
             },
         )
@@ -1626,6 +1674,7 @@ async fn state_with_queued_plugin_row(id: &str, idle: bool) -> Arc<AppState> {
             None,
             crate::server::session_service::QueueSender {
                 plugin: Some("cron".into()),
+                session: None,
                 origin: crate::daemon::PromptOrigin::Unknown,
             },
         )
@@ -1760,6 +1809,7 @@ async fn a_failed_repost_keeps_the_rows_attachment_bytes() {
                 blobs: &blobs,
                 origin_device: None,
                 origin_plugin: None,
+                origin_session: None,
                 supersede_pending_turn: true,
                 origin: crate::daemon::PromptOrigin::Unknown,
             },
@@ -1973,6 +2023,7 @@ async fn a_prompt_reports_its_dispatch_and_the_seq_it_was_recorded_at() {
         prompt_id: None,
         synthesized: false,
         origin_plugin: None,
+        origin_session: None,
         origin: crate::daemon::PromptOrigin::Unknown,
     };
     // (case, events already on disk, disposition)
@@ -2438,6 +2489,7 @@ async fn buffer_and_enqueue_applies_every_cap_before_buffering() {
                     blobs: &blobs,
                     origin_device: None,
                     origin_plugin: None,
+                    origin_session: None,
                     supersede_pending_turn: false,
                     origin: crate::daemon::PromptOrigin::Unknown,
                 },
@@ -2495,6 +2547,7 @@ async fn buffer_and_enqueue_applies_every_cap_before_buffering() {
             blobs: &[blob(64 * 1024 * 1024 + 1)],
             origin_device: None,
             origin_plugin: None,
+            origin_session: None,
             supersede_pending_turn: false,
             origin: crate::daemon::PromptOrigin::Unknown,
         },

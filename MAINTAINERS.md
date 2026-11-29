@@ -38,6 +38,11 @@ changes there need those teams' approval.
 
 Review with the [rubric](CONTRIBUTING.md#review-rubric).
 
+Before approving, check open issues and epics for architectural or design
+direction relevant to the change; a PR that contradicts an agreed migration plan
+(for example agent support moving to plugins, #5308 and #5289) is a blocking
+finding even when locally correct.
+
 ## Reviewer push exclusions
 
 Reviewers do not push fixes to PR branches from these contributors (see the

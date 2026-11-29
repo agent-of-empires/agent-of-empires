@@ -34,8 +34,8 @@ This document contains the help content for the `aoe` command-line program.
 * [`aoe session set-base`↴](#aoe-session-set-base)
 * [`aoe session snooze`↴](#aoe-session-snooze)
 * [`aoe session unsnooze`↴](#aoe-session-unsnooze)
-* [`aoe session favorite`↴](#aoe-session-favorite)
-* [`aoe session unfavorite`↴](#aoe-session-unfavorite)
+* [`aoe session pin`↴](#aoe-session-pin)
+* [`aoe session unpin`↴](#aoe-session-unpin)
 * [`aoe session archive`↴](#aoe-session-archive)
 * [`aoe session unarchive`↴](#aoe-session-unarchive)
 * [`aoe session restore`↴](#aoe-session-restore)
@@ -60,6 +60,7 @@ This document contains the help content for the `aoe` command-line program.
 * [`aoe plugin hash`↴](#aoe-plugin-hash)
 * [`aoe plugin discover`↴](#aoe-plugin-discover)
 * [`aoe plugin outdated`↴](#aoe-plugin-outdated)
+* [`aoe plugin call`↴](#aoe-plugin-call)
 * [`aoe profile`↴](#aoe-profile)
 * [`aoe profile list`↴](#aoe-profile-list)
 * [`aoe profile create`↴](#aoe-profile-create)
@@ -257,6 +258,9 @@ Add a new session
 List supported agents and their install status
 
 **Usage:** `aoe agents`
+
+###### **Subcommands:**
+
 
 
 
@@ -472,8 +476,8 @@ Manage session lifecycle (start, stop, attach, etc.)
 * `set-base` — Set or clear the per-session diff base branch. The diff view compares the worktree against this ref instead of the auto-detected default. Useful when the PR target differs from the project default (stacked PRs, hotfix off `release/*`, renamed default branch). See #970
 * `snooze` — Snooze a session for a duration (temporary archive, auto wakes)
 * `unsnooze` — Wake a snoozed session immediately
-* `favorite` — Mark a session as a favorite. With `session.favorites_first` on (the default), favorited rows pin to the top of their sibling scope under the Name and Newest first sorts and show a `✦` in the session list gutter; Custom keeps the order you arranged. A snoozed favorite keeps its place
-* `unfavorite` — Clear the favorite flag on a session
+* `pin` — Pin a session to the top of its header in the session list and the web dashboard, under every sort, with the sessions sharing its worktree. Pinning cancels archive, ignore and snooze; archiving, ignoring or snoozing it clears the pin
+* `unpin` — Unpin a session
 * `archive` — Archive a session: move it to the Archived section and tear down its tmux sessions. Worktree, branch, container preserved. `--no-kill` skips tmux teardown. See #1868
 * `unarchive` — Unarchive a session, returning it to its place in the list
 * `restore` — Restore a trashed session, returning it to its prior bucket with its transcript and metadata intact. See #2489
@@ -712,6 +716,7 @@ Set or clear the per-session diff base branch. The diff view compares the worktr
 
 * `--clear` — Clear the override and fall back to the recorded creation base, then the profile default, then the auto-detected base
 * `--repo <REPO>` — Workspace repo to set the base for, by directory name (as shown in the diff panel and `aoe list --json`). Required on a multi-repo workspace session, where each repo has its own base; omit it on a single-repo session
+* `--expected-generation <EXPECTED_GENERATION>` — Refuse the write unless the target's diff base generation equals this (shown by `aoe session show --json`). Without it the write is unconditional
 
 
 
@@ -743,11 +748,11 @@ Wake a snoozed session immediately
 
 
 
-## `aoe session favorite`
+## `aoe session pin`
 
-Mark a session as a favorite. With `session.favorites_first` on (the default), favorited rows pin to the top of their sibling scope under the Name and Newest first sorts and show a `✦` in the session list gutter; Custom keeps the order you arranged. A snoozed favorite keeps its place
+Pin a session to the top of its header in the session list and the web dashboard, under every sort, with the sessions sharing its worktree. Pinning cancels archive, ignore and snooze; archiving, ignoring or snoozing it clears the pin
 
-**Usage:** `aoe session favorite <IDENTIFIER>`
+**Usage:** `aoe session pin <IDENTIFIER>`
 
 ###### **Arguments:**
 
@@ -755,11 +760,11 @@ Mark a session as a favorite. With `session.favorites_first` on (the default), f
 
 
 
-## `aoe session unfavorite`
+## `aoe session unpin`
 
-Clear the favorite flag on a session
+Unpin a session
 
-**Usage:** `aoe session unfavorite <IDENTIFIER>`
+**Usage:** `aoe session unpin <IDENTIFIER>`
 
 ###### **Arguments:**
 
@@ -936,6 +941,7 @@ Manage plugins (list, info, enable, disable, install, update, uninstall)
 * `hash` — Print the deterministic source tree hash for a plugin directory, the value a maintainer pins in the featured index
 * `discover` — Search GitHub's `aoe-plugin` topic for installable plugins
 * `outdated` — List installed external plugins that have an update available
+* `call` — Call a provider method the plugin's manifest declares and print its JSON result
 
 
 
@@ -1081,6 +1087,25 @@ Search GitHub's `aoe-plugin` topic for installable plugins
 List installed external plugins that have an update available
 
 **Usage:** `aoe plugin outdated`
+
+
+
+## `aoe plugin call`
+
+Call a provider method the plugin's manifest declares and print its JSON result
+
+**Usage:** `aoe plugin call [OPTIONS] <ID> <NAME>`
+
+###### **Arguments:**
+
+* `<ID>` — Plugin id
+* `<NAME>` — Declared `provider_calls` name
+
+###### **Options:**
+
+* `--params <PARAMS>` — Request params as a JSON value
+
+  Default value: `{}`
 
 
 

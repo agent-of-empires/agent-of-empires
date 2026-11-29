@@ -13,6 +13,11 @@ const TERMINAL_SHORTCUTS = [
   { key: "Up/Down", desc: "Scroll terminal history" },
 ];
 
+const SESSION_LIST_SHORTCUTS = [
+  { key: "↑/↓ or j/k", desc: "Move through the focused session list" },
+  { key: "Enter", desc: "Open the focused session" },
+];
+
 const MOBILE_GESTURES = [
   { key: "One finger", desc: "Swipe up/down to scroll the terminal" },
   { key: "Two fingers", desc: "Pinch to change the font size" },
@@ -44,6 +49,7 @@ export function HelpOverlay({ onClose }: Props) {
       }
     >
       <ShortcutGroup title="Dashboard" rows={shortcuts} keyClassName="text-brand-500 min-w-[32px]" />
+      <ShortcutGroup title="Session list" rows={SESSION_LIST_SHORTCUTS} keyClassName="text-brand-500 min-w-[32px]" />
       <ShortcutGroup title="Terminal" rows={TERMINAL_SHORTCUTS} keyClassName="text-accent-600 min-w-[32px]" />
       <ShortcutGroup title="Mobile gestures" rows={MOBILE_GESTURES} keyClassName="text-accent-600 whitespace-nowrap" />
     </Dialog>

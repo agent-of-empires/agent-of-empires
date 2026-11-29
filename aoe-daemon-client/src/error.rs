@@ -1,8 +1,7 @@
 //! Fixed error discriminators shared by native clients and daemon handlers.
 
-use crate::acp::protocol::TerminalSwitchReason;
-use crate::session::ManagedResumeCause;
 use reqwest::{header::HeaderMap, StatusCode};
+use serde::{Deserialize, Serialize};
 
 pub const ERROR_CODE_HEADER: &str = "aoe-error-code";
 pub const MANAGED_RESUME_CAUSE_HEADER: &str = "aoe-managed-resume-cause";
@@ -37,8 +36,8 @@ pub enum ApiErrorCode {
     CreationNotPending,
     CreateHookFailed,
     CreateOutcomeUnknown,
-    FavoriteSelectionRefused,
-    FavoriteNamespaceBusy,
+    PinSelectionRefused,
+    PinNamespaceBusy,
     OutcomeUnconfirmed,
     /// The project path is not a directory on the Daemon host.
     WorkingDirMissing,
@@ -49,14 +48,28 @@ pub enum ApiErrorCode {
     SmartRenameFailed,
     SmartRenameTimeout,
     GroupNotEmpty,
+    /// A Group created with `sessions` must name at least one Session.
+    GroupSessionsRequired,
     SessionNotRunning,
     /// A person's unsent text is in the terminal agent's input box.
     InputLineBusy,
     SessionArchived,
     SessionTrashed,
+    /// A conditional diff-base write named a generation that is no longer current.
+    DiffBaseSuperseded,
     AccountSwapUnavailable,
     ModelPinned,
     UnknownAgent,
+    ProviderPluginInactive,
+    ProviderCallUndeclared,
+    ProviderRequestTooLarge,
+    ProviderResponseTooLarge,
+    ProviderNoWorker,
+    ProviderWorkerGone,
+    ProviderTimeout,
+    ProviderSuperseded,
+    ProviderMethodNotFound,
+    ProviderRejected,
     TerminalSwitchRefused(TerminalSwitchReason),
 }
 
@@ -90,8 +103,8 @@ impl ApiErrorCode {
             Self::CreationNotPending => "creation_not_pending",
             Self::CreateHookFailed => "create_hook_failed",
             Self::CreateOutcomeUnknown => "create_outcome_unknown",
-            Self::FavoriteSelectionRefused => "favorite_selection_refused",
-            Self::FavoriteNamespaceBusy => "favorite_namespace_busy",
+            Self::PinSelectionRefused => "pin_selection_refused",
+            Self::PinNamespaceBusy => "pin_namespace_busy",
             Self::OutcomeUnconfirmed => "outcome_unconfirmed",
             Self::WorkingDirMissing => "working_dir_missing",
             Self::BranchNotFound => "branch_not_found",
@@ -100,13 +113,25 @@ impl ApiErrorCode {
             Self::SmartRenameFailed => "smart_rename_failed",
             Self::SmartRenameTimeout => "smart_rename_timeout",
             Self::GroupNotEmpty => "group_not_empty",
+            Self::GroupSessionsRequired => "group_sessions_required",
             Self::SessionNotRunning => "session_not_running",
             Self::InputLineBusy => "input_line_busy",
             Self::SessionArchived => "session_archived",
             Self::SessionTrashed => "session_trashed",
+            Self::DiffBaseSuperseded => "diff_base_superseded",
             Self::AccountSwapUnavailable => "account_swap_unavailable",
             Self::ModelPinned => "model_pinned",
             Self::UnknownAgent => "unknown_agent",
+            Self::ProviderPluginInactive => "provider_plugin_inactive",
+            Self::ProviderCallUndeclared => "provider_call_undeclared",
+            Self::ProviderRequestTooLarge => "provider_request_too_large",
+            Self::ProviderResponseTooLarge => "provider_response_too_large",
+            Self::ProviderNoWorker => "provider_no_worker",
+            Self::ProviderWorkerGone => "provider_worker_gone",
+            Self::ProviderTimeout => "provider_timeout",
+            Self::ProviderSuperseded => "provider_superseded",
+            Self::ProviderMethodNotFound => "provider_method_not_found",
+            Self::ProviderRejected => "provider_rejected",
             Self::TerminalSwitchRefused(reason) => reason.as_str(),
         }
     }
@@ -123,7 +148,7 @@ impl ApiErrorCode {
             | Self::LifecycleSuperseded
             | Self::ProfileMismatch
             | Self::RuntimeEpochMismatch
-            | Self::FavoriteNamespaceBusy
+            | Self::PinNamespaceBusy
             | Self::ResumeFailed
             | Self::ManagedResumeRefused(_)
             | Self::SandboxMigrationDeferred
@@ -141,19 +166,30 @@ impl ApiErrorCode {
             | Self::InputLineBusy
             | Self::SessionArchived
             | Self::SessionTrashed
+            | Self::DiffBaseSuperseded
             | Self::AccountSwapUnavailable
             | Self::ModelPinned => StatusCode::CONFLICT,
             Self::PendingTargetGone => StatusCode::NOT_FOUND,
+            Self::ProviderPluginInactive | Self::ProviderCallUndeclared => StatusCode::NOT_FOUND,
+            Self::ProviderRequestTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::ProviderResponseTooLarge
+            | Self::ProviderWorkerGone
+            | Self::ProviderMethodNotFound
+            | Self::ProviderRejected => StatusCode::BAD_GATEWAY,
+            Self::ProviderNoWorker => StatusCode::SERVICE_UNAVAILABLE,
+            Self::ProviderTimeout => StatusCode::GATEWAY_TIMEOUT,
+            Self::ProviderSuperseded => StatusCode::CONFLICT,
             Self::TlsRequired => StatusCode::UPGRADE_REQUIRED,
             Self::CreateHookFailed
             | Self::WorkingDirMissing
             | Self::BranchNotFound
+            | Self::GroupSessionsRequired
             | Self::UnknownAgent => StatusCode::BAD_REQUEST,
             Self::SmartRenameSkipped => StatusCode::CONFLICT,
             Self::SmartRenameFailed | Self::PluginPreviewFailed => StatusCode::BAD_GATEWAY,
             Self::SmartRenameTimeout => StatusCode::GATEWAY_TIMEOUT,
             Self::StartFailed | Self::SandboxMigrationFailed => StatusCode::INTERNAL_SERVER_ERROR,
-            Self::FavoriteSelectionRefused => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::PinSelectionRefused => StatusCode::UNPROCESSABLE_ENTITY,
             Self::OutcomeUnconfirmed => StatusCode::SERVICE_UNAVAILABLE,
             Self::TerminalSwitchRefused(
                 TerminalSwitchReason::HandoffPending | TerminalSwitchReason::ContextUnconfirmed,
@@ -162,7 +198,7 @@ impl ApiErrorCode {
         }
     }
 
-    pub(crate) const fn sandbox_migration_message(self) -> Option<&'static str> {
+    pub const fn sandbox_migration_message(self) -> Option<&'static str> {
         match self {
             Self::SandboxMigrationDeferred => Some(
                 "Sandbox migration is pending. Stop other sandbox users, then retry. For bulk migration, stop the daemon and run `aoe migrate`.",
@@ -206,8 +242,8 @@ impl ApiErrorCode {
             b"tls_required" => Self::TlsRequired,
             b"runtime_epoch_mismatch" => Self::RuntimeEpochMismatch,
             b"create_outcome_unknown" => Self::CreateOutcomeUnknown,
-            b"favorite_selection_refused" => Self::FavoriteSelectionRefused,
-            b"favorite_namespace_busy" => Self::FavoriteNamespaceBusy,
+            b"pin_selection_refused" => Self::PinSelectionRefused,
+            b"pin_namespace_busy" => Self::PinNamespaceBusy,
             b"outcome_unconfirmed" => Self::OutcomeUnconfirmed,
             b"agent_hooks_not_approved" => Self::AgentHooksNotApproved,
             b"resume_failed" => Self::ResumeFailed,
@@ -227,13 +263,25 @@ impl ApiErrorCode {
             b"smart_rename_failed" => Self::SmartRenameFailed,
             b"smart_rename_timeout" => Self::SmartRenameTimeout,
             b"group_not_empty" => Self::GroupNotEmpty,
+            b"group_sessions_required" => Self::GroupSessionsRequired,
             b"session_not_running" => Self::SessionNotRunning,
             b"input_line_busy" => Self::InputLineBusy,
             b"session_archived" => Self::SessionArchived,
             b"session_trashed" => Self::SessionTrashed,
+            b"diff_base_superseded" => Self::DiffBaseSuperseded,
             b"account_swap_unavailable" => Self::AccountSwapUnavailable,
             b"model_pinned" => Self::ModelPinned,
             b"unknown_agent" => Self::UnknownAgent,
+            b"provider_plugin_inactive" => Self::ProviderPluginInactive,
+            b"provider_call_undeclared" => Self::ProviderCallUndeclared,
+            b"provider_request_too_large" => Self::ProviderRequestTooLarge,
+            b"provider_response_too_large" => Self::ProviderResponseTooLarge,
+            b"provider_no_worker" => Self::ProviderNoWorker,
+            b"provider_worker_gone" => Self::ProviderWorkerGone,
+            b"provider_timeout" => Self::ProviderTimeout,
+            b"provider_superseded" => Self::ProviderSuperseded,
+            b"provider_method_not_found" => Self::ProviderMethodNotFound,
+            b"provider_rejected" => Self::ProviderRejected,
             other => Self::TerminalSwitchRefused(
                 TerminalSwitchReason::ALL
                     .into_iter()
@@ -257,6 +305,178 @@ fn managed_resume_cause(headers: &HeaderMap) -> ManagedResumeCause {
             _ => ManagedResumeCause::ExecutionContextUnattested,
         },
         _ => ManagedResumeCause::ExecutionContextUnattested,
+    }
+}
+
+macro_rules! fresh_recovery_footer {
+    () => {
+        concat!(
+            "Or choose fresh (abandons this AoE association):\n",
+            "aoe session set-session-id <session> \"\"\n",
+            "Then start/restart; old history is not deleted or recovered."
+        )
+    };
+}
+
+macro_rules! recovery_message {
+    ($reason:literal) => {
+        concat!(
+            $reason,
+            "\nConversation preserved. Restore original context, then retry:\n",
+            "aoe session set-session-id <session> <native-id>\n",
+            "Use --store with the exact store/transcript where required.\n",
+            fresh_recovery_footer!()
+        )
+    };
+}
+
+macro_rules! transcript_recovery_message {
+    ($agent:literal) => {
+        concat!(
+            "Managed resume refused: ",
+            $agent,
+            " transcript file is not bound.\n",
+            "The native session ID alone is not enough to authorize resume.\n",
+            "This refusal does not delete the saved conversation.\n",
+            "Manual transcript rebinding is not supported for sandboxed sessions.\n",
+            "If store routing changed, restore the original store configuration.\n",
+            "For host sessions, bind the exact existing transcript file:\n",
+            "aoe session set-session-id <session> <native-id> --store /absolute/path/to/transcript.jsonl\n",
+            "For ",
+            $agent,
+            ", --store must name the file, not its directory.\n",
+            fresh_recovery_footer!()
+        )
+    };
+}
+
+/// Finite reasons safe to present without exposing native diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ManagedResumeCause {
+    #[error("wrapper execution contract is missing")]
+    WrapperContractRequired,
+    #[error("managed command or arguments cannot be attested")]
+    UnsupportedManagedArguments,
+    #[error("OpenCode session schema cannot be attested")]
+    OpenCodeSchemaUnattested,
+    #[error("Pi exact transcript binding is missing")]
+    PiTranscriptBindingRequired,
+    #[error("OMP exact transcript binding is missing")]
+    OmpTranscriptBindingRequired,
+    #[error("Codex conversation cannot be verified in this context")]
+    CodexConversationUnverified,
+    #[error("native execution context cannot be attested")]
+    ExecutionContextUnattested,
+}
+
+impl ManagedResumeCause {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WrapperContractRequired => "wrapper_contract_required",
+            Self::UnsupportedManagedArguments => "unsupported_managed_arguments",
+            Self::OpenCodeSchemaUnattested => "opencode_schema_unattested",
+            Self::PiTranscriptBindingRequired => "pi_transcript_binding_required",
+            Self::OmpTranscriptBindingRequired => "omp_transcript_binding_required",
+            Self::CodexConversationUnverified => "codex_conversation_unverified",
+            Self::ExecutionContextUnattested => "execution_context_unattested",
+        }
+    }
+
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::WrapperContractRequired => recovery_message!(
+                "Managed resume refused: wrapper contract missing.\n\
+                 Restore truthful session.agent_execution_as and\n\
+                 session.agent_config_dir in trusted global/profile config.\n\
+                 Both must match the original agent and store."
+            ),
+            Self::UnsupportedManagedArguments => recovery_message!(
+                "Managed resume refused: unsupported command or arguments.\n\
+                 Remove native selectors and unsupported context overrides."
+            ),
+            Self::OpenCodeSchemaUnattested => recovery_message!(
+                "Managed resume refused: OpenCode schema cannot be attested.\n\
+                 Restore a verified release/build and its original database."
+            ),
+            Self::PiTranscriptBindingRequired => transcript_recovery_message!("Pi"),
+            Self::OmpTranscriptBindingRequired => transcript_recovery_message!("OMP"),
+            Self::CodexConversationUnverified => concat!(
+                "Managed resume refused: cannot verify this Codex conversation here.\n",
+                "It needs a rollout recording this ID and project, in a sandbox's private store\n",
+                "or on a host session with no session.agent_config_dir, Codex profile, or\n",
+                "alternate store routing. A store over AoE's scan limit cannot be verified.\n",
+                "Conversation preserved. Restore that context, then retry.\n",
+                "Or copy agent_session_id from aoe session show <session> --json and\n",
+                "continue inside Codex (AoE drops this association):\n",
+                "aoe session set-session-id <session> \"\"\n",
+                "Restart, then run /resume <native-id> once Codex is idle."
+            ),
+            Self::ExecutionContextUnattested => recovery_message!(
+                "Managed resume refused: execution context cannot be attested.\n\
+                 Restore the original agent configuration and store."
+            ),
+        }
+    }
+}
+
+/// Why a switch to Terminal view starts fresh, can't happen yet, or continues a
+/// conversation other than the one in Structured view. Also the `AoE-Error-Code`
+/// of a refused switch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalSwitchReason {
+    AgentNotResumable,
+    NoConversationYet,
+    /// With `continues`: Structured view has no conversation yet, so the switch
+    /// resumes the Session's earlier one, from before Structured view.
+    EarlierConversation,
+    ConversationNotBound,
+    Sandboxed,
+    HandoffPending,
+    NoTerminalTool,
+    ContextUnconfirmed,
+    /// Refusal only: the Session changed during the switch.
+    SessionChanged,
+    /// Check only: the Session isn't in Structured view.
+    NotStructured,
+    /// With `command_decides`: the launch command carries a native session selector.
+    CommandSelectsConversation,
+    /// With `blocked`: the command's native session selector and AoE's own conversation
+    /// would both reach the launch, which refuses them together.
+    CommandSelectorConflict,
+}
+
+impl TerminalSwitchReason {
+    pub const ALL: [Self; 12] = [
+        Self::AgentNotResumable,
+        Self::NoConversationYet,
+        Self::EarlierConversation,
+        Self::ConversationNotBound,
+        Self::Sandboxed,
+        Self::HandoffPending,
+        Self::NoTerminalTool,
+        Self::ContextUnconfirmed,
+        Self::SessionChanged,
+        Self::NotStructured,
+        Self::CommandSelectsConversation,
+        Self::CommandSelectorConflict,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AgentNotResumable => "agent_not_resumable",
+            Self::NoConversationYet => "no_conversation_yet",
+            Self::EarlierConversation => "earlier_conversation",
+            Self::ConversationNotBound => "conversation_not_bound",
+            Self::Sandboxed => "sandboxed",
+            Self::HandoffPending => "handoff_pending",
+            Self::NoTerminalTool => "no_terminal_tool",
+            Self::ContextUnconfirmed => "context_unconfirmed",
+            Self::SessionChanged => "session_changed",
+            Self::NotStructured => "not_structured",
+            Self::CommandSelectsConversation => "command_selects_conversation",
+            Self::CommandSelectorConflict => "command_selector_conflict",
+        }
     }
 }
 
@@ -350,6 +570,12 @@ mod tests {
                 "session_trashed",
                 false,
                 Some(ApiErrorCode::SessionTrashed),
+            ),
+            (
+                StatusCode::CONFLICT,
+                "diff_base_superseded",
+                false,
+                Some(ApiErrorCode::DiffBaseSuperseded),
             ),
             (StatusCode::FORBIDDEN, "session_archived", false, None),
             (

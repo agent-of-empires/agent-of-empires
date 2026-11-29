@@ -1911,8 +1911,9 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
     /// A Terminal row whose command picks its own conversation beside AoE's can never start again,
     /// so a gone or ended pane says what happened to it and how to fix the command (#5829).
     #[test]
-    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
     fn an_ended_pane_whose_restart_is_refused_names_the_remedy() {
+        let (_base, _path, _tmp) = crate::hooks::test_support::BaseGuard::ready();
         let refused = |inst: &Instance, ended: &str| {
             format!(
                 "{ended} Terminal view can't start this Session again: {}",

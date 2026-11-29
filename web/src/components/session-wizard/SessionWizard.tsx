@@ -111,6 +111,8 @@ export interface WizardPrefill {
     title: string;
     url: string;
     kindLabel?: string;
+    /** Untrusted provider text; sent as `issue_text` only when the Issue text toggle is on. */
+    text?: string;
     /** The Start that just failed, so the dialog says why. */
     failure?: { reason: string; hint?: string };
   };
@@ -249,6 +251,8 @@ export interface WizardRestore {
   /** The create's last progress snapshot, for a failed hook's output tail. */
   progress?: CreateProgress | null;
   suggestion?: WizardPrefill["suggestion"];
+  /** The source text the Issue text switch offers; the reopened wizard has no prefill to read it from. */
+  issueText?: string;
 }
 
 interface Props {
@@ -312,6 +316,7 @@ export function SessionWizard({
 }: Props) {
   // The form is seeded once, so a later prefill (a slow Start with changes) must not swap its provenance.
   const [prefill] = useState(openedWith);
+  const issueText = prefill?.source?.text ?? restore?.issueText;
   const [state, dispatch] = useReducer(reducer, {
     data: restore?.data ?? initialWizardData(prefill, nameOnly),
     isSubmitting: false,
@@ -823,6 +828,7 @@ export function SessionWizard({
             failure,
             progress: lastProgressRef.current,
             suggestion: body.suggestion,
+            issueText,
           };
           const { title } = failureView(failure, { sandboxEnabled: restored.data.sandboxEnabled, runtimeDown: false });
           const reference = failure.reference ? ` Reference ${failure.reference.slice(0, 8)}… · in debug.log` : "";
@@ -886,7 +892,11 @@ export function SessionWizard({
           agents.find((a) => a.name === d.tool),
           d,
         ),
-        { skipOnCreate, pullLatest: pullLatestChecked(pullOfferRef.current, d.pullLatestImage) },
+        {
+          skipOnCreate,
+          pullLatest: pullLatestChecked(pullOfferRef.current, d.pullLatestImage),
+          issueText,
+        },
       ),
       suggestion: prefill?.suggestion ?? restore?.suggestion,
       idempotency_key: newIdempotencyKey(),
@@ -1325,6 +1335,19 @@ export function SessionWizard({
             </p>
           )}
         </FieldRow>
+        {issueText && (
+          <div data-testid="wizard-issue-text-row" className="[&>div]:border-b-0">
+            <SwitchRow
+              label="Issue text"
+              switchLabel="Add the issue text to the prompt"
+              checked={d.includeIssueText}
+              onChange={(v) => handleChange("includeIssueText", v)}
+            />
+            <p className="px-4 pb-2 md:px-3 text-[13px] md:text-xs text-text-dim">
+              Add the GitHub issue to the prompt. Not checked by AoE.
+            </p>
+          </div>
+        )}
       </RowGroup>
       {pullOffer && (
         <div ref={pullLatestRef} className="mt-3 flex flex-col gap-1" data-testid="wizard-pull-latest">

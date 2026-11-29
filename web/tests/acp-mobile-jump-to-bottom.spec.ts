@@ -7,6 +7,7 @@ import {
   stopped,
   waitForComposerConnected,
 } from "./helpers/acpMock";
+import { waitForInitialPin } from "./helpers/pin";
 
 // Only a real wheel or touch gesture drops stick-to-bottom, so dispatch one before scrolling.
 async function userScroll(viewport: Locator, top: number) {
@@ -14,12 +15,6 @@ async function userScroll(viewport: Locator, top: number) {
     el.dispatchEvent(new WheelEvent("wheel", { deltaY: to < el.scrollTop ? -300 : 300, bubbles: true }));
     el.scrollTop = to;
   }, top);
-}
-
-async function waitForInitialPin(viewport: Locator) {
-  await expect
-    .poll(() => viewport.evaluate((el) => el.scrollTop > 0 && el.scrollHeight - el.clientHeight - el.scrollTop <= 1))
-    .toBe(true);
 }
 
 // On a coarse pointer a jump-to-latest button appears while scrolled up.
@@ -41,7 +36,7 @@ test.describe("mobile jump-to-bottom", () => {
     await expect(button).toBeHidden();
 
     const readingTop = 240;
-    await waitForInitialPin(viewport);
+    await waitForInitialPin(viewport, "transcript line 119");
     await userScroll(viewport, readingTop);
     await expect(button).toBeVisible();
     await expect.poll(() => viewport.evaluate((el) => el.scrollTop)).toBe(readingTop);
@@ -73,7 +68,7 @@ test.describe("mobile jump-to-bottom", () => {
     const viewport = page.getByTestId("acp-viewport");
     const button = page.getByTestId("acp-jump-to-bottom");
     const distanceToBottom = () => viewport.evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop);
-    await waitForInitialPin(viewport);
+    await waitForInitialPin(viewport, "History 119.");
     await userScroll(viewport, 0);
     await expect(button).toBeVisible();
     await observeFor(page, 300, async () => {

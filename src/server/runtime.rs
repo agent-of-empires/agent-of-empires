@@ -286,11 +286,12 @@ impl NativeRuntime {
             .load(std::sync::atomic::Ordering::SeqCst);
         let health = state.canonical_health.read().await.clone();
         let project_started = std::time::Instant::now();
-        let sessions = super::api::sessions::project_sessions(state).await;
+        let mut sessions = super::api::sessions::project_sessions(state).await;
         let project_ms = project_started.elapsed().as_secs_f64() * 1000.0;
         let metadata = state.canonical_metadata.read().await;
         let workspace_ordering =
             super::api::sessions::compute_merged_ordering(&sessions, &metadata.workspace_ordering);
+        super::api::sessions::rank_by_workspace(&mut sessions, &workspace_ordering);
         let contents = RuntimeContents {
             capabilities: self.capabilities(state, &health),
             health,
@@ -298,7 +299,17 @@ impl NativeRuntime {
             sessions,
             profiles: metadata.profiles.clone(),
             workspace_ordering,
+            placed_workspaces: metadata.workspace_ordering.clone(),
+            repository_order: metadata.repository_order.clone(),
             global_projects: metadata.global_projects.clone(),
+            sidebar_view: crate::session::config::SidebarView {
+                web_plugin_sort: state
+                    .web_plugin_sort
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone(),
+                ..metadata.sidebar_view.clone()
+            },
         };
         if contents.health == RuntimeHealth::Healthy {
             self.owner_diagnostics.send_if_modified(|current| {
@@ -505,9 +516,11 @@ pub(super) async fn mutation_scope(
         .await
     {
         Ok(response) => response,
-        Err(RuntimeWorkError::ShuttingDown) => {
-            axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response()
-        }
+        Err(RuntimeWorkError::ShuttingDown) => (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "runtime_shutting_down",
+        )
+            .into_response(),
         Err(RuntimeWorkError::Interrupted) => {
             axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
@@ -1212,7 +1225,8 @@ mod tests {
                 crate::server::api::update_session_pin(
                     State(state),
                     axum::extract::Path(id),
-                    Ok(Json(crate::daemon::UpdatePinBody { pinned })),
+                    axum::http::HeaderMap::new(),
+                    Ok(Json(crate::daemon::UpdatePinBody::Unscoped { pinned })),
                 )
                 .await
                 .into_response()
@@ -1424,7 +1438,7 @@ mod tests {
         let router = crate::server::test_support::build_router_for_test(state.clone());
         let server =
             crate::server::test_support::serve_owner_router_for_test(&socket, router.clone()).await;
-        let endpoint = crate::daemon::DaemonEndpoint::local_unix(socket.clone(), None);
+        let endpoint = crate::daemon::local_unix_endpoint(socket.clone(), None);
         let mut connection = RuntimeConnection::connect(&endpoint, Some("test")).await?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
@@ -1609,7 +1623,7 @@ mod tests {
         let router = crate::server::test_support::build_router_for_test(state.clone());
         let server =
             crate::server::test_support::serve_owner_router_for_test(&socket, router).await;
-        let endpoint = crate::daemon::DaemonEndpoint::local_unix(socket, None);
+        let endpoint = crate::daemon::local_unix_endpoint(socket, None);
         let mut connection = RuntimeConnection::connect(&endpoint, Some("test"))
             .await
             .unwrap();

@@ -80,14 +80,14 @@ pub enum SessionCommands {
     /// Wake a snoozed session immediately
     Unsnooze(SessionIdArgs),
 
-    /// Mark a session as a favorite. With `session.favorites_first` on (the
-    /// default), favorited rows pin to the top of their sibling scope under the
-    /// Name and Newest first sorts and show a `✦` in the session list gutter;
-    /// Custom keeps the order you arranged. A snoozed favorite keeps its place.
-    Favorite(SessionIdArgs),
+    /// Pin a session to the top of its header in the session list and the web
+    /// dashboard, under every sort, with the sessions sharing its worktree. Pinning
+    /// cancels archive, ignore and snooze; archiving, ignoring or snoozing it clears
+    /// the pin.
+    Pin(SessionIdArgs),
 
-    /// Clear the favorite flag on a session.
-    Unfavorite(SessionIdArgs),
+    /// Unpin a session
+    Unpin(SessionIdArgs),
 
     /// Archive a session: move it to the Archived section and tear down its
     /// tmux sessions. Worktree, branch, container preserved. `--no-kill`
@@ -385,6 +385,10 @@ pub struct SetBaseArgs {
     /// single-repo session.
     #[arg(long)]
     pub repo: Option<String>,
+    /// Refuse the write unless the target's diff base generation equals this
+    /// (shown by `aoe session show --json`). Without it the write is unconditional.
+    #[arg(long)]
+    pub expected_generation: Option<u64>,
 }
 
 #[tracing::instrument(target = "cli.session", skip_all, fields(profile = %profile))]
@@ -406,8 +410,8 @@ pub async fn run(profile: &str, command: SessionCommands) -> Result<()> {
         SessionCommands::SetBase(args) => set_base(profile, args).await,
         SessionCommands::Snooze(args) => snooze_session(profile, args).await,
         SessionCommands::Unsnooze(args) => unsnooze_session(profile, args).await,
-        SessionCommands::Favorite(args) => set_favorite(profile, args, true).await,
-        SessionCommands::Unfavorite(args) => set_favorite(profile, args, false).await,
+        SessionCommands::Pin(args) => set_pin(profile, args, true).await,
+        SessionCommands::Unpin(args) => set_pin(profile, args, false).await,
         SessionCommands::Archive(args) => archive_session(profile, args).await,
         SessionCommands::Unarchive(args) => {
             mark_session(profile, args, "Unarchived", Instance::unarchive).await
@@ -421,12 +425,12 @@ pub async fn run(profile: &str, command: SessionCommands) -> Result<()> {
     }
 }
 
-async fn set_favorite(profile: &str, args: SessionIdArgs, favorited: bool) -> Result<()> {
+async fn set_pin(profile: &str, args: SessionIdArgs, pinned: bool) -> Result<()> {
     use crate::acp::client::{
         daemon_manager::require_local_read_daemon, discovery::discover_env, HttpClient,
     };
     use crate::daemon::{
-        DaemonClientError, RuntimeHealth, UpdateFavoriteBody, RUNTIME_PROTOCOL_VERSION,
+        DaemonClientError, RuntimeHealth, UpdatePinBody, RUNTIME_PROTOCOL_VERSION,
     };
 
     anyhow::ensure!(
@@ -449,19 +453,16 @@ async fn set_favorite(profile: &str, args: SessionIdArgs, favorited: bool) -> Re
         "Daemon runtime is not ready"
     );
     let selector = args.identifier;
-    let body = UpdateFavoriteBody::Scoped {
+    let body = UpdatePinBody::Scoped {
         profile: profile.into(),
         selector,
-        select_favorited: favorited,
+        select_pinned: pinned,
     };
-    let result = client.set_favorite_by_selector(&body, &baseline).await;
+    let result = client.set_pin_by_selector(&body, &baseline).await;
     let outcome = match (result, body) {
         (Ok(outcome), _) => outcome,
-        (
-            Err(DaemonClientError::FavoriteSelection(error)),
-            UpdateFavoriteBody::Scoped { selector, .. },
-        ) => {
-            return Err(error.for_cli(&selector));
+        (Err(DaemonClientError::PinSelection(error)), UpdatePinBody::Scoped { selector, .. }) => {
+            return Err(super::session_lookup_error_for_cli(error, &selector));
         }
         (
             Err(
@@ -479,16 +480,12 @@ async fn set_favorite(profile: &str, args: SessionIdArgs, favorited: bool) -> Re
             _,
         ) => {
             return Err(anyhow::Error::new(error).context(
-                "Favorite outcome may be unknown; check the session before running the command again",
+                "Pin outcome may be unknown; check the session before running the command again",
             ));
         }
         (Err(error), _) => bail!("{}", super::terminal_text(&error.to_string())),
     };
-    let verb = if favorited {
-        "Favorited"
-    } else {
-        "Unfavorited"
-    };
+    let verb = if pinned { "Pinned" } else { "Unpinned" };
     println!("{verb}: {}", super::terminal_text(&outcome.title));
     Ok(())
 }
@@ -618,7 +615,7 @@ async fn restore_session(profile: &str, args: SessionIdArgs) -> Result<()> {
         crate::session::claim::RestoreClaimDecision::Busy(holder) => anyhow::bail!(
             "Session {} is {}, so it was not restored",
             inst.title,
-            holder.busy_reason()
+            crate::session::lifecycle_busy_reason(holder)
         ),
         crate::session::claim::RestoreClaimDecision::Claimed(generation) => generation,
     };
@@ -2948,27 +2945,15 @@ async fn set_base(profile: &str, args: SetBaseArgs) -> Result<()> {
     };
 
     let repo_name = target.repo_name.clone();
+    let expected_generation = args.expected_generation;
     storage.update(|instances, _groups| {
-        let stored = instances
-            .iter_mut()
-            .find(|i| i.id == id)
-            .ok_or_else(|| anyhow::anyhow!("Session not found: {}", args.identifier))?;
-        match repo_name.as_deref() {
-            Some(name) => {
-                let repo = stored
-                    .workspace_info
-                    .as_mut()
-                    .and_then(|ws| ws.repos.iter_mut().find(|r| r.name == name))
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "Repo '{}' is no longer part of this session; nothing was changed",
-                            name
-                        )
-                    })?;
-                repo.base_branch_override = new_value.clone();
-            }
-            None => stored.base_branch_override = new_value.clone(),
-        }
+        crate::session::diff_base::apply_diff_base_update(
+            instances,
+            &id,
+            repo_name.as_deref(),
+            new_value.clone(),
+            expected_generation,
+        )?;
         Ok(())
     })?;
 
@@ -3138,6 +3123,21 @@ mod restart_args_tests {
         );
         assert!(set_base(&["aoe", "set-base", "claude-3", "main", "--clear"]).is_err());
     }
+
+    #[test]
+    fn set_base_expected_generation_is_optional_and_numeric() {
+        let parse = |extra: &[&str]| {
+            let mut argv = vec!["aoe", "set-base", "claude-3", "main"];
+            argv.extend_from_slice(extra);
+            Cli::try_parse_from(argv).map(|cli| match cli.cmd {
+                SessionCommands::SetBase(args) => args.expected_generation,
+                _ => panic!("wrong subcommand"),
+            })
+        };
+        assert_eq!(parse(&[]).unwrap(), None);
+        assert_eq!(parse(&["--expected-generation", "7"]).unwrap(), Some(7));
+        assert!(parse(&["--expected-generation", "x"]).is_err());
+    }
 }
 
 #[cfg(test)]
@@ -3162,6 +3162,7 @@ mod set_base_target_tests {
                     branch_preexisting: false,
                     base_branch: None,
                     base_branch_override: None,
+                    diff_base_generation: 0,
                 })
                 .collect(),
             created_at: crate::time::Timestamp::now(),
@@ -3190,6 +3191,38 @@ mod set_base_target_tests {
             err.contains("--repo") && err.contains("api, web"),
             "should demand a repo and list them, got: {err}"
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn stale_expected_generation_is_refused_with_both_generations() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let storage = crate::session::Storage::new_unwatched("default").unwrap();
+        let inst = Instance::new("t", "/p");
+        let id = inst.id.clone();
+        storage
+            .update(|rows, _| {
+                rows.push(inst);
+                Ok(())
+            })
+            .unwrap();
+        let write = |value: &str, expected| {
+            storage.update(|rows, _| {
+                crate::session::diff_base::apply_diff_base_update(
+                    rows,
+                    &id,
+                    None,
+                    Some(value.into()),
+                    expected,
+                )?;
+                Ok(())
+            })
+        };
+        write("main", Some(0)).unwrap();
+        let err = write("dev", Some(0)).unwrap_err().to_string();
+        assert_eq!(err, "diff base changed since generation 0, current is 1");
+        let rows = storage.load().unwrap();
+        assert_eq!(rows[0].base_branch_override.as_deref(), Some("main"));
     }
 
     #[test]

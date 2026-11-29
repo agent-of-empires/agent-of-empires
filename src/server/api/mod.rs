@@ -9,6 +9,7 @@ mod client_log;
 mod file_provenance;
 mod git;
 mod groups;
+pub(crate) use groups::place_at_entering_edge;
 mod log_level;
 mod logs;
 mod mcp;
@@ -56,10 +57,11 @@ pub use mcp::{
 pub use plugin_settings::resolve_options;
 pub use plugins::{
     apply_plugin_update, dismiss_plugin_update, invoke_plugin_action, invoke_plugin_command,
-    list_plugins, mint_plugin_page_ticket, plugin_commands, plugin_details, plugin_discover,
-    plugin_job_status, plugin_sessions, plugin_ui_state, plugin_update_preview, plugin_updates,
-    preview_plugin_install, restart_plugin_worker, serve_plugin_icon, serve_plugin_page,
-    set_plugin_enabled, start_plugin_install, start_plugin_uninstall,
+    invoke_plugin_provider_call, list_plugins, mint_plugin_page_ticket, plugin_commands,
+    plugin_details, plugin_discover, plugin_job_status, plugin_pane, plugin_sessions,
+    plugin_ui_state, plugin_update_preview, plugin_updates, preview_plugin_install,
+    restart_plugin_worker, serve_plugin_icon, serve_plugin_page, set_plugin_enabled,
+    start_plugin_install, start_plugin_uninstall,
 };
 pub use projects::{create_project, delete_project, list_projects, update_project};
 #[cfg(test)]
@@ -85,10 +87,9 @@ pub use sessions::{
     serve_session_artifact, session_account_targets, session_diff_file, session_diff_file_raw,
     session_diff_files, session_file, session_file_raw, set_worktree_name, start_session,
     stop_auxiliary, stop_session, summarize_session, touch_session_access, trash_session,
-    update_session_archive, update_session_diff_base, update_session_favorite,
-    update_session_group, update_session_ignored, update_session_notifications, update_session_pin,
-    update_session_snooze, update_session_unread, update_workspace_ordering, OutputQuery,
-    SendMessageRequest,
+    update_session_archive, update_session_diff_base, update_session_group, update_session_ignored,
+    update_session_notifications, update_session_pin, update_session_snooze, update_session_unread,
+    update_sidebar_view, update_workspace_ordering, OutputQuery, SendMessageRequest,
 };
 pub(crate) use sessions::{
     lifecycle_rejection, persist_session_update, purge_expired_trash, reconcile_trashed_worktrees,
@@ -602,7 +603,6 @@ mod tests {
                 "touch_session_access",
                 "trash_session",
                 "update_session_archive",
-                "update_session_favorite",
                 "update_session_ignored",
                 "update_session_pin",
                 "update_session_snooze",
@@ -618,7 +618,7 @@ mod tests {
         (
             "sessions/list.rs",
             include_str!("sessions/list.rs"),
-            &["update_workspace_ordering"],
+            &["update_sidebar_view", "update_workspace_ordering"],
         ),
         ("git.rs", include_str!("git.rs"), &["clone_repo"]),
         (
@@ -742,6 +742,7 @@ mod tests {
                 "dismiss_plugin_update",
                 "invoke_plugin_action",
                 "invoke_plugin_command",
+                "invoke_plugin_provider_call",
                 "preview_plugin_install",
                 "restart_plugin_worker",
                 "set_plugin_enabled",
@@ -1934,7 +1935,7 @@ mod tests {
         for (method, path) in [
             (Method::POST, "/api/sessions/creation-trust"),
             (Method::POST, "/api/sessions/missing/creation/cancel"),
-            (Method::PATCH, "/api/sessions/missing/favorite"),
+            (Method::PATCH, "/api/sessions/missing/ignored"),
             (Method::PATCH, "/api/sessions/missing/access"),
             (Method::POST, "/api/sessions/missing/purge/abandon"),
             (Method::POST, "/api/sessions/missing/restart"),

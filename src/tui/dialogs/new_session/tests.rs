@@ -2610,6 +2610,57 @@ fn an_unresolved_project_waits_for_a_path_before_submitting() {
     assert_eq!(data.initial_prompt.as_deref(), Some("Review PR 4562"));
 }
 
+#[test]
+fn issue_text_row_shows_only_with_source_text_and_is_off_by_default() {
+    let mut blank = single_tool_dialog();
+    let mut no_text = single_tool_dialog();
+    let mut origin = github_origin();
+    origin.source_text = None;
+    no_text.set_suggestion("Review".to_string(), origin);
+    let mut with_text = single_tool_dialog();
+    with_text.set_suggestion("Review".to_string(), github_origin());
+    for (name, dialog, shown) in [
+        ("blank", &mut blank, false),
+        ("no source text", &mut no_text, false),
+        ("source text", &mut with_text, true),
+    ] {
+        let screen = screen_of(dialog, 100, 40);
+        assert_eq!(screen.contains("Issue text:"), shown, "{name}");
+        assert_eq!(
+            dialog.field_indices().issue_text != FieldIndices::ABSENT,
+            shown
+        );
+    }
+    assert!(screen_of(&mut with_text, 100, 40)
+        .contains("Add the GitHub issue to the prompt. Not checked by AoE."));
+
+    let data = submitted(with_text.handle_key(key(KeyCode::Enter)));
+    assert_eq!(data.issue_text, None, "off by default");
+    assert_eq!(data.initial_prompt.as_deref(), Some("Review"));
+
+    with_text.focused_field = with_text.field_indices().issue_text;
+    with_text.handle_key(key(KeyCode::Char(' ')));
+    let data = submitted(with_text.handle_key(key(KeyCode::Enter)));
+    assert_eq!(
+        data.issue_text.as_deref(),
+        Some("PR body: please review the \u{1b}[1mRFC\u{1b}[0m")
+    );
+    assert_eq!(
+        data.initial_prompt.as_deref(),
+        Some("Review"),
+        "prompt stays editable text only"
+    );
+}
+
+#[test]
+fn paste_on_a_non_text_row_leaves_the_title_alone() {
+    let mut dialog = single_tool_dialog();
+    dialog.set_suggestion("Review".to_string(), github_origin());
+    dialog.focused_field = dialog.field_indices().issue_text;
+    dialog.handle_paste("x");
+    assert_eq!(dialog.title.value(), "");
+}
+
 /// A suggestion with every row (From, Profile, Sandbox, the prompt line) fits
 /// 24 rows, with room for a three-line error: the layout drops spacer rows.
 #[test]
