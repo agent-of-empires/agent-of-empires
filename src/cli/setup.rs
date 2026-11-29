@@ -74,7 +74,7 @@ pub async fn run(args: SetupArgs) -> Result<()> {
             || config.acp.allow_agent_install
             || (!args.quick
                 && adapter_missing
-                && install_would_apply(&detection, &config.acp)
+                && install_would_apply(&detection, &config.acp, args.agent.as_deref())
                 && prompt_install(quickstart::BUNDLED_AGENT)));
 
     let mut plan = quickstart::plan(&detection, &config.acp, install_allowed);
@@ -255,10 +255,20 @@ fn bundled_target(requested: Option<&str>) -> bool {
     requested.is_none_or(|agent| agent == quickstart::BUNDLED_AGENT)
 }
 
-/// Whether installing would change the plan. A default the user already chose
-/// wins over the bundled agent, so an answer to the prompt would be discarded.
-fn install_would_apply(detection: &Detection, config: &crate::session::config::AcpConfig) -> bool {
-    quickstart::plan(detection, config, true).bundled
+/// Whether installing would change the plan. An explicit agent decides on its
+/// own, because it replaces the plan's choice: `--agent aoe-agent` targets the
+/// bundled adapter whatever the saved default says. Without one, a default the
+/// user already chose wins over the bundled agent, so an answer to the prompt
+/// would be discarded.
+fn install_would_apply(
+    detection: &Detection,
+    config: &crate::session::config::AcpConfig,
+    requested: Option<&str>,
+) -> bool {
+    match requested {
+        Some(agent) => agent == quickstart::BUNDLED_AGENT,
+        None => quickstart::plan(detection, config, true).bundled,
+    }
 }
 
 /// Ask before an install. A non-tty caller (CI, a piped run) never installs
@@ -349,10 +359,24 @@ mod tests {
             default_agent: "claude".to_string(),
             ..Default::default()
         };
-        assert!(!install_would_apply(&detection, &native));
+        // A saved native default: implicit setup keeps it, an explicit native
+        // agent keeps it too, and only an explicit bundled agent replaces it.
+        assert!(!install_would_apply(&detection, &native, None));
+        assert!(!install_would_apply(&detection, &native, Some("claude")));
         assert!(install_would_apply(
             &detection,
-            &crate::session::config::AcpConfig::default()
+            &native,
+            Some(quickstart::BUNDLED_AGENT)
+        ));
+        assert!(install_would_apply(
+            &detection,
+            &crate::session::config::AcpConfig::default(),
+            None
+        ));
+        assert!(!install_would_apply(
+            &detection,
+            &crate::session::config::AcpConfig::default(),
+            Some("claude")
         ));
         assert_eq!(
             undo_instruction("acp.structured_view", &Undo::Value("auto".into())),
