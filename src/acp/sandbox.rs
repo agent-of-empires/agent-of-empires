@@ -500,6 +500,7 @@ case "$1" in
                 *sandbox-store-generation*) cat "$resource/generation" ;;
                 *agent-tool*) cat "$resource/agent" ;;
                 *mount-fingerprint*) cat "$resource/fingerprint" ;;
+                *workspace-root*) echo ;;
                 *) echo 'unsupported inspect format' >&2; exit 64 ;;
             esac
         fi
