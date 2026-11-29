@@ -366,6 +366,22 @@ impl Lease {
         }
     }
 
+    /// A claim whose write failed hands the Stopped back to the debt's retry.
+    pub(crate) fn reopen_published_claim(&self) {
+        let mut slot = self
+            .construction
+            .stop_completion
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(debt) = slot
+            .as_mut()
+            .filter(|debt| debt.terminal == StopTerminal::Published)
+        {
+            debt.terminal = StopTerminal::Publish;
+            debt.done = false;
+        }
+    }
+
     pub(crate) fn carried_prompts(&self) -> Option<crate::acp::acp_client::CarriedPrompts> {
         self.construction
             .carried_prompts

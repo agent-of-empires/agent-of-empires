@@ -106,6 +106,12 @@ enum Receipt {
 }
 
 impl Persisted {
+    /// A publication whose outcome arrives later on `wait`, for test sinks.
+    #[cfg(test)]
+    pub(crate) fn pending(wait: std::sync::mpsc::Receiver<bool>) -> Self {
+        Self(Receipt::Pending(wait))
+    }
+
     pub fn wait(self) -> bool {
         match self.0 {
             Receipt::Ready(stored) => stored,
