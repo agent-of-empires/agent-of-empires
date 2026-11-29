@@ -72,6 +72,17 @@ describe("useDiffFiles", () => {
     expect(mockReportSeen).not.toHaveBeenCalled();
   });
 
+  it("reports diff_panel as soon as the panel opens, without waiting for a poll", async () => {
+    mockGetFiles.mockResolvedValue(resp());
+    const { rerender } = renderHook(({ on }) => useDiffFiles("s1", on), { initialProps: { on: false } });
+    await waitFor(() => expect(mockGetFiles).toHaveBeenCalledTimes(1));
+    expect(mockReportSeen).not.toHaveBeenCalled();
+
+    rerender({ on: true });
+    await waitFor(() => expect(mockReportSeen.mock.calls).toEqual([["diff_panel"]]));
+    expect(mockGetFiles).toHaveBeenCalledTimes(2);
+  });
+
   it("keeps revision 0 on a null response, but counts an empty list", async () => {
     mockGetFiles.mockResolvedValue(null);
     const { result } = renderHook(() => useDiffFiles("s1", true));

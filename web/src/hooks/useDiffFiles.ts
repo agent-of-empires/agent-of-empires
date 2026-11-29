@@ -96,6 +96,16 @@ export function useDiffFiles(
     return () => clearTimeout(timer);
   }, [sessionId, fetchFiles]);
 
+  // Opening the panel fetches at once, so diff_panel reports now rather than on the next poll tick.
+  const wasEnabledRef = useRef(enabled);
+  useEffect(() => {
+    const opened = enabled && !wasEnabledRef.current;
+    wasEnabledRef.current = enabled;
+    // Reacts to the panel opening, which no handler in this hook observes.
+    // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
+    if (opened && sessionId) void fetchFiles();
+  }, [enabled, sessionId, fetchFiles]);
+
   useEffect(() => {
     if (!enabled || !sessionId) return;
     const id = setInterval(() => void fetchFiles(), POLL_INTERVAL);
