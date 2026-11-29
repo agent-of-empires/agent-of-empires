@@ -135,7 +135,7 @@ describe("the Repository grouping", () => {
   it("lists a Group named after its repository under the repo header, and nests other Groups", () => {
     const workspaces = [
       ws("loose"),
-      ws("same", { group_path: "repo-a", status: "Waiting" }),
+      ws("same", { group_path: "aoe", status: "Waiting" }),
       ws("other", { group_path: "team" }),
     ];
     const nestedGroups = buildNestedSidebarGroups(
@@ -143,7 +143,7 @@ describe("the Repository grouping", () => {
         {
           id: "/repo-a",
           repoPath: "/repo-a",
-          displayName: "repo-a",
+          displayName: "aoe",
           remoteOwner: null,
           remoteOwnerKey: null,
           workspaces,
@@ -165,11 +165,17 @@ describe("the Repository grouping", () => {
     const subgroup = screen.getByTestId("sidebar-nested-subgroup");
     expect(within(subgroup).queryByText(/same/)).toBeNull();
 
-    // The repository's name still matches the flattened rows; Needs you keeps them under the repo header.
+    // Needs you keeps the flattened rows under the repo header.
     toggleFilter();
-    fireEvent.click(screen.getByTestId("sidebar-filter-needs-you"));
+    const needsYou = screen.getByTestId("sidebar-filter-needs-you");
+    fireEvent.click(needsYou);
     expect(titles().map((t) => t.match(/loose|same|other/)?.[0])).toEqual(["same"]);
     expect(headers()).toEqual(["/repo-a"]);
+
+    // Only the repository's label holds "aoe", and it still matches the flattened rows.
+    fireEvent.click(needsYou);
+    fireEvent.change(screen.getByTestId("sidebar-filter-input"), { target: { value: "aoe" } });
+    expect(titles().map((t) => t.match(/loose|same|other/)?.[0])).toEqual(["loose", "same", "other"]);
   });
 });
 
