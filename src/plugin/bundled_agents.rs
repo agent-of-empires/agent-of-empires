@@ -101,7 +101,8 @@ mod tests {
     use super::*;
 
     /// The fallback is the only Claude definition: it must keep the launch,
-    /// resume, hook and trust contract the built-in entry used to carry.
+    /// resume and hook contract the built-in entry used to carry, and declare the
+    /// trust table a takeover plugin mirrors (not read for the fallback's own trust).
     #[test]
     fn claude_fallback_carries_the_launch_contract() {
         let claude = definition("claude").unwrap();
