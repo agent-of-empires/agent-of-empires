@@ -2074,6 +2074,20 @@ mod tests {
         assert_eq!(stopped, 1);
     }
 
+    /// Deleting a session drops its owed `Stopped`.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn forgetting_a_session_drops_its_orphaned_stopped() {
+        let _home = isolate_home();
+        let (inner, store, _rx, _store_tmp) = channel_sink();
+        let sup = Supervisor::new(inner);
+        let id = "orphan-deleted";
+        lock_recover(&sup.orphan_stops).insert(id.into());
+        sup.forget_session(id).unwrap();
+        sup.retry_pending_teardowns().await;
+        assert!(store.replay_from(id, 0).is_empty());
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn a_failed_stopped_write_for_carried_prompts_is_retried() {
