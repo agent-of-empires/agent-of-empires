@@ -76,11 +76,25 @@ describe("useDiffFiles", () => {
     mockGetFiles.mockResolvedValue(resp());
     const { rerender } = renderHook(({ on }) => useDiffFiles("s1", on), { initialProps: { on: false } });
     await waitFor(() => expect(mockGetFiles).toHaveBeenCalledTimes(1));
+    await act(async () => {});
     expect(mockReportSeen).not.toHaveBeenCalled();
 
     rerender({ on: true });
     await waitFor(() => expect(mockReportSeen.mock.calls).toEqual([["diff_panel"]]));
     expect(mockGetFiles).toHaveBeenCalledTimes(2);
+  });
+
+  it("lets a load already in flight report when the panel opens, instead of superseding it", async () => {
+    let finish: (r: RichDiffFilesResponse) => void = () => {};
+    mockGetFiles.mockReturnValueOnce(new Promise((r) => (finish = r)));
+    const { rerender, result } = renderHook(({ on }) => useDiffFiles("s1", on), { initialProps: { on: false } });
+    await waitFor(() => expect(mockGetFiles).toHaveBeenCalledTimes(1));
+
+    rerender({ on: true });
+    await act(async () => finish(resp()));
+    await waitFor(() => expect(result.current.revision).toBe(1));
+    expect(mockGetFiles).toHaveBeenCalledTimes(1);
+    expect(mockReportSeen.mock.calls).toEqual([["diff_panel"]]);
   });
 
   it("keeps revision 0 on a null response, but counts an empty list", async () => {
