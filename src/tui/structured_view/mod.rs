@@ -428,8 +428,9 @@ pub async fn run_for_endpoint(
                     None => std::future::pending::<()>().await,
                 }
             } => {
-                prev_wake = None;
                 expire_toast(&mut state, &mut toast_deadline);
+                // A deadline that elapses during this redraw repaints next pass.
+                prev_wake = next_wake(&state, toast_deadline);
                 redraw(terminal, theme, &mut state)?;
             }
         }
