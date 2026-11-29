@@ -1773,7 +1773,15 @@ fn commit_structured_user_stop(
     let _lifecycle = native.storage().acquire_instance_lifecycle_lock(id)?;
     // Capture after the birth flock: a child born before this fence is ours to settle.
     let target = state.acp_supervisor.capture_retirement(id)?;
-    if turn.is_some_and(|turn| !turn.is_live()) {
+    // The probe watches the claiming worker's tracker; a respawn since the claim
+    // gives the captured lease another epoch, and that worker does not own the turn.
+    if turn.is_some_and(|turn| {
+        !turn.is_live()
+            || target
+                .lease
+                .as_ref()
+                .is_some_and(|lease| lease.epoch() != turn.generation())
+    }) {
         return Err(StaleStopTarget.into());
     }
     let mut generation = None;
