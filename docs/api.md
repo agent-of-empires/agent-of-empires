@@ -1333,11 +1333,20 @@ runtime epoch, the selected `profile`, and explicit `selected_repo` and `base_br
 fields. Set `selected_repo` to the resolved repo name, or `null` for the session-level
 override. A non-null `base_branch` must resolve on the Daemon's target checkout.
 Explicit `null` clears without consulting Git.
+In a multi-repo workspace, `repo` selects the member and `selected_repo` confirms
+the member selected in the snapshot. For example:
+
+```json
+{"profile":"main","repo":"api","selected_repo":"api","base_branch":"upstream/main","expected_generation":3}
+```
+
+Omit `repo` for implicit selection of a single member or a session without a workspace.
+
 The Daemon advertises support as `cli_set_base` in its runtime info. The successful
 response carries an epoch and revision plus the committed session ID, title, repo,
 override and target generation. Repo selection refusals return `400 set_base_repo_refused`;
-target changes or stale generations return `409 diff_base_superseded`. Both include a
-typed `reason`. The PATCH route does not validate Git refs.
+an identity mismatch or stale generation returns `409 diff_base_superseded`. Both include
+a typed `reason`. The PATCH route does not validate Git refs.
 
 ## Explicit structured worker stop
 

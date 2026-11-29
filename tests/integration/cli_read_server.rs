@@ -373,6 +373,37 @@ async fn set_base_remote_neither_depends_on_local_schema_nor_login_cache() -> an
     Ok(())
 }
 
+#[test]
+fn set_base_no_autostart_leaves_pending_local_migration_untouched() -> anyhow::Result<()> {
+    use agent_of_empires::session::APP_DIR_NAME_XDG;
+
+    let home = tempfile::tempdir()?;
+    let xdg = home.path().join(".config");
+    let app = xdg.join(APP_DIR_NAME_XDG);
+    let profile = app.join("profiles/main");
+    std::fs::create_dir_all(&profile)?;
+    std::fs::write(app.join(".schema_version"), "69")?;
+    let sessions = br#"[{"id":"s1","title":"old","favorited_at":null}]"#;
+    let file = profile.join("sessions.json");
+    std::fs::write(&file, sessions)?;
+    let output = Command::new(env!("CARGO_BIN_EXE_aoe"))
+        .current_dir(home.path())
+        .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", xdg)
+        .env("XDG_DATA_HOME", home.path().join(".local/share"))
+        .env("DO_NOT_TRACK", "1")
+        .env_remove("AOE_DAEMON_URL")
+        .env_remove("AGENT_OF_EMPIRES_PROFILE")
+        .args(["--no-autostart", "session", "set-base", "s1", "--clear"])
+        .output()?;
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("daemon"));
+    assert_eq!(std::fs::read_to_string(app.join(".schema_version"))?, "69");
+    assert_eq!(std::fs::read(file)?, sessions);
+    Ok(())
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn a_failed_host_hook_does_not_poison_runtime_reads() {

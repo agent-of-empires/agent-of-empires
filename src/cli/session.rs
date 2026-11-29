@@ -2982,10 +2982,12 @@ fn set_base_error(error: DaemonClientError, body: &crate::daemon::SetBaseBody) -
                 "Diff base changed since generation {expected}, current is {actual}"
             ),
         },
-        DaemonClientError::Status {
-            status: reqwest::StatusCode::GATEWAY_TIMEOUT,
-            ..
-        } => unknown_set_base_outcome(error),
+        DaemonClientError::Status { status, code, .. }
+            if (status.is_server_error() || status == reqwest::StatusCode::REQUEST_TIMEOUT)
+                && code != Some(ApiErrorCode::OutcomeUnconfirmed) =>
+        {
+            unknown_set_base_outcome(anyhow::anyhow!("Daemon returned HTTP {status}"))
+        }
         DaemonClientError::Status {
             code: Some(ApiErrorCode::BranchNotFound),
             ..
@@ -3004,12 +3006,12 @@ fn set_base_error(error: DaemonClientError, body: &crate::daemon::SetBaseBody) -
         DaemonClientError::Status { .. } => {
             anyhow::anyhow!("{}", super::terminal_text(&error.to_string()))
         }
-        _ => unknown_set_base_outcome(error),
+        _ => unknown_set_base_outcome(error.into()),
     }
 }
 
-fn unknown_set_base_outcome(error: DaemonClientError) -> anyhow::Error {
-    anyhow::Error::new(error).context(
+fn unknown_set_base_outcome(error: anyhow::Error) -> anyhow::Error {
+    error.context(
         "Set-base outcome may be unknown; check the session before running the command again",
     )
 }
@@ -3740,11 +3742,16 @@ mod daemon_route_tests {
     };
 
     #[tokio::test]
-    async fn set_base_gateway_timeout_does_not_claim_refusal() {
+    async fn set_base_ambiguous_http_errors_omit_the_response_body() {
         use crate::daemon::{RuntimeCursor, SetBaseBody};
         let app = Router::new().route(
-            "/api/sessions/id/diff-base",
-            post(|| async { axum::http::StatusCode::GATEWAY_TIMEOUT }),
+            "/api/sessions/{status}/diff-base",
+            post(|Path(status): Path<u16>| async move {
+                (
+                    axum::http::StatusCode::from_u16(status).unwrap(),
+                    "upstream response detail",
+                )
+            }),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -3757,23 +3764,25 @@ mod daemon_route_tests {
             repo: None,
             expected_generation: None,
         };
-        let result = client
-            .set_base(
-                "id",
-                &body,
-                &RuntimeCursor {
-                    epoch: "epoch".into(),
-                    revision: 1,
-                },
-            )
-            .await;
-        let Err(error) = result else {
-            panic!("gateway timeout cannot acknowledge a commit");
-        };
-        assert_eq!(
-            super::set_base_error(error, &body).to_string(),
-            "Set-base outcome may be unknown; check the session before running the command again",
-        );
+        for id in ["408", "502", "504"] {
+            let result = client
+                .set_base(
+                    id,
+                    &body,
+                    &RuntimeCursor {
+                        epoch: "epoch".into(),
+                        revision: 1,
+                    },
+                )
+                .await;
+            let Err(error) = result else {
+                panic!("ambiguous HTTP status cannot acknowledge a commit");
+            };
+            let rendered = format!("{:#}", super::set_base_error(error, &body));
+            assert!(rendered.contains("check the session before running the command again"));
+            assert!(rendered.contains(id));
+            assert!(!rendered.contains("upstream response detail"));
+        }
         server.abort();
     }
 

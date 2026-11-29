@@ -491,6 +491,7 @@ pub async fn set_session_diff_base(
             let store =
                 crate::server::session_store::NativeSessionStore::open(read_state, &profile, None)
                     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE.into_response())?;
+            let _lifecycle = try_set_base_lifecycle_lock(store.storage(), &id)?;
             let target = select(
                 &store
                     .load()
@@ -500,13 +501,21 @@ pub async fn set_session_diff_base(
                 selected.as_deref(),
             )?;
             drop(namespace);
-            crate::git::diff::validate_ref(std::path::Path::new(&target.validate_path), &reference)
-                .map_err(|_| {
-                    api_error_with_code_header(
-                        ApiErrorCode::BranchNotFound,
-                        "Branch does not resolve in the selected checkout",
-                    )
-                })?;
+            crate::git::diff::validate_ref(
+                std::path::Path::new(&target.validate_path),
+                &reference,
+                target
+                    .main_repo_path
+                    .as_deref()
+                    .filter(|_| target.managed)
+                    .map(std::path::Path::new),
+            )
+            .map_err(|_| {
+                api_error_with_code_header(
+                    ApiErrorCode::BranchNotFound,
+                    "Branch does not resolve in the selected checkout",
+                )
+            })?;
             Ok(target)
         })
         .await;
@@ -531,6 +540,24 @@ pub async fn set_session_diff_base(
     {
         return crate::server::api::session_not_found();
     }
+    let lifecycle = if validated.is_some() {
+        let (profile, id, watch) = (profile.clone(), id.clone(), state.file_watch.clone());
+        // Legacy CLI worktree edits change Git before committing the row.
+        // Reacquire after validation in namespace → instance → lifecycle order.
+        match tokio::task::spawn_blocking(move || {
+            let storage = Storage::open(&profile, watch)
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE.into_response())?;
+            try_set_base_lifecycle_lock(&storage, &id)
+        })
+        .await
+        {
+            Ok(Ok(lock)) => Some(lock),
+            Ok(Err(response)) => return response,
+            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
+    } else {
+        None
+    };
     let committed = commit_profile_update_with_refusal(
         &state,
         profile,
@@ -571,6 +598,7 @@ pub async fn set_session_diff_base(
         None,
     )
     .await;
+    drop(lifecycle);
     drop(guard);
     drop(namespace);
     let outcome = match committed {
@@ -583,6 +611,21 @@ pub async fn set_session_diff_base(
         }
         Err(_) => outcome_unconfirmed_response(),
     }
+}
+
+fn try_set_base_lifecycle_lock(
+    storage: &Storage,
+    id: &str,
+) -> Result<crate::session::StorageFlock, axum::response::Response> {
+    storage
+        .try_acquire_instance_lifecycle_lock(id)
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE.into_response())?
+        .ok_or_else(|| {
+            api_error_with_code_header(
+                crate::daemon::ApiErrorCode::LifecycleLocked,
+                "Session is busy with another operation",
+            )
+        })
 }
 
 fn strict_diff_base_refusal(refusal: SetBaseRefusal) -> axum::response::Response {
@@ -606,6 +649,7 @@ struct BaseTarget {
     validate_path: String,
     branch: Option<String>,
     main_repo_path: Option<String>,
+    managed: bool,
 }
 
 fn resolve_base_target(inst: &Instance, repo: Option<&str>) -> Result<BaseTarget, SetBaseRefusal> {
@@ -651,6 +695,7 @@ fn resolve_base_target(inst: &Instance, repo: Option<&str>) -> Result<BaseTarget
             validate_path: repo.worktree_path.clone(),
             branch: Some(repo.branch.clone()),
             main_repo_path: Some(repo.main_repo_path.clone()),
+            managed: repo.managed_by_aoe,
         },
         None => BaseTarget {
             repo_name: None,
@@ -663,6 +708,10 @@ fn resolve_base_target(inst: &Instance, repo: Option<&str>) -> Result<BaseTarget
                 .worktree_info
                 .as_ref()
                 .map(|worktree| worktree.main_repo_path.clone()),
+            managed: inst
+                .worktree_info
+                .as_ref()
+                .is_some_and(|worktree| worktree.managed_by_aoe),
         },
     })
 }
@@ -732,13 +781,26 @@ mod set_base_target_tests {
         let tree = git.find_tree(git.index()?.write_tree()?)?;
         let sig = git2::Signature::now("Test", "test@example.com")?;
         git.commit(Some("HEAD"), &sig, &sig, "initial", &tree, &[])?;
+        let checkouts = tempfile::tempdir()?;
+        let checkout = checkouts.path().join("api");
+        git.worktree("api", &checkout, None)?;
+        let unrelated = checkouts.path().join("web");
+        let other_git = git2::Repository::init(&unrelated)?;
+        let other_tree = other_git.find_tree(other_git.index()?.write_tree()?)?;
+        other_git.commit(Some("HEAD"), &sig, &sig, "unrelated", &other_tree, &[])?;
         let mut row = workspace_instance();
         row.source_profile = "default".into();
-        row.workspace_info.as_mut().unwrap().repos[0].worktree_path =
-            dir.path().to_str().unwrap().into();
-        let non_repo = tempfile::tempdir()?;
-        row.workspace_info.as_mut().unwrap().repos[1].worktree_path =
-            non_repo.path().to_str().unwrap().into();
+        for (repo, path) in row
+            .workspace_info
+            .as_mut()
+            .unwrap()
+            .repos
+            .iter_mut()
+            .zip([&checkout, &unrelated])
+        {
+            repo.worktree_path = path.to_str().unwrap().into();
+            repo.main_repo_path = dir.path().to_str().unwrap().into();
+        }
         let id = row.id.clone();
         let state = crate::server::test_support::build_test_app_state_with_policy(
             vec![row.clone()],
@@ -825,6 +887,14 @@ mod set_base_target_tests {
             ApiErrorCode::BranchNotFound.as_str()
         );
         assert_eq!(std::fs::read(storage.sessions_path())?, saved);
+        let lifecycle = storage.acquire_instance_lifecycle_lock(&id)?;
+        let busy = request(Some(&epoch), body("api", Some("HEAD"), 0)).await?;
+        assert_eq!(
+            busy.headers()[crate::daemon::ERROR_CODE_HEADER],
+            ApiErrorCode::LifecycleLocked.as_str()
+        );
+        assert_eq!(std::fs::read(storage.sessions_path())?, saved);
+        drop(lifecycle);
         assert_eq!(
             request(Some(&epoch), body("api", Some("HEAD"), 0))
                 .await?
@@ -845,6 +915,7 @@ mod set_base_target_tests {
         );
         drop(tree);
         drop(git);
+        checkouts.close()?;
         dir.close()?;
         assert_eq!(
             request(Some(&epoch), body("api", None, 1)).await?.status(),

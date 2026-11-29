@@ -777,12 +777,24 @@ pub fn get_default_base_ref(repo_path: &Path) -> Result<String> {
     Ok(git_wt.detect_default_branch_info()?.qualified_ref())
 }
 
-/// Whether `reference` resolves through the same chain
-/// `compute_changed_files` uses, so the CLI can validate a ref before
-/// persisting it as a per-session diff base (#970).
-pub fn validate_ref(repo_path: &Path, reference: &str) -> Result<()> {
+/// Validate a diff ref in the persisted checkout. Managed worktrees must
+/// still belong to the recorded main repository.
+pub fn validate_ref(
+    repo_path: &Path,
+    reference: &str,
+    main_repo_path: Option<&Path>,
+) -> anyhow::Result<()> {
     let repo = git2::Repository::open(repo_path)?;
-    get_commit_from_ref(&repo, reference).map(|_| ())
+    if let Some(main_repo_path) = main_repo_path {
+        let main = git2::Repository::open(main_repo_path)?;
+        let common_dir = main.commondir().canonicalize()?;
+        anyhow::ensure!(
+            repo.is_worktree() && repo.commondir().canonicalize()? == common_dir,
+            "Checkout is no longer a worktree of its recorded repository"
+        );
+    }
+    get_commit_from_ref(&repo, reference)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1244,12 +1256,12 @@ mod tests {
     fn validate_ref_accepts_only_a_resolvable_ref() {
         let (dir, repo) = setup_test_repo();
         let head = repo.head().unwrap().shorthand().unwrap().to_string();
-        validate_ref(dir.path(), &head).expect("the HEAD branch resolves");
-        assert!(validate_ref(dir.path(), "definitely-does-not-exist").is_err());
+        validate_ref(dir.path(), &head, None).expect("the HEAD branch resolves");
+        assert!(validate_ref(dir.path(), "definitely-does-not-exist", None).is_err());
 
         let bare = TempDir::new().unwrap();
         assert!(
-            validate_ref(bare.path(), "main").is_err(),
+            validate_ref(bare.path(), "main", None).is_err(),
             "a path that is not a repo resolves nothing"
         );
     }
