@@ -1,13 +1,4 @@
-//! The single seam for opening a link: [`open_url`] for web URLs and
-//! [`open_with_system`] for allowed non-web ones.
-//!
-//! Both go through one place to intercept and one set of reachability rules. `aoe serve --open` routes through it too, so
-//! the server and the TUI cannot disagree about whether a browser is reachable
-//! on the same host.
-//! When `AOE_OPEN_URL_TO` names a file, the URL is appended to it (one per
-//! line) instead of launching a browser; a live-daemon e2e sets it so it can
-//! assert the exact URL a chord resolved without spawning a real browser.
-//! Unset in normal use, so production behavior is unchanged.
+//! Shared browser and system link launching.
 
 use std::io::Write;
 
@@ -15,58 +6,9 @@ use std::io::Write;
 /// Unset in normal runs.
 const OPEN_URL_TO_ENV: &str = "AOE_OPEN_URL_TO";
 
-/// Resolve a plugin-supplied href to the absolute URL [`open_url`] needs.
-///
-/// Absolute HTTP(S) links are independent of aoe and pass through unchanged.
-/// A same-origin relative path needs an explicit browser-reachable dashboard
-/// origin; the daemon API transport is not a substitute because it may be a
-/// Unix socket or a different HTTP origin. Dashboard bootstrap query
-/// parameters (notably `token`) are retained while navigating.
-pub fn resolve_href(dashboard_url: Option<&str>, href: &str) -> std::io::Result<String> {
-    if crate::util::is_http_url(href) {
-        return Ok(href.to_string());
-    }
-    let dashboard_url = dashboard_url.ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "this relative link needs a reachable dashboard; start `aoe serve` or set AOE_DASHBOARD_URL",
-        )
-    })?;
-    let mut base = reqwest::Url::parse(dashboard_url).map_err(|error| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("invalid dashboard origin: {error}"),
-        )
-    })?;
-    let (href_path, href_fragment) = match href.split_once('#') {
-        Some((path, fragment)) => (path, Some(fragment)),
-        None => (href, None),
-    };
-    let (href_path, href_query) = match href_path.split_once('?') {
-        Some((path, query)) => (path, Some(query)),
-        None => (href_path, None),
-    };
-    let query = match (base.query(), href_query) {
-        (Some(base), Some(href)) => Some(format!("{base}&{href}")),
-        (Some(base), None) => Some(base.to_owned()),
-        (None, Some(href)) => Some(href.to_owned()),
-        (None, None) => None,
-    };
-    base.set_path(href_path);
-    base.set_query(query.as_deref());
-    base.set_fragment(href_fragment);
-    Ok(base.into())
-}
-
-/// Open `url` in the user's browser, or, when `AOE_OPEN_URL_TO` is set, append
-/// it to that file instead. Errors propagate so the caller can toast a failure.
-///
-/// Refuses up front when no browser this user could see is reachable, rather
-/// than reporting a success that never happens: `webbrowser::open` returns as
-/// soon as it can spawn a helper, so a headless host reports `Ok` while the
-/// spawned `xdg-open` fails out of band, and over SSH a browser that does start
-/// opens on a screen the user is not sitting at.
-pub fn open_url(url: &str) -> std::io::Result<()> {
+/// Open `url` in the user's browser. Refuse an unreachable browser before
+/// spawning a helper that can fail after returning control to the caller.
+pub(crate) fn open_url(url: &str) -> std::io::Result<()> {
     if let Some(done) = intercept_or_refuse(url) {
         return done;
     }
@@ -80,7 +22,7 @@ pub fn open_url(url: &str) -> std::io::Result<()> {
 /// The opener is reaped off the calling thread, and its exit status arrives on
 /// the returned receiver: a scheme with no registered app shows up only there.
 /// `None` when the test hook recorded the URL instead.
-pub fn open_with_system(
+pub(crate) fn open_with_system(
     url: &str,
 ) -> std::io::Result<Option<std::sync::mpsc::Receiver<std::process::ExitStatus>>> {
     // A leading `-` would reach the opener as an option.
@@ -134,10 +76,6 @@ fn intercept_or_refuse(url: &str) -> Option<std::io::Result<()>> {
 }
 
 /// Whether launching a browser here would put it in front of the user.
-///
-/// `BROWSER` is honored first and unconditionally: setting it is a deliberate
-/// choice, and on a remote host it is usually a script that forwards the URL
-/// somewhere useful.
 fn browser_reachable() -> bool {
     // `BROWSER` and `DISPLAY` only mean anything where the launcher reads them.
     // `webbrowser`'s unix backend tries `$BROWSER` first; its macOS backend goes
@@ -249,37 +187,6 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
         let err = open_with_system("vscode://file/x").expect_err("must not report success");
         assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
-    }
-
-    #[test]
-    fn resolve_href_joins_only_relative_paths() {
-        let base = "http://127.0.0.1:8080";
-        assert_eq!(
-            resolve_href(Some(base), "https://example.com/pr/1").unwrap(),
-            "https://example.com/pr/1"
-        );
-        assert_eq!(
-            resolve_href(Some(base), "/session/xyz").unwrap(),
-            "http://127.0.0.1:8080/session/xyz"
-        );
-    }
-
-    #[test]
-    fn resolve_href_retains_dashboard_bootstrap_token() {
-        assert_eq!(
-            resolve_href(
-                Some("http://127.0.0.1:8080/?token=secret"),
-                "/session/xyz?tab=activity"
-            )
-            .unwrap(),
-            "http://127.0.0.1:8080/session/xyz?token=secret&tab=activity"
-        );
-    }
-
-    #[test]
-    fn relative_href_fails_closed_without_a_dashboard() {
-        let error = resolve_href(None, "/session/xyz").unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
     }
 
     #[test]

@@ -292,9 +292,9 @@ impl HomeView {
     /// OSC 52 instead.
     pub(in crate::tui) fn open_link(&mut self, url: &str) {
         let opened = if crate::util::is_http_url(url) {
-            crate::tui::open_url::open_url(url)
+            crate::util::open_url::open_url(url)
         } else if crate::util::is_openable_link(url, &self.preview_link_prefixes) {
-            crate::tui::open_url::open_with_system(url).map(|exit| {
+            crate::util::open_url::open_with_system(url).map(|exit| {
                 if let Some(rx) = exit {
                     self.opener_exits.push((url.to_string(), rx));
                 }

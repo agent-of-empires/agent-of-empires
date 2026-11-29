@@ -367,6 +367,9 @@ pub enum StartupCause {
     },
     /// The container runtime cannot run the sandbox login; the setting or the runtime has to change.
     SandboxLoginUnsupported,
+    /// A cause a newer daemon wrote that this reader does not know.
+    #[serde(other)]
+    Unknown,
 }
 
 impl Event {
@@ -1804,6 +1807,72 @@ impl AcpState {
     }
 }
 
+/// Whether `apply_event` can change a field a client reads from the control snapshot.
+pub fn projects_control_state(event: &Event) -> bool {
+    match event {
+        Event::AgentMessageChunk { .. }
+        | Event::SessionTitleSuggested { .. }
+        | Event::ToolCallContent { .. }
+        | Event::ModeSwitchFailed { .. }
+        | Event::RawAgentUpdate { .. }
+        | Event::ConversationSummary { .. }
+        | Event::ConversationCompactionSummary { .. } => false,
+        Event::PlanUpdated { .. }
+        | Event::PlanRemoved { .. }
+        | Event::TodoListUpdated { .. }
+        | Event::ToolCallStarted { .. }
+        | Event::ToolCallCompleted { .. }
+        | Event::ToolCallUpdated { .. }
+        | Event::ApprovalRequested { .. }
+        | Event::ApprovalResolved { .. }
+        | Event::ElicitationRequested { .. }
+        | Event::ElicitationResolved { .. }
+        | Event::DiffEmitted { .. }
+        | Event::ThinkingStarted
+        | Event::ThinkingEnded
+        | Event::RateLimit { .. }
+        | Event::SessionNotice { .. }
+        | Event::RateLimitAutoResumed { .. }
+        | Event::UsageUpdated { .. }
+        | Event::ModeChanged { .. }
+        | Event::ModesAvailable { .. }
+        | Event::CurrentModeChanged { .. }
+        | Event::AvailableCommandsUpdated { .. }
+        | Event::ConfigOptionsUpdated { .. }
+        | Event::ConfigOptionSwitchFailed { .. }
+        | Event::AuthStatusUpdated { .. }
+        | Event::BackgroundAgentLaunched { .. }
+        | Event::BackgroundAgentProgress { .. }
+        | Event::BackgroundAgentCompleted { .. }
+        | Event::SubagentUpdated { .. }
+        | Event::BackgroundTaskStarted { .. }
+        | Event::BackgroundTaskFinished { .. }
+        | Event::WorkflowRunStarted { .. }
+        | Event::WorkflowRunProgress { .. }
+        | Event::WorkflowRunFinished { .. }
+        | Event::WakeupScheduled { .. }
+        | Event::MonitorArmed { .. }
+        | Event::PromptRuntimeError { .. }
+        | Event::AgentThoughtChunk { .. }
+        | Event::CancelRequested { .. }
+        | Event::Stopped { .. }
+        | Event::AgentStartupError { .. }
+        | Event::IncompatibleAgent { .. }
+        | Event::IntegrationLost { .. }
+        | Event::UserPromptSent { .. }
+        | Event::PromptCapabilities { .. }
+        | Event::UserDiffCommentsPrompt { .. }
+        | Event::PromptRejected { .. }
+        | Event::AcpSessionAssigned { .. }
+        | Event::SessionContextReset { .. }
+        | Event::SessionCleared
+        | Event::ConversationCompactionStarted
+        | Event::ConversationCompacted
+        | Event::ConversationCompactionFailed
+        | Event::AgentSwitched { .. } => true,
+    }
+}
+
 impl BackgroundAgentRecord {
     /// Folds a child's RFD snapshot in; `at` stamps a newly ended agent.
     fn reconcile(&mut self, child: &SubagentRecord, at: Timestamp) {
@@ -1862,7 +1931,7 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{prompt, stopped};
+    use super::test_support::{chunk, prompt, stopped};
     use super::*;
 
     fn fresh_state() -> AcpState {
@@ -1879,6 +1948,93 @@ mod tests {
             s.apply_event(s.last_seq.saturating_add(1), event).unwrap();
         }
         s
+    }
+
+    #[test]
+    fn projects_control_state_matches_what_apply_event_changes() {
+        let snapshot = |s: &AcpState| {
+            let mut v = serde_json::to_value(s).unwrap();
+            let obj = v.as_object_mut().unwrap();
+            obj.remove("last_seq");
+            obj.remove("updated_at");
+            v
+        };
+        let cases = [
+            (chunk("hi"), false),
+            (Event::SessionTitleSuggested { title: "t".into() }, false),
+            (
+                Event::ToolCallContent {
+                    tool_call_id: "t-1".into(),
+                    content: "c".into(),
+                },
+                false,
+            ),
+            (
+                Event::ModeSwitchFailed {
+                    mode_id: "plan".into(),
+                    reason: "no".into(),
+                },
+                false,
+            ),
+            (
+                Event::RawAgentUpdate {
+                    payload: serde_json::json!({"a": 1}),
+                },
+                false,
+            ),
+            (
+                Event::ConversationSummary {
+                    text: "s".into(),
+                    summarized_until_seq: 1,
+                },
+                false,
+            ),
+            (
+                Event::ConversationCompactionSummary {
+                    compaction_id: "c-1".into(),
+                    text: "s".into(),
+                },
+                false,
+            ),
+            (
+                Event::WakeupScheduled {
+                    at: Timestamp::now(),
+                    reason: None,
+                },
+                true,
+            ),
+            (Event::MonitorArmed { description: None }, true),
+            (Event::ThinkingStarted, true),
+            (
+                Event::WorkflowRunProgress {
+                    run_id: "r-1".into(),
+                    progress: WorkflowProgress {
+                        label: None,
+                        completed: Some(1),
+                        total: Some(3),
+                    },
+                },
+                true,
+            ),
+            (
+                Event::AgentThoughtChunk {
+                    text: "hm".into(),
+                    message_id: None,
+                },
+                true,
+            ),
+            (prompt("go"), true),
+            (stopped("done"), true),
+        ];
+        for (event, projects) in cases {
+            assert_eq!(projects_control_state(&event), projects, "{event:?}");
+            let mut s = fresh_state();
+            let before = snapshot(&s);
+            s.apply_event(1, event.clone()).unwrap();
+            if !projects {
+                assert_eq!(snapshot(&s), before, "{event:?} changed the snapshot");
+            }
+        }
     }
 
     #[test]
@@ -2417,6 +2573,17 @@ mod tests {
         assert!(matches!(
             legacy,
             Event::AgentStartupError { cause: None, .. }
+        ));
+        let future: Event = serde_json::from_value(serde_json::json!({
+            "AgentStartupError": { "message": "x", "cause": { "kind": "future_cause", "extra": 1 } }
+        }))
+        .unwrap();
+        assert!(matches!(
+            future,
+            Event::AgentStartupError {
+                cause: Some(StartupCause::Unknown),
+                ..
+            }
         ));
         for (event, wire) in [
             (

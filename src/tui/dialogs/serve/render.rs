@@ -690,30 +690,32 @@ fn render_active(
 
     // Each row may carry `(label, drawn value width, value a click copies)`.
     type Copy = Option<(&'static str, u16, String)>;
-    // A withdrawn Funnel leaves only a loopback URL, which no phone can scan.
-    let first_row = match notice {
-        Some(text) => {
-            let width = content.width.saturating_sub(2).max(1) as usize;
-            (
-                text.chars().count().div_ceil(width) as u16 + 1,
-                Paragraph::new(text)
-                    .style(Style::default().fg(theme.waiting))
-                    .wrap(Wrap { trim: true })
-                    .alignment(Alignment::Center),
-            )
-        }
-        None => {
-            let qr_lines: Vec<Line> = render_qr(url)
-                .lines()
-                .map(|l| Line::styled(l.to_owned(), Style::default().fg(theme.text)))
-                .collect();
-            (
-                qr_lines.len() as u16,
-                Paragraph::new(qr_lines).alignment(Alignment::Center),
-            )
-        }
-    };
-    let mut rows: Vec<(u16, Paragraph, Copy)> = vec![(first_row.0, first_row.1, None)];
+    // A withdrawn Funnel leaves only a loopback URL, which no phone can scan. A tailnet-only URL
+    // still scans from a phone on the tailnet.
+    let withdrawn = notice.is_some() && *funnel != crate::server::tunnel::FunnelReach::Tailnet;
+    let mut rows: Vec<(u16, Paragraph, Copy)> = Vec::new();
+    if let Some(text) = notice {
+        let width = content.width.saturating_sub(2).max(1) as usize;
+        rows.push((
+            text.chars().count().div_ceil(width) as u16 + 1,
+            Paragraph::new(text)
+                .style(Style::default().fg(theme.waiting))
+                .wrap(Wrap { trim: true })
+                .alignment(Alignment::Center),
+            None,
+        ));
+    }
+    if !withdrawn {
+        let qr_lines: Vec<Line> = render_qr(url)
+            .lines()
+            .map(|l| Line::styled(l.to_owned(), Style::default().fg(theme.text)))
+            .collect();
+        rows.push((
+            qr_lines.len() as u16,
+            Paragraph::new(qr_lines).alignment(Alignment::Center),
+            None,
+        ));
+    }
     if !cfg!(feature = "web") {
         rows.push((
             API_ONLY_ROWS,
@@ -728,7 +730,7 @@ fn render_active(
     if let Some(label) = active_url
         .label
         .as_deref()
-        .or(notice.map(|_| "this machine only"))
+        .or(withdrawn.then_some("this machine only"))
     {
         rows.push((
             1,
@@ -772,7 +774,7 @@ fn render_active(
 
     let mut total: u16 = rows.iter().map(|(h, _, _)| h).sum();
     // Drawn only when it fits, so a short terminal drops it before the QR code.
-    if let Some(text) = handoff_line(*mode, url, notice.is_none()) {
+    if let Some(text) = handoff_line(*mode, url, !withdrawn) {
         let line = Line::from(text);
         let height = crate::tui::components::text::wrapped_line_count(
             &line,
@@ -1405,6 +1407,38 @@ mod tests {
                     "{reach:?} at {width}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_tailnet_only_url_says_so_and_keeps_the_qr_code() {
+        use crate::server::tunnel::FunnelReach;
+        let url = "https://host.tailnet.ts.net/?token=t";
+        let view = view(ServeViewState::Active {
+            mode: ServeMode::Tunnel,
+            transport: Some(TunnelTransport::Tailscale),
+            urls: vec![ServeUrl {
+                label: None,
+                url: url.to_string(),
+            }],
+            url_index: 0,
+            passphrase: Some("correct-horse".to_string()),
+            funnel: FunnelReach::Tailnet,
+            opened_at: Instant::now(),
+            log_offset: 0,
+        });
+        let notice = crate::cli::serve::funnel_notice(
+            FunnelReach::Tailnet,
+            crate::cli::serve::NoticeSurface::Tui,
+        )
+        .unwrap();
+        for width in [60, 100] {
+            let buf = draw_at(&view, width);
+            let screen = text_in(&buf, buf.area);
+            assert!(screen.contains(notice), "at {width}: {screen}");
+            assert!(screen.contains(url), "at {width}: {screen}");
+            assert!(!screen.contains("via this machine only"), "{screen}");
+            assert_eq!(draws_qr(&buf), cfg!(feature = "web"), "at {width}");
         }
     }
 

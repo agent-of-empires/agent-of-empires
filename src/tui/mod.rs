@@ -13,7 +13,6 @@ pub mod hyperlink;
 pub(crate) mod links;
 pub(crate) mod markdown;
 mod metrics_poller;
-pub(crate) mod open_url;
 pub(crate) mod plugin_ui;
 pub(crate) mod plugin_ui_poller;
 

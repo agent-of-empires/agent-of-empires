@@ -353,9 +353,11 @@ environment = [
 ]
 ```
 
-The top-level `environment` list injects variables into every host (non-sandboxed) session, in both views. Entries follow the same grammar as [`sandbox.environment`](sandbox.md#environment-variables): `KEY=value` literal, `KEY=$VAR` read from AoE's environment at spawn, `KEY=$$literal` escape, and a bare `KEY` passthrough. Keys must match `[A-Za-z_][A-Za-z0-9_]*`; anything else is dropped with a warning.
+The top-level `environment` list injects variables into every host (non-sandboxed) session, in both views. Entries follow the same grammar as [`sandbox.environment`](sandbox.md#environment-variables): `KEY=value` literal, `KEY=$VAR` copy another variable, `KEY=$$literal` escape, and a bare `KEY` copy that variable unchanged. Keys must match `[A-Za-z_][A-Za-z0-9_]*`; anything else is dropped with a warning. A profile's `environment` replaces the global list.
 
-In the terminal view each pair becomes a shell-assignment prefix on the pane command and is therefore visible in `ps`; the structured view applies the list to the agent process's environment instead. For genuine secrets prefer `sandbox.environment` or a [host hook](#host-hooks). Host and sandboxed sessions read disjoint lists, so set both if a variable must be present either way. A profile's `environment` replaces the global list.
+For launches handled by the Daemon, `$VAR` and bare keys resolve from the running Daemon's environment, not the TUI's. Opening a new TUI does not update an existing Daemon's environment. See [When AoE has no environment to forward](#when-aoe-has-no-environment-to-forward).
+
+The terminal view exports configured values from a temporary launch script readable and writable only by its owner, rather than passing them as arguments to tmux. The structured view sets them directly in the agent process's environment. Host and sandboxed sessions use separate lists, so set both if a variable must be present in both.
 
 Native host Codex launches add `--no-daemon` only when the attested direct
 executable advertises it. The probe uses that frozen executable and environment,
@@ -373,13 +375,13 @@ To forward everything else too:
 inherit_host_environment = true
 ```
 
-Every variable AoE holds then reaches host sessions, except `AOE_*` and `AGENT_OF_EMPIRES_*` (its own wiring) and `TERM` (owned by tmux). Off by default, since it widens what every agent can read, including tokens exported in your shell. In the terminal view the pairs are exported from a mode 0600 launch script, so values stay out of `ps`. The terminal view skips names that tmux and the shell set for each pane, such as `TMUX`, `PWD`, `UID`, `USERNAME` and `TERM_PROGRAM`, so each pane keeps its own values. Panes you open yourself inside a session do not receive them.
+Every variable AoE holds then reaches host sessions, except `AOE_*` and `AGENT_OF_EMPIRES_*` (its own wiring) and `TERM` (owned by tmux). Off by default, since it widens what every agent can read, including tokens exported in your shell. The terminal view skips names that tmux and the shell set for each pane, such as `TMUX`, `PWD`, `UID`, `USERNAME` and `TERM_PROGRAM`, so each pane keeps its own values. Panes you open yourself inside a session do not receive them.
 
 Managed OpenCode selects this policy before probing or launching the native agent. It also retains process essentials and OpenCode database, configuration and workspace selector inputs for validation when wholesale inheritance is off. Unsupported selectors remain unsupported. Explicit profile `environment` entries and before-session overrides take precedence; login-only exports are not imported. See [managed OpenCode contexts](session-resume.md#supported-managed-contexts).
 
 ### When AoE has no environment to forward
 
-Forwarding is a passthrough, not a store: AoE can only hand a session what its own process holds. A daemon started by systemd, launchd, cron, or an SSH command inherits that launcher's environment, not your shell's.
+Forwarding is a passthrough, not a store: AoE can only hand a session what the launching process holds. A Daemon started by systemd, launchd, cron, or an SSH command inherits that launcher's environment, not your current shell's. To pick up a changed environment, set the values in the Daemon's launcher and restart the Daemon.
 
 ```ini
 [Service]
