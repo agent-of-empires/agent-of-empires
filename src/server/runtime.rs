@@ -1876,7 +1876,50 @@ mod tests {
         assert!(runtime.timer_tick_projects(&state, Instant::now()).await);
     }
 
-    /// Idle-daemon cost of the publish timer: 3 simulated minutes of 500ms ticks over 300
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_reload_requests_a_publish_only_when_it_changed_something() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut row = crate::session::Instance::new("before", "/repo");
+        row.source_profile = "test".into();
+        let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+        let wake_pending = || async {
+            tokio::time::timeout(Duration::ZERO, state.runtime.wake.notified())
+                .await
+                .is_ok()
+        };
+        let reload = |rows: Vec<crate::session::Instance>| {
+            let state = state.clone();
+            async move {
+                let read_epoch = state.mutation_epoch.load(Ordering::SeqCst);
+                let metadata = state.canonical_metadata.read().await.clone();
+                crate::server::reload::reload_state_instances_from_disk(
+                    &state,
+                    rows.into(),
+                    Vec::new(),
+                    crate::server::state::StatusSource::DiskOnly,
+                    read_epoch,
+                    Ok(metadata),
+                    Default::default(),
+                )
+                .await;
+            }
+        };
+        reload(vec![row.clone()]).await;
+        wake_pending().await;
+        reload(vec![row.clone()]).await;
+        assert!(
+            !wake_pending().await,
+            "an unchanged reload requested a publish"
+        );
+
+        let mut renamed = row;
+        renamed.title = "after".into();
+        reload(vec![renamed]).await;
+        assert!(wake_pending().await, "a changed row requested no publish");
+    }
+
+    /// Idle-daemon cost of the publish loop with a subscriber: 3 simulated minutes of 500ms ticks over 300
     /// sessions (200 terminal, 100 of them archived, and 100 structured).
     /// `cargo test --profile dev-release --lib bench_runtime_idle_publish -- --ignored --nocapture`
     #[tokio::test]
@@ -1911,14 +1954,37 @@ mod tests {
                 .unwrap();
         }
         state.runtime.publish(&state).await.unwrap();
-        for (name, wake_every) in [("timer only", None), ("timer + 2s status wake", Some(4))] {
+        // The status poll reloads every tick. Before the gate each reload woke the publisher;
+        // gated, an unchanged reload leaves the timer gate to decide.
+        for (name, gated) in [("reload wakes every tick", false), ("gated reload", true)] {
             let runs_before = state.runtime.projection_runs.load(Ordering::Relaxed);
             let started = std::time::Instant::now();
             let mut now = started;
-            for tick in 1..=TICKS {
+            let mut reload_time = Duration::ZERO;
+            state.runtime.projected.lock().unwrap().as_mut().unwrap().1 = now;
+            for _ in 1..=TICKS {
                 now += Duration::from_millis(500);
-                let is_wake = wake_every.is_some_and(|every| tick % every == 0);
-                if is_wake || state.runtime.timer_tick_projects(&state, now).await {
+                {
+                    let reload_started = std::time::Instant::now();
+                    let fresh = state.instances.read().await.clone();
+                    let metadata = state.canonical_metadata.read().await.clone();
+                    let read_epoch = state.mutation_epoch.load(Ordering::SeqCst);
+                    crate::server::reload::reload_state_instances_from_disk(
+                        &state,
+                        fresh.into(),
+                        Vec::new(),
+                        crate::server::state::StatusSource::DiskOnly,
+                        read_epoch,
+                        Ok(metadata),
+                        Default::default(),
+                    )
+                    .await;
+                    reload_time += reload_started.elapsed();
+                }
+                let pending = tokio::time::timeout(Duration::ZERO, state.runtime.wake.notified())
+                    .await
+                    .is_ok();
+                if !gated || pending || state.runtime.timer_tick_projects(&state, now).await {
                     state.runtime.publish(&state).await.unwrap();
                     // Simulated time: the projection happened at `now`, not at wall time.
                     state.runtime.projected.lock().unwrap().as_mut().unwrap().1 = now;
@@ -1927,8 +1993,9 @@ mod tests {
             let total_ms = started.elapsed().as_secs_f64() * 1000.0;
             let runs = state.runtime.projection_runs.load(Ordering::Relaxed) - runs_before;
             println!(
-                "BENCH {name}: ticks={TICKS} projections={runs} mean_ms={:.3} total_ms={total_ms:.1}",
-                total_ms / f64::from(runs.max(1) as u32)
+                "BENCH {name}: ticks={TICKS} projections={runs} mean_ms={:.3} total_ms={total_ms:.1} reload_ms={:.1}",
+                total_ms / f64::from(runs.max(1) as u32),
+                reload_time.as_secs_f64() * 1000.0
             );
         }
     }
