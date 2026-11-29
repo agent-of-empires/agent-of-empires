@@ -49,9 +49,9 @@ fn stale_pending_vt_arm_is_fenced_after_disconnect() {
     let gate = h.home_path().join("vt-arm-gate");
     std::fs::create_dir(&gate).unwrap();
     h.stop_daemon_on_drop();
-    let bin = h.install_path_command("claude");
+    let bin = h.install_path_command("fake-agent");
     std::fs::write(
-        bin.join("claude"),
+        bin.join("fake-agent"),
         "#!/bin/sh\nprintf 'VT-ORIGINAL\\n'\nexec sleep 120\n",
     )
     .unwrap();
