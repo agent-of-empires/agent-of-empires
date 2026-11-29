@@ -877,8 +877,11 @@ impl<S: BroadcastSink> Supervisor<S> {
             if persisted {
                 StopTerminal::Published
             } else {
-                if let Some(lease) = &lease {
-                    lease.reopen_published_claim();
+                match &lease {
+                    Some(lease) => lease.reopen_published_claim(),
+                    None => {
+                        lock_recover(&self.orphan_stops).insert(session_id.to_string());
+                    }
                 }
                 terminal
             }
@@ -1101,17 +1104,27 @@ impl<S: BroadcastSink> Supervisor<S> {
         .await;
     }
 
+    /// Publishes a `Stopped` owed with no lease; a failed append stays owed.
+    fn settle_orphan_stop(&self, session_id: &str) {
+        if self.publish_user_stopped(session_id) {
+            return;
+        }
+        let lease = lock_recover(&self.lifecycle).current_lease(session_id);
+        match lease {
+            Some(lease) => {
+                lease.owe_stop_completion_with(Some("user_stopped"), StopTerminal::Publish)
+            }
+            None => {
+                lock_recover(&self.orphan_stops).insert(session_id.to_string());
+            }
+        }
+    }
+
     /// Drive every parked teardown once more.
     pub async fn retry_pending_teardowns(&self) {
-        let orphans: Vec<_> = lock_recover(&self.orphan_carried)
-            .iter()
-            .map(|(id, carried)| (id.clone(), carried.clone()))
-            .collect();
-        for (id, carried) in orphans {
-            self.abandon_carried_prompts(&id, &carried);
-            if carried.is_empty() {
-                lock_recover(&self.orphan_carried).remove(&id);
-            }
+        let owed: Vec<_> = lock_recover(&self.orphan_stops).drain().collect();
+        for id in owed {
+            self.settle_orphan_stop(&id);
         }
         let ids = lock_recover(&self.lifecycle).retry_ids_after(TEARDOWN_ORPHAN_GRACE);
         for id in ids {
@@ -1983,7 +1996,6 @@ mod tests {
         let id = "abandoned-carried";
         let carried = crate::acp::acp_client::CarriedPrompts::for_test(&["a"]);
         sup.abandon_carried_prompts(id, &carried);
-        assert!(!carried.is_empty());
         sup.retry_pending_teardowns().await;
         let stopped = store
             .replay_from(id, 0)
@@ -2001,6 +2013,65 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    /// A failed abandon append with a lease is owed to its stop debt.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_failed_abandon_append_with_a_lease_is_retried_once() {
+        let _home = isolate_home();
+        let (inner, store, _rx, _store_tmp) = channel_sink();
+        let sink = Arc::new(CompletionAppendFailure {
+            inner,
+            fail_stopped: true,
+            failed: std::sync::atomic::AtomicBool::new(false),
+        });
+        let sup = Supervisor::new(sink);
+        let id = "abandoned-with-lease";
+        let carried = crate::acp::acp_client::CarriedPrompts::for_test(&["a"]);
+        let (client, _client_tx) =
+            crate::acp::acp_client::AcpClient::fake_for_test(AcpSessionId(id.into()));
+        let lease = sup
+            .test_install_handle(id, client, WorkerKind::Attached, None)
+            .await;
+        sup.abandon_carried_prompts(id, &carried);
+        let debt = lease.pending_stop_completion().expect("Stopped is owed");
+        assert_eq!(debt.terminal, StopTerminal::Publish);
+        sup.shutdown(id).await.unwrap();
+        sup.retry_pending_teardowns().await;
+        let stopped = store
+            .replay_from(id, 0)
+            .into_iter()
+            .filter(|(_, event)| matches!(event, Event::Stopped { .. }))
+            .count();
+        assert_eq!(stopped, 1);
+        assert!(carried.is_empty());
+    }
+
+    /// A stop that took an orphaned `Stopped` and failed its inline write
+    /// with no lease parks it again for the periodic pass.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_failed_inline_write_without_a_lease_is_retried_by_the_teardown_pass() {
+        let _home = isolate_home();
+        let (inner, store, _rx, _store_tmp) = channel_sink();
+        let sink = Arc::new(CompletionAppendFailure {
+            inner,
+            fail_stopped: true,
+            failed: std::sync::atomic::AtomicBool::new(false),
+        });
+        let sup = Supervisor::new(sink.clone());
+        let id = "orphan-inline-failure";
+        lock_recover(&sup.orphan_stops).insert(id.into());
+        let _ = sup.shutdown(id).await;
+        assert!(sink.failed.load(std::sync::atomic::Ordering::SeqCst));
+        sup.retry_pending_teardowns().await;
+        let stopped = store
+            .replay_from(id, 0)
+            .into_iter()
+            .filter(|(_, event)| matches!(event, Event::Stopped { .. }))
+            .count();
+        assert_eq!(stopped, 1);
     }
 
     #[tokio::test]

@@ -259,9 +259,10 @@ impl<S: BroadcastSink> Supervisor<S> {
             .current_lease(session_id)
             .and_then(|lease| lease.carried_prompts())
             .is_some_and(|carried| carried.close_and_clear_with(&claim));
-        let from_orphan = lock_recover(&self.orphan_carried)
-            .remove(session_id)
-            .is_some_and(|carried| carried.close_and_clear_with(&claim));
+        let from_orphan = lock_recover(&self.orphan_stops).remove(session_id);
+        if from_orphan {
+            claim();
+        }
         #[cfg(test)]
         if let Some(hook) = self.carried_cleared_hook.lock().unwrap().take() {
             hook();
@@ -275,30 +276,35 @@ impl<S: BroadcastSink> Supervisor<S> {
     /// lease, to the periodic teardown pass.
     pub(crate) fn abandon_carried_prompts(&self, session_id: &str, carried: &CarriedPrompts) {
         let lease = lock_recover(&self.lifecycle).current_lease(session_id);
+        let mut orphaned = false;
         carried.end_turns(|| {
-            let persisted = super::publish_next_persisted(
-                self.sink.as_ref(),
-                &self.next_seqs,
-                session_id,
-                &Event::Stopped {
-                    reason: "user_stopped".into(),
-                },
-            )
-            .1;
+            let persisted = self.publish_user_stopped(session_id);
             if !persisted {
                 warn!(target: "acp.supervisor", session = %session_id, "abandoned carried prompts: Stopped write failed");
                 match &lease {
                     Some(lease) => {
                         lease.owe_stop_completion_with(Some("user_stopped"), StopTerminal::Publish)
                     }
-                    None => {
-                        lock_recover(&self.orphan_carried)
-                            .insert(session_id.to_string(), carried.clone());
-                    }
+                    None => orphaned = true,
                 }
             }
-            persisted || lease.is_some()
+            true
         });
+        if orphaned {
+            lock_recover(&self.orphan_stops).insert(session_id.to_string());
+        }
+    }
+
+    pub(super) fn publish_user_stopped(&self, session_id: &str) -> bool {
+        super::publish_next_persisted(
+            self.sink.as_ref(),
+            &self.next_seqs,
+            session_id,
+            &Event::Stopped {
+                reason: "user_stopped".into(),
+            },
+        )
+        .1
     }
 
     /// User-initiated "Force stop".

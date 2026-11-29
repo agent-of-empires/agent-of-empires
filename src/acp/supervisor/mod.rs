@@ -279,9 +279,10 @@ pub struct Supervisor<S: BroadcastSink> {
     /// Explicit restart requests currently operating on each session.
     restart_requests: RestartRequests,
     next_restart_request_id: AtomicU64,
-    /// Carried prompts whose abandonment failed to append with no lease; the
-    /// periodic teardown pass retries them.
-    orphan_carried: std::sync::Mutex<HashMap<String, crate::acp::acp_client::CarriedPrompts>>,
+    /// Sessions owing a `Stopped` whose append failed with no lease to carry
+    /// the debt; the periodic teardown pass retries them. Never held across
+    /// another lock.
+    orphan_stops: std::sync::Mutex<HashSet<String>>,
     spawn_requests: SpawnRequests,
     next_spawn_request_id: AtomicU64,
     next_stop_request_id: AtomicU64,
@@ -599,7 +600,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             ))),
             restart_requests: Arc::default(),
             next_restart_request_id: AtomicU64::new(1),
-            orphan_carried: std::sync::Mutex::default(),
+            orphan_stops: std::sync::Mutex::default(),
             spawn_requests: Arc::default(),
             next_spawn_request_id: AtomicU64::new(1),
             next_stop_request_id: AtomicU64::new(1),
