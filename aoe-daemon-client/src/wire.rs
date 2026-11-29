@@ -1088,6 +1088,10 @@ pub struct UpdateDiffBaseBody {
     /// Required for a workspace; absent for a single-repo session.
     #[serde(default)]
     pub repo: Option<String>,
+    /// Refuse with 409 `diff_base_superseded` unless the target's
+    /// `diff_base_generation` equals this. Absent writes unconditionally.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_generation: Option<u64>,
 }
 
 /// Missing fields preserve overrides; null restores inherited defaults.
@@ -1440,6 +1444,10 @@ pub struct SessionResponse {
     /// default, and auto-detection. See #970.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_branch_override: Option<String>,
+    /// Generation of `base_branch_override`; the token for a conditional write
+    /// when the session has no `workspace_repos`.
+    #[serde(default)]
+    pub diff_base_generation: u64,
     #[serde(default)]
     pub is_sandboxed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1750,6 +1758,8 @@ pub struct WorkspaceRepoSummary {
     pub base_branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_branch_override: Option<String>,
+    #[serde(default)]
+    pub diff_base_generation: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, JsonSchema)]

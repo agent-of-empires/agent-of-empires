@@ -54,6 +54,8 @@ export interface SessionResponse {
   base_branch?: string | null;
   /** Per-session diff base override. */
   base_branch_override?: string | null;
+  /** Token for a conditional diff-base write when `workspace_repos` is empty. */
+  diff_base_generation?: number;
   is_sandboxed: boolean;
   /** The Working directory is not a Repository, so Diff does not auto-open. */
   outside_repository?: boolean;
@@ -157,6 +159,8 @@ export interface WorkspaceRepoSummary {
   name: string;
   source_path: string;
   branch: string;
+  base_branch_override?: string | null;
+  diff_base_generation?: number;
 }
 
 export interface CleanupDefaults {

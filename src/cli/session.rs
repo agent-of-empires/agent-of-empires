@@ -385,6 +385,10 @@ pub struct SetBaseArgs {
     /// single-repo session.
     #[arg(long)]
     pub repo: Option<String>,
+    /// Refuse the write unless the target's diff base generation equals this
+    /// (shown by `aoe session show --json`). Without it the write is unconditional.
+    #[arg(long)]
+    pub expected_generation: Option<u64>,
 }
 
 #[tracing::instrument(target = "cli.session", skip_all, fields(profile = %profile))]
@@ -2941,27 +2945,15 @@ async fn set_base(profile: &str, args: SetBaseArgs) -> Result<()> {
     };
 
     let repo_name = target.repo_name.clone();
+    let expected_generation = args.expected_generation;
     storage.update(|instances, _groups| {
-        let stored = instances
-            .iter_mut()
-            .find(|i| i.id == id)
-            .ok_or_else(|| anyhow::anyhow!("Session not found: {}", args.identifier))?;
-        match repo_name.as_deref() {
-            Some(name) => {
-                let repo = stored
-                    .workspace_info
-                    .as_mut()
-                    .and_then(|ws| ws.repos.iter_mut().find(|r| r.name == name))
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "Repo '{}' is no longer part of this session; nothing was changed",
-                            name
-                        )
-                    })?;
-                repo.base_branch_override = new_value.clone();
-            }
-            None => stored.base_branch_override = new_value.clone(),
-        }
+        crate::session::diff_base::apply_diff_base_update(
+            instances,
+            &id,
+            repo_name.as_deref(),
+            new_value.clone(),
+            expected_generation,
+        )?;
         Ok(())
     })?;
 
@@ -3131,6 +3123,21 @@ mod restart_args_tests {
         );
         assert!(set_base(&["aoe", "set-base", "claude-3", "main", "--clear"]).is_err());
     }
+
+    #[test]
+    fn set_base_expected_generation_is_optional_and_numeric() {
+        let parse = |extra: &[&str]| {
+            let mut argv = vec!["aoe", "set-base", "claude-3", "main"];
+            argv.extend_from_slice(extra);
+            Cli::try_parse_from(argv).map(|cli| match cli.cmd {
+                SessionCommands::SetBase(args) => args.expected_generation,
+                _ => panic!("wrong subcommand"),
+            })
+        };
+        assert_eq!(parse(&[]).unwrap(), None);
+        assert_eq!(parse(&["--expected-generation", "7"]).unwrap(), Some(7));
+        assert!(parse(&["--expected-generation", "x"]).is_err());
+    }
 }
 
 #[cfg(test)]
@@ -3155,6 +3162,7 @@ mod set_base_target_tests {
                     branch_preexisting: false,
                     base_branch: None,
                     base_branch_override: None,
+                    diff_base_generation: 0,
                 })
                 .collect(),
             created_at: crate::time::Timestamp::now(),
@@ -3183,6 +3191,38 @@ mod set_base_target_tests {
             err.contains("--repo") && err.contains("api, web"),
             "should demand a repo and list them, got: {err}"
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn stale_expected_generation_is_refused_with_both_generations() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let storage = crate::session::Storage::new_unwatched("default").unwrap();
+        let inst = Instance::new("t", "/p");
+        let id = inst.id.clone();
+        storage
+            .update(|rows, _| {
+                rows.push(inst);
+                Ok(())
+            })
+            .unwrap();
+        let write = |value: &str, expected| {
+            storage.update(|rows, _| {
+                crate::session::diff_base::apply_diff_base_update(
+                    rows,
+                    &id,
+                    None,
+                    Some(value.into()),
+                    expected,
+                )?;
+                Ok(())
+            })
+        };
+        write("main", Some(0)).unwrap();
+        let err = write("dev", Some(0)).unwrap_err().to_string();
+        assert_eq!(err, "diff base changed since generation 0, current is 1");
+        let rows = storage.load().unwrap();
+        assert_eq!(rows[0].base_branch_override.as_deref(), Some("main"));
     }
 
     #[test]
