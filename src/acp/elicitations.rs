@@ -434,8 +434,8 @@ fn parse_field(
     Ok(question)
 }
 
-/// Normalize a form-mode `elicitation/create` request into the view model
-/// the structured view renders.
+/// Normalize an `elicitation/create` request (form or URL mode) into the view
+/// model the structured view renders.
 pub fn parse_elicitation(
     nonce: Nonce,
     request: &CreateElicitationRequest,
