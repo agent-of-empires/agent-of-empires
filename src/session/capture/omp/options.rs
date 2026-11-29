@@ -171,7 +171,6 @@ pub(super) fn omp_flag_consumes_next(flag: &str, next: Option<&str>) -> bool {
         "--skills",
         "--approval-mode",
         "--trusted-extension",
-        "--restore",
         "--alias",
         "--goal",
         "--system-prompt-template",
@@ -210,7 +209,7 @@ pub(super) fn omp_flag_consumes_next(flag: &str, next: Option<&str>) -> bool {
     let Some(next) = next else {
         return false;
     };
-    if flag == "--plan" || matches!(flag, "--resume" | "-r" | "--session") {
+    if flag == "--plan" || matches!(flag, "--resume" | "-r" | "--session" | "--restore") {
         return !next.starts_with('-') && !next.is_empty();
     }
     if STRING_FLAGS.contains(&flag) {
@@ -375,6 +374,8 @@ mod tests {
             ("--no-context-files 'reply ok'", "--no-context-files"),
             ("--goal 'fix the importer'", "--goal 'fix the importer'"),
             ("--restore abc123 'reply ok'", "--restore abc123"),
+            // `--restore` resumes like `--resume`, so a following flag survives.
+            ("--restore --cwd /work 'reply ok'", "--restore --cwd /work"),
             ("--warn-cost 5 'reply ok'", "--warn-cost 5"),
         ] {
             assert_eq!(
