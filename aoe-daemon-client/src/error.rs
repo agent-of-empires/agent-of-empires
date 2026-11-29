@@ -36,8 +36,8 @@ pub enum ApiErrorCode {
     CreationNotPending,
     CreateHookFailed,
     CreateOutcomeUnknown,
-    FavoriteSelectionRefused,
-    FavoriteNamespaceBusy,
+    PinSelectionRefused,
+    PinNamespaceBusy,
     OutcomeUnconfirmed,
     /// The project path is not a directory on the Daemon host.
     WorkingDirMissing,
@@ -48,6 +48,8 @@ pub enum ApiErrorCode {
     SmartRenameFailed,
     SmartRenameTimeout,
     GroupNotEmpty,
+    /// A Group created with `sessions` must name at least one Session.
+    GroupSessionsRequired,
     SessionNotRunning,
     /// A person's unsent text is in the terminal agent's input box.
     InputLineBusy,
@@ -56,6 +58,16 @@ pub enum ApiErrorCode {
     AccountSwapUnavailable,
     ModelPinned,
     UnknownAgent,
+    ProviderPluginInactive,
+    ProviderCallUndeclared,
+    ProviderRequestTooLarge,
+    ProviderResponseTooLarge,
+    ProviderNoWorker,
+    ProviderWorkerGone,
+    ProviderTimeout,
+    ProviderSuperseded,
+    ProviderMethodNotFound,
+    ProviderRejected,
     TerminalSwitchRefused(TerminalSwitchReason),
 }
 
@@ -89,8 +101,8 @@ impl ApiErrorCode {
             Self::CreationNotPending => "creation_not_pending",
             Self::CreateHookFailed => "create_hook_failed",
             Self::CreateOutcomeUnknown => "create_outcome_unknown",
-            Self::FavoriteSelectionRefused => "favorite_selection_refused",
-            Self::FavoriteNamespaceBusy => "favorite_namespace_busy",
+            Self::PinSelectionRefused => "pin_selection_refused",
+            Self::PinNamespaceBusy => "pin_namespace_busy",
             Self::OutcomeUnconfirmed => "outcome_unconfirmed",
             Self::WorkingDirMissing => "working_dir_missing",
             Self::BranchNotFound => "branch_not_found",
@@ -99,6 +111,7 @@ impl ApiErrorCode {
             Self::SmartRenameFailed => "smart_rename_failed",
             Self::SmartRenameTimeout => "smart_rename_timeout",
             Self::GroupNotEmpty => "group_not_empty",
+            Self::GroupSessionsRequired => "group_sessions_required",
             Self::SessionNotRunning => "session_not_running",
             Self::InputLineBusy => "input_line_busy",
             Self::SessionArchived => "session_archived",
@@ -106,6 +119,16 @@ impl ApiErrorCode {
             Self::AccountSwapUnavailable => "account_swap_unavailable",
             Self::ModelPinned => "model_pinned",
             Self::UnknownAgent => "unknown_agent",
+            Self::ProviderPluginInactive => "provider_plugin_inactive",
+            Self::ProviderCallUndeclared => "provider_call_undeclared",
+            Self::ProviderRequestTooLarge => "provider_request_too_large",
+            Self::ProviderResponseTooLarge => "provider_response_too_large",
+            Self::ProviderNoWorker => "provider_no_worker",
+            Self::ProviderWorkerGone => "provider_worker_gone",
+            Self::ProviderTimeout => "provider_timeout",
+            Self::ProviderSuperseded => "provider_superseded",
+            Self::ProviderMethodNotFound => "provider_method_not_found",
+            Self::ProviderRejected => "provider_rejected",
             Self::TerminalSwitchRefused(reason) => reason.as_str(),
         }
     }
@@ -122,7 +145,7 @@ impl ApiErrorCode {
             | Self::LifecycleSuperseded
             | Self::ProfileMismatch
             | Self::RuntimeEpochMismatch
-            | Self::FavoriteNamespaceBusy
+            | Self::PinNamespaceBusy
             | Self::ResumeFailed
             | Self::ManagedResumeRefused(_)
             | Self::SandboxMigrationDeferred
@@ -143,16 +166,26 @@ impl ApiErrorCode {
             | Self::AccountSwapUnavailable
             | Self::ModelPinned => StatusCode::CONFLICT,
             Self::PendingTargetGone => StatusCode::NOT_FOUND,
+            Self::ProviderPluginInactive | Self::ProviderCallUndeclared => StatusCode::NOT_FOUND,
+            Self::ProviderRequestTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::ProviderResponseTooLarge
+            | Self::ProviderWorkerGone
+            | Self::ProviderMethodNotFound
+            | Self::ProviderRejected => StatusCode::BAD_GATEWAY,
+            Self::ProviderNoWorker => StatusCode::SERVICE_UNAVAILABLE,
+            Self::ProviderTimeout => StatusCode::GATEWAY_TIMEOUT,
+            Self::ProviderSuperseded => StatusCode::CONFLICT,
             Self::TlsRequired => StatusCode::UPGRADE_REQUIRED,
             Self::CreateHookFailed
             | Self::WorkingDirMissing
             | Self::BranchNotFound
+            | Self::GroupSessionsRequired
             | Self::UnknownAgent => StatusCode::BAD_REQUEST,
             Self::SmartRenameSkipped => StatusCode::CONFLICT,
             Self::SmartRenameFailed | Self::PluginPreviewFailed => StatusCode::BAD_GATEWAY,
             Self::SmartRenameTimeout => StatusCode::GATEWAY_TIMEOUT,
             Self::StartFailed | Self::SandboxMigrationFailed => StatusCode::INTERNAL_SERVER_ERROR,
-            Self::FavoriteSelectionRefused => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::PinSelectionRefused => StatusCode::UNPROCESSABLE_ENTITY,
             Self::OutcomeUnconfirmed => StatusCode::SERVICE_UNAVAILABLE,
             Self::TerminalSwitchRefused(
                 TerminalSwitchReason::HandoffPending | TerminalSwitchReason::ContextUnconfirmed,
@@ -205,8 +238,8 @@ impl ApiErrorCode {
             b"tls_required" => Self::TlsRequired,
             b"runtime_epoch_mismatch" => Self::RuntimeEpochMismatch,
             b"create_outcome_unknown" => Self::CreateOutcomeUnknown,
-            b"favorite_selection_refused" => Self::FavoriteSelectionRefused,
-            b"favorite_namespace_busy" => Self::FavoriteNamespaceBusy,
+            b"pin_selection_refused" => Self::PinSelectionRefused,
+            b"pin_namespace_busy" => Self::PinNamespaceBusy,
             b"outcome_unconfirmed" => Self::OutcomeUnconfirmed,
             b"agent_hooks_not_approved" => Self::AgentHooksNotApproved,
             b"resume_failed" => Self::ResumeFailed,
@@ -226,6 +259,7 @@ impl ApiErrorCode {
             b"smart_rename_failed" => Self::SmartRenameFailed,
             b"smart_rename_timeout" => Self::SmartRenameTimeout,
             b"group_not_empty" => Self::GroupNotEmpty,
+            b"group_sessions_required" => Self::GroupSessionsRequired,
             b"session_not_running" => Self::SessionNotRunning,
             b"input_line_busy" => Self::InputLineBusy,
             b"session_archived" => Self::SessionArchived,
@@ -233,6 +267,16 @@ impl ApiErrorCode {
             b"account_swap_unavailable" => Self::AccountSwapUnavailable,
             b"model_pinned" => Self::ModelPinned,
             b"unknown_agent" => Self::UnknownAgent,
+            b"provider_plugin_inactive" => Self::ProviderPluginInactive,
+            b"provider_call_undeclared" => Self::ProviderCallUndeclared,
+            b"provider_request_too_large" => Self::ProviderRequestTooLarge,
+            b"provider_response_too_large" => Self::ProviderResponseTooLarge,
+            b"provider_no_worker" => Self::ProviderNoWorker,
+            b"provider_worker_gone" => Self::ProviderWorkerGone,
+            b"provider_timeout" => Self::ProviderTimeout,
+            b"provider_superseded" => Self::ProviderSuperseded,
+            b"provider_method_not_found" => Self::ProviderMethodNotFound,
+            b"provider_rejected" => Self::ProviderRejected,
             other => Self::TerminalSwitchRefused(
                 TerminalSwitchReason::ALL
                     .into_iter()

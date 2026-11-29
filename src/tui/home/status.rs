@@ -199,6 +199,11 @@ impl HomeView {
             && !self.session_feed.any_pending()
             && self.pending_namespace_intent.is_none()
             && self.pending_creation.is_none()
+            && self.runtime_outcome_messages.is_empty()
+            && self
+                .info_dialog
+                .as_ref()
+                .is_none_or(|dialog| dialog.title() != "Runtime change")
             && self.session_feed.native_interaction_available()
     }
 
@@ -621,7 +626,6 @@ impl HomeView {
             for (raw, current) in [
                 (row.trashed_at.as_deref(), &mut instance.trashed_at),
                 (row.archived_at.as_deref(), &mut instance.archived_at),
-                (row.favorited_at.as_deref(), &mut instance.favorited_at),
                 (row.snoozed_until.as_deref(), &mut instance.snoozed_until),
                 (row.pinned_at.as_deref(), &mut instance.pinned_at),
                 (
@@ -863,7 +867,7 @@ impl HomeView {
                                 self.canonical_metadata_lag = None;
                                 self.reload_failure_state.record_canonical(&Ok(()));
                                 self.observed_workspace_ordering = persisted_ordering;
-                                self.adopt_sidebar_view(snapshot.contents.sidebar_view);
+                                self.adopt_sidebar_view(snapshot.contents.sidebar_view.clone());
                                 metadata_changed |=
                                     self.session_feed.mark_snapshot_applied(snapshot);
                                 snapshot_applied = true;

@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use super::{OwnerLoadDiagnostic, ProfileMutation, RuntimeInfo, RuntimeSnapshot};
 
 pub(crate) enum NamespaceMutation {
+    CreateGroup(super::CreateGroupBody),
     CollapseGroup(super::CollapseGroupBody),
     MoveGroup(super::MoveGroupBody),
     DeleteGroup(super::DeleteGroupBody),

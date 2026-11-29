@@ -115,7 +115,7 @@ describe("first-run hint", () => {
     renderHint();
     const hint = await screen.findByTestId("suggestions-hint");
     expect(hint.textContent).toContain("based on your GitHub issues and PRs?");
-    expect(vi.mocked(reportFeatureUse).mock.calls).toEqual([["suggest_tip_shown"]]);
+    await waitFor(() => expect(vi.mocked(reportFeatureUse).mock.calls).toEqual([["suggest_tip_shown"]]));
     fireEvent.click(screen.getByTestId("suggestions-hint-open"));
     expect(screen.getByTestId("suggestions-setup-sheet")).toBeTruthy();
     expect(vi.mocked(reportFeatureUse).mock.calls).toEqual([
