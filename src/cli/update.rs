@@ -40,7 +40,8 @@ const MIGRATION_WARNING: &str = "WARNING: moving to a nightly or an older releas
 your data so that a stable build cannot read it until the next stable release.";
 
 const NOT_TARBALL: &str = "--channel and --version need an install-script (tarball) install. \
-Reinstall with scripts/install.sh --channel or --version; see docs/installation.md.";
+Reinstall with:\n\n    curl -fsSL https://raw.githubusercontent.com/agent-of-empires/agent-of-empires/main/scripts/install.sh | bash -s -- --channel nightly\n\n\
+Use --version TAG for one exact release; see docs/installation.md.";
 
 #[tracing::instrument(target = "cli.session", skip_all)]
 pub async fn run(args: UpdateArgs) -> Result<()> {
