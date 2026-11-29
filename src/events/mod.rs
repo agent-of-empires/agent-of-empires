@@ -353,6 +353,7 @@ pub fn prune_retention(
     }
 }
 
+/// `try_scan` that logs a failure and returns no rows.
 pub fn scan(
     conn: &Connection,
     schema: &Schema,
@@ -361,6 +362,20 @@ pub fn scan(
     order: Order,
     limit: Option<usize>,
 ) -> Vec<(u64, String)> {
+    try_scan(conn, schema, topic, bound, order, limit).unwrap_or_else(|e| {
+        warn!(target: "events", "scan for {topic}: {e}");
+        Vec::new()
+    })
+}
+
+pub fn try_scan(
+    conn: &Connection,
+    schema: &Schema,
+    topic: &str,
+    bound: SeqBound,
+    order: Order,
+    limit: Option<usize>,
+) -> rusqlite::Result<Vec<(u64, String)>> {
     // Clamp before the cast so a `u64::MAX` cursor does not wrap negative.
     let (predicate, mut values) = match bound {
         SeqBound::After(v) => ("seq > ?", vec![v]),
@@ -379,13 +394,7 @@ pub fn scan(
          WHERE session_id = ? AND {predicate}
          ORDER BY seq {order_sql}{limit_sql}"
     );
-    let mut stmt = match conn.prepare(&sql) {
-        Ok(s) => s,
-        Err(e) => {
-            warn!(target: "events", "prepare scan for {topic}: {e}");
-            return Vec::new();
-        }
-    };
+    let mut stmt = conn.prepare(&sql)?;
     let map_row = |row: &rusqlite::Row| {
         let seq: i64 = row.get(0)?;
         let json: String = row.get(1)?;
@@ -399,22 +408,8 @@ pub fn scan(
             .into_iter()
             .map(|v| Value::Integer(i64::try_from(v).unwrap_or(i64::MAX))),
     );
-    let rows = stmt.query_map(params_from_iter(args), map_row);
-    let rows = match rows {
-        Ok(r) => r,
-        Err(e) => {
-            warn!(target: "events", "query scan for {topic}: {e}");
-            return Vec::new();
-        }
-    };
-    let mut out = Vec::new();
-    for row in rows {
-        match row {
-            Ok(pair) => out.push(pair),
-            Err(e) => warn!(target: "events", "row error: {e}"),
-        }
-    }
-    out
+    let rows = stmt.query_map(params_from_iter(args), map_row)?.collect();
+    rows
 }
 
 pub fn highest_seq(conn: &Connection, schema: &Schema, topic: &str) -> u64 {

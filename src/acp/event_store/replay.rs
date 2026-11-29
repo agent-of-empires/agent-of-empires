@@ -98,14 +98,15 @@ impl EventStore {
         page
     }
 
-    /// Like `replay_page`, with the replay floor from the same snapshot.
+    /// Like `replay_page`, with the replay floor from the same snapshot. A failed read is an
+    /// error, not an empty page.
     pub fn replay_page_with_floor(
         &self,
         session_id: &str,
         since: u64,
         limit: Option<usize>,
-    ) -> ReplaySnapshot {
-        let (page, floor) = self.page_with(
+    ) -> rusqlite::Result<ReplaySnapshot> {
+        let (page, floor) = self.try_page_with(
             session_id,
             SeqBound::After(since),
             Order::Asc,
@@ -118,8 +119,8 @@ impl EventStore {
                     super::RETENTION_PINNED_EVENT_DISCRIMINANTS,
                 )
             },
-        );
-        ReplaySnapshot { page, floor }
+        )?;
+        Ok(ReplaySnapshot { page, floor })
     }
 
     /// Up to `limit` events closest below `before`, oldest first. When older
@@ -252,31 +253,39 @@ impl EventStore {
         order: Order,
         limit: Option<usize>,
     ) -> ReplayPage {
-        self.page_with(session_id, bound, order, limit, |_| ()).0
+        self.try_page_with(session_id, bound, order, limit, |_| ())
+            .map(|(page, ())| page)
+            .unwrap_or_else(|e| {
+                warn!(target: "acp.event_store", "replay page for {session_id}: {e}");
+                ReplayPage {
+                    events: Vec::new(),
+                    last_scanned_seq: None,
+                    has_more: false,
+                    highest_seq: 0,
+                    lowest_seq: None,
+                }
+            })
     }
 
     /// Read a page and run `extra` on the same snapshot connection.
-    fn page_with<T>(
+    fn try_page_with<T>(
         &self,
         session_id: &str,
         bound: SeqBound,
         order: Order,
         limit: Option<usize>,
         extra: impl FnOnce(&rusqlite::Connection) -> T,
-    ) -> (ReplayPage, T) {
+    ) -> rusqlite::Result<(ReplayPage, T)> {
         let conn = self.reader();
         // One snapshot, so the bounds agree with the rows while writes land.
-        let snapshot = conn
-            .unchecked_transaction()
-            .map_err(|e| warn!(target: "acp.event_store", "replay snapshot for {session_id}: {e}"))
-            .ok();
+        let snapshot = conn.unchecked_transaction()?;
         let highest_seq = events::highest_seq(&conn, &self.schema, session_id);
         let lowest_seq = events::lowest_seq(&conn, &self.schema, session_id);
         #[cfg(test)]
         tests::AFTER_BOUNDS.with(|hook| hook.take().map(|run| run()));
         // One probe row past `limit` detects `has_more` without a second query.
         let probe = limit.map(|n| n.saturating_add(1));
-        let rows = events::scan(&conn, &self.schema, session_id, bound, order, probe);
+        let rows = events::try_scan(&conn, &self.schema, session_id, bound, order, probe)?;
         let extra = extra(&conn);
         drop(snapshot);
         let (events, last_scanned_seq, has_more) = decode_rows(session_id, rows, limit);
@@ -287,7 +296,7 @@ impl EventStore {
             highest_seq,
             lowest_seq,
         };
-        (page, extra)
+        Ok((page, extra))
     }
 }
 
@@ -327,7 +336,9 @@ mod tests {
     use super::*;
 
     fn bounds(store: &EventStore, session_id: &str) -> (Option<u64>, u64) {
-        let snapshot = store.replay_page_with_floor(session_id, 0, Some(1));
+        let snapshot = store
+            .replay_page_with_floor(session_id, 0, Some(1))
+            .unwrap();
         (snapshot.floor, snapshot.highest_seq)
     }
 
@@ -698,14 +709,17 @@ mod tests {
                 record_from(&other, "s-1", 5, (5..=8).map(|_| Event::ThinkingStarted));
             })))
         });
-        let snapshot = store.replay_page_with_floor("s-1", 0, Some(10));
+        let snapshot = store.replay_page_with_floor("s-1", 0, Some(10)).unwrap();
         assert_eq!(
             (seqs(&snapshot.events), snapshot.highest_seq, snapshot.floor),
             (vec![1, 2, 3, 4], 4, Some(1)),
             "rows, head and floor must come from one snapshot"
         );
         assert_eq!(
-            store.replay_page_with_floor("s-1", 0, Some(10)).floor,
+            store
+                .replay_page_with_floor("s-1", 0, Some(10))
+                .unwrap()
+                .floor,
             Some(5)
         );
     }
