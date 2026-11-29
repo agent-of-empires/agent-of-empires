@@ -33,6 +33,8 @@ pub enum WsError {
     Daemon(#[from] DaemonClientError),
     #[error("websocket closed unexpectedly (code {0:?})")]
     UnexpectedClose(Option<CloseCode>),
+    #[error("Daemon protocol {actual} does not match this aoe's {expected}; restart the daemon or match aoe versions")]
+    ProtocolSkew { expected: u16, actual: u16 },
     #[error("failed to parse websocket frame")]
     Parse,
 }
