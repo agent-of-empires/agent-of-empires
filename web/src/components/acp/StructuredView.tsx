@@ -179,14 +179,10 @@ export function StructuredViewRoot({ active = true, children }: { active?: boole
   const { keyboardHeight } = useMobileKeyboard();
   const { settings } = useWebSettings();
   const coarse = useIsCoarsePointer();
-  const [paneFocused, setPaneFocused] = useState(false);
   return (
     <div
       data-testid="structured-view-root"
-      data-pane-focused={paneFocused || undefined}
-      onFocus={() => setPaneFocused(true)}
-      onBlur={(e) => setPaneFocused(e.currentTarget.contains(e.relatedTarget))}
-      className="acp-conversation-scope relative flex h-full flex-col bg-surface-900 text-text-primary max-md:[&:has(>[data-phone-banners]:empty)_[data-phone-transcript]]:pt-[calc(var(--phone-overlay-top,0px)+1.5rem)]"
+      className="group/pane acp-conversation-scope relative flex h-full flex-col bg-surface-900 text-text-primary max-md:[&:has(>[data-phone-banners]:empty)_[data-phone-transcript]]:pt-[calc(var(--phone-overlay-top,0px)+1.5rem)]"
       style={
         {
           ...structuredViewRootStyle(active ? keyboardHeight : 0),
@@ -200,7 +196,7 @@ export function StructuredViewRoot({ active = true, children }: { active?: boole
         aria-hidden="true"
         data-pane-frame
         className={`pointer-events-none absolute inset-0 z-10 ring-inset transition-shadow ${
-          coarse ? "" : `ring-1 ${paneFocused ? "ring-terminal-active" : "ring-surface-700/40"}`
+          coarse ? "" : "ring-1 ring-surface-700/40 group-focus-within/pane:ring-terminal-active"
         }`}
       />
       {children}

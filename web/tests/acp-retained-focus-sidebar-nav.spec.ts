@@ -2,7 +2,7 @@ import { test, expect } from "./helpers/mockedTest";
 import { mockStructuredSessionApis } from "./helpers/structuredSessionMocks";
 import { mockSessionsList } from "./helpers/sessions";
 import { clickSidebarSession } from "./helpers/sidebar";
-import type { Locator, Page } from "@playwright/test";
+import type { Page } from "@playwright/test";
 
 // Desktop fine pointer with retained structured views: selecting a retained
 // session in the sidebar must hand typing focus to that session's composer
@@ -62,13 +62,17 @@ test("sidebar A to B to A focuses retained A's composer and typing reaches only 
   await expect(composerA).toBeFocused();
 
   // The pane frame brightens while the composer holds focus and dims once focus leaves.
-  const frameOf = (composer: Locator) => composer.locator('xpath=ancestor::*[@data-testid="structured-view-root"]');
-  await expect(frameOf(composerA)).toHaveAttribute("data-pane-focused", "true");
-  await expect(frameOf(composerA).locator("[data-pane-frame]")).toHaveClass(/ring-terminal-active/);
-
+  const frame = composerA
+    .locator('xpath=ancestor::*[@data-testid="structured-view-root"]')
+    .locator("[data-pane-frame]");
+  const settledShadow = () =>
+    frame.evaluate(async (el) => {
+      await Promise.all(el.getAnimations().map((a) => a.finished));
+      return getComputedStyle(el).boxShadow;
+    });
+  const focusedShadow = await settledShadow();
   await composerA.blur();
-  await expect(frameOf(composerA)).not.toHaveAttribute("data-pane-focused");
-  await expect(frameOf(composerA).locator("[data-pane-frame]")).toHaveClass(/ring-surface-700\/40/);
+  expect(await settledShadow()).not.toBe(focusedShadow);
   await composerA.focus();
   await expect(composerA).toBeFocused();
 
