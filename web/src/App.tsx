@@ -196,6 +196,7 @@ const DiffFileViewer = lazyView(
 const LazySessionWizard = lazyView(
   () => import("./components/session-wizard/SessionWizard").then((m) => m.SessionWizard),
   (p) => <WizardLoading onClose={p.onClose} opener={p.opener ?? null} />,
+  (p) => <WizardLoading failed onClose={p.onClose} opener={p.opener ?? null} />,
 );
 // Captures the opener above the lazy boundary, so the loading modal and the wizard restore focus to the same element.
 function SessionWizard(props: Omit<ComponentProps<typeof LazySessionWizard>, "opener">) {

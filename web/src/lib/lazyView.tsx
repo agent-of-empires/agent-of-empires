@@ -11,15 +11,21 @@ const loadFailed = (
   </div>
 );
 
-/** Code-split a view: renders `fallback` (given the view's props if a function) until `load` resolves, then the component with the same props. */
+/**
+ * Code-split a view: renders `fallback` (given the view's props if a function) until `load` resolves, then the
+ * component with the same props. `failed` replaces the default Reload panel when the import rejects.
+ */
 export function lazyView<P extends object>(
   load: () => Promise<ComponentType<P>>,
   fallback: ReactNode | ((props: P) => ReactNode),
+  failed?: ReactNode | ((props: P) => ReactNode),
 ) {
   const Lazy = lazy(() => load().then((component) => ({ default: component })));
   return function LazyView(props: P) {
     return (
-      <ErrorBoundary fallback={loadFailed}>
+      <ErrorBoundary
+        fallback={failed === undefined ? loadFailed : typeof failed === "function" ? failed(props) : failed}
+      >
         <Suspense fallback={typeof fallback === "function" ? fallback(props) : fallback}>
           <Lazy {...(props as P & JSX.IntrinsicAttributes)} />
         </Suspense>

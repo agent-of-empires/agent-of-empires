@@ -29,10 +29,15 @@ function StubWizard({ onClose, opener }: WizardProps) {
 /** Mirrors App: the opener is captured above the lazy boundary and shared by the fallback and the wizard. */
 function setup() {
   let release!: () => void;
-  const loaded = new Promise<void>((resolve) => (release = resolve));
+  let fail!: () => void;
+  const loaded = new Promise<void>((resolve, reject) => {
+    release = resolve;
+    fail = () => reject(new Error("chunk"));
+  });
   const Lazy = lazyView<WizardProps>(
     () => loaded.then(() => StubWizard as ComponentType<WizardProps>),
     (p) => <WizardLoading onClose={p.onClose} opener={p.opener ?? null} />,
+    (p) => <WizardLoading failed onClose={p.onClose} opener={p.opener ?? null} />,
   );
   function Host({ onClose }: { onClose: () => void }) {
     const [opener] = useState(() => document.activeElement as HTMLElement | null);
@@ -41,7 +46,7 @@ function setup() {
   const opener = document.createElement("button");
   document.body.append(opener);
   opener.focus();
-  return { opener, release, Host };
+  return { opener, release, fail, Host };
 }
 
 describe("WizardLoading", () => {
@@ -71,6 +76,22 @@ describe("WizardLoading", () => {
     const { opener, Host } = setup();
     const onClose = vi.fn();
     const view = render(<Host onClose={onClose} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(onClose).toHaveBeenCalledOnce();
+    view.unmount();
+    expect(document.activeElement).toBe(opener);
+  });
+
+  it("offers Close and Reload when the chunk fails, and Close restores the opener", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { opener, fail, Host } = setup();
+    const onClose = vi.fn();
+    const view = render(<Host onClose={onClose} />);
+
+    await act(async () => fail());
+    expect(await screen.findByText("Couldn't load the wizard.")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Reload" })).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
     expect(onClose).toHaveBeenCalledOnce();
