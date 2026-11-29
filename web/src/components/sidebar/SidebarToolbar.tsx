@@ -20,6 +20,9 @@ export function SidebarToolbar({
   pluginSortRef,
   onPluginSortChange,
   lockReason,
+  onNewGroup,
+  newGroupDisabled,
+  newGroupLocked,
   hasFacets,
   facetsActive,
   facetOpen,
@@ -41,6 +44,9 @@ export function SidebarToolbar({
   onPluginSortChange: (ref: PluginSortRef) => void;
   /** Why this viewer cannot change the shared view: a read-only Daemon or CityHall. */
   lockReason: string | null;
+  onNewGroup: () => void;
+  newGroupDisabled: boolean;
+  newGroupLocked: boolean;
   hasFacets: boolean;
   facetsActive: boolean;
   facetOpen: boolean;
@@ -97,6 +103,9 @@ export function SidebarToolbar({
             pluginSortRef={pluginSortRef}
             onPluginSortChange={onPluginSortChange}
             lockReason={lockReason}
+            onNewGroup={onNewGroup}
+            newGroupDisabled={newGroupDisabled}
+            newGroupLocked={newGroupLocked}
             filterOpen={filterOpen}
             filterActive={filterActive}
             onToggleFilter={onToggleFilter}

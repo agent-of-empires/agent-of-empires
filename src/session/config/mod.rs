@@ -798,7 +798,7 @@ fn default_replay_events() -> u32 {
     0
 }
 
-pub use aoe_daemon_client::{GroupByMode, SidebarView, SortOrder};
+pub use aoe_daemon_client::{ClientKind, GroupByMode, SidebarView, SortOrder};
 
 /// Decodes an optional value, reading one this build cannot decode (such as a removed enum
 /// variant) as `None`.
@@ -816,6 +816,8 @@ impl AppStateConfig {
         SidebarView {
             group_by: self.group_by.unwrap_or_default(),
             sort: self.sort_order.unwrap_or_default(),
+            changed_by: self.sidebar_view_changed_by,
+            web_plugin_sort: None,
         }
     }
 }
@@ -920,6 +922,13 @@ pub struct AppStateConfig {
         skip_serializing_if = "Option::is_none"
     )]
     pub group_by: Option<GroupByMode>,
+
+    #[serde(
+        default,
+        deserialize_with = "unknown_as_none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub sidebar_view_changed_by: Option<ClientKind>,
 
     /// Last directory the user navigated to in the new-session dir picker.
     /// Restored on subsequent opens so users don't re-navigate every time.

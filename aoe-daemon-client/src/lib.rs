@@ -853,10 +853,11 @@ impl DaemonClient {
         self.request_mutation(request, epoch).await
     }
 
-    /// Create an explicit group, rejecting an existing path rather than merging it.
+    /// Create an explicit group, rejecting an existing path rather than merging it, and
+    /// move any `sessions` into it in the same commit.
     pub async fn create_group(
         &self,
-        group: &GroupLocation,
+        group: &CreateGroupBody,
         epoch: &str,
     ) -> Result<RuntimeCursor, DaemonClientError> {
         let url = self

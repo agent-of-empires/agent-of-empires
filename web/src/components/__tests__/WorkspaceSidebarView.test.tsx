@@ -86,26 +86,33 @@ describe("the sidebar view button", () => {
     expect(onGroupByChange).toHaveBeenCalledWith("group");
   });
 
-  it.each<[Partial<Props>, string]>([
-    [{ readOnly: true }, "This Daemon is read-only."],
-    [{ canArrangeView: false }, "Managed by CityHall."],
-  ])("shows a viewer who cannot change the shared choices which ones apply, and why: %j", (over, reason) => {
-    const onSortChange = vi.fn();
-    renderSidebar([ws("a")], { ...over, groupBy: "project", sort: "custom", onSortChange });
+  it.each<[string, Partial<Props>, string, boolean]>([
+    ["read-only", { readOnly: true }, "This Daemon is read-only.", false],
+    ["CityHall", { canArrangeView: false }, "Managed by CityHall.", true],
+  ])("shows a viewer who cannot change the view the current choice and why: %s", (_, over, reason, canCreate) => {
+    const onGroupByChange = vi.fn();
+    renderSidebar([ws("a")], { ...over, groupBy: "project", onGroupByChange });
     const menu = openMenu();
-    const line = screen.getByTestId("sidebar-view-lock-reason");
-    expect(line.textContent).toBe(reason);
+    expect(menu.getAttribute("aria-describedby")).toBe(within(menu).getByText(reason).id);
     const radios = within(menu).getAllByRole("menuitemradio");
-    for (const item of radios) {
-      expect(item.getAttribute("aria-disabled")).toBe("true");
-      expect(item.getAttribute("aria-describedby")).toBe(line.id);
-    }
-    // The checked choice takes focus and the arrow keys reach the rest.
-    expect(document.activeElement).toBe(radios[0]);
-    fireEvent.keyDown(document.activeElement!, { key: "ArrowDown" });
-    expect(document.activeElement).toBe(radios[1]);
-    fireEvent.click(radios[3]!);
-    expect(onSortChange).not.toHaveBeenCalled();
+    for (const item of radios) expect(item.getAttribute("aria-disabled")).toBe("true");
+    expect(radios.find((r) => r.getAttribute("aria-checked") === "true")?.textContent).toBe("Repository");
+    fireEvent.click(within(menu).getByText("Groups"));
+    expect(onGroupByChange).not.toHaveBeenCalled();
+    const newGroup = within(menu).getByRole("menuitem", { name: "+ New group…" });
+    // A read-only Daemon keeps it reachable, described by the reason, as the choices are.
+    expect([(newGroup as HTMLButtonElement).disabled, newGroup.getAttribute("aria-disabled")]).toEqual([
+      false,
+      canCreate ? null : "true",
+    ]);
+    fireEvent.click(newGroup);
+    expect(!!screen.queryByRole("dialog", { name: "New group" })).toBe(canCreate);
+  });
+
+  it.each(["project", "group"] as const)("ends the Group by list with New group under %s", (groupBy) => {
+    renderSidebar([ws("a")], { groupBy });
+    const items = Array.from(openMenu().querySelectorAll("[role^=menuitem]"));
+    expect(items.map((i) => i.textContent)[2]).toBe("+ New group…");
   });
 });
 
