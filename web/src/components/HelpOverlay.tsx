@@ -4,6 +4,8 @@ import { CloseButton, Dialog } from "./Dialog";
 
 interface Props {
   onClose: () => void;
+  /** Passed by the lazy loader; the overlay takes no focus, so the opener keeps it. */
+  opener?: HTMLElement | null;
 }
 
 const TERMINAL_SHORTCUTS = [

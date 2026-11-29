@@ -198,6 +198,17 @@ use status::{
 use tmux_session::tmux_env_session_name_for_instance_id;
 use types::{deserialize_session_id, is_zero_u64, is_zero_u8};
 
+/// The hook file as the last capture saw it. A later poll that finds the same
+/// status and mtime, with no age bound crossed since `read_at`, and the same
+/// detector, has no new hook evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HookStamp {
+    pub status: Status,
+    pub modified: std::time::SystemTime,
+    pub read_at: std::time::SystemTime,
+    pub detector: Option<usize>,
+}
+
 /// Runtime bookkeeping that one pane detection leaves for the next.
 ///
 /// Not persisted, and no poller owns the row it decides on: the TUI polls a
@@ -232,6 +243,8 @@ pub struct DetectionState {
     /// flipped parked sessions between Idle and Running every few seconds.
     pub pending: Option<Status>,
     pub observation_key: Option<tmux::ObservationKey>,
+    /// The hook file at the last capture; `None` when there was none or its mtime was unreadable.
+    pub hook: Option<HookStamp>,
     /// Whether the last verdict was an Error for a pane that ended, so a poll that reuses it can
     /// still reconcile the remedy a refused restart needs.
     pub ended: bool,

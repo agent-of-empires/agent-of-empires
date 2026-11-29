@@ -19,6 +19,10 @@ impl Instance {
         self.ever_confirmed_present = prior.ever_confirmed_present;
         self.unknown_since = prior.unknown_since;
         self.detection = prior.detection;
+        // The evidence describes the prior status; a skipped capture would keep this row's.
+        if self.status != prior.status {
+            self.detection.captured_at = None;
+        }
         self.pane_dead_observed = prior.pane_dead_observed;
         self.agent_pane = std::mem::take(&mut prior.agent_pane);
         self.auxiliary = std::mem::take(&mut prior.auxiliary);
@@ -1960,5 +1964,19 @@ mod tests {
             reloaded.last_error_evidence, None,
             "a newer launch cannot inherit stale evidence"
         );
+    }
+
+    /// A reload that moves the status away from what the capture described must not skip the next one.
+    #[test]
+    fn reload_keeps_capture_evidence_only_for_the_same_status() {
+        for (fresh, want) in [(Status::Idle, Some(7)), (Status::Running, None)] {
+            let mut prior = inst();
+            prior.status = Status::Idle;
+            prior.detection.captured_at = Some(7);
+            let mut reloaded = inst();
+            reloaded.status = fresh;
+            reloaded.inherit_runtime(prior, false);
+            assert_eq!(reloaded.detection.captured_at, want, "{fresh:?}");
+        }
     }
 }

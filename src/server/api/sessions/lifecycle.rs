@@ -1388,6 +1388,7 @@ pub async fn force_smart_rename(
             .expect("smart_rename_attempted poisoned");
         attempted.remove(&id);
     }
+    state.runtime.bump_projection();
 
     use crate::session::smart_rename::SmartRenameError;
     let Err(err) = crate::session::smart_rename::try_smart_rename(

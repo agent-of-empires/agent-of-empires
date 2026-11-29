@@ -4345,6 +4345,15 @@ pub(crate) type ReadFile<'a> = &'a dyn Fn(&Path) -> FileRead;
 pub(crate) fn read_file(path: &Path) -> FileRead {
     FileRead {
         dir: path.parent().and_then(|dir| fs::canonicalize(dir).ok()),
+        ..read_file_bytes(path)
+    }
+}
+
+/// [`read_file`] without the directory identity, for a file whose location is compared
+/// only through its bytes.
+pub(crate) fn read_file_bytes(path: &Path) -> FileRead {
+    FileRead {
+        dir: None,
         content: fs::read(path)
             .map(std::sync::Arc::from)
             .map_err(|error| (error.kind(), fs::symlink_metadata(path).is_ok())),

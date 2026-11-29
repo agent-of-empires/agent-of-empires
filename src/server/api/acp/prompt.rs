@@ -253,8 +253,8 @@ pub(crate) enum PromptSubmitError {
     QueuedPromptGone,
     QueuedPromptChanged,
     QueuedAttachmentsMissing,
-    /// A foreground prompt's start was refused because a newer stop won (409); the prompt
-    /// was neither sent nor queued.
+    /// A foreground prompt's start was refused, or its launch cancelled after admission,
+    /// because a newer stop won (409); the prompt was neither sent nor queued.
     StopFenced,
     /// The dispatch chose the queue, or the prompt was held for the login or a failed hook,
     /// and the enqueue was refused, e.g. a full queue (429).
@@ -356,15 +356,16 @@ pub(crate) async fn submit_prompt(
     // A prompt typed on a foreground surface to a stop-fenced session starts it like an
     // idle wake. The resume admits against this observed intent, so a newer stop wins and
     // refuses the prompt. MCP, plugin and automated prompts keep waiting behind the fence.
-    let mut observed_stop = None;
-    let dispatch = if !req.no_revive
+    let foreground_start = !req.no_revive
         && req.queued_prompt_id.is_none()
         && matches!(
             req.origin,
             crate::daemon::PromptOrigin::Dashboard
                 | crate::daemon::PromptOrigin::Tui
                 | crate::daemon::PromptOrigin::Cli
-        )
+        );
+    let mut observed_stop = None;
+    let dispatch = if foreground_start
         && matches!(
             dispatch,
             PromptDispatch::Queued {
@@ -482,6 +483,16 @@ pub(crate) async fn submit_prompt(
         }
         None => caller,
     };
+    // A foreground start also treats a stop landing after admission as newer than the
+    // stop it saw, even when none was in force at the send.
+    let stop_baseline = match &observed_stop {
+        Some(observed) => Some(observed.clone()),
+        None if foreground_start => {
+            Some(crate::process::worker_registry::stop_intent(id).unwrap_or(None))
+        }
+        None => None,
+    };
+    let stops_before = state.acp_supervisor.launch_cancelling_stops(id);
     let outcome = state
         .session_service
         .send_turn_observing(
@@ -558,6 +569,17 @@ pub(crate) async fn submit_prompt(
         }
         // Admission refused the start because a newer stop won the race.
         Err(SendTurnError::ResumeFailed(SupervisorError::StopSuperseded(_))) => {
+            return Err(PromptSubmitError::StopFenced);
+        }
+        // A stop landing after admission cancelled the launch; it is not a transient failure.
+        Err(
+            SendTurnError::WorkerNotReady
+            | SendTurnError::ResumeFailed(SupervisorError::SpawnCancelled(_)),
+        ) if stop_baseline.is_some()
+            && (state.acp_supervisor.launch_cancelling_stops(id) != stops_before
+                || state.acp_supervisor.stop_in_flight(id)
+                || stop_moved_past(id, stop_baseline.as_ref())) =>
+        {
             return Err(PromptSubmitError::StopFenced);
         }
         Err(e) => return Err(PromptSubmitError::Turn(e)),

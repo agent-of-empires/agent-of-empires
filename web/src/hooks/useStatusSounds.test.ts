@@ -100,7 +100,7 @@ describe("useStatusSounds", () => {
       view.result.current.onSoundDue("b", "idle");
     });
     await step([at("a", "Running"), at("b", "Running")]);
-    await step([at("a", "Idle"), at("b", "Error")]);
+    await step([at("a", "Idle"), at("b", "Stopped")]);
     await vi.waitFor(() => expect(playedSounds()).toHaveLength(1));
     expect(playedSounds()).toEqual(["idle"]);
     // b's cue is gone: going Idle later waits for its own dwell instead of sounding at once.
@@ -114,7 +114,8 @@ describe("useStatusSounds", () => {
     act(() => view.result.current.cancelCue("a")); // a Running push leaves the row unchanged
     await step([at("a", "Running")]);
     await step([at("a", "Idle")]); // the new Idle interval has not dwelt yet
-    await expectOnlyProbeSounds([at("a", "Idle")]);
+    await act(async () => {});
+    expect(playedSounds()).toEqual([]);
   });
 
   it("stays silent for a late cue about a session first seen by the refreshed list", async () => {
@@ -168,6 +169,16 @@ describe("useStatusSounds", () => {
     await step([at("a", "Waiting")]);
     await vi.waitFor(() => expect(playedSounds()).toHaveLength(1));
     expect(playedSounds()).toEqual(["waiting"]);
+  });
+
+  it("plays after the dwell when the session list keeps its identity across polls", async () => {
+    mount([at("a", "Running")]);
+    const waiting = [at("a", "Waiting")];
+    await step(waiting);
+    await act(async () => {
+      vi.advanceTimersByTime(6000);
+    });
+    await vi.waitFor(() => expect(playedSounds()).toEqual(["waiting"]));
   });
 
   it("is silent for sessions already present on load", async () => {

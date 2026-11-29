@@ -1340,7 +1340,7 @@ async fn tail(session: &str, since: u64) -> Result<()> {
                 eprintln!("warning: ring buffer lagged; some events lost. Refetch with `aoe acp history <session>`.");
             }
             Ok(WsMessage::TranscriptSnapshot(_))
-            | Ok(WsMessage::TranscriptDelta(_))
+            | Ok(WsMessage::TranscriptDelta { .. })
             | Ok(WsMessage::ReducedState { .. }) => {}
             Err(e) => {
                 eprintln!("ws error: {e}");
