@@ -381,26 +381,19 @@ fn credential_line(host: &str, username: &str, token: &str) -> String {
     )
 }
 
-/// Write a secret so it is owner-only from the moment it exists.
+/// Write a secret owner-only, replacing `path` atomically so a failure keeps the old file.
 pub(crate) fn write_owner_only(path: &Path, contents: &str) -> std::io::Result<()> {
     use std::io::Write;
 
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(path)?;
-    // `mode` only applies when the file is created, and boot reruns this over an
-    // existing file, so narrow the one already on disk as well.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    }
-    file.write_all(contents.as_bytes())
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    // Created 0600 on unix, and dropped (removed) if anything below fails.
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(contents.as_bytes())?;
+    file.persist(path).map_err(|e| e.error)?;
+    Ok(())
 }
 
 /// Drop any `user[:password]@` from a remote URL.
@@ -692,6 +685,24 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "fresh");
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600, "mode was {:o}", mode & 0o777);
+    }
+
+    #[test]
+    fn a_failed_owner_only_write_keeps_the_old_file_and_leaves_no_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory cannot be replaced by a file, so the final rename fails.
+        let target = dir.path().join("git-credentials");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("old"), "keep").unwrap();
+
+        assert!(write_owner_only(&target, "fresh").is_err());
+
+        assert_eq!(std::fs::read_to_string(target.join("old")).unwrap(), "keep");
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["git-credentials"], "left a temp file behind");
     }
 
     fn mcp(name: &str, url: &str, headers: &[(&str, &str)]) -> BundleMcpServer {
