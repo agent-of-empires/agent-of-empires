@@ -17997,3 +17997,65 @@ async fn snooze_refuses_while_a_lifecycle_reservation_is_held() -> anyhow::Resul
         .all(|row| row.snoozed_until.is_some()));
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn a_sandboxed_restart_onto_a_host_only_agent_is_refused_before_anything_changes() {
+    let _app = crate::session::test_support::isolate_app_dir();
+    let project = tempfile::tempdir().unwrap();
+    let mut row = Instance::new("host-only-swap", project.path().to_str().unwrap());
+    row.source_profile = "default".into();
+    row.tool = "claude".into();
+    row.status = Status::Stopped;
+    row.sandbox_info = Some(crate::session::SandboxInfo {
+        provider: None,
+        enabled: true,
+        container_id: None,
+        image: "ubuntu:latest".to_string(),
+        container_name: "host-only-swap-test".to_string(),
+        extra_env: None,
+        custom_instruction: None,
+        before_start_env: Vec::new(),
+        before_start_hook_env: Vec::new(),
+        container_workdir: None,
+    });
+    crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+    let response = lifecycle::prepare_agent_session(
+        state.clone(),
+        row.id.clone(),
+        Ok(None),
+        lifecycle::AgentPreparation::Restart,
+        Some(Arc::new(crate::daemon::RestartSessionBody {
+            tool: Some("settl".into()),
+            ..Default::default()
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["error"], "host_only_agent_in_sandbox");
+    assert!(body["message"].as_str().unwrap().contains("settl"));
+    assert_eq!(state.instances.read().await[0].tool, "claude");
+    let stored = crate::session::Storage::open_unwatched("default")
+        .unwrap()
+        .load()
+        .unwrap();
+    assert_eq!(stored[0].tool, "claude");
+    assert_eq!(stored[0].status, Status::Stopped);
+
+    let mut unsandboxed = row.clone();
+    unsandboxed.sandbox_info = None;
+    let body = crate::daemon::RestartSessionBody {
+        tool: Some("settl".into()),
+        ..Default::default()
+    };
+    assert!(lifecycle::host_only_sandbox_refusal(&row, &body).is_some());
+    assert!(lifecycle::host_only_sandbox_refusal(&unsandboxed, &body).is_none());
+}

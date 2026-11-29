@@ -58,6 +58,8 @@ pub enum ApiErrorCode {
     /// A conditional diff-base write named a generation that is no longer current.
     DiffBaseSuperseded,
     AccountSwapUnavailable,
+    /// A sandboxed Session cannot switch to an agent that only runs on the host.
+    HostOnlyAgentInSandbox,
     ModelPinned,
     UnknownAgent,
     ProviderPluginInactive,
@@ -125,6 +127,7 @@ impl ApiErrorCode {
             Self::SessionTrashed => "session_trashed",
             Self::DiffBaseSuperseded => "diff_base_superseded",
             Self::AccountSwapUnavailable => "account_swap_unavailable",
+            Self::HostOnlyAgentInSandbox => "host_only_agent_in_sandbox",
             Self::ModelPinned => "model_pinned",
             Self::UnknownAgent => "unknown_agent",
             Self::ProviderPluginInactive => "provider_plugin_inactive",
@@ -176,6 +179,7 @@ impl ApiErrorCode {
             | Self::SessionTrashed
             | Self::DiffBaseSuperseded
             | Self::AccountSwapUnavailable
+            | Self::HostOnlyAgentInSandbox
             | Self::ModelPinned
             | Self::WorktreeRestoreFailed => StatusCode::CONFLICT,
             Self::PendingTargetGone => StatusCode::NOT_FOUND,
@@ -280,6 +284,7 @@ impl ApiErrorCode {
             b"session_trashed" => Self::SessionTrashed,
             b"diff_base_superseded" => Self::DiffBaseSuperseded,
             b"account_swap_unavailable" => Self::AccountSwapUnavailable,
+            b"host_only_agent_in_sandbox" => Self::HostOnlyAgentInSandbox,
             b"model_pinned" => Self::ModelPinned,
             b"unknown_agent" => Self::UnknownAgent,
             b"provider_plugin_inactive" => Self::ProviderPluginInactive,
@@ -660,6 +665,12 @@ mod tests {
                 "worktree_restore_failed",
                 false,
                 Some(ApiErrorCode::WorktreeRestoreFailed),
+            ),
+            (
+                StatusCode::CONFLICT,
+                "host_only_agent_in_sandbox",
+                false,
+                Some(ApiErrorCode::HostOnlyAgentInSandbox),
             ),
             (
                 StatusCode::CONFLICT,

@@ -2385,6 +2385,55 @@ fn account_swap_precondition<'a>(
     Ok(Some(tool))
 }
 
+/// Why a sandboxed session cannot restart onto a host-only `body.tool`, decided on `row`
+/// alone so it runs before anything mutates, stops or discards.
+pub(super) fn host_only_sandbox_refusal(
+    row: &Instance,
+    body: &crate::daemon::RestartSessionBody,
+) -> Option<String> {
+    let tool = body.tool.as_deref().filter(|tool| *tool != row.tool)?;
+    if !row.is_sandboxed() || !tool_is_host_only(tool, &row.effective_profile()) {
+        return None;
+    }
+    Some(format!(
+        "'{tool}' can only run on the host, not in a sandbox. Nothing changed."
+    ))
+}
+
+/// Mirrors the host-only resolution of a new session: the registry entry, or a plugin or
+/// custom agent whose launch is declared host-only.
+fn tool_is_host_only(tool: &str, profile: &str) -> bool {
+    if let Some(agent) = crate::agents::get_agent(tool) {
+        return agent.host_only;
+    }
+    let config = crate::session::config::profile_config::resolve_config_or_warn(profile);
+    if config
+        .session
+        .agent_command_override
+        .get(tool)
+        .is_some_and(|command| !command.trim().is_empty())
+    {
+        return false;
+    }
+    crate::plugin::agent_integration::declared_agent(
+        crate::plugin::registry(),
+        tool,
+        config
+            .session
+            .custom_agents
+            .iter()
+            .filter(|(_, command)| !command.trim().is_empty())
+            .map(|(name, _)| name.as_str()),
+    )
+    .is_some_and(|agent| {
+        agent
+            .contribution()
+            .launch
+            .as_ref()
+            .is_some_and(|launch| launch.host_only)
+    })
+}
+
 /// A plain tool swap would park the ids and start a fresh conversation instead.
 fn park_refusal(tool: &str) -> String {
     format!(
@@ -3389,6 +3438,15 @@ async fn prepare_agent_session_inner(
                 format!("Profile '{target}' does not exist"),
             );
         }
+    }
+    if let Some(message) = restart
+        .as_ref()
+        .and_then(|body| host_only_sandbox_refusal(&instance, body))
+    {
+        return crate::server::api::api_error_with_code_header(
+            crate::daemon::ApiErrorCode::HostOnlyAgentInSandbox,
+            message,
+        );
     }
     // A refused swap must not first consume a stop's resume authority below; the durable row is
     // checked again under the locks before the worker stops.
