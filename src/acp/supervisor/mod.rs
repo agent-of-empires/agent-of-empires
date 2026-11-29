@@ -78,6 +78,9 @@ struct SpawnRequestState {
     /// Admission fences distinguish a temporary purge from an explicit stop.
     stop_fences: HashMap<String, SpawnFence>,
     switches: HashMap<String, usize>,
+    /// Stops that cancelled a pending or admitted launch, per session. Unlike the disk
+    /// intent it is set before the stop waits on anything else.
+    launch_cancelling_stops: HashMap<String, u64>,
 }
 
 struct SpawnFence {
@@ -893,8 +896,24 @@ impl<S: BroadcastSink> Supervisor<S> {
         if cancelled_launch {
             self.worker_notify.notify_waiters();
         }
+        if cancelled_launch || stop_request.cancelled_pending > 0 {
+            *lock_recover(&self.spawn_requests)
+                .launch_cancelling_stops
+                .entry(session_id.to_string())
+                .or_default() += 1;
+        }
         stop_request.cancelled_launch = cancelled_launch;
         stop_request
+    }
+
+    /// How many stops have cancelled a launch of this session; a later read that differs
+    /// means a stop cancelled one in between.
+    pub(crate) fn launch_cancelling_stops(&self, session_id: &str) -> u64 {
+        lock_recover(&self.spawn_requests)
+            .launch_cancelling_stops
+            .get(session_id)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Claim the session's restart lane while holding the same gate used by

@@ -485,6 +485,7 @@ pub(crate) async fn submit_prompt(
         }
         None => None,
     };
+    let stops_before = state.acp_supervisor.launch_cancelling_stops(id);
     let outcome = state
         .session_service
         .send_turn_observing(
@@ -560,7 +561,10 @@ pub(crate) async fn submit_prompt(
         Err(
             SendTurnError::WorkerNotReady
             | SendTurnError::ResumeFailed(SupervisorError::SpawnCancelled(_)),
-        ) if stop_moved_past(id, stop_baseline.as_ref()) => {
+        ) if stop_baseline.is_some()
+            && (state.acp_supervisor.launch_cancelling_stops(id) != stops_before
+                || stop_moved_past(id, stop_baseline.as_ref())) =>
+        {
             return Err(PromptSubmitError::StopFenced);
         }
         Err(e) => return Err(PromptSubmitError::Turn(e)),

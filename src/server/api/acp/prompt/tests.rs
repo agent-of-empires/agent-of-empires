@@ -650,7 +650,6 @@ async fn prompt_with_stop_landing_during_launch(
     )
     .await
     .expect("the stop request never got the supervisor");
-    settle_stop_fence(id);
     release.notify_one();
     let response = tokio::time::timeout(Duration::from_secs(10), prompt)
         .await
