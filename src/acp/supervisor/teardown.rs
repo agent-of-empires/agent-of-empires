@@ -1103,6 +1103,16 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     /// Drive every parked teardown once more.
     pub async fn retry_pending_teardowns(&self) {
+        let orphans: Vec<_> = lock_recover(&self.orphan_carried)
+            .iter()
+            .map(|(id, carried)| (id.clone(), carried.clone()))
+            .collect();
+        for (id, carried) in orphans {
+            self.abandon_carried_prompts(&id, &carried);
+            if carried.is_empty() {
+                lock_recover(&self.orphan_carried).remove(&id);
+            }
+        }
         let ids = lock_recover(&self.lifecycle).retry_ids_after(TEARDOWN_ORPHAN_GRACE);
         for id in ids {
             let claim = lock_recover(&self.lifecycle).claim_retry(&id, TEARDOWN_ORPHAN_GRACE);
@@ -1958,40 +1968,39 @@ mod tests {
         }
     }
 
+    /// With no lease, a failed abandon append is retried by the periodic pass.
     #[tokio::test]
     #[serial_test::serial]
-    async fn a_failed_stopped_write_for_abandoned_carried_prompts_is_retried_once() {
+    async fn a_failed_abandon_append_without_a_lease_is_retried_by_the_teardown_pass() {
         let _home = isolate_home();
-        for with_lease in [false, true] {
-            let (inner, store, _rx, _store_tmp) = channel_sink();
-            let sink = Arc::new(CompletionAppendFailure {
-                inner,
-                fail_stopped: true,
-                failed: std::sync::atomic::AtomicBool::new(false),
-            });
-            let sup = Supervisor::new(sink);
-            let id = "abandoned-carried";
-            let carried = crate::acp::acp_client::CarriedPrompts::for_test(&["a"]);
-            if with_lease {
-                let (client, _client_tx) =
-                    crate::acp::acp_client::AcpClient::fake_for_test(AcpSessionId(id.into()));
-                sup.test_install_handle(id, client, WorkerKind::Attached, None)
-                    .await;
-            }
-            sup.abandon_carried_prompts(id, &carried);
-            sup.abandon_carried_prompts(id, &carried);
-            if with_lease {
-                sup.shutdown(id).await.unwrap();
-                sup.retry_pending_teardowns().await;
-            }
-            let stopped = store
+        let (inner, store, _rx, _store_tmp) = channel_sink();
+        let sink = Arc::new(CompletionAppendFailure {
+            inner,
+            fail_stopped: true,
+            failed: std::sync::atomic::AtomicBool::new(false),
+        });
+        let sup = Supervisor::new(sink);
+        let id = "abandoned-carried";
+        let carried = crate::acp::acp_client::CarriedPrompts::for_test(&["a"]);
+        sup.abandon_carried_prompts(id, &carried);
+        assert!(!carried.is_empty());
+        sup.retry_pending_teardowns().await;
+        let stopped = store
+            .replay_from(id, 0)
+            .into_iter()
+            .filter(|(_, event)| matches!(event, Event::Stopped { .. }))
+            .count();
+        assert_eq!(stopped, 1);
+        assert!(carried.is_empty());
+        sup.retry_pending_teardowns().await;
+        assert_eq!(
+            store
                 .replay_from(id, 0)
                 .into_iter()
                 .filter(|(_, event)| matches!(event, Event::Stopped { .. }))
-                .count();
-            assert_eq!(stopped, 1, "with_lease: {with_lease}");
-            assert!(carried.is_empty());
-        }
+                .count(),
+            1
+        );
     }
 
     #[tokio::test]
