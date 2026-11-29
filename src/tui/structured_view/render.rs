@@ -5209,6 +5209,7 @@ mod tests {
             output: Vec::new(),
             attachments: Vec::new(),
             origin_plugin: None,
+            origin_session: None,
             merged_prompt_ids: Vec::new(),
             diff_comments: None,
             elicitation_answers: Vec::new(),
