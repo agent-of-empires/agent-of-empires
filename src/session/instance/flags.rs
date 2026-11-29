@@ -216,11 +216,10 @@ impl Instance {
         self.is_idle_dormant() && self.status != Status::Stopped
     }
 
-    /// Mark the session archived. Archived sessions sink to the bottom of
-    /// the Attention sort and render in italic+dim style, but remain visible.
-    /// Archive suppresses the attention signal rather than the signal
-    /// clearing archive: `is_urgent` returns false while archived, and the
-    /// attention sort short-circuits the row to its bottom tier.
+    /// Mark the session archived. Archived sessions sink below the active rows
+    /// and render in italic+dim style, but remain visible. Archive suppresses
+    /// the attention signal rather than the signal clearing archive:
+    /// `is_urgent` returns false while archived.
     ///
     /// Cleared by `unarchive`, by `touch_last_accessed`, and by `favorite`
     /// and `pin`; not by `snooze`.
@@ -393,7 +392,7 @@ impl Instance {
     /// to `Timestamp::now() + minutes`. Behaves like a timed archive: the row
     /// sinks to tier 99, renders italic+dim with a `z ` prefix, and shows
     /// remaining time in the age column. When the timestamp expires the
-    /// row rejoins the active attention sort automatically (next render
+    /// row rejoins the active rows automatically (next render
     /// tick); no timer task needed. Resolution of `minutes` happens at
     /// snooze time, not render time, so changing the config default mid-
     /// snooze does NOT extend currently-sleeping rows.

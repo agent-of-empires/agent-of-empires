@@ -6236,7 +6236,7 @@ fn session_response_from_instance_reports_managed_worktree_for_workspace_session
 #[test]
 #[serial_test::serial(hook_base)]
 fn session_response_from_instance_surfaces_hook_urgent_flag() {
-    // #1640: the web Attention sort needs `Instance::is_urgent()` on the wire.
+    // #1640: the web needs-you count reads `Instance::is_urgent()` from the wire.
     // Write the hook-side attention.json the agent would emit and confirm it
     // round-trips, then that a session with no hook file reports urgent: false.
     let (_g, _, _tmp_base) = crate::hooks::test_support::BaseGuard::ready();
