@@ -2326,7 +2326,7 @@ struct CarriedFixture {
     answer_tx: mpsc::UnboundedSender<()>,
     agent: tokio::task::JoinHandle<()>,
     connection: tokio::task::JoinHandle<()>,
-    _cmd_tx: mpsc::Sender<ClientCmd>,
+    cmd_tx: mpsc::Sender<ClientCmd>,
 }
 
 /// A connection whose agent holds each `session/prompt` until answered, so
@@ -2415,7 +2415,7 @@ async fn carried_fixture(texts: &[&str]) -> CarriedFixture {
         answer_tx,
         agent,
         connection,
-        _cmd_tx: cmd_tx,
+        cmd_tx,
     }
 }
 
@@ -2434,6 +2434,7 @@ async fn unrun_carried_prompts_stay_owned_by_the_shared_list() {
         } else {
             assert_eq!(fx.carried.take_texts_for_test(), ["second"]);
         }
+        let text = |text: &str| PromptInput::from(vec![ContentBlock::Text(TextContent::new(text))]);
         fx.answer_tx.send(()).unwrap();
         // The turn ends; a prompt left in the list would run next.
         loop {
@@ -2445,7 +2446,15 @@ async fn unrun_carried_prompts_stay_owned_by_the_shared_list() {
                 break;
             }
         }
-        assert!(fx.prompt_rx.try_recv().is_err(), "stop: {stop}");
+        // The next prompt the agent sees must be the sentinel, not "second".
+        fx.cmd_tx
+            .send(ClientCmd::Prompt(text("sentinel")))
+            .await
+            .unwrap();
+        let next = tokio::time::timeout(Duration::from_secs(10), fx.prompt_rx.recv())
+            .await
+            .expect("the agent receives the sentinel");
+        assert_eq!(next.as_deref(), Some("sentinel"), "stop: {stop}");
         fx.agent.abort();
         fx.connection.abort();
         let _ = tokio::join!(fx.agent, fx.connection);
