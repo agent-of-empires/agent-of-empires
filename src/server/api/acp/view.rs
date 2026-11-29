@@ -843,7 +843,15 @@ async fn agent_terminal_plan(
     };
     Ok(match native_store {
         Some(native_store) => TerminalPlan::Continues { native_store },
-        None if instance.is_sandboxed() => TerminalPlan::StartsFresh(Sandboxed),
+        // A stopped container's store can't be read, so nothing can carry; starting fresh
+        // would drop a conversation that may exist inside it.
+        None if instance.is_sandboxed() => {
+            if super::install::container_running(id).await {
+                TerminalPlan::StartsFresh(Sandboxed)
+            } else {
+                TerminalPlan::Blocked(Sandboxed)
+            }
+        }
         None => TerminalPlan::StartsFresh(ConversationNotBound),
     })
 }
@@ -4583,7 +4591,7 @@ mod tests {
             (
                 &sandboxed,
                 StatusCode::OK,
-                serde_json::json!({"context": "starts_fresh", "reason": "sandboxed", "container": "stopped"}),
+                serde_json::json!({"context": "blocked", "reason": "sandboxed", "container": "stopped"}),
             ),
             (
                 &bound,
@@ -4854,6 +4862,60 @@ mod tests {
         assert!(stored.terminal_handoff.is_none());
         assert_eq!(stored.acp_session_id.as_deref(), Some("sid-late"));
         assert_eq!(stored.resume_intent, ResumeIntent::Use("sid-late".into()));
+        Ok(())
+    }
+
+    /// A stopped sandbox with no conversation to carry is refused by the switch too, whatever the
+    /// client chose, so a client that skips the check can't start fresh.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn switch_refuses_a_stopped_sandbox_with_no_carryable_conversation() -> anyhow::Result<()>
+    {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir()?;
+        let path = project.path().to_str().unwrap();
+        let mut row = structured_claude_row("stopped sandbox", path, Some("sid-box"));
+        row.sandbox_info = Some(crate::session::SandboxInfo {
+            provider: None,
+            enabled: true,
+            container_id: None,
+            image: "alpine".into(),
+            container_name: "stopped-sandbox-switch".into(),
+            extra_env: None,
+            custom_instruction: None,
+            before_start_env: Vec::new(),
+            before_start_hook_env: Vec::new(),
+            container_workdir: None,
+        });
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+        let checked = acp_terminal_check(State(state.clone()), Path(row.id.clone())).await;
+        let checked = response_json(checked).await?.1;
+        assert_eq!(checked["context"], "blocked", "{checked}");
+        assert_eq!(checked["reason"], "sandboxed");
+
+        for body in [
+            &b""[..],
+            br#"{"conversation":"fresh"}"#,
+            br#"{"conversation":"continue"}"#,
+        ] {
+            let response = acp_disable(
+                State(state.clone()),
+                Path(row.id.clone()),
+                axum::body::Bytes::copy_from_slice(body),
+            )
+            .await
+            .into_response();
+            let (status, json) = response_json(response).await?;
+            assert_eq!(status, StatusCode::CONFLICT, "{json}");
+            assert_eq!(json["error"], "sandboxed");
+            let stored = crate::session::Storage::open_unwatched("default")?.load()?;
+            let stored = stored.iter().find(|r| r.id == row.id).unwrap();
+            assert_eq!(stored.view, View::Structured);
+            assert!(stored.terminal_handoff.is_none());
+        }
         Ok(())
     }
 
