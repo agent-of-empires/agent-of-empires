@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::session::{update_config, CapabilityGrant, Config, PluginConfig, StorageFlock};
 
 use super::changelog::UpdateChangelog;
-use super::featured::FeaturedIndex;
+use super::featured::{FeaturedIndex, PinMismatch};
 use super::fetch::{self, FetchedPlugin};
 use super::lockfile::{LockedPlugin, Lockfile};
 use super::registry::{LoadedPlugin, ValidationState};
@@ -836,6 +836,19 @@ pub(crate) struct PluginAlreadyInstalled {
     id: String,
 }
 
+/// Why a candidate cannot claim a reserved (`aoe.*` / `agent-of-empires.*`) id.
+/// Each reason is its own error so a Client can name the refusal instead of
+/// reporting a generic preview failure.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ReservedNamespaceRefusal {
+    #[error("plugin id {id:?} uses a reserved namespace (aoe.* / agent-of-empires.*); only a featured-verified plugin may claim one")]
+    Unlisted { id: String },
+    #[error("plugin {id:?} release {version} is not pinned in this build's featured index; upgrade aoe before installing it")]
+    UnpinnedVersion { id: String, version: String },
+    #[error("plugin {id:?} release {version} does not hash to its pinned featured tree; the release may have been replaced")]
+    TreeHashMismatch { id: String, version: String },
+}
+
 struct PreparedInstall {
     persisted_source: String,
     unverified: bool,
@@ -880,8 +893,9 @@ async fn prepare_install(
         let fetched = staged.as_ref().unwrap();
 
         let id = fetched.manifest.id.as_str().to_string();
-        let featured_verified = !dev && verify_featured(&FeaturedIndex::load()?, fetched)?;
-        reject_reserved_or_builtin(&fetched.manifest, featured_verified || dev)?;
+        let gate = candidate_gate(fetched, dev)?;
+        let featured_verified = !dev && gate == FeaturedGate::Verified;
+        reject_reserved_or_builtin(&fetched.manifest, gate, dev)?;
         reject_incompatible_host(&fetched.manifest)?;
 
         if super::plugins_dir()?.join(&id).exists() {
@@ -1315,8 +1329,9 @@ async fn prepare_update(
                 fetched.manifest.id.as_str()
             );
         }
-        let featured_verified = !dev && verify_featured(&FeaturedIndex::load()?, fetched)?;
-        reject_reserved_or_builtin(&fetched.manifest, featured_verified || dev)?;
+        let gate = candidate_gate(fetched, dev)?;
+        let featured_verified = !dev && gate == FeaturedGate::Verified;
+        reject_reserved_or_builtin(&fetched.manifest, gate, dev)?;
         reject_incompatible_host(&fetched.manifest)?;
 
         let capabilities = capability_strings(fetched)?;
@@ -2045,15 +2060,32 @@ pub fn uninstall_logged(id: &str, log: &OperationLog) -> Result<()> {
     Ok(())
 }
 
-fn reject_reserved_or_builtin(manifest: &PluginManifest, featured_verified: bool) -> Result<()> {
+fn reject_reserved_or_builtin(
+    manifest: &PluginManifest,
+    gate: FeaturedGate,
+    dev: bool,
+) -> Result<()> {
     let id = manifest.id.as_str();
     if super::registry::is_builtin_id(id) {
         bail!("plugin id {id:?} collides with a builtin plugin");
     }
-    if manifest.id.is_reserved_namespace() && !featured_verified {
-        bail!("plugin id {id:?} uses a reserved namespace (aoe.* / agent-of-empires.*); only a featured-verified plugin may claim one");
+    if !manifest.id.is_reserved_namespace() || gate == FeaturedGate::Verified || dev {
+        return Ok(());
     }
-    Ok(())
+    Err(match gate {
+        FeaturedGate::Verified => unreachable!("handled above"),
+        FeaturedGate::Unlisted => ReservedNamespaceRefusal::Unlisted { id: id.to_string() }.into(),
+        FeaturedGate::Unpinned => ReservedNamespaceRefusal::UnpinnedVersion {
+            id: id.to_string(),
+            version: manifest.version.clone(),
+        }
+        .into(),
+        FeaturedGate::TreeHashMismatch => ReservedNamespaceRefusal::TreeHashMismatch {
+            id: id.to_string(),
+            version: manifest.version.clone(),
+        }
+        .into(),
+    })
 }
 
 fn reject_incompatible_host(manifest: &PluginManifest) -> Result<()> {
@@ -2140,10 +2172,35 @@ fn confirm_unverified() -> Result<bool> {
     ))
 }
 
-fn verify_featured(featured: &FeaturedIndex, fetched: &FetchedPlugin) -> Result<bool> {
+/// A `--dev` install skips featured verification entirely; everything else is
+/// judged against the embedded index.
+fn candidate_gate(fetched: &FetchedPlugin, dev: bool) -> Result<FeaturedGate> {
+    if dev {
+        return Ok(FeaturedGate::Unlisted);
+    }
+    featured_gate(&FeaturedIndex::load()?, fetched)
+}
+
+/// How the embedded index judges a fetched candidate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FeaturedGate {
+    /// This exact version and tree are vetted.
+    Verified,
+    /// The id is not in the index at all.
+    Unlisted,
+    /// The candidate's version has no vetted tree in this build.
+    Unpinned,
+    /// The version is vetted, but the fetched tree is not the attested one.
+    TreeHashMismatch,
+}
+
+pub(super) fn featured_gate(
+    featured: &FeaturedIndex,
+    fetched: &FetchedPlugin,
+) -> Result<FeaturedGate> {
     let id = fetched.manifest.id.as_str();
     let Some(entry) = featured.get(id) else {
-        return Ok(false);
+        return Ok(FeaturedGate::Unlisted);
     };
     if matches!(
         fetched.manifest.runtime,
@@ -2158,7 +2215,13 @@ fn verify_featured(featured: &FeaturedIndex, fetched: &FetchedPlugin) -> Result<
             entry.source
         );
     }
-    Ok(entry.verifies(&fetched.tree_hash))
+    Ok(
+        match entry.pin_mismatch(&fetched.manifest.version, &fetched.tree_hash) {
+            None => FeaturedGate::Verified,
+            Some(PinMismatch::Unpinned) => FeaturedGate::Unpinned,
+            Some(PinMismatch::TreeHash) => FeaturedGate::TreeHashMismatch,
+        },
+    )
 }
 
 fn capability_strings(fetched: &FetchedPlugin) -> Result<Vec<String>> {

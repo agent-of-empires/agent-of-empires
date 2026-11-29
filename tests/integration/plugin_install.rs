@@ -600,6 +600,82 @@ async fn outdated_tracks_release_not_default_branch() {
     std::env::remove_var("AOE_UPDATE_API_BASE");
 }
 
+async fn status_of(id: &str) -> agent_of_empires::plugin::update_check::UpdateStatus {
+    update_check::outdated()
+        .await
+        .into_iter()
+        .find(|s| s.id == id)
+        .unwrap_or_else(|| panic!("{id} is present"))
+}
+
+/// Only a release this build pins by version and tree hash counts as an
+/// update. A newer upstream release with no pin is not advertised, while the
+/// pinned control still previews and installs through the update path.
+#[tokio::test]
+#[serial]
+async fn outdated_advertises_only_featured_pinned_releases() {
+    let _home = isolate();
+    let id = "agent-of-empires.pinned";
+    let base = tempfile::tempdir().unwrap();
+    let manifest = |version: &str| {
+        format!("id = \"{id}\"\nname = \"Pinned\"\nversion = \"{version}\"\napi_version = 2\n")
+    };
+    let source = "gh:agent-of-empires/pinned";
+    make_bare_repo(
+        base.path(),
+        "agent-of-empires",
+        "pinned",
+        &[("aoe-plugin.toml", &manifest("1.0.0"))],
+    );
+    tag_bare_repo(base.path(), "agent-of-empires", "pinned", "v1.0.0", false);
+    let work = base.path().join("work");
+    let v1_hash = agent_of_empires::plugin::integrity::tree_hash(&work).unwrap();
+    write_featured_versions(base.path(), id, source, &[("1.0.0", v1_hash.as_str())]);
+    let v1_server = spawn_latest_release("agent-of-empires", "pinned", "v1.0.0").await;
+    install::install(source, true, false).await.unwrap();
+    v1_server.abort();
+
+    // Upstream publishes 1.1.0; this build has no vetted tree for it.
+    push_new_commit(
+        base.path(),
+        "agent-of-empires",
+        "pinned",
+        &[("aoe-plugin.toml", &manifest("1.1.0"))],
+    );
+    tag_bare_repo(base.path(), "agent-of-empires", "pinned", "v1.1.0", false);
+    let v2_hash = agent_of_empires::plugin::integrity::tree_hash(&work).unwrap();
+    let server = spawn_latest_release("agent-of-empires", "pinned", "v1.1.0").await;
+    let status = status_of(id).await;
+    assert!(
+        !status.needs_update && status.error.is_none(),
+        "a newer unpinned release is not an update: {status:?}"
+    );
+
+    // The same release, once pinned, is an installable update.
+    write_featured_versions(
+        base.path(),
+        id,
+        source,
+        &[("1.1.0", v2_hash.as_str()), ("1.0.0", v1_hash.as_str())],
+    );
+    let status = status_of(id).await;
+    assert_eq!(status.current, "1.0.0");
+    assert_eq!(status.available.as_deref(), Some("1.1.0"), "{status:?}");
+    assert!(status.needs_update, "{status:?}");
+
+    install::update(id, true).await.unwrap();
+    assert_eq!(Lockfile::load().unwrap().get(id).unwrap().version, "1.1.0");
+    assert!(
+        !status_of(id).await.needs_update,
+        "the update is now current"
+    );
+
+    server.abort();
+    std::env::remove_var("AOE_FEATURED_INDEX_PATH");
+    std::env::remove_var("AOE_GITHUB_CLONE_BASE");
+    std::env::remove_var("AOE_UPDATE_API_BASE");
+}
+
 #[tokio::test]
 #[serial]
 async fn featured_reserved_namespace_loads_after_tree_mutating_build() {
@@ -725,7 +801,11 @@ async fn featured_pins_gate_the_reserved_namespace() {
     let cases: [(&str, bool, Result<&str, &str>); 3] = [
         ("agent-of-empires.official", true, Ok("featured")),
         ("acme.featured", false, Ok("local")),
-        ("agent-of-empires.official", false, Err("reserved")),
+        (
+            "agent-of-empires.official",
+            false,
+            Err("does not hash to its pinned"),
+        ),
     ];
     for (id, vetted, expected) in cases {
         let _home = isolate();
