@@ -568,15 +568,30 @@ describe("recent-first cold open + loadOlder (#2236)", () => {
     expect(result.current.hasMoreOlder).toBe(false);
   });
 
-  it("reloads the tail once when the socket reports the cursor outside retained history", async () => {
+  it("drops stale rows, control state and cursor when the socket reports the cursor outside retained history", async () => {
+    vi.useFakeTimers();
+    FakeWebSocket.closeFiresOnClose = true;
+    const staleRow = { id: "stale-row", kind: "user_prompt", at: "t", text: "stale" } as const;
+    cacheSet("sess-cursor-lost", {
+      ...emptyAcpState(),
+      lastSeq: 900,
+      oldestSeq: 40,
+      activity: [staleRow],
+    });
+    let hangForward = false;
     const tailCalls: string[] = [];
     installAcpFakes(({ url }) => {
       if (!url.includes("/acp/replay")) return undefined;
-      const view = url.includes("view=rows");
-      if (view && url.includes("before=")) tailCalls.push(url);
+      const params = new URL(url, "http://x").searchParams;
+      const rows = params.get("view") === "rows";
+      if (params.has("since")) {
+        if (hangForward) return new Promise<Response>(() => {});
+        return json({ frames: [], rows: rows ? [] : null, lost: false, highest_seq: 900 });
+      }
+      if (rows) tailCalls.push(url);
       return json({
         frames: [],
-        rows: view ? [{ id: "tail-row", kind: "user_prompt", at: "t", text: "tail" }] : null,
+        rows: rows ? [{ id: "tail-row", kind: "user_prompt", at: "t", text: "tail" }] : null,
         lost: false,
         highest_seq: 50,
         next_cursor: 1,
@@ -584,12 +599,44 @@ describe("recent-first cold open + loadOlder (#2236)", () => {
       });
     });
     const { result } = await openSession("sess-cursor-lost");
-    const before = tailCalls.length;
-    act(() => lastSocket().message({ kind: "cursor_outside_retained_history", since: 900 }));
+    lastSocket().message({
+      kind: "reduced_state",
+      seq: 900,
+      state: {
+        agent: "claude",
+        model: "test-model",
+        mode: "default",
+        current_plan: null,
+        in_flight_tool: null,
+        pending_approvals: [],
+        pending_elicitations: [],
+        thinking: null,
+        rate_limit: null,
+        available_commands: [],
+        available_modes: [],
+        current_mode_id: null,
+        turn_active: true,
+        cancelling: false,
+        compacting: false,
+      },
+    });
+    hangForward = true;
+    lastSocket().message({ kind: "lagged", skipped: 3 });
     await flushAsync();
-    expect(tailCalls.length - before).toBe(1);
-    expect(result.current.state.lagged).toBe(false);
+    expect(result.current.state).toMatchObject({ lagged: true, turnActive: true });
+    expect(result.current.state.activity.map((r) => r.id)).toEqual(["stale-row"]);
+
+    lastSocket().message({ kind: "cursor_outside_retained_history", since: 900 });
+    await flushAsync();
+    expect(tailCalls).toHaveLength(1);
+    expect(result.current.state).toMatchObject({ lagged: false, turnActive: false });
     expect(result.current.state.activity.map((r) => r.id)).toEqual(["tail-row"]);
+
+    hangForward = false;
+    lastSocket().drop();
+    await act(() => vi.advanceTimersByTimeAsync(acpRetryDelayMs(1)));
+    await flushAsync();
+    expect(lastSocket().url).toContain("/acp/ws?since=50&");
   });
 
   it("resets older-paging state when the session changes", async () => {
