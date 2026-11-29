@@ -252,6 +252,9 @@ fn finish_stop_completion<S: BroadcastSink>(sink: &S, seqs: &super::SeqMap, leas
             .reason
             .filter(|_| debt.terminal == StopTerminal::Publish)
         {
+            if let Some(carried) = lease.carried_prompts() {
+                carried.close_and_clear();
+            }
             if !super::publish_next_persisted(sink, seqs, id, &Event::Stopped { reason }).1 {
                 return false;
             }
@@ -841,10 +844,15 @@ impl<S: BroadcastSink> Supervisor<S> {
         } = policy;
         // A real stop owns the Stopped of prompts a restart is still carrying,
         // so no later path publishes it again.
-        // A write that fails leaves the debt, which retries it.
+        // An outstanding debt publishes it, once; so does a failed write.
+        let debt_publishes = lock_recover(&self.lifecycle)
+            .current_lease(session_id)
+            .and_then(|lease| lease.pending_stop_completion())
+            .is_some_and(|debt| debt.terminal == StopTerminal::Publish);
         let terminal = if terminal == StopTerminal::Publish
             && observed.is_none()
             && self.drop_carried_prompts(session_id)
+            && !debt_publishes
             && super::publish_next_persisted(
                 self.sink.as_ref(),
                 &self.next_seqs,
@@ -1700,6 +1708,39 @@ mod tests {
 
         fn unresolved_background_agent_ids(&self, id: &str) -> Vec<String> {
             self.inner.unresolved_background_agent_ids(id)
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn carried_prompts_get_exactly_one_stopped_from_a_stop_and_a_pending_debt() {
+        let _home = isolate_home();
+        for debt_first in [true, false] {
+            let (sink, store, _rx, _store_tmp) = channel_sink();
+            let sup = Supervisor::new(sink);
+            let id = "one-owner-of-stopped";
+            let (client, _client_tx) =
+                crate::acp::acp_client::AcpClient::fake_for_test(AcpSessionId(id.into()));
+            sup.test_install_handle(id, client, WorkerKind::Attached, None)
+                .await;
+            let lease = sup.test_current_lease(id).expect("worker installed");
+            let carried = crate::acp::acp_client::CarriedPrompts::for_test(&["a"]);
+            lease.set_carried_prompts(carried.clone());
+            if debt_first {
+                lease.owe_stop_completion_with(Some("user_stopped"), StopTerminal::Publish);
+            }
+            sup.shutdown(id).await.unwrap();
+            sup.retry_pending_teardowns().await;
+            let stopped: Vec<_> = store
+                .replay_from(id, 0)
+                .into_iter()
+                .filter_map(|(_, event)| match event {
+                    Event::Stopped { reason } => Some(reason),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(stopped, ["user_stopped"], "debt_first: {debt_first}");
+            assert!(carried.take().is_empty());
         }
     }
 
