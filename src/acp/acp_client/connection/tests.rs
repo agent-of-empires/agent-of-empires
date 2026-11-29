@@ -1978,12 +1978,16 @@ async fn a_carried_prompt_reaches_the_agent_before_a_newer_one() {
     let _ = tokio::join!(agent, connection);
 }
 
+const NEW_SESSION: &str = r#""result":{"sessionId":"s-owned"}"#;
+const END_TURN: &str = r#""result":{"stopReason":"end_turn"}"#;
+
 struct CarriedFixture {
     carried: CarriedPrompts,
     event_rx: mpsc::Receiver<Event>,
     prompt_rx: mpsc::UnboundedReceiver<String>,
     /// Answers the turn the agent is holding.
-    answer_tx: mpsc::UnboundedSender<()>,
+    /// The `result` or `error` member that answers the held turn.
+    answer_tx: mpsc::UnboundedSender<&'static str>,
     agent: tokio::task::JoinHandle<()>,
     connection: tokio::task::JoinHandle<()>,
     cmd_tx: mpsc::Sender<ClientCmd>,
@@ -1991,7 +1995,7 @@ struct CarriedFixture {
 
 /// A connection whose agent holds each `session/prompt` until answered, so
 /// carried prompts behind the first stay unpopped.
-async fn carried_fixture(texts: &[&str]) -> CarriedFixture {
+async fn carried_fixture(texts: &[&str], new_reply: &'static str) -> CarriedFixture {
     let (daemon_write, agent_read) = tokio::io::duplex(64 * 1024);
     let (agent_write, daemon_read) = tokio::io::duplex(64 * 1024);
     let agent_write: SharedWrite = Arc::new(Mutex::new(agent_write));
@@ -2039,7 +2043,7 @@ async fn carried_fixture(texts: &[&str]) -> CarriedFixture {
     let transport = ByteStreams::new(daemon_write.compat_write(), daemon_read.compat());
     let connection = tokio::spawn(run_connection_task(transport, params));
     let (prompt_tx, prompt_rx) = mpsc::unbounded_channel::<String>();
-    let (answer_tx, mut answer_rx) = mpsc::unbounded_channel::<()>();
+    let (answer_tx, mut answer_rx) = mpsc::unbounded_channel::<&'static str>();
     let agent = tokio::spawn(async move {
         let mut lines = BufReader::new(agent_read).lines();
         while let Ok(Some(line)) = lines.next_line().await {
@@ -2049,18 +2053,16 @@ async fn carried_fixture(texts: &[&str]) -> CarriedFixture {
                 Some("initialize") => format!(
                     r#"{{"jsonrpc":"2.0","id":{id},"result":{{"protocolVersion":1,"agentCapabilities":{{}}}}}}"#
                 ),
-                Some("session/new") => {
-                    format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"sessionId":"s-owned"}}}}"#)
-                }
+                Some("session/new") => format!(r#"{{"jsonrpc":"2.0","id":{id},{new_reply}}}"#),
                 Some("session/prompt") => {
                     let text = msg["params"]["prompt"][0]["text"]
                         .as_str()
                         .unwrap_or_default();
                     let _ = prompt_tx.send(text.to_string());
-                    if answer_rx.recv().await.is_none() {
+                    let Some(answer) = answer_rx.recv().await else {
                         break;
-                    }
-                    format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"stopReason":"end_turn"}}}}"#)
+                    };
+                    format!(r#"{{"jsonrpc":"2.0","id":{id},{answer}}}"#)
                 }
                 _ => continue,
             };
@@ -2084,7 +2086,7 @@ async fn carried_fixture(texts: &[&str]) -> CarriedFixture {
 #[tokio::test]
 async fn unrun_carried_prompts_stay_owned_by_the_shared_list() {
     for stop in [true, false] {
-        let mut fx = carried_fixture(&["first", "second"]).await;
+        let mut fx = carried_fixture(&["first", "second"], NEW_SESSION).await;
         let first = tokio::time::timeout(Duration::from_secs(10), fx.prompt_rx.recv())
             .await
             .expect("the agent receives the first prompt");
@@ -2095,7 +2097,7 @@ async fn unrun_carried_prompts_stay_owned_by_the_shared_list() {
             assert_eq!(fx.carried.take_texts_for_test(), ["second"]);
         }
         let text = |text: &str| PromptInput::from(vec![ContentBlock::Text(TextContent::new(text))]);
-        fx.answer_tx.send(()).unwrap();
+        fx.answer_tx.send(END_TURN).unwrap();
         // The turn ends; a prompt left in the list would run next.
         loop {
             let event = tokio::time::timeout(Duration::from_secs(10), fx.event_rx.recv())
@@ -2124,7 +2126,7 @@ async fn unrun_carried_prompts_stay_owned_by_the_shared_list() {
 /// A connection that fails with prompts unrun ends their turn once.
 #[tokio::test]
 async fn a_failed_connection_ends_unrun_carried_prompts_with_one_stopped() {
-    let mut fx = carried_fixture(&["first", "second"]).await;
+    let mut fx = carried_fixture(&["first", "second"], NEW_SESSION).await;
     let first = tokio::time::timeout(Duration::from_secs(10), fx.prompt_rx.recv())
         .await
         .expect("the agent receives the first prompt");
@@ -2149,5 +2151,43 @@ async fn a_failed_connection_ends_unrun_carried_prompts_with_one_stopped() {
         "{reasons:?}"
     );
     assert!(fx.carried.is_empty());
+    fx.connection.abort();
+}
+
+/// The carried-prompt Stopped lands before the error's own, so a parked rate
+/// limit stays last and keeps its banner.
+#[tokio::test]
+async fn carried_prompt_stop_leaves_the_rate_limit_last() {
+    let mut fx = carried_fixture(
+        &["first"],
+        r#""error":{"code":-32603,"message":"limit hit","data":{"errorKind":"rate_limit"}}"#,
+    )
+    .await;
+    let mut seen = Vec::new();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while let Some(event) = fx.event_rx.recv().await {
+            seen.push(event);
+        }
+    })
+    .await
+    .expect("the connection ends after the failed session");
+    let reasons: Vec<&str> = seen
+        .iter()
+        .filter_map(|event| match event {
+            Event::Stopped { reason } => Some(reason.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reasons, ["user_stopped", "rate_limited"], "{seen:?}");
+    let mut state = crate::acp::state::AcpState::new(
+        crate::acp::state::AcpSessionId("s-owned".into()),
+        crate::acp::state::AgentName("gemini".into()),
+        None,
+    );
+    for (seq, event) in seen.into_iter().enumerate() {
+        state.apply_event(seq as u64 + 1, event).unwrap();
+    }
+    assert!(state.rate_limit.is_some());
+    fx.agent.abort();
     fx.connection.abort();
 }

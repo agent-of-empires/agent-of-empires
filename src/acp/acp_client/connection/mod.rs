@@ -468,9 +468,9 @@ pub(super) async fn run_connection_task<W, R>(
     let control_lost = control_for_report.is_some_and(|control| control.lost());
     if let Err(e) = &result {
         let spawn_pending = ready_tx.lock().await.is_some();
-        report_connection_error(e, &shared, &ready_tx, control_lost).await;
         // A failed spawn is the restart handler's to report. Otherwise the
-        // prompts this worker never ran end their turn here, once.
+        // prompts this worker never ran end their turn here, once, before the
+        // error's own Stopped so that one stays last.
         if !spawn_pending && !control_lost && carried_prompts.clear() {
             let _ = shared
                 .event_tx
@@ -479,6 +479,7 @@ pub(super) async fn run_connection_task<W, R>(
                 })
                 .await;
         }
+        report_connection_error(e, &shared, &ready_tx, control_lost).await;
     } else {
         info!(target: "acp.protocol", session = %label, "ACP connection task ended cleanly");
     }
