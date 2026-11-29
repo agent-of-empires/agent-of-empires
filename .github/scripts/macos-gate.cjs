@@ -50,6 +50,19 @@ function sensitiveFile(files, queue) {
       (CFG.test(line) || (CLIENT_PORTABLE.includes(f.filename) && NOT_PORTABLE.test(line)))));
 }
 
+// The first touched exempt module whose content at `ref` is no longer
+// portable. Fails closed when the file cannot be read.
+async function stalePortable(github, context, files, ref) {
+  for (const f of files.filter(f => CLIENT_PORTABLE.includes(f.filename))) {
+    try {
+      const { data } = await github.rest.repos.getContent({ ...context.repo, path: f.filename, ref });
+      if (NOT_PORTABLE.test(Buffer.from(data.content, 'base64').toString('utf8'))) return f;
+    } catch {
+      return f;
+    }
+  }
+}
+
 // Whether the entry sits directly on its target branch. Each entry's base_sha
 // is the entry ahead of it, so diff against the branch instead.
 async function aloneInQueue(github, context, queue) {
@@ -98,6 +111,8 @@ module.exports = async function macosGate({ github, context, core, queueRef }) {
   if (diff.files.length >= FILE_LIMIT) return run('diff too large to inspect');
   const hit = sensitiveFile(diff.files, !pr);
   if (hit) return run(`${hit.filename} is macOS-sensitive`);
+  const stale = await stalePortable(github, context, diff.files, pr ? pr.head.sha : queue.head_sha);
+  if (stale) return run(`${stale.filename} is no longer portable`);
   core.notice('macOS skipped: runs post-merge on main. Add ci-macos and re-run this job to run it here.');
   core.setOutput('run', 'false');
 };

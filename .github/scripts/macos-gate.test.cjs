@@ -4,7 +4,7 @@ const gate = require('./macos-gate.cjs');
 
 const queueRef = `refs/heads/gh-readonly-queue/main/pr-42-${'a'.repeat(40)}`;
 
-async function decide({ event = 'pr', files = [], labels = [], aheadBy = 1, prChecks = [] } = {}) {
+async function decide({ event = 'pr', files = [], labels = [], aheadBy = 1, prChecks = [], contents = {} } = {}) {
   const notices = [];
   let output;
   const payload = event === 'pr'
@@ -17,6 +17,11 @@ async function decide({ event = 'pr', files = [], labels = [], aheadBy = 1, prCh
         get: async () => ({ data: { labels: labels.map(name => ({ name })), head: { sha: 'p'.repeat(40) } } }),
       },
       repos: {
+        getContent: async ({ path, ref }) => {
+          assert.equal(ref, event === 'pr' ? 'ph' : 'h');
+          if (!(path in contents)) throw new Error('not found');
+          return { data: { content: Buffer.from(contents[path]).toString('base64') } };
+        },
         compareCommitsWithBasehead: async ({ basehead }) => {
           if (basehead === 'refs/heads/main...h') return { data: { ahead_by: aheadBy } };
           assert.equal(basehead, event === 'pr' ? 'pb...ph' : 'b...h');
@@ -65,8 +70,9 @@ test('path and cfg rules', async () => {
     ['cfg(test) added to a portable module', [{ filename: 'aoe-daemon-client/src/wire.rs', patch: '@@\n+#[cfg(test)]' }], 'false'],
     ['PR lockfile bump', [{ filename: 'Cargo.lock', patch: '+x' }], 'false'],
   ];
+  const clean = { 'aoe-daemon-client/src/wire.rs': '#[cfg(test)]\nmod tests {}\n', 'aoe-daemon-client/src/error.rs': '' };
   for (const [name, files, run] of cases) {
-    assert.equal((await decide({ files })).run, run, name);
+    assert.equal((await decide({ files, contents: clean })).run, run, name);
   }
 });
 
@@ -101,5 +107,21 @@ test('the queue skips macOS only for a lone PR that passed it', async () => {
   ];
   for (const [name, opts, run] of cases) {
     assert.equal((await decide({ event: 'queue', files: sensitive, ...opts })).run, run, name);
+  }
+});
+
+test('an exempt module is read at the tested head', async () => {
+  const wire = [{ filename: 'aoe-daemon-client/src/wire.rs', patch: '@@\n+x' }];
+  const path = 'aoe-daemon-client/src/wire.rs';
+  const cases = [
+    ['body-only edit in a module that already has a Unix cfg', { [path]: '#[cfg(unix)]\nfn f() {}\n' }, 'true'],
+    ['body-only edit in a module that already imports std::os', { [path]: 'use std::os::linux::fs::MetadataExt;\n' }, 'true'],
+    ['body-only edit in a clean module', { [path]: '#[cfg(test)]\nmod tests {}\n' }, 'false'],
+    ['unreadable module', {}, 'true'],
+  ];
+  for (const event of ['pr', 'queue']) {
+    for (const [name, contents, run] of cases) {
+      assert.equal((await decide({ event, files: wire, contents })).run, run, `${event}: ${name}`);
+    }
   }
 });
