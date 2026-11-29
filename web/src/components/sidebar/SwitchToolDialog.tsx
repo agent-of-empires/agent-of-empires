@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { fetchAgents, restartSession } from "../../lib/api";
 import type { AgentInfo } from "../../lib/types";
-import { reportInfo } from "../../lib/toastBus";
+import { reportError, reportInfo } from "../../lib/toastBus";
 import { CancelButton, ConfirmButton, Dialog } from "../Dialog";
 import { useConfirmKeys, useDialogFocus } from "../dialogHooks";
 
@@ -29,6 +29,13 @@ export function SwitchToolDialog({
   const [error, setError] = useState<string | null>(null);
   // A ref, not state, so an Enter+click double fire sends one request.
   const sendingRef = useRef(false);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     let live = true;
@@ -49,31 +56,28 @@ export function SwitchToolDialog({
     setError(null);
     const result = await restartSession(sessionId, { tool: picked });
     sendingRef.current = false;
+    const message = result.message ?? "please try again.";
+    if (result.ok) reportInfo(`Restarting ${sessionTitle} on ${picked}…`);
+    // Closed before the Daemon answered: a toast keeps a refusal visible.
+    else if (!mountedRef.current) reportError(`Couldn't switch ${sessionTitle} to ${picked}: ${message}`);
+    if (!mountedRef.current) return;
     setBusy(false);
-    if (result.ok) {
-      reportInfo(`Restarting ${sessionTitle} on ${picked}…`);
-      onClose();
-    } else {
-      setError(result.message ?? "please try again.");
-    }
-  };
-  // Closing mid-request would hide a refusal.
-  const dismiss = () => {
-    if (!busy) onClose();
+    if (result.ok) onClose();
+    else setError(message);
   };
   // Confirm starts disabled, so focus lands on Cancel.
   const cancelRef = useRef<HTMLButtonElement | null>(null);
   useDialogFocus(cancelRef);
-  useConfirmKeys(dismiss, () => void confirm(), busy);
+  useConfirmKeys(onClose, () => void confirm(), busy);
 
   return (
     <Dialog
       id="switch-tool-dialog"
       title="Switch agent"
-      onDismiss={dismiss}
+      onDismiss={onClose}
       footer={
         <>
-          <CancelButton buttonRef={cancelRef} onClick={onClose} disabled={busy} />
+          <CancelButton buttonRef={cancelRef} onClick={onClose} />
           <ConfirmButton onClick={() => void confirm()} busy={busy} disabled={!picked} testId="switch-tool-confirm">
             {busy ? "Switching…" : "Switch agent"}
           </ConfirmButton>
