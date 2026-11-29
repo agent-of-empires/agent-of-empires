@@ -1136,6 +1136,8 @@ impl<S: BroadcastSink> Supervisor<S> {
     pub async fn retry_pending_teardowns(&self) {
         let owed: Vec<_> = lock_recover(&self.orphan_stops).keys().cloned().collect();
         for id in owed {
+            // The worker gate excludes admission between the lease check and the append.
+            let _workers = self.workers.lock().await;
             self.settle_orphan_stop(&id);
         }
         let ids = lock_recover(&self.lifecycle).retry_ids_after(TEARDOWN_ORPHAN_GRACE);
@@ -2146,6 +2148,31 @@ mod tests {
         sup.forget_session(id).unwrap();
         sup.finish_orphan_stop(id, false);
         assert!(lock_recover(&sup.orphan_stops).is_empty());
+    }
+
+    /// Admission waits for the drain's lease check and append, so the old
+    /// `Stopped` never lands after the replacement exists.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn the_orphan_drain_holds_the_admission_gate_through_its_append() {
+        let _home = isolate_home();
+        let (inner, store, _rx, _store_tmp) = channel_sink();
+        let sup = Arc::new(Supervisor::new(inner));
+        let id = "orphan-admission";
+        lock_recover(&sup.orphan_stops).insert(id.into(), false);
+        let gate = sup.workers.lock().await;
+        let drain = {
+            let sup = Arc::clone(&sup);
+            tokio::spawn(async move { sup.retry_pending_teardowns().await })
+        };
+        tokio::task::yield_now().await;
+        // Admission lands while the drain waits on the gate.
+        lock_recover(&sup.lifecycle)
+            .admit(id, ResumeKind::Spawn)
+            .unwrap();
+        drop(gate);
+        drain.await.unwrap();
+        assert!(store.replay_from(id, 0).is_empty());
     }
 
     /// A replacement lease's live turn never receives the old turns' Stopped.
