@@ -126,9 +126,11 @@ scope for any PR.
 
 Reviewers also check open issues and epics for architectural or design direction
 before approving. A change that works against an agreed plan, such as adding
-agent-specific code to core during the plugin migration (#5308, #5289), is a
-blocking finding even when it is locally correct; name the conflicting issue or
-ADR in the review.
+agent-specific code to core where the plan moves that behavior into a plugin
+(#5308, #5289), is a blocking finding even when it is locally correct; name the
+conflicting issue or ADR in the review. Behavior the plan keeps in core, such as
+pane fallback while a plugin can be missing or disabled (#5289), is not blocking
+under this rule.
 
 When the findings are few, none blocks under this rubric, and each fix is small,
 the reviewer may push the fixes to the PR branch instead of waiting on the
