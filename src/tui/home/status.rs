@@ -259,7 +259,7 @@ impl HomeView {
         self.sidebar_source = source;
         if source != SidebarSource::Daemon {
             self.pending_created_attach = None;
-            self.cancel_native_attachment();
+            self.drop_native_attachment(send::Dropped::Refused(send::NATIVE_UNAVAILABLE));
             self.teardown_live_send();
             self.close_structured_preview();
             self.preview_capture_worker = None;
@@ -894,6 +894,10 @@ impl HomeView {
                                     self.instances.keys().map(String::as_str).collect();
                                 self.structured_pending_approvals
                                     .retain(|id, _| ids.contains(id.as_str()));
+                                let instances = &self.instances;
+                                self.send_drafts.retain(|(id, _), _| {
+                                    instances.get(id).is_some_and(|inst| !inst.is_trashed())
+                                });
                                 self.repository_order
                                     .clone_from(&snapshot.contents.repository_order);
                                 self.refresh_projection_presentation();
@@ -932,7 +936,7 @@ impl HomeView {
             Err(TryRecvError::Disconnected) => false,
         };
         if !self.session_feed.native_interaction_available() {
-            self.cancel_native_attachment();
+            self.drop_native_attachment(send::Dropped::Refused(send::NATIVE_UNAVAILABLE));
             if snapshot_applied || self.live_send.is_some() {
                 self.teardown_live_send();
             }
