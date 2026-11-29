@@ -2512,8 +2512,10 @@ pub(super) fn collect_pid_tree(pid: u32) -> Vec<u32> {
     pids
 }
 
-fn try_children_map() -> Option<HashMap<u32, Vec<u32>>> {
+/// Every readable entry, and whether the whole table was read.
+fn read_children_map() -> Option<(HashMap<u32, Vec<u32>>, bool)> {
     let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut complete = true;
     let proc_dir = Path::new("/proc");
     let Ok(entries) = fs::read_dir(proc_dir) else {
         return None;
@@ -2532,7 +2534,10 @@ fn try_children_map() -> Option<HashMap<u32, Vec<u32>>> {
         let content = match fs::read(&stat_path) {
             Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => return None,
+            Err(_) => {
+                complete = false;
+                continue;
+            }
         };
 
         if let Some(ppid) = parse_stat_field(&content, 3) {
@@ -2540,16 +2545,19 @@ fn try_children_map() -> Option<HashMap<u32, Vec<u32>>> {
         }
     }
 
-    Some(children_map)
+    Some((children_map, complete))
 }
 
 pub(super) fn build_children_map() -> HashMap<u32, Vec<u32>> {
-    try_children_map().unwrap_or_default()
+    read_children_map().map(|(map, _)| map).unwrap_or_default()
 }
 
 /// `pid`'s descendants, or `None` when the process table could not be read.
 pub(super) fn collect_descendant_pids(pid: u32) -> Option<Vec<u32>> {
-    let children_map = try_children_map()?;
+    let (children_map, complete) = read_children_map()?;
+    if !complete {
+        return None;
+    }
     let mut pids = vec![pid];
     super::collect_descendants_from_map(pid, &children_map, &mut pids);
     Some(pids)

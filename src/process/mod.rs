@@ -1804,8 +1804,10 @@ impl RunnerProcessGuard {
         if !attested {
             return Ok((Vec::new(), false));
         }
-        let mut handles = Vec::new();
-        let mut owned = std::collections::HashSet::from([self.pid]);
+        let mut handles: Vec<platform::ProcessHandle> = Vec::new();
+        // Each accepted PID maps to its handle; the runner (`None`) is held by its attestation.
+        let mut owned: std::collections::HashMap<u32, Option<usize>> =
+            std::collections::HashMap::from([(self.pid, None)]);
         let mut unproven = false;
         // The walk is in parent-first order, so a parent is accepted before its children.
         let Some(tree) = platform::collect_descendant_pids(self.pid) else {
@@ -1827,8 +1829,6 @@ impl RunnerProcessGuard {
                     continue;
                 }
             };
-            // The parent is read after the handle pins the incarnation, and only trusted if that
-            // incarnation is still alive: a PID reused since the walk has an unrelated parent.
             let (Ok(parent), Ok(exited)) =
                 (platform::process_parent(pid), handle.physically_exited())
             else {
@@ -1838,13 +1838,23 @@ impl RunnerProcessGuard {
             if exited {
                 continue;
             }
-            // A live process outside the owned tree is either a reused PID or an orphan whose
-            // parent exited; the two cannot be told apart, so neither is signalled.
-            if parent.is_some_and(|parent| owned.contains(&parent)) {
-                owned.insert(pid);
-                handles.push(handle);
-            } else {
-                unproven = true;
+            // The edge holds only if the parent incarnation is still alive after the read: a
+            // reused PID, or an orphan whose parent exited, fails it and is not signalled.
+            let parent_alive = match parent.and_then(|parent| owned.get(&parent)) {
+                Some(Some(index)) => handles[*index].physically_exited().map(|gone| !gone),
+                Some(None) => runner_birth_identity(self.pid).map(|birth| {
+                    birth.is_some_and(|birth| {
+                        Some(process_birth_fingerprint(&birth)) == self.fingerprint
+                    })
+                }),
+                None => Ok(false),
+            };
+            match parent_alive {
+                Ok(true) => {
+                    owned.insert(pid, Some(handles.len()));
+                    handles.push(handle);
+                }
+                _ => unproven = true,
             }
         }
         Ok((handles, unproven))
@@ -2763,28 +2773,43 @@ mod tests {
                 );
             }
         }
-        let mut runner = Command::new("sh")
-            .arg("-c")
-            .arg(r#"perl -MPOSIX -e "$1" & echo $!; exec cat"#)
-            .arg("sh")
-            .arg(format!(
-                r#"$|=1; POSIX::setsid(); {setup} print "ready\n"; {block}"#
-            ))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .process_group(0)
-            .spawn()
-            .unwrap();
+        struct Reap(std::process::Child);
+        impl Drop for Reap {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut runner = Reap(
+            Command::new("sh")
+                .arg("-c")
+                .arg(r#"perl -MPOSIX -e "$1" & echo $!; exec cat"#)
+                .arg("sh")
+                .arg(format!(
+                    r#"$|=1; POSIX::setsid(); {setup} print "ready\n"; {block}"#
+                ))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .process_group(0)
+                .spawn()
+                .unwrap(),
+        );
         // The shell prints the child's pid and the child prints `ready`, in either order.
-        let mut lines = BufReader::new(runner.stdout.take().unwrap());
+        let stdout = runner.0.stdout.take().unwrap();
+        let (sender, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if sender.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let ready_deadline = Instant::now() + Duration::from_secs(10);
         let (mut child, mut ready) = (None, false);
         while child.is_none() || !ready {
-            let mut line = String::new();
-            assert_ne!(
-                lines.read_line(&mut line).unwrap(),
-                0,
-                "runner output ended"
-            );
+            let line = lines
+                .recv_timeout(ready_deadline.saturating_duration_since(Instant::now()))
+                .expect("runner output ended or timed out before ready");
             match line.trim() {
                 "ready" => ready = true,
                 pid => child = Some(pid.parse::<u32>().unwrap()),
@@ -2795,7 +2820,8 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let group = platform::process_group_id(child).unwrap();
-            if group.is_some_and(|group| group != runner.id()) && process_executing(child).unwrap()
+            if group.is_some_and(|group| group != runner.0.id())
+                && process_executing(child).unwrap()
             {
                 break;
             }
@@ -2809,7 +2835,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let comm = Command::new("ps")
-                .args(["-o", "comm=", "-p", &runner.id().to_string()])
+                .args(["-o", "comm=", "-p", &runner.0.id().to_string()])
                 .output()
                 .unwrap();
             if String::from_utf8_lossy(&comm.stdout)
@@ -2821,12 +2847,12 @@ mod tests {
             assert!(Instant::now() < deadline, "the runner never exec'd cat");
             std::thread::sleep(Duration::from_millis(10));
         }
-        let birth = runner_birth_identity(runner.id()).unwrap().unwrap();
+        let birth = runner_birth_identity(runner.0.id()).unwrap().unwrap();
         let guard =
-            RunnerProcessGuard::capture(runner.id(), Some(process_birth_fingerprint(&birth)))
+            RunnerProcessGuard::capture(runner.0.id(), Some(process_birth_fingerprint(&birth)))
                 .unwrap();
         guard.settle(grace).unwrap();
-        let _ = runner.wait();
+        let _ = runner.0.wait();
         process_executing(child).unwrap()
     }
 
