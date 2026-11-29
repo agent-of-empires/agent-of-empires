@@ -160,4 +160,23 @@ describe("useFileContents", () => {
     }
     expect(shown()).toBe("alpha");
   });
+
+  it("re-fetches when the open file returns to an earlier revision", async () => {
+    const { rerender, shown, open } = await mount("a.ts", "state-a-stale", 1);
+    await open("a.ts", "state-b", 2);
+    await open("a.ts", "state-a-fresh", 1);
+    expect(shown()).toBe("state-a-fresh");
+    expect(spy).toHaveBeenCalledTimes(3);
+    rerender({ path: "a.ts", rev: 1 });
+    expect(spy).toHaveBeenCalledTimes(3);
+  });
+
+  it("keeps other files cached when a file's revision changes", async () => {
+    const { rerender, shown, open } = await mount("a.ts", "alpha", 1);
+    await open("b.ts", "beta", 1);
+    await open("a.ts", "alpha-2", 2);
+    rerender({ path: "b.ts", rev: 1 });
+    expect(shown()).toBe("beta");
+    expect(spy).toHaveBeenCalledTimes(3);
+  });
 });
