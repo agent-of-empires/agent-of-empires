@@ -450,7 +450,7 @@ pub fn reconcile_cityhall_servers(wanted: &[ProjectMcpServer]) -> Result<()> {
             !is_cityhall_managed(entry) || entries.iter().any(|(wanted, _)| wanted == name)
         });
         for (name, entry) in entries {
-            let Value::Object(fresh) = entry else {
+            let Value::Object(mut fresh) = entry else {
                 unreachable!("entries hold objects")
             };
             match servers.get_mut(&name) {
@@ -459,6 +459,8 @@ pub fn reconcile_cityhall_servers(wanted: &[ProjectMcpServer]) -> Result<()> {
                     for key in TRANSPORT_KEYS {
                         merged.remove(key);
                     }
+                    // The retained marker keeps its other keys (e.g. an audit id).
+                    fresh.remove(MANAGED_KEY);
                     merged.extend(fresh);
                     // Key order is not content: an unchanged entry must not rewrite the file.
                     if merged != *existing {
@@ -615,7 +617,8 @@ mod tests {
             &path,
             r#"{ "mcpServers": {
                 "keep": { "type": "http", "url": "https://old", "headers": {"A": "1"},
-                          "timeout": 30, "_aoe": {"managed_by": "cityhall"} },
+                          "timeout": 30,
+                          "_aoe": {"managed_by": "cityhall", "audit_id": "A"} },
                 "stale": { "type": "http", "url": "https://s", "_aoe": {"managed_by": "cityhall"} },
                 "mine": { "command": "m" }
             } }"#,
@@ -629,7 +632,8 @@ mod tests {
             root["mcpServers"],
             serde_json::json!({
                 "keep": { "type": "http", "url": "https://new", "headers": {"B": "2"},
-                          "timeout": 30, "_aoe": {"managed_by": "cityhall"} },
+                          "timeout": 30,
+                          "_aoe": {"managed_by": "cityhall", "audit_id": "A"} },
                 "mine": { "command": "m" }
             })
         );
