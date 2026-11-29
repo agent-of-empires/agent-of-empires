@@ -22,6 +22,10 @@ pub struct RichDiffFileInfo {
     /// is missing (deleted) or unreadable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content_token: Option<String>,
+    /// Blob id of the file's base side, so a client can tell the comparison
+    /// base moved while the working file did not. Absent for added files.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_token: Option<String>,
 }
 
 /// `canonical_root` must already be canonical; a file resolving outside it
@@ -347,7 +351,7 @@ pub async fn session_diff_files(
                 DiffScope::Branch => diff::check_merge_base_status(path, &base_branch),
                 DiffScope::Uncommitted => None,
             };
-            let changed = scan_state
+            let (changed, mut base_ids) = scan_state
                 .changed_files_cached(
                     path,
                     scope_base(query.scope, &base_branch),
@@ -358,6 +362,7 @@ pub async fn session_diff_files(
             let canonical_root = path.canonicalize().ok();
             for f in changed {
                 all_files.push(RichDiffFileInfo {
+                    base_token: base_ids.remove(&f.path),
                     content_token: canonical_root
                         .as_deref()
                         .and_then(|root| content_token(root, &f.path)),
@@ -481,6 +486,7 @@ pub async fn session_diff_file(
                     base,
                     crate::server::state::CHANGED_FILES_CONTENTS_TTL,
                 )
+                .map(|(files, _)| files)
                 .map_err(|e| DiffFileError::Internal(e.into()))?;
             let (canonical_path, is_changed) =
                 match validate_diff_path(repo_path, file_path, &changed_files) {
@@ -509,6 +515,7 @@ pub async fn session_diff_file(
                     deletions: 0,
                     repo_name: selected_repo_name.clone(),
                     content_token: None,
+                    base_token: None,
                 };
                 let total_lines = full.content.lines().count();
                 let resp = if full.content.len() > MAX_CONTENTS_BYTES
@@ -556,6 +563,7 @@ pub async fn session_diff_file(
                 deletions,
                 repo_name: selected_repo_name.clone(),
                 content_token: None,
+                base_token: None,
             };
             let total_bytes =
                 contents.old_content.len() + contents.new_content.len() + contents.patch.len();

@@ -115,6 +115,15 @@ pub fn compute_changed_files_against(
     repo_path: &Path,
     base: DiffBase<'_>,
 ) -> Result<Vec<DiffFile>> {
+    Ok(compute_changed_files_with_base_ids(repo_path, base)?.0)
+}
+
+/// Like `compute_changed_files_against`, plus each file's base blob id (hex),
+/// read from the diff delta. Files with no base side (added, untracked) have none.
+pub fn compute_changed_files_with_base_ids(
+    repo_path: &Path,
+    base: DiffBase<'_>,
+) -> Result<(Vec<DiffFile>, HashMap<PathBuf, String>)> {
     let repo = super::open_repo_at(repo_path)?;
 
     let base_tree = base_tree(&repo, base)?;
@@ -135,6 +144,7 @@ pub fn compute_changed_files_against(
     diff.find_similar(Some(&mut find_opts))?;
 
     let mut files = Vec::new();
+    let mut base_ids: HashMap<PathBuf, String> = HashMap::new();
     let mut stats_map: HashMap<PathBuf, (usize, usize)> = HashMap::new();
 
     // First pass: collect stats
@@ -177,6 +187,11 @@ pub fn compute_changed_files_against(
 
         let (additions, deletions) = stats_map.get(&path).copied().unwrap_or((0, 0));
 
+        let old_id = delta.old_file().id();
+        if !old_id.is_zero() {
+            base_ids.insert(path.clone(), old_id.to_string());
+        }
+
         files.push(DiffFile {
             path,
             old_path,
@@ -216,7 +231,7 @@ pub fn compute_changed_files_against(
     // Sort by path for consistent ordering
     files.sort_by(|a, b| a.path.cmp(&b.path));
 
-    Ok(files)
+    Ok((files, base_ids))
 }
 
 /// Resolve a branch name, tag, or commit hash to a commit.
@@ -879,6 +894,29 @@ mod tests {
                 ("untracked.txt".into(), Untracked),
             ]
         );
+    }
+
+    #[test]
+    fn base_id_changes_when_only_the_base_blob_changes() {
+        let (dir, repo) = setup_test_repo();
+        commit_file(&repo, "a.txt", "one\n", "add a");
+        fs::write(dir.path().join("a.txt"), "worktree\n").unwrap();
+        let id = |p: &str| {
+            compute_changed_files_with_base_ids(dir.path(), DiffBase::Head)
+                .unwrap()
+                .1
+                .remove(Path::new(p))
+        };
+        let before = id("a.txt").expect("a tracked file has a base blob");
+
+        // Move the base: commit a different blob, then restore the same worktree content.
+        commit_file(&repo, "a.txt", "two\n", "change a");
+        fs::write(dir.path().join("a.txt"), "worktree\n").unwrap();
+        let after = id("a.txt").unwrap();
+        assert_ne!(before, after);
+
+        fs::write(dir.path().join("new.txt"), "x\n").unwrap();
+        assert_eq!(id("new.txt"), None, "an untracked file has no base side");
     }
 
     #[test]

@@ -93,6 +93,7 @@ impl CleanupDefaultsCache {
 pub(super) struct ChangedFilesEntry {
     refreshed_at: std::time::Instant,
     files: Vec<crate::git::diff::DiffFile>,
+    base_ids: std::collections::HashMap<std::path::PathBuf, String>,
 }
 
 /// Freshness for the per-file endpoint, which reads the cached list to decide
@@ -445,7 +446,10 @@ impl AppState {
         repo_path: &std::path::Path,
         base: crate::git::diff::DiffBase<'_>,
         ttl: std::time::Duration,
-    ) -> crate::git::error::Result<Vec<crate::git::diff::DiffFile>> {
+    ) -> crate::git::error::Result<(
+        Vec<crate::git::diff::DiffFile>,
+        std::collections::HashMap<std::path::PathBuf, String>,
+    )> {
         use crate::git::diff::DiffBase;
         let key = (
             repo_path.to_string_lossy().into_owned(),
@@ -457,12 +461,13 @@ impl AppState {
         if let Ok(cache) = self.changed_files_cache.read() {
             if let Some(entry) = cache.get(&key) {
                 if entry.refreshed_at.elapsed() < ttl {
-                    return Ok(entry.files.clone());
+                    return Ok((entry.files.clone(), entry.base_ids.clone()));
                 }
             }
         }
         tracing::debug!(target: "server.diff", repo = %key.0, base = %key.1, "changed files scan");
-        let files = crate::git::diff::compute_changed_files_against(repo_path, base)?;
+        let (files, base_ids) =
+            crate::git::diff::compute_changed_files_with_base_ids(repo_path, base)?;
         if let Ok(mut cache) = self.changed_files_cache.write() {
             // Drop expired entries while we hold the write lock so the map can't
             // grow without bound across stale (repo, base) combinations.
@@ -472,10 +477,11 @@ impl AppState {
                 ChangedFilesEntry {
                     refreshed_at: std::time::Instant::now(),
                     files: files.clone(),
+                    base_ids: base_ids.clone(),
                 },
             );
         }
-        Ok(files)
+        Ok((files, base_ids))
     }
 
     /// Get or create the per-instance serialization mutex. The outer
@@ -639,13 +645,14 @@ mod tests {
                     additions: 1,
                     deletions: 0,
                 }],
+                base_ids: Default::default(),
             },
         );
 
         let listed = state
             .changed_files_cached(dir.path(), DiffBase::Head, CHANGED_FILES_LIST_TTL)
             .unwrap();
-        assert_eq!(listed.len(), 1, "the list TTL still serves the entry");
+        assert_eq!(listed.0.len(), 1, "the list TTL still serves the entry");
         // A miss rescans; the tempdir is not a repository, so the rescan errors.
         assert!(state
             .changed_files_cached(dir.path(), DiffBase::Head, CHANGED_FILES_CONTENTS_TTL)

@@ -27,12 +27,13 @@ it("selectedFileRevision follows only the selected file's entry", () => {
   const sel = { path: "a.ts" };
   const a = { ...file("a.ts"), additions: 2, deletions: 1, content_token: "5-1" };
   const base = selectedFileRevision(3, 9, sel, [a, file("b.ts")]);
-  expect(base).toBe("3::modified:2:1:5-1");
+  expect(base).toBe("3::modified:2:1:5-1:");
 
   expect(selectedFileRevision(3, 10, sel, [a, { ...file("b.ts"), additions: 9 }])).toBe(base);
   expect(selectedFileRevision(3, 9, sel, [{ ...a, additions: 3 }])).not.toBe(base);
   expect(selectedFileRevision(3, 9, sel, [{ ...a, status: "deleted" }])).not.toBe(base);
   expect(selectedFileRevision(3, 9, sel, [{ ...a, content_token: "5-2" }])).not.toBe(base);
+  expect(selectedFileRevision(3, 9, sel, [{ ...a, base_token: "abc" }])).not.toBe(base);
   expect(selectedFileRevision(4, 9, sel, [a])).not.toBe(base);
   expect(selectedFileRevision(3, 9, sel, [{ ...a, old_path: "old.ts" }])).not.toBe(base);
 });
