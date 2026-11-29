@@ -92,6 +92,9 @@ async fn run_apply(args: ApplyArgs) -> Result<()> {
     if !report.mcp_servers.is_empty() {
         println!("MCP servers: {}", report.mcp_servers.join(", "));
     }
+    if !report.mcp_removed.is_empty() {
+        println!("MCP servers removed: {}", report.mcp_removed.join(", "));
+    }
     for failure in &report.failures {
         eprintln!("Warning: {failure}");
     }
@@ -105,6 +108,7 @@ fn nothing_applied(report: &cityhall_bundle::ApplyReport) -> bool {
     !report.failures.is_empty()
         && report.settings_applied == 0
         && report.mcp_servers.is_empty()
+        && report.mcp_removed.is_empty()
         && report.cloned.is_empty()
         && report.registered.is_empty()
         && report.preserved.is_empty()
@@ -128,6 +132,7 @@ mod tests {
             registered: own(registered),
             preserved: own(preserved),
             mcp_servers: Vec::new(),
+            mcp_removed: Vec::new(),
             failures: own(failures),
         }
     }
@@ -151,6 +156,13 @@ mod tests {
             (
                 ApplyReport {
                     mcp_servers: vec!["docs".into()],
+                    ..report(&[], &[], &[], &["a: clone failed"])
+                },
+                false,
+            ),
+            (
+                ApplyReport {
+                    mcp_removed: vec!["docs".into()],
                     ..report(&[], &[], &[], &["a: clone failed"])
                 },
                 false,

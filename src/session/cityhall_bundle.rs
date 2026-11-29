@@ -140,6 +140,9 @@ pub struct ApplyReport {
     /// Names of the MCP servers now managed in `mcp.json`.
     #[serde(default)]
     pub mcp_servers: Vec<String>,
+    /// Names of managed MCP servers this run removed from `mcp.json`.
+    #[serde(default)]
+    pub mcp_removed: Vec<String>,
     /// Per-section failures, pre-formatted for display.
     pub failures: Vec<String>,
 }
@@ -255,7 +258,10 @@ fn apply_mcp_servers(wanted: &[BundleMcpServer], report: &mut ApplyReport) {
         })
         .collect();
     match reconcile_cityhall_servers(&servers) {
-        Ok(()) => report.mcp_servers = wanted.iter().map(|s| s.name.clone()).collect(),
+        Ok(removed) => {
+            report.mcp_servers = wanted.iter().map(|s| s.name.clone()).collect();
+            report.mcp_removed = removed;
+        }
         Err(e) => report.failures.push(format!("mcp_servers: {e:#}")),
     }
 }
@@ -795,6 +801,7 @@ headers = { Authorization = "Bearer secret-token" }
         }))
         .unwrap();
         assert!(report.mcp_servers.is_empty());
+        assert!(report.mcp_removed.is_empty());
     }
 
     #[test]
@@ -821,6 +828,7 @@ headers = { Authorization = "Bearer secret-token" }
         ]))
         .unwrap();
         assert_eq!(report.mcp_servers, vec!["docs", "old"]);
+        assert!(report.mcp_removed.is_empty());
         assert!(report.failures.is_empty(), "{:?}", report.failures);
 
         let after_first = std::fs::read_to_string(&path).unwrap();
@@ -850,14 +858,17 @@ headers = { Authorization = "Bearer secret-token" }
         ]))
         .unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), after_first);
-        apply(&mcp_bundle(vec![docs])).unwrap();
+        let report = apply(&mcp_bundle(vec![docs])).unwrap();
+        assert_eq!(report.mcp_removed, vec!["old"]);
         let root: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert!(root["mcpServers"].get("old").is_none());
         assert!(root["mcpServers"].get("docs").is_some());
         assert!(root["mcpServers"].get("mine").is_some());
 
         // An empty section removes everything the bundle owned.
-        apply(&mcp_bundle(vec![])).unwrap();
+        let report = apply(&mcp_bundle(vec![])).unwrap();
+        assert_eq!(report.mcp_removed, vec!["docs"]);
+        assert!(report.mcp_servers.is_empty());
         let root: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(root["mcpServers"], json!({"mine": {"command": "m"}}));
     }

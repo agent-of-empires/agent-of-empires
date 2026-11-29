@@ -394,8 +394,8 @@ fn into_anyhow(error: McpWriteError) -> anyhow::Error {
 /// only). Stale managed entries are removed; retained ones keep their unknown keys; unmarked
 /// entries are untouched.
 /// All-or-nothing: an invalid item, a duplicate name or a clash with an unmarked server leaves
-/// the file unchanged. Errors never include header values.
-pub fn reconcile_cityhall_servers(wanted: &[ProjectMcpServer]) -> Result<()> {
+/// the file unchanged. Errors never include header values. Returns the names it removed.
+pub fn reconcile_cityhall_servers(wanted: &[ProjectMcpServer]) -> Result<Vec<String>> {
     let mut seen = std::collections::HashSet::new();
     let mut entries = Vec::with_capacity(wanted.len());
     for server in wanted {
@@ -429,7 +429,7 @@ pub fn reconcile_cityhall_servers(wanted: &[ProjectMcpServer]) -> Result<()> {
 
     let path = global_mcp_path()?;
     if !path.exists() && entries.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     // An unchanged file is never rewritten, so a looser mode would survive; the file holds
     // tokens. Anything else at the path is left for the locked open to reject.
@@ -440,14 +440,20 @@ pub fn reconcile_cityhall_servers(wanted: &[ProjectMcpServer]) -> Result<()> {
             .with_context(|| format!("restricting {}", path.display()))?;
     }
 
-    with_global_servers(|servers| -> Result<()> {
+    with_global_servers(|servers| -> Result<Vec<String>> {
         for (name, _) in &entries {
             if servers.get(name).is_some_and(|e| !is_cityhall_managed(e)) {
                 anyhow::bail!("MCP server \"{name}\" already exists and is not bundle-managed");
             }
         }
+        let mut removed = Vec::new();
         servers.retain(|name, entry| {
-            !is_cityhall_managed(entry) || entries.iter().any(|(wanted, _)| wanted == name)
+            let keep =
+                !is_cityhall_managed(entry) || entries.iter().any(|(wanted, _)| wanted == name);
+            if !keep {
+                removed.push(name.clone());
+            }
+            keep
         });
         for (name, entry) in entries {
             let Value::Object(mut fresh) = entry else {
@@ -472,7 +478,7 @@ pub fn reconcile_cityhall_servers(wanted: &[ProjectMcpServer]) -> Result<()> {
                 }
             }
         }
-        Ok(())
+        Ok(removed)
     })
 }
 
@@ -625,7 +631,9 @@ mod tests {
         )
         .unwrap();
 
-        reconcile_cityhall_servers(&[http("keep", "https://new", &[("B", "2")])]).unwrap();
+        let removed =
+            reconcile_cityhall_servers(&[http("keep", "https://new", &[("B", "2")])]).unwrap();
+        assert_eq!(removed, vec!["stale"]);
 
         let root: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(
