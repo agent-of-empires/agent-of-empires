@@ -37,7 +37,13 @@ fn content_token(canonical_root: &std::path::Path, file: &std::path::Path) -> Op
         .ok()?
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?;
-    Some(format!("{}-{}", meta.len(), mtime.as_nanos()))
+    let mut token = format!("{}-{}", meta.len(), mtime.as_nanos());
+    let path = canonical_root.join(file);
+    if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_symlink()) {
+        token.push('-');
+        token.push_str(&std::fs::read_link(&path).ok()?.to_string_lossy());
+    }
+    Some(token)
 }
 
 #[derive(Serialize)]
@@ -996,5 +1002,28 @@ mod tests {
         assert_eq!(content_token(&root, Path::new("link")), None);
         assert!(content_token(&root, Path::new("real")).is_some());
         assert!(content_token(&root, Path::new("inner")).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn content_token_changes_when_an_in_root_symlink_is_retargeted() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let when = std::time::SystemTime::now();
+        for name in ["a", "b"] {
+            std::fs::write(root.join(name), "x").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(root.join(name))
+                .unwrap()
+                .set_modified(when)
+                .unwrap();
+        }
+        let link = root.join("link");
+        std::os::unix::fs::symlink(root.join("a"), &link).unwrap();
+        let first = content_token(&root, Path::new("link")).unwrap();
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(root.join("b"), &link).unwrap();
+        assert_ne!(content_token(&root, Path::new("link")).unwrap(), first);
     }
 }
