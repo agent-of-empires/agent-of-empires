@@ -1856,6 +1856,17 @@ fn render_status(
             Style::default().fg(color).add_modifier(Modifier::BOLD),
         ));
     }
+    if state.transcript.pending_elicitations.iter().any(|p| {
+        matches!(
+            p.kind,
+            crate::acp::elicitations::ElicitationKind::Url { .. }
+        )
+    }) {
+        spans.push(Span::styled(
+            " link request pending, a to review ",
+            Style::default().fg(theme.title),
+        ));
+    }
     spans.push(Span::styled(
         format!(" {} ", state.session_id),
         Style::default().fg(theme.accent),
@@ -1896,17 +1907,6 @@ fn render_status(
         spans.push(Span::styled(
             format!("· {} ", auth.label),
             Style::default().fg(color),
-        ));
-    }
-    if state.transcript.pending_elicitations.iter().any(|p| {
-        matches!(
-            p.kind,
-            crate::acp::elicitations::ElicitationKind::Url { .. }
-        )
-    }) {
-        spans.push(Span::styled(
-            "· link request pending, a to review ",
-            Style::default().fg(theme.title),
         ));
     }
     if state.is_working() {
