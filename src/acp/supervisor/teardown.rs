@@ -1805,6 +1805,29 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn an_inline_published_stop_leaves_no_second_stopped_to_a_pending_debt() {
+        let _home = isolate_home();
+        let (sink, store, _rx, _store_tmp) = channel_sink();
+        let sup = Supervisor::new(sink);
+        let id = "inline-published";
+        let (client, _client_tx) =
+            crate::acp::acp_client::AcpClient::fake_for_test(AcpSessionId(id.into()));
+        let lease = sup
+            .test_install_handle(id, client, WorkerKind::Attached, None)
+            .await;
+        lease.owe_stop_completion_with(Some("user_stopped"), StopTerminal::Publish);
+        lease.owe_stop_completion_with(Some("user_stopped"), StopTerminal::Published);
+        sup.shutdown(id).await.unwrap();
+        let stopped = store
+            .replay_from(id, 0)
+            .into_iter()
+            .filter(|(_, event)| matches!(event, Event::Stopped { .. }))
+            .count();
+        assert_eq!(stopped, 0);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn a_stale_stop_leaves_a_replacements_carried_prompts_alone() {
         let _home = isolate_home();
         for stale in [true, false] {
