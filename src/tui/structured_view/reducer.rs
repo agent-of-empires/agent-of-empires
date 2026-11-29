@@ -137,8 +137,8 @@ pub struct AcpTranscript {
     /// Set when the WS layer reports `{"kind":"lagged"}`; the view layer
     /// rebuilds the rows via `?view=rows`. See [`Self::drop_rows`].
     pub lagged: bool,
-    /// Highest seq applied from a `reduced_state` frame. Used as the `since`
-    /// cursor for reconnect and to drop stale frames.
+    /// Highest seq applied from a `reduced_state` or `transcript_delta` frame.
+    /// Used as the `since` cursor for reconnect and to drop stale frames.
     pub last_seq: u64,
 }
 
@@ -318,8 +318,10 @@ impl AcpTranscript {
     /// Apply one incremental transcript row change (a WS `transcript_delta`):
     /// `Append`/`Patch` upsert by id, `Remove` drops the row. `Append` uses
     /// the same reconcile as the snapshot so a live append that raced a
-    /// replayed row does not double it.
-    pub fn apply_transcript_delta(&mut self, delta: TranscriptDelta) {
+    /// replayed row does not double it. Advances `last_seq` to `seq`, never
+    /// back.
+    pub fn apply_transcript_delta(&mut self, seq: u64, delta: TranscriptDelta) {
+        self.last_seq = self.last_seq.max(seq);
         match delta {
             TranscriptDelta::Append(row) => upsert_transcript_row(&mut self.server_rows, row),
             TranscriptDelta::Patch { row, .. } => patch_transcript_row(&mut self.server_rows, row),
@@ -374,7 +376,7 @@ impl AcpTranscript {
     }
 
     /// Adopt the daemon's folded control state, carried by a WS
-    /// `reduced_state` frame on connect and after every event. This is the
+    /// `reduced_state` frame on connect and after events that change it. This is the
     /// whole control reduction now: nothing here folds raw events, so the
     /// native view and the web render the same server-derived truth.
     ///
@@ -1186,19 +1188,22 @@ mod tests {
         ]);
         // Append each row via a delta.
         for row in rows.clone() {
-            t.apply_transcript_delta(TranscriptDelta::Append(row));
+            t.apply_transcript_delta(0, TranscriptDelta::Append(row));
         }
         assert_eq!(t.server_rows.len(), 2);
         // An Append with an id already present is idempotent, not a dupe.
-        t.apply_transcript_delta(TranscriptDelta::Append(rows[0].clone()));
+        t.apply_transcript_delta(0, TranscriptDelta::Append(rows[0].clone()));
         assert_eq!(t.server_rows.len(), 2);
         // Patch replaces the matching row's payload.
         let mut patched = rows[1].clone();
         patched.text = "one-edited".into();
-        t.apply_transcript_delta(TranscriptDelta::Patch {
-            id: patched.id.clone(),
-            row: patched.clone(),
-        });
+        t.apply_transcript_delta(
+            0,
+            TranscriptDelta::Patch {
+                id: patched.id.clone(),
+                row: patched.clone(),
+            },
+        );
         assert_eq!(
             t.server_rows
                 .iter()
@@ -1208,8 +1213,17 @@ mod tests {
             "one-edited"
         );
         // Remove drops it.
-        t.apply_transcript_delta(TranscriptDelta::Remove(patched.id.clone()));
+        t.apply_transcript_delta(0, TranscriptDelta::Remove(patched.id.clone()));
         assert!(!t.server_rows.iter().any(|r| r.id == patched.id));
         assert_eq!(t.server_rows.len(), 1);
+    }
+
+    #[test]
+    fn transcript_delta_advances_the_cursor_and_never_rewinds_it() {
+        let mut t = AcpTranscript::new("s-1");
+        t.apply_transcript_delta(9, TranscriptDelta::Remove("a".into()));
+        assert_eq!(t.last_seq, 9);
+        t.apply_transcript_delta(4, TranscriptDelta::Remove("a".into()));
+        assert_eq!(t.last_seq, 9);
     }
 }
