@@ -139,32 +139,15 @@ async fn handle(
         last_applied_seq: 0,
     };
 
-    // The snapshot below is rebuilt from retained rows; tell the client its cursor is stale.
-    if since != 0 {
-        let store = Arc::clone(&state.acp_event_store);
-        let sid = session_id.clone();
-        let bounds = tokio::task::spawn_blocking(move || store.retained_bounds(&sid)).await;
-        if let Ok((lowest, highest)) = bounds {
-            if crate::acp::event_store::cursor_outside_retained(since, lowest, highest) {
-                let frame = serde_json::json!({
-                    "kind": "cursor_outside_retained_history",
-                    "since": since,
-                    "lowest_seq": lowest,
-                    "highest_seq": highest,
-                });
-                let _ = socket.send(Message::Text(frame.to_string().into())).await;
-            }
-        }
-    }
-
     // Replay events newer than `since` immediately on connect.
-    let drain = ReplayDrain::new(
+    let mut drain = ReplayDrain::new(
         Arc::clone(&state.acp_event_store),
         &session_id,
         since,
         forward_frames,
         seed.clone(),
     );
+    drain.report_cursor = since != 0;
     let Some(replay_count) =
         drain_replay_into_socket(&mut socket, drain, projection, &mut folds).await
     else {
@@ -402,6 +385,13 @@ struct ReplayDrain {
     incomplete: bool,
     /// Floor sampled before the current pass's first page; a gap that predates it is not pruning.
     pass_floor: Option<Option<u64>>,
+    /// Report once when a pass baseline puts `since` outside the retained history.
+    report_cursor: bool,
+    /// Bounds `(floor, highest)` of the baseline that put `since` outside, until taken.
+    cursor_lost: Option<(Option<u64>, u64)>,
+    /// Runs before the baseline read of each pass.
+    #[cfg(test)]
+    before_baseline: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     /// Runs between the page read and the floor read, with the page's `after`.
     #[cfg(test)]
     between_reads: Option<std::sync::Arc<dyn Fn(u64) + Send + Sync>>,
@@ -428,6 +418,10 @@ impl ReplayDrain {
             done: false,
             incomplete: false,
             pass_floor: None,
+            report_cursor: false,
+            cursor_lost: None,
+            #[cfg(test)]
+            before_baseline: None,
             #[cfg(test)]
             between_reads: None,
         }
@@ -445,7 +439,13 @@ impl ReplayDrain {
             let sample_baseline = self.pass_floor.is_none();
             #[cfg(test)]
             let between = self.between_reads.clone();
+            #[cfg(test)]
+            let before = self.before_baseline.clone();
             let read = tokio::task::spawn_blocking(move || {
+                #[cfg(test)]
+                if let (true, Some(hook)) = (sample_baseline, &before) {
+                    hook();
+                }
                 let baseline = sample_baseline.then(|| store.retained_bounds(&session).0);
                 let page = through
                     .is_none_or(|t| after < t)
@@ -466,6 +466,7 @@ impl ReplayDrain {
                 self.incomplete = true;
                 return None;
             };
+            let pass_start = self.pass_floor.is_none();
             let started_at = *self.pass_floor.get_or_insert(baseline.unwrap_or(floor));
             let passed = self.after > 0
                 && floor > started_at
@@ -493,6 +494,13 @@ impl ReplayDrain {
                 *folds.transcript = TranscriptModel::new();
                 folds.last_applied_seq = 0;
                 continue;
+            }
+            if self.report_cursor
+                && pass_start
+                && crate::acp::event_store::cursor_outside_retained(self.since, started_at, highest)
+            {
+                self.report_cursor = false;
+                self.cursor_lost = Some((started_at, highest));
             }
             let through = *self.through.get_or_insert(highest);
             let Some(page) = page else {
@@ -531,6 +539,16 @@ async fn drain_replay_into_socket(
     let since = drain.since;
     // Folds from seq 0, not from `since`, so state is rebuilt; only `seq > since` is forwarded.
     while let Some(to_forward) = drain.next_page(folds).await {
+        // The snapshot is rebuilt from retained rows; tell the client its cursor is stale.
+        if let Some((lowest, highest)) = drain.cursor_lost.take() {
+            let frame = serde_json::json!({
+                "kind": "cursor_outside_retained_history",
+                "since": since,
+                "lowest_seq": lowest,
+                "highest_seq": highest,
+            });
+            let _ = socket.send(Message::Text(frame.to_string().into())).await;
+        }
         for (seq, event) in to_forward {
             let frame = AcpBroadcastFrame {
                 session_id: session_id.to_string(),
@@ -1955,6 +1973,38 @@ mod tests {
             drain.restarts,
             drain.incomplete,
         )
+    }
+
+    #[tokio::test]
+    async fn drain_reports_a_cursor_that_retention_passes_before_the_baseline() {
+        let store = Arc::new(crate::acp::event_store::EventStore::temporary_for_test(2).unwrap());
+        for seq in 1..=2 {
+            store.record("s-1", seq, &Event::ThinkingStarted).unwrap();
+        }
+        // Valid at connect; retention passes it before the drain samples its floor.
+        let seed = (AgentName(String::new()), None);
+        let mut drain = ReplayDrain::new(Arc::clone(&store), "s-1", 1, true, seed.clone());
+        drain.report_cursor = true;
+        let pruner = Arc::clone(&store);
+        drain.before_baseline = Some(Arc::new(move || {
+            for seq in 3..=6 {
+                pruner.record("s-1", seq, &Event::ThinkingStarted).unwrap();
+            }
+        }));
+        let mut reduced = AcpState::new(AcpSessionId("s-1".into()), seed.0, seed.1);
+        let mut transcript = TranscriptModel::new();
+        let mut cold = ColdFieldCache::default();
+        let mut folds = ConnectionFolds {
+            reduced: &mut reduced,
+            transcript: &mut transcript,
+            cold: &mut cold,
+            last_applied_seq: 0,
+        };
+        let mut reports = Vec::new();
+        while drain.next_page(&mut folds).await.is_some() {
+            reports.extend(drain.cursor_lost.take());
+        }
+        assert_eq!(reports, vec![(Some(5), 6)]);
     }
 
     #[tokio::test]
