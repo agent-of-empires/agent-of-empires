@@ -32,12 +32,11 @@ fn content_token(canonical_root: &std::path::Path, file: &std::path::Path) -> Op
         return None;
     }
     let meta = std::fs::metadata(resolved).ok()?;
-    let mtime = meta
-        .modified()
-        .ok()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?;
-    let mut token = format!("{}-{}", meta.len(), mtime.as_nanos());
+    let mtime_nanos = match meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => d.as_nanos() as i128,
+        Err(e) => -(e.duration().as_nanos() as i128),
+    };
+    let mut token = format!("{}-{}", meta.len(), mtime_nanos);
     let path = canonical_root.join(file);
     if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_symlink()) {
         token.push('-');
@@ -986,6 +985,24 @@ mod tests {
             .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5))
             .unwrap();
         assert_ne!(content_token(&root, file).unwrap(), resized);
+    }
+
+    #[test]
+    fn content_token_survives_pre_epoch_mtimes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = Path::new("a.txt");
+        let path = root.join(file);
+        std::fs::write(&path, "x").unwrap();
+        let handle = std::fs::File::options().write(true).open(&path).unwrap();
+        let before = |secs| std::time::UNIX_EPOCH - std::time::Duration::from_secs(secs);
+        if handle.set_modified(before(10)).is_err() {
+            eprintln!("skipped: filesystem rejects pre-epoch mtimes");
+            return;
+        }
+        let first = content_token(&root, file).expect("token for a pre-epoch mtime");
+        handle.set_modified(before(20)).unwrap();
+        assert_ne!(content_token(&root, file).unwrap(), first);
     }
 
     #[cfg(unix)]
