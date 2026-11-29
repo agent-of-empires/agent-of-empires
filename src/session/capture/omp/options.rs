@@ -137,7 +137,7 @@ pub(crate) fn reject_omp_secret_args(extra_args: &str) -> Result<()> {
     Ok(())
 }
 
-/// Whether a non-store flag takes the next word as its value (OMP 17.2.10 CLI).
+/// Whether a non-store flag takes the next word as its value (OMP 18.16.0 CLI).
 /// Deliberately fail-open: store flags are matched before this runs and all
 /// start with `-`, which an unknown flag never swallows. New store-affecting
 /// flags belong in `OmpCliCaptureOptions::parse`, not here.
@@ -171,6 +171,12 @@ pub(super) fn omp_flag_consumes_next(flag: &str, next: Option<&str>) -> bool {
         "--skills",
         "--approval-mode",
         "--trusted-extension",
+        "--restore",
+        "--alias",
+        "--goal",
+        "--system-prompt-template",
+        "--warn-cost",
+        "--max-cost",
     ];
     const VALUELESS_FLAGS: &[&str] = &[
         "--help",
@@ -196,6 +202,10 @@ pub(super) fn omp_flag_consumes_next(flag: &str, next: Option<&str>) -> bool {
         "--no-title",
         "--auto-approve",
         "--yolo",
+        "--no-ui",
+        "--wait-async",
+        "--external-thinking",
+        "--no-context-files",
     ];
     let Some(next) = next else {
         return false;
@@ -358,6 +368,14 @@ mod tests {
             ),
             ("--model=haiku 'one' 'two'", "--model=haiku"),
             ("-- 'reply ok'", ""),
+            // Valueless switches an unknown-flag fallback would read as values.
+            ("--no-ui 'reply ok'", "--no-ui"),
+            ("--wait-async 'reply ok'", "--wait-async"),
+            ("--external-thinking 'reply ok'", "--external-thinking"),
+            ("--no-context-files 'reply ok'", "--no-context-files"),
+            ("--goal 'fix the importer'", "--goal 'fix the importer'"),
+            ("--restore abc123 'reply ok'", "--restore abc123"),
+            ("--warn-cost 5 'reply ok'", "--warn-cost 5"),
         ] {
             assert_eq!(
                 strip_startup_messages(args).as_deref(),
