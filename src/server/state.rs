@@ -92,8 +92,14 @@ impl CleanupDefaultsCache {
 /// always reads the live working tree, so file contents are never served stale.
 pub(super) struct ChangedFilesEntry {
     refreshed_at: std::time::Instant,
-    files: Vec<crate::git::diff::DiffFile>,
-    base_ids: std::collections::HashMap<std::path::PathBuf, String>,
+    scan: Arc<ChangedFiles>,
+}
+
+/// A branch-diff scan: the changed files and each one's base blob id. Shared by
+/// `Arc` so the per-file endpoint reads it without cloning the id map.
+pub struct ChangedFiles {
+    pub files: Vec<crate::git::diff::DiffFile>,
+    pub base_ids: std::collections::HashMap<std::path::PathBuf, String>,
 }
 
 /// Freshness for the per-file endpoint, which reads the cached list to decide
@@ -446,10 +452,7 @@ impl AppState {
         repo_path: &std::path::Path,
         base: crate::git::diff::DiffBase<'_>,
         ttl: std::time::Duration,
-    ) -> crate::git::error::Result<(
-        Vec<crate::git::diff::DiffFile>,
-        std::collections::HashMap<std::path::PathBuf, String>,
-    )> {
+    ) -> crate::git::error::Result<Arc<ChangedFiles>> {
         use crate::git::diff::DiffBase;
         let key = (
             repo_path.to_string_lossy().into_owned(),
@@ -461,13 +464,14 @@ impl AppState {
         if let Ok(cache) = self.changed_files_cache.read() {
             if let Some(entry) = cache.get(&key) {
                 if entry.refreshed_at.elapsed() < ttl {
-                    return Ok((entry.files.clone(), entry.base_ids.clone()));
+                    return Ok(Arc::clone(&entry.scan));
                 }
             }
         }
         tracing::debug!(target: "server.diff", repo = %key.0, base = %key.1, "changed files scan");
         let (files, base_ids) =
             crate::git::diff::compute_changed_files_with_base_ids(repo_path, base)?;
+        let scan = Arc::new(ChangedFiles { files, base_ids });
         if let Ok(mut cache) = self.changed_files_cache.write() {
             // Drop expired entries while we hold the write lock so the map can't
             // grow without bound across stale (repo, base) combinations.
@@ -476,12 +480,11 @@ impl AppState {
                 key,
                 ChangedFilesEntry {
                     refreshed_at: std::time::Instant::now(),
-                    files: files.clone(),
-                    base_ids: base_ids.clone(),
+                    scan: Arc::clone(&scan),
                 },
             );
         }
-        Ok((files, base_ids))
+        Ok(scan)
     }
 
     /// Get or create the per-instance serialization mutex. The outer
@@ -638,21 +641,23 @@ mod tests {
                 refreshed_at: std::time::Instant::now()
                     - CHANGED_FILES_CONTENTS_TTL
                     - std::time::Duration::from_secs(1),
-                files: vec![DiffFile {
-                    path: "a.rs".into(),
-                    old_path: None,
-                    status: FileStatus::Modified,
-                    additions: 1,
-                    deletions: 0,
-                }],
-                base_ids: Default::default(),
+                scan: Arc::new(ChangedFiles {
+                    files: vec![DiffFile {
+                        path: "a.rs".into(),
+                        old_path: None,
+                        status: FileStatus::Modified,
+                        additions: 1,
+                        deletions: 0,
+                    }],
+                    base_ids: Default::default(),
+                }),
             },
         );
 
         let listed = state
             .changed_files_cached(dir.path(), DiffBase::Head, CHANGED_FILES_LIST_TTL)
             .unwrap();
-        assert_eq!(listed.0.len(), 1, "the list TTL still serves the entry");
+        assert_eq!(listed.files.len(), 1, "the list TTL still serves the entry");
         // A miss rescans; the tempdir is not a repository, so the rescan errors.
         assert!(state
             .changed_files_cached(dir.path(), DiffBase::Head, CHANGED_FILES_CONTENTS_TTL)

@@ -115,7 +115,7 @@ pub fn compute_changed_files_against(
     repo_path: &Path,
     base: DiffBase<'_>,
 ) -> Result<Vec<DiffFile>> {
-    Ok(compute_changed_files_with_base_ids(repo_path, base)?.0)
+    Ok(scan_changed_files(repo_path, base, false)?.0)
 }
 
 /// Like `compute_changed_files_against`, plus each file's base blob id (hex),
@@ -123,6 +123,14 @@ pub fn compute_changed_files_against(
 pub fn compute_changed_files_with_base_ids(
     repo_path: &Path,
     base: DiffBase<'_>,
+) -> Result<(Vec<DiffFile>, HashMap<PathBuf, String>)> {
+    scan_changed_files(repo_path, base, true)
+}
+
+fn scan_changed_files(
+    repo_path: &Path,
+    base: DiffBase<'_>,
+    collect_base_ids: bool,
 ) -> Result<(Vec<DiffFile>, HashMap<PathBuf, String>)> {
     let repo = super::open_repo_at(repo_path)?;
 
@@ -188,7 +196,7 @@ pub fn compute_changed_files_with_base_ids(
         let (additions, deletions) = stats_map.get(&path).copied().unwrap_or((0, 0));
 
         let old_id = delta.old_file().id();
-        if !old_id.is_zero() {
+        if collect_base_ids && !old_id.is_zero() {
             base_ids.insert(path.clone(), old_id.to_string());
         }
 

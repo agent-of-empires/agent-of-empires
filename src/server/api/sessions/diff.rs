@@ -351,18 +351,18 @@ pub async fn session_diff_files(
                 DiffScope::Branch => diff::check_merge_base_status(path, &base_branch),
                 DiffScope::Uncommitted => None,
             };
-            let (changed, mut base_ids) = scan_state
+            let scan = scan_state
                 .changed_files_cached(
                     path,
                     scope_base(query.scope, &base_branch),
                     crate::server::state::CHANGED_FILES_LIST_TTL,
                 )
-                .unwrap_or_default();
+                .ok();
 
             let canonical_root = path.canonicalize().ok();
-            for f in changed {
+            for f in scan.iter().flat_map(|s| s.files.iter().cloned()) {
                 all_files.push(RichDiffFileInfo {
-                    base_token: base_ids.remove(&f.path),
+                    base_token: scan.as_ref().and_then(|s| s.base_ids.get(&f.path).cloned()),
                     content_token: canonical_root
                         .as_deref()
                         .and_then(|root| content_token(root, &f.path)),
@@ -480,16 +480,16 @@ pub async fn session_diff_file(
             // diff is served through the full-file fallback below. The
             // traversal and containment checks are the security boundary.
             let base = scope_base(query.scope, &base_branch);
-            let changed_files = scan_state
+            let scan = scan_state
                 .changed_files_cached(
                     repo_path,
                     base,
                     crate::server::state::CHANGED_FILES_CONTENTS_TTL,
                 )
-                .map(|(files, _)| files)
                 .map_err(|e| DiffFileError::Internal(e.into()))?;
+            let changed_files = &scan.files;
             let (canonical_path, is_changed) =
-                match validate_diff_path(repo_path, file_path, &changed_files) {
+                match validate_diff_path(repo_path, file_path, changed_files) {
                     Ok(v) => v,
                     Err((status, msg)) => {
                         return Err(if status == StatusCode::NOT_FOUND {
