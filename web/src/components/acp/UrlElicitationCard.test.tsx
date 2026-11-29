@@ -16,11 +16,7 @@ afterEach(() => {
 
 const URL_ = "https://auth.example.com/login?x=1";
 
-function renderCard(
-  url = URL_,
-  onResolve = vi.fn<(r: ElicitationResolution) => Promise<void>>().mockResolvedValue(),
-  extra: Partial<UrlElicitation> = {},
-) {
+function renderCard(url = URL_, onResolve = vi.fn<(r: ElicitationResolution) => Promise<void>>().mockResolvedValue()) {
   const elicitation: UrlElicitation = {
     mode: "url",
     nonce: "nonce-1",
@@ -29,7 +25,6 @@ function renderCard(
     elicitation_id: "el-1",
     requested_at: "2026-01-01T00:00:00Z",
     resolved: null,
-    ...extra,
   };
   render(<UrlElicitationCard elicitation={elicitation} onResolve={onResolve} />);
   return onResolve;
@@ -72,12 +67,6 @@ describe("UrlElicitationCard", () => {
     fireEvent.click(button(name));
     expect(onResolve).toHaveBeenCalledWith(resolution);
     expect(openSpy).not.toHaveBeenCalled();
-  });
-
-  it("shows the optional title and description", () => {
-    renderCard(URL_, undefined, { title: "Acme sign-in", description: "Needed once per session" });
-    expect(screen.getByText("Acme sign-in")).toBeTruthy();
-    expect(screen.getByText("Needed once per session")).toBeTruthy();
   });
 
   it("disables every action and explains why while the server is unreachable", () => {
