@@ -22,6 +22,7 @@ describe("WizardLoading", () => {
 
     fireEvent.click(close);
     expect(onClose).toHaveBeenCalledOnce();
+    expect(document.activeElement).toBe(opener);
     opener.remove();
   });
 });
