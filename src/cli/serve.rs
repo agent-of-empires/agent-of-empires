@@ -1488,8 +1488,12 @@ async fn validate_launch_args(profile: &str, args: &ServeArgs) -> Result<AuthMod
         bail!("--tunnel-url (`[serve] tunnel_url`) requires --tunnel-name (`[serve] tunnel_name`)");
     }
     if args.remote {
-        if args.passphrase.is_none() {
-            bail!("Remote exposure (`--remote` or `[serve] remote`) requires --passphrase or AOE_SERVE_PASSPHRASE");
+        if args
+            .passphrase
+            .as_deref()
+            .is_none_or(|p| p.trim().is_empty())
+        {
+            bail!("Remote exposure (`--remote` or `[serve] remote`) requires a non-empty --passphrase or AOE_SERVE_PASSPHRASE");
         }
         let dev_plugins: Vec<String> = crate::plugin::registry()
             .active()

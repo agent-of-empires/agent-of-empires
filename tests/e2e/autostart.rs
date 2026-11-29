@@ -121,4 +121,12 @@ fn autostart_with_remote_in_config_requires_a_passphrase() {
         !app.join("serve.pid").exists(),
         "a refused start left a daemon"
     );
+
+    h.set_env("AOE_SERVE_PASSPHRASE", "");
+    let stderr = h.run_cli_err(&["acp", "status", "no-such-session"]);
+    assert!(stderr.contains("[serve] remote"), "{stderr}");
+    assert!(
+        !app.join("serve.pid").exists(),
+        "an empty passphrase started a daemon"
+    );
 }
