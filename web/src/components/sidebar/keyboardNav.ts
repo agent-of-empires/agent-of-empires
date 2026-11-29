@@ -30,7 +30,8 @@ function headerOf(row: HTMLElement, sidebar: HTMLElement): HTMLElement | null {
  */
 export function onSidebarArrowKey(e: KeyboardEvent<HTMLElement>): void {
   if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.target !== e.currentTarget) return;
-  const key = e.key === "j" ? "ArrowDown" : e.key === "k" ? "ArrowUp" : e.key;
+  const lower = e.key.toLowerCase();
+  const key = lower === "j" ? "ArrowDown" : lower === "k" ? "ArrowUp" : e.key;
   if (!["ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight"].includes(key)) return;
   const item = e.currentTarget;
   const sidebar = item.closest<HTMLElement>(SIDEBAR);

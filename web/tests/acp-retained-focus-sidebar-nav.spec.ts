@@ -66,6 +66,12 @@ test("sidebar A to B to A focuses retained A's composer and typing reaches only 
   await expect(frameOf(composerA)).toHaveAttribute("data-pane-focused", "true");
   await expect(frameOf(composerA).locator("[data-pane-frame]")).toHaveClass(/ring-terminal-active/);
 
+  await composerA.blur();
+  await expect(frameOf(composerA)).not.toHaveAttribute("data-pane-focused");
+  await expect(frameOf(composerA).locator("[data-pane-frame]")).toHaveClass(/ring-surface-700\/40/);
+  await composerA.focus();
+  await expect(composerA).toBeFocused();
+
   await page.keyboard.type("only-a");
   await expect(composerA).toHaveValue("only-a");
   await expect(retainedComposer(page)).toHaveValue("");
