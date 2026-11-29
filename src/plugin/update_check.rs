@@ -2,8 +2,7 @@
 
 use serde::Serialize;
 
-use super::featured::FeaturedIndex;
-use super::install::FeaturedGate;
+use super::install::ReservedNamespaceRefusal;
 use super::lockfile::{LockedPlugin, Lockfile};
 use super::source::PluginSource;
 use crate::update::is_newer_version;
@@ -111,7 +110,7 @@ async fn github_available(
             .map_err(|e| format!("{e:#}"))?;
             Ok((!remote.eq_ignore_ascii_case(&current_commit)).then(|| short(&remote)))
         }
-        None => release_available(target, source, &locked.version).await,
+        None => release_available(target, source, locked).await,
     }
 }
 
@@ -122,7 +121,7 @@ async fn github_available(
 async fn release_available(
     target: &Target,
     source: &PluginSource,
-    current_version: &str,
+    locked: &LockedPlugin,
 ) -> Result<Option<String>, String> {
     let PluginSource::Github { owner, repo, .. } = source else {
         return Ok(None);
@@ -133,16 +132,18 @@ async fn release_available(
     else {
         return Ok(None);
     };
-    let featured =
-        FeaturedIndex::load().map_err(|e| format!("reading featured plugin index: {e:#}"))?;
-    if featured
-        .get(&target.id)
-        .is_some_and(|entry| !entry.is_pinned_version(tag.trim_start_matches('v')))
-    {
-        // A newer upstream release this build has no vetted tree for.
-        return Ok(None);
-    }
-    if !tag_may_be_newer(&tag, current_version) {
+    // The manifest version is authoritative, so the tag only serves as the ref
+    // to fetch. Compare the tag's commit instead of decoding it as a version.
+    let Some(url) = source.github_clone_url() else {
+        return Err("github source without a clone url".to_string());
+    };
+    let current_commit = locked.resolved_commit.clone().unwrap_or_default();
+    let probe = tag.clone();
+    let remote = tokio::task::spawn_blocking(move || super::fetch::ls_remote(&url, Some(&probe)))
+        .await
+        .map_err(|e| format!("ls-remote task failed: {e}"))?
+        .map_err(|e| format!("{e:#}"))?;
+    if remote.eq_ignore_ascii_case(&current_commit) {
         return Ok(None);
     }
 
@@ -154,14 +155,13 @@ async fn release_available(
     let fetched = super::fetch::fetch(&candidate, None)
         .await
         .map_err(|e| format!("{e:#}"))?;
-    let verdict = candidate_version(target, &featured, &fetched, current_version);
+    let verdict = candidate_version(target, &fetched, &locked.version);
     fetched.cleanup().await.map_err(|e| format!("{e:#}"))?;
     verdict.map_err(|e| format!("{e:#}"))
 }
 
 fn candidate_version(
     target: &Target,
-    featured: &FeaturedIndex,
     fetched: &super::fetch::FetchedPlugin,
     current_version: &str,
 ) -> anyhow::Result<Option<String>> {
@@ -171,24 +171,14 @@ fn candidate_version(
         fetched.manifest.id.as_str(),
         target.id
     );
-    let gate = super::install::featured_gate(featured, fetched)?;
-    if fetched.manifest.id.is_reserved_namespace() && gate != FeaturedGate::Verified {
+    match super::install::review_update_candidate(fetched, false) {
+        Ok(_) => {}
         // The update path refuses this candidate, so it is not an update.
-        return Ok(None);
+        Err(error) if error.is::<ReservedNamespaceRefusal>() => return Ok(None),
+        Err(error) => return Err(error),
     }
     let version = &fetched.manifest.version;
     Ok(is_newer_version(version, current_version).then(|| version.clone()))
-}
-
-/// An unparseable tag falls through to the fetched manifest version.
-fn tag_may_be_newer(tag: &str, current: &str) -> bool {
-    match (
-        semver::Version::parse(tag.trim_start_matches('v')),
-        semver::Version::parse(current),
-    ) {
-        (Ok(tag), Ok(current)) => tag.cmp_precedence(&current).is_gt(),
-        _ => true,
-    }
 }
 
 async fn local_available(
@@ -228,16 +218,5 @@ mod tests {
         let error = status.error.unwrap();
         assert!(!error.contains("hunter2"), "{error}");
         assert!(error.contains("reading plugins.lock"), "{error}");
-    }
-
-    #[test]
-    fn a_tag_only_shadows_a_newer_version_when_both_parse() {
-        assert!(tag_may_be_newer("v1.1.0", "1.0.0"));
-        assert!(!tag_may_be_newer("v1.0.0", "1.0.0"));
-        assert!(!tag_may_be_newer("v0.9.0", "1.0.0"));
-        assert!(
-            tag_may_be_newer("nightly", "1.0.0"),
-            "an unparseable tag defers to the fetched manifest"
-        );
     }
 }

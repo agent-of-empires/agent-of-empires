@@ -1329,12 +1329,9 @@ async fn prepare_update(
                 fetched.manifest.id.as_str()
             );
         }
-        let gate = candidate_gate(fetched, dev)?;
+        let (gate, capabilities) = review_update_candidate(fetched, dev)?;
         let featured_verified = !dev && gate == FeaturedGate::Verified;
-        reject_reserved_or_builtin(&fetched.manifest, gate, dev)?;
-        reject_incompatible_host(&fetched.manifest)?;
 
-        let capabilities = capability_strings(fetched)?;
         let manifest_hash = PluginManifest::hash_bytes(&fetched.manifest_bytes);
         let installed = prior_grant.as_ref().and_then(|_| installed_manifest(id));
         let grant_valid = installed.as_ref().is_some_and(|(manifest, hash)| {
@@ -2170,6 +2167,20 @@ fn confirm_unverified() -> Result<bool> {
         line.trim().to_ascii_lowercase().as_str(),
         "y" | "yes"
     ))
+}
+
+/// Every gate `prepare_update` applies to a candidate before consent, with the
+/// capabilities an approval would disclose. The update check calls it too, so
+/// availability never advertises a release the update path refuses.
+pub(super) fn review_update_candidate(
+    fetched: &FetchedPlugin,
+    dev: bool,
+) -> Result<(FeaturedGate, Vec<String>)> {
+    let gate = candidate_gate(fetched, dev)?;
+    reject_reserved_or_builtin(&fetched.manifest, gate, dev)?;
+    reject_incompatible_host(&fetched.manifest)?;
+    let capabilities = capability_strings(fetched)?;
+    Ok((gate, capabilities))
 }
 
 /// A `--dev` install skips featured verification entirely; everything else is
