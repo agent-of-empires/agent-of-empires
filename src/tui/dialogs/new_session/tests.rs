@@ -2652,6 +2652,15 @@ fn issue_text_row_shows_only_with_source_text_and_is_off_by_default() {
     );
 }
 
+#[test]
+fn paste_on_a_non_text_row_leaves_the_title_alone() {
+    let mut dialog = single_tool_dialog();
+    dialog.set_suggestion("Review".to_string(), github_origin());
+    dialog.focused_field = dialog.field_indices().issue_text;
+    dialog.handle_paste("x");
+    assert_eq!(dialog.title.value(), "");
+}
+
 /// A suggestion with every row (From, Profile, Sandbox, the prompt line) fits
 /// 24 rows, with room for a three-line error: the layout drops spacer rows.
 #[test]

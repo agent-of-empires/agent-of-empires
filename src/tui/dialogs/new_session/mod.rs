@@ -2528,6 +2528,10 @@ impl NewSessionDialog {
         } else if self.sandbox_config_mode && self.sandbox_focused_field == 0 {
             &mut self.sandbox_image
         } else {
+            let fields = self.field_indices();
+            if ![fields.title, fields.path, fields.group].contains(&self.focused_field) {
+                return;
+            }
             self.current_input_mut()
         };
         super::paste_into_input(target, text);
