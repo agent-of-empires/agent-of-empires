@@ -4442,6 +4442,7 @@ fn tui_new_passphrase_is_saved_only_for_the_running_successor() {
     for (replacement_succeeds, reconnect_fails) in [(true, false), (false, false), (true, true)] {
         let mut h = TuiTestHarness::new_in_tmp("serve_new_passphrase_outcome");
         h.remove_env("AOE_DAEMON_URL");
+        h.set_env("AOE_LOG_LEVEL", "debug");
         h.stop_daemon_on_drop();
         let bin = h.home_path().join("fake-bin");
         std::fs::create_dir_all(&bin).unwrap();
@@ -4536,6 +4537,19 @@ exit 0
         h.wait_for("Press Enter for a new passphrase.");
         h.send_keys_unfenced("Enter");
         if replacement_succeeds {
+            let log_path = app.join("debug.log");
+            let print_startup_log = || match std::fs::read_to_string(&log_path) {
+                Ok(log) => {
+                    for line in log.lines().filter(|line| {
+                        line.contains("binding daemon TCP listener") || line.contains("fatal: ")
+                    }) {
+                        eprintln!("{line}");
+                    }
+                }
+                Err(error) => eprintln!("daemon debug log unavailable: {}", error.kind()),
+            };
+            let diagnostic_at = Instant::now() + Duration::from_secs(29);
+            let mut printed_startup_log = false;
             let mut observations = std::collections::VecDeque::with_capacity(16);
             let mut seen_successor = None;
             let (successor, running) = wait_until(
@@ -4586,6 +4600,10 @@ exit 0
                         }
                     })();
                     result.map_err(|error| {
+                        if !printed_startup_log && Instant::now() >= diagnostic_at {
+                            print_startup_log();
+                            printed_startup_log = true;
+                        }
                         let observation = (
                             stage,
                             current_pid,
@@ -4604,6 +4622,7 @@ exit 0
                     })
                 },
             );
+            print_startup_log();
             if reconnect_fails {
                 h.wait_for("Serve failed");
                 assert!(!app.join("profiles/client-only").exists());
