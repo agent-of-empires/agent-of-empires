@@ -250,6 +250,7 @@ fn finish_stop_completion<S: BroadcastSink>(sink: &S, seqs: &super::SeqMap, leas
         }
         if let Some(reason) = debt
             .reason
+            .clone()
             .filter(|_| debt.terminal == StopTerminal::Publish)
         {
             if let Some(carried) = lease.carried_prompts() {
@@ -260,8 +261,7 @@ fn finish_stop_completion<S: BroadcastSink>(sink: &S, seqs: &super::SeqMap, leas
             }
         }
     }
-    lease.stop_completion_done();
-    true
+    lease.stop_completion_done_if(&debt)
 }
 
 pub(super) async fn tear_down_lease(

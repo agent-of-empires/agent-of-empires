@@ -393,6 +393,24 @@ impl Lease {
             .is_some_and(|debt| !debt.done)
     }
 
+    /// Marks the debt done only if it is still the one `handled` snapshots; a
+    /// debt upgraded since stays pending for a retry.
+    pub(crate) fn stop_completion_done_if(&self, handled: &StopCompletion) -> bool {
+        let mut slot = self
+            .construction
+            .stop_completion
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        match slot.as_mut() {
+            Some(debt) if debt.terminal == handled.terminal && debt.reason == handled.reason => {
+                debt.done = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn stop_completion_done(&self) {
         if let Some(debt) = self
             .construction
@@ -1887,6 +1905,23 @@ mod tests {
     use super::*;
 
     const ID: &str = "s-1";
+
+    #[test]
+    fn a_debt_upgraded_after_the_snapshot_stays_pending() {
+        let mut table = LifecycleTable::new(1);
+        let lease = table.admit(ID, ResumeKind::Spawn).unwrap();
+        lease.owe_stop_completion_with(Some("user_stopped"), StopTerminal::Handoff);
+        let snapshot = lease.pending_stop_completion().unwrap();
+        lease.owe_stop_completion_with(Some("user_stopped"), StopTerminal::Publish);
+        assert!(!lease.stop_completion_done_if(&snapshot));
+        assert_eq!(
+            lease.pending_stop_completion().map(|debt| debt.terminal),
+            Some(StopTerminal::Publish)
+        );
+        let current = lease.pending_stop_completion().unwrap();
+        assert!(lease.stop_completion_done_if(&current));
+        assert!(lease.pending_stop_completion().is_none());
+    }
 
     #[test]
     fn late_permanent_stop_debt_blocks_proven_settlement_until_classified() {
