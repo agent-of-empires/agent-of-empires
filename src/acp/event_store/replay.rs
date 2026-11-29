@@ -529,6 +529,33 @@ mod tests {
     }
 
     #[test]
+    fn pinned_only_history_counts_a_seq_hole_as_pruned() {
+        let pinned = || Event::AcpSessionAssigned {
+            acp_session_id: "a".into(),
+        };
+        let (_tmp, store) = open_store(2);
+        store.record("s-1", 1, &pinned()).unwrap();
+        store.record("s-1", 2, &Event::ThinkingStarted).unwrap();
+        store.record("s-1", 3, &pinned()).unwrap();
+        store.record("s-1", 4, &pinned()).unwrap();
+        assert_eq!(
+            seqs(&store.replay_from("s-1", 0)),
+            [1, 3, 4],
+            "seq 2 pruned"
+        );
+        let (floor, highest) = store.retained_bounds("s-1");
+        assert!(cursor_outside_retained(1, floor, highest));
+        assert!(!cursor_outside_retained(4, floor, highest));
+
+        let (_tmp, store) = open_store(2);
+        for seq in 1..=3 {
+            store.record("s-2", seq, &pinned()).unwrap();
+        }
+        let (floor, highest) = store.retained_bounds("s-2");
+        assert!(!cursor_outside_retained(0, floor, highest));
+    }
+
+    #[test]
     fn forward_pages_reassemble_the_full_replay() {
         let (_tmp, store) = open_store(1000);
         record_from(&store, "s-1", 1, (1..=10).map(|_| Event::ThinkingStarted));
