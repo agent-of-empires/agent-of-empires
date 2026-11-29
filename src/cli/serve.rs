@@ -834,12 +834,12 @@ impl ServeLaunch {
         args.core_only = requested.core_only;
         args.port = requested.port.or(args.port);
         args.host = requested.host;
-        args.remote = requested.remote && !self.tailnet;
+        args.tailnet = self.tailnet && requested.remote && !requested.no_tailscale;
+        args.remote = requested.remote && !args.tailnet;
         if !args.remote {
             args.tunnel_name = None;
             args.tunnel_url = None;
         }
-        args.tailnet = self.tailnet && requested.remote;
         args.no_tailscale = requested.no_tailscale;
         args.funnel_port = requested.funnel_port.or(args.funnel_port);
         args.passphrase = requested.passphrase;
@@ -4272,6 +4272,24 @@ mod tests {
             "127.0.0.1",
         ]);
         assert!(kept.tailnet && !kept.remote);
+        // Choosing Cloudflare replaces the recorded tailnet; clap rejects both together.
+        let cloudflare = request(&[
+            "aoe",
+            "serve",
+            "--daemon",
+            "--remote",
+            "--host",
+            "127.0.0.1",
+            "--no-tailscale",
+        ]);
+        assert!(!cloudflare.tailnet && cloudflare.remote && cloudflare.no_tailscale);
+        let child = daemon_child_args(&cloudflare, "");
+        let argv = [
+            &["aoe"][..],
+            &child.iter().map(String::as_str).collect::<Vec<_>>(),
+        ]
+        .concat();
+        assert!(tui_args(&argv).remote, "{child:?}");
         let local = request(&["aoe", "serve", "--daemon", "--host", "0.0.0.0"]);
         assert!(!local.tailnet && !local.remote);
         // clap requires `--remote` for the tunnel flags, so a Local restart must not replay them.
