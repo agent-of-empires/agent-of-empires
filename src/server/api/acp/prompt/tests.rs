@@ -378,6 +378,7 @@ async fn state_with_turn(id: &str, generation: u64, ordinal: u64) -> Arc<AppStat
                 synthesized: false,
                 origin_plugin: None,
                 origin: crate::daemon::PromptOrigin::Unknown,
+                origin_session: None,
             },
         ),
         (
