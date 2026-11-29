@@ -73,6 +73,7 @@ def main():
         ("forced_batch_", EXPECTED_TESTS),
         ("event::read::tests::", 16),
         ("event::stream::tests::", 2),
+        ("terminal_query_poll_error_", 2),
     ]
     if sys.platform.startswith("linux"):
         suites.append(("event::source::unix::mio::tests::", 7))

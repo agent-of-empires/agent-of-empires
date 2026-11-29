@@ -71,6 +71,9 @@ The Unix Mio reader and wake socket track [Crossterm #1179 at `e409fa05`](https:
 The 0.29 import layout and the draft's test probes are local adaptations. The
 prototype also includes filtered-event preservation and `EventStream` delivery
 changes that are not part of upstream #1179.
+The cursor and keyboard query changes backport poll-error propagation from
+[Crossterm #1067](https://github.com/crossterm-rs/crossterm/pull/1067) and
+[Crossterm #1176](https://github.com/crossterm-rs/crossterm/pull/1176), respectively.
 Keep the PR draft until maintainers choose an official dependency that satisfies
 the required behavior, redesign the affected change without the patch, or approve
 a separate temporary exception. An exception must name a willing owner, exact
@@ -90,12 +93,11 @@ diff -ruN --exclude=Cargo.lock --exclude=target \
   "$temporary/crossterm-0.29.0" vendor/crossterm
 ```
 
-The local delta is the Unix Mio consumer and its regression tests, standalone
-workspace metadata, test-only dependencies, and removal of unnecessary closure
-parentheses in `src/terminal/sys/unix.rs` (warning-only), filtered-event
-conservation, and EventStream error/waker delivery. Parser behavior, optional
-backends, and published feature choices remain intact. Saved controls retain
-their order. Each TTY readiness permits one read; incomplete input retains its
+The local delta covers Unix Mio input, filtered-event conservation, EventStream
+error/waker delivery, and the query backports above. Standalone workspace
+metadata and test-only dependencies do not affect runtime behavior. Parser
+behavior, optional backends, and published feature choices remain intact. Saved
+controls retain their order. Each TTY readiness permits one read; incomplete input retains its
 parser bytes while polling the remaining deadline. EOF and hard read errors
 reach the stream once, then end that stream. Its worker wakes the latest task.
 Readiness is reevaluated through the existing registration and poll. This does
