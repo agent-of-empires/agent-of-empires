@@ -1,7 +1,7 @@
 //! Pure fork-eligibility logic for terminal sessions, plus the one-shot fork seed a new session
 //! carries.
 
-use crate::agents::{get_agent, native_definition, ForkStrategy};
+use crate::agents::{native_definition, ForkStrategy};
 use crate::session::ConversationProvenance;
 
 /// The kind of one-shot fork a freshly-created session should perform on its first launch.
@@ -182,6 +182,9 @@ pub(crate) fn builtin_acp_registry() -> &'static crate::acp::AgentRegistry {
 /// built-in ACP adapter AND that adapter is verified to implement ACP `session/fork`. A custom
 /// agent needs its config, so [`custom_structured_fork_capable`] answers for it.
 ///
+/// The strategy is read from the native identity, not the listing, so a plugin
+/// taking the agent over does not hide the retained native adapter's fork.
+///
 /// Whether an agent can fork does not depend on which generation is installed,
 /// so these two predicates read the descriptor directly instead of probing the
 /// binary. They answer per row while a menu or a dashboard renders, and a probe
@@ -189,13 +192,15 @@ pub(crate) fn builtin_acp_registry() -> &'static crate::acp::AgentRegistry {
 pub fn structured_fork_capable(tool: &str, agent_name: Option<&str>) -> bool {
     let resolved = agent_name.filter(|s| !s.is_empty()).unwrap_or(tool);
     builtin_acp_registry().get(resolved).is_some()
-        && get_agent(resolved).is_some_and(|agent| match agent.fork_strategy {
-            ForkStrategy::EitherGeneration { legacy, current } => {
-                matches!(legacy, ForkStrategy::ClaudeFork)
-                    && matches!(current, ForkStrategy::ClaudeFork)
-            }
-            strategy => matches!(strategy, ForkStrategy::ClaudeFork),
-        })
+        && crate::agents::terminal_tool_for_acp_agent(resolved)
+            .and_then(native_definition)
+            .is_some_and(|agent| match agent.fork_strategy {
+                ForkStrategy::EitherGeneration { legacy, current } => {
+                    matches!(legacy, ForkStrategy::ClaudeFork)
+                        && matches!(current, ForkStrategy::ClaudeFork)
+                }
+                strategy => matches!(strategy, ForkStrategy::ClaudeFork),
+            })
 }
 
 /// True when a custom agent's own `agent_acp_cmd` can run `session/fork`: the
@@ -407,6 +412,7 @@ pub fn terminal_fork_seed(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agents::get_agent;
     use crate::session::{ConversationBinding, ExecutionBinding};
 
     fn bound(provenance: ConversationProvenance) -> ConversationBinding {
@@ -707,6 +713,32 @@ mod tests {
             !terminal_agent_can_fork_in("gemini", true),
             "no fork at all"
         );
+    }
+
+    /// A plugin taking over `claude` hides the listing, but the retained native
+    /// adapter still runs `session/fork`.
+    #[test]
+    #[serial_test::serial]
+    fn structured_fork_stays_capable_after_a_claude_takeover() {
+        let dir = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
+        crate::session::test_support::install_agent_plugin(
+            "aoe.claude",
+            "id = \"aoe.claude\"\nname = \"Claude\"\nversion = \"2.0.0\"\napi_version = 28\n[[agent_integrations]]\ntool = \"claude\"\ncommand = \"claude-next\"\n[agent_integrations.launch]\noneshot_flag = \"-p\"\n",
+        );
+        assert!(get_agent("claude").is_none());
+
+        assert!(structured_fork_capable("claude", None));
+        assert!(structured_fork_capable("claude", Some("claude-code")));
+        assert!(structured_fork_capable_in(
+            "default",
+            dir.path(),
+            "claude",
+            None
+        ));
+        assert!(structured_fork_profile_compatible("claude", None, "a", "b"));
+        assert!(!structured_fork_capable("codex", None));
     }
 
     /// An approved OMP declaration hides the bundled listing, but the launch
