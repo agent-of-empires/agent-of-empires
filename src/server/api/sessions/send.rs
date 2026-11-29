@@ -28,6 +28,8 @@ pub(crate) enum SendKeysError {
     Blocked(crate::session::StartBlocked),
     /// The agent's input box held a person's unsent text for the whole wait.
     InputLineBusy,
+    /// The agent is showing a dialog of its own, drawn over that input box.
+    AgentBlocked,
     Gone,
     Tmux(anyhow::Error),
     Preparation {
@@ -255,6 +257,13 @@ async fn send_terminal_message_inner(
                     &instance.ready_markers(),
                 )
                 .map_err(|_| TerminalNotRunning)?;
+            // Readiness says the box is drawn, not that it takes input: a dialog drawn over that
+            // box still shows the ready marker, so the plugin's declared blockers refuse here too.
+            if let Some(blocker) =
+                crate::server::session_service::declared_block_in(&instance, &session, &pane)?
+            {
+                return Err(anyhow::Error::new(blocker));
+            }
             // Typed after a person's unsent text, the message would merge with it on Enter.
             anyhow::ensure!(
                 instance.wait_for_input_line(&session, &pane, target.draft_wait),
@@ -309,6 +318,11 @@ async fn send_terminal_message_inner(
             SendKeysError::NotRunning
         } else if error.is::<InputLineBusy>() {
             SendKeysError::InputLineBusy
+        } else if matches!(
+            error.downcast_ref::<crate::server::session_service::TerminalPromptBlocker>(),
+            Some(crate::server::session_service::TerminalPromptBlocker::DeclaredBlock)
+        ) {
+            SendKeysError::AgentBlocked
         } else if let Some(response) = super::lifecycle::lifecycle_rejection(&state, &error) {
             SendKeysError::Preparation {
                 response: Box::new(response),
@@ -346,6 +360,10 @@ impl IntoResponse for TerminalSendError {
             SendKeysError::InputLineBusy => crate::server::api::api_error_with_code_header(
                 crate::daemon::ApiErrorCode::InputLineBusy,
                 crate::tmux::InputLine::BUSY_MESSAGE,
+            ),
+            SendKeysError::AgentBlocked => crate::server::api::api_error_with_code_header(
+                crate::daemon::ApiErrorCode::AgentBlocked,
+                "The agent is showing a dialog of its own, so the message was not typed",
             ),
             SendKeysError::Preparation { response, .. } => *response,
             SendKeysError::Transient(status) => (

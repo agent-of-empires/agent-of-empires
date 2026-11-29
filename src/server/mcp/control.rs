@@ -40,6 +40,9 @@ type PromptOutcome = (bool, PromptDelivery, Option<String>, Option<&'static str>
 /// The code for a terminal pane whose input box holds a person's draft.
 const INPUT_LINE_BUSY: &str = "input_line_busy";
 
+/// The code for a terminal pane whose agent is showing a dialog of its own.
+const AGENT_BLOCKED: &str = "agent_blocked";
+
 /// Why a `create_session` prompt did not reach a session another one manages.
 const IGNORED_PROMPT: &str =
     "The session is ignored because another session manages it, so nothing was typed. Take \
@@ -697,8 +700,11 @@ impl McpServer {
                     ),
                     SendKeysError::NotRunning => (false, PromptDelivery::NotRunning, None, None),
                     other => {
-                        let code = matches!(other, SendKeysError::InputLineBusy)
-                            .then_some(INPUT_LINE_BUSY);
+                        let code = match other {
+                            SendKeysError::InputLineBusy => Some(INPUT_LINE_BUSY),
+                            SendKeysError::AgentBlocked => Some(AGENT_BLOCKED),
+                            _ => None,
+                        };
                         let refusal = terminal_refusal(id, other).await;
                         let message = refusal
                             .structured_content
@@ -1160,6 +1166,10 @@ async fn terminal_refusal(id: &str, error: SendKeysError) -> CallToolResult {
         SendKeysError::InputLineBusy => {
             tool_error(INPUT_LINE_BUSY, crate::tmux::InputLine::BUSY_MESSAGE)
         }
+        SendKeysError::AgentBlocked => tool_error(
+            AGENT_BLOCKED,
+            "The agent is showing a dialog of its own; answer it in the terminal and send again.",
+        ),
         SendKeysError::Tmux(error) => {
             tracing::warn!(target: "http.api.sessions", session = %id, %error, "terminal send failed");
             tool_error("send_failed", "Terminal send failed")
@@ -1645,6 +1655,7 @@ mod tests {
             (SendKeysError::NotRunning, "not_running"),
             (SendKeysError::Ignored, "ignored"),
             (SendKeysError::InputLineBusy, "input_line_busy"),
+            (SendKeysError::AgentBlocked, "agent_blocked"),
             (SendKeysError::Gone, "not_found"),
         ];
         for (error, code) in cases {

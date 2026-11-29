@@ -3246,6 +3246,24 @@ fn pane_accepts_automatic_input(
         .any(|marker| screen.contains(marker)))
 }
 
+/// The declared blocked marker showing on the pane, if there is one. A ready marker
+/// only says the input box is drawn: an agent that draws its own dialog over that box
+/// still shows it, so every automatic send checks this before typing.
+pub(crate) fn declared_block_in(
+    instance: &Instance,
+    tmux: &crate::tmux::Session,
+    pane: &str,
+) -> anyhow::Result<Option<TerminalPromptBlocker>> {
+    let capture = tmux.try_capture_pane_in(pane, 0)?;
+    #[cfg(test)]
+    crate::tmux::test_helpers::after_screen_captured(pane);
+    let screen = crate::tmux::utils::strip_ansi(&capture);
+    Ok(TerminalPromptBlocker::declared(
+        &instance.blocked_markers(),
+        &screen,
+    ))
+}
+
 /// Blocks until the terminal session's agent process is up (alive pane, not a
 /// bare shell) and its ready marker is showing. An agent without a ready marker
 /// is refused: stable output alone cannot tell a prompt from a dialog.
@@ -3258,10 +3276,26 @@ fn wait_for_terminal_agent(instance: &Instance, budget: std::time::Duration) -> 
         "initial prompts are only typed into a known agent"
     );
     let markers = instance.ready_markers();
-    anyhow::ensure!(
-        !markers.is_empty(),
-        "this agent has no ready marker, so the prompt is not typed"
-    );
+    if markers.is_empty() {
+        // A declared dialog is still worth naming: this caller needs `agent_blocked`, not
+        // the generic refusal, even though the agent cannot say when its box is up.
+        let blocked = instance.blocked_markers();
+        if !blocked.is_empty() {
+            if let Ok(tmux) = instance.tmux_session() {
+                if let Ok(Some(pane)) =
+                    crate::server::api::sessions::ready_agent_pane_for_automatic_input(instance)
+                {
+                    if let Ok(capture) = tmux.try_capture_pane_in(&pane, 0) {
+                        let screen = crate::tmux::utils::strip_ansi(&capture);
+                        if let Some(blocker) = TerminalPromptBlocker::declared(&blocked, &screen) {
+                            return Err(blocker.into());
+                        }
+                    }
+                }
+            }
+        }
+        anyhow::bail!("this agent has no ready marker, so the prompt is not typed");
+    }
     let deadline = std::time::Instant::now() + budget;
     // A probe error is "not ready yet" while the pane is still starting; the
     // last one is reported only when the budget runs out.
@@ -6618,14 +6652,8 @@ ready_markers = ["ask anything"]
     /// the same screen, so a session whose agent drew its own dialog over the
     /// box is refused with `agent_blocked` instead of receiving a prompt it
     /// cannot act on.
-    #[test]
-    #[serial_test::serial]
-    fn a_declared_blocked_marker_refuses_automatic_input() {
-        if !crate::tmux::is_tmux_available() {
-            return;
-        }
-        let temp = tempfile::tempdir().unwrap();
-        let _app_dir = crate::session::test_support::isolate_app_dir_at(temp.path());
+    /// Installs the plugin whose agent declares a ready marker and the caption of the\n    /// limit dialog it can draw over that input box.
+    fn install_blocked_marker_plugin() -> crate::plugin::TestRegistryGuard {
         let manifest: aoe_plugin_api::PluginManifest = toml::from_str(
             r#"
 id = "acme.blocked"
@@ -6642,17 +6670,27 @@ blocked_markers = ["reached the concurrent session limit"]
 "#,
         )
         .unwrap();
-        let _registry =
-            crate::plugin::install_test_registry(vec![crate::plugin::registry::LoadedPlugin {
-                manifest,
-                enabled: true,
-                trust: aoe_plugin_api::TrustLevel::Community,
-                validation: crate::plugin::registry::ValidationState::Local,
-                source: None,
-                dir: None,
-                manifest_hash: String::new(),
-                granted: true,
-            }]);
+        crate::plugin::install_test_registry(vec![crate::plugin::registry::LoadedPlugin {
+            manifest,
+            enabled: true,
+            trust: aoe_plugin_api::TrustLevel::Community,
+            validation: crate::plugin::registry::ValidationState::Local,
+            source: None,
+            dir: None,
+            manifest_hash: String::new(),
+            granted: true,
+        }])
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_declared_blocked_marker_refuses_automatic_input() {
+        if !crate::tmux::is_tmux_available() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let _app_dir = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let _registry = install_blocked_marker_plugin();
 
         let mut inst = terminal_turn_instance("sess-blocked", "term-blocked", "unused");
         inst.project_path = temp.path().to_string_lossy().to_string();
@@ -6663,14 +6701,19 @@ blocked_markers = ["reached the concurrent session limit"]
             ["reached the concurrent session limit"]
         );
 
-        // Both screens carry the ready marker, so only the blocked marker can
-        // refuse this pane.
+        // Both captions are on screen, so only the blocked marker can refuse
+        // this pane; waiting for them keeps the one-shot capture from reading a
+        // pane whose shell has not printed its fixture yet.
         let pane = start_terminal_pane(
             &inst,
             "echo 'ask anything'; \
              echo 'You have reached the concurrent session limit.'; exec cat",
             false,
         );
+        wait_for_pane(&pane, |screen| {
+            screen.contains("ask anything")
+                && screen.contains("reached the concurrent session limit")
+        });
         let tmux = crate::tmux::Session::from_name(pane.name());
         let pane_id = tmux
             .live_pane_target_with_deadline(&crate::tmux::TmuxCommandDeadline::new())
@@ -6682,6 +6725,64 @@ blocked_markers = ["reached the concurrent session limit"]
             Some(&TerminalPromptBlocker::DeclaredBlock)
         );
         assert_eq!(TerminalPromptBlocker::DeclaredBlock.code(), "agent_blocked");
+    }
+
+    /// The same declaration refuses a live send, not only a first prompt: the
+    /// message route waits on the ready marker, which the dialog does not hide.
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial]
+    async fn a_declared_blocked_marker_refuses_a_live_send() {
+        if !crate::tmux::is_tmux_available() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let _app_dir = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let _registry = install_blocked_marker_plugin();
+
+        let mut inst = terminal_turn_instance("sess-blocked-send", "term-blocked-send", "unused");
+        inst.project_path = temp.path().to_string_lossy().to_string();
+        inst.tool = "blocked-helper".into();
+        inst.command = "blocked-helper".into();
+        crate::server::test_support::seed_instances_on_disk_for_test(
+            &inst.source_profile,
+            vec![inst.clone()],
+        );
+        // Both captions are on screen before the send reads the pane, so only the
+        // blocked marker can refuse it.
+        let pane = start_terminal_pane(
+            &inst,
+            "echo 'ask anything'; \
+             echo 'You have reached the concurrent session limit.'; exec cat",
+            false,
+        );
+        wait_for_pane(&pane, |screen| {
+            screen.contains("ask anything")
+                && screen.contains("reached the concurrent session limit")
+        });
+        let state = crate::server::test_support::build_test_app_state(vec![inst]);
+        let service = state.session_service.clone();
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+        let refused = crate::server::api::sessions::send_terminal_message(
+            &service,
+            "sess-blocked-send",
+            "hello".to_string(),
+            false,
+            false,
+            crate::server::api::sessions::SendPane::LIVE,
+        )
+        .await
+        .err()
+        .map(|error| error.error);
+        assert!(
+            matches!(
+                refused,
+                Some(crate::server::api::sessions::SendKeysError::AgentBlocked)
+            ),
+            "{}",
+            pane_text(&pane)
+        );
+        assert!(!crate::tmux::utils::strip_ansi(&pane_text(&pane)).contains("hello"));
     }
 
     /// A stored command for the agent's own binary, as a plugin launch writes
