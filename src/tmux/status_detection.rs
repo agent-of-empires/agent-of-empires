@@ -178,6 +178,37 @@ mod tests {
         );
     }
 
+    #[test]
+    #[serial_test::serial]
+    fn detection_plan_forwards_the_manifest_hook_age_bounds() {
+        const PROFILE: &str = "hook-bounds-test";
+        let secs = std::time::Duration::from_secs;
+        let manifest = super::super::detect::detector("claude").expect("claude has a manifest");
+        let mut expected: Vec<_> = manifest.hook_age_bounds().collect();
+        expected.sort();
+        assert_eq!(expected, [secs(30), secs(900)], "fixture invariant");
+
+        let _registry = super::super::status_rules::ProfileRegistryGuard::take(PROFILE);
+        let plan = DetectionPlan::for_manifest(PROFILE, "claude", "claude").unwrap();
+        let mut bounds: Vec<_> = plan.hook_age_bounds().collect();
+        bounds.sort();
+        assert_eq!(bounds, expected);
+
+        let mut config = crate::session::Config::default();
+        config
+            .agents
+            .entry("claude".to_string())
+            .or_default()
+            .status_rules = vec![crate::session::config::StatusRule {
+            status: crate::agents::HookStatus::Waiting,
+            contains: Some("x".to_string()),
+            regex: None,
+        }];
+        super::super::status_rules::install_from_config(PROFILE, &config);
+        let plan = DetectionPlan::for_manifest(PROFILE, "claude", "claude").unwrap();
+        assert_eq!(plan.hook_age_bounds().count(), 0);
+    }
+
     fn claude_rule_matches(rule: &str, content: &str) -> bool {
         super::super::detect::rule_matches("claude", rule, &strip_ansi(content), "", None)
     }
