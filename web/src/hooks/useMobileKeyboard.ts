@@ -94,13 +94,16 @@ export function useMobileKeyboard(releaseOnResume?: RefObject<HTMLElement | null
     const startPolling = () => {
       cancelAnimationFrame(rafRef.current);
       let startedAt: number | null = null;
+      // Against the interval's first sample, so a slow slide under 1 px a frame still counts as movement.
       let stableSince = 0;
-      let lastOcclusion = Number.NaN;
+      let stableOcclusion = Number.NaN;
       const poll = (now: number) => {
         startedAt ??= now;
         const occlusion = measure();
-        if (!(Math.abs(occlusion - lastOcclusion) < 1)) stableSince = now;
-        lastOcclusion = occlusion;
+        if (!(Math.abs(occlusion - stableOcclusion) < 1)) {
+          stableSince = now;
+          stableOcclusion = occlusion;
+        }
         if (now - stableSince < POLL_STABLE_MS && now - startedAt < POLL_MAX_MS) {
           rafRef.current = requestAnimationFrame(poll);
         }

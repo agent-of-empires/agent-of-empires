@@ -160,6 +160,21 @@ describe("useMobileKeyboard", () => {
     input.remove();
   });
 
+  it("follows a dismissal sliding under 1 px a frame across the threshold", () => {
+    const { result, vp, resizeTo } = mountMobile();
+    const input = focusTextInput();
+    resizeTo(670);
+    expect(result.current.keyboardOpen).toBe(true);
+    // 0.75 px a frame at 120 Hz moves about 14 px in the 150 ms window, never 1 px between two frames.
+    act(() => {
+      const start = frameTime;
+      vp.fire("resize");
+      drainRaf((t) => vp.setHeight(Math.min(800, 670 + ((t - start) / FRAME_MS) * 0.75)));
+    });
+    expect(result.current).toMatchObject({ keyboardOpen: false, keyboardHeight: 0 });
+    input.remove();
+  });
+
   it("starts polling when a text input gains focus", () => {
     const { result, vp } = mountMobile();
     const input = document.createElement("input");
