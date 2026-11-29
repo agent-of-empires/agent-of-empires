@@ -1104,6 +1104,7 @@ export function SessionWizard({
         return (
           <ProjectStep
             data={d}
+            wizardOpener={opener}
             profile={effectiveProfile}
             onChange={handleChange}
             initialTab={prefill?.initialTab}
