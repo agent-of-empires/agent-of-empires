@@ -240,4 +240,31 @@ describe("SwitchToolDialog", () => {
     expect(screen.getByRole("dialog", { name: "Switch agent" })).toBeTruthy();
     expect(await screen.findByTestId("switch-tool-option-codex")).toBeTruthy();
   });
+
+  it("hides host-only agents for a sandboxed session and lists them otherwise", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(async () =>
+        jsonResponse([agent("claude", true), agent("codex", true), { ...agent("settl", true), host_only: true }]),
+      ),
+    );
+    for (const [isSandboxed, listed] of [
+      [true, false],
+      [false, true],
+    ] as const) {
+      render(
+        <SwitchToolDialog
+          sessionId="s1"
+          sessionTitle="work"
+          currentTool="claude"
+          isSandboxed={isSandboxed}
+          profile="work-profile"
+          onClose={vi.fn()}
+        />,
+      );
+      expect(await screen.findByTestId("switch-tool-option-codex")).toBeTruthy();
+      expect(!!screen.queryByTestId("switch-tool-option-settl")).toBe(listed);
+      cleanup();
+    }
+  });
 });

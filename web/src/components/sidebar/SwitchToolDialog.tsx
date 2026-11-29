@@ -47,13 +47,13 @@ export function SwitchToolDialog({
     let live = true;
     void fetchAgents(profile).then((list) => {
       if (!live) return;
-      setAgents(list?.filter((a) => a.installed) ?? null);
+      setAgents(list?.filter((a) => a.installed && !(isSandboxed && a.host_only)) ?? null);
       setLoaded(true);
     });
     return () => {
       live = false;
     };
-  }, [profile]);
+  }, [profile, isSandboxed]);
 
   const confirm = async () => {
     if (!picked || sendingRef.current) return;
