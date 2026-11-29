@@ -117,6 +117,9 @@ only still-open tools once. Turn endings discard orphaned output; metadata
 alone does not reopen completed or elicited tools. After broadcast lag, both
 projections rebuild from retained history before processing queued frames.
 
+A non-zero `since` outside the retained window makes the daemon send one `cursor_outside_retained_history` frame (`since`, `lowest_seq`, `highest_seq`) before `reduced_state`; the snapshot is rebuilt from retained rows.
+The client then drops its cursor, reloads the tail once and adopts the daemon's `highest_seq`.
+
 Trash inspection orders unfinished snapshots by their first content event rather
 than tool start order. Replacement snapshots keep that order. Turn endings move
 orphan snapshots into read-only history without inventing stopped rows or feeding
