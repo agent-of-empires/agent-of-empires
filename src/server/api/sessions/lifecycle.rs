@@ -5087,6 +5087,22 @@ mod durable_stop_tests {
     }
 }
 
+fn snooze_reservation_refusal(
+    state: &AppState,
+    inst: &Instance,
+) -> Option<axum::response::Response> {
+    if !inst.has_fresh_lifecycle_reservation(crate::time::Timestamp::now()) {
+        return None;
+    }
+    let error: anyhow::Error = inst
+        .lifecycle_reservation
+        .as_ref()
+        .map_or(LifecycleTargetError::Busy.into(), |reservation| {
+            crate::session::LifecycleReservationError::Busy(reservation.op).into()
+        });
+    lifecycle_rejection(state, &error)
+}
+
 pub async fn update_session_snooze(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -5134,16 +5150,8 @@ pub async fn update_session_snooze(
         let Some(inst) = instances.iter().find(|i| i.id == id) else {
             return crate::server::api::session_not_found();
         };
-        if inst.has_fresh_lifecycle_reservation(crate::time::Timestamp::now()) {
-            let error: anyhow::Error = inst.lifecycle_reservation.as_ref().map_or(
-                LifecycleTargetError::Busy.into(),
-                |reservation| {
-                    crate::session::LifecycleReservationError::Busy(reservation.op).into()
-                },
-            );
-            if let Some(response) = lifecycle_rejection(&state, &error) {
-                return response;
-            }
+        if let Some(response) = snooze_reservation_refusal(&state, inst) {
+            return response;
         }
 
         let structured_view = inst.is_structured();
@@ -5163,17 +5171,24 @@ pub async fn update_session_snooze(
     };
 
     let persist_id = id.clone();
-    let committed = commit_profile_update(
+    let refusal_state = state.clone();
+    let committed = commit_profile_update_with_refusal(
         &state,
         profile,
         "snooze update",
         move |instances| {
-            if let Some(inst) = instances.iter_mut().find(|i| i.id == persist_id) {
-                match minutes {
-                    Some(m) => inst.snooze(m),
-                    None => inst.unsnooze(),
-                }
+            let Some(inst) = instances.iter_mut().find(|i| i.id == persist_id) else {
+                return Err(crate::server::api::session_not_found());
+            };
+            // A reservation written by another process is absent from the in-memory row.
+            if let Some(response) = snooze_reservation_refusal(&refusal_state, inst) {
+                return Err(response);
             }
+            match minutes {
+                Some(m) => inst.snooze(m),
+                None => inst.unsnooze(),
+            }
+            Ok(())
         },
         None,
     )
