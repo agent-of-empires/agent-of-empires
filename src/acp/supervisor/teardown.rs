@@ -843,10 +843,12 @@ impl<S: BroadcastSink> Supervisor<S> {
             terminal,
         } = policy;
         // A real stop owns the Stopped of prompts a restart is still carrying.
-        // It publishes inline unless a Publish debt is pending or the write
-        // fails; then the debt or its retry publishes, once.
-        let debt_publishes = lock_recover(&self.lifecycle)
-            .current_lease(session_id)
+        // The winner claims it on the debt before writing, so a stop arriving
+        // meanwhile publishes nothing; a failed write reopens the debt for the
+        // retry.
+        let lease = lock_recover(&self.lifecycle).current_lease(session_id);
+        let debt_publishes = lease
+            .as_ref()
             .and_then(|lease| lease.pending_stop_completion())
             .is_some_and(|debt| debt.terminal == StopTerminal::Publish);
         let terminal = if terminal == StopTerminal::Publish
@@ -856,7 +858,11 @@ impl<S: BroadcastSink> Supervisor<S> {
                 expected.and_then(|target| target.lease.as_ref()),
             )
             && !debt_publishes
-            && super::publish_next_persisted(
+        {
+            if let Some(lease) = &lease {
+                lease.owe_stop_completion_with(Some("user_stopped"), StopTerminal::Published);
+            }
+            let persisted = super::publish_next_persisted(
                 self.sink.as_ref(),
                 &self.next_seqs,
                 session_id,
@@ -864,9 +870,15 @@ impl<S: BroadcastSink> Supervisor<S> {
                     reason: "user_stopped".into(),
                 },
             )
-            .1
-        {
-            StopTerminal::Published
+            .1;
+            if persisted {
+                StopTerminal::Published
+            } else {
+                if let Some(lease) = &lease {
+                    lease.reopen_published_claim();
+                }
+                terminal
+            }
         } else {
             terminal
         };
@@ -1670,6 +1682,7 @@ pub(super) async fn settle_sweeping_if_owed<S: BroadcastSink>(
 mod tests {
     use super::super::test_support::*;
     use super::super::Launcher;
+    use super::super::Persisted;
     use super::super::{AcpWorkerState, ResumeKind, ResumeReservationOutcome};
     use super::*;
     use crate::acp::acp_client::{AcpError, SpawnConfig};
@@ -1766,6 +1779,75 @@ mod tests {
             }
             self.inner.publish_persisted(id, seq, event)
         }
+
+        /// Runs the write off the caller's thread, so a hook that blocks it
+        /// does not hold the session's seq lock.
+        fn queue_persisted(&self, id: &str, seq: u64, event: &Event) -> Persisted {
+            let (done, wait) = std::sync::mpsc::channel();
+            let hook = if matches!(event, Event::Stopped { .. }) {
+                self.hook.lock().unwrap().take()
+            } else {
+                None
+            };
+            let inner = Arc::clone(&self.inner);
+            let (id, event) = (id.to_string(), event.clone());
+            std::thread::spawn(move || {
+                if let Some(hook) = hook {
+                    hook();
+                }
+                let _ = done.send(inner.publish_persisted(&id, seq, &event));
+            });
+            Persisted::pending(wait)
+        }
+    }
+
+    /// Stop A claims and writes the Stopped; stop B, arriving mid-write,
+    /// finds the claim and publishes nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn a_second_stop_during_the_inline_write_publishes_nothing() {
+        let _home = isolate_home();
+        let (inner, store, _rx, _store_tmp) = channel_sink();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let sink = Arc::new(StoppedHook {
+            inner,
+            hook: std::sync::Mutex::new(Some(Box::new(move || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            }))),
+        });
+        let sup = Arc::new(Supervisor::new(sink));
+        let id = "claimed-stopped";
+        let (client, _client_tx) =
+            crate::acp::acp_client::AcpClient::fake_for_test(AcpSessionId(id.into()));
+        let lease = sup
+            .test_install_handle(id, client, WorkerKind::Attached, None)
+            .await;
+        lease.set_carried_prompts(crate::acp::acp_client::CarriedPrompts::for_test(&["a"]));
+        let first = {
+            let sup = Arc::clone(&sup);
+            tokio::spawn(async move { sup.shutdown(id).await })
+        };
+        tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+            .await
+            .unwrap();
+        // A is paused in its write with the claim recorded.
+        sup.shutdown(id).await.unwrap();
+        sup.retry_pending_teardowns().await;
+        release_tx.send(()).unwrap();
+        // B already tore the worker down, so A has nothing left to stop.
+        let _ = first.await.unwrap();
+        sup.retry_pending_teardowns().await;
+        let stopped: Vec<_> = store
+            .replay_from(id, 0)
+            .into_iter()
+            .filter_map(|(_, event)| match event {
+                Event::Stopped { reason } => Some(reason),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(stopped, ["user_stopped"]);
     }
 
     /// A stop racing the abandon, mid-write, finds nothing left to own.
