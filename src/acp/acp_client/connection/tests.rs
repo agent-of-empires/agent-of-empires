@@ -1977,3 +1977,168 @@ async fn a_carried_prompt_reaches_the_agent_before_a_newer_one() {
     connection.abort();
     let _ = tokio::join!(agent, connection);
 }
+
+struct CarriedFixture {
+    carried: CarriedPrompts,
+    event_rx: mpsc::Receiver<Event>,
+    prompt_rx: mpsc::UnboundedReceiver<String>,
+    /// Answers the turn the agent is holding.
+    answer_tx: mpsc::UnboundedSender<()>,
+    agent: tokio::task::JoinHandle<()>,
+    connection: tokio::task::JoinHandle<()>,
+    _cmd_tx: mpsc::Sender<ClientCmd>,
+}
+
+/// A connection whose agent holds each `session/prompt` until answered, so
+/// carried prompts behind the first stay unpopped.
+async fn carried_fixture(texts: &[&str]) -> CarriedFixture {
+    let (daemon_write, agent_read) = tokio::io::duplex(64 * 1024);
+    let (agent_write, daemon_read) = tokio::io::duplex(64 * 1024);
+    let agent_write: SharedWrite = Arc::new(Mutex::new(agent_write));
+    let (event_tx, event_rx) = mpsc::channel(64);
+    let (cmd_tx, cmd_rx) = mpsc::channel::<ClientCmd>(16);
+    let (ready_tx, ready_rx) = oneshot::channel::<Result<(), AcpError>>();
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path().to_path_buf();
+    let carried = CarriedPrompts::for_test(texts);
+    let params = ConnectionParams {
+        pre_assignment: Arc::new(PreAssignment::new(false)),
+        carried_prompts: carried.clone(),
+        claude_home: None,
+        shutdown: tokio_util::sync::CancellationToken::new(),
+        cancellation: tokio_util::sync::CancellationToken::new(),
+        event_tx,
+        cmd_rx,
+        child: None,
+        pending_responders: Arc::new(Mutex::new(HashMap::new())),
+        resources: SessionResources {
+            fs_policy: Arc::new(FsPolicy::new(vec![cwd.clone()])),
+            terminals: TerminalManager::new(),
+            cwd,
+            label: "s-owned".to_string(),
+            sandbox: None,
+        },
+        mode: ConnectMode::Fresh {
+            stored_acp_session_id: None,
+            seed_history_replay: false,
+            prior_conversation: false,
+            fork_from: None,
+        },
+        ready_tx,
+        profile: &crate::acp::agent_profiles::GEMINI,
+        expected_agent: ExpectedAgent::Gemini,
+        proxy: None,
+        source_profile: None,
+        default_effort: None,
+        default_model_config: Default::default(),
+        default_mode: None,
+        default_model: None,
+        mcp_servers: Vec::new(),
+        runner: None,
+    };
+    let transport = ByteStreams::new(daemon_write.compat_write(), daemon_read.compat());
+    let connection = tokio::spawn(run_connection_task(transport, params));
+    let (prompt_tx, prompt_rx) = mpsc::unbounded_channel::<String>();
+    let (answer_tx, mut answer_rx) = mpsc::unbounded_channel::<()>();
+    let agent = tokio::spawn(async move {
+        let mut lines = BufReader::new(agent_read).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let msg: serde_json::Value = serde_json::from_str(&line).unwrap();
+            let id = &msg["id"];
+            let reply = match msg["method"].as_str() {
+                Some("initialize") => format!(
+                    r#"{{"jsonrpc":"2.0","id":{id},"result":{{"protocolVersion":1,"agentCapabilities":{{}}}}}}"#
+                ),
+                Some("session/new") => {
+                    format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"sessionId":"s-owned"}}}}"#)
+                }
+                Some("session/prompt") => {
+                    let text = msg["params"]["prompt"][0]["text"]
+                        .as_str()
+                        .unwrap_or_default();
+                    let _ = prompt_tx.send(text.to_string());
+                    if answer_rx.recv().await.is_none() {
+                        break;
+                    }
+                    format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"stopReason":"end_turn"}}}}"#)
+                }
+                _ => continue,
+            };
+            write_line(&agent_write, &reply).await;
+        }
+    });
+    ready_rx.await.unwrap().expect("handshake ok");
+    CarriedFixture {
+        carried,
+        event_rx,
+        prompt_rx,
+        answer_tx,
+        agent,
+        connection,
+        _cmd_tx: cmd_tx,
+    }
+}
+
+/// A carried prompt the worker has not yet run stays visible to a stop and
+/// to a second restart, which each take it before it can run.
+#[tokio::test]
+async fn unrun_carried_prompts_stay_owned_by_the_shared_list() {
+    for stop in [true, false] {
+        let mut fx = carried_fixture(&["first", "second"]).await;
+        let first = tokio::time::timeout(Duration::from_secs(10), fx.prompt_rx.recv())
+            .await
+            .expect("the agent receives the first prompt");
+        assert_eq!(first.as_deref(), Some("first"));
+        if stop {
+            assert!(fx.carried.close_and_clear(), "a stop owns the second");
+        } else {
+            assert_eq!(fx.carried.take_texts_for_test(), ["second"]);
+        }
+        fx.answer_tx.send(()).unwrap();
+        // The turn ends; a prompt left in the list would run next.
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(10), fx.event_rx.recv())
+                .await
+                .expect("the first turn ends")
+                .expect("connection remains open");
+            if matches!(event, Event::Stopped { .. }) {
+                break;
+            }
+        }
+        assert!(fx.prompt_rx.try_recv().is_err(), "stop: {stop}");
+        fx.agent.abort();
+        fx.connection.abort();
+        let _ = tokio::join!(fx.agent, fx.connection);
+    }
+}
+
+/// A connection that fails with prompts unrun ends their turn once.
+#[tokio::test]
+async fn a_failed_connection_ends_unrun_carried_prompts_with_one_stopped() {
+    let mut fx = carried_fixture(&["first", "second"]).await;
+    let first = tokio::time::timeout(Duration::from_secs(10), fx.prompt_rx.recv())
+        .await
+        .expect("the agent receives the first prompt");
+    assert_eq!(first.as_deref(), Some("first"));
+    fx.agent.abort();
+    let _ = fx.agent.await;
+    let mut reasons = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(event) = fx.event_rx.recv().await {
+            if let Event::Stopped { reason } = event {
+                reasons.push(reason);
+            }
+        }
+    })
+    .await;
+    assert_eq!(
+        reasons
+            .iter()
+            .filter(|reason| *reason == "user_stopped")
+            .count(),
+        1,
+        "{reasons:?}"
+    );
+    assert!(fx.carried.is_empty());
+    fx.connection.abort();
+}
