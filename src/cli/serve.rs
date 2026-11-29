@@ -55,12 +55,12 @@ pub struct ServeArgs {
 
     /// Authentication mode: `token` (default, random URL token),
     /// `passphrase` (no token URL, passphrase login wall only),
-    /// or `none` (no auth at all, requires --behind-proxy).
+    /// or `none` (no auth at all, requires --behind-proxy or --tailnet).
     /// Mutually exclusive with --no-auth (which aliases --auth=none).
     #[arg(long, value_enum, conflicts_with = "no_auth")]
     pub auth: Option<AuthMode>,
 
-    /// Disable authentication (requires --behind-proxy).
+    /// Disable authentication (requires --behind-proxy or --tailnet).
     /// Alias for --auth=none.
     #[arg(long)]
     pub no_auth: bool,
@@ -68,8 +68,8 @@ pub struct ServeArgs {
     /// Mark this server as sitting behind a reverse proxy that
     /// terminates TLS upstream. Sets cookies as `; Secure` and trusts
     /// the `X-Forwarded-For` header from loopback peers. Does NOT auto-spawn a tunnel (unlike --remote).
-    /// Required when --auth=passphrase or --auth=none is combined with
-    /// a non-loopback bind.
+    /// Satisfies the requirement for --auth=passphrase or --auth=none
+    /// on a non-loopback bind, as does --tailnet.
     #[arg(long)]
     pub behind_proxy: bool,
 
@@ -398,15 +398,15 @@ fn validate_auth_combination(
         bail!("--auth=none does not honor --passphrase; use --auth=passphrase instead.");
     }
 
-    // Reduced-auth modes on a non-loopback bind require an upstream
-    // proxy that terminates TLS.
+    // Reduced-auth modes on a non-loopback bind require a proxy that
+    // terminates TLS.
     if matches!(auth_mode, AuthMode::None | AuthMode::Passphrase) && !is_localhost && !behind_proxy
     {
         bail!(
             "Refusing to start with --auth={} on {}.\n\
-             Reduced-auth modes on a non-loopback bind require --behind-proxy,\n\
-             which signals that an upstream reverse proxy terminates TLS and\n\
-             forwards the client IP via X-Forwarded-For.",
+             Reduced-auth modes on a non-loopback bind require --behind-proxy or --tailnet,\n\
+             which signal that a proxy (an upstream reverse proxy or Tailscale\n\
+             Serve) terminates TLS in front of aoe.",
             auth_mode.as_cli_str(),
             host
         );
@@ -430,7 +430,7 @@ fn validate_auth_combination(
     // so only an operator-declared proxy can vouch for unauthenticated callers.
     if matches!(auth_mode, AuthMode::None) && !behind_proxy {
         bail!(
-            "Refusing to start with --auth=none without --behind-proxy.\n\
+            "Refusing to start with --auth=none without --behind-proxy or --tailnet.\n\
              Any process that can reach the TCP port, including sandbox containers\n\
              on Docker Desktop, OrbStack or Podman machine, would get full control.\n\
              Use the default token auth or --auth=passphrase. CLI access over the\n\
