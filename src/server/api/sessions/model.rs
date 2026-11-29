@@ -97,6 +97,7 @@ pub(super) fn session_response_from_instance_with_plan(
         main_repo_path: row.worktree.map(|w| w.main_repo_path.clone()),
         base_branch: row.worktree.and_then(|w| w.base_branch.clone()),
         base_branch_override: inst.base_branch_override.clone(),
+        diff_base_generation: inst.diff_base_generation,
         worktree_created_at: inst
             .worktree_info
             .as_ref()
@@ -210,6 +211,7 @@ pub(super) fn session_response_from_instance_with_plan(
                 branch_preexisting: r.branch_preexisting,
                 base_branch: r.base_branch.clone(),
                 base_branch_override: r.base_branch_override.clone(),
+                diff_base_generation: r.diff_base_generation,
             })
             .collect(),
         workspace_dir: inst

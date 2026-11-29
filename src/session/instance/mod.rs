@@ -909,6 +909,10 @@ pub struct Instance {
     /// `get_commit_from_ref` resolves both forms.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_branch_override: Option<String>,
+    /// Bumped on every accepted write to `base_branch_override`, so a client can
+    /// make the write conditional. Used when the session has no workspace repos.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub diff_base_generation: u64,
 
     /// Place in the shared Custom order, derived by the Daemon from its workspace's
     /// position in `workspace-ordering.json` and carried by the runtime snapshot. Never

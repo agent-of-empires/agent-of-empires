@@ -357,6 +357,7 @@ fn plan_conversion(
                 // override across the conversion.
                 base_branch: wt.base_branch.clone(),
                 base_branch_override: instance.base_branch_override.clone(),
+                diff_base_generation: instance.diff_base_generation,
             },
             from: current,
         });
@@ -404,6 +405,7 @@ fn plan_conversion(
             // Same carry-forward as the MoveIn arm above: the session's own
             // override has no other home once it is a workspace member.
             base_branch_override: instance.base_branch_override.clone(),
+            diff_base_generation: instance.diff_base_generation,
         },
         create_branch: plan.create,
         base: plan.base,
@@ -676,6 +678,7 @@ pub fn execute(instance: &super::Instance, plan: AttachPlan) -> Result<PreparedA
         // attach-existing-branch repo has no base of its own.
         base_branch: plan.create.then(|| plan.base.clone()).flatten(),
         base_branch_override: None,
+        diff_base_generation: 0,
     };
 
     // The repo list the session ends up with: whatever it already had, then the
@@ -1217,6 +1220,7 @@ mod tests {
                 branch_preexisting: false,
                 base_branch: None,
                 base_branch_override: None,
+                diff_base_generation: 0,
             }],
             created_at: Timestamp::now(),
             cleanup_on_delete: true,
@@ -1362,6 +1366,7 @@ mod tests {
                 branch_preexisting: false,
                 base_branch: None,
                 base_branch_override: None,
+                diff_base_generation: 0,
             }],
             created_at: Timestamp::now(),
             cleanup_on_delete: true,
@@ -1657,6 +1662,7 @@ mod tests {
             base_branch: Some("develop".to_string()),
         });
         inst.base_branch_override = Some("upstream/main".to_string());
+        inst.diff_base_generation = 4;
 
         let plan = plan(&inst, "attach-diff-base", &frontend, ExistingBranch::Refuse)
             .expect("the attach itself is valid");
@@ -1674,6 +1680,7 @@ mod tests {
             Some("upstream/main"),
             "the override the user picked must survive the conversion"
         );
+        assert_eq!(primary.diff_base_generation, 4);
 
         // The repo being attached has no base of its own to inherit: the
         // session's override applied to the session's checkout, not to it.
@@ -1684,6 +1691,7 @@ mod tests {
             .find(|r| r.name == "frontend")
             .expect("the attached repo is recorded");
         assert_eq!(added.base_branch_override, None);
+        assert_eq!(added.diff_base_generation, 0);
     }
 
     #[test]

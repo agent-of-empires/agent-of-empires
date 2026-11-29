@@ -1506,6 +1506,7 @@ mod workspace_ordering_tests {
             main_repo_path: None,
             base_branch: None,
             base_branch_override: None,
+            diff_base_generation: 0,
             worktree_created_at: None,
             is_sandboxed: false,
             sandbox_container_name: None,

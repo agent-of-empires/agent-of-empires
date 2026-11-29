@@ -75,6 +75,9 @@ pub struct WorkspaceRepo {
     /// checkout. See #3329.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_branch_override: Option<String>,
+    /// Bumped on every accepted write to `base_branch_override`.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub diff_base_generation: u64,
 }
 
 fn default_true() -> bool {

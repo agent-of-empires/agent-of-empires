@@ -1484,6 +1484,7 @@ impl SessionFeed {
                 crate::daemon::UpdateDiffBaseBody {
                     base_branch,
                     repo: None,
+                    expected_generation: None,
                 },
             )),
             None,

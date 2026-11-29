@@ -55,6 +55,8 @@ pub enum ApiErrorCode {
     InputLineBusy,
     SessionArchived,
     SessionTrashed,
+    /// A conditional diff-base write named a generation that is no longer current.
+    DiffBaseSuperseded,
     AccountSwapUnavailable,
     ModelPinned,
     UnknownAgent,
@@ -106,6 +108,7 @@ impl ApiErrorCode {
             Self::InputLineBusy => "input_line_busy",
             Self::SessionArchived => "session_archived",
             Self::SessionTrashed => "session_trashed",
+            Self::DiffBaseSuperseded => "diff_base_superseded",
             Self::AccountSwapUnavailable => "account_swap_unavailable",
             Self::ModelPinned => "model_pinned",
             Self::UnknownAgent => "unknown_agent",
@@ -143,6 +146,7 @@ impl ApiErrorCode {
             | Self::InputLineBusy
             | Self::SessionArchived
             | Self::SessionTrashed
+            | Self::DiffBaseSuperseded
             | Self::AccountSwapUnavailable
             | Self::ModelPinned => StatusCode::CONFLICT,
             Self::PendingTargetGone => StatusCode::NOT_FOUND,
@@ -235,6 +239,7 @@ impl ApiErrorCode {
             b"input_line_busy" => Self::InputLineBusy,
             b"session_archived" => Self::SessionArchived,
             b"session_trashed" => Self::SessionTrashed,
+            b"diff_base_superseded" => Self::DiffBaseSuperseded,
             b"account_swap_unavailable" => Self::AccountSwapUnavailable,
             b"model_pinned" => Self::ModelPinned,
             b"unknown_agent" => Self::UnknownAgent,
@@ -526,6 +531,12 @@ mod tests {
                 "session_trashed",
                 false,
                 Some(ApiErrorCode::SessionTrashed),
+            ),
+            (
+                StatusCode::CONFLICT,
+                "diff_base_superseded",
+                false,
+                Some(ApiErrorCode::DiffBaseSuperseded),
             ),
             (StatusCode::FORBIDDEN, "session_archived", false, None),
             (
