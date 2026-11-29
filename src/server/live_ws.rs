@@ -1422,6 +1422,11 @@ async fn handle_live_ws_inner(
                             output_rx = capture_osc52.as_ref().map(|ch| ch.subscribe_output());
                             dirty = true;
                         }
+                    } else {
+                        // An unanswered probe leaves the cached pane unverified, so
+                        // re-resolve it through the session.
+                        pane0 = None;
+                        dirty = true;
                     }
                 }
                 let captured = idle_frame.is_none();
@@ -3078,6 +3083,77 @@ mod tests {
         assert_eq!(probe.count, 1);
         // The old pane still answers, which is why the cache alone cannot notice.
         run(&["capture-pane", "-p", "-t", &first]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_failed_probe_cannot_leave_a_pane_cached_outside_its_session() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        if crate::tmux::tmux_command().arg("-V").output().is_err() {
+            eprintln!("Skipping test: tmux unavailable");
+            return;
+        }
+        let session = crate::tmux::test_helpers::TmuxTestSession::new("aoe_test_ws_vanished");
+        let name = session.name().to_string();
+        let keeper = crate::tmux::test_helpers::TmuxTestSession::new("aoe_test_ws_keeper");
+        let mut args: Vec<String> = [
+            "new-session",
+            "-d",
+            "-s",
+            &name,
+            "-x",
+            "80",
+            "-y",
+            "24",
+            "exec sleep 30",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        crate::tmux::utils::append_pane_base_index_args(&mut args, &name);
+        let run = |args: &[&str]| {
+            let out = crate::tmux::tmux_command().args(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        run(&args);
+        run(&[
+            "new-session",
+            "-d",
+            "-s",
+            keeper.name(),
+            "-x",
+            "80",
+            "-y",
+            "24",
+            "exec sleep 30",
+        ]);
+        let first = window_pane_probe(&name).expect("probe").pane0;
+        // Moving the only pane out of the session removes the session.
+        run(&[
+            "break-pane",
+            "-d",
+            "-s",
+            &first,
+            "-t",
+            &format!("={}:", keeper.name()),
+        ]);
+
+        assert!(window_pane_probe(&name).is_none());
+        // The moved pane is still capturable by id, so only the probe can reveal it.
+        run(&["capture-pane", "-p", "-t", &first]);
+        // With the cache cleared, the session-scoped lookup fails.
+        let mut cached = None;
+        assert!(crate::tmux::Session::from_name(&name)
+            .capture_window_with_wraps_cached(24, &mut cached)
+            .is_err());
+        assert!(cached.is_none());
     }
 
     #[cfg(unix)]
