@@ -346,6 +346,9 @@ pub struct ImageStatusResponse {
     /// The running pull's id, read with `pull`, for a cancel to name it.
     #[serde(skip_serializing_if = "Option::is_none")]
     flight: Option<u64>,
+    /// The id of the pull an outcome in `pull` is of, so a client can tell it from another's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    outcome_flight: Option<u64>,
     /// `read_only`, `cityhall` or `disabled` when the dashboard can't pull; `pull_command` is
     /// then what to run instead.
     pull_blocked: Option<&'static str>,
@@ -387,10 +390,12 @@ pub async fn sandbox_image_status(
             .await
             .iter()
             .any(|i| i.is_sandboxed());
-    let (pull, flight) = runtime.pull_state_and_flight(&image);
+    let (pull, id) = runtime.pull_state_and_flight(&image);
+    let (flight, outcome_flight) = split_flight(&pull, id);
     Json(ImageStatusResponse {
         pull,
         flight,
+        outcome_flight,
         pull_blocked: pull_blocked(&state, &configured),
         pull_command: runtime.pull_command(&image),
         runtime: runtime.display_name(),
@@ -520,7 +525,8 @@ pub async fn sandbox_image_pull(
 const CANCEL_BACKSTOP: Duration = Duration::from_secs(5);
 
 /// `POST /api/sandbox/image-pull/cancel`, with image-pull's body plus an optional `flight`:
-/// cancels the image's running pull for every waiter and answers with the state it ended in.
+/// cancels the image's running pull for every waiter and answers with the state it ended in,
+/// naming that pull as image-status does.
 /// With `flight`, a different pull running is refused with `409 pull_replaced`, so a cancel
 /// can't stop a pull that replaced the one the client saw. With no pull running it answers the
 /// current state, so a repeat is harmless.
@@ -539,17 +545,35 @@ pub async fn sandbox_image_cancel(
         move || runtime.cancel_pull(&image, flight, CANCEL_BACKSTOP)
     })
     .await;
-    let pull = match cancelled {
-        Ok(Ok(pull)) => pull,
+    let (pull, flight) = match cancelled {
+        Ok(Ok(answer)) => answer,
         Ok(Err(crate::containers::image_pull::Replaced)) => {
             return api_error_with_code_header(
                 ApiErrorCode::PullReplaced,
                 "That download already ended and another one is running, so nothing was cancelled",
             );
         }
-        Err(_) => ContainerRuntime::from(configured.runtime).pull_state(&image),
+        Err(_) => ContainerRuntime::from(configured.runtime).pull_state_and_flight(&image),
     };
-    Json(serde_json::json!({ "image": image, "pull": pull })).into_response()
+    let (flight, outcome_flight) = split_flight(&pull, flight);
+    let mut answer = serde_json::json!({ "image": image, "pull": pull });
+    for (field, id) in [("flight", flight), ("outcome_flight", outcome_flight)] {
+        if let Some(id) = id {
+            answer[field] = id.into();
+        }
+    }
+    Json(answer).into_response()
+}
+
+/// A pull's id as the two fields a client reads: `flight` while it runs, which a cancel names,
+/// and `outcome_flight` once it ended. Apart, so a client that doesn't know a newer state can
+/// still tell from `flight` whether that pull runs.
+fn split_flight(pull: &PullState, id: Option<u64>) -> (Option<u64>, Option<u64>) {
+    match pull {
+        PullState::Running(_) => (id, None),
+        PullState::Done { .. } | PullState::Cancelled | PullState::Failed { .. } => (None, id),
+        PullState::Idle | PullState::Unknown => (None, None),
+    }
 }
 
 #[derive(Deserialize)]
@@ -994,7 +1018,7 @@ mod tests {
         assert_eq!(json(post().await).await.0, StatusCode::ACCEPTED);
         let stale = DASHBOARD_WAITERS.lock().unwrap_or_else(|e| e.into_inner())[&key];
         assert_eq!(
-            image_pull::cancel(&pull_key, None, Duration::from_secs(10)),
+            image_pull::cancel(&pull_key, None, Duration::from_secs(10)).map(|(state, _)| state),
             Ok(PullState::Cancelled)
         );
         drop(first);
@@ -1035,7 +1059,9 @@ mod tests {
     }
 
     /// image-status and image-pull name the running flight, and a cancel naming an earlier one
-    /// is refused with `409 pull_replaced`, leaving the pull that replaced it running.
+    /// is refused with `409 pull_replaced`, leaving the pull that replaced it running. An
+    /// outcome names the pull it is of as `outcome_flight`, in image-status and in a cancel's
+    /// answer.
     #[tokio::test]
     #[serial_test::serial]
     async fn a_cancel_naming_an_ended_flight_is_refused_and_leaves_the_new_pull() {
@@ -1090,6 +1116,11 @@ mod tests {
             .unwrap();
         assert_eq!(status_flight().await, None, "an ended pull has no flight");
         assert_eq!(
+            status().await["outcome_flight"].as_u64(),
+            Some(stale),
+            "an ended pull's outcome doesn't name its pull"
+        );
+        assert_eq!(
             status().await["pull"],
             serde_json::json!({ "state": "done", "digest": "sha256:first" }),
             "a Done doesn't name what it installed"
@@ -1137,6 +1168,16 @@ mod tests {
         let (code, body) = json(cancel(current).await).await;
         assert_eq!(code, StatusCode::OK, "{body}");
         assert_eq!(body["pull"]["state"], "cancelled");
+        assert_eq!(
+            (body["flight"].as_u64(), body["outcome_flight"].as_u64()),
+            (None, Some(current)),
+            "the cancel's answer doesn't name the pull it cancelled"
+        );
+        assert_eq!(
+            status().await["outcome_flight"].as_u64(),
+            Some(current),
+            "the replacement's outcome doesn't name it"
+        );
         drop(second);
     }
 

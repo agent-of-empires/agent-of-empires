@@ -19,6 +19,7 @@ pub(crate) const CANCEL_REPLACED: &str =
 pub(crate) const CANCEL_UNCONFIRMED: &str =
     "Can't cancel yet: the Daemon hasn't confirmed the download started.";
 pub(crate) const CANCEL_NO_ID: &str = "Can't cancel: this Daemon doesn't name its downloads, so a cancel could stop another client's. Update aoe where the Daemon runs.";
+pub(crate) const OUTCOME_UNSEEN: &str = "The sandbox image download ended, but another download finished before its result was read, so its outcome isn't known.";
 pub(crate) const UNKNOWN_ENDED: &str = "The sandbox image download ended in a state this version of aoe doesn't recognize. Update aoe to see it.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +56,8 @@ pub(crate) struct PullAnswer {
     pub(crate) image: Option<String>,
     /// The running pull's id, for a cancel to name.
     pub(crate) flight: Option<u64>,
+    /// The id of the pull an outcome is of, from a Daemon that names it.
+    pub(crate) outcome_flight: Option<u64>,
     /// Only a poll carries it: what to run instead of a Daemon pull of `image`.
     pub(crate) pull_command: Option<String>,
 }
@@ -66,6 +69,7 @@ impl From<PullReport> for PullAnswer {
             offer: None,
             image: None,
             flight: None,
+            outcome_flight: None,
             pull_command: None,
         }
     }
@@ -154,21 +158,26 @@ async fn daemon(
             .map(|status| {
                 let offer = ImageOffer::from_status(&status);
                 let polled = (offer, status.image, status.pull_command);
-                (Some(polled), status.pull, status.flight)
+                (
+                    Some(polled),
+                    status.pull,
+                    status.flight,
+                    status.outcome_flight,
+                )
             }),
         PullRequest::Start => client
             .sandbox_image_pull(image)
             .await
-            .map(|reply| (None, reply.pull, reply.flight)),
+            .map(|reply| (None, reply.pull, reply.flight, None)),
         PullRequest::Cancel => client
             .sandbox_image_cancel(image, flight)
             .await
-            .map(|reply| (None, reply.pull, None)),
+            .map(|reply| (None, reply.pull, None, reply.outcome_flight)),
     };
     match answer {
         // A running pull always has an id, so an unknown state without one has ended.
-        Ok((Some(_), PullState::Unknown, None)) => PullReport::UnknownEnded.into(),
-        Ok((polled, pull, flight)) => {
+        Ok((Some(_), PullState::Unknown, None, _)) => PullReport::UnknownEnded.into(),
+        Ok((polled, pull, flight, outcome_flight)) => {
             let (offer, image, pull_command) = match polled {
                 Some((offer, image, command)) => (Some(offer), Some(image), Some(command)),
                 None => (None, None, None),
@@ -178,6 +187,7 @@ async fn daemon(
                 offer,
                 image,
                 flight,
+                outcome_flight,
                 pull_command,
             }
         }
@@ -314,12 +324,25 @@ impl PullWatch {
         self.start_pending = true;
     }
 
+    /// [`Self::apply_answer`] from a Daemon that names no outcome's pull.
+    #[cfg(test)]
     pub(crate) fn apply(&mut self, request: PullRequest, report: PullReport) -> Applied {
+        self.apply_answer(request, report, None)
+    }
+
+    /// Applies an answer whose outcome, if any, is of pull `outcome_flight` when the Daemon
+    /// names it. An outcome of another pull than the one watched isn't shown as its own.
+    pub(crate) fn apply_answer(
+        &mut self,
+        request: PullRequest,
+        report: PullReport,
+        outcome_flight: Option<u64>,
+    ) -> Applied {
         if request == PullRequest::Start {
             self.start_pending = false;
         }
         if request == PullRequest::Poll && self.showing_outcome() {
-            if let Some(applied) = self.track_behind(&report) {
+            if let Some(applied) = self.track_behind(&report, outcome_flight) {
                 return applied;
             }
         }
@@ -357,6 +380,13 @@ impl PullWatch {
             PullReport::State(_) if self.start_unanswered && !self.seen_running => {
                 self.end(None);
                 return Applied::Unanswered(START_UNANSWERED);
+            }
+            // The watched pull ended and another one's outcome took its place between answers.
+            PullReport::State(ref state)
+                if is_outcome(state) && is_other(outcome_flight, self.shown_flight) =>
+            {
+                self.end(None);
+                return Applied::Unanswered(OUTCOME_UNSEEN);
             }
             PullReport::State(PullState::Done { digest }) => {
                 self.end(Some(PullLine::Done));
@@ -522,9 +552,22 @@ impl PullWatch {
 
     /// While an outcome is shown, a poll reports another client's pull, which waits behind it.
     /// None when the report isn't about such a pull, so it applies as usual; `Updated` when
-    /// that pull finished, so its install is recorded though its Done shows later.
-    fn track_behind(&mut self, report: &PullReport) -> Option<Applied> {
+    /// that pull finished, so its install is recorded though its Done shows later. An outcome
+    /// of yet another pull drops the one behind, whose own outcome went unseen.
+    fn track_behind(
+        &mut self,
+        report: &PullReport,
+        outcome_flight: Option<u64>,
+    ) -> Option<Applied> {
         match report {
+            PullReport::State(state)
+                if self.behind.is_some()
+                    && is_outcome(state)
+                    && is_other(outcome_flight, self.behind_flight) =>
+            {
+                self.behind = None;
+                self.behind_flight = None;
+            }
             PullReport::State(PullState::Running(snapshot)) => {
                 self.behind = Some(PullLine::Running(*snapshot));
             }
@@ -587,6 +630,20 @@ impl PullWatch {
         }
         self.line = line;
     }
+}
+
+fn is_outcome(state: &PullState) -> bool {
+    matches!(
+        state,
+        PullState::Done { .. } | PullState::Cancelled | PullState::Failed { .. }
+    )
+}
+
+/// Both ids are known and differ; a Daemon that names neither keeps the older rules.
+fn is_other(outcome_flight: Option<u64>, watched: Option<u64>) -> bool {
+    outcome_flight
+        .zip(watched)
+        .is_some_and(|(outcome, watched)| outcome != watched)
 }
 
 #[cfg(test)]
@@ -957,8 +1014,9 @@ mod tests {
     }
 
     /// A newer Daemon's pull state. While a poll still names the pull's id it runs on, so its
-    /// line stays; once a poll finds no id it has ended, so the watch ends and says so, once.
-    /// The pull behind an outcome is kept and dropped the same way.
+    /// line stays; once a poll finds no running id it has ended, though it names the pull its
+    /// outcome is of, so the watch ends and says so, once. The pull behind an outcome is kept
+    /// and dropped the same way.
     #[tokio::test]
     async fn a_pull_in_an_unknown_state_runs_until_it_has_no_id() {
         let flight = std::sync::Arc::new(std::sync::Mutex::new(Some(7_u64)));
@@ -974,6 +1032,7 @@ mod tests {
                     "sandbox_in_use": true,
                     "pull": { "state": "verifying" },
                     "flight": flight,
+                    "outcome_flight": flight.map_or(Some(7_u64), |_| None),
                     "pull_blocked": null,
                     "pull_command": format!("docker pull {IMAGE}"),
                 }))
@@ -1041,6 +1100,211 @@ mod tests {
             "an ended Unknown pull stayed behind the outcome"
         );
         server.abort();
+    }
+
+    /// The answer to a request, applied and its id noted, as the App does.
+    fn apply_answer(watch: &mut PullWatch, request: PullRequest, answer: PullAnswer) -> Applied {
+        let applied = watch.apply_answer(request, answer.report, answer.outcome_flight);
+        watch.note_flight(answer.flight);
+        applied
+    }
+
+    /// Once ids are known, an outcome shows only for the pull it is of: another pull's, from a
+    /// poll or a Cancel's answer, ends the line without being taken for the watched one's, and
+    /// drops a pull waiting behind an outcome. A Daemon that names no outcome keeps the old rule.
+    #[test]
+    fn an_outcome_shows_only_for_the_pull_it_is_of() {
+        use PullRequest::{Cancel, Poll, Start};
+        let digest = || Some("sha256:b".to_string());
+        let done = || PullReport::State(PullState::Done { digest: digest() });
+        let cancelled = || PullReport::State(PullState::Cancelled);
+        let of = |report: PullReport, outcome_flight| PullAnswer {
+            outcome_flight,
+            ..report.into()
+        };
+        // (case, request answered, answer, line after, applied)
+        let cases = [
+            (
+                "another pull's Done",
+                Poll,
+                of(done(), Some(2)),
+                None,
+                Applied::Unanswered(OUTCOME_UNSEEN),
+            ),
+            (
+                "another pull's Failed",
+                Poll,
+                of(failed(), Some(2)),
+                None,
+                Applied::Unanswered(OUTCOME_UNSEEN),
+            ),
+            (
+                "a Cancel answering for another pull",
+                Cancel,
+                of(cancelled(), Some(2)),
+                None,
+                Applied::Unanswered(OUTCOME_UNSEEN),
+            ),
+            (
+                "its own Done",
+                Poll,
+                of(done(), Some(1)),
+                Some(PullLine::Done),
+                Applied::Updated(digest()),
+            ),
+            (
+                "its own Cancel",
+                Cancel,
+                of(cancelled(), Some(1)),
+                Some(PullLine::Cancelled),
+                Applied::Changed,
+            ),
+            (
+                "a Done naming no pull",
+                Poll,
+                of(done(), None),
+                Some(PullLine::Done),
+                Applied::Updated(digest()),
+            ),
+        ];
+        for (case, request, answer, line, applied) in cases {
+            let mut watch = PullWatch::default();
+            watch.start();
+            apply_answer(
+                &mut watch,
+                Start,
+                PullAnswer {
+                    flight: Some(1),
+                    ..running(1).into()
+                },
+            );
+            assert_eq!(apply_answer(&mut watch, request, answer), applied, "{case}");
+            assert_eq!(watch.line(), line.as_ref(), "{case}");
+        }
+
+        let mut watch = PullWatch::default();
+        watch.start();
+        apply_answer(
+            &mut watch,
+            Start,
+            PullAnswer {
+                flight: Some(1),
+                ..running(1).into()
+            },
+        );
+        apply_answer(&mut watch, Poll, of(failed(), Some(1)));
+        apply_answer(
+            &mut watch,
+            Poll,
+            PullAnswer {
+                flight: Some(5),
+                ..running(2).into()
+            },
+        );
+        assert!(watch.behind_running());
+        assert_eq!(
+            apply_answer(&mut watch, Poll, of(done(), Some(6))),
+            Applied::Unchanged
+        );
+        assert!(
+            !watch.behind_running(),
+            "another pull's Done was taken for the one behind"
+        );
+        let failure = watch.drawn().expect("the failure shows");
+        assert!(watch.dismiss(&failure));
+        assert_eq!(watch.line(), None, "the dropped pull came back");
+    }
+
+    /// The review's case against the real registry and Daemon routes: a poll sees pull A
+    /// running, then A fails and B starts and finishes before the next poll. That poll names
+    /// B as the outcome's pull, and no running one, so the watch doesn't show B's success as A's.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_replacement_that_finishes_between_polls_is_not_the_watched_pulls_outcome() {
+        use crate::containers::error::DockerError;
+        let _app = crate::session::test_support::isolate_app_dir();
+        crate::session::update_config(|c| {
+            c.updates.update_check_mode = crate::session::config::UpdateCheckMode::Off;
+            c.sandbox.allow_image_pull = true;
+            c.sandbox.default_image = Some(IMAGE.into());
+        })
+        .unwrap();
+        let state = test_support::build_test_app_state(Vec::new());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = test_support::build_router_for_test(state.clone());
+        let shutdown = state.shutdown.clone();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .with_graceful_shutdown(shutdown.cancelled_owned())
+            .await
+            .unwrap();
+        });
+        let endpoint = DaemonEndpoint::new(base, None, crate::daemon::Source::Env);
+        let source = PullSource::Daemon(HttpClient::new(endpoint).unwrap());
+        let runtime = crate::containers::ContainerRuntime::from(
+            crate::session::ContainerRuntimeName::default(),
+        )
+        .display_name();
+        let key = image_pull::PullKey {
+            runtime,
+            image: IMAGE.into(),
+        };
+        let wait = |waiter: image_pull::Waiter| {
+            tokio::task::spawn_blocking(move || {
+                waiter.wait(&tokio_util::sync::CancellationToken::new())
+            })
+        };
+
+        let (release_tx, release) = std::sync::mpsc::channel::<()>();
+        let first = image_pull::join_with(key.clone(), move |_| {
+            let _ = release.recv();
+            Err(DockerError::ImagePullFailed {
+                runtime,
+                image: IMAGE.into(),
+                detail: String::new(),
+                reason: image_pull::PullFailureReason::Network,
+            })
+        });
+        let watched = first.flight_id();
+        let mut watch = PullWatch::default();
+        watch.start();
+        let seen = source.run(IMAGE, PullRequest::Poll, None).await;
+        assert_eq!(seen.flight, Some(watched));
+        apply_answer(&mut watch, PullRequest::Poll, seen);
+        assert!(watch.running());
+
+        release_tx.send(()).unwrap();
+        assert!(
+            wait(first).await.unwrap().is_err(),
+            "the watched pull failed"
+        );
+        let second = image_pull::join_with(key.clone(), |_| Ok(()));
+        let replacement = second.flight_id();
+        wait(second).await.unwrap().unwrap();
+        assert_ne!(replacement, watched);
+
+        let ended = source.run(IMAGE, PullRequest::Poll, None).await;
+        assert_eq!(
+            ended.report,
+            PullReport::State(PullState::Done { digest: None })
+        );
+        assert_eq!(
+            (ended.flight, ended.outcome_flight),
+            (None, Some(replacement)),
+            "an outcome names its pull as outcome_flight, and no running one"
+        );
+        assert_eq!(
+            apply_answer(&mut watch, PullRequest::Poll, ended),
+            Applied::Unanswered(OUTCOME_UNSEEN),
+            "the replacement's Done was shown as the watched pull's"
+        );
+        assert_eq!(watch.line(), None);
+        state.shutdown.cancel();
+        server.await.unwrap();
     }
 
     /// Ctrl+E only opens the prompt, so repeating it never cancels; the confirming key cancels
@@ -1195,6 +1459,7 @@ mod tests {
                 sandbox_in_use: in_use,
                 pull: PullState::Idle,
                 flight: None,
+                outcome_flight: None,
                 pull_blocked: None,
                 pull_command: String::new(),
             };

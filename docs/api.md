@@ -947,6 +947,7 @@ expires.
 | `sandbox_in_use` | `sandbox.enabled_by_default` is on, or a sandboxed session exists |
 | `pull` | The image's pull, below |
 | `flight` | Only while `pull` is `running`: that pull's id, read with `pull`, for a cancel to name. A Daemon restart doesn't reuse an id |
+| `outcome_flight` | Only while `pull` is `done`, `cancelled` or `failed`: the id of the pull that outcome is of, the one its `flight` was while it ran, so a client can tell its pull's outcome from a later pull's |
 | `pull_blocked` | `read_only`, `cityhall` or `disabled` when the pull gate refuses, otherwise `null` |
 | `pull_command` | Always present: the runtime's pull command for the image, to run on the host when `pull_blocked` is set |
 | `runtime` | `Docker`, `Podman` or `Apple Container` |
@@ -994,13 +995,15 @@ Same body and gate as `image-pull`. Cancels the image's running pull for every
 waiter, waits up to 5 s for it to end, then answers `200`:
 
 ```json
-{ "image": "ghcr.io/acme/sandbox:latest", "pull": { "state": "cancelled" } }
+{ "image": "ghcr.io/acme/sandbox:latest", "pull": { "state": "cancelled" }, "outcome_flight": 1764006000000000 }
 ```
 
 `pull` is normally `cancelled`; it is `done` or `failed`
 if the pull ended another way first, and `running` if it hasn't ended within
 5 s. With no pull running it answers the current state, so a repeat is
-harmless.
+harmless. The pull it answers for is named as in `image-status`: `flight`
+while `pull` is `running`, `outcome_flight` once it ended, and neither for
+`idle`.
 
 With `"flight": <id>` from `image-status` or `image-pull`, only that pull is
 cancelled. If another pull of the image is running instead, nothing is

@@ -153,11 +153,12 @@ impl ContainerRuntime {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn pull_state(&self, image: &str) -> image_pull::PullState {
         image_pull::state(&self.pull_key(image))
     }
 
-    /// [`Self::pull_state`], with the running pull's id from the same lookup.
+    /// [`Self::pull_state`], with the id of the pull it describes, from the same lookup.
     pub(crate) fn pull_state_and_flight(
         &self,
         image: &str,
@@ -176,7 +177,7 @@ impl ContainerRuntime {
         image: &str,
         expected: Option<u64>,
         backstop: std::time::Duration,
-    ) -> std::result::Result<image_pull::PullState, image_pull::Replaced> {
+    ) -> std::result::Result<(image_pull::PullState, Option<u64>), image_pull::Replaced> {
         image_pull::cancel(&self.pull_key(image), expected, backstop)
     }
 

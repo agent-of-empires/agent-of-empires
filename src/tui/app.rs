@@ -1901,6 +1901,7 @@ impl App {
             offer,
             image,
             flight,
+            outcome_flight,
             pull_command,
         } = match rx.try_recv() {
             Ok(answer) => answer,
@@ -1925,7 +1926,7 @@ impl App {
             },
             report => report,
         };
-        let applied = self.pull.apply(request, report);
+        let applied = self.pull.apply_answer(request, report, outcome_flight);
         // A new id is another pull: a cancel prompt for the one shown ends, and repaints.
         let replaced = self.pull.note_flight(flight);
         // A Start the Daemon didn't answer may never have reached it, so a running pull it then
@@ -5137,6 +5138,7 @@ mod tests {
             offer: Some(offer),
             image: None,
             flight: None,
+            outcome_flight: None,
             pull_command: None,
         };
         let offered =
@@ -5549,6 +5551,7 @@ mod tests {
             offer: Some(ImageOffer::Update(update.clone())),
             image: Some(update.image.clone()),
             flight: None,
+            outcome_flight: None,
             pull_command: None,
         };
         let running = || PullState::Running(Default::default());
@@ -5799,6 +5802,7 @@ mod tests {
                         ),
                         image: Some(a.image.clone()),
                         flight: None,
+                        outcome_flight: None,
                         pull_command: None,
                     },
                 );
@@ -5832,6 +5836,7 @@ mod tests {
             offer: Some(offer),
             image: Some(a.image.clone()),
             flight: Some(5),
+            outcome_flight: None,
             pull_command: None,
         };
         answer_pull(
@@ -6127,6 +6132,7 @@ mod tests {
                 offer: Some(ImageOffer::NoUpdate),
                 image: Some(image.clone()),
                 flight: None,
+                outcome_flight: None,
                 pull_command: Some(command.clone()),
             },
         );

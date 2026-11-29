@@ -163,6 +163,9 @@ pub struct SandboxImageStatus {
     /// The running pull's id, which a cancel names; absent from a Daemon that has none.
     #[serde(default)]
     pub flight: Option<u64>,
+    /// The id of the pull an outcome in `pull` is of; absent from a Daemon that has none.
+    #[serde(default)]
+    pub outcome_flight: Option<u64>,
     /// Why this Daemon won't pull; `pull_command` is then what to run instead.
     pub pull_blocked: Option<String>,
     pub pull_command: String,
@@ -191,9 +194,12 @@ pub enum SandboxImageAvailability {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 pub struct SandboxPullReply {
     pub pull: crate::containers::image_pull::PullState,
-    /// The pull this request started or joined.
+    /// The pull this request started or joined, or a cancel's pull while it still runs.
     #[serde(default)]
     pub flight: Option<u64>,
+    /// A cancel's pull once it ended, as in [`SandboxImageStatus::outcome_flight`].
+    #[serde(default)]
+    pub outcome_flight: Option<u64>,
 }
 
 impl From<reqwest::Error> for HttpError {

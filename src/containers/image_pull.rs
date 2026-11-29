@@ -152,7 +152,11 @@ impl Flight {
 
 enum Entry {
     Running(Arc<Flight>),
-    Finished(PullState),
+    /// The last flight's outcome, with its id, so a client can tell it from another's.
+    Finished {
+        state: PullState,
+        flight: u64,
+    },
 }
 
 static FLIGHTS: LazyLock<Mutex<HashMap<PullKey, Entry>>> = LazyLock::new(Mutex::default);
@@ -234,7 +238,13 @@ where
         if matches!(flights.get(&key), Some(Entry::Running(f)) if Arc::ptr_eq(f, &runner)) {
             let cancel_requested = lock(&runner.state).cancel_requested;
             match finished_state(&outcome, cancel_requested, lock(&runner.installed).clone()) {
-                Some(state) => flights.insert(key, Entry::Finished(state)),
+                Some(state) => flights.insert(
+                    key,
+                    Entry::Finished {
+                        state,
+                        flight: runner.id,
+                    },
+                ),
                 None => flights.remove(&key),
             };
         }
@@ -350,19 +360,21 @@ fn reissue(error: &DockerError) -> DockerError {
 }
 
 /// The running pull's state, or the last one's outcome.
+#[cfg(test)]
 pub(crate) fn state(key: &PullKey) -> PullState {
     state_and_flight(key).0
 }
 
-/// [`state`], with the running pull's id from the same lookup, so a client can name the pull
-/// it saw in a [`cancel`].
+/// [`state`], with the id of the pull it describes, running or finished, from the same
+/// lookup: a client names a running one in a [`cancel`], and matches an outcome to the pull it
+/// watched.
 pub(crate) fn state_and_flight(key: &PullKey) -> (PullState, Option<u64>) {
     match lock(&FLIGHTS).get(key) {
         Some(Entry::Running(flight)) => (
             PullState::Running(lock(&flight.progress).snapshot()),
             Some(flight.id),
         ),
-        Some(Entry::Finished(state)) => (state.clone(), None),
+        Some(Entry::Finished { state, flight }) => (state.clone(), Some(*flight)),
         None => (PullState::Idle, None),
     }
 }
@@ -382,14 +394,15 @@ pub(crate) fn running_flight_id(key: &PullKey) -> Option<u64> {
 
 /// Cancels `key`'s running pull for every waiter and waits up to `backstop` for it to end.
 /// With `expected`, only that flight: another one running is left alone, checked under the same
-/// lock as the kill. Returns that pull's state, not a retry's that started meanwhile; still
-/// `Running` if the backstop passed first. With no running pull it is the state that lookup
-/// found, so a pull started just after reads as neither cancelled nor running.
+/// lock as the kill. Returns that pull's state and id, not a retry's that started meanwhile;
+/// still `Running` if the backstop passed first. With no running pull it is the state that
+/// lookup found, with the id of the pull it is about, so a pull started just after reads as
+/// neither cancelled nor running, and an outcome is never taken for another pull's.
 pub(crate) fn cancel(
     key: &PullKey,
     expected: Option<u64>,
     backstop: Duration,
-) -> std::result::Result<PullState, Replaced> {
+) -> std::result::Result<(PullState, Option<u64>), Replaced> {
     let flight = match lock(&FLIGHTS).get(key) {
         Some(Entry::Running(flight)) if expected.is_some_and(|id| id != flight.id) => {
             return Err(Replaced);
@@ -399,8 +412,8 @@ pub(crate) fn cancel(
             flight.kill.cancel();
             flight.clone()
         }
-        Some(Entry::Finished(state)) => return Ok(state.clone()),
-        None => return Ok(PullState::Idle),
+        Some(Entry::Finished { state, flight }) => return Ok((state.clone(), Some(*flight))),
+        None => return Ok((PullState::Idle, None)),
     };
     let deadline = Instant::now() + backstop;
     let mut guard = lock(&flight.state);
@@ -419,7 +432,8 @@ pub(crate) fn cancel(
         finished_state(outcome, true, lock(&flight.installed).clone()).unwrap_or(PullState::Idle)
     });
     drop(guard);
-    Ok(ended.unwrap_or_else(|| PullState::Running(lock(&flight.progress).snapshot())))
+    let state = ended.unwrap_or_else(|| PullState::Running(lock(&flight.progress).snapshot()));
+    Ok((state, Some(flight.id)))
 }
 
 /// How many callers are waiting on `key`'s running pull; 0 when none is running.
@@ -624,7 +638,7 @@ mod tests {
 
         let after = within("a cancel", {
             let cancelled = cancelled.clone();
-            move || cancel(&cancelled, None, DEADLINE).unwrap()
+            move || cancel(&cancelled, None, DEADLINE).unwrap().0
         });
         assert_eq!(after, PullState::Cancelled);
         for result in waiting {
@@ -646,18 +660,20 @@ mod tests {
             "a waiter that cancelled as well gets its own cancel"
         );
         assert_eq!(
-            cancel(&cancelled, None, DEADLINE).unwrap(),
+            cancel(&cancelled, None, DEADLINE).unwrap().0,
             PullState::Cancelled,
             "a repeat answers the same"
         );
         assert_eq!(
             cancel(&key("Docker", "never-pulled"), None, DEADLINE).unwrap(),
-            PullState::Idle
+            (PullState::Idle, None)
         );
     }
 
     /// A cancel naming a flight kills only that one: a pull that replaced it keeps running.
-    /// Ids are seeded from the clock, so a restarted Daemon doesn't reuse a held one.
+    /// An outcome keeps its flight's id, in the state and in a cancel's answer, so it isn't
+    /// taken for another pull's. Ids are seeded from the clock, so a restarted Daemon doesn't
+    /// reuse a held one.
     #[test]
     fn a_cancel_naming_an_ended_flight_leaves_its_replacement_running() {
         let replaced = key("Docker", "replaced");
@@ -667,6 +683,13 @@ mod tests {
             first.wait(&CancellationToken::new())
         })
         .unwrap();
+        let done = PullState::Done { digest: None };
+        assert_eq!(state_and_flight(&replaced), (done.clone(), Some(stale)));
+        assert_eq!(
+            cancel(&replaced, Some(stale), DEADLINE),
+            Ok((done, Some(stale))),
+            "a cancel of the ended pull answers with its outcome and its id"
+        );
         let second = join_with(replaced.clone(), |pull: &PullContext| {
             while !pull.kill.is_cancelled() {
                 std::thread::sleep(Duration::from_millis(5));
@@ -688,7 +711,12 @@ mod tests {
         );
         assert_eq!(
             cancel(&replaced, Some(current), DEADLINE),
-            Ok(PullState::Cancelled)
+            Ok((PullState::Cancelled, Some(current)))
+        );
+        assert_eq!(
+            state_and_flight(&replaced),
+            (PullState::Cancelled, Some(current)),
+            "the replacement's outcome took the first one's id"
         );
         drop(second);
     }
@@ -732,7 +760,7 @@ mod tests {
         release_tx.send(()).unwrap();
         assert_eq!(
             answer.recv_timeout(DEADLINE).expect("the cancel returns"),
-            PullState::Cancelled,
+            (PullState::Cancelled, Some(first_id)),
             "Cancel answers for the pull it cancelled, not the retry"
         );
         assert!(matches!(state(&retried), PullState::Running(_)));
