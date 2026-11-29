@@ -2649,6 +2649,18 @@ impl HomeView {
             }
         }
 
+        if self.connections_view.is_some()
+            && key.code == KeyCode::Char('r')
+            && key.modifiers == KeyModifiers::NONE
+        {
+            if let Some(crate::tui::dialogs::DaemonAttention::VersionSkew(
+                crate::tui::dialogs::SkewRemedy::Restart(daemon),
+            )) = self.daemon_attention()
+            {
+                self.connections_view = None;
+                return Some(Action::RestartDaemon(daemon));
+            }
+        }
         if let Some(view) = &mut self.connections_view {
             match view.handle_key(key, self.strict_hotkeys, std::time::Instant::now()) {
                 DialogResult::Continue => {}
@@ -8791,6 +8803,7 @@ mod tests {
             fork_seed: None,
             structured: false,
             initial_prompt: None,
+            issue_text: None,
             suggestion: None,
         }
     }

@@ -32,7 +32,7 @@ export interface SettingsSearchHit {
   description: string;
   category: string;
   advanced: boolean;
-  /** Text the fuzzy filter matches against: label, description, section, field. */
+  /** Text the fuzzy filter matches against: label, the summary a row shows, section, field. */
   searchText: string;
 }
 
@@ -51,7 +51,7 @@ export function buildSettingsSearchIndex(schema: SettingsFieldDescriptor[]): Set
       description: d.description,
       category: d.category,
       advanced: d.advanced,
-      searchText: `${d.label} ${d.description} ${d.section} ${d.field}`,
+      searchText: `${d.label} ${d.summary ?? ""} ${d.section} ${d.field}`,
     });
   }
   return hits;

@@ -33,7 +33,7 @@ mod status;
 mod store_move;
 mod suggested;
 #[cfg(test)]
-mod tests;
+pub(in crate::tui) mod tests;
 pub(crate) mod update_bar;
 mod user_action;
 mod watchers;
@@ -263,6 +263,7 @@ impl PendingStructuredInput {
         (self.completed, self.draft)
     }
 
+    #[cfg(test)]
     pub(super) fn from_parts(completed: Vec<String>, draft: String) -> Self {
         Self { completed, draft }
     }

@@ -270,6 +270,9 @@ pub struct CreateSessionBody {
     /// Typed into the agent as its first turn, only once it is ready.
     #[serde(default)]
     pub initial_prompt: Option<String>,
+    /// Untrusted source text the user chose to append to `initial_prompt`; omitted is off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue_text: Option<String>,
     /// Suggestion this session starts from; omitted by "Start another".
     #[serde(default)]
     pub suggestion: Option<SuggestionOrigin>,
@@ -1371,6 +1374,10 @@ pub struct SessionResponse {
     pub sort_index: Option<u32>,
     #[serde(default)]
     pub tool: String,
+    /// Built-in agent the session's pane heuristics follow; empty when the
+    /// session has no alias of its own.
+    #[serde(default)]
+    pub detect_as: String,
     #[serde(default)]
     pub command: String,
     #[serde(default)]

@@ -55,11 +55,7 @@ import { clearDraft } from "./lib/acpDrafts";
 import { useOrphanSweep } from "./hooks/useOrphanSweep";
 import { AcpPrefsProvider } from "./lib/acpPrefs";
 import { SessionActionProvider } from "./components/sidebar/SessionActionProvider";
-import {
-  recreateContainerBlock,
-  recreateContainerTitle,
-  sessionActionEligible,
-} from "./components/sidebar/sessionActionTargets";
+import { recreateContainer, sessionActionEligible } from "./components/sidebar/sessionActionTargets";
 import { safeGetItem, safeRemoveItem } from "./lib/safeStorage";
 import { isAutomatedSession } from "./lib/onboarding";
 import { useWorkspaces } from "./hooks/useWorkspaces";
@@ -2421,6 +2417,7 @@ function AppContent({
           session={(shell && sessionById.get(shell.sessionId)) ?? null}
           terminalIndex={shell?.index ?? 0}
           mode={shell ? shellModeFor(shell.sessionId, shell.index) : "host"}
+          onRestoreTrashed={(id) => handleRestoreSession(trashedWorkspaceRestoreIds(workspaces, id))}
         />
       );
     };
@@ -2500,8 +2497,7 @@ function AppContent({
                           onOpenAgentsPane={openAgentsPane}
                           serverReadOnly={caps.readOnly}
                           isSandboxed={session.is_sandboxed}
-                          recreateContainerTitle={recreateContainerTitle(session)}
-                          recreateContainerBlock={recreateContainerBlock(session, !!session.archived_at)}
+                          recreateContainer={recreateContainer(session)}
                           onSwitchToTerminal={
                             canSwitchToTerminal ? () => handleSwitchView(session.id, false) : undefined
                           }
@@ -2520,6 +2516,7 @@ function AppContent({
                       sessions={sessions.filter((session) => session.view !== "structured")}
                       persistent={webSettings.persistentTerminals}
                       maxPersistentTerminals={webSettings.maxPersistentTerminals}
+                      onRestoreTrashed={(id) => handleRestoreSession(trashedWorkspaceRestoreIds(workspaces, id))}
                     />
                   )}
                 </div>
@@ -2792,6 +2789,7 @@ function AppContent({
       return (
         <MobileMainPane
           onStartSession={(id) => void handleStartSession(id)}
+          onRestoreTrashed={(id) => handleRestoreSession(trashedWorkspaceRestoreIds(workspaces, id))}
           readOnly={caps.readOnly}
           view={rightPanelView}
           pluginPanes={pluginPanes}

@@ -65,6 +65,33 @@ describe("PairedShellPane", () => {
     expect(screen.getByText(/Select a session/i)).toBeDefined();
   });
 
+  it("sends no ensure for a trashed session and says to restore it", () => {
+    const onRestoreTrashed = vi.fn();
+    render(
+      <PairedShellPane
+        readOnly={false}
+        session={{ ...makeSession(), trashed_at: "2026-01-01T00:00:00Z" }}
+        onRestoreTrashed={onRestoreTrashed}
+      />,
+    );
+    expect(screen.getByTestId("acp-trashed-banner-sess-rp-1")).toBeDefined();
+    fireEvent.click(screen.getByRole("button", { name: "Restore" }));
+    expect(onRestoreTrashed).toHaveBeenCalledWith("sess-rp-1");
+    expect(ensureTerminal).not.toHaveBeenCalled();
+  });
+
+  it("hides Restore on a trashed session when the daemon is read-only", () => {
+    render(
+      <PairedShellPane
+        readOnly={true}
+        session={{ ...makeSession(), trashed_at: "2026-01-01T00:00:00Z" }}
+        onRestoreTrashed={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId("acp-trashed-banner-sess-rp-1")).toBeDefined();
+    expect(screen.queryByRole("button", { name: "Restore" })).toBeNull();
+  });
+
   it.each([
     [true, true],
     // A Session without a container never opens one, whatever its owner asked for.
