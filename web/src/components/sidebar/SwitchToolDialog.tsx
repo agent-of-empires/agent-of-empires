@@ -78,8 +78,9 @@ export function SwitchToolDialog({
       }
     >
       <p className="text-[13px] text-text-subtle">
-        <span className="font-mono text-text-primary">{sessionTitle}</span> restarts on the tool you pick and starts a
-        fresh conversation. The previous agent&apos;s conversation is kept, so you can switch back to resume it.
+        <span className="font-mono text-text-primary">{sessionTitle}</span> restarts on the tool you pick. It starts a
+        fresh conversation, or resumes that agent&apos;s earlier one if it has one. The current agent&apos;s
+        conversation is kept, so you can switch back to it.
       </p>
       {isSandboxed && (
         <p data-testid="switch-tool-container-warning" className="mt-2 text-[13px] text-text-subtle">

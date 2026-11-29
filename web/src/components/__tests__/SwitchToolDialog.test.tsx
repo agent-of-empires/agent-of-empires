@@ -48,7 +48,7 @@ describe("SwitchToolDialog", () => {
         sessionTitle="work"
         currentTool="claude"
         isSandboxed={false}
-
+        profile="work-profile"
         onClose={onClose}
       />,
     );
@@ -57,7 +57,7 @@ describe("SwitchToolDialog", () => {
     expect(screen.queryByTestId("switch-tool-option-gemini")).toBeNull();
     expect((screen.getByTestId("switch-tool-option-claude") as HTMLInputElement).disabled).toBe(true);
     expect((screen.getByTestId("switch-tool-confirm") as HTMLButtonElement).disabled).toBe(true);
-    expect(screen.getByRole("dialog").textContent).toContain("fresh conversation");
+    expect(screen.getByRole("dialog").textContent).toContain("resumes that agent's earlier one");
 
     fireEvent.click(screen.getByTestId("switch-tool-option-codex"));
     fireEvent.click(screen.getByTestId("switch-tool-confirm"));
@@ -78,7 +78,7 @@ describe("SwitchToolDialog", () => {
         sessionTitle="work"
         currentTool="claude"
         isSandboxed={false}
-
+        profile="work-profile"
         onClose={onClose}
       />,
     );
