@@ -1109,12 +1109,10 @@ impl<S: BroadcastSink> Supervisor<S> {
     /// entry is dropped. The id stays parked while the append fails or runs,
     /// so a forget meanwhile removes it for good.
     fn settle_orphan_stop(&self, session_id: &str) {
-        if lock_recover(&self.lifecycle)
+        let replaced = lock_recover(&self.lifecycle)
             .current_lease(session_id)
-            .is_some()
-        {
-            lock_recover(&self.orphan_stops).remove(session_id);
-        } else if self.publish_user_stopped(session_id) {
+            .is_some();
+        if replaced || self.publish_user_stopped(session_id) {
             lock_recover(&self.orphan_stops).remove(session_id);
         }
     }
