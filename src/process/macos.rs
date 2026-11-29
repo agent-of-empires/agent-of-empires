@@ -2428,6 +2428,10 @@ pub(super) fn process_group_id(pid: u32) -> anyhow::Result<Option<u32>> {
     }
 }
 
+pub(super) fn process_parent(pid: u32) -> anyhow::Result<Option<u32>> {
+    Ok(process_membership(pid)?.map(|info| info.pbi_ppid))
+}
+
 fn process_membership(pid: u32) -> anyhow::Result<Option<libc::proc_bsdinfo>> {
     let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
     let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;

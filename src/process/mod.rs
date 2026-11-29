@@ -1586,6 +1586,10 @@ pub(crate) struct RunnerProcessGuard {
     group_anchor: Option<platform::ProcessHandle>,
 }
 
+/// Pidfds kept for escaped descendants, so capture leaves descriptors for TERM and KILL.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const MAX_DESCENDANT_HANDLES: usize = 256;
+
 impl RunnerProcessGuard {
     pub(crate) fn capture(
         pid: u32,
@@ -1792,32 +1796,49 @@ impl RunnerProcessGuard {
     /// before any signal: once the group dies, a `setsid` child is reparented and no walk finds
     /// it. Best effort: a process forked after this snapshot is missed.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn capture_descendants(&self) -> anyhow::Result<Vec<platform::ProcessHandle>> {
+    fn capture_descendants(&self) -> anyhow::Result<(Vec<platform::ProcessHandle>, bool)> {
         let attested = !self.obsolete
             && self.fingerprint.is_some()
             && runner_birth_identity(self.pid)?
                 .is_some_and(|birth| Some(process_birth_fingerprint(&birth)) == self.fingerprint);
         if !attested {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         }
         let mut handles = Vec::new();
+        let mut owned = std::collections::HashSet::from([self.pid]);
+        let mut unproven = false;
+        // The walk is in parent-first order, so a parent is accepted before its children.
         for pid in platform::collect_pid_tree(self.pid) {
             if pid == self.pid {
                 continue;
             }
-            if let Some(handle) = platform::ProcessHandle::capture_descendant(pid)
-                .ok()
-                .flatten()
-            {
+            if handles.len() == MAX_DESCENDANT_HANDLES {
+                unproven = true;
+                break;
+            }
+            let handle = match platform::ProcessHandle::capture_descendant(pid) {
+                Ok(Some(handle)) => handle,
+                Ok(None) => continue,
+                Err(_) => {
+                    unproven = true;
+                    continue;
+                }
+            };
+            // The parent is read after the handle pins the incarnation, and only trusted if that
+            // incarnation is still alive: a PID reused since the walk has an unrelated parent.
+            let parent = platform::process_parent(pid).ok().flatten();
+            let still_alive = handle.physically_exited().is_ok_and(|exited| !exited);
+            if still_alive && parent.is_some_and(|parent| owned.contains(&parent)) {
+                owned.insert(pid);
                 handles.push(handle);
             }
         }
-        Ok(handles)
+        Ok((handles, unproven))
     }
 
     pub(crate) fn settle(&self, grace: Duration) -> anyhow::Result<()> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let descendants = self.capture_descendants()?;
+        let (descendants, descendants_unproven) = self.capture_descendants()?;
         // Descendants are best effort: an error on one never skips the group's KILL escalation.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let signal_descendants = |signal: i32| {
@@ -1830,7 +1851,7 @@ impl RunnerProcessGuard {
         let descendants_executing = || {
             descendants
                 .iter()
-                .any(|handle| !handle.physically_exited().unwrap_or(true))
+                .any(|handle| !handle.physically_exited().unwrap_or(false))
         };
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let (signal_descendants, descendants_executing) = (|_: i32| (), || false);
@@ -1852,6 +1873,11 @@ impl RunnerProcessGuard {
             );
             std::thread::sleep(Duration::from_millis(25));
         }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        anyhow::ensure!(
+            !descendants_unproven,
+            "descendant termination unproven; some descendants could not be captured"
+        );
         Ok(())
     }
 }
@@ -2792,6 +2818,23 @@ mod tests {
             !escapee_survives_settle(handler, "sleep 600", Duration::from_secs(1)),
             "a descendant that execed on TERM survived"
         );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn process_parent_reports_the_parent_and_none_once_gone() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("600")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        assert_eq!(
+            platform::process_parent(pid).unwrap(),
+            Some(std::process::id())
+        );
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(platform::process_parent(pid).unwrap(), None);
     }
 
     #[test]
