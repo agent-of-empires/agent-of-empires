@@ -877,9 +877,12 @@ impl<S: BroadcastSink> Supervisor<S> {
             if persisted {
                 StopTerminal::Published
             } else {
+                // A retired lease has nothing left to retry its debt.
+                let retired =
+                    lock_recover(&self.lifecycle).phase(session_id) == WorkerPhase::Absent;
                 match &lease {
-                    Some(lease) => lease.reopen_published_claim(),
-                    None => {
+                    Some(lease) if !retired => lease.reopen_published_claim(),
+                    _ => {
                         lock_recover(&self.orphan_stops)
                             .entry(session_id.to_string())
                             .or_insert(false);
@@ -1803,6 +1806,8 @@ mod tests {
     struct StoppedHook {
         inner: Arc<super::super::ChannelSink>,
         hook: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        /// The write the hook ran for is reported as failed.
+        fail_hooked_write: bool,
     }
 
     impl BroadcastSink for StoppedHook {
@@ -1828,13 +1833,14 @@ mod tests {
             } else {
                 None
             };
+            let fail = hook.is_some() && self.fail_hooked_write;
             let inner = Arc::clone(&self.inner);
             let (id, event) = (id.to_string(), event.clone());
             std::thread::spawn(move || {
                 if let Some(hook) = hook {
                     hook();
                 }
-                let _ = done.send(inner.publish_persisted(&id, seq, &event));
+                let _ = done.send(!fail && inner.publish_persisted(&id, seq, &event));
             });
             Persisted::pending(wait)
         }
@@ -1855,6 +1861,7 @@ mod tests {
                 entered_tx.send(()).unwrap();
                 release_rx.recv().unwrap();
             }))),
+            fail_hooked_write: false,
         });
         let sup = Arc::new(Supervisor::new(sink));
         let id = "claimed-stopped";
@@ -1889,6 +1896,50 @@ mod tests {
         assert_eq!(stopped, ["user_stopped"]);
     }
 
+    /// A failed inline write after a concurrent stop retired the lease is
+    /// retried from the orphan set.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn a_failed_inline_write_after_retirement_is_retried_from_the_orphans() {
+        let _home = isolate_home();
+        let (inner, store, _rx, _store_tmp) = channel_sink();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let sink = Arc::new(StoppedHook {
+            inner,
+            hook: std::sync::Mutex::new(Some(Box::new(move || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            }))),
+            fail_hooked_write: true,
+        });
+        let sup = Arc::new(Supervisor::new(sink));
+        let id = "failed-after-retirement";
+        let (client, _client_tx) =
+            crate::acp::acp_client::AcpClient::fake_for_test(AcpSessionId(id.into()));
+        let lease = sup
+            .test_install_handle(id, client, WorkerKind::Attached, None)
+            .await;
+        lease.set_carried_prompts(crate::acp::acp_client::CarriedPrompts::for_test(&["a"]));
+        let first = {
+            let sup = Arc::clone(&sup);
+            tokio::spawn(async move { sup.shutdown(id).await })
+        };
+        tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+            .await
+            .unwrap();
+        sup.shutdown(id).await.unwrap();
+        release_tx.send(()).unwrap();
+        let _ = first.await.unwrap();
+        sup.retry_pending_teardowns().await;
+        let stopped = store
+            .replay_from(id, 0)
+            .into_iter()
+            .filter(|(_, event)| matches!(event, Event::Stopped { .. }))
+            .count();
+        assert_eq!(stopped, 1);
+    }
+
     /// A stop racing the abandon, mid-write, finds nothing left to own.
     #[tokio::test]
     #[serial_test::serial]
@@ -1912,6 +1963,7 @@ mod tests {
                         .ok(),
                 );
             }))),
+            fail_hooked_write: false,
         });
         let sup = Supervisor::new(sink);
         sup.abandon_carried_prompts("racing-stop", &carried);
