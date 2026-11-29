@@ -1091,18 +1091,33 @@ async fn daemon_row(
     pick: impl FnOnce(&[SessionResponse]) -> Result<SessionResponse>,
 ) -> Result<(DaemonClient, RuntimeInfo, SessionResponse)> {
     let client = crate::acp::client::HttpClient::new(crate::acp::client::require_daemon().await?)?;
-    let mut sessions = client.list_sessions(None).await?.sessions;
-    if let Some(profile) = profile {
-        let profile = super::send::resolve_profile(&client, profile).await?;
-        sessions.retain(|row| row.profile == profile);
-    }
-    let row = pick(&sessions)?;
-    let daemon = client.daemon_client().await?;
+    row_from_snapshot(client.daemon_client().await?, profile, pick).await
+}
+
+/// Reads the row from a snapshot bound to the checked epoch, so a replaced Daemon fails the read.
+async fn row_from_snapshot(
+    daemon: DaemonClient,
+    profile: Option<&str>,
+    pick: impl FnOnce(&[SessionResponse]) -> Result<SessionResponse>,
+) -> Result<(DaemonClient, RuntimeInfo, SessionResponse)> {
     let info = daemon.runtime_info().await?;
     anyhow::ensure!(
         info.protocol_version == RUNTIME_PROTOCOL_VERSION && info.health == RuntimeHealth::Healthy,
         "Daemon runtime is not ready"
     );
+    let contents = daemon.runtime_snapshot(&info.epoch).await?.contents;
+    let mut sessions = contents.sessions;
+    if let Some(profile) = profile {
+        let profile = if profile.is_empty() {
+            contents.default_profile.as_str()
+        } else if contents.profiles.iter().any(|p| p.name == profile) {
+            profile
+        } else {
+            bail!("Profile '{profile}' does not exist");
+        };
+        sessions.retain(|row| row.profile == profile);
+    }
+    let row = pick(&sessions)?;
     Ok((daemon, info, row))
 }
 
@@ -3773,11 +3788,16 @@ mod account_swap_tests {
 
 #[cfg(test)]
 mod daemon_route_tests {
-    use super::{pick_trashed, restore_refusal};
+    use super::{pick_trashed, restore_refusal, row_from_snapshot};
+    use crate::daemon::RUNTIME_PROTOCOL_VERSION;
     use crate::daemon::{ApiErrorCode, SessionResponse};
     use crate::server::api::{api_error_with_code_header, start_blocked_response};
     use crate::session::StartBlocked;
-    use axum::{extract::Path, routing::post, Router};
+    use axum::{
+        extract::Path,
+        routing::{get, post},
+        Json, Router,
+    };
 
     #[test]
     fn restore_resolves_only_trashed_rows() {
@@ -3829,6 +3849,51 @@ mod daemon_route_tests {
         }
         let error = client.restore_session("busy", "epoch").await.unwrap_err();
         assert!(restore_refusal(error).to_string().contains("busy"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn row_read_fails_when_the_daemon_is_replaced_between_reads() {
+        let app = Router::new()
+            .route(
+                "/api/runtime",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "protocol_version": RUNTIME_PROTOCOL_VERSION,
+                        "epoch": "old",
+                        "namespace": "n",
+                        "tmux_socket": null,
+                        "local_owner": true,
+                        "profiles": ["default"],
+                        "read_only": false,
+                        "cityhall_mode": false,
+                        "health": {"state": "healthy"},
+                        "interaction_capabilities": {"mutations": true, "native_interaction": true},
+                    }))
+                }),
+            )
+            .route(
+                "/api/runtime/snapshot",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "cursor": {"epoch": "new", "revision": 1},
+                        "health": {"state": "healthy"},
+                        "capabilities": {"mutations": true, "native_interaction": true},
+                        "default_profile": "default",
+                        "sessions": [{"id": "s1", "title": "t", "project_path": "/p"}],
+                        "profiles": [],
+                        "workspace_ordering": [],
+                        "global_projects": [],
+                    }))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = crate::daemon::DaemonClient::new(&format!("http://{address}"), None).unwrap();
+
+        let result = row_from_snapshot(client, None, |rows| Ok(rows[0].clone())).await;
+        assert!(result.is_err());
         server.abort();
     }
 }
