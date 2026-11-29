@@ -2392,7 +2392,9 @@ pub(super) fn host_only_sandbox_refusal(
     body: &crate::daemon::RestartSessionBody,
 ) -> Option<String> {
     let tool = body.tool.as_deref().filter(|tool| *tool != row.tool)?;
-    if !row.is_sandboxed() || !tool_is_host_only(tool, &row.effective_profile()) {
+    if !row.is_sandboxed()
+        || !tool_is_host_only(tool, body.profile.as_deref().unwrap_or(&row.source_profile))
+    {
         return None;
     }
     Some(format!(
@@ -3331,6 +3333,23 @@ async fn prepare_agent_session_inner(
         .as_deref()
         .filter(|_| matches!(restart_origin, RestartOrigin::Explicit))
     {
+        let row = state
+            .instances
+            .read()
+            .await
+            .iter()
+            .find(|row| row.id == id)
+            .cloned();
+        // Before the sandbox login admission, which can run the `before_start` hook.
+        if let Some(message) = row
+            .as_ref()
+            .and_then(|row| host_only_sandbox_refusal(row, body))
+        {
+            return crate::server::api::api_error_with_code_header(
+                crate::daemon::ApiErrorCode::HostOnlyAgentInSandbox,
+                message,
+            );
+        }
         if let Some(response) = admit_restart_sandbox_login(&state, &id, body).await {
             return response;
         }
@@ -3438,15 +3457,6 @@ async fn prepare_agent_session_inner(
                 format!("Profile '{target}' does not exist"),
             );
         }
-    }
-    if let Some(message) = restart
-        .as_ref()
-        .and_then(|body| host_only_sandbox_refusal(&instance, body))
-    {
-        return crate::server::api::api_error_with_code_header(
-            crate::daemon::ApiErrorCode::HostOnlyAgentInSandbox,
-            message,
-        );
     }
     // A refused swap must not first consume a stop's resume authority below; the durable row is
     // checked again under the locks before the worker stops.

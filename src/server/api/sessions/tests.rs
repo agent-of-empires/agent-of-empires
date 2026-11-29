@@ -18004,6 +18004,11 @@ async fn snooze_refuses_while_a_lifecycle_reservation_is_held() -> anyhow::Resul
 async fn a_sandboxed_restart_onto_a_host_only_agent_is_refused_before_anything_changes() {
     let _app = crate::session::test_support::isolate_app_dir();
     let project = tempfile::tempdir().unwrap();
+    let marker = project.path().join("hook-ran");
+    crate::session::config::update_config(|c| {
+        c.host_hooks.before_start = vec![format!("touch '{}'", marker.display())];
+    })
+    .unwrap();
     let mut row = Instance::new("host-only-swap", project.path().to_str().unwrap());
     row.source_profile = "default".into();
     row.tool = "claude".into();
@@ -18042,6 +18047,10 @@ async fn a_sandboxed_restart_onto_a_host_only_agent_is_refused_before_anything_c
     let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(body["error"], "host_only_agent_in_sandbox");
     assert!(body["message"].as_str().unwrap().contains("settl"));
+    assert!(
+        !marker.exists(),
+        "the before_start hook ran before the refusal"
+    );
     assert_eq!(state.instances.read().await[0].tool, "claude");
     let stored = crate::session::Storage::open_unwatched("default")
         .unwrap()
