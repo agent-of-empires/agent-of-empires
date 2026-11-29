@@ -706,6 +706,8 @@ impl App {
         crate::telemetry::spawn_process_start(crate::telemetry::Surface::Tui);
         crate::tui::telemetry::report_seen();
         let mut last_telemetry_seen = std::time::Instant::now();
+        // Previous iteration's deadline; a `continue` path can skip its repaint.
+        let mut unpainted_deadline: Option<std::time::Instant> = None;
 
         loop {
             // Paint the redraw now: clearing alone leaves a blank screen until the
@@ -729,6 +731,14 @@ impl App {
                 .structured_preview
                 .as_ref()
                 .and_then(|v| v.next_deadline());
+
+            if unpainted_deadline.is_some_and(|d| d <= std::time::Instant::now()) {
+                if let Some(view) = self.home.structured_preview.as_mut() {
+                    view.tick();
+                }
+                self.draw(terminal)?;
+            }
+            unpainted_deadline = embedded_deadline;
 
             tokio::select! {
                 event = self.event_stream.as_mut().expect("event_stream missing").next() => {
