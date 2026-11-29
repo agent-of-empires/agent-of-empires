@@ -72,6 +72,9 @@ tracks [Crossterm #1179 at `e409fa05`](https://github.com/crossterm-rs/crossterm
 for its Unix Mio reader and wake socket. The 0.29 import layout and test probes
 are local adaptations. The prototype also includes filtered-event preservation
 and `EventStream` delivery changes that are not part of upstream #1179.
+The cursor and keyboard query changes backport poll-error propagation from
+[Crossterm #1067](https://github.com/crossterm-rs/crossterm/pull/1067) and
+[Crossterm #1176](https://github.com/crossterm-rs/crossterm/pull/1176), respectively.
 Before landing, choose official dependencies that satisfy the required behavior,
 redesign the affected changes without the patches, or approve separate temporary
 exceptions. Each exception must name a willing owner, scope, expiry date or release,
@@ -123,9 +126,8 @@ The unchanged Unicode-width suite and `emoji-test.txt` remain under
 
 ### Terminal consumer changes
 
-Crossterm's runtime delta covers the Unix Mio consumer, filtered-event
-conservation, EventStream error/waker delivery, and removal of unnecessary
-closure parentheses in `src/terminal/sys/unix.rs` (warning-only). Parser behavior,
+Crossterm's runtime delta covers Unix Mio input, filtered-event conservation,
+EventStream error/waker delivery, and the query backports above. Parser behavior,
 optional backends, and published feature choices remain intact. Saved controls
 retain their order. Each TTY readiness permits one read; incomplete input retains
 its parser bytes while polling the remaining deadline. EOF and hard read errors

@@ -240,29 +240,22 @@ fn query_keyboard_enhancement_flags_raw() -> io::Result<Option<KeyboardEnhanceme
         stdout.flush()?;
     }
 
-    loop {
-        match poll_internal(
-            Some(Duration::from_millis(2000)),
-            &KeyboardEnhancementFlagsFilter,
-        ) {
-            Ok(true) => {
-                match read_internal(&KeyboardEnhancementFlagsFilter) {
-                    Ok(InternalEvent::KeyboardEnhancementFlags(current_flags)) => {
-                        // Flush the PrimaryDeviceAttributes out of the event queue.
-                        read_internal(&PrimaryDeviceAttributesFilter).ok();
-                        return Ok(Some(current_flags));
-                    }
-                    _ => return Ok(None),
-                }
+    match poll_internal(
+        Some(Duration::from_millis(2000)),
+        &KeyboardEnhancementFlagsFilter,
+    )? {
+        true => match read_internal(&KeyboardEnhancementFlagsFilter) {
+            Ok(InternalEvent::KeyboardEnhancementFlags(current_flags)) => {
+                // Flush the PrimaryDeviceAttributes out of the event queue.
+                read_internal(&PrimaryDeviceAttributesFilter).ok();
+                Ok(Some(current_flags))
             }
-            Ok(false) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    "The keyboard enhancement status could not be read within a normal duration",
-                ));
-            }
-            Err(_) => {}
-        }
+            _ => Ok(None),
+        },
+        false => Err(io::Error::new(
+            io::ErrorKind::Other,
+            "The keyboard enhancement status could not be read within a normal duration",
+        )),
     }
 }
 
@@ -322,5 +315,53 @@ fn wrap_with_result(result: i32) -> io::Result<()> {
         Err(io::Error::last_os_error())
     } else {
         Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "events"))]
+mod tests {
+    use super::*;
+    use std::{os::unix::process::CommandExt, process::Stdio, time::Duration};
+
+    #[test]
+    fn terminal_query_poll_error_returns_without_a_terminal() {
+        let mut child = process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args(["--exact", "--ignored", "--nocapture"])
+            .arg("terminal::sys::unix::tests::check_query_without_terminal")
+            .stdin(Stdio::null());
+        unsafe {
+            child.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let output = child.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            stdout.contains("keyboard enhancement query checked"),
+            "{stdout}"
+        );
+    }
+
+    #[test]
+    #[ignore = "runs only in the detached child"]
+    fn check_query_without_terminal() {
+        assert!(tty_fd().is_err());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(query_keyboard_enhancement_flags_raw()).unwrap());
+        let error = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("keyboard enhancement query did not return")
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Failed to initialize input reader");
+        println!("keyboard enhancement query checked");
     }
 }
