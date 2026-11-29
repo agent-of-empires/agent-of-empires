@@ -274,6 +274,26 @@ fn update_explicit_nightly_version_with_wrong_prefix_is_rejected() {
     assert!(stderr.contains("no release found"), "stderr was: {stderr}");
 }
 
+/// An exact nightly tag whose release title names another nightly is rejected, so the
+/// download cannot target a different date than the one asked for.
+#[test]
+#[serial_test::parallel]
+fn update_explicit_nightly_tag_with_mismatched_title_is_rejected() {
+    let release = serde_json::json!({
+        "tag_name": "nightly-29990103",
+        "name": "Agent of Empires v999.0.0-nightly.29990104",
+        "body": "",
+        "published_at": "2026-04-29T00:00:00Z",
+        "prerelease": true,
+    });
+    let fixture = spawn_fixture_with(release.clone(), serde_json::json!([release]));
+    let output = run_update(&fixture, &["--check", "--version", "nightly-29990103"]);
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("no release found"), "stderr was: {stderr}");
+}
+
 /// An explicit target on an install that is not an install-script tarball is refused before
 /// any release lookup, so the refusal holds offline.
 #[test]

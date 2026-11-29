@@ -274,11 +274,17 @@ pub async fn resolve_target(target: &Target) -> Result<String> {
                 .release_by_tag(GITHUB_OWNER, GITHUB_REPO, &release_tag_for(tag))
                 .await
                 .with_context(|| format!("no release found for {tag}"))?;
+            let tag_name = release.tag_name.clone();
             let info = (!release.draft).then(|| release_info_from(release));
-            // A nightly tag carries only its date, so a typed full version must match the release.
+            // The installer rebuilds the download tag from the version, so the release must
+            // be the one asked for and its version must map back to its own tag.
             if let Some(info) = &info {
                 let typed = tag.trim_start_matches('v');
-                if typed.contains("-nightly.") && info.version != typed {
+                let wrong_prefix = typed.contains("-nightly.") && info.version != typed;
+                if wrong_prefix
+                    || tag_name != release_tag_for(tag)
+                    || release_tag(&info.version) != tag_name
+                {
                     anyhow::bail!("no release found for {tag}");
                 }
             }
