@@ -183,10 +183,11 @@ pub(super) fn session_response_from_instance_with_plan(
         // The create-time guard calls the same classifiers, so the web
         // "Fork" affordance and server-side acceptance cannot drift. Custom
         // agents are overlaid in list_sessions, like `acp_capable`.
-        acp_can_fork: crate::session::fork::structured_fork_capable(
-            &inst.tool,
-            inst.agent_name.as_deref(),
-        ),
+        acp_can_fork: inst.is_structured()
+            && crate::session::fork::structured_fork_capable(
+                &inst.tool,
+                inst.agent_name.as_deref(),
+            ),
         structured_view_off: false,
         // Same agent resolution as `acp_agent` above; computed once here so
         // the web dashboard and native TUI stop mirroring the gate.

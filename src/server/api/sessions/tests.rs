@@ -5408,6 +5408,7 @@ async fn create_holds_a_structured_fork_to_the_parents_agent_and_profile() {
         .await
         .unwrap_err();
     assert_eq!(refusal.status(), StatusCode::CONFLICT);
+    assert_refusal_body(refusal, "fork_unsupported").await;
     let seed = create::resolve_canonical_fork_seed(&state, &body("work"), &parent_id)
         .await
         .unwrap();
@@ -5446,12 +5447,16 @@ async fn list_sessions_judges_custom_agent_capability_by_the_agent_name() {
         inst.tool = "plain-tool".to_string();
         inst.agent_name = agent_name.map(str::to_string);
         inst.source_profile = "default".to_string();
+        inst.view = crate::session::View::Structured;
         inst
     };
+    let mut terminal_wrapper = mk("claude-wrapper-terminal", Some("claude-acct"));
+    terminal_wrapper.view = crate::session::View::Terminal;
     let state = crate::server::test_support::build_test_app_state(vec![
         mk("named-agent", Some("acp-helper")),
         mk("tool-only", None),
         mk("claude-wrapper", Some("claude-acct")),
+        terminal_wrapper,
     ]);
 
     let response = list_sessions(
@@ -5476,6 +5481,7 @@ async fn list_sessions_judges_custom_agent_capability_by_the_agent_name() {
             ("named-agent", true, false),
             ("tool-only", false, false),
             ("claude-wrapper", true, true),
+            ("claude-wrapper-terminal", true, false),
         ]
     );
 }
@@ -5857,6 +5863,9 @@ fn fork_seed_and_structured_fork_guard_agree_per_agent() {
         ] {
             let mut inst = make_test_instance();
             inst.tool = tool.to_string();
+            // A terminal row never carries the flag, whatever the agent.
+            assert!(!session_response_from_instance(&inst).acp_can_fork);
+            inst.view = crate::session::View::Structured;
             assert_eq!(
                 session_response_from_instance(&inst).acp_can_fork,
                 crate::session::fork::structured_fork_capable(tool, None),
@@ -14747,6 +14756,15 @@ async fn creation_boundary_cli_fork_reads_the_pinned_binding_across_agent_accoun
         .await
         .unwrap_err();
     assert_eq!(refusal.status(), StatusCode::BAD_REQUEST);
+    // The message is the denial's own reason, not a fixed sentence.
+    let message = assert_refusal_body(refusal, "fork_unsupported").await;
+    assert!(message.starts_with("Nothing to fork:"), "{message}");
+
+    let refusal = create::resolve_canonical_fork_seed(&state, &body, "missing-source")
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.status(), StatusCode::NOT_FOUND);
+    assert_refusal_body(refusal, "not_found").await;
 
     let profile = "fork-after-profile-create";
     let created = crate::server::api::system::create_profile(
@@ -14799,6 +14817,18 @@ async fn creation_boundary_cli_fork_reads_the_pinned_binding_across_agent_accoun
         .await
         .unwrap_err();
     assert_eq!(refusal.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_refusal_body(refusal, "fork_source_unavailable").await;
+}
+
+async fn assert_refusal_body(response: axum::response::Response, code: &str) -> String {
+    let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["error"], code, "{body}");
+    let message = body["message"].as_str().unwrap_or_default();
+    assert!(!message.is_empty(), "{body}");
+    message.to_string()
 }
 
 #[tokio::test]
