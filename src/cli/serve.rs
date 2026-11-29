@@ -834,12 +834,12 @@ impl ServeLaunch {
         args.core_only = requested.core_only;
         args.port = requested.port.or(args.port);
         args.host = requested.host;
-        args.remote = requested.remote;
+        args.remote = requested.remote && !self.tailnet;
         if !args.remote {
             args.tunnel_name = None;
             args.tunnel_url = None;
         }
-        args.tailnet = requested.tailnet;
+        args.tailnet = self.tailnet && requested.remote;
         args.no_tailscale = requested.no_tailscale;
         args.funnel_port = requested.funnel_port.or(args.funnel_port);
         args.passphrase = requested.passphrase;
@@ -4258,6 +4258,22 @@ mod tests {
         assert!(tunnel.remote && tunnel.host == "127.0.0.1");
         let portless = recorded.overlay_tui_args(tui_args(&["aoe", "serve", "--daemon"]));
         assert_eq!(portless.port, Some(recorded.port));
+
+        let mut tailnet = sample_launch();
+        tailnet.tailnet = true;
+        tailnet.remote = false;
+        let request = |argv: &[&str]| tailnet.overlay_tui_args(tui_args(argv));
+        let kept = request(&[
+            "aoe",
+            "serve",
+            "--daemon",
+            "--remote",
+            "--host",
+            "127.0.0.1",
+        ]);
+        assert!(kept.tailnet && !kept.remote);
+        let local = request(&["aoe", "serve", "--daemon", "--host", "0.0.0.0"]);
+        assert!(!local.tailnet && !local.remote);
         // clap requires `--remote` for the tunnel flags, so a Local restart must not replay them.
         assert_eq!((&local.tunnel_name, &local.tunnel_url), (&None, &None));
         assert_eq!(tunnel.tunnel_name, recorded.tunnel_name);
