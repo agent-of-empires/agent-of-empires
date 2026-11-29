@@ -642,19 +642,30 @@ async fn prompt_with_stop_landing_during_launch(
     tokio::time::timeout(Duration::from_secs(10), entered.notified())
         .await
         .expect("the admitted start never reached the launcher");
-    let stop = tokio::time::timeout(
-        Duration::from_secs(10),
-        state
-            .acp_supervisor
-            .begin_stop_request(id, "user_stopped", None, false),
-    )
+    // The launch is released as soon as the stop has begun, without waiting for it to
+    // finish: the prompt must already see the stop.
+    let stop = tokio::spawn({
+        let (state, id) = (Arc::clone(&state), id.to_string());
+        async move {
+            state
+                .acp_supervisor
+                .begin_stop_request(&id, "user_stopped", None, false)
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while state.acp_supervisor.launch_cancelling_stops(id) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
     .await
-    .expect("the stop request never got the supervisor");
+    .expect("the stop request never began");
     release.notify_one();
     let response = tokio::time::timeout(Duration::from_secs(10), prompt)
         .await
         .expect("the prompt never answered")
         .unwrap();
+    let stop = stop.await.unwrap();
     drop(stop);
     (state, response)
 }

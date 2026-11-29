@@ -78,8 +78,8 @@ struct SpawnRequestState {
     /// Admission fences distinguish a temporary purge from an explicit stop.
     stop_fences: HashMap<String, SpawnFence>,
     switches: HashMap<String, usize>,
-    /// Stops that cancelled a pending or admitted launch, per session. Unlike the disk
-    /// intent it is set before the stop waits on anything else.
+    /// Stops that may cancel a launch, per session. Unlike the disk intent it is set
+    /// before the stop cancels or waits on anything.
     launch_cancelling_stops: HashMap<String, u64>,
 }
 
@@ -865,7 +865,14 @@ impl<S: BroadcastSink> Supervisor<S> {
     ) -> StopRequestGuard {
         let mut stop_request = self.acquire_spawn_fence(session_id, true);
         stop_request.cancelled_pending = {
-            let requests = lock_recover(&self.spawn_requests);
+            let mut requests = lock_recover(&self.spawn_requests);
+            if cancel_pending {
+                // Recorded before any launch is cancelled or woken.
+                *requests
+                    .launch_cancelling_stops
+                    .entry(session_id.to_string())
+                    .or_default() += 1;
+            }
             let mut cancelled = 0;
             if let Some(pending) = requests.pending.get(session_id).filter(|_| cancel_pending) {
                 for cancellation in pending.values() {
@@ -896,18 +903,12 @@ impl<S: BroadcastSink> Supervisor<S> {
         if cancelled_launch {
             self.worker_notify.notify_waiters();
         }
-        if cancelled_launch || stop_request.cancelled_pending > 0 {
-            *lock_recover(&self.spawn_requests)
-                .launch_cancelling_stops
-                .entry(session_id.to_string())
-                .or_default() += 1;
-        }
         stop_request.cancelled_launch = cancelled_launch;
         stop_request
     }
 
-    /// How many stops have cancelled a launch of this session; a later read that differs
-    /// means a stop cancelled one in between.
+    /// How many launch-cancelling stops this session has seen; a later read that differs
+    /// means one began in between.
     pub(crate) fn launch_cancelling_stops(&self, session_id: &str) -> u64 {
         lock_recover(&self.spawn_requests)
             .launch_cancelling_stops
