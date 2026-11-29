@@ -768,6 +768,11 @@ persisting the error fails: the error then lives only in memory and a daemon
 restart retries the prompt. A consumed turn whose clear cannot be persisted is suppressed until a daemon restart, which can retype it. A crash between delivery and bookkeeping can
 deliver it twice. A blank or over-64 KiB (65536 bytes) value returns `400`.
 
+`issue_text` is optional. When not blank, it is appended to `initial_prompt` inside an
+`<issue_text>` block, and a literal `</issue_text>` in it is escaped. The 64 KiB
+limit applies to the composed prompt: one over the limit returns `400`, never
+truncated. A blank `issue_text` is ignored.
+
 **Worktree fields**
 
 | Field | Notes |
