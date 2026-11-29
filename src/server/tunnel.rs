@@ -32,6 +32,8 @@ struct FunnelRoute {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FunnelReach {
     Ours,
+    /// `/` routes here but the vhost is not on the public Funnel, so only the tailnet reaches it.
+    Tailnet,
     /// `/` routes to another server.
     Lost,
     /// `tailscale funnel status` was unreadable 3 times in a row.
@@ -43,6 +45,7 @@ impl FunnelReach {
     pub fn marker(self) -> Option<&'static str> {
         match self {
             Self::Ours => None,
+            Self::Tailnet => Some("tailnet\n"),
             Self::Lost => Some("lost\n"),
             Self::Unknown => Some("unknown\n"),
         }
@@ -53,6 +56,7 @@ impl FunnelReach {
     pub fn from_marker(contents: Option<&str>) -> Self {
         match contents.map(str::trim) {
             None => Self::Ours,
+            Some("tailnet") => Self::Tailnet,
             Some("lost") => Self::Lost,
             Some(_) => Self::Unknown,
         }
@@ -1386,15 +1390,15 @@ fn counts_as_live<T>(connect: Option<std::io::Result<T>>) -> bool {
 const FUNNEL_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 const FUNNEL_STATUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// Whether `/` on `host`'s vhost on `https_port` routes to `port`, or None when the status can't
-/// be read. Only the advertised host counts: another vhost still routing here doesn't keep its
-/// URL working.
+/// How `host`'s vhost on `https_port` reaches `port`, or None when the status can't be read.
+/// Only the advertised host counts: another vhost still routing here doesn't keep its URL
+/// working. A route here without `AllowFunnel` for the vhost is tailnet-only.
 fn root_is_ours(
     status: Option<&std::process::Output>,
     host: &str,
     port: u16,
     https_port: u16,
-) -> Option<bool> {
+) -> Option<FunnelReach> {
     let parsed = status
         .filter(|out| out.status.success())
         .and_then(|out| serde_json::from_slice::<serde_json::Value>(&out.stdout).ok())?;
@@ -1402,7 +1406,19 @@ fn root_is_ours(
         .get("Web")
         .and_then(|web| web.get(format!("{host}:{https_port}")))
         .and_then(|cfg| cfg.get("Handlers")?.get("/")?.get("Proxy")?.as_str());
-    Some(proxy.is_some_and(|proxy| routes_here(proxy, port)))
+    if !proxy.is_some_and(|proxy| routes_here(proxy, port)) {
+        return Some(FunnelReach::Lost);
+    }
+    let public = parsed
+        .get("AllowFunnel")
+        .and_then(|allow| allow.get(format!("{host}:{https_port}")))
+        .and_then(|v| v.as_bool())
+        == Some(true);
+    Some(if public {
+        FunnelReach::Ours
+    } else {
+        FunnelReach::Tailnet
+    })
 }
 
 /// Whether a Funnel proxy target is the route this daemon writes, `127.0.0.1:<port>`.
@@ -1414,19 +1430,15 @@ fn routes_here(proxy: &str, port: u16) -> bool {
 /// Consecutive unreadable `tailscale funnel status` reads after which the Funnel URL is withdrawn.
 const FUNNEL_UNREADABLE_LIMIT: u32 = 3;
 
-/// The watcher's answer after one read of whether `/` is ours (None: unreadable), or None to keep
-/// the last one. `unreadable` counts the consecutive unreadable reads.
-fn next_reach(unreadable: &mut u32, ours: Option<bool>) -> Option<FunnelReach> {
-    let Some(ours) = ours else {
+/// The watcher's answer after one read (None: unreadable), or None to keep the last one.
+/// `unreadable` counts the consecutive unreadable reads.
+fn next_reach(unreadable: &mut u32, read: Option<FunnelReach>) -> Option<FunnelReach> {
+    let Some(read) = read else {
         *unreadable += 1;
         return (*unreadable >= FUNNEL_UNREADABLE_LIMIT).then_some(FunnelReach::Unknown);
     };
     *unreadable = 0;
-    Some(if ours {
-        FunnelReach::Ours
-    } else {
-        FunnelReach::Lost
-    })
+    Some(read)
 }
 
 /// Re-reads the Funnel until cancelled and publishes whether `/` on its port is still this daemon's.
@@ -1465,6 +1477,9 @@ async fn watch_funnel(
             match next {
                 FunnelReach::Ours => {
                     info!(target: "serve.tunnel", https_port, "Tailscale Funnel routes to this daemon again; advertising its URL")
+                }
+                FunnelReach::Tailnet => {
+                    warn!(target: "serve.tunnel", https_port, "Tailscale Funnel is off for this daemon's host; its URL is reachable from the tailnet only")
                 }
                 FunnelReach::Lost => {
                     warn!(target: "serve.tunnel", https_port, "Tailscale Funnel no longer routes to this daemon, so its URL is no longer advertised")
@@ -2271,7 +2286,7 @@ mod tests {
     }
 
     #[test]
-    fn root_is_ours_only_while_the_advertised_hosts_root_routes_to_this_port() {
+    fn root_is_ours_reads_whether_the_advertised_host_routes_here_and_is_public() {
         let out = |code: i32, stdout: &str| {
             use std::os::unix::process::ExitStatusExt;
             std::process::Output {
@@ -2280,7 +2295,10 @@ mod tests {
                 stderr: Vec::new(),
             }
         };
+        use FunnelReach::*;
+        // Routes here, but no AllowFunnel entry: the Funnel is off.
         let ours = r#"{"Web":{"node.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8081"},"/blog":{"Proxy":"http://127.0.0.1:3000"}}}}}"#;
+        let funnel_on = r#"{"Web":{"node.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8081"}}}},"AllowFunnel":{"node.ts.net:443":true}}"#;
         let taken =
             r#"{"Web":{"node.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8080"}}}}}"#;
         let other_port =
@@ -2289,14 +2307,19 @@ mod tests {
         let taken_elsewhere_ours = r#"{"Web":{"node.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8080"}}},"old.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8081"}}}}}"#;
         let only_a_service_vhost =
             r#"{"Web":{"svc:aoe:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8081"}}}}}"#;
+        let funnel_off = r#"{"Web":{"node.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8081"}}}},"AllowFunnel":{"node.ts.net:443":false}}"#;
+        let funnel_elsewhere = r#"{"Web":{"node.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8081"}}}},"AllowFunnel":{"other.ts.net:443":true}}"#;
         let cases = [
-            (Some(out(0, ours)), Some(true)),
-            (Some(out(0, taken)), Some(false)),
-            (Some(out(0, taken_elsewhere_ours)), Some(false)),
-            (Some(out(0, only_a_service_vhost)), Some(false)),
-            (Some(out(0, other_port)), Some(false)),
-            (Some(out(0, "{}")), Some(false)),
-            (Some(out(1, ours)), None),
+            (Some(out(0, ours)), Some(Tailnet)),
+            (Some(out(0, funnel_on)), Some(Ours)),
+            (Some(out(0, funnel_off)), Some(Tailnet)),
+            (Some(out(0, funnel_elsewhere)), Some(Tailnet)),
+            (Some(out(0, taken)), Some(Lost)),
+            (Some(out(0, taken_elsewhere_ours)), Some(Lost)),
+            (Some(out(0, only_a_service_vhost)), Some(Lost)),
+            (Some(out(0, other_port)), Some(Lost)),
+            (Some(out(0, "{}")), Some(Lost)),
+            (Some(out(1, funnel_on)), None),
             (Some(out(0, "not json")), None),
             (None, None),
         ];
@@ -2327,17 +2350,17 @@ mod tests {
     #[test]
     fn the_watcher_withdraws_only_after_consecutive_unreadable_reads() {
         use FunnelReach::*;
-        // (read: whether `/` is ours, None when unreadable; the answer published, None keeps it)
+        // (read, None when unreadable; the answer published, None keeps it)
         let reads = [
             (None, None),
             (None, None),
             (None, Some(Unknown)),
             (None, Some(Unknown)),
-            (Some(true), Some(Ours)),
+            (Some(Ours), Some(Ours)),
             // A readable answer resets the count.
             (None, None),
             (None, None),
-            (Some(false), Some(Lost)),
+            (Some(Lost), Some(Lost)),
             (None, None),
             (None, None),
             (None, Some(Unknown)),
@@ -2359,9 +2382,9 @@ mod tests {
         const DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
         let dir = tempfile::tempdir().unwrap();
         let fake = status_only_tailscale(dir.path());
-        let route = |port: u16| {
+        let route = |port: u16, funnel: bool| {
             format!(
-                r#"{{"Web":{{"node.ts.net:443":{{"Handlers":{{"/":{{"Proxy":"http://127.0.0.1:{port}"}}}}}}}}}}"#
+                r#"{{"Web":{{"node.ts.net:443":{{"Handlers":{{"/":{{"Proxy":"http://127.0.0.1:{port}"}}}}}}}},"AllowFunnel":{{"node.ts.net:443":{funnel}}}}}"#
             )
         };
         let set_state = |body: &str| std::fs::write(dir.path().join("state"), body).unwrap();
@@ -2391,18 +2414,32 @@ mod tests {
         .expect("repeated unreadable reads withdraw the URL")
         .unwrap();
         assert!(calls() >= FUNNEL_UNREADABLE_LIMIT as usize);
-        set_state(&route(8081));
+        set_state(&route(8081, true));
         tokio::time::timeout(DEADLINE, rx.wait_for(|reach| *reach == FunnelReach::Ours))
             .await
             .expect("a readable route of ours advertises it again")
             .unwrap();
 
-        set_state(&route(8080));
+        set_state(&route(8081, false));
+        tokio::time::timeout(
+            DEADLINE,
+            rx.wait_for(|reach| *reach == FunnelReach::Tailnet),
+        )
+        .await
+        .expect("a Funnel turned off is noticed")
+        .unwrap();
+        set_state(&route(8081, true));
+        tokio::time::timeout(DEADLINE, rx.wait_for(|reach| *reach == FunnelReach::Ours))
+            .await
+            .expect("a Funnel turned back on is advertised again")
+            .unwrap();
+
+        set_state(&route(8080, true));
         tokio::time::timeout(DEADLINE, rx.wait_for(|reach| *reach == FunnelReach::Lost))
             .await
             .expect("a takeover is noticed")
             .unwrap();
-        set_state(&route(8081));
+        set_state(&route(8081, true));
         tokio::time::timeout(DEADLINE, rx.wait_for(|reach| *reach == FunnelReach::Ours))
             .await
             .expect("a returned route is advertised again")
@@ -3141,6 +3178,7 @@ esac
     fn only_a_missing_funnel_marker_means_ours() {
         for (contents, want) in [
             (None, FunnelReach::Ours),
+            (Some("tailnet\n"), FunnelReach::Tailnet),
             (Some("lost\n"), FunnelReach::Lost),
             (Some("unknown\n"), FunnelReach::Unknown),
             (Some(""), FunnelReach::Unknown),
@@ -3177,23 +3215,29 @@ esac
         let parsed: serde_json::Value = serde_json::from_str(doc).unwrap();
         let status = out(doc);
         let live = |proxy: &str| proxy.ends_with(":8080");
-        // (https port, preflight refuses, ownership, root is ours, root proxies)
+        // (https port, preflight refuses, ownership, root's reach, root proxies)
         for (https, refuses, ownership, ours, proxies) in [
             (
                 443,
                 true,
                 FunnelOwnership::Changed,
-                false,
+                FunnelReach::Lost,
                 vec!["http://127.0.0.1:8080"],
             ),
             (
                 8443,
                 false,
                 FunnelOwnership::Ours,
-                true,
+                FunnelReach::Ours,
                 vec!["http://127.0.0.1:8081"],
             ),
-            (10000, false, FunnelOwnership::Gone, false, vec![]),
+            (
+                10000,
+                false,
+                FunnelOwnership::Gone,
+                FunnelReach::Lost,
+                vec![],
+            ),
         ] {
             let preflight = funnel_preflight(&parsed, 8081, https, &all_ports(), &live);
             assert_eq!(

@@ -75,13 +75,20 @@ fn publish_order(reach: FunnelReach) -> [PublishStep; 2] {
     }
 }
 
+/// Whether the `.ts.net` URL is written: it works on the tailnet even when the Funnel is off.
+fn advertises_url(reach: FunnelReach) -> bool {
+    matches!(reach, FunnelReach::Ours | FunnelReach::Tailnet)
+}
+
 /// The remote daemon's `serve.url`. Token rotation and a Funnel takeover both rewrite it, one at a
 /// time and from the current token, so neither restores the other's stale contents.
 pub(super) struct RemoteServeUrl {
     base_url: String,
     local_port: u16,
-    /// Tailscale only: anything but `Ours` drops the public URL.
+    /// Tailscale only: `Lost` and `Unknown` drop the public URL.
     reach: Option<tokio::sync::watch::Receiver<FunnelReach>>,
+    /// The reach when nothing watches one: `Tailnet` for `--tailnet`, `Ours` otherwise.
+    unwatched: FunnelReach,
     write: tokio::sync::Mutex<()>,
 }
 
@@ -90,11 +97,13 @@ impl RemoteServeUrl {
         base_url: String,
         local_port: u16,
         reach: Option<tokio::sync::watch::Receiver<FunnelReach>>,
+        unwatched: FunnelReach,
     ) -> Self {
         Self {
             base_url,
             local_port,
             reach,
+            unwatched,
             write: tokio::sync::Mutex::new(()),
         }
     }
@@ -102,11 +111,11 @@ impl RemoteServeUrl {
     fn reach(&self) -> FunnelReach {
         self.reach
             .as_ref()
-            .map_or(FunnelReach::Ours, |reach| *reach.borrow())
+            .map_or(self.unwatched, |reach| *reach.borrow())
     }
 
     fn contents(&self, reach: FunnelReach, token: Option<&str>) -> String {
-        if reach == FunnelReach::Ours {
+        if advertises_url(reach) {
             return remote_serve_url_contents(&self.base_url, self.local_port, token);
         }
         let base = format!("http://127.0.0.1:{}", self.local_port);
@@ -902,6 +911,11 @@ pub(crate) async fn start_server(
             handle.url.clone(),
             local_port,
             handle.funnel_reach(),
+            if handle.mode_label() == "tailnet" {
+                FunnelReach::Tailnet
+            } else {
+                FunnelReach::Ours
+            },
         ));
         serve_url.publish(&token_manager).await;
         remote_serve_url = Some(serve_url);
@@ -2090,15 +2104,20 @@ mod tests {
     /// no marker, the pair Remote Access can only show as unknown.
     #[test]
     fn no_write_order_leaves_a_loopback_url_without_its_marker() {
-        let all = [FunnelReach::Ours, FunnelReach::Lost, FunnelReach::Unknown];
+        let all = [
+            FunnelReach::Ours,
+            FunnelReach::Tailnet,
+            FunnelReach::Lost,
+            FunnelReach::Unknown,
+        ];
         // (marker present, URL public) once `step` of a publish for `to` has landed.
         let after = |(marker, public): (bool, bool), to: FunnelReach, step| match step {
             PublishStep::Marker => (to.marker().is_some(), public),
-            PublishStep::Url => (marker, to == FunnelReach::Ours),
+            PublishStep::Url => (marker, advertises_url(to)),
         };
         for from in all {
             for to in all {
-                let mut files = (from.marker().is_some(), from == FunnelReach::Ours);
+                let mut files = (from.marker().is_some(), advertises_url(from));
                 for step in publish_order(to) {
                     files = after(files, to, step);
                     assert_ne!(files, (false, false), "{from:?} -> {to:?} after {step:?}");
@@ -2135,6 +2154,7 @@ mod tests {
             "https://node.ts.net".to_string(),
             8080,
             Some(rx),
+            FunnelReach::Ours,
         ));
         url.publish(&tokens).await;
         assert_eq!(
@@ -2165,6 +2185,10 @@ mod tests {
         let rotated = tokens.current_token().await.unwrap();
         assert_eq!(read(), format!("http://127.0.0.1:8080/?token={rotated}\n"));
 
+        reach.send_replace(FunnelReach::Tailnet);
+        wait_for("https://node.ts.net/?token=").await;
+        assert_eq!(marker().as_deref(), Some("tailnet\n"));
+
         reach.send_replace(FunnelReach::Unknown);
         tokio::time::timeout(Duration::from_secs(10), async {
             while marker().as_deref() != Some("unknown\n") {
@@ -2189,6 +2213,29 @@ mod tests {
 
         shutdown.cancel();
         follow.await.unwrap();
+    }
+
+    /// `--tailnet` has no watcher, yet its URL is labeled tailnet-only from the first publish.
+    #[tokio::test]
+    async fn an_unwatched_tailnet_route_publishes_its_url_with_the_tailnet_marker() {
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let tokens = TokenManager::new(Some("t1".to_string()), Duration::from_secs(3600));
+        let url = RemoteServeUrl::new(
+            "https://node.ts.net".to_string(),
+            8080,
+            None,
+            FunnelReach::Tailnet,
+        );
+        url.publish(&tokens).await;
+        let app_dir = crate::session::get_app_dir().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(app_dir.join("serve.url")).unwrap(),
+            "https://node.ts.net/?token=t1\nlocalhost\thttp://127.0.0.1:8080/?token=t1\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(app_dir.join("serve.funnel")).unwrap(),
+            "tailnet\n"
+        );
     }
 
     #[tokio::test]

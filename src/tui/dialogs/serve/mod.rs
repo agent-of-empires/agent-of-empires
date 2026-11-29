@@ -757,7 +757,7 @@ fn shown_reach(mode: ServeMode, urls: &[ServeUrl], read: FunnelReach) -> FunnelR
     let loopback_only = urls
         .iter()
         .all(|url| link_host(&url.url).is_some_and(is_loopback_host));
-    if read == FunnelReach::Ours && loopback_only {
+    if matches!(read, FunnelReach::Ours | FunnelReach::Tailnet) && loopback_only {
         FunnelReach::Unknown
     } else {
         read

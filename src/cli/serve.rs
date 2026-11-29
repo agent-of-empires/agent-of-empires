@@ -1147,7 +1147,7 @@ pub enum NoticeSurface {
     Cli,
 }
 
-/// The sentence shown while the Funnel URL is withdrawn, worded for `surface`.
+/// The sentence shown while the Funnel URL is withdrawn or tailnet-only, worded for `surface`.
 pub fn funnel_notice(
     reach: crate::server::tunnel::FunnelReach,
     surface: NoticeSurface,
@@ -1155,6 +1155,9 @@ pub fn funnel_notice(
     use crate::server::tunnel::FunnelReach;
     match (reach, surface) {
         (FunnelReach::Ours, _) => None,
+        (FunnelReach::Tailnet, _) => Some(
+            "Reachable from your tailnet only, not the public internet. Tailscale Funnel is off for this link.",
+        ),
         (FunnelReach::Lost, NoticeSurface::Tui) => Some(
             "Tailscale Funnel now routes to another server. This dashboard is reachable from this machine only. Restart Remote Access once the other server stops.",
         ),
@@ -1169,7 +1172,7 @@ pub fn funnel_notice(
 
 /// The `Funnel:` line of `aoe serve --status`, only for tailscale mode with a notice.
 fn funnel_status_line(mode: &str, reach: crate::server::tunnel::FunnelReach) -> Option<String> {
-    if mode != "tailscale" {
+    if !matches!(mode, "tailscale" | "tailnet") {
         return None;
     }
     funnel_notice(reach, NoticeSurface::Cli).map(|notice| format!("Funnel: {notice}"))
