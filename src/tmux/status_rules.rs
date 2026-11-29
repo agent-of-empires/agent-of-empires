@@ -478,6 +478,7 @@ mod tests {
             ("alias edit", edited_alias),
             ("rules removed", dropped_rules),
         ] {
+            install_from_config("default", &config);
             registry().write().unwrap().remove(&key);
             install_from_config("default", &edited);
             assert_eq!(
@@ -485,6 +486,9 @@ mod tests {
                 !edited.agents.is_empty(),
                 "{case}"
             );
+            if case == "alias edit" {
+                assert_eq!(effective_detect_as("default", "rules-agent", ""), "codex");
+            }
         }
     }
 
