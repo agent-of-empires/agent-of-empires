@@ -1265,6 +1265,7 @@ async fn metadata_commit_rejects_partial_rows_without_rewriting_them() -> anyhow
     let response = update_session_pin(
         State(state.clone()),
         Path(id.clone()),
+        axum::http::HeaderMap::new(),
         Ok(Json(serde_json::from_value(
             serde_json::json!({"pinned": true}),
         )?)),
@@ -3839,16 +3840,16 @@ async fn abandon_purge_preserves_read_only_and_cityhall_policy() -> anyhow::Resu
 
 #[tokio::test]
 #[serial_test::serial]
-async fn favorite_selector_refuses_busy_namespace_and_hidden_exact_ids() -> anyhow::Result<()> {
+async fn pin_selector_refuses_busy_namespace_and_hidden_exact_ids() -> anyhow::Result<()> {
     use crate::daemon::{ERROR_CODE_HEADER, RUNTIME_EPOCH_HEADER};
     use crate::server::test_support;
     use tower::ServiceExt;
 
     let _home = crate::session::test_support::isolate_app_dir();
-    let mut hidden = Instance::new("Hidden terminal", "/tmp/hidden-favorite");
+    let mut hidden = Instance::new("Hidden terminal", "/tmp/hidden-pin");
     hidden.view = crate::session::View::Terminal;
     hidden.source_profile = "main".into();
-    let mut visible = Instance::new(&hidden.id, "/tmp/visible-favorite");
+    let mut visible = Instance::new(&hidden.id, "/tmp/visible-pin");
     visible.view = crate::session::View::Structured;
     visible.source_profile = "main".into();
     let rows = vec![hidden.clone(), visible.clone()];
@@ -3866,7 +3867,7 @@ async fn favorite_selector_refuses_busy_namespace_and_hidden_exact_ids() -> anyh
     let request = |id: &str, body: serde_json::Value| {
         axum::http::Request::builder()
             .method("PATCH")
-            .uri(format!("/api/sessions/{id}/favorite"))
+            .uri(format!("/api/sessions/{id}/pin"))
             .header("host", "localhost")
             .header("content-type", "application/json")
             .header(RUNTIME_EPOCH_HEADER, &baseline.epoch)
@@ -3882,7 +3883,7 @@ async fn favorite_selector_refuses_busy_namespace_and_hidden_exact_ids() -> anyh
         request(
             "by-selector",
             serde_json::json!({
-                "profile": "main", "selector": selector, "select_favorited": true
+                "profile": "main", "selector": selector, "select_pinned": true
             }),
         )
     };
@@ -3894,7 +3895,7 @@ async fn favorite_selector_refuses_busy_namespace_and_hidden_exact_ids() -> anyh
     )
     .await??;
     let busy = assert_response_status(busy, StatusCode::CONFLICT, "namespace held").await;
-    assert_eq!(busy.headers()[ERROR_CODE_HEADER], "favorite_namespace_busy");
+    assert_eq!(busy.headers()[ERROR_CODE_HEADER], "pin_namespace_busy");
     drop(held);
 
     let absent = serde_json::to_vec(&crate::daemon::SessionLookupError::NotFound)?;
@@ -3903,7 +3904,7 @@ async fn favorite_selector_refuses_busy_namespace_and_hidden_exact_ids() -> anyh
         assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(
             response.headers()[ERROR_CODE_HEADER],
-            "favorite_selection_refused"
+            "pin_selection_refused"
         );
         assert_eq!(
             axum::body::to_bytes(response.into_body(), 1024)
@@ -3913,30 +3914,145 @@ async fn favorite_selector_refuses_busy_namespace_and_hidden_exact_ids() -> anyh
         );
     }
     let storage = Storage::open_unwatched("main")?;
-    assert!(storage.load()?.iter().all(|row| !row.is_favorited()));
+    assert!(storage.load()?.iter().all(|row| !row.is_pinned()));
     assert_eq!(state.runtime.publish(&state).await?.value.cursor, baseline);
     let accepted = app.clone().oneshot(scoped(&visible.id)).await?;
     assert_eq!(accepted.status(), StatusCode::OK);
-    let is_favorited = || -> anyhow::Result<bool> {
+    let is_pinned = || -> anyhow::Result<bool> {
         Ok(storage
             .load()?
             .iter()
             .find(|row| row.id == visible.id)
             .unwrap()
-            .is_favorited())
+            .is_pinned())
     };
-    assert!(is_favorited()?);
+    assert!(is_pinned()?);
 
     let legacy = app
         .oneshot(request(
             &visible.id,
             serde_json::json!({
-                "favorited": false, "client_tag": "batch"
+                "pinned": false, "client_tag": "batch"
             }),
         ))
         .await?;
     assert_eq!(legacy.status(), StatusCode::OK);
-    assert!(!is_favorited()?);
+    assert!(!is_pinned()?);
+    Ok(())
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn by_id_field_updates_persist_and_return_a_runtime_receipt() -> anyhow::Result<()> {
+    use crate::daemon::{RUNTIME_EPOCH_HEADER, RUNTIME_REVISION_HEADER};
+    use crate::server::test_support;
+    use tower::ServiceExt;
+
+    let _home = crate::session::test_support::isolate_app_dir();
+    crate::session::set_unread_enabled(true);
+    let mut row = Instance::new("Field updates", "/tmp/field-updates");
+    row.view = crate::session::View::Structured;
+    row.source_profile = "main".into();
+    let id = row.id.clone();
+    test_support::seed_instances_on_disk_for_test("main", vec![row.clone()]);
+    let state = test_support::build_test_app_state_with_policy_configured(
+        vec![row],
+        vec!["localhost".into()],
+        Vec::new(),
+        None,
+        |_| {},
+    );
+    test_support::refresh_canonical_metadata_for_test(&state).await;
+    let epoch = state
+        .runtime
+        .publish(&state)
+        .await?
+        .value
+        .cursor
+        .epoch
+        .clone();
+    let app = test_support::build_router_for_test(state.clone());
+    let storage = Storage::open_unwatched("main")?;
+    let persisted = || -> anyhow::Result<Instance> {
+        Ok(storage
+            .load()?
+            .into_iter()
+            .find(|row| row.id == id)
+            .unwrap())
+    };
+
+    type Case = (
+        &'static str,
+        serde_json::Value,
+        fn(&Instance) -> bool,
+        fn(&crate::daemon::SessionResponse) -> bool,
+    );
+    let cases: [Case; 3] = [
+        (
+            "pin",
+            serde_json::to_value(crate::daemon::UpdatePinBody::Unscoped { pinned: true })?,
+            Instance::is_pinned,
+            |row| row.pinned_at.is_some(),
+        ),
+        (
+            "unread",
+            serde_json::json!({ "unread": true }),
+            Instance::is_unread,
+            |row| row.unread,
+        ),
+        (
+            "snooze",
+            serde_json::json!({ "minutes": 30 }),
+            Instance::is_snoozed,
+            |row| row.snoozed_until.is_some(),
+        ),
+    ];
+    let mut last_revision = 0;
+    for (route, body, field_set, published_set) in cases {
+        assert!(!field_set(&persisted()?), "{route}: starts unset");
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("PATCH")
+                    .uri(format!("/api/sessions/{id}/{route}"))
+                    .header("host", "localhost")
+                    .header("content-type", "application/json")
+                    .header(RUNTIME_EPOCH_HEADER, &epoch)
+                    .extension(axum::extract::ConnectInfo(
+                        crate::server::peer::ConnectionPeer::UnixOwner {
+                            uid: nix::unistd::geteuid().as_raw(),
+                        },
+                    ))
+                    .body(axum::body::Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK, "{route}");
+        assert_eq!(response.headers()[RUNTIME_EPOCH_HEADER], epoch, "{route}");
+        let revision: u64 = response.headers()[RUNTIME_REVISION_HEADER]
+            .to_str()?
+            .parse()?;
+        assert!(revision > last_revision, "{route}: receipt advances");
+        last_revision = revision;
+        assert!(field_set(&persisted()?), "{route}: persisted");
+        let snapshot = state.runtime.snapshot(&state).await?;
+        assert!(
+            snapshot.value.cursor.revision >= revision,
+            "{route}: snapshot covers the receipt"
+        );
+        let published = snapshot
+            .value
+            .contents
+            .sessions
+            .iter()
+            .find(|row| row.id == id)
+            .unwrap();
+        assert!(
+            published_set(published),
+            "{route}: receipt snapshot carries the update"
+        );
+    }
     Ok(())
 }
 
@@ -4072,7 +4188,7 @@ async fn rename_session_rejects_duplicates_and_preserves_newer_cache() {
                 rows.iter_mut()
                     .find(|row| row.id == target_id)
                     .unwrap()
-                    .favorite();
+                    .pin();
                 Ok(())
             })
             .unwrap();
@@ -4083,7 +4199,7 @@ async fn rename_session_rejects_duplicates_and_preserves_newer_cache() {
             .iter_mut()
             .find(|instance| instance.id == target_id)
             .unwrap()
-            .favorite();
+            .pin();
         crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
         let response = rename_session(
             State(state.clone()),
@@ -4108,7 +4224,7 @@ async fn rename_session_rejects_duplicates_and_preserves_newer_cache() {
         assert_eq!(target.project_path, "/tmp/repo");
         assert_eq!(target.source_profile, "default");
         assert!(
-            target.is_favorited(),
+            target.is_pinned(),
             "newer cached user action must survive rename publication"
         );
     }
@@ -6217,6 +6333,7 @@ fn session_response_from_instance_reports_managed_worktree_for_workspace_session
             branch_preexisting: false,
             base_branch: None,
             base_branch_override: None,
+            diff_base_generation: 0,
         }],
         created_at: crate::time::Timestamp::now(),
         cleanup_on_delete: true,
@@ -6236,7 +6353,7 @@ fn session_response_from_instance_reports_managed_worktree_for_workspace_session
 #[test]
 #[serial_test::serial(hook_base)]
 fn session_response_from_instance_surfaces_hook_urgent_flag() {
-    // #1640: the web Attention sort needs `Instance::is_urgent()` on the wire.
+    // #1640: the web needs-you count reads `Instance::is_urgent()` from the wire.
     // Write the hook-side attention.json the agent would emit and confirm it
     // round-trips, then that a session with no hook file reports urgent: false.
     let (_g, _, _tmp_base) = crate::hooks::test_support::BaseGuard::ready();
@@ -6656,6 +6773,7 @@ fn diff_repos_of_scopes_bases_per_workspace_repo() {
             branch_preexisting: false,
             base_branch: base.map(str::to_string),
             base_branch_override: over.map(str::to_string),
+            diff_base_generation: 0,
         }
     }
 
@@ -6834,97 +6952,99 @@ fn session_response_flags_a_working_directory_outside_any_repository() {
     }
 }
 
-/// The PATCH write lands on exactly the named repo, and the unnamed
-/// target still writes the session field. See #3329.
-#[test]
-fn apply_diff_base_override_writes_only_the_named_repo() {
-    let mut inst = make_test_instance();
-    inst.workspace_info = Some(crate::session::WorkspaceInfo {
-        branch: "feature/x".to_string(),
-        workspace_dir: "/ws".to_string(),
-        repos: ["api", "web"]
-            .iter()
-            .map(|n| crate::session::WorkspaceRepo {
-                name: n.to_string(),
-                source_path: format!("/src/{n}"),
-                branch: "feature/x".to_string(),
-                worktree_path: format!("/ws/{n}"),
-                main_repo_path: format!("/src/{n}"),
-                managed_by_aoe: true,
-                branch_preexisting: false,
-                base_branch: None,
-                base_branch_override: None,
-            })
-            .collect(),
-        created_at: crate::time::Timestamp::now(),
-        cleanup_on_delete: true,
-    });
+#[tokio::test]
+#[serial_test::serial]
+async fn diff_base_patch_is_conditional_on_the_generation_shared_with_the_cli() -> anyhow::Result<()>
+{
+    let _guard = crate::session::test_support::isolate_app_dir();
+    crate::session::purge_owners::initialize(&crate::session::get_app_dir()?)?;
+    crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir()?)?;
+    let mut row = Instance::new("diff base", "/tmp/diff-base");
+    row.source_profile = "receipt".into();
+    let id = row.id.clone();
+    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+    let storage = Storage::new("receipt", state.file_watch.clone())?;
+    storage.update(|rows, _| {
+        rows.push(row);
+        Ok(())
+    })?;
+    *state.canonical_metadata.write().await =
+        crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
 
-    apply_diff_base_override(&mut inst, Some("web"), Some("epic/checkout".to_string()));
-    let overrides: Vec<_> = inst
-        .all_repos()
-        .iter()
-        .map(|r| (r.name.as_str(), r.base_branch_override.as_deref()))
-        .collect();
-    assert_eq!(
-        overrides,
-        vec![("api", None), ("web", Some("epic/checkout"))]
-    );
-    assert_eq!(
-        inst.base_branch_override, None,
-        "a per-repo write must not touch the session field"
-    );
-
-    // Clearing one repo leaves its sibling alone.
-    apply_diff_base_override(&mut inst, Some("web"), None);
-    assert_eq!(inst.all_repos()[1].base_branch_override, None);
-
-    // The unnamed target is the session's own checkout.
-    apply_diff_base_override(&mut inst, None, Some("develop".to_string()));
-    assert_eq!(inst.base_branch_override.as_deref(), Some("develop"));
-}
-
-#[test]
-fn diff_base_target_defaults_only_an_unambiguous_workspace_repo() {
-    let with_repos = |names: &[&str]| {
-        let mut inst = make_test_instance();
-        if !names.is_empty() {
-            inst.workspace_info = Some(crate::session::WorkspaceInfo {
-                branch: "feature/x".to_string(),
-                workspace_dir: "/ws".to_string(),
-                repos: names
-                    .iter()
-                    .map(|n| crate::session::WorkspaceRepo {
-                        name: n.to_string(),
-                        source_path: format!("/src/{n}"),
-                        branch: "feature/x".to_string(),
-                        worktree_path: format!("/ws/{n}"),
-                        main_repo_path: format!("/src/{n}"),
-                        managed_by_aoe: true,
-                        branch_preexisting: false,
-                        base_branch: None,
-                        base_branch_override: None,
-                    })
-                    .collect(),
-                created_at: crate::time::Timestamp::now(),
-                cleanup_on_delete: true,
-            });
+    let patch = |id: String, base: Option<&str>, expected: Option<u64>| {
+        let state = state.clone();
+        let body = UpdateDiffBaseBody {
+            base_branch: base.map(str::to_string),
+            repo: None,
+            expected_generation: expected,
+        };
+        async move {
+            update_session_diff_base(State(state), Path(id), Ok(Json(body)))
+                .await
+                .into_response()
         }
-        inst
     };
-    let named = |n: &str| Some(n.to_string());
-    let cases: &[(&[&str], Option<String>, Result<Option<String>, ()>)] = &[
-        (&[], None, Ok(None)),
-        (&["api"], None, Ok(named("api"))),
-        (&["api"], named("api"), Ok(named("api"))),
-        (&["api"], named("web"), Err(())),
-        (&["api", "web"], None, Err(())),
-        (&["api", "web"], named("web"), Ok(named("web"))),
-    ];
-    for (repos, requested, want) in cases {
-        let got = diff_base_target(&with_repos(repos), requested.clone()).map_err(|_| ());
-        assert_eq!(&got, want, "{repos:?} {requested:?}");
-    }
+    let stored = || -> anyhow::Result<(Option<String>, u64)> {
+        let rows = storage.load()?;
+        Ok((
+            rows[0].base_branch_override.clone(),
+            rows[0].diff_base_generation,
+        ))
+    };
+
+    let response = patch(id.clone(), Some("main"), None).await;
+    let response = assert_response_status(response, StatusCode::OK, "unconditional").await;
+    drop(response);
+    assert_eq!(stored()?, (Some("main".into()), 1));
+
+    let response = patch(id.clone(), Some("develop"), Some(1)).await;
+    let response = assert_response_status(response, StatusCode::OK, "matching token").await;
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+    let body: serde_json::Value = serde_json::from_slice(&body)?;
+    assert_eq!(body["diff_base_generation"], 2);
+    assert_eq!(stored()?, (Some("develop".into()), 2));
+
+    // The CLI path writes through the same function, so a pending token goes stale.
+    storage.update(|rows, _| {
+        crate::session::diff_base::apply_diff_base_update(rows, &id, None, None, Some(2))?;
+        Ok(())
+    })?;
+    let before = std::fs::read(storage.sessions_path())?;
+    let response = patch(id.clone(), Some("release"), Some(2)).await;
+    let response = assert_response_status(response, StatusCode::CONFLICT, "stale token").await;
+    assert_eq!(
+        response.headers()[crate::daemon::ERROR_CODE_HEADER],
+        crate::daemon::ApiErrorCode::DiffBaseSuperseded.as_str()
+    );
+    assert_eq!(std::fs::read(storage.sessions_path())?, before);
+    assert_eq!(stored()?, (None, 3));
+
+    // Two writers holding the same token: exactly one wins.
+    let (a, b) = tokio::join!(
+        patch(id.clone(), Some("a"), Some(3)),
+        patch(id.clone(), Some("b"), Some(3))
+    );
+    let mut statuses = [a.status(), b.status()];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT]);
+    assert_eq!(stored()?.1, 4);
+
+    let response = patch("missing".into(), Some("x"), None).await;
+    assert_response_status(response, StatusCode::NOT_FOUND, "missing session").await;
+
+    storage.update(|rows, _| {
+        rows[0].trash();
+        Ok(())
+    })?;
+    let before = std::fs::read(storage.sessions_path())?;
+    let response = patch(id.clone(), Some("x"), None).await;
+    let response = assert_response_status(response, StatusCode::CONFLICT, "trashed").await;
+    assert_eq!(
+        response.headers()[crate::daemon::ERROR_CODE_HEADER],
+        crate::daemon::ApiErrorCode::SessionTrashed.as_str()
+    );
+    assert_eq!(std::fs::read(storage.sessions_path())?, before);
+    Ok(())
 }
 
 /// An expired snooze stays on disk for the next mutation to rewrite, but the
@@ -8228,6 +8348,7 @@ mod open_file {
                     branch_preexisting: false,
                     base_branch: None,
                     base_branch_override: None,
+                    diff_base_generation: 0,
                 }
             })
             .collect();
@@ -9577,6 +9698,7 @@ async fn rename_session_quiesces_structured_worker_only_on_profile_move() -> any
                         woke_idle_dormant: false,
                         prompt_ids: Vec::new(),
                         synthesized: false,
+                        origin_session: None,
                         no_revive: false,
                         origin: crate::daemon::PromptOrigin::Unknown,
                     },
@@ -9736,7 +9858,7 @@ async fn composed_group_only_rename_preserves_authoritative_title_and_peer_field
     let id = stale.id.clone();
     let mut durable = stale.clone();
     durable.title = "durable title".into();
-    durable.favorite();
+    durable.pin();
     let (storage, state) = build_rename_test_state(vec![durable], vec![stale]);
     crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
     let response = rename_session(
@@ -9759,7 +9881,7 @@ async fn composed_group_only_rename_preserves_authoritative_title_and_peer_field
         .unwrap();
     assert_eq!(row.title, "durable title");
     assert_eq!(row.group_path, "assigned");
-    assert!(row.is_favorited());
+    assert!(row.is_pinned());
     let snapshot = state.runtime.snapshot(&state).await?;
     let published = snapshot
         .value
@@ -10816,6 +10938,7 @@ fn native_runtime_frame_stays_readable_with_a_valid_full_text_queue() {
             created_at: "2026-01-01T00:00:00Z".into(),
             origin_device: None,
             origin_plugin: None,
+            origin_session: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         })
         .collect();
@@ -11386,12 +11509,19 @@ async fn create_rejects_blank_or_oversized_initial_prompt() {
         |supervisor| supervisor,
     );
     let oversized = "x".repeat(crate::session::MAX_INITIAL_PROMPT_BYTES + 1);
-    for prompt in ["  \n", oversized.as_str()] {
+    let at_limit = "x".repeat(crate::session::MAX_INITIAL_PROMPT_BYTES);
+    // (prompt, issue_text): the limit applies to the composed prompt.
+    for (prompt, issue_text) in [
+        ("  \n", None),
+        (oversized.as_str(), None),
+        (at_limit.as_str(), Some("issue")),
+    ] {
         let (status, body) = post_create(
             &state,
             serde_json::json!({
                 "title": "bad-prompt", "path": "", "tool": "claude",
                 "scratch": true, "view": "structured", "initial_prompt": prompt,
+                "issue_text": issue_text,
             }),
         )
         .await;
@@ -11681,15 +11811,12 @@ async fn concurrent_starts_of_one_suggestion_create_one_session() {
 #[serial_test::serial]
 async fn a_dropped_suggestion_create_frees_its_link() {
     let (_guards, state) = suggestion_state().await;
-    let release = create::panic_hook::arm("drop-link");
+    let gate = create::panic_hook::arm("drop-link");
     let first = tokio::spawn({
         let state = state.clone();
         async move { post_create(&state, linked_body("dropped", Some("drop-link"))).await }
     });
-    wait_for("the create to be registered", || {
-        state.create_progress.snapshot("drop-link", None).is_some()
-    })
-    .await;
+    gate.wait_until_entered().await;
     first.abort();
     assert!(first.await.unwrap_err().is_cancelled());
     let host = state.plugin_host.clone().unwrap();
@@ -11711,7 +11838,7 @@ async fn a_dropped_suggestion_create_frees_its_link() {
             .is_some_and(|id| !id.is_empty()),
         "the 409 names the Session being created: {starting}"
     );
-    release.notify_one();
+    gate.release();
     wait_for("the failed create to free its link", || linked() == 0).await;
     let (status, retry) = post_create(&state, linked_body("retry", None)).await;
     assert_eq!(status, axum::http::StatusCode::CREATED, "{retry}");
@@ -12662,19 +12789,16 @@ async fn a_dropped_panicking_create_is_replayed_to_its_retry() {
         "view": "structured", "profile": "test", "idempotency_key": "drop-panic",
     });
 
-    let release = create::panic_hook::arm("drop-panic");
+    let gate = create::panic_hook::arm("drop-panic");
     let (_logs, log) = crate::server::test_helpers::capture_logs();
     let first = tokio::spawn({
         let (state, body) = (state.clone(), body.clone());
         async move { post_create(&state, body).await }
     });
-    wait_for("the create to be registered", || {
-        state.create_progress.snapshot("drop-panic", None).is_some()
-    })
-    .await;
+    gate.wait_until_entered().await;
     first.abort();
     assert!(first.await.unwrap_err().is_cancelled());
-    release.notify_one();
+    gate.release();
 
     let (status, failed) = post_create(&state, body).await;
     assert_eq!(
@@ -13655,9 +13779,9 @@ async fn committed_setting_reports_unconfirmed_until_canonical_recovery() -> any
     let response = super::update::commit_profile_update(
         &state,
         "default".into(),
-        "favorite adoption",
+        "pin adoption",
         move |rows| {
-            rows[0].favorited_at = Some(crate::time::Timestamp::now());
+            rows[0].pinned_at = Some(crate::time::Timestamp::now());
             failing_state
                 .canonical_metadata
                 .blocking_write()
@@ -13674,8 +13798,8 @@ async fn committed_setting_reports_unconfirmed_until_canonical_recovery() -> any
     let bytes = axum::body::to_bytes(response.into_body(), 8192).await?;
     let body: serde_json::Value = serde_json::from_slice(&bytes)?;
     assert_eq!(body["error"], "outcome_unconfirmed");
-    assert!(storage.load()?[0].favorited_at.is_some());
-    assert!(state.instances.read().await[0].favorited_at.is_none());
+    assert!(storage.load()?[0].pinned_at.is_some());
+    assert!(state.instances.read().await[0].pinned_at.is_none());
     assert!(matches!(
         *state.canonical_health.read().await,
         crate::daemon::RuntimeHealth::Degraded { .. }
@@ -13697,7 +13821,7 @@ async fn committed_setting_reports_unconfirmed_until_canonical_recovery() -> any
         crate::daemon::RuntimeHealth::Healthy
     );
     let snapshot = state.runtime.snapshot(&state).await?;
-    assert!(snapshot.value.contents.sessions[0].favorited);
+    assert!(snapshot.value.contents.sessions[0].pinned_at.is_some());
     Ok(())
 }
 
@@ -16106,6 +16230,7 @@ async fn an_account_swap_out_of_a_rate_limit_park_continues_the_interrupted_prom
         prompt_id: None,
         synthesized: false,
         origin_plugin: None,
+        origin_session: None,
         origin: crate::daemon::PromptOrigin::Unknown,
     };
     let limit = || Event::RateLimit {
@@ -17277,6 +17402,7 @@ async fn the_list_projects_each_queues_count_and_what_it_waits_on() {
         created_at: "2026-01-01T00:00:00Z".into(),
         origin_device: None,
         origin_plugin: None,
+        origin_session: None,
         origin: crate::daemon::PromptOrigin::Unknown,
     };
     // (id, queued texts, worker running, turn running, steerable, expected reason).
@@ -17359,6 +17485,7 @@ async fn the_list_projects_each_queues_count_and_what_it_waits_on() {
                 prompt_id: None,
                 synthesized: false,
                 origin_plugin: None,
+                origin_session: None,
                 origin: crate::daemon::PromptOrigin::Unknown,
             };
             state.acp_event_store.record(id, 2, &prompt).unwrap();

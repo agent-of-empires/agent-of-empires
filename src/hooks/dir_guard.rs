@@ -362,6 +362,22 @@ pub(crate) fn read_file_with_metadata_at(
     Ok(Some((metadata, bytes)))
 }
 
+/// Whether the leaf exists but is not a regular file (a symlink or a
+/// directory). The read gates below report all three as `Ok(None)`, so a
+/// caller that needs to tell a squatted leaf from an absent one asks here.
+pub(crate) fn leaf_is_irregular(dir: BorrowedFd<'_>, name: &str) -> Result<bool> {
+    use nix::fcntl::AtFlags;
+    use nix::sys::stat::fstatat;
+    validate_hook_leaf(name)?;
+    let stat = match fstatat(dir, name, AtFlags::AT_SYMLINK_NOFOLLOW) {
+        Ok(stat) => stat,
+        Err(Errno::ENOENT) => return Ok(false),
+        Err(e) => return Err(e).with_context(|| format!("fstatat {name}")),
+    };
+    // Bitflags cannot split S_IFLNK from S_IFREG | S_IFCHR, so mask the mode.
+    Ok(stat.st_mode & libc::S_IFMT != libc::S_IFREG)
+}
+
 /// `fstatat(AT_SYMLINK_NOFOLLOW)` view for mtime gating. Returns `Ok(None)` on
 /// missing or symlinked entries.
 pub(crate) fn metadata_at(dir: BorrowedFd<'_>, name: &str) -> Result<Option<Metadata>> {

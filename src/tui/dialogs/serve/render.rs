@@ -675,7 +675,7 @@ fn render_active(
     frame.render_widget(Paragraph::new(Line::from(header_spans)), header_inner);
 
     let url = active_url.url.as_str();
-    let notice = crate::cli::serve::funnel_notice(*funnel);
+    let notice = crate::cli::serve::funnel_notice(*funnel, crate::cli::serve::NoticeSurface::Tui);
     let center = |line: Line<'static>| Paragraph::new(line).alignment(Alignment::Center);
     let labeled = |label: &'static str, value: String, style: Style| {
         center(Line::from(vec![
@@ -1384,7 +1384,8 @@ mod tests {
             for width in [60, 100] {
                 let buf = draw_at(&view, width);
                 let screen = text_in(&buf, buf.area);
-                let notice = crate::cli::serve::funnel_notice(reach);
+                let notice =
+                    crate::cli::serve::funnel_notice(reach, crate::cli::serve::NoticeSurface::Tui);
                 if let Some(notice) = notice {
                     assert!(screen.contains(notice), "{reach:?} at {width}: {screen}");
                 }
@@ -1421,7 +1422,11 @@ mod tests {
             FunnelReach::Ours,
             0,
         ));
-        let notice = crate::cli::serve::funnel_notice(FunnelReach::Unknown).unwrap();
+        let notice = crate::cli::serve::funnel_notice(
+            FunnelReach::Unknown,
+            crate::cli::serve::NoticeSurface::Tui,
+        )
+        .unwrap();
         for width in [60, 100] {
             let buf = draw_at(&view, width);
             let screen = text_in(&buf, buf.area);

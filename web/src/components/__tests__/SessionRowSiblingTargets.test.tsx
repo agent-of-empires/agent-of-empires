@@ -5,12 +5,7 @@ import { cleanup, fireEvent, screen } from "@testing-library/react";
 
 import type { SessionResponse } from "../../lib/types";
 import { EMPTY_OPTIMISTIC, optimisticForRow, optimisticKey, withOverride } from "../../lib/sidebarOptimistic";
-import {
-  recreateContainerBlock,
-  recreateContainerTitle,
-  resolveActionTargets,
-  type RecreateContainerBlock,
-} from "../sidebar/sessionActionTargets";
+import { recreateContainer, resolveActionTargets, type RecreateContainerBlock } from "../sidebar/sessionActionTargets";
 import { makeSession, makeWorkspace, openRowMenu, stubFetch } from "./fixtures";
 
 const sibling = (id: string, over: Partial<SessionResponse> = {}) => makeSession({ id, title: `title ${id}`, ...over });
@@ -65,10 +60,10 @@ describe("resolveActionTargets", () => {
       [{ ...boxed, status: "Deleting" }, "deleting"],
     ];
     const got = rows.map(([over]) => {
-      const s = sibling("s", over);
-      return [recreateContainerBlock(s, !!s.archived_at), recreateContainerTitle(s) ?? null];
+      const { block, title } = recreateContainer(sibling("s", over));
+      return [block, title];
     });
-    expect(got).toEqual(rows.map(([, block]) => [block, block === null ? "title s" : null]));
+    expect(got).toEqual(rows.map(([, block]) => [block, "title s"]));
   });
 
   it("hides Start while an archive is pending, and allows it once unarchiving", () => {

@@ -91,6 +91,41 @@ fn warn_unsupported_provider(tool: &str, version: &str, declared: &[String]) {
         "provider integration reports a version its declaration does not support; leaving status to pane detection");
 }
 
+/// Sessions already reported for each unusable-report kind, so the poll-time
+/// lookup warns once per tick loop rather than on every tick.
+static REPORT_FAILURES_WARNED: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<(String, String, ReportFailureKind)>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+/// Past this many remembered sessions the set is cleared, so a long-lived
+/// daemon bounds it while a live session at worst repeats one warning.
+const REPORT_FAILURES_WARNED_MAX: usize = 1024;
+
+/// An unusable report is an owned `Unknown` whichever kind it is, so the only
+/// thing that distinguishes them is what the operator should do next. Keyed per
+/// session: a later session failing the same way is a separate event and still
+/// logs.
+fn warn_unusable_report(instance_id: &str, tool: &str, failure: &ReportFailure) {
+    let mut warned = REPORT_FAILURES_WARNED
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if warned.len() >= REPORT_FAILURES_WARNED_MAX {
+        warned.clear();
+    }
+    if !warned.insert((instance_id.to_owned(), tool.to_owned(), failure.kind)) {
+        return;
+    }
+    tracing::warn!(
+        target: "plugin.agents",
+        %instance_id,
+        %tool,
+        kind = failure.kind.label(),
+        detail = %failure.detail,
+        fix = failure.kind.remedy(),
+        "provider integration report unusable; leaving the session to its owned status"
+    );
+}
+
 fn warn_reserved(plugin: &str, tool: &str, builtin: &str) {
     let mut warned = RESERVED_WARNED
         .lock()
@@ -858,6 +893,15 @@ pub(crate) const OWNED_RULE: &str = "agent_integration";
 /// Detection rule for an owned status with no readable report.
 pub(crate) const OWNED_UNAVAILABLE_RULE: &str = "agent_integration_unavailable";
 
+/// Whether the launch is too recent for a provider to have published yet. A
+/// report older than [`REPORT_MAX_AGE`] is stale, so the same window bounds how
+/// long an absent one is expected.
+fn in_launch_gap(instance: &Instance) -> bool {
+    instance
+        .capture_started_at
+        .is_some_and(|started| started.elapsed().is_ok_and(|age| age < REPORT_MAX_AGE))
+}
+
 /// Resolve ownership and the report against one registry snapshot.
 pub(crate) fn owned_status(
     instance: &Instance,
@@ -931,11 +975,13 @@ pub(crate) fn owned_status(
     let report = if pane_dead {
         None
     } else {
-        let read = plugin
-            .map(|plugin| read_report(&instance.id, tool, plugin))
-            .transpose()
-            .ok()
-            .flatten();
+        let read = plugin.and_then(|plugin| match read_report(&instance.id, tool, plugin) {
+            Ok(read) => Some(read),
+            Err(failure) => {
+                warn_unusable_report(&instance.id, tool, &failure);
+                None
+            }
+        });
         match read {
             Some(ReportRead::Snapshot(report)) => Some(report),
             // The provider is not the one the declaration describes, so its
@@ -944,31 +990,117 @@ pub(crate) fn owned_status(
                 warn_unsupported_provider(tool, &version, &declared);
                 return None;
             }
-            Some(ReportRead::Absent) | None => None,
+            Some(ReportRead::Absent) => {
+                // A provider publishes just after its launch, so this gap is the
+                // normal state and not something to warn about.
+                if !in_launch_gap(instance) {
+                    warn_unusable_report(
+                        &instance.id,
+                        tool,
+                        &ReportFailure::missing("no report for this launch"),
+                    );
+                }
+                None
+            }
+            None => None,
         }
     };
     session_status_override(true, pane_dead, report.as_ref().map(|report| report.status))
         .map(|status| (status, report.is_some()))
 }
 
-fn check_file(meta: &std::fs::Metadata) -> Result<()> {
-    ensure!(
-        meta.uid() == nix::unistd::geteuid().as_raw(),
-        "integration report has another owner"
-    );
-    ensure!(
-        meta.mode() & 0o7777 == 0o600,
-        "integration report must be mode 0600"
-    );
-    ensure!(
-        meta.len() <= MAX_REPORT_BYTES as u64,
-        "integration report exceeds size limit"
-    );
-    let modified = meta.modified()?;
-    ensure!(
-        modified.elapsed().is_ok_and(|age| age <= REPORT_MAX_AGE),
-        "integration report expired"
-    );
+/// Why a declared integration has no usable report.
+///
+/// A missing, stale, and rejected report all leave the session on the same
+/// owned `Unknown`, and each needs a different fix, so they are never collapsed
+/// into one "unavailable".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ReportFailureKind {
+    /// The provider has published nothing for this launch.
+    Missing,
+    /// A report exists but no longer describes the running provider.
+    Stale,
+    /// A report exists but cannot be trusted as this session's.
+    Rejected,
+}
+
+impl ReportFailureKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::Stale => "stale",
+            Self::Rejected => "rejected",
+        }
+    }
+
+    fn remedy(self) -> &'static str {
+        match self {
+            Self::Missing => "start the session and let its provider publish a report",
+            Self::Stale => "restart the session so its provider republishes",
+            Self::Rejected => "remove the report and let this session's provider publish a new one",
+        }
+    }
+}
+
+/// One unusable read. Its message is the same detail the reply path reports, so
+/// a refused reply and the daemon log never disagree about a report.
+#[derive(Debug)]
+struct ReportFailure {
+    kind: ReportFailureKind,
+    detail: String,
+}
+
+impl ReportFailure {
+    fn missing(detail: impl std::fmt::Display) -> Self {
+        Self::new(ReportFailureKind::Missing, detail)
+    }
+
+    fn stale(detail: impl std::fmt::Display) -> Self {
+        Self::new(ReportFailureKind::Stale, detail)
+    }
+
+    fn rejected(detail: impl std::fmt::Display) -> Self {
+        Self::new(ReportFailureKind::Rejected, detail)
+    }
+
+    /// `{:#}` keeps an anyhow chain, so a refused report still names the serde
+    /// cause or the openat errno instead of only the outer context.
+    fn new(kind: ReportFailureKind, detail: impl std::fmt::Display) -> Self {
+        Self {
+            kind,
+            detail: format!("{detail:#}"),
+        }
+    }
+}
+
+impl std::fmt::Display for ReportFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+
+impl std::error::Error for ReportFailure {}
+
+fn check_file(meta: &std::fs::Metadata) -> std::result::Result<(), ReportFailure> {
+    if meta.uid() != nix::unistd::geteuid().as_raw() {
+        return Err(ReportFailure::rejected(
+            "integration report has another owner",
+        ));
+    }
+    if meta.mode() & 0o7777 != 0o600 {
+        return Err(ReportFailure::rejected(
+            "integration report must be mode 0600",
+        ));
+    }
+    if meta.len() > MAX_REPORT_BYTES as u64 {
+        return Err(ReportFailure::rejected(
+            "integration report exceeds size limit",
+        ));
+    }
+    let modified = meta.modified().map_err(ReportFailure::rejected)?;
+    if !modified.elapsed().is_ok_and(|age| age <= REPORT_MAX_AGE) {
+        return Err(ReportFailure::stale("integration report expired"));
+    }
     Ok(())
 }
 
@@ -999,30 +1131,50 @@ fn read_snapshot(
     })
 }
 
-fn read_report(instance_id: &str, tool: &str, plugin: &super::LoadedPlugin) -> Result<ReportRead> {
-    let Some(dir) = dir_guard::open_instance_dir_read_only(instance_id)? else {
+fn read_report(
+    instance_id: &str,
+    tool: &str,
+    plugin: &super::LoadedPlugin,
+) -> std::result::Result<ReportRead, ReportFailure> {
+    let Some(dir) =
+        dir_guard::open_instance_dir_read_only(instance_id).map_err(ReportFailure::rejected)?
+    else {
         return Ok(ReportRead::Absent);
     };
     let leaf = format!("integration-{}.json", plugin.id());
     let Some((meta, bytes)) =
-        dir_guard::read_file_with_metadata_at(dir.as_fd(), &leaf, MAX_REPORT_BYTES + 1)?
+        dir_guard::read_file_with_metadata_at(dir.as_fd(), &leaf, MAX_REPORT_BYTES + 1)
+            .map_err(ReportFailure::rejected)?
     else {
-        return Ok(ReportRead::Absent);
+        // The read collapses an absent leaf with a symlink or a directory; the
+        // last two exist and can never be a report, so they are rejected rather
+        // than read as a report that has not arrived yet.
+        return match dir_guard::leaf_is_irregular(dir.as_fd(), &leaf)
+            .map_err(ReportFailure::rejected)?
+        {
+            true => Err(ReportFailure::rejected(
+                "integration report is not a regular file",
+            )),
+            false => Ok(ReportRead::Absent),
+        };
     };
     check_file(&meta)?;
-    ensure!(
-        bytes.len() <= MAX_REPORT_BYTES,
-        "integration report exceeds size limit"
-    );
-    let mut report: AgentIntegrationSnapshot =
-        serde_json::from_slice(&bytes).context("invalid integration report")?;
-    validate_report(&report, instance_id)?;
+    if bytes.len() > MAX_REPORT_BYTES {
+        return Err(ReportFailure::rejected(
+            "integration report exceeds size limit",
+        ));
+    }
+    let mut report: AgentIntegrationSnapshot = serde_json::from_slice(&bytes)
+        .context("invalid integration report")
+        .map_err(ReportFailure::rejected)?;
+    validate_report(&report, instance_id).map_err(ReportFailure::rejected)?;
     let integration = plugin
         .manifest
         .agent_integrations
         .iter()
         .find(|entry| entry.tool == tool)
-        .context("provider integration declaration is unavailable")?;
+        .context("provider integration declaration is unavailable")
+        .map_err(ReportFailure::rejected)?;
     if !integration.replies {
         report.prompt = None;
     }
@@ -1030,10 +1182,9 @@ fn read_report(instance_id: &str, tool: &str, plugin: &super::LoadedPlugin) -> R
     // Liveness first: an exited writer's report is stale whatever it names, so
     // an incompatible version from it keeps the owned `Unknown` rather than
     // handing the session back to pane rules.
-    ensure!(
-        crate::process::worker::is_pid_alive(report.writer_pid),
-        "integration writer exited"
-    );
+    if !crate::process::worker::is_pid_alive(report.writer_pid) {
+        return Err(ReportFailure::stale("integration writer exited"));
+    }
     if integration
         .provider_compat(&report.provider_version)
         .is_err()
@@ -3212,5 +3363,260 @@ command = "acme-omp-shim"
         let mut changed = snapshot();
         changed.provider_version = "1.3.0".into();
         assert!(!same_prompt(&snapshot(), &changed));
+    }
+
+    /// A declaration per consumer of the shared contract: the bundled OMP
+    /// provider and the featured Freebuf one.
+    fn report_plugin() -> super::super::LoadedPlugin {
+        let manifest = aoe_plugin_api::PluginManifest::from_toml_str(
+            r#"
+            id = "acme.agent-integration"
+            name = "Test Agent Integration"
+            version = "0.1.0"
+            api_version = 19
+            capabilities = ["session.integration"]
+
+            [[agent_integrations]]
+            tool = "omp"
+            provider_versions = ["^1.2"]
+
+            [[agent_integrations]]
+            tool = "freebuf"
+            provider_versions = ["^1.2"]
+            "#,
+        )
+        .unwrap();
+        super::super::LoadedPlugin {
+            manifest,
+            enabled: true,
+            trust: aoe_plugin_api::TrustLevel::Community,
+            validation: super::super::registry::ValidationState::Local,
+            source: None,
+            dir: None,
+            manifest_hash: String::new(),
+            granted: true,
+        }
+    }
+
+    fn report_failure(tool: &str, plugin: &super::super::LoadedPlugin) -> ReportFailure {
+        read_report("host-test", tool, plugin).expect_err("the report must be unusable")
+    }
+
+    /// An operator has to tell "the provider has not reported yet" apart from
+    /// "its report stopped describing the session" and from "its report is not
+    /// trustworthy", because each has a different fix.
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn unusable_reports_keep_missing_stale_and_rejected_apart() {
+        let (_guard, base, _tmp) = crate::hooks::test_support::BaseGuard::ready();
+        let plugin = report_plugin();
+        let dir = dir_guard::open_instance_dir("host-test").unwrap();
+        let leaf = format!("integration-{}.json", plugin.id());
+        let write = |report: &AgentIntegrationSnapshot| {
+            dir_guard::write_atomic(dir.as_fd(), &leaf, &serde_json::to_vec(report).unwrap())
+                .unwrap();
+        };
+        assert!(matches!(
+            read_report("host-test", "omp", &plugin).unwrap(),
+            ReportRead::Absent
+        ));
+
+        let mut foreign_owner = snapshot();
+        foreign_owner.instance_id = "another-session".into();
+        write(&foreign_owner);
+        let failure = report_failure("omp", &plugin);
+        assert_eq!(failure.kind, ReportFailureKind::Rejected);
+        assert!(failure.detail.contains("identity mismatch"), "{failure}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = base.join("host-test").join(&leaf);
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let failure = report_failure("omp", &plugin);
+            assert_eq!(failure.kind, ReportFailureKind::Rejected);
+            assert!(failure.detail.contains("mode 0600"), "{failure}");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        write(&snapshot());
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(base.join("host-test").join(&leaf))
+            .unwrap();
+        file.set_modified(SystemTime::now() - REPORT_MAX_AGE - Duration::from_secs(60))
+            .unwrap();
+        let failure = report_failure("omp", &plugin);
+        assert_eq!(failure.kind, ReportFailureKind::Stale);
+        assert!(failure.detail.contains("expired"), "{failure}");
+
+        let mut dead_writer = snapshot();
+        dead_writer.writer_pid = 2_000_000_000;
+        write(&dead_writer);
+        let failure = report_failure("omp", &plugin);
+        assert_eq!(failure.kind, ReportFailureKind::Stale);
+        assert!(failure.detail.contains("writer exited"), "{failure}");
+    }
+
+    /// A planted symlink or directory is not a report that has not arrived yet,
+    /// so it is rejected instead of being logged as missing.
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn a_non_regular_report_path_is_rejected() {
+        let (_guard, base, _tmp) = crate::hooks::test_support::BaseGuard::ready();
+        let plugin = report_plugin();
+        let _dir = dir_guard::open_instance_dir("host-test").unwrap();
+        let path = base
+            .join("host-test")
+            .join(format!("integration-{}.json", plugin.id()));
+        std::os::unix::fs::symlink("/tmp/elsewhere", &path).unwrap();
+        let failure = report_failure("omp", &plugin);
+        assert_eq!(failure.kind, ReportFailureKind::Rejected);
+        assert!(failure.detail.contains("not a regular file"), "{failure}");
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(
+            read_report("host-test", "omp", &plugin).unwrap(),
+            ReportRead::Absent
+        ));
+    }
+
+    /// A malformed report keeps the serde cause, so the log names what is wrong
+    /// with the file rather than only that it was refused.
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn a_malformed_report_keeps_its_cause() {
+        let (_guard, _base, _tmp) = crate::hooks::test_support::BaseGuard::ready();
+        let plugin = report_plugin();
+        let dir = dir_guard::open_instance_dir("host-test").unwrap();
+        let leaf = format!("integration-{}.json", plugin.id());
+        dir_guard::write_atomic(dir.as_fd(), &leaf, b"{").unwrap();
+        let failure = report_failure("omp", &plugin);
+        assert_eq!(failure.kind, ReportFailureKind::Rejected);
+        assert!(
+            failure.detail.contains("invalid integration report"),
+            "{failure}"
+        );
+        assert!(
+            failure.detail.split_once(": ").is_some(),
+            "the chain is kept, not only the outer context: {failure}"
+        );
+    }
+
+    /// The version decision comes from the report the running provider wrote,
+    /// never from whatever binary happens to be on `PATH`.
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn provider_compatibility_reads_the_report_not_the_path_executable() {
+        let (_guard, _base, tmp) = crate::hooks::test_support::BaseGuard::ready();
+        let bin = tmp.path().join("path-bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for tool in ["omp", "freebuf"] {
+            let executable = bin.join(tool);
+            std::fs::write(&executable, "#!/bin/sh\necho 2.0.0\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+            }
+        }
+        let _path = crate::session::test_support::path_prepended(&bin);
+        let plugin = report_plugin();
+        let dir = dir_guard::open_instance_dir("host-test").unwrap();
+        let leaf = format!("integration-{}.json", plugin.id());
+        let write = |report: &AgentIntegrationSnapshot| {
+            dir_guard::write_atomic(dir.as_fd(), &leaf, &serde_json::to_vec(report).unwrap())
+                .unwrap();
+        };
+        for tool in ["omp", "freebuf"] {
+            let mut report = snapshot();
+            report.provider_version = "1.9.0".into();
+            write(&report);
+            assert!(
+                matches!(
+                    read_report("host-test", tool, &plugin).unwrap(),
+                    ReportRead::Snapshot(_)
+                ),
+                "{tool}: a supported report stays trusted while PATH reports 2.0.0"
+            );
+            report.provider_version = "2.0.0".into();
+            write(&report);
+            match read_report("host-test", tool, &plugin).unwrap() {
+                ReportRead::UnsupportedVersion { version, declared } => {
+                    assert_eq!(version, "2.0.0", "{tool}");
+                    assert_eq!(declared, ["^1.2".to_string()], "{tool}");
+                }
+                other => panic!("{tool}: expected an incompatible version, got {other:?}"),
+            }
+        }
+    }
+
+    /// The daemon log names the kind and the fix once per tool and kind, so a
+    /// poll loop cannot bury the rest of the log in the same line.
+    #[test]
+    fn unusable_report_warnings_name_the_kind_and_fire_once() {
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::layer::SubscriberExt;
+
+        struct Kinds(Arc<Mutex<Vec<String>>>);
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Kinds {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                struct KindField(String);
+                impl tracing::field::Visit for KindField {
+                    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                        if field.name() == "kind" {
+                            self.0 = value.to_owned();
+                        }
+                    }
+                    fn record_debug(
+                        &mut self,
+                        field: &tracing::field::Field,
+                        value: &dyn std::fmt::Debug,
+                    ) {
+                        if field.name() == "kind" {
+                            self.0 = format!("{value:?}").trim_matches('"').to_owned();
+                        }
+                    }
+                }
+                let mut kind = KindField(String::new());
+                event.record(&mut kind);
+                if !kind.0.is_empty() {
+                    self.0.lock().unwrap().push(kind.0);
+                }
+            }
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(Kinds(seen.clone())),
+        );
+        let missing = || ReportFailure::missing("no report for this launch");
+        warn_unusable_report("session-a", "warn-test-omp", &missing());
+        warn_unusable_report("session-a", "warn-test-omp", &missing());
+        warn_unusable_report(
+            "session-a",
+            "warn-test-omp",
+            &ReportFailure::stale("integration report expired"),
+        );
+        warn_unusable_report(
+            "session-a",
+            "warn-test-freebuf",
+            &ReportFailure::rejected("integration report must be mode 0600"),
+        );
+        assert_eq!(
+            *seen.lock().unwrap(),
+            ["missing", "stale", "rejected"],
+            "each session, tool and kind reports once"
+        );
+        // A second session failing the same way is a new event, not the same one.
+        warn_unusable_report("session-b", "warn-test-omp", &missing());
+        assert_eq!(
+            *seen.lock().unwrap(),
+            ["missing", "stale", "rejected", "missing"]
+        );
     }
 }

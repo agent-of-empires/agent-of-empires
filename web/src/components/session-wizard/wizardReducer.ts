@@ -44,6 +44,8 @@ export interface WizardData {
   repoBases: Record<string, string>;
   customInstruction: string;
   initialPrompt: string;
+  /** Send the suggestion's source text as `issue_text`; the text itself stays out of state. */
+  includeIssueText: boolean;
   extraArgs: string;
   commandOverride: string;
   /** Set when the user edits an agent-step field after defaults were applied. */
@@ -154,6 +156,7 @@ export const initialData: WizardData = {
   profileDirty: false,
   customInstruction: "",
   initialPrompt: "",
+  includeIssueText: false,
   extraArgs: "",
   commandOverride: "",
   scratch: false,

@@ -25,15 +25,15 @@ these guidelines do not guarantee acceptance.
 
 ## Setup
 
-Install Rust, Git, and tmux. Node.js and npm are needed only for the web
-dashboard.
+Install Rust, Git, tmux, and [cargo-nextest](https://nexte.st) (`cargo install
+cargo-nextest --locked`). Node.js and npm are needed only for the web dashboard.
 
 ```sh
 git clone https://github.com/YOUR_USERNAME/agent-of-empires.git
 cd agent-of-empires
 git remote add upstream https://github.com/agent-of-empires/agent-of-empires.git
 cargo build
-cargo test --workspace
+cargo nextest run --workspace
 ```
 
 See [Development](docs/development.md) for local builds, logging, the web dev
@@ -80,7 +80,7 @@ Before requesting review, run:
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace
-cargo test --workspace
+cargo nextest run --workspace
 ```
 
 Web changes have additional checks in [web/AGENTS.md](web/AGENTS.md).
@@ -123,6 +123,14 @@ materially stale counts as a finding: give it the priority its impact warrants
 and name the document that must change. Do not ask for docs describing behavior
 the PR does not change; correcting documentation that is already wrong is in
 scope for any PR.
+
+Reviewers also check open issues and epics for architectural or design direction
+before approving. A change that works against an agreed plan, such as adding
+agent-specific code to core where the plan moves that behavior into a plugin
+(#5308, #5289), is a blocking finding even when it is locally correct; name the
+conflicting issue or ADR in the review. Behavior the plan keeps in core, such as
+pane fallback while a plugin can be missing or disabled (#5289), is not blocking
+under this rule.
 
 When the findings are few, none blocks under this rubric, and each fix is small,
 the reviewer may push the fixes to the PR branch instead of waiting on the
