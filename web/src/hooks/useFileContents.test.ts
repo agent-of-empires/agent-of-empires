@@ -179,4 +179,22 @@ describe("useFileContents", () => {
     expect(shown()).toBe("beta");
     expect(spy).toHaveBeenCalledTimes(3);
   });
+
+  it("re-fetches when the file returns to a cached revision while a newer one is still loading", async () => {
+    const { rerender, shown, open } = await mount("b.ts", "beta", 1);
+    await open("a.ts", "rev1-stale", 1);
+    let resolveRev2: (v: RichFileContentsResponse | null) => void = () => {};
+    spy.mockImplementationOnce(() => new Promise((r) => (resolveRev2 = r)));
+    rerender({ path: "a.ts", rev: 2 });
+    await waitFor(() => expect(spy).toHaveBeenCalledTimes(3));
+
+    spy.mockResolvedValueOnce(contents("a.ts", "rev1-fresh"));
+    rerender({ path: "a.ts", rev: 1 });
+    await waitFor(() => expect(spy).toHaveBeenCalledTimes(4));
+    await act(async () => resolveRev2(contents("a.ts", "rev2-late")));
+    await waitFor(() => expect(shown()).toBe("rev1-fresh"));
+    rerender({ path: "b.ts", rev: 1 });
+    expect(shown()).toBe("beta");
+    expect(spy).toHaveBeenCalledTimes(4);
+  });
 });

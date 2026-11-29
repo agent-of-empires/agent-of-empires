@@ -35,13 +35,16 @@ function cacheKeyFor(file: string, revision: number | string | undefined): strin
 }
 
 /** Keeps one revision per file: a key that returns to an earlier value must refetch, not reuse what a stale key cached. */
-function cachePut(file: string, key: string, value: RichFileContentsResponse) {
+function evictOtherRevisions(file: string, key: string) {
   for (const [k, e] of contentsCache) {
     if (e.file === file && k !== key) {
       contentsCache.delete(k);
       cacheBytes -= e.bytes;
     }
   }
+}
+
+function cachePut(file: string, key: string, value: RichFileContentsResponse) {
   const existing = contentsCache.get(key);
   if (existing) cacheBytes -= existing.bytes;
   contentsCache.delete(key);
@@ -112,6 +115,7 @@ export function useFileContents(
       }
       const file = fileKeyFor(sessionId, filePath, repoName, scope);
       const k = cacheKeyFor(file, externalRevision);
+      evictOtherRevisions(file, k);
       if (!force) {
         const hit = cacheGet(k);
         if (hit) {
