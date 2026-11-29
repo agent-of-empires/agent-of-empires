@@ -574,6 +574,10 @@ removed (read `agent_profile.clear_aliases` and `agent_profile.compact_aliases`)
 `claude_fullscreen` is deprecated in favor of `agent_profile.fullscreen` and is
 removed in the next minor release.
 
+Each row also carries `detect_as`, the session's persisted `detect_as` alias (empty
+when unset). A client that reads the session's prompt footer resolves the tool's
+detection manifest from `tool`, then from `detect_as`.
+
 **Example**
 
 ```bash
