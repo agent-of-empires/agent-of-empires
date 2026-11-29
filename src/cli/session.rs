@@ -686,6 +686,14 @@ fn refusal(error: DaemonClientError) -> anyhow::Error {
             code: Some(ApiErrorCode::SessionArchived),
             ..
         } => anyhow::anyhow!(crate::session::StartBlocked::Archived),
+        DaemonClientError::Status {
+            code: Some(ApiErrorCode::InvalidSnoozeDuration),
+            ..
+        } => anyhow::anyhow!(
+            "session.snooze_duration_minutes in the profile config must be between 1 and {} \
+             minutes; fix the setting or pass --minutes",
+            crate::session::config::SNOOZE_MAX_MINUTES
+        ),
         error => anyhow::anyhow!("{}", super::terminal_text(&error.to_string())),
     }
 }
@@ -3827,6 +3835,10 @@ mod daemon_route_tests {
                         ApiErrorCode::WorktreeRestoreFailed,
                         "Could not restore the worktree: path is occupied",
                     ),
+                    "snooze" => api_error_with_code_header(
+                        ApiErrorCode::InvalidSnoozeDuration,
+                        "snooze duration must be between 1 and 43200 minutes (got 0)",
+                    ),
                     _ => api_error_with_code_header(ApiErrorCode::LifecycleLocked, "busy"),
                 }
             }),
@@ -3847,6 +3859,12 @@ mod daemon_route_tests {
             let error = client.restore_session(id, "epoch").await.unwrap_err();
             assert_eq!(restore_refusal(error).to_string(), expected);
         }
+        let error = client.restore_session("snooze", "epoch").await.unwrap_err();
+        assert_eq!(
+            super::refusal(error).to_string(),
+            "session.snooze_duration_minutes in the profile config must be between 1 and 43200 \
+             minutes; fix the setting or pass --minutes"
+        );
         let error = client.restore_session("busy", "epoch").await.unwrap_err();
         assert!(restore_refusal(error).to_string().contains("busy"));
         server.abort();

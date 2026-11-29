@@ -17683,6 +17683,45 @@ async fn snooze_use_default_resolves_profile_config_on_the_daemon() -> anyhow::R
 }
 
 #[tokio::test]
+async fn snooze_use_default_names_an_out_of_range_profile_default() -> anyhow::Result<()> {
+    let _guard = crate::session::test_support::isolate_app_dir();
+    crate::session::config::update_config(|c| c.session.snooze_duration_minutes = 0)?;
+    let mut row = Instance::new("snooze-bad-default", "/tmp/snooze-bad-default");
+    row.source_profile = "receipt".into();
+    let id = row.id.clone();
+    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+    let storage = Storage::new("receipt", state.file_watch.clone())?;
+    storage.update(|rows, _| {
+        rows.push(row);
+        Ok(())
+    })?;
+    *state.canonical_metadata.write().await =
+        crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
+    state.runtime.publish(&state).await?;
+
+    let response = update_session_snooze(
+        State(state),
+        Path(id),
+        Ok(Json(UpdateSnoozeBody {
+            minutes: None,
+            use_default: true,
+        })),
+    )
+    .await
+    .into_response();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        response.headers()["AoE-Error-Code"],
+        "invalid_snooze_duration"
+    );
+    assert!(storage
+        .load()?
+        .iter()
+        .all(|row| row.snoozed_until.is_none()));
+    Ok(())
+}
+
+#[tokio::test]
 async fn snooze_rechecks_the_reservation_on_the_persisted_row() -> anyhow::Result<()> {
     let _guard = crate::session::test_support::isolate_app_dir();
     let mut row = Instance::new("snooze-stored-busy", "/tmp/snooze-stored-busy");

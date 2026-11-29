@@ -5163,7 +5163,10 @@ pub async fn update_session_snooze(
             .session
             .snooze_duration_minutes;
         if let Err(msg) = crate::session::validate_snooze_duration(minutes as u64) {
-            return api_error(StatusCode::BAD_REQUEST, "validation_failed", msg);
+            return crate::server::api::api_error_with_code_header(
+                crate::daemon::ApiErrorCode::InvalidSnoozeDuration,
+                msg,
+            );
         }
         Some(minutes)
     } else {

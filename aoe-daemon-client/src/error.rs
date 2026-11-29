@@ -73,6 +73,8 @@ pub enum ApiErrorCode {
     ProviderQueueFull,
     /// Restore could not recreate the session's worktree.
     WorktreeRestoreFailed,
+    /// The profile's default snooze duration is out of range.
+    InvalidSnoozeDuration,
     TerminalSwitchRefused(TerminalSwitchReason),
 }
 
@@ -137,6 +139,7 @@ impl ApiErrorCode {
             Self::ProviderRejected => "provider_rejected",
             Self::ProviderQueueFull => "provider_queue_full",
             Self::WorktreeRestoreFailed => "worktree_restore_failed",
+            Self::InvalidSnoozeDuration => "invalid_snooze_duration",
             Self::TerminalSwitchRefused(reason) => reason.as_str(),
         }
     }
@@ -190,7 +193,8 @@ impl ApiErrorCode {
             | Self::WorkingDirMissing
             | Self::BranchNotFound
             | Self::GroupSessionsRequired
-            | Self::UnknownAgent => StatusCode::BAD_REQUEST,
+            | Self::UnknownAgent
+            | Self::InvalidSnoozeDuration => StatusCode::BAD_REQUEST,
             Self::SmartRenameSkipped => StatusCode::CONFLICT,
             Self::SmartRenameFailed | Self::PluginPreviewFailed => StatusCode::BAD_GATEWAY,
             Self::SmartRenameTimeout => StatusCode::GATEWAY_TIMEOUT,
@@ -290,6 +294,7 @@ impl ApiErrorCode {
             b"provider_rejected" => Self::ProviderRejected,
             b"provider_queue_full" => Self::ProviderQueueFull,
             b"worktree_restore_failed" => Self::WorktreeRestoreFailed,
+            b"invalid_snooze_duration" => Self::InvalidSnoozeDuration,
             other => Self::TerminalSwitchRefused(
                 TerminalSwitchReason::ALL
                     .into_iter()
@@ -666,6 +671,13 @@ mod tests {
                 Some(ApiErrorCode::UnknownAgent),
             ),
             (StatusCode::CONFLICT, "unknown_agent", false, None),
+            (
+                StatusCode::BAD_REQUEST,
+                "invalid_snooze_duration",
+                false,
+                Some(ApiErrorCode::InvalidSnoozeDuration),
+            ),
+            (StatusCode::CONFLICT, "invalid_snooze_duration", false, None),
         ] {
             let mut headers = HeaderMap::new();
             headers.insert(ERROR_CODE_HEADER, HeaderValue::from_static(value));
