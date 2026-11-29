@@ -520,6 +520,7 @@ impl TranscriptModel {
             }
             Event::ElicitationResolved { nonce, answers, .. } => {
                 let id = format!("elicitation-{}", nonce.0);
+                // URL outcomes carry no answers, so they leave no row.
                 if answers.is_empty() || self.row_ids.contains(&id) {
                     return Vec::new();
                 }
