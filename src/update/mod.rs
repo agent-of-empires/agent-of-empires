@@ -274,17 +274,13 @@ pub async fn resolve_target(target: &Target) -> Result<String> {
                 .release_by_tag(GITHUB_OWNER, GITHUB_REPO, &release_tag_for(tag))
                 .await
                 .with_context(|| format!("no release found for {tag}"))?;
-            let tag_name = release.tag_name.clone();
+            let consistent =
+                release.tag_name == release_tag_for(tag) && tag_matches_title(&release);
             let info = (!release.draft).then(|| release_info_from(release));
-            // The installer rebuilds the download tag from the version, so the release must
-            // be the one asked for and its version must map back to its own tag.
             if let Some(info) = &info {
                 let typed = tag.trim_start_matches('v');
                 let wrong_prefix = typed.contains("-nightly.") && info.version != typed;
-                if wrong_prefix
-                    || tag_name != release_tag_for(tag)
-                    || release_tag(&info.version) != tag_name
-                {
+                if wrong_prefix || !consistent {
                     anyhow::bail!("no release found for {tag}");
                 }
             }
@@ -338,10 +334,17 @@ fn channel_releases(
             !r.draft
                 && r.prerelease == nightly
                 && r.tag_name.starts_with(NIGHTLY_TAG_PREFIX) == nightly
+                && tag_matches_title(r)
         })
         .map(release_info_from)
         .filter(|r| parse_version(&r.version).is_some())
         .collect()
+}
+
+/// The installer rebuilds the download tag from the version, so it must map back to the
+/// release's own tag.
+fn tag_matches_title(release: &crate::github::GitHubRelease) -> bool {
+    release_tag(&release_info_from(release.clone()).version) == release.tag_name
 }
 
 fn release_info_from(release: crate::github::GitHubRelease) -> ReleaseInfo {

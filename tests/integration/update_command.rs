@@ -294,6 +294,39 @@ fn update_explicit_nightly_tag_with_mismatched_title_is_rejected() {
     assert!(stderr.contains("no release found"), "stderr was: {stderr}");
 }
 
+/// A nightly whose title names another date is skipped by channel resolution, so the
+/// newest consistent nightly is chosen.
+#[test]
+#[serial_test::parallel]
+fn update_channel_nightly_skips_a_release_whose_title_names_another_date() {
+    let release = |tag: &str, name: &str| {
+        serde_json::json!({
+            "tag_name": tag,
+            "name": name,
+            "body": "",
+            "published_at": "2026-04-29T00:00:00Z",
+            "prerelease": true,
+        })
+    };
+    let good = release(
+        "nightly-29990101",
+        "Agent of Empires v999.0.0-nightly.29990101",
+    );
+    let bad = release(
+        "nightly-29990103",
+        "Agent of Empires v999.0.0-nightly.29990104",
+    );
+    let fixture = spawn_fixture_with(good.clone(), serde_json::json!([bad, good]));
+    let output = run_update(&fixture, &["--check", "--channel", "nightly"]);
+
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.contains("latest:  999.0.0-nightly.29990101"),
+        "stdout was: {stdout}"
+    );
+}
+
 /// An explicit target on an install that is not an install-script tarball is refused before
 /// any release lookup, so the refusal holds offline.
 #[test]
