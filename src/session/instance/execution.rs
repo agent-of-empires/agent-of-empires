@@ -3359,6 +3359,13 @@ impl ConversationState {
             ResumeIntent::Default => self.session_id.is_some(),
         }
     }
+
+    /// Whether this launch re-delivers a startup prompt that a conversation
+    /// already received. An explicit `Use` or `Fork` target has not been launched
+    /// with it yet, so its positional word is a new turn, not a replay.
+    pub(crate) fn replays_startup_prompt(&self) -> bool {
+        matches!(self.intent, ResumeIntent::Default) && self.session_id.is_some()
+    }
 }
 
 impl Instance {

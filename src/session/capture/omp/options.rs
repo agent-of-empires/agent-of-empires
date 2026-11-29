@@ -92,26 +92,36 @@ impl OmpCliCaptureOptions {
 /// Drops the positional messages OMP sends as turns. A relaunch of a conversation
 /// that already received them would deliver the prompt again.
 ///
-/// `command_awaits` says the command these arguments are appended to ends on an
-/// option waiting for its value, which the first word here supplies
-/// (`omp --model` + `haiku 'hi'`).
+/// `command` is the stored launch command these arguments extend, so both sides
+/// are parsed as one argument list: a trailing option takes the first word here
+/// as its value (`omp --model` + `haiku 'hi'`), unless that word is flag-shaped
+/// and the option does not accept one (`omp --plan` + `--model haiku 'hi'`, where
+/// `--model` keeps its own value).
 ///
 /// `None` means the argv could not be read, so the caller keeps it verbatim.
 /// Everything after `--` is a message, matching `OmpCliCaptureOptions::parse`.
-pub(crate) fn strip_startup_messages(extra_args: &str, command_awaits: bool) -> Option<String> {
+pub(crate) fn strip_startup_messages(command: &[String], extra_args: &str) -> Option<String> {
     let words = inspect_shell_syntax(extra_args).ok()?;
     let argv = shell_words::split(extra_args).ok()?;
     if words.len() != argv.len() {
         return None;
     }
-    let word = |index: usize| -> &str { &extra_args[words[index].start..words[index].end] };
+    let boundary = command.len();
     let mut kept: Vec<&str> = Vec::new();
+    let mut pending: Option<&str> = None;
     let mut index = 0;
-    if command_awaits && !argv.is_empty() {
-        kept.push(word(0));
-        index = 1;
-    }
-    while let Some(arg) = argv.get(index).map(String::as_str) {
+    while index < boundary + argv.len() {
+        let arg = boundary_word(command, extra_args, &words, index);
+        if let Some(flag) = pending {
+            pending = None;
+            if omp_flag_takes_value(flag, Some(arg)) {
+                if index >= boundary {
+                    kept.push(arg);
+                }
+                index += 1;
+                continue;
+            }
+        }
         if arg == "--" {
             break;
         }
@@ -119,16 +129,30 @@ pub(crate) fn strip_startup_messages(extra_args: &str, command_awaits: bool) -> 
             index += 1;
             continue;
         }
-        kept.push(word(index));
-        if omp_flag_takes_value(arg, argv.get(index + 1).map(String::as_str)) {
-            index += 1;
-            if index < argv.len() {
-                kept.push(word(index));
-            }
+        if index >= boundary {
+            kept.push(arg);
         }
+        pending = Some(arg);
         index += 1;
     }
     Some(kept.join(" "))
+}
+
+/// The word at `index` of the launch command followed by the extra arguments.
+/// Extra words keep their original quoting.
+fn boundary_word<'a>(
+    command: &'a [String],
+    extra_args: &'a str,
+    words: &[ShellWordInspection],
+    index: usize,
+) -> &'a str {
+    match command.get(index) {
+        Some(word) => word.as_str(),
+        None => {
+            let inspected = &words[index - command.len()];
+            &extra_args[inspected.start..inspected.end]
+        }
+    }
 }
 
 /// Whether `flag` takes the next word as its value, including the store flags
@@ -174,33 +198,6 @@ pub(super) fn omp_flag_consumes_next(flag: &str, next: Option<&str>) -> bool {
         && !flag.contains('=')
         && !VALUELESS_FLAGS.contains(&flag)
         && !next.starts_with('-')
-}
-
-/// Whether `flag` takes a value at all, so a command ending on it is waiting for
-/// the first word of the string appended to it.
-pub(super) fn omp_flag_awaits_value(flag: &str) -> bool {
-    omp_flag_has_optional_value(flag)
-        || STRING_FLAGS.contains(&flag)
-        || (flag.starts_with("--") && !flag.contains('=') && !VALUELESS_FLAGS.contains(&flag))
-}
-
-/// Whether the words of a launch command end on an option still waiting for its
-/// value. A flag-shaped value (`--system-prompt '--model'`) has already been
-/// consumed and is not waiting.
-pub(crate) fn command_awaits_value(command: &[String]) -> bool {
-    let mut awaits = false;
-    let mut index = 0;
-    while let Some(word) = command.get(index) {
-        if !word.starts_with('-') || word == "-" {
-            awaits = false;
-            index += 1;
-            continue;
-        }
-        let consumed = omp_flag_takes_value(word, command.get(index + 1).map(String::as_str));
-        awaits = !consumed && omp_flag_awaits_value(word);
-        index += if consumed { 2 } else { 1 };
-    }
-    awaits
 }
 
 /// Flags whose value `--resume`-style is optional: OMP falls back to a picker.
@@ -412,6 +409,11 @@ mod tests {
         .is_ok());
     }
 
+    /// Strips from extra arguments appended to a bare `omp` command.
+    fn strip_alone(extra_args: &str) -> Option<String> {
+        strip_startup_messages(&["omp".to_string()], extra_args)
+    }
+
     #[test]
     fn startup_messages_strip_but_options_keep_their_values() {
         for (args, expected) in [
@@ -436,40 +438,48 @@ mod tests {
             // Store flags take the next word even when it looks like a flag.
             ("--session-dir --model 'reply ok'", "--session-dir --model"),
             ("--cwd --model 'reply ok'", "--cwd --model"),
+            // An optional value keeps a following required value intact.
+            ("--plan --model haiku 'reply ok'", "--plan --model haiku"),
         ] {
-            assert_eq!(
-                strip_startup_messages(args, false).as_deref(),
-                Some(expected),
-                "{args}"
-            );
+            assert_eq!(strip_alone(args).as_deref(), Some(expected), "{args}");
         }
-        // An option ending the stored command keeps its value here.
-        assert_eq!(
-            strip_startup_messages("haiku 'Reply with exactly: ok'", true).as_deref(),
-            Some("haiku")
-        );
         // Opaque argv is left verbatim rather than guessed at.
-        assert_eq!(strip_startup_messages("--model $MODEL 'hi'", false), None);
+        assert_eq!(strip_alone("--model $MODEL 'hi'"), None);
     }
 
     #[test]
-    fn command_tail_awaits_a_value_only_when_the_option_is_unfilled() {
-        let awaits = |command: &[&str]| {
-            let words: Vec<String> = command.iter().map(|word| (*word).to_string()).collect();
-            command_awaits_value(&words)
+    fn a_trailing_option_takes_the_first_appended_word_only_when_it_can_be_a_value() {
+        let strip = |command: &[&str], extra_args: &str| {
+            let command: Vec<String> = command.iter().map(|word| (*word).to_string()).collect();
+            strip_startup_messages(&command, extra_args)
         };
-        for (command, expected) in [
-            (vec!["omp"], false),
-            (vec!["omp", "--model"], true),
-            (vec!["omp", "--cwd"], true),
-            (vec!["omp", "--yolo"], false),
-            (vec!["omp", "--model", "haiku"], false),
-            (vec!["--cwd", "/work", "omp"], false),
+        for (command, extra_args, expected) in [
+            (vec!["omp"], "haiku 'hi'", ""),
+            (vec!["omp", "--model"], "haiku 'hi'", "haiku"),
+            (vec!["omp", "--cwd"], "--model 'hi'", "--model"),
+            (vec!["omp", "--yolo"], "haiku 'hi'", ""),
+            (vec!["omp", "--model", "haiku"], "--yolo 'hi'", "--yolo"),
+            (vec!["--cwd", "/work", "omp"], "--yolo 'hi'", "--yolo"),
             // A flag-shaped value is already consumed, not waiting.
-            (vec!["omp", "--system-prompt", "--model"], false),
-            (vec!["omp", "--model=haiku"], false),
+            (vec!["omp", "--system-prompt", "--model"], "'hi'", ""),
+            (vec!["omp", "--model=haiku"], "--yolo 'hi'", "--yolo"),
+            // An optional value is not satisfied by a flag-shaped word, so the
+            // option that word names keeps its own required value.
+            (vec!["omp", "--plan"], "--model haiku 'hi'", "--model haiku"),
+            (vec!["omp", "--plan"], "haiku 'hi'", "haiku"),
+            (
+                vec!["omp", "--profile"],
+                "--model haiku 'hi'",
+                "--model haiku",
+            ),
+            // Everything after `--` in the command is a message.
+            (vec!["omp", "--"], "haiku 'hi'", ""),
         ] {
-            assert_eq!(awaits(&command), expected, "{command:?}");
+            assert_eq!(
+                strip(&command, extra_args).as_deref(),
+                Some(expected),
+                "{command:?} + {extra_args}"
+            );
         }
     }
 

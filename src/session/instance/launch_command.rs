@@ -1321,21 +1321,27 @@ impl Instance {
         )
     }
 
+    /// Whether this launch follows OMP's argv contract, as
+    /// `managed_argument_policy` decides: the `omp` tool, whose plugin
+    /// declaration may capture through the hook sidecar, or any declaration that
+    /// names OMP's capture backend.
+    fn launches_omp_argv(&self) -> bool {
+        self.tool == "omp"
+            || self.resolved_capture_backend() == Some(crate::agents::SessionCaptureBackend::Omp)
+    }
+
     /// Launch arguments for this launch. `omp` sends a bare word as a turn, so a
-    /// positional startup prompt is dropped when the launch resumes the conversation
-    /// that already received it instead of delivering it again.
+    /// positional startup prompt is dropped only when this launch replays the
+    /// conversation that already received it.
     fn launch_extra_args(&self) -> String {
-        if self.resolved_capture_backend() != Some(crate::agents::SessionCaptureBackend::Omp)
-            || !self.conversation_state().resumes()
-        {
+        if !self.launches_omp_argv() || !self.conversation_state().replays_startup_prompt() {
             return self.extra_args.clone();
         }
         let Ok(command) = shell_words::split(&self.get_launch_command()) else {
             return self.extra_args.clone();
         };
-        let awaits = crate::session::capture::command_awaits_value(&command);
         let Some(stripped) =
-            crate::session::capture::strip_startup_messages(&self.extra_args, awaits)
+            crate::session::capture::strip_startup_messages(&command, &self.extra_args)
         else {
             return self.extra_args.clone();
         };
@@ -3823,6 +3829,27 @@ sandbox = "unsupported"
         consumed.command = "omp --system-prompt --model".into();
         consumed.extra_args = "'Reply with exactly: ok'".into();
         assert_eq!(consumed.launch_extra_args(), "");
+        // A trailing optional value does not swallow the next option's own value.
+        let mut planned = custom.clone();
+        planned.command = "omp --plan".into();
+        planned.extra_args = "--model haiku 'Reply with exactly: ok'".into();
+        assert_eq!(planned.launch_extra_args(), "--model haiku");
+        // An explicit target has not received this prompt yet, so its turn is new.
+        for intent in [
+            ResumeIntent::Fork { from: sid.into() },
+            ResumeIntent::Use(sid.into()),
+        ] {
+            let mut explicit = custom.clone();
+            explicit.resume_intent = intent.clone();
+            assert_eq!(
+                explicit.launch_extra_args(),
+                "haiku 'Reply with exactly: ok'",
+                "{intent:?}"
+            );
+            // Once the one-shot fork is consumed, the restart strips it.
+            explicit.resume_intent = ResumeIntent::Default;
+            assert_eq!(explicit.launch_extra_args(), "haiku");
+        }
 
         resumed.set_agent_conversation(Some(sid.into()), Some(binding), None);
         let prepared = resumed
