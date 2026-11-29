@@ -996,7 +996,7 @@
       "id": "telemetry.feature-usage-signals",
       "kind": "live-playwright",
       "risk": "medium",
-      "specs": ["tests/live/onboarding.spec.ts", "tests/diff-comments.spec.ts"],
+      "specs": ["tests/live/onboarding.spec.ts", "tests/diff-comments.spec.ts", "src/hooks/useDiffFiles.test.ts"],
       "components": [
         "web/src/hooks/useDiffFiles.ts",
         "web/src/components/diff/comments/SendCommentsDialog.tsx",
