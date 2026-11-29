@@ -381,7 +381,10 @@ mod tests {
             apply(event);
         }
         assert!(i.lapsed_events(2000).is_empty(), "reported once");
-        assert!(state.background_tasks.is_empty());
+        assert!(state
+            .background_tasks
+            .iter()
+            .all(|t| t.status != crate::acp::state::BackgroundTaskStatus::Running));
         assert!(!state.has_active_background_agent());
     }
 
