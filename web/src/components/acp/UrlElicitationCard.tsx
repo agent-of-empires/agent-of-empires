@@ -79,7 +79,9 @@ export function UrlElicitationCard({ elicitation, onResolve }: Props) {
       <div className="flex flex-col gap-3 px-3 py-3">
         <p className="whitespace-pre-wrap break-words text-[13px] text-text-primary">{elicitation.message}</p>
         {url && <p className="break-all text-sm font-medium text-text-primary">{url.host}</p>}
-        <p className="select-text break-all font-mono text-[12px] text-text-secondary">{elicitation.url}</p>
+        <p className="select-text break-all font-mono text-[12px] text-text-secondary">
+          {url ? url.href : elicitation.url}
+        </p>
         {url?.protocol === "http:" && (
           <p className="text-xs text-status-error-text">This link is not encrypted (http).</p>
         )}
