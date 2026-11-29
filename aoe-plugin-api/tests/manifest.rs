@@ -1104,7 +1104,7 @@ skill_names = ["Skill"]
 
 #[test]
 fn agent_profile_round_trips_and_rejects_unknown_fields() {
-    let m = parse(30, PROFILE);
+    let m = parse(33, PROFILE);
     let profile = m.agent_integrations[0].profile.as_ref().unwrap();
     assert_eq!(profile.clear_aliases, ["/clear"]);
     assert_eq!(profile.card_aliases.execute, ["Bash"]);
@@ -1120,18 +1120,18 @@ fn agent_profile_round_trips_and_rejects_unknown_fields() {
         "fullscreen_probe = \"x\"\n",
     ] {
         let body = PROFILE.replace("todos = true\n", &format!("todos = true\n{extra}"));
-        let err = PluginManifest::from_toml_str(&manifest(30, &body)).unwrap_err();
+        let err = PluginManifest::from_toml_str(&manifest(32, &body)).unwrap_err();
         assert!(err.to_string().contains("unknown field"), "{extra}: {err}");
     }
 }
 
 #[test]
-fn agent_profile_requires_api_30() {
-    let errors = invalid(29, PROFILE);
+fn agent_profile_requires_api_33() {
+    let errors = invalid(32, PROFILE);
     assert!(
         errors
             .iter()
-            .any(|e| e.contains("agent_integrations[0].profile requires api_version >= 30")),
+            .any(|e| e.contains("agent_integrations[0].profile requires api_version >= 33")),
         "{errors:?}"
     );
 }
@@ -1352,10 +1352,10 @@ fn agent_profile_is_validated() {
         };
         match want {
             None => {
-                parse(30, &body);
+                parse(33, &body);
             }
             Some(want) => {
-                let errors = invalid(30, &body);
+                let errors = invalid(33, &body);
                 assert!(
                     errors.iter().any(|e| e.contains(want)),
                     "{want}: {errors:?}"

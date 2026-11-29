@@ -1963,8 +1963,8 @@ impl PluginManifest {
                     format!("agent_integrations[{i}].profile requires command"),
                 );
                 check(
-                    self.api_version >= 30,
-                    format!("agent_integrations[{i}].profile requires api_version >= 30"),
+                    self.api_version >= 33,
+                    format!("agent_integrations[{i}].profile requires api_version >= 33"),
                 );
                 validate_agent_profile(i, profile, &mut check);
             }
