@@ -1158,20 +1158,33 @@ fn tailnet_port_refusal(status: Option<&std::process::Output>) -> Option<String>
         })
 }
 
-/// Whether :443 holds only this daemon's private route: one `/` proxy to `port`, no Funnel.
+/// Whether :443 holds only this daemon's private route: one `/` proxy to exactly
+/// `http://127.0.0.1:<port>` (one trailing `/` allowed), no Funnel.
 fn tailnet_route_is_ours(status: Option<&std::process::Output>, port: u16) -> bool {
-    let public = status
-        .and_then(|out| serde_json::from_slice::<serde_json::Value>(&out.stdout).ok())
-        .is_some_and(|parsed| {
-            parsed
-                .get("AllowFunnel")
-                .and_then(|v| v.as_object())
-                .is_some_and(|m| {
-                    m.iter()
-                        .any(|(k, v)| on_port(k, TAILNET_HTTPS_PORT) && v.as_bool() == Some(true))
-                })
+    let Some(parsed) =
+        status.and_then(|out| serde_json::from_slice::<serde_json::Value>(&out.stdout).ok())
+    else {
+        return false;
+    };
+    let public = parsed
+        .get("AllowFunnel")
+        .and_then(|v| v.as_object())
+        .is_some_and(|m| {
+            m.iter()
+                .any(|(k, v)| on_port(k, TAILNET_HTTPS_PORT) && v.as_bool() == Some(true))
         });
-    !public && funnel_ownership(status, port, TAILNET_HTTPS_PORT) == FunnelOwnership::Ours
+    let target = format!("http://127.0.0.1:{port}");
+    let proxy_is_exact = parsed
+        .get("Web")
+        .and_then(|w| w.as_object())
+        .into_iter()
+        .flatten()
+        .filter(|(vhost, _)| on_port(vhost, TAILNET_HTTPS_PORT))
+        .filter_map(|(_, cfg)| cfg.pointer("/Handlers/~1/Proxy")?.as_str())
+        .all(|proxy| proxy.strip_suffix('/').unwrap_or(proxy) == target);
+    !public
+        && proxy_is_exact
+        && funnel_ownership(status, port, TAILNET_HTTPS_PORT) == FunnelOwnership::Ours
 }
 
 /// One shared budget for reading the status and turning the route off. It must stay under the
@@ -3647,6 +3660,38 @@ esac
         std::fs::remove_file(dir.path().join("serve-state")).unwrap();
         handle.shutdown().await;
         assert!(!argv_log(dir.path()).iter().any(|c| c == SERVE_OFF));
+    }
+
+    #[cfg(unix)]
+    fn status_output(json: &str) -> std::process::Output {
+        use std::os::unix::process::ExitStatusExt;
+        std::process::Output {
+            status: std::process::ExitStatus::from_raw(0),
+            stdout: json.as_bytes().to_vec(),
+            stderr: Vec::new(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_an_exact_proxy_target_is_a_route_aoe_may_remove() {
+        for (proxy, ours) in [
+            ("http://127.0.0.1:8081", true),
+            ("http://127.0.0.1:8081/", true),
+            ("http://127.0.0.1:8081/other", false),
+            ("http://127.0.0.1:8081?x=1", false),
+            ("https://127.0.0.1:8081", false),
+        ] {
+            let out = status_output(&TAILNET_ROUTE.replace("http://127.0.0.1:8081", proxy));
+            assert_eq!(tailnet_route_is_ours(Some(&out), 8081), ours, "{proxy}");
+        }
+
+        // Funnel's check stays prefix-tolerant on the path.
+        let out = status_output(&TAILNET_ROUTE.replace("8081\"", "8081/other\""));
+        assert_eq!(
+            funnel_ownership(Some(&out), 8081, TAILNET_HTTPS_PORT),
+            FunnelOwnership::Ours
+        );
     }
 
     #[cfg(unix)]
