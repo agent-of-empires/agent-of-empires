@@ -517,22 +517,23 @@ async fn conditional_cancel_after_the_turn_ended_is_stale_with_no_turn_seq() {
     assert_eq!(body["highest_seq"], 3);
 }
 
-/// With no worker, a matching token passes the gate and reaches the supervisor
-/// like an unconditional cancel; a body that is not JSON is a 400.
+/// With no worker, a matching token passes the gate and the supervisor answers
+/// it as a stale target; an unconditional cancel is a 404. A body that is not
+/// JSON is a 400.
 #[tokio::test]
 async fn cancel_body_is_optional_and_a_matching_token_passes_the_gate() {
     let _app_dir = crate::session::test_support::isolate_app_dir();
     let id = "sess-cancel-body".to_string();
     let state = state_with_live_turn(&id).await;
-    for body in [
-        axum::body::Bytes::new(),
-        axum::body::Bytes::from_static(b"{}"),
-        if_turn_seq(2),
+    for (body, expected) in [
+        (axum::body::Bytes::new(), StatusCode::NOT_FOUND),
+        (axum::body::Bytes::from_static(b"{}"), StatusCode::NOT_FOUND),
+        (if_turn_seq(2), StatusCode::CONFLICT),
     ] {
         let response = acp_cancel(State(state.clone()), Path(id.clone()), body)
             .await
             .into_response();
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(response.status(), expected);
     }
     let response = acp_cancel(
         State(state.clone()),
