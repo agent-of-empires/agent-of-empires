@@ -317,6 +317,11 @@ impl TaskTailer {
             if let Some(journal) = journal {
                 let _ = journal.await;
             }
+            // Keep owner validation and enqueue ordered against replacement starts.
+            let _publication = self.active.publication.lock().await;
+            if !self.active.owns(&self.task_id, &owner) {
+                return;
+            }
             // A stop that landed after tracking gave up still ends the task.
             let end = end.or_else(|| {
                 owner.stop.is_cancelled().then(|| TaskEnd {
@@ -325,11 +330,6 @@ impl TaskTailer {
                     ended_at: Timestamp::now(),
                 })
             });
-            // Keep owner validation and enqueue ordered against replacement starts.
-            let _publication = self.active.publication.lock().await;
-            if !self.active.owns(&self.task_id, &owner) {
-                return;
-            }
             if let Some(tx) = self.event_tx.upgrade() {
                 let _ = tx
                     .send(Event::BackgroundTaskFinished {
