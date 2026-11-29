@@ -25,7 +25,7 @@ pub use attachments::AttachmentBlob;
 pub use rate_limit::{RateLimitPark, ResetProvenance};
 pub use replay::ReplayPage;
 pub use search::ContentHit;
-pub use turns::{TerminalRepairProbe, UnresolvedBackgroundAgentLaunch};
+pub use turns::{CompletedTurn, TerminalRepairProbe, UnresolvedBackgroundAgentLaunch};
 
 /// Lifecycle and metadata events that do not count as session activity. All
 /// of them are also retention-pinned.
