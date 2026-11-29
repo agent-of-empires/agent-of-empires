@@ -6333,6 +6333,7 @@ fn session_response_from_instance_reports_managed_worktree_for_workspace_session
             branch_preexisting: false,
             base_branch: None,
             base_branch_override: None,
+            diff_base_generation: 0,
         }],
         created_at: crate::time::Timestamp::now(),
         cleanup_on_delete: true,
@@ -6772,6 +6773,7 @@ fn diff_repos_of_scopes_bases_per_workspace_repo() {
             branch_preexisting: false,
             base_branch: base.map(str::to_string),
             base_branch_override: over.map(str::to_string),
+            diff_base_generation: 0,
         }
     }
 
@@ -6950,97 +6952,99 @@ fn session_response_flags_a_working_directory_outside_any_repository() {
     }
 }
 
-/// The PATCH write lands on exactly the named repo, and the unnamed
-/// target still writes the session field. See #3329.
-#[test]
-fn apply_diff_base_override_writes_only_the_named_repo() {
-    let mut inst = make_test_instance();
-    inst.workspace_info = Some(crate::session::WorkspaceInfo {
-        branch: "feature/x".to_string(),
-        workspace_dir: "/ws".to_string(),
-        repos: ["api", "web"]
-            .iter()
-            .map(|n| crate::session::WorkspaceRepo {
-                name: n.to_string(),
-                source_path: format!("/src/{n}"),
-                branch: "feature/x".to_string(),
-                worktree_path: format!("/ws/{n}"),
-                main_repo_path: format!("/src/{n}"),
-                managed_by_aoe: true,
-                branch_preexisting: false,
-                base_branch: None,
-                base_branch_override: None,
-            })
-            .collect(),
-        created_at: crate::time::Timestamp::now(),
-        cleanup_on_delete: true,
-    });
+#[tokio::test]
+#[serial_test::serial]
+async fn diff_base_patch_is_conditional_on_the_generation_shared_with_the_cli() -> anyhow::Result<()>
+{
+    let _guard = crate::session::test_support::isolate_app_dir();
+    crate::session::purge_owners::initialize(&crate::session::get_app_dir()?)?;
+    crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir()?)?;
+    let mut row = Instance::new("diff base", "/tmp/diff-base");
+    row.source_profile = "receipt".into();
+    let id = row.id.clone();
+    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+    let storage = Storage::new("receipt", state.file_watch.clone())?;
+    storage.update(|rows, _| {
+        rows.push(row);
+        Ok(())
+    })?;
+    *state.canonical_metadata.write().await =
+        crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
 
-    apply_diff_base_override(&mut inst, Some("web"), Some("epic/checkout".to_string()));
-    let overrides: Vec<_> = inst
-        .all_repos()
-        .iter()
-        .map(|r| (r.name.as_str(), r.base_branch_override.as_deref()))
-        .collect();
-    assert_eq!(
-        overrides,
-        vec![("api", None), ("web", Some("epic/checkout"))]
-    );
-    assert_eq!(
-        inst.base_branch_override, None,
-        "a per-repo write must not touch the session field"
-    );
-
-    // Clearing one repo leaves its sibling alone.
-    apply_diff_base_override(&mut inst, Some("web"), None);
-    assert_eq!(inst.all_repos()[1].base_branch_override, None);
-
-    // The unnamed target is the session's own checkout.
-    apply_diff_base_override(&mut inst, None, Some("develop".to_string()));
-    assert_eq!(inst.base_branch_override.as_deref(), Some("develop"));
-}
-
-#[test]
-fn diff_base_target_defaults_only_an_unambiguous_workspace_repo() {
-    let with_repos = |names: &[&str]| {
-        let mut inst = make_test_instance();
-        if !names.is_empty() {
-            inst.workspace_info = Some(crate::session::WorkspaceInfo {
-                branch: "feature/x".to_string(),
-                workspace_dir: "/ws".to_string(),
-                repos: names
-                    .iter()
-                    .map(|n| crate::session::WorkspaceRepo {
-                        name: n.to_string(),
-                        source_path: format!("/src/{n}"),
-                        branch: "feature/x".to_string(),
-                        worktree_path: format!("/ws/{n}"),
-                        main_repo_path: format!("/src/{n}"),
-                        managed_by_aoe: true,
-                        branch_preexisting: false,
-                        base_branch: None,
-                        base_branch_override: None,
-                    })
-                    .collect(),
-                created_at: crate::time::Timestamp::now(),
-                cleanup_on_delete: true,
-            });
+    let patch = |id: String, base: Option<&str>, expected: Option<u64>| {
+        let state = state.clone();
+        let body = UpdateDiffBaseBody {
+            base_branch: base.map(str::to_string),
+            repo: None,
+            expected_generation: expected,
+        };
+        async move {
+            update_session_diff_base(State(state), Path(id), Ok(Json(body)))
+                .await
+                .into_response()
         }
-        inst
     };
-    let named = |n: &str| Some(n.to_string());
-    let cases: &[(&[&str], Option<String>, Result<Option<String>, ()>)] = &[
-        (&[], None, Ok(None)),
-        (&["api"], None, Ok(named("api"))),
-        (&["api"], named("api"), Ok(named("api"))),
-        (&["api"], named("web"), Err(())),
-        (&["api", "web"], None, Err(())),
-        (&["api", "web"], named("web"), Ok(named("web"))),
-    ];
-    for (repos, requested, want) in cases {
-        let got = diff_base_target(&with_repos(repos), requested.clone()).map_err(|_| ());
-        assert_eq!(&got, want, "{repos:?} {requested:?}");
-    }
+    let stored = || -> anyhow::Result<(Option<String>, u64)> {
+        let rows = storage.load()?;
+        Ok((
+            rows[0].base_branch_override.clone(),
+            rows[0].diff_base_generation,
+        ))
+    };
+
+    let response = patch(id.clone(), Some("main"), None).await;
+    let response = assert_response_status(response, StatusCode::OK, "unconditional").await;
+    drop(response);
+    assert_eq!(stored()?, (Some("main".into()), 1));
+
+    let response = patch(id.clone(), Some("develop"), Some(1)).await;
+    let response = assert_response_status(response, StatusCode::OK, "matching token").await;
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+    let body: serde_json::Value = serde_json::from_slice(&body)?;
+    assert_eq!(body["diff_base_generation"], 2);
+    assert_eq!(stored()?, (Some("develop".into()), 2));
+
+    // The CLI path writes through the same function, so a pending token goes stale.
+    storage.update(|rows, _| {
+        crate::session::diff_base::apply_diff_base_update(rows, &id, None, None, Some(2))?;
+        Ok(())
+    })?;
+    let before = std::fs::read(storage.sessions_path())?;
+    let response = patch(id.clone(), Some("release"), Some(2)).await;
+    let response = assert_response_status(response, StatusCode::CONFLICT, "stale token").await;
+    assert_eq!(
+        response.headers()[crate::daemon::ERROR_CODE_HEADER],
+        crate::daemon::ApiErrorCode::DiffBaseSuperseded.as_str()
+    );
+    assert_eq!(std::fs::read(storage.sessions_path())?, before);
+    assert_eq!(stored()?, (None, 3));
+
+    // Two writers holding the same token: exactly one wins.
+    let (a, b) = tokio::join!(
+        patch(id.clone(), Some("a"), Some(3)),
+        patch(id.clone(), Some("b"), Some(3))
+    );
+    let mut statuses = [a.status(), b.status()];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT]);
+    assert_eq!(stored()?.1, 4);
+
+    let response = patch("missing".into(), Some("x"), None).await;
+    assert_response_status(response, StatusCode::NOT_FOUND, "missing session").await;
+
+    storage.update(|rows, _| {
+        rows[0].trash();
+        Ok(())
+    })?;
+    let before = std::fs::read(storage.sessions_path())?;
+    let response = patch(id.clone(), Some("x"), None).await;
+    let response = assert_response_status(response, StatusCode::CONFLICT, "trashed").await;
+    assert_eq!(
+        response.headers()[crate::daemon::ERROR_CODE_HEADER],
+        crate::daemon::ApiErrorCode::SessionTrashed.as_str()
+    );
+    assert_eq!(std::fs::read(storage.sessions_path())?, before);
+    Ok(())
 }
 
 /// An expired snooze stays on disk for the next mutation to rewrite, but the
@@ -8344,6 +8348,7 @@ mod open_file {
                     branch_preexisting: false,
                     base_branch: None,
                     base_branch_override: None,
+                    diff_base_generation: 0,
                 }
             })
             .collect();
@@ -9693,6 +9698,7 @@ async fn rename_session_quiesces_structured_worker_only_on_profile_move() -> any
                         woke_idle_dormant: false,
                         prompt_ids: Vec::new(),
                         synthesized: false,
+                        origin_session: None,
                         no_revive: false,
                         origin: crate::daemon::PromptOrigin::Unknown,
                     },
@@ -10932,6 +10938,7 @@ fn native_runtime_frame_stays_readable_with_a_valid_full_text_queue() {
             created_at: "2026-01-01T00:00:00Z".into(),
             origin_device: None,
             origin_plugin: None,
+            origin_session: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         })
         .collect();
@@ -16223,6 +16230,7 @@ async fn an_account_swap_out_of_a_rate_limit_park_continues_the_interrupted_prom
         prompt_id: None,
         synthesized: false,
         origin_plugin: None,
+        origin_session: None,
         origin: crate::daemon::PromptOrigin::Unknown,
     };
     let limit = || Event::RateLimit {
@@ -17394,6 +17402,7 @@ async fn the_list_projects_each_queues_count_and_what_it_waits_on() {
         created_at: "2026-01-01T00:00:00Z".into(),
         origin_device: None,
         origin_plugin: None,
+        origin_session: None,
         origin: crate::daemon::PromptOrigin::Unknown,
     };
     // (id, queued texts, worker running, turn running, steerable, expected reason).
@@ -17476,6 +17485,7 @@ async fn the_list_projects_each_queues_count_and_what_it_waits_on() {
                 prompt_id: None,
                 synthesized: false,
                 origin_plugin: None,
+                origin_session: None,
                 origin: crate::daemon::PromptOrigin::Unknown,
             };
             state.acp_event_store.record(id, 2, &prompt).unwrap();

@@ -55,6 +55,8 @@ pub enum ApiErrorCode {
     InputLineBusy,
     SessionArchived,
     SessionTrashed,
+    /// A conditional diff-base write named a generation that is no longer current.
+    DiffBaseSuperseded,
     AccountSwapUnavailable,
     ModelPinned,
     UnknownAgent,
@@ -68,6 +70,7 @@ pub enum ApiErrorCode {
     ProviderSuperseded,
     ProviderMethodNotFound,
     ProviderRejected,
+    ProviderQueueFull,
     TerminalSwitchRefused(TerminalSwitchReason),
 }
 
@@ -116,6 +119,7 @@ impl ApiErrorCode {
             Self::InputLineBusy => "input_line_busy",
             Self::SessionArchived => "session_archived",
             Self::SessionTrashed => "session_trashed",
+            Self::DiffBaseSuperseded => "diff_base_superseded",
             Self::AccountSwapUnavailable => "account_swap_unavailable",
             Self::ModelPinned => "model_pinned",
             Self::UnknownAgent => "unknown_agent",
@@ -129,6 +133,7 @@ impl ApiErrorCode {
             Self::ProviderSuperseded => "provider_superseded",
             Self::ProviderMethodNotFound => "provider_method_not_found",
             Self::ProviderRejected => "provider_rejected",
+            Self::ProviderQueueFull => "provider_queue_full",
             Self::TerminalSwitchRefused(reason) => reason.as_str(),
         }
     }
@@ -163,6 +168,7 @@ impl ApiErrorCode {
             | Self::InputLineBusy
             | Self::SessionArchived
             | Self::SessionTrashed
+            | Self::DiffBaseSuperseded
             | Self::AccountSwapUnavailable
             | Self::ModelPinned => StatusCode::CONFLICT,
             Self::PendingTargetGone => StatusCode::NOT_FOUND,
@@ -172,7 +178,7 @@ impl ApiErrorCode {
             | Self::ProviderWorkerGone
             | Self::ProviderMethodNotFound
             | Self::ProviderRejected => StatusCode::BAD_GATEWAY,
-            Self::ProviderNoWorker => StatusCode::SERVICE_UNAVAILABLE,
+            Self::ProviderNoWorker | Self::ProviderQueueFull => StatusCode::SERVICE_UNAVAILABLE,
             Self::ProviderTimeout => StatusCode::GATEWAY_TIMEOUT,
             Self::ProviderSuperseded => StatusCode::CONFLICT,
             Self::TlsRequired => StatusCode::UPGRADE_REQUIRED,
@@ -264,6 +270,7 @@ impl ApiErrorCode {
             b"input_line_busy" => Self::InputLineBusy,
             b"session_archived" => Self::SessionArchived,
             b"session_trashed" => Self::SessionTrashed,
+            b"diff_base_superseded" => Self::DiffBaseSuperseded,
             b"account_swap_unavailable" => Self::AccountSwapUnavailable,
             b"model_pinned" => Self::ModelPinned,
             b"unknown_agent" => Self::UnknownAgent,
@@ -277,6 +284,7 @@ impl ApiErrorCode {
             b"provider_superseded" => Self::ProviderSuperseded,
             b"provider_method_not_found" => Self::ProviderMethodNotFound,
             b"provider_rejected" => Self::ProviderRejected,
+            b"provider_queue_full" => Self::ProviderQueueFull,
             other => Self::TerminalSwitchRefused(
                 TerminalSwitchReason::ALL
                     .into_iter()
@@ -565,6 +573,12 @@ mod tests {
                 "session_trashed",
                 false,
                 Some(ApiErrorCode::SessionTrashed),
+            ),
+            (
+                StatusCode::CONFLICT,
+                "diff_base_superseded",
+                false,
+                Some(ApiErrorCode::DiffBaseSuperseded),
             ),
             (StatusCode::FORBIDDEN, "session_archived", false, None),
             (

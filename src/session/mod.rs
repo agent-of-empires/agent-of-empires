@@ -17,6 +17,7 @@ pub mod conversation_carry;
 // serve daemon. See #2808.
 pub mod conversation_summary;
 pub mod deletion;
+pub mod diff_base;
 pub(crate) mod environment;
 pub mod fork;
 mod groups;

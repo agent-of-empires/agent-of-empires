@@ -39,7 +39,7 @@ impl AuthMode {
 #[derive(Args)]
 pub struct ServeArgs {
     /// Serve the private local API without opening TCP or a dashboard.
-    #[arg(long, conflicts_with_all = ["remote", "behind_proxy", "port", "host", "auth", "no_auth", "open", "passphrase", "allowed_host", "allowed_origin"])]
+    #[arg(long, conflicts_with_all = ["remote", "tailnet", "behind_proxy", "port", "host", "auth", "no_auth", "open", "passphrase", "allowed_host", "allowed_origin"])]
     pub core_only: bool,
 
     /// Port to listen on. Falls back to the `AOE_SERVE_PORT` environment
@@ -55,12 +55,12 @@ pub struct ServeArgs {
 
     /// Authentication mode: `token` (default, random URL token),
     /// `passphrase` (no token URL, passphrase login wall only),
-    /// or `none` (no auth at all, requires --behind-proxy).
+    /// or `none` (no auth at all, requires --behind-proxy or --tailnet).
     /// Mutually exclusive with --no-auth (which aliases --auth=none).
     #[arg(long, value_enum, conflicts_with = "no_auth")]
     pub auth: Option<AuthMode>,
 
-    /// Disable authentication (requires --behind-proxy).
+    /// Disable authentication (requires --behind-proxy or --tailnet).
     /// Alias for --auth=none.
     #[arg(long)]
     pub no_auth: bool,
@@ -68,8 +68,8 @@ pub struct ServeArgs {
     /// Mark this server as sitting behind a reverse proxy that
     /// terminates TLS upstream. Sets cookies as `; Secure` and trusts
     /// the `X-Forwarded-For` header from loopback peers. Does NOT auto-spawn a tunnel (unlike --remote).
-    /// Required when --auth=passphrase or --auth=none is combined with
-    /// a non-loopback bind.
+    /// Satisfies the requirement for --auth=passphrase or --auth=none
+    /// on a non-loopback bind, as does --tailnet.
     #[arg(long)]
     pub behind_proxy: bool,
 
@@ -144,6 +144,18 @@ pub struct ServeArgs {
     )]
     pub funnel_port: Option<crate::session::config::FunnelPort>,
 
+    /// Serve HTTPS at `https://<machine>.<tailnet>.ts.net`, reachable only
+    /// from inside your tailnet, with `tailscale serve` (not Funnel). Binds
+    /// loopback and removes the route on stop. Refuses to start when port 443
+    /// already has any Tailscale Serve or Funnel config.
+    #[arg(
+        long,
+        conflicts_with_all = [
+            "remote", "behind_proxy", "no_tailscale", "tunnel_name", "tunnel_url", "funnel_port",
+        ],
+    )]
+    pub tailnet: bool,
+
     /// Run as a background daemon (detach from terminal)
     #[arg(long)]
     pub daemon: bool,
@@ -159,7 +171,7 @@ pub struct ServeArgs {
     /// without parsing `ps`.
     ///
     /// `--status` is read-only and incompatible with every flag that
-    /// would change daemon state (`--stop`, `--daemon`, `--remote`) or
+    /// would change daemon state (`--stop`, `--daemon`, `--remote`, `--tailnet`) or
     /// the bind config of a fresh daemon (`--no-auth`, `--auth`,
     /// `--behind-proxy`, `--read-only`, `--passphrase`, `--port`,
     /// `--tunnel-name`, `--no-tailscale`, `--tunnel-url`, `--funnel-port`, `--open`,
@@ -168,7 +180,7 @@ pub struct ServeArgs {
     #[arg(
         long,
         conflicts_with_all = [
-            "stop", "daemon", "remote", "restart",
+            "stop", "daemon", "remote", "tailnet", "restart",
             "no_auth", "auth", "behind_proxy", "dangerously_allow_plaintext_remote",
             "read_only", "cityhall", "passphrase", "port",
             "tunnel_name", "no_tailscale", "tunnel_url", "funnel_port", "open",
@@ -204,7 +216,7 @@ pub struct ServeArgs {
     #[arg(
         long,
         conflicts_with_all = [
-            "stop", "status", "daemon", "daemon_child", "core_only", "remote", "rollback",
+            "stop", "status", "daemon", "daemon_child", "core_only", "remote", "tailnet", "rollback",
             "no_auth", "auth", "behind_proxy", "dangerously_allow_plaintext_remote",
             "read_only", "cityhall", "passphrase", "port", "host",
             "tunnel_name", "no_tailscale", "tunnel_url", "funnel_port", "open",
@@ -216,7 +228,7 @@ pub struct ServeArgs {
     /// Restore the retained managed launch, including a core replaced by the dashboard.
     #[arg(long, conflicts_with_all = [
         "stop", "status", "restart", "daemon", "daemon_child", "core_only",
-        "remote", "no_auth", "auth", "behind_proxy", "read_only", "cityhall",
+        "remote", "tailnet", "no_auth", "auth", "behind_proxy", "read_only", "cityhall",
         "passphrase", "port", "host", "tunnel_name", "no_tailscale",
         "tunnel_url", "funnel_port", "open", "allowed_host", "allowed_origin",
     ])]
@@ -248,11 +260,30 @@ impl ServeArgs {
             self.passphrase = resolve_launch_passphrase(self.passphrase.take(), None, || {
                 std::env::var("AOE_SERVE_PASSPHRASE").ok()
             });
+            if requested.is_none() {
+                self.fill_tunnel(crate::session::config::ServeConfig::load()?);
+            }
             self.resolve_port()?;
             self.resolve_funnel_port()?;
         }
         self.cityhall = self.cityhall || std::env::var_os("AOE_CITYHALL_MODE").is_some();
         Ok(())
+    }
+
+    /// Fresh autostart only: copy `[serve]` tunnel settings, which are inert while `remote` is off.
+    fn fill_tunnel(&mut self, configured: crate::session::config::ServeConfig) {
+        if !configured.remote {
+            return;
+        }
+        let non_blank = |value: Option<String>| {
+            value
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        self.remote = true;
+        self.no_tailscale = configured.no_tailscale;
+        self.tunnel_name = non_blank(configured.tunnel_name);
+        self.tunnel_url = non_blank(configured.tunnel_url);
     }
 
     /// Resolve the port: explicit `--port` wins; otherwise the build default
@@ -367,15 +398,15 @@ fn validate_auth_combination(
         bail!("--auth=none does not honor --passphrase; use --auth=passphrase instead.");
     }
 
-    // Reduced-auth modes on a non-loopback bind require an upstream
-    // proxy that terminates TLS.
+    // Reduced-auth modes on a non-loopback bind require a proxy that
+    // terminates TLS.
     if matches!(auth_mode, AuthMode::None | AuthMode::Passphrase) && !is_localhost && !behind_proxy
     {
         bail!(
             "Refusing to start with --auth={} on {}.\n\
-             Reduced-auth modes on a non-loopback bind require --behind-proxy,\n\
-             which signals that an upstream reverse proxy terminates TLS and\n\
-             forwards the client IP via X-Forwarded-For.",
+             Reduced-auth modes on a non-loopback bind require --behind-proxy or --tailnet,\n\
+             which signal that a proxy (an upstream reverse proxy or Tailscale\n\
+             Serve) terminates TLS in front of aoe.",
             auth_mode.as_cli_str(),
             host
         );
@@ -399,7 +430,7 @@ fn validate_auth_combination(
     // so only an operator-declared proxy can vouch for unauthenticated callers.
     if matches!(auth_mode, AuthMode::None) && !behind_proxy {
         bail!(
-            "Refusing to start with --auth=none without --behind-proxy.\n\
+            "Refusing to start with --auth=none without --behind-proxy or --tailnet.\n\
              Any process that can reach the TCP port, including sandbox containers\n\
              on Docker Desktop, OrbStack or Podman machine, would get full control.\n\
              Use the default token auth or --auth=passphrase. CLI access over the\n\
@@ -731,6 +762,8 @@ pub struct ServeLaunch {
     pub tunnel_name: Option<String>,
     pub tunnel_url: Option<String>,
     pub no_tailscale: bool,
+    #[serde(default)]
+    pub tailnet: bool,
     /// Absent in records written before `--funnel-port`: a restart fills it from the setting, a
     /// rollback with the 443 those builds ran on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -773,6 +806,7 @@ impl ServeLaunch {
             no_tailscale: self.no_tailscale,
             tunnel_url: self.tunnel_url.clone(),
             funnel_port: self.funnel_port,
+            tailnet: self.tailnet,
             daemon: true,
             stop: false,
             status: false,
@@ -800,7 +834,8 @@ impl ServeLaunch {
         args.core_only = requested.core_only;
         args.port = requested.port.or(args.port);
         args.host = requested.host;
-        args.remote = requested.remote;
+        args.tailnet = self.tailnet && requested.remote && !requested.no_tailscale;
+        args.remote = requested.remote && !args.tailnet;
         if !args.remote {
             args.tunnel_name = None;
             args.tunnel_url = None;
@@ -1112,7 +1147,7 @@ pub enum NoticeSurface {
     Cli,
 }
 
-/// The sentence shown while the Funnel URL is withdrawn, worded for `surface`.
+/// The sentence shown while the Funnel URL is withdrawn or tailnet-only, worded for `surface`.
 pub fn funnel_notice(
     reach: crate::server::tunnel::FunnelReach,
     surface: NoticeSurface,
@@ -1120,6 +1155,9 @@ pub fn funnel_notice(
     use crate::server::tunnel::FunnelReach;
     match (reach, surface) {
         (FunnelReach::Ours, _) => None,
+        (FunnelReach::Tailnet, _) => Some(
+            "Reachable from your tailnet only, not the public internet. Tailscale Funnel is off for this link.",
+        ),
         (FunnelReach::Lost, NoticeSurface::Tui) => Some(
             "Tailscale Funnel now routes to another server. This dashboard is reachable from this machine only. Restart Remote Access once the other server stops.",
         ),
@@ -1134,7 +1172,7 @@ pub fn funnel_notice(
 
 /// The `Funnel:` line of `aoe serve --status`, only for tailscale mode with a notice.
 fn funnel_status_line(mode: &str, reach: crate::server::tunnel::FunnelReach) -> Option<String> {
-    if mode != "tailscale" {
+    if !matches!(mode, "tailscale" | "tailnet") {
         return None;
     }
     funnel_notice(reach, NoticeSurface::Cli).map(|notice| format!("Funnel: {notice}"))
@@ -1147,6 +1185,7 @@ fn read_serve_mode_label() -> Option<&'static str> {
         "local" => Some("local"),
         "tunnel" => Some("tunnel"),
         "tailscale" => Some("tailscale"),
+        "tailnet" => Some("tailnet"),
         _ => None,
     }
 }
@@ -1470,7 +1509,7 @@ fn launch_is_replayable(pid: u32) -> Result<bool> {
 
 /// Who can restart the outdated Daemon at `pid`. A restart offer follows the
 /// startup migration offer's rule, so `--no-autostart` only ever gets the command.
-fn outdated_daemon_remedy(pid: u32) -> crate::daemon::OutdatedDaemonRemedy {
+pub(crate) fn outdated_daemon_remedy(pid: u32) -> crate::daemon::OutdatedDaemonRemedy {
     use crate::daemon::{DaemonIncarnation, OutdatedDaemonRemedy};
     if !launch_is_replayable(pid).unwrap_or(false) {
         return OutdatedDaemonRemedy::External;
@@ -1535,7 +1574,7 @@ async fn validate_launch_args(profile: &str, args: &ServeArgs) -> Result<AuthMod
             auth_mode,
             args.passphrase.is_some(),
             host_is_localhost(&args.host),
-            args.behind_proxy,
+            args.behind_proxy || args.tailnet,
             args.remote,
             &args.host,
         )?;
@@ -1544,11 +1583,18 @@ async fn validate_launch_args(profile: &str, args: &ServeArgs) -> Result<AuthMod
     validate_allowed_hosts(&args.allowed_host)?;
     validate_allowed_origins(&args.allowed_origin)?;
     if args.tunnel_name.is_some() && args.tunnel_url.is_none() {
-        bail!("Named tunnels require --tunnel-url to specify the hostname");
+        bail!("Named tunnels require --tunnel-url (`[serve] tunnel_url`) to specify the hostname");
+    }
+    if args.tunnel_url.is_some() && args.tunnel_name.is_none() {
+        bail!("--tunnel-url (`[serve] tunnel_url`) requires --tunnel-name (`[serve] tunnel_name`)");
     }
     if args.remote {
-        if args.passphrase.is_none() {
-            bail!("Remote exposure requires --passphrase or AOE_SERVE_PASSPHRASE");
+        if args
+            .passphrase
+            .as_deref()
+            .is_none_or(|p| p.trim().is_empty())
+        {
+            bail!("Remote exposure (`--remote` or `[serve] remote`) requires a non-empty --passphrase or AOE_SERVE_PASSPHRASE");
         }
         let dev_plugins: Vec<String> = crate::plugin::registry()
             .active()
@@ -1626,14 +1672,14 @@ pub async fn run(profile: &str, mut args: ServeArgs, startup: Option<ServeStartu
         tracing::warn!(target: "serve", "{msg}");
     }
 
-    let host = if args.remote {
+    let host = if args.remote || args.tailnet {
         "127.0.0.1".to_string()
     } else {
         args.host.clone()
     };
 
     // Warn about security implications of network binding (non-remote, non-localhost)
-    if !is_localhost && !args.remote {
+    if !is_localhost && !args.remote && !args.tailnet {
         eprintln!("==========================================================");
         eprintln!("  SECURITY WARNING: Binding to {}", args.host);
         eprintln!("==========================================================");
@@ -1710,7 +1756,13 @@ pub async fn run(profile: &str, mut args: ServeArgs, startup: Option<ServeStartu
         profile = %profile,
         host = %host,
         port = args.resolved_port(),
-        mode = if args.remote { "remote" } else { "local" },
+        mode = if args.remote {
+            "remote"
+        } else if args.tailnet {
+            "tailnet"
+        } else {
+            "local"
+        },
         auth = ?auth_mode,
         "starting foreground serve",
     );
@@ -1736,6 +1788,7 @@ pub async fn run(profile: &str, mut args: ServeArgs, startup: Option<ServeStartu
             tunnel_url: args.tunnel_url.as_deref(),
             no_tailscale: args.no_tailscale,
             funnel_port: args.funnel_port.unwrap_or_default().number(),
+            tailnet: args.tailnet,
             is_daemon: args.daemon_child,
             passphrase: args.passphrase.as_deref(),
             behind_proxy: args.behind_proxy,
@@ -2104,6 +2157,9 @@ fn daemon_child_args(args: &ServeArgs, profile: &str) -> Vec<String> {
     if args.remote {
         push(&["--remote"]);
     }
+    if args.tailnet {
+        push(&["--tailnet"]);
+    }
     if let Some(ref name) = args.tunnel_name {
         push(&["--tunnel-name", name]);
     }
@@ -2255,6 +2311,7 @@ async fn start_daemon(
         tunnel_name: args.tunnel_name.clone(),
         tunnel_url: args.tunnel_url.clone(),
         no_tailscale: args.no_tailscale,
+        tailnet: args.tailnet,
         funnel_port: args.funnel_port,
         allowed_host: args.allowed_host.clone(),
         allowed_origin: args.allowed_origin.clone(),
@@ -2273,7 +2330,7 @@ async fn start_daemon(
     let client = endpoint.daemon_client()?;
     // A remote child stops itself at the tunnel deadline with the reason in the log, so wait
     // past it rather than killing it first with nothing to say.
-    let readiness = if args.remote {
+    let readiness = if args.remote || args.tailnet {
         crate::server::startup::TUNNEL_STARTUP_DEADLINE + std::time::Duration::from_secs(15)
     } else {
         std::time::Duration::from_secs(60)
@@ -3615,6 +3672,7 @@ mod tests {
             tunnel_name: Some("named".to_string()),
             tunnel_url: Some("aoe.example.com".to_string()),
             no_tailscale: true,
+            tailnet: false,
             funnel_port: None,
             allowed_host: vec!["aoe.example.com".to_string()],
             allowed_origin: vec!["https://aoe.example.com:8443".to_string()],
@@ -3755,6 +3813,47 @@ mod tests {
     }
 
     #[test]
+    fn tailnet_conflicts_with_other_exposure_and_is_replayed_by_every_launch_path() {
+        use clap::Parser;
+        for other in [
+            &["--remote"][..],
+            &["--behind-proxy"],
+            &["--no-tailscale"],
+            &["--tunnel-name", "t"],
+            &["--funnel-port", "8443"],
+            &["--status"],
+            &["--restart"],
+            &["--rollback"],
+            &["--core-only"],
+        ] {
+            let mut argv = vec!["aoe", "serve", "--tailnet"];
+            argv.extend(other);
+            assert!(crate::cli::Cli::try_parse_from(&argv).is_err(), "{argv:?}");
+        }
+        // Reduced auth is accepted, as with --behind-proxy.
+        for auth in [&["--auth=passphrase"][..], &["--auth=none"], &["--no-auth"]] {
+            let mut argv = vec!["aoe", "serve", "--tailnet"];
+            argv.extend(auth);
+            assert!(crate::cli::Cli::try_parse_from(&argv).is_ok(), "{argv:?}");
+        }
+        let parsed = crate::cli::Cli::try_parse_from(["aoe", "serve", "--tailnet"]).unwrap();
+        let Some(crate::cli::Commands::Serve(args)) = parsed.command else {
+            unreachable!();
+        };
+        assert!(args.tailnet);
+        assert!(daemon_child_args(&args, "").contains(&"--tailnet".to_owned()));
+
+        let mut recorded = sample_launch();
+        recorded.tailnet = true;
+        let written = serde_json::to_value(&recorded).unwrap();
+        let read: ServeLaunch = serde_json::from_value(written).unwrap();
+        assert!(read.to_serve_args(None).tailnet);
+        let mut old = serde_json::to_value(sample_launch()).unwrap();
+        old.as_object_mut().unwrap().remove("tailnet");
+        assert!(!serde_json::from_value::<ServeLaunch>(old).unwrap().tailnet);
+    }
+
+    #[test]
     fn the_daemon_child_and_a_restart_carry_the_funnel_port() {
         use crate::session::config::{FunnelPort::*, ServeConfig};
         use clap::Parser;
@@ -3792,6 +3891,7 @@ mod tests {
             Ok(ServeConfig {
                 port: 9000,
                 funnel_port: Port10000,
+                ..ServeConfig::default()
             })
         };
         let mut funnel = sample_launch();
@@ -4158,6 +4258,40 @@ mod tests {
         assert!(tunnel.remote && tunnel.host == "127.0.0.1");
         let portless = recorded.overlay_tui_args(tui_args(&["aoe", "serve", "--daemon"]));
         assert_eq!(portless.port, Some(recorded.port));
+
+        let mut tailnet = sample_launch();
+        tailnet.tailnet = true;
+        tailnet.remote = false;
+        let request = |argv: &[&str]| tailnet.overlay_tui_args(tui_args(argv));
+        let kept = request(&[
+            "aoe",
+            "serve",
+            "--daemon",
+            "--remote",
+            "--host",
+            "127.0.0.1",
+        ]);
+        assert!(kept.tailnet && !kept.remote);
+        // Choosing Cloudflare replaces the recorded tailnet; clap rejects both together.
+        let cloudflare = request(&[
+            "aoe",
+            "serve",
+            "--daemon",
+            "--remote",
+            "--host",
+            "127.0.0.1",
+            "--no-tailscale",
+        ]);
+        assert!(!cloudflare.tailnet && cloudflare.remote && cloudflare.no_tailscale);
+        let child = daemon_child_args(&cloudflare, "");
+        let argv = [
+            &["aoe"][..],
+            &child.iter().map(String::as_str).collect::<Vec<_>>(),
+        ]
+        .concat();
+        assert!(tui_args(&argv).remote, "{child:?}");
+        let local = request(&["aoe", "serve", "--daemon", "--host", "0.0.0.0"]);
+        assert!(!local.tailnet && !local.remote);
         // clap requires `--remote` for the tunnel flags, so a Local restart must not replay them.
         assert_eq!((&local.tunnel_name, &local.tunnel_url), (&None, &None));
         assert_eq!(tunnel.tunnel_name, recorded.tunnel_name);
@@ -4748,6 +4882,178 @@ mod tests {
             }
         }
     }
+    mod autostart_tunnel_settings {
+        use super::super::{validate_launch_args, ServeArgs};
+        use crate::cli::{Cli, Commands};
+        use crate::session::config::{FunnelPort, ServeConfig};
+        use clap::Parser;
+        use serial_test::serial;
+
+        fn serve_args(argv: &[&str]) -> ServeArgs {
+            match Cli::try_parse_from(argv).expect("argv parses").command {
+                Some(Commands::Serve(args)) => args,
+                _ => panic!("expected a serve invocation"),
+            }
+        }
+
+        fn remote_config() -> ServeConfig {
+            ServeConfig {
+                remote: true,
+                ..ServeConfig::default()
+            }
+        }
+
+        #[test]
+        fn config_fills_tunnel_fields_only_while_remote_is_on() {
+            let mut off = serve_args(&["aoe", "serve", "--daemon"]);
+            off.fill_tunnel(ServeConfig {
+                no_tailscale: true,
+                tunnel_name: Some("aoe".into()),
+                tunnel_url: Some("aoe.example.com".into()),
+                ..ServeConfig::default()
+            });
+            assert!(!off.remote && !off.no_tailscale);
+            assert!(off.tunnel_name.is_none() && off.tunnel_url.is_none());
+
+            let mut named = serve_args(&["aoe", "serve", "--daemon"]);
+            named.fill_tunnel(ServeConfig {
+                tunnel_name: Some("aoe".into()),
+                tunnel_url: Some("aoe.example.com".into()),
+                ..remote_config()
+            });
+            assert!(named.remote && !named.no_tailscale);
+            assert_eq!(named.tunnel_name.as_deref(), Some("aoe"));
+            assert_eq!(named.tunnel_url.as_deref(), Some("aoe.example.com"));
+
+            let mut blank = serve_args(&["aoe", "serve", "--daemon"]);
+            blank.fill_tunnel(ServeConfig {
+                no_tailscale: true,
+                tunnel_name: Some("  ".into()),
+                tunnel_url: Some(String::new()),
+                ..remote_config()
+            });
+            assert!(blank.remote && blank.no_tailscale);
+            assert!(blank.tunnel_name.is_none() && blank.tunnel_url.is_none());
+
+            let mut padded = serve_args(&["aoe", "serve", "--daemon"]);
+            padded.fill_tunnel(ServeConfig {
+                tunnel_name: Some(" aoe ".into()),
+                tunnel_url: Some(" aoe.example.com ".into()),
+                ..remote_config()
+            });
+            assert_eq!(padded.tunnel_name.as_deref(), Some("aoe"));
+            assert_eq!(padded.tunnel_url.as_deref(), Some("aoe.example.com"));
+        }
+
+        #[test]
+        fn filled_tunnel_fields_drop_the_funnel_port() {
+            // (config, keeps a Funnel port)
+            for (config, funnel) in [
+                (remote_config(), true),
+                (
+                    ServeConfig {
+                        no_tailscale: true,
+                        ..remote_config()
+                    },
+                    false,
+                ),
+                (
+                    ServeConfig {
+                        tunnel_name: Some("aoe".into()),
+                        tunnel_url: Some("aoe.example.com".into()),
+                        ..remote_config()
+                    },
+                    false,
+                ),
+            ] {
+                let mut args = serve_args(&["aoe", "serve", "--daemon"]);
+                args.fill_tunnel(config);
+                args.fill_funnel_port(|| Ok(FunnelPort::Port8443)).unwrap();
+                assert_eq!(args.funnel_port.is_some(), funnel);
+            }
+        }
+
+        fn write_config(toml: &str) {
+            std::fs::write(crate::session::config::config_path().unwrap(), toml).unwrap();
+        }
+
+        const CONFIG: &str =
+            "[web]\nmcp_enabled = true\n[serve]\nremote = true\nno_tailscale = true\n";
+
+        #[test]
+        #[serial]
+        fn only_a_fresh_web_autostart_reads_the_tunnel_settings() {
+            let _guard = crate::session::test_support::isolate_app_dir();
+            write_config(CONFIG);
+            let _env = crate::session::test_support::EnvGuard::unset(&["AOE_SERVE_PASSPHRASE"]);
+
+            let mut fresh = serve_args(&["aoe", "serve", "--daemon"]);
+            fresh.resolve_launch(None).unwrap();
+            assert!(!fresh.core_only && fresh.remote && fresh.no_tailscale);
+
+            for requested in [
+                super::super::LaunchMode::Tcp,
+                super::super::LaunchMode::CoreOnly,
+            ] {
+                let mut explicit = serve_args(&["aoe", "serve", "--daemon"]);
+                explicit.resolve_launch(Some(requested)).unwrap();
+                assert!(!explicit.remote && !explicit.no_tailscale);
+            }
+
+            write_config("[serve]\nremote = true\n");
+            let mut core = serve_args(&["aoe", "serve", "--daemon"]);
+            core.resolve_launch(None).unwrap();
+            assert!(core.core_only && !core.remote);
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn config_filled_tunnel_settings_are_validated_like_flags() {
+            let _guard = crate::session::test_support::isolate_app_dir();
+            std::fs::create_dir_all(
+                crate::session::get_app_dir()
+                    .unwrap()
+                    .join("profiles/default"),
+            )
+            .unwrap();
+            let fill = |config: ServeConfig, passphrase: Option<&str>| {
+                let mut args = serve_args(&["aoe", "serve", "--daemon"]);
+                args.passphrase = passphrase.map(str::to_string);
+                args.fill_tunnel(config);
+                args
+            };
+
+            let url_only = fill(
+                ServeConfig {
+                    tunnel_url: Some("aoe.example.com".into()),
+                    ..remote_config()
+                },
+                Some("pw"),
+            );
+            let err = validate_launch_args("default", &url_only)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("requires --tunnel-name"), "{err}");
+
+            let name_only = fill(
+                ServeConfig {
+                    tunnel_name: Some("aoe".into()),
+                    ..remote_config()
+                },
+                Some("pw"),
+            );
+            let err = validate_launch_args("default", &name_only)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("require --tunnel-url"), "{err}");
+
+            let no_passphrase = fill(remote_config(), None);
+            let err = validate_launch_args("default", &no_passphrase)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("[serve] remote"), "{err}");
+        }
+    }
     mod profile_guard {
         use super::super::{run, run_control};
         use crate::cli::{Cli, Commands};
@@ -4851,6 +5157,7 @@ mod tests {
             tunnel_name: None,
             tunnel_url: None,
             no_tailscale: false,
+            tailnet: false,
             funnel_port: None,
             allowed_host: Vec::new(),
             allowed_origin: Vec::new(),

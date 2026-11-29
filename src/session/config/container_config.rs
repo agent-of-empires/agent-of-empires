@@ -5748,6 +5748,7 @@ mod tests {
                 branch_preexisting: false,
                 base_branch: None,
                 base_branch_override: None,
+                diff_base_generation: 0,
             }],
             created_at: crate::time::Timestamp::now(),
             cleanup_on_delete: true,

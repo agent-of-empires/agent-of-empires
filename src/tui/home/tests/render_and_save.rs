@@ -25,6 +25,7 @@ fn workspace_instance() -> Instance {
         branch_preexisting: false,
         base_branch: None,
         base_branch_override: None,
+        diff_base_generation: 0,
     };
     let mut inst = Instance::new("workspace-session", "/tmp/workspace");
     inst.workspace_info = Some(crate::session::WorkspaceInfo {

@@ -2283,9 +2283,13 @@ fn transcript_lines(
             }
             TranscriptRowKind::UserPrompt => {
                 // Note attachments so an image-only prompt doesn't look empty.
-                let mut text = match &row.origin_plugin {
-                    Some(plugin) => format!("[plugin {plugin}] {}", row.text),
-                    None => row.text.clone(),
+                let mut text = match (&row.origin_plugin, &row.origin_session) {
+                    (Some(plugin), _) => format!("[plugin {plugin}] {}", row.text),
+                    (None, Some(session)) => {
+                        let short: String = session.chars().take(8).collect();
+                        format!("[session {short}] {}", row.text)
+                    }
+                    (None, None) => row.text.clone(),
                 };
                 if !row.attachments.is_empty() {
                     text = format!("{text} [{} attachment(s)]", row.attachments.len());
@@ -5120,6 +5124,7 @@ mod tests {
                 attachments: Vec::new(),
                 synthesized: false,
                 origin_plugin: None,
+                origin_session: None,
                 origin: crate::daemon::PromptOrigin::Unknown,
             },
             Event::AgentMessageChunk {
@@ -5162,12 +5167,32 @@ mod tests {
                 attachments: Vec::new(),
                 synthesized: false,
                 origin_plugin: Some("cron".into()),
+                origin_session: None,
                 origin: crate::daemon::PromptOrigin::Unknown,
             }]));
         let rows = render_rows(&state, 80, 20, true);
         assert!(
             rows.iter()
                 .any(|row| row.contains("› [plugin cron] PR merged")),
+            "{rows:?}"
+        );
+
+        state
+            .transcript
+            .set_rows(server_rows(&[Event::UserPromptSent {
+                merged_prompt_ids: Vec::new(),
+                prompt_id: None,
+                text: "child done".into(),
+                attachments: Vec::new(),
+                synthesized: false,
+                origin_plugin: None,
+                origin_session: Some("0123456789abcdef".into()),
+                origin: crate::daemon::PromptOrigin::Mcp,
+            }]));
+        let rows = render_rows(&state, 80, 20, true);
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("› [session 01234567] child done")),
             "{rows:?}"
         );
     }

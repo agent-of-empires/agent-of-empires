@@ -55,11 +55,7 @@ import { clearDraft } from "./lib/acpDrafts";
 import { useOrphanSweep } from "./hooks/useOrphanSweep";
 import { AcpPrefsProvider } from "./lib/acpPrefs";
 import { SessionActionProvider } from "./components/sidebar/SessionActionProvider";
-import {
-  recreateContainerBlock,
-  recreateContainerTitle,
-  sessionActionEligible,
-} from "./components/sidebar/sessionActionTargets";
+import { recreateContainer, sessionActionEligible } from "./components/sidebar/sessionActionTargets";
 import { safeGetItem, safeRemoveItem } from "./lib/safeStorage";
 import { isAutomatedSession } from "./lib/onboarding";
 import { useWorkspaces } from "./hooks/useWorkspaces";
@@ -2501,8 +2497,7 @@ function AppContent({
                           onOpenAgentsPane={openAgentsPane}
                           serverReadOnly={caps.readOnly}
                           isSandboxed={session.is_sandboxed}
-                          recreateContainerTitle={recreateContainerTitle(session)}
-                          recreateContainerBlock={recreateContainerBlock(session, !!session.archived_at)}
+                          recreateContainer={recreateContainer(session)}
                           onSwitchToTerminal={
                             canSwitchToTerminal ? () => handleSwitchView(session.id, false) : undefined
                           }
