@@ -1104,25 +1104,24 @@ impl<S: BroadcastSink> Supervisor<S> {
         .await;
     }
 
-    /// Publishes a `Stopped` owed with no lease; a failed append stays owed.
+    /// Publishes a `Stopped` owed with no lease. A lease that appeared since
+    /// belongs to a replacement whose turns the old ones cannot reach, so the
+    /// entry is dropped. The id stays parked while the append fails or runs,
+    /// so a forget meanwhile removes it for good.
     fn settle_orphan_stop(&self, session_id: &str) {
-        if self.publish_user_stopped(session_id) {
-            return;
-        }
-        let lease = lock_recover(&self.lifecycle).current_lease(session_id);
-        match lease {
-            Some(lease) => {
-                lease.owe_stop_completion_with(Some("user_stopped"), StopTerminal::Publish)
-            }
-            None => {
-                lock_recover(&self.orphan_stops).insert(session_id.to_string());
-            }
+        if lock_recover(&self.lifecycle)
+            .current_lease(session_id)
+            .is_some()
+        {
+            lock_recover(&self.orphan_stops).remove(session_id);
+        } else if self.publish_user_stopped(session_id) {
+            lock_recover(&self.orphan_stops).remove(session_id);
         }
     }
 
     /// Drive every parked teardown once more.
     pub async fn retry_pending_teardowns(&self) {
-        let owed: Vec<_> = lock_recover(&self.orphan_stops).drain().collect();
+        let owed: Vec<_> = lock_recover(&self.orphan_stops).iter().cloned().collect();
         for id in owed {
             self.settle_orphan_stop(&id);
         }
@@ -2079,13 +2078,61 @@ mod tests {
     #[serial_test::serial]
     async fn forgetting_a_session_drops_its_orphaned_stopped() {
         let _home = isolate_home();
-        let (inner, store, _rx, _store_tmp) = channel_sink();
+        let (inner, _store, _rx, _store_tmp) = channel_sink();
         let sup = Supervisor::new(inner);
         let id = "orphan-deleted";
         lock_recover(&sup.orphan_stops).insert(id.into());
         sup.forget_session(id).unwrap();
+        assert!(lock_recover(&sup.orphan_stops).is_empty());
+    }
+
+    /// A failed append stays owed for the next pass, which publishes it once.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_failed_orphan_drain_keeps_the_stopped_owed() {
+        let _home = isolate_home();
+        let (inner, store, _rx, _store_tmp) = channel_sink();
+        let sink = Arc::new(CompletionAppendFailure {
+            inner,
+            fail_stopped: true,
+            failed: std::sync::atomic::AtomicBool::new(false),
+        });
+        let sup = Supervisor::new(sink);
+        let id = "orphan-drain-failure";
+        lock_recover(&sup.orphan_stops).insert(id.into());
         sup.retry_pending_teardowns().await;
+        assert!(lock_recover(&sup.orphan_stops).contains(id));
         assert!(store.replay_from(id, 0).is_empty());
+        sup.retry_pending_teardowns().await;
+        assert!(lock_recover(&sup.orphan_stops).is_empty());
+        let stopped = store
+            .replay_from(id, 0)
+            .into_iter()
+            .filter(|(_, event)| matches!(event, Event::Stopped { .. }))
+            .count();
+        assert_eq!(stopped, 1);
+    }
+
+    /// A replacement lease's live turn never receives the old turns' Stopped.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_orphaned_stopped_is_dropped_once_a_new_lease_exists() {
+        let _home = isolate_home();
+        let (inner, store, _rx, _store_tmp) = channel_sink();
+        let sup = Supervisor::new(inner);
+        let id = "orphan-replaced";
+        lock_recover(&sup.orphan_stops).insert(id.into());
+        let (client, _client_tx) =
+            crate::acp::acp_client::AcpClient::fake_for_test(AcpSessionId(id.into()));
+        sup.test_install_handle(id, client, WorkerKind::Attached, None)
+            .await;
+        sup.publish_next(id, &crate::acp::state::test_support::prompt("live turn"));
+        sup.retry_pending_teardowns().await;
+        assert!(lock_recover(&sup.orphan_stops).is_empty());
+        assert!(!store
+            .replay_from(id, 0)
+            .iter()
+            .any(|(_, event)| matches!(event, Event::Stopped { .. })));
     }
 
     #[tokio::test]
