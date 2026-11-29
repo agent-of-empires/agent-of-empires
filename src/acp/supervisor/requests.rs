@@ -165,15 +165,21 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     /// Cancel the current turn, or only the turn `expect` names. An
-    /// already-exited agent has no turn left: `Stale` for a named turn, a
-    /// no-op success for an unconditional cancel.
+    /// already-exited agent or missing worker has no turn left: `Stale` for a
+    /// named turn; an unconditional cancel is a no-op success when the agent
+    /// exited and `UnknownSession` when there is no worker.
     pub async fn cancel_prompt(
         &self,
         session_id: &str,
         expect: Option<TurnIdentity>,
     ) -> Result<CancelOutcome, SupervisorError> {
         debug!(target: "acp.supervisor", session = %session_id, "turn cancel requested");
-        let client = self.ready_client(session_id).await?;
+        let client = match self.ready_client(session_id).await {
+            Err(SupervisorError::UnknownSession(_)) if expect.is_some() => {
+                return Ok(CancelOutcome::Stale);
+            }
+            client => client?,
+        };
         match client.cancel_prompt(expect).await {
             Ok(outcome) => Ok(outcome),
             Err(AcpError::AgentExited) if expect.is_some() => Ok(CancelOutcome::Stale),
@@ -414,6 +420,23 @@ mod tests {
             .expect("context acknowledgement must wake the waiter")
             .unwrap());
         sup.test_remove_worker("s-isolated").await;
+    }
+
+    #[tokio::test]
+    async fn cancel_without_a_worker_is_stale_only_when_a_turn_is_named() {
+        let sup = Supervisor::new(VecSink::new());
+        let named = TurnIdentity {
+            generation: 1,
+            ordinal: 1,
+        };
+        assert!(matches!(
+            sup.cancel_prompt("s-gone", Some(named)).await,
+            Ok(CancelOutcome::Stale)
+        ));
+        assert!(matches!(
+            sup.cancel_prompt("s-gone", None).await,
+            Err(SupervisorError::UnknownSession(_))
+        ));
     }
 
     #[tokio::test]
