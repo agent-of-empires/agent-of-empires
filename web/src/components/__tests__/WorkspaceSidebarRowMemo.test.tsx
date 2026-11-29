@@ -11,13 +11,14 @@ vi.mock("../sidebar/rowModel", async (importOriginal) => {
 import * as rowModel from "../sidebar/rowModel";
 import { WorkspaceSidebar } from "../WorkspaceSidebar";
 import { SessionActionProvider } from "../sidebar/SessionActionProvider";
-import { buildSessionGroups } from "../../lib/sidebarGroups";
 import type { Workspace } from "../../lib/types";
-import { makeSession, makeWorkspace, stubFetch } from "./fixtures";
+import { makeSession, makeWorkspace, sidebarProps, stubFetch } from "./fixtures";
 
-type Props = React.ComponentProps<typeof WorkspaceSidebar>;
 const noop = () => {};
 const COUNT = 20;
+// Stable in the app; every other callback is rebuilt per render.
+const onSessionMutation = () => {};
+const onCreateSession = () => {};
 
 const workspace = (i: number, title = `row ${i}`): Workspace =>
   makeWorkspace(`w${i}`, [makeSession({ id: `s${i}`, title, project_path: `/repo-${i}`, group_path: "" })], {
@@ -33,42 +34,7 @@ const sidebar = (workspaces: Workspace[]) => (
     onSessionMutation={noop}
   >
     <WorkspaceSidebar
-      {...({
-        observedById: {},
-        runtimeEpoch: "boot",
-        onSessionMutation: noop,
-        groups: buildSessionGroups(workspaces, {
-          idleDecayWindowMs: 60_000,
-          sortMode: "lastActivity",
-          isCollapsed: () => false,
-        }),
-        nestedGroups: [],
-        orgGroups: [],
-        onToggleSubgroup: noop,
-        onToggleOrg: noop,
-        onToggleOrgRepo: noop,
-        onReorderWorkspaces: noop,
-        onReorderGroups: noop,
-        activeId: null,
-        activeSessionId: null,
-        open: true,
-        onOpenChange: noop,
-        onSelect: (...args: unknown[]) => void args,
-        onToggleGroup: noop,
-        onNew: () => {},
-        onCreateSession: noop,
-        savedProjects: [],
-        onAddProject: noop,
-        onEditProject: noop,
-        onRemoveProject: noop,
-        onSettings: noop,
-        sortMode: "lastActivity",
-        onSortModeChange: noop,
-        pluginSortRef: null,
-        onPluginSortChange: noop,
-        axis: "group",
-        onAxisChange: noop,
-      } satisfies Props)}
+      {...sidebarProps(workspaces, { onSelect: (...args: unknown[]) => void args, onSessionMutation, onCreateSession })}
     />
   </SessionActionProvider>
 );
