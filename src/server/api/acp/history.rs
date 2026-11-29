@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::acp::event_store::ReplaySnapshot;
 use crate::acp::protocol::{
     ContextPrimerQuery, ContextPrimerResponse, FilesResponse, ReplayQuery, ReplayResponse,
 };
@@ -432,7 +433,7 @@ pub async fn acp_replay(
         .unwrap_or(DEFAULT_REPLAY_PAGE)
         .clamp(1, MAX_REPLAY_PAGE);
     let backward = q.before.is_some();
-    let (page, history_identity) = if q.view.as_deref() == Some("retained") {
+    let (snapshot, history_identity) = if q.view.as_deref() == Some("retained") {
         match state.acp_event_store.retained_page(
             &id,
             q.since,
@@ -440,7 +441,7 @@ pub async fn acp_replay(
             limit,
             q.history_identity.as_deref(),
         ) {
-            Ok(Some((page, identity))) => (page, Some(identity)),
+            Ok(Some((snapshot, identity))) => (snapshot, Some(identity)),
             Ok(None) => {
                 return (StatusCode::CONFLICT, "retained history changed during read")
                     .into_response()
@@ -448,14 +449,20 @@ pub async fn acp_replay(
             Err(error) => return blocking_failed("retained history read failed", error),
         }
     } else {
-        let page = match q.before {
-            Some(before) => state
+        let snapshot = match q.before {
+            Some(before) => {
+                let page = state
+                    .acp_event_store
+                    .replay_page_before(&id, before, Some(limit));
+                ReplaySnapshot { page, floor: None }
+            }
+            None => state
                 .acp_event_store
-                .replay_page_before(&id, before, Some(limit)),
-            None => state.acp_event_store.replay_page(&id, q.since, Some(limit)),
+                .replay_page_with_floor(&id, q.since, Some(limit)),
         };
-        (page, None)
+        (snapshot, None)
     };
+    let ReplaySnapshot { page, floor } = snapshot;
     let (highest_seq, lowest_seq, next_cursor, has_more) = (
         page.highest_seq,
         page.lowest_seq,
@@ -487,10 +494,8 @@ pub async fn acp_replay(
             .collect();
         (frames, None)
     };
-    let lost = !backward && {
-        let (floor, head) = state.acp_event_store.retained_bounds(&id);
-        crate::acp::event_store::cursor_outside_retained(q.since, floor, head)
-    };
+    let lost =
+        !backward && crate::acp::event_store::cursor_outside_retained(q.since, floor, highest_seq);
     Json(ReplayResponse {
         frames,
         lost,

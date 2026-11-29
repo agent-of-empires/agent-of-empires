@@ -29,19 +29,22 @@ pub fn cursor_outside_retained(since: u64, floor: Option<u64>, highest_seq: u64)
     }
 }
 
-impl EventStore {
-    /// `(replay floor, highest seq)` for cursor validity. The floor skips pinned rows that
-    /// outlive pruning, so it is not the lowest stored seq.
-    pub fn retained_bounds(&self, session_id: &str) -> (Option<u64>, u64) {
-        let floor = events::replay_floor(
-            &self.reader(),
-            &self.schema,
-            session_id,
-            super::RETENTION_PINNED_EVENT_DISCRIMINANTS,
-        );
-        (floor, self.highest_seq(session_id))
-    }
+/// A replay page with the replay floor read in the same snapshot, so retention cannot move
+/// between the rows, the head and the floor.
+pub struct ReplaySnapshot {
+    pub page: ReplayPage,
+    /// Lowest seq a forward cursor can resume from; see `events::replay_floor`.
+    pub floor: Option<u64>,
+}
 
+impl std::ops::Deref for ReplaySnapshot {
+    type Target = ReplayPage;
+    fn deref(&self) -> &ReplayPage {
+        &self.page
+    }
+}
+
+impl EventStore {
     /// All events with `seq < before`, oldest first.
     pub fn replay_before(&self, session_id: &str, before: u64) -> Vec<(u64, Event)> {
         let rows = events::scan(
@@ -95,6 +98,30 @@ impl EventStore {
         page
     }
 
+    /// Like `replay_page`, with the replay floor from the same snapshot.
+    pub fn replay_page_with_floor(
+        &self,
+        session_id: &str,
+        since: u64,
+        limit: Option<usize>,
+    ) -> ReplaySnapshot {
+        let (page, floor) = self.page_with(
+            session_id,
+            SeqBound::After(since),
+            Order::Asc,
+            limit,
+            |conn| {
+                events::replay_floor(
+                    conn,
+                    &self.schema,
+                    session_id,
+                    super::RETENTION_PINNED_EVENT_DISCRIMINANTS,
+                )
+            },
+        );
+        ReplaySnapshot { page, floor }
+    }
+
     /// Up to `limit` events closest below `before`, oldest first. When older
     /// events remain, a leading partial turn is trimmed so pages start on a
     /// user turn boundary.
@@ -142,8 +169,8 @@ impl EventStore {
         before: Option<u64>,
         limit: usize,
         expected_identity: Option<&str>,
-    ) -> anyhow::Result<Option<(ReplayPage, String)>> {
-        let (rows, highest_seq, lowest_seq, identity) = {
+    ) -> anyhow::Result<Option<(ReplaySnapshot, String)>> {
+        let (rows, highest_seq, lowest_seq, floor, identity) = {
             let mut conn = self.read_conn();
             let tx = conn.transaction()?;
             let identity = super::identity::read(&tx, session_id)?;
@@ -164,6 +191,12 @@ impl EventStore {
             )?;
             let highest_seq = highest.map(u64::try_from).transpose()?.unwrap_or(0);
             let lowest_seq = lowest.map(u64::try_from).transpose()?;
+            let floor = events::replay_floor(
+                &tx,
+                &self.schema,
+                session_id,
+                super::RETENTION_PINNED_EVENT_DISCRIMINANTS,
+            );
             let (comparison, order, cursor) = match before {
                 Some(before) if before > i64::MAX as u64 => ("<=", "DESC", before),
                 Some(before) => ("<", "DESC", before),
@@ -186,7 +219,7 @@ impl EventStore {
                 found.collect::<rusqlite::Result<Vec<_>>>()?
             };
             tx.commit()?;
-            (rows, highest_seq, lowest_seq, identity)
+            (rows, highest_seq, lowest_seq, floor, identity)
         };
         #[cfg(test)]
         self.pause_retained_read(
@@ -198,12 +231,15 @@ impl EventStore {
             events.reverse();
         }
         Ok(Some((
-            ReplayPage {
-                events,
-                last_scanned_seq,
-                has_more,
-                highest_seq,
-                lowest_seq,
+            ReplaySnapshot {
+                page: ReplayPage {
+                    events,
+                    last_scanned_seq,
+                    has_more,
+                    highest_seq,
+                    lowest_seq,
+                },
+                floor,
             },
             identity,
         )))
@@ -216,6 +252,18 @@ impl EventStore {
         order: Order,
         limit: Option<usize>,
     ) -> ReplayPage {
+        self.page_with(session_id, bound, order, limit, |_| ()).0
+    }
+
+    /// Read a page and run `extra` on the same snapshot connection.
+    fn page_with<T>(
+        &self,
+        session_id: &str,
+        bound: SeqBound,
+        order: Order,
+        limit: Option<usize>,
+        extra: impl FnOnce(&rusqlite::Connection) -> T,
+    ) -> (ReplayPage, T) {
         let conn = self.reader();
         // One snapshot, so the bounds agree with the rows while writes land.
         let snapshot = conn
@@ -229,15 +277,17 @@ impl EventStore {
         // One probe row past `limit` detects `has_more` without a second query.
         let probe = limit.map(|n| n.saturating_add(1));
         let rows = events::scan(&conn, &self.schema, session_id, bound, order, probe);
+        let extra = extra(&conn);
         drop(snapshot);
         let (events, last_scanned_seq, has_more) = decode_rows(session_id, rows, limit);
-        ReplayPage {
+        let page = ReplayPage {
             events,
             last_scanned_seq,
             has_more,
             highest_seq,
             lowest_seq,
-        }
+        };
+        (page, extra)
     }
 }
 
@@ -275,6 +325,11 @@ fn is_user_turn_boundary(ev: &Event) -> bool {
 mod tests {
     use super::super::test_support::*;
     use super::*;
+
+    fn bounds(store: &EventStore, session_id: &str) -> (Option<u64>, u64) {
+        let snapshot = store.replay_page_with_floor(session_id, 0, Some(1));
+        (snapshot.floor, snapshot.highest_seq)
+    }
 
     #[tokio::test]
     async fn fixture_event_store_survives_app_state_drop() {
@@ -476,9 +531,9 @@ mod tests {
     #[test]
     fn cursor_validity_follows_the_retained_window() {
         let (_tmp, store) = open_store(0);
-        assert_eq!(store.retained_bounds("s-1"), (None, 0));
+        assert_eq!(bounds(&store, "s-1"), (None, 0));
         record_from(&store, "s-1", 5, (5..=8).map(|_| Event::ThinkingStarted));
-        let (lowest, highest) = store.retained_bounds("s-1");
+        let (lowest, highest) = bounds(&store, "s-1");
         assert_eq!((lowest, highest), (Some(5), 8));
         // (since, outside) at and around each edge of the window.
         for (since, outside) in [
@@ -514,7 +569,7 @@ mod tests {
         record_from(&store, "s-1", 3, (3..=40).map(|_| Event::ThinkingStarted));
         let lowest = store.lowest_seq("s-1").unwrap();
         assert!(lowest <= 2, "the pinned row outlives pruning");
-        let (floor, highest) = store.retained_bounds("s-1");
+        let (floor, highest) = bounds(&store, "s-1");
         let floor = floor.unwrap();
         assert!(floor > 10, "floor skips the pinned row: {floor}");
         assert!(cursor_outside_retained(10, Some(floor), highest));
@@ -524,7 +579,7 @@ mod tests {
         let (_tmp, store) = open_store(1000);
         store.record("s-2", 1, &pinned).unwrap();
         record_from(&store, "s-2", 2, (2..=5).map(|_| Event::ThinkingStarted));
-        let (floor, highest) = store.retained_bounds("s-2");
+        let (floor, highest) = bounds(&store, "s-2");
         assert!(!cursor_outside_retained(0, floor, highest));
     }
 
@@ -543,7 +598,7 @@ mod tests {
             [1, 3, 4],
             "seq 2 pruned"
         );
-        let (floor, highest) = store.retained_bounds("s-1");
+        let (floor, highest) = bounds(&store, "s-1");
         assert!(cursor_outside_retained(1, floor, highest));
         assert!(!cursor_outside_retained(4, floor, highest));
 
@@ -551,7 +606,7 @@ mod tests {
         for seq in 1..=3 {
             store.record("s-2", seq, &pinned()).unwrap();
         }
-        let (floor, highest) = store.retained_bounds("s-2");
+        let (floor, highest) = bounds(&store, "s-2");
         assert!(!cursor_outside_retained(0, floor, highest));
     }
 
@@ -629,6 +684,30 @@ mod tests {
             "a row committed after the bounds must stay out of this page"
         );
         assert_eq!(store.highest_seq("s-1"), 4, "the concurrent commit landed");
+    }
+
+    #[test]
+    fn a_page_reads_its_floor_from_the_same_snapshot() {
+        let (tmp, store) = open_store(4);
+        record_from(&store, "s-1", 1, (1..=4).map(|_| Event::ThinkingStarted));
+        let db = tmp.path().join("acp.db");
+        AFTER_BOUNDS.with(|hook| {
+            hook.set(Some(Box::new(move || {
+                // Retention prunes 1..=4 after the head is read and before the floor would be.
+                let other = EventStore::open(&db, 4).unwrap();
+                record_from(&other, "s-1", 5, (5..=8).map(|_| Event::ThinkingStarted));
+            })))
+        });
+        let snapshot = store.replay_page_with_floor("s-1", 0, Some(10));
+        assert_eq!(
+            (seqs(&snapshot.events), snapshot.highest_seq, snapshot.floor),
+            (vec![1, 2, 3, 4], 4, Some(1)),
+            "rows, head and floor must come from one snapshot"
+        );
+        assert_eq!(
+            store.replay_page_with_floor("s-1", 0, Some(10)).floor,
+            Some(5)
+        );
     }
 
     #[test]
