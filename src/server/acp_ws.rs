@@ -20,6 +20,7 @@ const CLOSE_CODE_GOING_AWAY: u16 = 1001;
 use super::{AcpBroadcastFrame, AppState};
 use crate::acp::state::{projects_control_state, AcpSessionId, AcpState, AgentName, Event};
 use crate::acp::transcript::TranscriptModel;
+use crate::daemon::RUNTIME_PROTOCOL_VERSION;
 
 /// Cadence at which the server emits an application-level Ping.
 const PING_INTERVAL: Duration = Duration::from_secs(30);
@@ -53,6 +54,9 @@ pub struct AcpWsQuery {
     /// Web derives background-agent details from raw events, not control snapshots.
     #[serde(default)]
     pub projection: SnapshotProjection,
+    /// The runtime protocol version a native client speaks.
+    #[serde(default)]
+    pub protocol: Option<u16>,
 }
 
 /// Public route handler for the structured view WebSocket.
@@ -71,6 +75,14 @@ pub async fn acp_ws(
         crate::server::api::sessions::cityhall_block_non_structured(&state, &id).await
     {
         return resp;
+    }
+    if q.projection != SnapshotProjection::Web && q.protocol != Some(RUNTIME_PROTOCOL_VERSION) {
+        return crate::server::api::api_error_with_code_header(
+            crate::daemon::ApiErrorCode::ProtocolMismatch,
+            format!(
+                "Daemon speaks runtime protocol {RUNTIME_PROTOCOL_VERSION}; match aoe versions"
+            ),
+        );
     }
     // Logged at DEBUG so we can prove the route was reached even when the upgrade fails.
     let since = q.since.unwrap_or(0);
@@ -1342,9 +1354,11 @@ mod tests {
         let server = tokio::spawn(async move {
             axum::serve(listener, router).await.unwrap();
         });
-        let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/s-1?{query}"))
-            .await
-            .unwrap();
+        let (socket, _) = tokio_tungstenite::connect_async(format!(
+            "ws://{addr}/s-1?{query}&protocol={RUNTIME_PROTOCOL_VERSION}"
+        ))
+        .await
+        .unwrap();
         (socket, server)
     }
 
@@ -1952,5 +1966,52 @@ mod tests {
             "bench_acp_stream frames={frames} bytes={bytes} micros={}",
             started.elapsed().as_micros()
         );
+    }
+
+    #[tokio::test]
+    async fn upgrade_requires_the_daemon_protocol_from_a_native_client() {
+        use tower::ServiceExt;
+        let current = RUNTIME_PROTOCOL_VERSION;
+        let cases = [
+            ("since=0&frames=0", false),
+            (&format!("since=0&protocol={}", current - 1), false),
+            (&format!("since=0&protocol={}", current + 1), false),
+            (&format!("since=0&protocol={current}"), true),
+            ("since=0&projection=web", true),
+        ];
+        for (query, upgrades) in cases {
+            let state = crate::server::test_support::build_test_app_state(Vec::new());
+            let app = crate::server::test_support::build_router_for_test(state);
+            let mut req = axum::http::Request::builder()
+                .uri(format!("/sessions/s1/acp/ws?{query}"))
+                .header("host", "127.0.0.1")
+                .header("connection", "Upgrade")
+                .header("upgrade", "websocket")
+                .header("sec-websocket-version", "13")
+                .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let on_upgrade = hyper::upgrade::on(&mut req);
+            req.extensions_mut().insert(on_upgrade);
+            req.extensions_mut().insert(axum::extract::ConnectInfo(
+                "127.0.0.1:5555".parse::<std::net::SocketAddr>().unwrap(),
+            ));
+            let resp = app.oneshot(req).await.unwrap();
+            if upgrades {
+                assert_eq!(resp.status(), axum::http::StatusCode::SWITCHING_PROTOCOLS);
+            } else {
+                assert_eq!(
+                    resp.status(),
+                    axum::http::StatusCode::UPGRADE_REQUIRED,
+                    "{query}"
+                );
+                assert_eq!(
+                    resp.headers()
+                        .get(crate::daemon::ERROR_CODE_HEADER)
+                        .unwrap(),
+                    "protocol_mismatch"
+                );
+            }
+        }
     }
 }
