@@ -37,7 +37,7 @@ import type { NavigateOptions, To } from "react-router-dom";
 import { Navigate, useLocation, useMatch, useNavigate, useSearchParams } from "react-router-dom";
 import { IDLE_DECAY_WINDOW_MS } from "./lib/session";
 import { diffSelectionStale } from "./lib/diffSelection";
-import { lazyView } from "./lib/lazyView";
+import { lazyView, withOpener } from "./lib/lazyView";
 import { CloseOnEscape } from "./components/diff/comments/CloseOnEscape";
 import { useSessions } from "./hooks/useSessions";
 import { useNeedsYouCount } from "./hooks/useNeedsYouCount";
@@ -193,16 +193,30 @@ const DiffFileViewer = lazyView(
   () => import("./components/diff/DiffFileViewer").then((m) => m.DiffFileViewer),
   <LazyFallback label="Loading diff…" />,
 );
-const LazySessionWizard = lazyView(
-  () => import("./components/session-wizard/SessionWizard").then((m) => m.SessionWizard),
-  (p) => <WizardLoading onClose={p.onClose} opener={p.opener ?? null} />,
-  (p) => <WizardLoading failed onClose={p.onClose} opener={p.opener ?? null} />,
+const SessionWizard = withOpener(
+  lazyView(
+    () => import("./components/session-wizard/SessionWizard").then((m) => m.SessionWizard),
+    (p) => (
+      <DialogLoading
+        id="wizard-loading"
+        title="New session"
+        noun="wizard"
+        onClose={p.onClose}
+        opener={p.opener ?? null}
+      />
+    ),
+    (p) => (
+      <DialogLoading
+        failed
+        id="wizard-loading"
+        title="New session"
+        noun="wizard"
+        onClose={p.onClose}
+        opener={p.opener ?? null}
+      />
+    ),
+  ),
 );
-// Captures the opener above the lazy boundary, so the loading modal and the wizard restore focus to the same element.
-function SessionWizard(props: Omit<ComponentProps<typeof LazySessionWizard>, "opener">) {
-  const [opener] = useState(() => document.activeElement as HTMLElement | null);
-  return <LazySessionWizard {...props} opener={opener} />;
-}
 const SetupWizardPage = lazyView(
   () => import("./components/setup/SetupWizardPage").then((m) => m.SetupWizardPage),
   <LazyFallback label="Loading setup…" />,
@@ -211,8 +225,48 @@ const PluginPageView = lazyView(
   () => import("./components/plugin/PluginPageView").then((m) => m.PluginPageView),
   <LazyFallback label="Loading page…" />,
 );
-const HelpOverlay = lazyView(() => import("./components/HelpOverlay").then((m) => m.HelpOverlay), null);
-const AboutModal = lazyView(() => import("./components/AboutModal").then((m) => m.AboutModal), null);
+const HelpOverlay = withOpener(
+  lazyView(
+    () => import("./components/HelpOverlay").then((m) => m.HelpOverlay),
+    (p) => (
+      <DialogLoading id="help-loading" title="Help" noun="help overlay" onClose={p.onClose} opener={p.opener ?? null} />
+    ),
+    (p) => (
+      <DialogLoading
+        failed
+        id="help-loading"
+        title="Help"
+        noun="help overlay"
+        onClose={p.onClose}
+        opener={p.opener ?? null}
+      />
+    ),
+  ),
+);
+const AboutModal = withOpener(
+  lazyView(
+    () => import("./components/AboutModal").then((m) => m.AboutModal),
+    (p) => (
+      <DialogLoading
+        id="about-loading"
+        title="About"
+        noun="about dialog"
+        onClose={p.onClose}
+        opener={p.opener ?? null}
+      />
+    ),
+    (p) => (
+      <DialogLoading
+        failed
+        id="about-loading"
+        title="About"
+        noun="about dialog"
+        onClose={p.onClose}
+        opener={p.opener ?? null}
+      />
+    ),
+  ),
+);
 const SettingsView = lazyView(
   () => import("./components/SettingsView").then((m) => m.SettingsView),
   <LazyFallback label="Loading settings…" />,
@@ -276,7 +330,7 @@ import { bannerSteps, shouldRedirectToSetup } from "./lib/setup";
 import { SetupBanner } from "./components/setup/SetupBanner";
 import type { TourScope } from "./lib/tourSteps";
 import type { WizardPrefill } from "./components/session-wizard/SessionWizard";
-import { WizardLoading } from "./components/session-wizard/WizardLoading";
+import { DialogLoading } from "./components/DialogLoading";
 import type { NewSessionLike } from "./components/acp/ContainerGoneBanner";
 import type { ProjectInfo, RepoGroup, SessionResponse, Workspace } from "./lib/types";
 import { Dashboard } from "./components/Dashboard";

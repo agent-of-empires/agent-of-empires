@@ -1,15 +1,20 @@
 // @vitest-environment jsdom
 
-import { useState, type ComponentType } from "react";
+import { type ComponentType } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { lazyView } from "../../../lib/lazyView";
-import { useFocusTrap } from "../../../hooks/useFocusTrap";
-import { WizardLoading } from "../WizardLoading";
+import { lazyView, withOpener } from "../../lib/lazyView";
+import { useFocusTrap } from "../../hooks/useFocusTrap";
+import { DialogLoading } from "../DialogLoading";
+import { AboutModal } from "../AboutModal";
+import { HelpOverlay } from "../HelpOverlay";
+
+vi.mock("../../lib/api", () => ({ fetchAbout: vi.fn().mockResolvedValue(null) }));
 
 interface WizardProps {
   onClose: () => void;
   opener?: HTMLElement | null;
+  sessionId?: string | null;
 }
 
 /** Stands in for SessionWizard: a trapped modal that focuses its own field and restores to `opener`. */
@@ -26,30 +31,31 @@ function StubWizard({ onClose, opener }: WizardProps) {
   );
 }
 
-/** Mirrors App: the opener is captured above the lazy boundary and shared by the fallback and the wizard. */
-function setup() {
+/** Mirrors App: `withOpener` captures the opener above the lazy boundary, shared by the fallback and the dialog. */
+function setup(
+  View: ComponentType<WizardProps> = StubWizard,
+  loading = { id: "wizard-loading", title: "New session", noun: "wizard" },
+) {
   let release!: () => void;
   let fail!: () => void;
   const loaded = new Promise<void>((resolve, reject) => {
     release = resolve;
     fail = () => reject(new Error("chunk"));
   });
-  const Lazy = lazyView<WizardProps>(
-    () => loaded.then(() => StubWizard as ComponentType<WizardProps>),
-    (p) => <WizardLoading onClose={p.onClose} opener={p.opener ?? null} />,
-    (p) => <WizardLoading failed onClose={p.onClose} opener={p.opener ?? null} />,
+  const Host = withOpener(
+    lazyView<WizardProps>(
+      () => loaded.then(() => View),
+      (p) => <DialogLoading {...loading} onClose={p.onClose} opener={p.opener ?? null} />,
+      (p) => <DialogLoading {...loading} failed onClose={p.onClose} opener={p.opener ?? null} />,
+    ),
   );
-  function Host({ onClose }: { onClose: () => void }) {
-    const [opener] = useState(() => document.activeElement as HTMLElement | null);
-    return <Lazy onClose={onClose} opener={opener} />;
-  }
   const opener = document.createElement("button");
   document.body.append(opener);
   opener.focus();
   return { opener, release, fail, Host };
 }
 
-describe("WizardLoading", () => {
+describe("DialogLoading", () => {
   afterEach(() => {
     cleanup();
     document.body.innerHTML = "";
@@ -98,4 +104,49 @@ describe("WizardLoading", () => {
     view.unmount();
     expect(document.activeElement).toBe(opener);
   });
+
+  it.each([
+    ["help-overlay", HelpOverlay, { id: "help-loading", title: "Help", noun: "help overlay" }],
+    ["about-modal", AboutModal, { id: "about-loading", title: "About", noun: "about dialog" }],
+  ] as const)("%s: traps focus while loading, then restores the opener on close", async (loadedId, View, loading) => {
+    const { opener, release, Host } = setup(View as ComponentType<WizardProps>, loading);
+    const onClose = vi.fn();
+    const view = render(<Host onClose={onClose} sessionId={null} />);
+
+    expect(screen.getByTestId(loading.id)).toBeTruthy();
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Close" }));
+    expect(fireEvent.keyDown(document.activeElement!, { key: "Tab" })).toBe(false);
+
+    await act(async () => release());
+    expect(await screen.findByTestId(loadedId)).toBeTruthy();
+    expect(screen.queryByTestId(loading.id)).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(onClose).toHaveBeenCalledOnce();
+    view.unmount();
+    expect(document.activeElement).toBe(opener);
+  });
+
+  it.each([
+    ["Help", { id: "help-loading", title: "Help", noun: "help overlay" }, "Couldn't load the help overlay."],
+    ["About", { id: "about-loading", title: "About", noun: "about dialog" }, "Couldn't load the about dialog."],
+  ] as const)(
+    "%s: a failed chunk shows Close and Reload, and Close restores the opener",
+    async (name, loading, copy) => {
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      const { opener, fail, Host } = setup(StubWizard, loading);
+      const onClose = vi.fn();
+      const view = render(<Host onClose={onClose} />);
+
+      await act(async () => fail());
+      expect(await screen.findByText(copy)).toBeTruthy();
+      expect(screen.getByRole("heading", { name })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Reload" })).toBeTruthy();
+
+      fireEvent.click(screen.getByRole("button", { name: "Close" }));
+      expect(onClose).toHaveBeenCalledOnce();
+      view.unmount();
+      expect(document.activeElement).toBe(opener);
+    },
+  );
 });

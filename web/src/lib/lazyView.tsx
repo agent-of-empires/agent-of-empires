@@ -1,4 +1,4 @@
-import { lazy, Suspense, type ComponentType, type JSX, type ReactNode } from "react";
+import { lazy, Suspense, useState, type ComponentType, type JSX, type ReactNode } from "react";
 import { ErrorBoundary } from "../components/ErrorBoundary";
 import { BUTTON_INLINE } from "../lib/surfaces";
 
@@ -31,5 +31,13 @@ export function lazyView<P extends object>(
         </Suspense>
       </ErrorBoundary>
     );
+  };
+}
+
+/** Captures the opener above the lazy boundary, so the loading modal and the loaded one restore focus to the same element. */
+export function withOpener<P extends { opener?: HTMLElement | null }>(View: ComponentType<P>) {
+  return function WithOpener(props: Omit<P, "opener">) {
+    const [opener] = useState(() => document.activeElement as HTMLElement | null);
+    return <View {...(props as P & JSX.IntrinsicAttributes)} opener={opener} />;
   };
 }
