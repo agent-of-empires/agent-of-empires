@@ -12,7 +12,7 @@ use super::{
 use crate::acp::acp_client::{AcpClient, DeleteSessionOutcome};
 use crate::acp::runner_lifecycle::{
     Lease, LifecycleTable, PrimeOwnership, ProcessControl, RunnerIdentity, Settlement,
-    StopDecision, StopTerminal,
+    StopDecision, StopTerminal, WorkerPhase,
 };
 use crate::acp::state::{BackgroundAgentStatus, Event};
 use crate::process::worker_registry;
@@ -880,7 +880,9 @@ impl<S: BroadcastSink> Supervisor<S> {
                 match &lease {
                     Some(lease) => lease.reopen_published_claim(),
                     None => {
-                        lock_recover(&self.orphan_stops).insert(session_id.to_string());
+                        lock_recover(&self.orphan_stops)
+                            .entry(session_id.to_string())
+                            .or_insert(false);
                     }
                 }
                 terminal
@@ -1106,20 +1108,33 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     /// Publishes a `Stopped` owed with no lease. A lease that appeared since
     /// belongs to a replacement whose turns the old ones cannot reach, so the
-    /// entry is dropped. The id stays parked while the append fails or runs,
-    /// so a forget meanwhile removes it for good.
+    /// entry is dropped.
     fn settle_orphan_stop(&self, session_id: &str) {
-        let replaced = lock_recover(&self.lifecycle)
-            .current_lease(session_id)
-            .is_some();
-        if replaced || self.publish_user_stopped(session_id) {
-            lock_recover(&self.orphan_stops).remove(session_id);
+        let claimed = lock_recover(&self.orphan_stops)
+            .get_mut(session_id)
+            .is_some_and(|in_flight| !std::mem::replace(in_flight, true));
+        if !claimed {
+            return;
+        }
+        let replaced = lock_recover(&self.lifecycle).phase(session_id) != WorkerPhase::Absent;
+        let settled = replaced || self.publish_user_stopped(session_id);
+        self.finish_orphan_stop(session_id, settled);
+    }
+
+    /// Ends a claimed settle. A failed one re-parks only an entry a forget has
+    /// not removed meanwhile.
+    fn finish_orphan_stop(&self, session_id: &str, settled: bool) {
+        let mut orphans = lock_recover(&self.orphan_stops);
+        if settled {
+            orphans.remove(session_id);
+        } else if let Some(in_flight) = orphans.get_mut(session_id) {
+            *in_flight = false;
         }
     }
 
     /// Drive every parked teardown once more.
     pub async fn retry_pending_teardowns(&self) {
-        let owed: Vec<_> = lock_recover(&self.orphan_stops).iter().cloned().collect();
+        let owed: Vec<_> = lock_recover(&self.orphan_stops).keys().cloned().collect();
         for id in owed {
             self.settle_orphan_stop(&id);
         }
@@ -1710,7 +1725,6 @@ mod tests {
     use super::*;
     use crate::acp::acp_client::{AcpError, SpawnConfig};
     use crate::acp::runner_lifecycle::test_support::FakeProcessControl;
-    use crate::acp::runner_lifecycle::WorkerPhase;
     use crate::acp::state::AcpSessionId;
     use std::sync::Arc;
 
@@ -2059,7 +2073,7 @@ mod tests {
         });
         let sup = Supervisor::new(sink.clone());
         let id = "orphan-inline-failure";
-        lock_recover(&sup.orphan_stops).insert(id.into());
+        lock_recover(&sup.orphan_stops).insert(id.into(), false);
         let _ = sup.shutdown(id).await;
         assert!(sink.failed.load(std::sync::atomic::Ordering::SeqCst));
         sup.retry_pending_teardowns().await;
@@ -2079,7 +2093,7 @@ mod tests {
         let (inner, _store, _rx, _store_tmp) = channel_sink();
         let sup = Supervisor::new(inner);
         let id = "orphan-deleted";
-        lock_recover(&sup.orphan_stops).insert(id.into());
+        lock_recover(&sup.orphan_stops).insert(id.into(), false);
         sup.forget_session(id).unwrap();
         assert!(lock_recover(&sup.orphan_stops).is_empty());
     }
@@ -2097,9 +2111,9 @@ mod tests {
         });
         let sup = Supervisor::new(sink);
         let id = "orphan-drain-failure";
-        lock_recover(&sup.orphan_stops).insert(id.into());
+        lock_recover(&sup.orphan_stops).insert(id.into(), false);
         sup.retry_pending_teardowns().await;
-        assert!(lock_recover(&sup.orphan_stops).contains(id));
+        assert!(lock_recover(&sup.orphan_stops).contains_key(id));
         assert!(store.replay_from(id, 0).is_empty());
         sup.retry_pending_teardowns().await;
         assert!(lock_recover(&sup.orphan_stops).is_empty());
@@ -2111,6 +2125,29 @@ mod tests {
         assert_eq!(stopped, 1);
     }
 
+    /// One consumer owns an orphan at a time, and a forget mid-settle sticks.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_orphaned_stopped_has_one_owner_and_a_forget_sticks() {
+        let _home = isolate_home();
+        let (inner, store, _rx, _store_tmp) = channel_sink();
+        let sup = Supervisor::new(inner);
+        let id = "orphan-owned";
+        lock_recover(&sup.orphan_stops).insert(id.into(), true);
+        // A settle is in flight: neither another drain nor a stop takes it.
+        sup.settle_orphan_stop(id);
+        let _ = sup.shutdown(id).await;
+        assert!(store.replay_from(id, 0).is_empty());
+        // A failed settle re-parks its entry, unless a forget removed it.
+        sup.finish_orphan_stop(id, false);
+        assert_eq!(lock_recover(&sup.orphan_stops).get(id), Some(&false));
+        sup.forget_session(id).unwrap();
+        lock_recover(&sup.orphan_stops).insert(id.into(), true);
+        sup.forget_session(id).unwrap();
+        sup.finish_orphan_stop(id, false);
+        assert!(lock_recover(&sup.orphan_stops).is_empty());
+    }
+
     /// A replacement lease's live turn never receives the old turns' Stopped.
     #[tokio::test]
     #[serial_test::serial]
@@ -2119,7 +2156,7 @@ mod tests {
         let (inner, store, _rx, _store_tmp) = channel_sink();
         let sup = Supervisor::new(inner);
         let id = "orphan-replaced";
-        lock_recover(&sup.orphan_stops).insert(id.into());
+        lock_recover(&sup.orphan_stops).insert(id.into(), false);
         let (client, _client_tx) =
             crate::acp::acp_client::AcpClient::fake_for_test(AcpSessionId(id.into()));
         sup.test_install_handle(id, client, WorkerKind::Attached, None)

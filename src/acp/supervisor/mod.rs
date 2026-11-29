@@ -280,9 +280,10 @@ pub struct Supervisor<S: BroadcastSink> {
     restart_requests: RestartRequests,
     next_restart_request_id: AtomicU64,
     /// Sessions owing a `Stopped` whose append failed with no lease to carry
-    /// the debt; the periodic teardown pass retries them. Never held across
-    /// another lock.
-    orphan_stops: std::sync::Mutex<HashSet<String>>,
+    /// the debt; the periodic teardown pass retries them. The flag marks a
+    /// settle in flight, so one consumer owns each. Never held across another
+    /// lock.
+    orphan_stops: std::sync::Mutex<HashMap<String, bool>>,
     spawn_requests: SpawnRequests,
     next_spawn_request_id: AtomicU64,
     next_stop_request_id: AtomicU64,

@@ -259,7 +259,14 @@ impl<S: BroadcastSink> Supervisor<S> {
             .current_lease(session_id)
             .and_then(|lease| lease.carried_prompts())
             .is_some_and(|carried| carried.close_and_clear_with(&claim));
-        let from_orphan = lock_recover(&self.orphan_stops).remove(session_id);
+        let from_orphan = {
+            let mut orphans = lock_recover(&self.orphan_stops);
+            let owed = orphans.get(session_id) == Some(&false);
+            if owed {
+                orphans.remove(session_id);
+            }
+            owed
+        };
         if from_orphan {
             claim();
         }
@@ -292,7 +299,9 @@ impl<S: BroadcastSink> Supervisor<S> {
         // Inserted after the carrier lock drops: the set never nests inside it.
         // A stop in between finds nothing to own, and the drain still settles once.
         if orphaned {
-            lock_recover(&self.orphan_stops).insert(session_id.to_string());
+            lock_recover(&self.orphan_stops)
+                .entry(session_id.to_string())
+                .or_insert(false);
         }
     }
 
