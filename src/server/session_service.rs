@@ -1519,9 +1519,10 @@ impl SessionService {
     ///
     /// The first prompt of any kind consumes `default_instructions_sent`, set or
     /// not, so a later setting or retention pruning never reaches a running
-    /// session, and only the claim's winner prepends. A session whose history
-    /// predates the flag consumes it without prepending, because `seq` is not
-    /// its first retained prompt.
+    /// session, and only the claim's winner prepends. A failed claim write keeps
+    /// the flag consumed in memory rather than undoing it, so the next prompt
+    /// cannot look first. A session whose history predates the flag consumes it
+    /// without prepending, because `seq` is not its first retained prompt.
     async fn with_default_instructions(
         self: &Arc<Self>,
         id: &str,
@@ -1553,13 +1554,10 @@ impl SessionService {
                 .await;
         let claim = self
             .mutate_instance_persisted_with(id, false, |inst| {
-                let claimed = !std::mem::replace(&mut inst.default_instructions_sent, true);
-                let undo: Option<Undo> = claimed.then(|| {
-                    Box::new(|inst: &mut crate::session::Instance| {
-                        inst.default_instructions_sent = false
-                    }) as Undo
-                });
-                (claimed, undo)
+                (
+                    !std::mem::replace(&mut inst.default_instructions_sent, true),
+                    None,
+                )
             })
             .await;
         if !(eligible && matches!(claim, Some((true, true))) && matches!(is_first, Ok(true))) {
