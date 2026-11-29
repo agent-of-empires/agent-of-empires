@@ -119,10 +119,13 @@ impl TurnTracker {
     pub fn claim_stop(self: &Arc<Self>, expected: TurnIdentity) -> (CancelClaim, StopClaim) {
         match self.live().as_mut() {
             Some((identity, phase)) if *identity == expected => match *phase {
-                Phase::Stopping => (CancelClaim::InProgress, StopClaim::default()),
+                Phase::Stopping => (
+                    CancelClaim::InProgress,
+                    StopClaim(Some((Arc::clone(self), expected, None))),
+                ),
                 prior @ (Phase::Active | Phase::Cancelling) => {
                     *phase = Phase::Stopping;
-                    let guard = StopClaim(Some((Arc::clone(self), expected, prior)));
+                    let guard = StopClaim(Some((Arc::clone(self), expected, Some(prior))));
                     (CancelClaim::Proceed, guard)
                 }
             },
@@ -163,17 +166,31 @@ impl TurnTracker {
 }
 
 /// A stop's claim on a turn. Dropped without `keep`, because the stop failed
-/// or its handler was dropped, it releases the claim.
+/// or its handler was dropped, it releases the claim. A claim on a turn that
+/// another stop already owns is an observer: it holds while the turn is live in
+/// any phase and releases nothing.
 #[derive(Default)]
-pub struct StopClaim(Option<(Arc<TurnTracker>, TurnIdentity, Phase)>);
+pub struct StopClaim(Option<(Arc<TurnTracker>, TurnIdentity, Option<Phase>)>);
 
 impl StopClaim {
     /// Whether the claim still binds its turn: false once a newer turn began.
-    /// An unconditional or already-owned claim binds nothing and holds.
+    /// An unconditional claim binds nothing and holds.
     pub fn holds(&self) -> bool {
+        self.0.as_ref().is_none_or(|(turns, identity, prior)| {
+            if prior.is_some() {
+                turns.holds(*identity)
+            } else {
+                turns.current() == Some(*identity)
+            }
+        })
+    }
+
+    /// The claimed turn, to recheck from a blocking thread. `None` for an
+    /// unconditional claim.
+    pub fn probe(&self) -> Option<TurnProbe> {
         self.0
             .as_ref()
-            .is_none_or(|(turns, identity, _)| turns.holds(*identity))
+            .map(|(turns, identity, _)| TurnProbe(Arc::clone(turns), *identity))
     }
 
     /// The stop took effect: the claim stays.
@@ -182,9 +199,18 @@ impl StopClaim {
     }
 }
 
+/// Whether a claimed turn is still the live one, in any phase.
+pub struct TurnProbe(Arc<TurnTracker>, TurnIdentity);
+
+impl TurnProbe {
+    pub fn is_live(&self) -> bool {
+        self.0.current() == Some(self.1)
+    }
+}
+
 impl Drop for StopClaim {
     fn drop(&mut self) {
-        if let Some((turns, identity, prior)) = self.0.take() {
+        if let Some((turns, identity, Some(prior))) = self.0.take() {
             turns.release(identity, Phase::Stopping, prior);
         }
     }
@@ -295,6 +321,39 @@ mod tests {
         assert!(StopClaim::default().holds());
         tracker.begin();
         assert!(!guard.holds());
+    }
+
+    #[test]
+    fn an_observer_holds_in_any_phase_and_releases_nothing() {
+        let tracker = tracker();
+        let live = tracker.begin();
+        let (_, owner) = tracker.claim_stop(live);
+        let (claim, observer) = tracker.claim_stop(live);
+        assert_eq!(claim, CancelClaim::InProgress);
+        assert!(observer.holds() && observer.probe().unwrap().is_live());
+        drop(observer);
+        assert_eq!(tracker.begin_cancel(Some(live)), CancelClaim::InProgress);
+
+        // The owner needs Stopping; an observer needs only the live turn.
+        owner.keep();
+        let (_, observer) = tracker.claim_stop(live);
+        tracker.release(live, Phase::Stopping, Phase::Active);
+        assert!(observer.holds());
+        let probe = observer.probe().unwrap();
+        tracker.end(Some(live));
+        assert!(!observer.holds() && !probe.is_live());
+        assert!(StopClaim::default().probe().is_none());
+    }
+
+    #[test]
+    fn a_probe_follows_the_claimed_turn_only() {
+        let tracker = tracker();
+        let live = tracker.begin();
+        let (_, owner) = tracker.claim_stop(live);
+        let probe = owner.probe().unwrap();
+        assert!(probe.is_live());
+        tracker.begin();
+        assert!(!probe.is_live() && !owner.holds());
     }
 
     #[test]
