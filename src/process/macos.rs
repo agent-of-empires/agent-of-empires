@@ -2036,6 +2036,33 @@ fn audit_start_id(token: &AuditToken) -> String {
     value
 }
 
+pub(super) fn launched_process_matches(
+    pid: u32,
+    entry: &str,
+    birth: Option<&super::ProcessBirthIdentity>,
+) -> bool {
+    let ps = |environment: bool| {
+        let pid = pid.to_string();
+        let mut ps = std::process::Command::new("ps");
+        ps.arg("-ww")
+            .args(environment.then_some("-E"))
+            .args(["-o", "command=", "-p", &pid])
+            .stdin(std::process::Stdio::null());
+        super::run_with_timeout_process_group(&mut ps, std::time::Duration::from_secs(3))
+            .ok()
+            .flatten()
+            .filter(|output| output.status.success())
+            .map(|output| output.stdout)
+    };
+    super::identity_from_ps(
+        ps(true),
+        || ps(false),
+        entry,
+        birth,
+        |birth| super::process_birth_is_live(pid, birth).unwrap_or(false),
+    )
+}
+
 pub(super) fn process_start_id(pid: u32) -> anyhow::Result<Option<String>> {
     Ok(audit_token(pid)?.as_ref().map(audit_start_id))
 }
