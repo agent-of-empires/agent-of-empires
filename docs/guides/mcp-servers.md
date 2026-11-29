@@ -79,7 +79,7 @@ Resolve conflicts and kept servers in the dashboard's **MCP servers** settings t
 
 - **Conflicts.** AoE remembers the last definition it saw in an agent's native config. If that file changes on disk, the changed server is flagged and you pick a side. Keeping AoE's version stores it in the global `mcp.json`, which outranks the native layer; choosing the native version accepts the new definition. AoE never writes back to an agent-native config.
 - **Kept after removal.** A server that disappears from a native config is kept in view with a warning, so you can **keep** it (promoting it into the global `mcp.json`) or **drop** it.
-- **Bundle-provided.** A [CityHall config bundle](web-dashboard.md#the-cityhall-config-bundle) can add global HTTP servers; entries it owns are marked in `mcp.json` and replaced or removed on each apply.
+- **Bundle-provided.** A [CityHall config bundle](web-dashboard.md#the-cityhall-config-bundle) can add global HTTP servers; entries it owns are marked in `mcp.json` and replaced or removed on each apply, and cannot be edited or deleted through the API, CLI or dashboard.
 
 That last-seen state lives in an owner-only `mcp_state.json` in the app directory. It stores secret values so a kept server still works, and redacts them everywhere they are displayed, so treat it as carefully as `mcp.json` itself: both can launch processes on your behalf.
 

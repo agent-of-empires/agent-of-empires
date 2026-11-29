@@ -346,9 +346,7 @@ pub fn update_global_server_with(
     input: impl FnOnce(Option<&ProjectMcpServer>) -> std::result::Result<McpServerInput, McpWriteError>,
 ) -> std::result::Result<ProjectMcpServer, McpWriteError> {
     with_global_servers(|servers| {
-        if !servers.contains_key(name) {
-            return Err(missing(name));
-        }
+        refuse_if_managed(servers, name)?;
         let stored = stored_server(servers, name);
         let input = input(stored.as_ref())?;
         let server = build_server(name, &input, stored.as_ref())?;
@@ -478,7 +476,25 @@ pub fn reconcile_cityhall_servers(wanted: &[ProjectMcpServer]) -> Result<()> {
 
 /// Removes a global server, leaving everything else in the file as is.
 pub fn delete_global_server(name: &str) -> std::result::Result<(), McpWriteError> {
-    with_global_servers(|servers| servers.remove(name).map(drop).ok_or_else(|| missing(name)))
+    with_global_servers(|servers| {
+        refuse_if_managed(servers, name)?;
+        servers.remove(name);
+        Ok(())
+    })
+}
+
+/// `NotFound` for an absent name, `ReadOnly` for a bundle-owned entry the next apply would revert.
+fn refuse_if_managed(
+    servers: &serde_json::Map<String, Value>,
+    name: &str,
+) -> std::result::Result<(), McpWriteError> {
+    match servers.get(name) {
+        None => Err(missing(name)),
+        Some(entry) if is_cityhall_managed(entry) => Err(McpWriteError::ReadOnly(format!(
+            "\"{name}\" is owned by the CityHall config bundle; change it there"
+        ))),
+        Some(_) => Ok(()),
+    }
 }
 
 /// Marker for a name absent from the global file; `classify_missing` refines it.
@@ -542,6 +558,38 @@ mod tests {
                     .collect(),
             },
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn bundle_managed_servers_cannot_be_edited_or_deleted() {
+        let _home = set_tmp_home();
+        let path = global_mcp_path().unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let before = r#"{ "mcpServers": {
+            "owned": { "type": "http", "url": "https://o", "headers": {"A": "SECRET"},
+                       "_aoe": {"managed_by": "cityhall"} },
+            "mine": { "command": "m" }
+        } }"#;
+        std::fs::write(&path, before).unwrap();
+        let input = stdio_input("x", vec![]);
+
+        let update = update_global_server("owned", &input).unwrap_err();
+        let delete = delete_global_server("owned").unwrap_err();
+        for err in [update, delete] {
+            let McpWriteError::ReadOnly(m) = err else {
+                panic!("expected ReadOnly, got {err:?}");
+            };
+            assert!(m.contains("owned") && !m.contains("SECRET"), "{m}");
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+
+        update_global_server("mine", &stdio_input("m2", vec![])).unwrap();
+        delete_global_server("mine").unwrap();
+        assert!(matches!(
+            delete_global_server("gone"),
+            Err(McpWriteError::NotFound(_))
+        ));
     }
 
     #[test]
