@@ -4130,6 +4130,11 @@ command = "acme-omp-shim"
     /// A configured custom agent or command override of the bundled name keeps
     /// the plugin out, and a wrapper that only inherits the identity through
     /// `agent_detect_as` keeps the native fallback with or without a takeover.
+    ///
+    /// The declaration cannot yet carry Claude capture, `ClaudeFork`, ready
+    /// markers or the trust table (#5312 to #5314), so a wrapper keeps the
+    /// native identity for mounts, stores, trust and capture. Status and
+    /// display name already resolve through the plugin. Follow-up on #5310.
     #[test]
     #[serial_test::serial]
     fn custom_agents_and_detect_as_resolve_the_fallback_around_a_takeover() {
