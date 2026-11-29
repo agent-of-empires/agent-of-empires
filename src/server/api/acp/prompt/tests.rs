@@ -426,6 +426,9 @@ async fn conditional_cancel_and_stop_refuse_a_turn_that_is_not_live() {
         acp_cancel(State(state.clone()), Path(id.clone()), if_turn_seq(1))
             .await
             .into_response(),
+        acp_cancel_turn(State(state.clone()), Path((id.clone(), 1)))
+            .await
+            .into_response(),
         crate::server::api::stop_session(State(state.clone()), Path(id.clone()), if_turn_seq(1))
             .await
             .into_response(),

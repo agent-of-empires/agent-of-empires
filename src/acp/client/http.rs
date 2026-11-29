@@ -673,16 +673,21 @@ impl HttpClient {
         session_id: &str,
         if_turn_seq: Option<u64>,
     ) -> Result<String, HttpError> {
-        let url = format!(
-            "{}/api/sessions/{}/acp/cancel",
-            self.endpoint.base_url,
-            path_segment(session_id)?
-        );
-        let mut request = self.http.post(&url);
-        if let Some(seq) = if_turn_seq {
-            request = request.json(&serde_json::json!({ "if_turn_seq": seq }));
-        }
-        let res = self.execute(request).await?;
+        // A named cancel has its own route: a Daemon that predates it answers 404
+        // instead of cancelling whatever turn is live.
+        let url = match if_turn_seq {
+            Some(seq) => format!(
+                "{}/api/sessions/{}/acp/cancel/{seq}",
+                self.endpoint.base_url,
+                path_segment(session_id)?
+            ),
+            None => format!(
+                "{}/api/sessions/{}/acp/cancel",
+                self.endpoint.base_url,
+                path_segment(session_id)?
+            ),
+        };
+        let res = self.execute(self.http.post(&url)).await?;
         if res.status() == StatusCode::CONFLICT
             && crate::daemon::ApiErrorCode::from_headers(res.status(), res.headers(), false)
                 == Some(crate::daemon::ApiErrorCode::StaleTarget)
@@ -1501,33 +1506,41 @@ mod tests {
         DaemonEndpoint::new(base.to_string(), token.map(str::to_string), Source::Env)
     }
 
-    /// The body goes out only with the flag; a stale turn maps to its own error.
+    /// A named cancel goes to its own route, never the unconditional one, so a
+    /// Daemon without it cannot cancel the wrong turn; a stale turn maps to its
+    /// own error.
     #[tokio::test]
-    async fn cancel_sends_the_condition_only_when_asked_and_maps_stale_target() {
-        use axum::{body::Bytes, http::StatusCode, response::IntoResponse, routing::post, Router};
-        let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
-        let seen = bodies.clone();
-        let app = Router::new().route(
-            "/api/sessions/{id}/acp/cancel",
-            post(move |body: Bytes| async move {
-                seen.lock().unwrap().push(body.to_vec());
-                if body.is_empty() {
-                    return (
+    async fn named_cancel_uses_its_own_route_and_maps_stale_target() {
+        use axum::{
+            extract::Path, http::StatusCode, response::IntoResponse, routing::post, Router,
+        };
+        let paths = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let (plain, named) = (paths.clone(), paths.clone());
+        let app = Router::new()
+            .route(
+                "/api/sessions/{id}/acp/cancel",
+                post(move || async move {
+                    plain.lock().unwrap().push("plain".into());
+                    (
                         StatusCode::ACCEPTED,
                         axum::Json(serde_json::json!({"disposition": "cancelling"})),
                     )
-                        .into_response();
-                }
-                (
-                    StatusCode::CONFLICT,
-                    [("aoe-error-code", "stale_target")],
-                    axum::Json(serde_json::json!({
-                        "error": "stale_target", "turn_seq": 9, "highest_seq": 12
-                    })),
-                )
-                    .into_response()
-            }),
-        );
+                }),
+            )
+            .route(
+                "/api/sessions/{id}/acp/cancel/{seq}",
+                post(move |Path((_, seq)): Path<(String, u64)>| async move {
+                    named.lock().unwrap().push(format!("named {seq}"));
+                    (
+                        StatusCode::CONFLICT,
+                        [("aoe-error-code", "stale_target")],
+                        axum::Json(serde_json::json!({
+                            "error": "stale_target", "turn_seq": 9, "highest_seq": 12
+                        })),
+                    )
+                        .into_response()
+                }),
+            );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -1542,12 +1555,7 @@ mod tests {
                 highest_seq: 12
             }
         ));
-        let bodies = bodies.lock().unwrap();
-        assert!(bodies[0].is_empty());
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&bodies[1]).unwrap(),
-            serde_json::json!({"if_turn_seq": 4})
-        );
+        assert_eq!(*paths.lock().unwrap(), ["plain", "named 4"]);
         server.abort();
     }
 

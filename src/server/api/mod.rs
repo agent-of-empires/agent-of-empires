@@ -31,10 +31,11 @@ mod telemetry;
 
 pub(crate) use acp::structured_spawn_error_message;
 pub use acp::{
-    acp_attachment, acp_cancel, acp_cancel_subagent, acp_context_primer, acp_disable, acp_enable,
-    acp_files, acp_force_end_turn, acp_prompt, acp_prompt_diff_comments, acp_replay,
-    acp_set_config_option, acp_set_mode, acp_task_output, acp_terminal_check, acp_worker_log,
-    agent_install_info, apply_quickstart, get_option_catalog, install_agent, list_acp_agents,
+    acp_attachment, acp_cancel, acp_cancel_subagent, acp_cancel_turn, acp_context_primer,
+    acp_disable, acp_enable, acp_files, acp_force_end_turn, acp_prompt, acp_prompt_diff_comments,
+    acp_replay, acp_set_config_option, acp_set_mode, acp_task_output, acp_terminal_check,
+    acp_worker_log, agent_install_info, apply_quickstart, get_option_catalog, install_agent,
+    list_acp_agents,
     list_importable_sessions, resolve_approval, resolve_elicitation, restart_acp, shutdown_acp,
     spawn_acp, switch_acp_agent, switch_acp_provider,
 };
@@ -703,6 +704,7 @@ mod tests {
             &[
                 "acp_cancel",
                 "acp_cancel_subagent",
+                "acp_cancel_turn",
                 "acp_force_end_turn",
                 "acp_prompt",
                 "acp_prompt_diff_comments",

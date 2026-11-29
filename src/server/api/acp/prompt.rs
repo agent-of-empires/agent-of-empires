@@ -869,10 +869,31 @@ pub async fn acp_cancel(
     if let Some(resp) = read_only_block(&state) {
         return resp;
     }
-    let condition = match TurnCondition::from_body(&body) {
-        Ok(condition) => condition,
-        Err(resp) => return resp,
+    match TurnCondition::from_body(&body) {
+        Ok(condition) => cancel_turn(state, id, condition).await,
+        Err(resp) => resp,
+    }
+}
+
+/// `POST /acp/cancel/{if_turn_seq}`: the conditional cancel as its own route,
+/// so a Daemon that predates it answers 404 instead of cancelling unconditionally.
+pub async fn acp_cancel_turn(
+    State(state): State<Arc<AppState>>,
+    Path((id, if_turn_seq)): Path<(String, u64)>,
+) -> impl IntoResponse {
+    if let Some(resp) = cityhall_block_non_structured(&state, &id).await {
+        return resp;
+    }
+    if let Some(resp) = read_only_block(&state) {
+        return resp;
+    }
+    let condition = TurnCondition {
+        if_turn_seq: Some(if_turn_seq),
     };
+    cancel_turn(state, id, condition).await
+}
+
+async fn cancel_turn(state: Arc<AppState>, id: String, condition: TurnCondition) -> Response {
     let waited_from = std::time::Instant::now();
     let _submission = state
         .session_service
