@@ -74,16 +74,10 @@ export function UrlElicitationCard({ elicitation, onResolve }: Props) {
       <div className={PROMPT_CARD_HEADER}>
         <ExternalLink className="h-3.5 w-3.5 shrink-0 text-brand-500" />
         <span className={PROMPT_KIND}>Open link</span>
-        {elicitation.title && (
-          <span className="min-w-0 flex-1 truncate text-xs text-text-secondary">{elicitation.title}</span>
-        )}
       </div>
 
       <div className="flex flex-col gap-3 px-3 py-3">
         <p className="whitespace-pre-wrap break-words text-[13px] text-text-primary">{elicitation.message}</p>
-        {elicitation.description && (
-          <p className="whitespace-pre-wrap break-words text-[12px] text-text-dim">{elicitation.description}</p>
-        )}
         {url && <p className="break-all text-sm font-medium text-text-primary">{url.host}</p>}
         <p className="select-text break-all font-mono text-[12px] text-text-secondary">{elicitation.url}</p>
         {url?.protocol === "http:" && (
