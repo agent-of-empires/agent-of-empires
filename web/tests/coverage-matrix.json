@@ -996,7 +996,7 @@
       "id": "telemetry.feature-usage-signals",
       "kind": "live-playwright",
       "risk": "medium",
-      "specs": ["tests/live/onboarding.spec.ts", "tests/diff-comments.spec.ts"],
+      "specs": ["tests/live/onboarding.spec.ts", "tests/diff-comments.spec.ts", "src/hooks/useDiffFiles.test.ts"],
       "components": [
         "web/src/hooks/useDiffFiles.ts",
         "web/src/components/diff/comments/SendCommentsDialog.tsx",
@@ -1512,6 +1512,7 @@
         "web/src/App.tsx",
         "web/src/components/WorkspaceSidebar.tsx",
         "web/src/components/sidebar/SessionRow.tsx",
+        "web/src/components/acp/StructuredView.tsx",
         "web/src/hooks/useKeyboardShortcuts.ts",
         "web/src/lib/shortcuts.ts"
       ]
@@ -1754,6 +1755,24 @@
         "web/src/hooks/useSessions.ts"
       ],
       "notes": "acp.structured_view = auto or structured preselects structured in the wizard, while terminal preselects terminal; off hides the wizard toggle and sidebar switch to structured view, including across profile changes, import exit and pin responses."
+    },
+    {
+      "id": "wizard.issue-text",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": [
+        "src/components/session-wizard/__tests__/SessionWizard.test.tsx",
+        "src/components/session-wizard/createRequest.test.ts",
+        "src/components/session-wizard/wizardReducer.test.ts",
+        "src/components/__tests__/SuggestionsView.test.tsx"
+      ],
+      "components": [
+        "web/src/components/session-wizard/SessionWizard.tsx",
+        "web/src/components/session-wizard/createRequest.ts",
+        "web/src/components/session-wizard/wizardReducer.ts",
+        "web/src/components/SuggestionsView.tsx"
+      ],
+      "notes": "The Issue text switch shows only when the prefill source carries text, starts off, and its hint wraps under the row. On sends issue_text without changing the prompt; off omits it. The From strip never shows the source text, and Start with changes keeps it out of initial_prompt. A background failure's Reopen restores the switch and a retry sends the same issue_text."
     },
     {
       "id": "wizard.create-progress",
@@ -5186,7 +5205,7 @@
         "web/src/components/sidebar/GroupLists.tsx",
         "web/src/components/sidebar/keyboardNav.ts"
       ],
-      "notes": "Arrow keys over headers and rows under both groupings, including Repository's nested Groups; Left on a collapsed nested header goes to its parent; the Snoozed & archived toggle is a header for its rows; Archive all that empties a Group moves focus to the nearest remaining Group header, never the toggle, and not after focus moved elsewhere. Arrowing up a scrolled list keeps the focused row clear of the pinned title row."
+      "notes": "Arrow keys over headers and rows under both groupings, including Repository's nested Groups, and j/k as Down/Up between session rows; Left on a collapsed nested header goes to its parent; the Snoozed & archived toggle is a header for its rows; Archive all that empties a Group moves focus to the nearest remaining Group header, never the toggle, and not after focus moved elsewhere. Arrowing up a scrolled list keeps the focused row clear of the pinned title row."
     },
     {
       "id": "story.sidebar-plan-progress",

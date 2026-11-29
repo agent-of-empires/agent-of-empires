@@ -8790,6 +8790,7 @@ mod tests {
             fork_seed: None,
             structured: false,
             initial_prompt: None,
+            issue_text: None,
             suggestion: None,
         }
     }

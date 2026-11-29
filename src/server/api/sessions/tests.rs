@@ -3942,6 +3942,121 @@ async fn pin_selector_refuses_busy_namespace_and_hidden_exact_ids() -> anyhow::R
 }
 
 #[tokio::test]
+#[serial_test::serial]
+async fn by_id_field_updates_persist_and_return_a_runtime_receipt() -> anyhow::Result<()> {
+    use crate::daemon::{RUNTIME_EPOCH_HEADER, RUNTIME_REVISION_HEADER};
+    use crate::server::test_support;
+    use tower::ServiceExt;
+
+    let _home = crate::session::test_support::isolate_app_dir();
+    crate::session::set_unread_enabled(true);
+    let mut row = Instance::new("Field updates", "/tmp/field-updates");
+    row.view = crate::session::View::Structured;
+    row.source_profile = "main".into();
+    let id = row.id.clone();
+    test_support::seed_instances_on_disk_for_test("main", vec![row.clone()]);
+    let state = test_support::build_test_app_state_with_policy_configured(
+        vec![row],
+        vec!["localhost".into()],
+        Vec::new(),
+        None,
+        |_| {},
+    );
+    test_support::refresh_canonical_metadata_for_test(&state).await;
+    let epoch = state
+        .runtime
+        .publish(&state)
+        .await?
+        .value
+        .cursor
+        .epoch
+        .clone();
+    let app = test_support::build_router_for_test(state.clone());
+    let storage = Storage::open_unwatched("main")?;
+    let persisted = || -> anyhow::Result<Instance> {
+        Ok(storage
+            .load()?
+            .into_iter()
+            .find(|row| row.id == id)
+            .unwrap())
+    };
+
+    type Case = (
+        &'static str,
+        serde_json::Value,
+        fn(&Instance) -> bool,
+        fn(&crate::daemon::SessionResponse) -> bool,
+    );
+    let cases: [Case; 3] = [
+        (
+            "pin",
+            serde_json::to_value(crate::daemon::UpdatePinBody::Unscoped { pinned: true })?,
+            Instance::is_pinned,
+            |row| row.pinned_at.is_some(),
+        ),
+        (
+            "unread",
+            serde_json::json!({ "unread": true }),
+            Instance::is_unread,
+            |row| row.unread,
+        ),
+        (
+            "snooze",
+            serde_json::json!({ "minutes": 30 }),
+            Instance::is_snoozed,
+            |row| row.snoozed_until.is_some(),
+        ),
+    ];
+    let mut last_revision = 0;
+    for (route, body, field_set, published_set) in cases {
+        assert!(!field_set(&persisted()?), "{route}: starts unset");
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("PATCH")
+                    .uri(format!("/api/sessions/{id}/{route}"))
+                    .header("host", "localhost")
+                    .header("content-type", "application/json")
+                    .header(RUNTIME_EPOCH_HEADER, &epoch)
+                    .extension(axum::extract::ConnectInfo(
+                        crate::server::peer::ConnectionPeer::UnixOwner {
+                            uid: nix::unistd::geteuid().as_raw(),
+                        },
+                    ))
+                    .body(axum::body::Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK, "{route}");
+        assert_eq!(response.headers()[RUNTIME_EPOCH_HEADER], epoch, "{route}");
+        let revision: u64 = response.headers()[RUNTIME_REVISION_HEADER]
+            .to_str()?
+            .parse()?;
+        assert!(revision > last_revision, "{route}: receipt advances");
+        last_revision = revision;
+        assert!(field_set(&persisted()?), "{route}: persisted");
+        let snapshot = state.runtime.snapshot(&state).await?;
+        assert!(
+            snapshot.value.cursor.revision >= revision,
+            "{route}: snapshot covers the receipt"
+        );
+        let published = snapshot
+            .value
+            .contents
+            .sessions
+            .iter()
+            .find(|row| row.id == id)
+            .unwrap();
+        assert!(
+            published_set(published),
+            "{route}: receipt snapshot carries the update"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn abandon_purge_inherits_a_namespace_lease_published_after_it_started() -> anyhow::Result<()>
 {
     let state = crate::server::test_support::build_test_app_state(Vec::new());
@@ -11387,12 +11502,19 @@ async fn create_rejects_blank_or_oversized_initial_prompt() {
         |supervisor| supervisor,
     );
     let oversized = "x".repeat(crate::session::MAX_INITIAL_PROMPT_BYTES + 1);
-    for prompt in ["  \n", oversized.as_str()] {
+    let at_limit = "x".repeat(crate::session::MAX_INITIAL_PROMPT_BYTES);
+    // (prompt, issue_text): the limit applies to the composed prompt.
+    for (prompt, issue_text) in [
+        ("  \n", None),
+        (oversized.as_str(), None),
+        (at_limit.as_str(), Some("issue")),
+    ] {
         let (status, body) = post_create(
             &state,
             serde_json::json!({
                 "title": "bad-prompt", "path": "", "tool": "claude",
                 "scratch": true, "view": "structured", "initial_prompt": prompt,
+                "issue_text": issue_text,
             }),
         )
         .await;
@@ -11682,15 +11804,12 @@ async fn concurrent_starts_of_one_suggestion_create_one_session() {
 #[serial_test::serial]
 async fn a_dropped_suggestion_create_frees_its_link() {
     let (_guards, state) = suggestion_state().await;
-    let release = create::panic_hook::arm("drop-link");
+    let gate = create::panic_hook::arm("drop-link");
     let first = tokio::spawn({
         let state = state.clone();
         async move { post_create(&state, linked_body("dropped", Some("drop-link"))).await }
     });
-    wait_for("the create to be registered", || {
-        state.create_progress.snapshot("drop-link", None).is_some()
-    })
-    .await;
+    gate.wait_until_entered().await;
     first.abort();
     assert!(first.await.unwrap_err().is_cancelled());
     let host = state.plugin_host.clone().unwrap();
@@ -11712,7 +11831,7 @@ async fn a_dropped_suggestion_create_frees_its_link() {
             .is_some_and(|id| !id.is_empty()),
         "the 409 names the Session being created: {starting}"
     );
-    release.notify_one();
+    gate.release();
     wait_for("the failed create to free its link", || linked() == 0).await;
     let (status, retry) = post_create(&state, linked_body("retry", None)).await;
     assert_eq!(status, axum::http::StatusCode::CREATED, "{retry}");
@@ -12663,19 +12782,16 @@ async fn a_dropped_panicking_create_is_replayed_to_its_retry() {
         "view": "structured", "profile": "test", "idempotency_key": "drop-panic",
     });
 
-    let release = create::panic_hook::arm("drop-panic");
+    let gate = create::panic_hook::arm("drop-panic");
     let (_logs, log) = crate::server::test_helpers::capture_logs();
     let first = tokio::spawn({
         let (state, body) = (state.clone(), body.clone());
         async move { post_create(&state, body).await }
     });
-    wait_for("the create to be registered", || {
-        state.create_progress.snapshot("drop-panic", None).is_some()
-    })
-    .await;
+    gate.wait_until_entered().await;
     first.abort();
     assert!(first.await.unwrap_err().is_cancelled());
-    release.notify_one();
+    gate.release();
 
     let (status, failed) = post_create(&state, body).await;
     assert_eq!(

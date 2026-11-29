@@ -527,6 +527,7 @@ pub(super) const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
     ("POST", "/api/plugins/install"),
     ("POST", "/api/plugins/install/preview"),
     ("POST", "/api/plugins/{id}/action"),
+    ("POST", "/api/plugins/{id}/provider-calls/{name}"),
     ("POST", "/api/plugins/{id}/enabled"),
     ("POST", "/api/plugins/{id}/worker/restart"),
     ("POST", "/api/plugins/{id}/uninstall"),

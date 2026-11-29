@@ -574,6 +574,10 @@ removed (read `agent_profile.clear_aliases` and `agent_profile.compact_aliases`)
 `claude_fullscreen` is deprecated in favor of `agent_profile.fullscreen` and is
 removed in the next minor release.
 
+Each row also carries `detect_as`, the session's persisted `detect_as` alias (empty
+when unset). A client that reads the session's prompt footer resolves the tool's
+detection manifest from `tool`, then from `detect_as`.
+
 **Example**
 
 ```bash
@@ -833,6 +837,11 @@ persisting the error fails: the error then lives only in memory and a daemon
 restart retries the prompt. A consumed turn whose clear cannot be persisted is suppressed until a daemon restart, which can retype it. A crash between delivery and bookkeeping can
 deliver it twice. A blank or over-64 KiB (65536 bytes) value returns `400`.
 
+`issue_text` is optional. When not blank, it is appended to `initial_prompt` inside an
+`<issue_text>` block, and a literal `</issue_text>` in it is escaped. The 64 KiB
+limit applies to the composed prompt: one over the limit returns `400`, never
+truncated. A blank `issue_text` is ignored.
+
 **Worktree fields**
 
 | Field | Notes |
@@ -1031,7 +1040,7 @@ Clients must not wait for `Idle` as an additional attachment grant.
 
 ## GET and PUT /api/sessions/{id}/file
 
-GET accepts `?path=<relative-or-absolute-path>` and returns `content`, `is_binary`, `truncated`, `version`, and `edit_disabled_reason`. Add `editing=true` to request a version and edit-eligibility checks. `version_only=true` requests those checks without the content payload or an atomic-exchange probe. Reads may include out-of-project files proven by the Session's transcript; that provenance never grants writes.
+GET accepts `?path=<relative-or-absolute-path>` and returns `content`, `is_binary`, `truncated`, `version`, and `edit_disabled_reason`. Add `editing=true` to request a version and edit-eligibility checks. `version_only=true` requests those checks without the content payload or an atomic-exchange probe. Reads may include out-of-project files proven by the Session's transcript; that provenance never grants writes. `version_only` polls may be served from a short-lived server cache, while PUT always rechecks content and Sandbox policy.
 
 PUT accepts `{ "path", "version", "content" }` for an existing project UTF-8 text file up to 5 MB. Send the opened GET version. A successful verified atomic exchange returns 204.
 

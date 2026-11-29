@@ -162,10 +162,10 @@ pub(crate) enum TerminalContextResume {
     PreviousFailure,
 }
 pub use types::{
-    AuxiliaryObservation, AuxiliaryTarget, LegacyToolAdoption, LegacyToolIdentity,
-    LegacyToolObservation, PaneObservation, PanePresence, PluginCreateIdempotency, SandboxInfo,
-    SuggestionOrigin, TerminalInfo, TmuxServerIdentity, View, WorkspaceInfo, WorkspaceRepo,
-    WorktreeInfo, MAX_INITIAL_PROMPT_BYTES,
+    compose_initial_prompt, AuxiliaryObservation, AuxiliaryTarget, LegacyToolAdoption,
+    LegacyToolIdentity, LegacyToolObservation, PaneObservation, PanePresence,
+    PluginCreateIdempotency, SandboxInfo, SuggestionOrigin, TerminalInfo, TmuxServerIdentity, View,
+    WorkspaceInfo, WorkspaceRepo, WorktreeInfo, MAX_INITIAL_PROMPT_BYTES,
 };
 pub(crate) use types::{
     PrimeAgentCapturePlan, PriorToolSession, ResumeIntent, SandboxPin, SandboxStoreTransitionPath,

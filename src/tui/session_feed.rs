@@ -3046,6 +3046,120 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unknown_outcome_is_sent_once_and_follows_the_next_snapshot() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let requests: [fn() -> SessionRequest; 7] = [
+            || SessionRequest::Trash {
+                body: crate::daemon::TrashSessionBody {
+                    kill_pane: true,
+                    expected_generation: None,
+                    expected_profile: None,
+                },
+                expected_epoch: "test".into(),
+            },
+            || SessionRequest::Restore,
+            || SessionRequest::Purge(crate::daemon::DeleteSessionBody::default()),
+            || {
+                SessionRequest::Mutation(SessionMutation::Archive(
+                    crate::daemon::UpdateArchiveBody {
+                        archived: true,
+                        kill_pane: true,
+                    },
+                ))
+            },
+            || {
+                SessionRequest::Mutation(SessionMutation::Snooze(crate::daemon::UpdateSnoozeBody {
+                    minutes: Some(30),
+                }))
+            },
+            || {
+                SessionRequest::Mutation(SessionMutation::Unread(crate::daemon::UpdateUnreadBody {
+                    unread: true,
+                }))
+            },
+            || {
+                SessionRequest::Mutation(SessionMutation::Pin(
+                    crate::daemon::UpdatePinBody::Unscoped { pinned: true },
+                ))
+            },
+        ];
+        for request in requests {
+            let hits = Arc::new(AtomicUsize::new(0));
+            let counter = hits.clone();
+            let app = axum::Router::new().fallback(move || {
+                let counter = counter.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    axum::http::StatusCode::BAD_GATEWAY
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client = crate::daemon::DaemonClient::new(
+                &format!("http://{}", listener.local_addr().unwrap()),
+                None,
+            )
+            .unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let (mut feed, commands) = feed_with_native_lane();
+            let mut instance = crate::session::Instance::new("before", "/tmp/unknown");
+            instance.id = "row".into();
+            instance.source_profile = "test".into();
+            let row = crate::server::api::sessions::session_response_from_instance(&instance);
+            let mut original = snapshot("test", 1);
+            Arc::make_mut(&mut original)
+                .contents
+                .sessions
+                .push(row.clone());
+            feed.publish_for_test(SessionFeedResult::Snapshot(original.clone()));
+            feed.mark_snapshot_applied(original);
+            let writer = tokio::spawn(run_command_writer(
+                client,
+                "test".into(),
+                feed.grant.clone(),
+                commands,
+                None,
+            ));
+            feed.submit_request("row".into(), request()).unwrap();
+            let errors = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                loop {
+                    let errors = feed.drain_command_errors();
+                    if !errors.is_empty() {
+                        break errors;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("writer reports the 502");
+            assert_eq!(errors.len(), 1);
+            assert!(errors[0].outcome_unknown);
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+            assert!(!feed.can_submit("row"));
+
+            let mut canonical = row;
+            canonical.title = "after".into();
+            let mut next = snapshot("test", 2);
+            Arc::make_mut(&mut next).contents.sessions.push(canonical);
+            feed.publish_for_test(SessionFeedResult::Snapshot(next.clone()));
+            feed.mark_snapshot_applied(next);
+            assert!(feed.drain_command_errors().is_empty());
+            assert_eq!(feed.applied_session("row").unwrap().title, "after");
+            assert!(!feed.can_submit("row"));
+            feed.resolve_indeterminate("row").unwrap();
+            assert!(feed.can_submit("row"));
+            drop(feed.commands.take());
+            writer.await.unwrap();
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                1,
+                "the request is never replayed"
+            );
+            server.abort();
+            let _ = server.await;
+        }
+    }
+
+    #[tokio::test]
     async fn auto_name_ack_only_settles_after_its_canonical_revision() {
         let (mut feed, requests) = feed_with_native_lane();
         let mut instance = crate::session::Instance::new("original-title", "/tmp/rename");

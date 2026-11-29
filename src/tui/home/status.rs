@@ -199,6 +199,11 @@ impl HomeView {
             && !self.session_feed.any_pending()
             && self.pending_namespace_intent.is_none()
             && self.pending_creation.is_none()
+            && self.runtime_outcome_messages.is_empty()
+            && self
+                .info_dialog
+                .as_ref()
+                .is_none_or(|dialog| dialog.title() != "Runtime change")
             && self.session_feed.native_interaction_available()
     }
 

@@ -78,6 +78,10 @@ pub struct PluginManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hooks: Option<HooksSpec>,
 
+    /// Worker methods the host may call on the plugin's behalf (`api_version >= 30`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provider_calls: Vec<ProviderCall>,
+
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aoe_version: Option<String>,
 }
@@ -671,6 +675,34 @@ pub fn deep_link_value_ok(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
+}
+
+pub const PROVIDER_CALL_DEFAULT_TIMEOUT_MS: u64 = 5_000;
+pub const PROVIDER_CALL_MAX_TIMEOUT_MS: u64 = 60_000;
+pub const PROVIDER_CALL_DEFAULT_MAX_BYTES: usize = 1024 * 1024;
+pub const PROVIDER_CALL_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// Prefix of the JSON-RPC method the host sends the worker for a provider call.
+pub const PROVIDER_CALL_METHOD_PREFIX: &str = "provider.";
+
+/// A worker method callable through the daemon as `provider.<name>` (`api_version >= 30`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderCall {
+    /// `[a-z0-9_.-]+`, unique within the manifest.
+    pub name: String,
+    #[serde(default = "default_provider_call_timeout_ms")]
+    pub timeout_ms: u64,
+    /// Bounds both the serialized request params and the serialized reply result.
+    #[serde(default = "default_provider_call_max_bytes")]
+    pub max_bytes: usize,
+}
+
+fn default_provider_call_timeout_ms() -> u64 {
+    PROVIDER_CALL_DEFAULT_TIMEOUT_MS
+}
+
+fn default_provider_call_max_bytes() -> usize {
+    PROVIDER_CALL_DEFAULT_MAX_BYTES
 }
 
 pub const MCP_REWRITE_DEFAULT_TIMEOUT_MS: u64 = 5_000;
@@ -1630,7 +1662,7 @@ impl PluginManifest {
                 format!("agent_integrations[{i}].session_id requires api_version >= 22"),
             );
             check(
-                self.api_version >= 30
+                self.api_version >= 32
                     || integration
                         .launch
                         .as_ref()
@@ -1640,7 +1672,7 @@ impl PluginManifest {
                                 != crate::agent_integration::AgentCaptureBackend::ExtensionSidecar
                         }),
                 format!(
-                    "agent_integrations[{i}].launch.capture.backend = \"extension_sidecar\" requires api_version >= 30"
+                    "agent_integrations[{i}].launch.capture.backend = \"extension_sidecar\" requires api_version >= 32"
                 ),
             );
             for (table, declared) in [
@@ -1975,6 +2007,55 @@ impl PluginManifest {
                 format!("hooks.mcp_rewrite.timeout_ms must be 1..={MCP_REWRITE_MAX_TIMEOUT_MS}"),
             );
         }
+        if !self.provider_calls.is_empty() {
+            check(
+                self.api_version >= 30,
+                "provider_calls requires api_version >= 30".into(),
+            );
+            check(
+                self.runtime.is_some(),
+                "provider_calls requires a runtime worker".into(),
+            );
+            check(
+                self.capabilities
+                    .iter()
+                    .any(|c| c.as_str() == "runtime.worker"),
+                "provider_calls requires the runtime.worker capability".into(),
+            );
+            let mut seen = std::collections::HashSet::new();
+            for call in &self.provider_calls {
+                let name = &call.name;
+                check(
+                    !name.is_empty()
+                        && name.bytes().all(|b| {
+                            b.is_ascii_lowercase() || b.is_ascii_digit() || b"_.-".contains(&b)
+                        }),
+                    format!("provider_calls name {name:?} must match [a-z0-9_.-]+"),
+                );
+                check(
+                    !matches!(name.as_str(), "." | ".."),
+                    format!("provider_calls name {name:?} is a dot segment and cannot be routed"),
+                );
+                check(
+                    !name.starts_with(PROVIDER_CALL_METHOD_PREFIX),
+                    format!("provider_calls name {name:?} must not start with \"provider.\""),
+                );
+                check(
+                    seen.insert(name.as_str()),
+                    format!("duplicate provider_calls name {name:?}"),
+                );
+                check(
+                    (1..=PROVIDER_CALL_MAX_TIMEOUT_MS).contains(&call.timeout_ms),
+                    format!("provider_calls {name:?} timeout_ms must be 1..={PROVIDER_CALL_MAX_TIMEOUT_MS}"),
+                );
+                check(
+                    (1..=PROVIDER_CALL_MAX_BYTES).contains(&call.max_bytes),
+                    format!(
+                        "provider_calls {name:?} max_bytes must be 1..={PROVIDER_CALL_MAX_BYTES}"
+                    ),
+                );
+            }
+        }
         if self
             .capabilities
             .iter()
@@ -2065,7 +2146,7 @@ mod tests {
     const HEAD: &str = "id = \"a.b\"\nname = \"B\"\nversion = \"1.0.0\"\napi_version = ";
 
     #[test]
-    fn extension_sidecar_capture_requires_api_30() {
+    fn extension_sidecar_capture_requires_api_32() {
         let manifest = |api_version: u32| {
             format!(
                 "id = \"acme.sidecar\"\nname = \"Sidecar\"\nversion = \"1.0.0\"\napi_version = {api_version}\n\
@@ -2074,16 +2155,15 @@ mod tests {
                  [agent_integrations.launch.capture]\nbackend = \"extension_sidecar\"\nhost = \"pane_scoped\"\nsandbox = \"pane_scoped\"\n"
             )
         };
-        // The hooks and trust gates took 28 and lazy panes took 29, and a host
-        // at 29 cannot decode this backend, so sidecar capture moves past them
-        // instead of sharing their version.
-        for version in [26, 27, 28, 29] {
+        // Hooks and trust took 28, lazy panes 29, provider calls 30 and ready
+        // markers 31 in their own PR, so this backend moves past all of them.
+        for version in [26, 27, 28, 29, 30, 31] {
             let error = PluginManifest::from_toml_str(&manifest(version))
                 .unwrap_err()
                 .to_string();
-            assert!(error.contains("requires api_version >= 30"), "{error}");
+            assert!(error.contains("requires api_version >= 32"), "{error}");
         }
-        assert!(PluginManifest::from_toml_str(&manifest(30)).is_ok());
+        assert!(PluginManifest::from_toml_str(&manifest(32)).is_ok());
     }
 
     fn object_list_toml(api_version: u32) -> String {
@@ -2142,6 +2222,117 @@ mod tests {
              [runtime]\nkind = \"command\"\ncommand = [\"bin/worker\"]\n\n\
              [hooks.mcp_rewrite]\n{hook_body}"
         )
+    }
+
+    fn provider_calls_toml(api_version: u32, caps: &str, calls: &str) -> String {
+        format!(
+            "id = \"acme.gate\"\nname = \"Gate\"\nversion = \"1.0.0\"\napi_version = {api_version}\n\
+             capabilities = [{caps}]\n\n\
+             [runtime]\nkind = \"command\"\ncommand = [\"bin/worker\"]\n\n{calls}"
+        )
+    }
+
+    #[test]
+    fn provider_calls_parse_with_defaults_and_explicit_values() {
+        let m = PluginManifest::from_toml_str(&provider_calls_toml(
+            30,
+            "\"runtime.worker\"",
+            "[[provider_calls]]\nname = \"status\"\n\n\
+             [[provider_calls]]\nname = \"x.y_z-1\"\ntimeout_ms = 60000\nmax_bytes = 10\n",
+        ))
+        .expect("v30 provider_calls parse");
+        assert_eq!(
+            m.provider_calls[0].timeout_ms,
+            PROVIDER_CALL_DEFAULT_TIMEOUT_MS
+        );
+        assert_eq!(
+            m.provider_calls[0].max_bytes,
+            PROVIDER_CALL_DEFAULT_MAX_BYTES
+        );
+        assert_eq!(m.provider_calls[1].timeout_ms, 60_000);
+        assert_eq!(m.provider_calls[1].max_bytes, 10);
+    }
+
+    #[test]
+    fn provider_calls_are_validated() {
+        let caps = "\"runtime.worker\"";
+        let call = |body: &str| format!("[[provider_calls]]\n{body}");
+        let no_runtime =
+            "id = \"acme.gate\"\nname = \"Gate\"\nversion = \"1.0.0\"\napi_version = 30\n\
+             capabilities = [\"runtime.worker\"]\n\n[[provider_calls]]\nname = \"a\"\n"
+                .to_string();
+        rejects(&[
+            (
+                "below v30",
+                provider_calls_toml(29, caps, &call("name = \"a\"\n")),
+                "api_version >= 30",
+            ),
+            (
+                "missing capability",
+                provider_calls_toml(30, "", &call("name = \"a\"\n")),
+                "runtime.worker capability",
+            ),
+            ("missing runtime", no_runtime, "runtime worker"),
+            (
+                "empty name",
+                provider_calls_toml(30, caps, &call("name = \"\"\n")),
+                "[a-z0-9_.-]+",
+            ),
+            (
+                "uppercase name",
+                provider_calls_toml(30, caps, &call("name = \"Foo\"\n")),
+                "[a-z0-9_.-]+",
+            ),
+            (
+                "dot segment",
+                provider_calls_toml(30, caps, &call("name = \".\"\n")),
+                "dot segment",
+            ),
+            (
+                "double dot segment",
+                provider_calls_toml(30, caps, &call("name = \"..\"\n")),
+                "dot segment",
+            ),
+            (
+                "reserved prefix",
+                provider_calls_toml(30, caps, &call("name = \"provider.x\"\n")),
+                "must not start with",
+            ),
+            (
+                "duplicate",
+                provider_calls_toml(
+                    30,
+                    caps,
+                    &format!("{}\n{}", call("name = \"a\"\n"), call("name = \"a\"\n")),
+                ),
+                "duplicate provider_calls",
+            ),
+            (
+                "zero timeout",
+                provider_calls_toml(30, caps, &call("name = \"a\"\ntimeout_ms = 0\n")),
+                "timeout_ms",
+            ),
+            (
+                "huge timeout",
+                provider_calls_toml(30, caps, &call("name = \"a\"\ntimeout_ms = 60001\n")),
+                "timeout_ms",
+            ),
+            (
+                "zero max_bytes",
+                provider_calls_toml(30, caps, &call("name = \"a\"\nmax_bytes = 0\n")),
+                "max_bytes",
+            ),
+            (
+                "huge max_bytes",
+                provider_calls_toml(30, caps, &call("name = \"a\"\nmax_bytes = 16777217\n")),
+                "max_bytes",
+            ),
+            (
+                "unknown key",
+                provider_calls_toml(30, caps, &call("name = \"a\"\nbogus = 1\n")),
+                "bogus",
+            ),
+        ]);
     }
 
     #[test]
