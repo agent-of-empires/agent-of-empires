@@ -169,7 +169,7 @@ The serving host can compose a per-user `[git]` identity and credential for clon
 
 ### Tailnet-only HTTPS
 
-`aoe serve --tailnet` runs `tailscale serve --bg --https=443 http://127.0.0.1:<port>`. It is not Funnel, so only devices in your tailnet reach the URL. The daemon binds loopback, treats the connection as TLS-terminated, and allows the `.ts.net` host automatically. `--auth=passphrase` and `--auth=none` are allowed as with `--behind-proxy`. HTTPS certificates must be enabled for the tailnet.
+`aoe serve --tailnet` runs `tailscale serve --bg --https=443 http://127.0.0.1:<port>`. It is not Funnel, so only devices in your tailnet reach the URL. The daemon binds loopback, treats the connection as TLS-terminated, and allows the `.ts.net` host automatically. `--auth=passphrase` and `--auth=none` are allowed as with `--behind-proxy`. HTTPS certificates must be enabled for the tailnet. It does not re-check the route after startup, so a route removed or Funnel enabled later is not reflected in the advertised URL.
 
 AoE refuses to start when port 443 has any Serve or Funnel config, or `tailscale serve status` can't be read. After a crash that left AoE's route behind, clear it with `tailscale serve --https=443 off`. On stop, AoE removes the route only while port 443 still holds just its own `/` proxy and no Funnel.
 
