@@ -59,7 +59,7 @@ pub enum WsMessage {
     /// projections below instead (control state and transcript rows).
     Frame(Arc<AcpBroadcastFrame>),
     /// The server-folded CONTROL state (turn flags, approvals, elicitations,
-    /// usage, modes, commands, plan), sent on connect and after every event.
+    /// usage, modes, commands, plan), sent on connect and after events that change it.
     /// Boxed because `AcpState` dwarfs the other variants. Tier 1.3.
     ///
     /// `unchanged` names the cold fields the server omitted because this
@@ -361,7 +361,7 @@ fn parse_text(raw: &str) -> Result<Option<WsMessage>, WsError> {
                 }));
             }
             // Server-folded control state (Tier 1.3), sent on connect and
-            // after every event.
+            // after events that change it.
             Some("reduced_state") => {
                 let frame: ReducedStateFrame =
                     serde_json::from_str(raw).map_err(|_| WsError::Parse)?;
@@ -372,7 +372,7 @@ fn parse_text(raw: &str) -> Result<Option<WsMessage>, WsError> {
                 }));
             }
             // A sentinel a newer daemon grew. Dropping it is safe: every
-            // projection above is re-sent on connect and on each event (#3560).
+            // projection above is re-sent on connect and when it changes (#3560).
             _ => {
                 debug!(
                     target: "acp.client.ws",

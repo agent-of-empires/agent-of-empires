@@ -376,7 +376,7 @@ impl AcpTranscript {
     }
 
     /// Adopt the daemon's folded control state, carried by a WS
-    /// `reduced_state` frame on connect and after every event. This is the
+    /// `reduced_state` frame on connect and after events that change it. This is the
     /// whole control reduction now: nothing here folds raw events, so the
     /// native view and the web render the same server-derived truth.
     ///
