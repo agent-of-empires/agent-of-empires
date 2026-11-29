@@ -980,7 +980,10 @@ impl Instance {
         let observation =
             tmux::Observation::new(osc_title, hook.map(HookRead::observation), live_owned);
         let observation_key = plan.observation_key(&observation);
-        let hook_stamp = hook.and_then(HookRead::stamp);
+        // Configured rules never reuse a hook stamp, so removing them recaptures.
+        let hook_stamp = hook
+            .and_then(HookRead::stamp)
+            .filter(|_| !plan.uses_configured_rules());
         let screen_unchanged = skip_capture(
             activity,
             self.detection.activity,
@@ -1337,6 +1340,10 @@ mod tests {
         let _edited = install_status_rules(PROFILE, "claude", rule(HookStatus::Waiting));
         assert!(poll_forks(&mut inst) > 0, "a rule edit recaptures");
         assert_eq!(inst.status, Status::Waiting);
+
+        let _removed = install_status_rules(PROFILE, "claude", Vec::new());
+        assert!(poll_forks(&mut inst) > 0, "removing the rules recaptures");
+        assert_eq!(inst.status, Status::Idle);
 
         crate::hooks::cleanup_hook_status_dir(&inst.id);
     }
