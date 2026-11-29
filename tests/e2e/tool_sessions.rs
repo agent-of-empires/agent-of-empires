@@ -444,10 +444,7 @@ hotkey = "Alt+t"
 #[tokio::test]
 #[parallel]
 async fn native_auxiliary_ensure_uses_fresh_context_and_refuses_purge() {
-    use agent_of_empires::{
-        daemon::DaemonClient,
-        session::{Instance, LifecycleOperation, Status},
-    };
+    use agent_of_empires::session::{Instance, LifecycleOperation, Status};
     require_tmux!();
     let mut h = TuiTestHarness::new_in_tmp("native_tool_ensure");
     h.set_env("AGENT_OF_EMPIRES_PROFILE", "default");
@@ -481,7 +478,7 @@ async fn native_auxiliary_ensure_uses_fresh_context_and_refuses_purge() {
         "{}",
         String::from_utf8_lossy(&started.stderr)
     );
-    let sdk = DaemonClient::new_unix(app.join("daemon/api.sock")).unwrap();
+    let sdk = agent_of_empires::daemon::local_unix_client(app.join("daemon/api.sock")).unwrap();
     let epoch = sdk.runtime_info().await.unwrap().epoch;
     let http = reqwest::Client::builder()
         .unix_socket(app.join("daemon/api.sock"))
@@ -983,9 +980,9 @@ fn native_attach_has_one_input_reader_and_survives_peer_delete_on_detach() {
         h.set_env("SHELL", "/bin/sh");
         h.stop_daemon_on_drop();
         let receipt = h.home_path().join("child-input.receipt");
-        let bin = h.install_path_command("claude");
+        let bin = h.install_path_command("fake-agent");
         let script = format!("#!/bin/sh\nprintf 'HANDOFF_CHILD_READY\\n'\nwhile IFS= read -r line; do printf '%s\\n' \"$line\" >> {}; done\n", shell_quote_path(&receipt));
-        fs::write(bin.join("claude"), &script).unwrap();
+        fs::write(bin.join("fake-agent"), &script).unwrap();
         let tools = h.install_path_command("handoffprobe");
         fs::write(tools.join("handoffprobe"), &script).unwrap();
         append_tools_config(

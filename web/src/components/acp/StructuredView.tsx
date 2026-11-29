@@ -5,6 +5,7 @@ import { useMemo, useState } from "react";
 import { ThreadPrimitive } from "@assistant-ui/react";
 import { ChevronDown } from "lucide-react";
 
+import { useIsCoarsePointer } from "../../hooks/useIsCoarsePointer";
 import { useIsWideViewport } from "../../hooks/useIsWideViewport";
 import { useMobileKeyboard } from "../../hooks/useMobileKeyboard";
 import { useWebSettings } from "../../hooks/useWebSettings";
@@ -177,10 +178,11 @@ function structuredViewRootStyle(keyboardHeight: number): React.CSSProperties | 
 export function StructuredViewRoot({ active = true, children }: { active?: boolean; children: React.ReactNode }) {
   const { keyboardHeight } = useMobileKeyboard();
   const { settings } = useWebSettings();
+  const coarse = useIsCoarsePointer();
   return (
     <div
       data-testid="structured-view-root"
-      className="acp-conversation-scope flex h-full flex-col bg-surface-900 text-text-primary max-md:[&:has(>[data-phone-banners]:empty)_[data-phone-transcript]]:pt-[calc(var(--phone-overlay-top,0px)+1.5rem)]"
+      className="group/pane acp-conversation-scope relative flex h-full flex-col bg-surface-900 text-text-primary max-md:[&:has(>[data-phone-banners]:empty)_[data-phone-transcript]]:pt-[calc(var(--phone-overlay-top,0px)+1.5rem)]"
       style={
         {
           ...structuredViewRootStyle(active ? keyboardHeight : 0),
@@ -189,6 +191,14 @@ export function StructuredViewRoot({ active = true, children }: { active?: boole
         } as React.CSSProperties
       }
     >
+      {/* Same frame as the terminal pane: bright while focus is inside, faint otherwise. */}
+      <div
+        aria-hidden="true"
+        data-pane-frame
+        className={`pointer-events-none absolute inset-0 z-10 ring-inset transition-shadow ${
+          coarse ? "" : "ring-1 ring-surface-700/40 group-focus-within/pane:ring-terminal-active"
+        }`}
+      />
       {children}
     </div>
   );

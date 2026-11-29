@@ -23,19 +23,14 @@ macro_rules! feature_uses {
 }
 
 feature_uses! {
+    // Names predate the Name sort and the Groups label; kept so counts stay comparable.
     SortNewest => "sort_newest",
-    SortAttention => "sort_attention",
-    SortLastActivity => "sort_last_activity",
-    SortOldest => "sort_oldest",
     SortAz => "sort_az",
-    SortZa => "sort_za",
     SortCustom => "sort_custom",
     GroupByManual => "group_by_manual",
     GroupByProject => "group_by_project",
-    GroupByOrg => "group_by_org",
-    GroupByStatus => "group_by_status",
     ArchiveToggle => "archive_toggle",
-    FavoriteToggle => "favorite_toggle",
+    PinToggle => "pin_toggle",
     SnoozeToggle => "snooze_toggle",
     UnreadToggle => "unread_toggle",
     RowReorder => "row_reorder",
@@ -84,14 +79,7 @@ feature_uses! {
 
 /// Web dashboard uses with no TUI counterpart; the shared ones go through [`FeatureUse`] names.
 const WEB_ONLY: &[&str] = &[
-    "sort_manual",
     "sort_plugin",
-    "axis_repo",
-    "axis_org",
-    "axis_group",
-    "axis_repo_group",
-    "axis_status",
-    "pin_toggle",
     "focus_mode",
     "summarize",
     "files_pane",
@@ -103,11 +91,7 @@ impl From<SortOrder> for FeatureUse {
     fn from(order: SortOrder) -> Self {
         match order {
             SortOrder::Newest => FeatureUse::SortNewest,
-            SortOrder::Attention => FeatureUse::SortAttention,
-            SortOrder::LastActivity => FeatureUse::SortLastActivity,
-            SortOrder::Oldest => FeatureUse::SortOldest,
-            SortOrder::AZ => FeatureUse::SortAz,
-            SortOrder::ZA => FeatureUse::SortZa,
+            SortOrder::Name => FeatureUse::SortAz,
             SortOrder::Custom => FeatureUse::SortCustom,
         }
     }
@@ -116,10 +100,8 @@ impl From<SortOrder> for FeatureUse {
 impl From<GroupByMode> for FeatureUse {
     fn from(mode: GroupByMode) -> Self {
         match mode {
-            GroupByMode::Manual => FeatureUse::GroupByManual,
+            GroupByMode::Group => FeatureUse::GroupByManual,
             GroupByMode::Project => FeatureUse::GroupByProject,
-            GroupByMode::Org => FeatureUse::GroupByOrg,
-            GroupByMode::Status => FeatureUse::GroupByStatus,
         }
     }
 }
@@ -165,13 +147,10 @@ mod tests {
                 "{name}"
             );
         }
+        assert_eq!(FeatureUse::from(SortOrder::Name).as_str(), "sort_az");
         assert_eq!(
-            FeatureUse::from(SortOrder::Attention).as_str(),
-            "sort_attention"
-        );
-        assert_eq!(
-            FeatureUse::from(GroupByMode::Status).as_str(),
-            "group_by_status"
+            FeatureUse::from(GroupByMode::Group).as_str(),
+            "group_by_manual"
         );
     }
 }

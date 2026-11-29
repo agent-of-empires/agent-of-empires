@@ -196,7 +196,7 @@ impl CommandFailure {
                     && *status != reqwest::StatusCode::REQUEST_TIMEOUT
                     && *code != Some(crate::daemon::ApiErrorCode::CreateOutcomeUnknown)
             }
-            DaemonClientError::FavoriteSelection(_) => true,
+            DaemonClientError::PinSelection(_) => true,
             DaemonClientError::RuntimeCursorUnsupported => !submitted,
             DaemonClientError::InvalidBaseUrl { .. }
             | DaemonClientError::InvalidPathSegment
@@ -265,6 +265,46 @@ enum CommandRequest {
     Session { id: String, request: SessionRequest },
     Create(Box<CreateSessionBody>),
     Namespace(crate::daemon::NamespaceMutation),
+    SidebarView(crate::daemon::SidebarViewPatch),
+    WorkspaceOrdering(crate::daemon::WorkspaceOrderingPatch),
+}
+
+/// A pick queued behind the write in flight, bound to the lease it was admitted under.
+struct QueuedSidebarView {
+    patch: crate::daemon::SidebarViewPatch,
+    grant: Arc<AtomicU64>,
+    lease: u64,
+}
+
+enum PendingWrite {
+    Sent(tokio::sync::oneshot::Receiver<Result<CommandReply, CommandFailure>>),
+    Committed(RuntimeCursor),
+}
+
+/// Why a shared-order or sidebar-view write did not settle.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ViewWriteFailure {
+    /// The Daemon refused it.
+    Refused(String),
+    /// The reply was lost, so it may have committed.
+    Unconfirmed(String),
+}
+
+impl std::fmt::Display for ViewWriteFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(message) | Self::Unconfirmed(message) => f.write_str(message),
+        }
+    }
+}
+
+/// How a shared-order or sidebar-view write the Daemon accepted settled.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ViewWriteSettled {
+    /// A snapshot at or after this receipt is applied.
+    Applied(RuntimeCursor),
+    /// A replacement Daemon's snapshot arrived first, so the receipt is unconfirmed.
+    Superseded,
 }
 
 struct SessionCommand {
@@ -297,6 +337,43 @@ impl CapturedRequest {
                 }
             })
             .map_err(CommandFailure::Rejected);
+        assert!(self.reply.send(reply).is_ok());
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) enum ViewWrite {
+    Ordering(crate::daemon::WorkspaceOrderingPatch),
+    SidebarView(crate::daemon::SidebarViewPatch),
+}
+#[cfg(test)]
+pub(crate) struct HeldReply(tokio::sync::oneshot::Sender<Result<CommandReply, CommandFailure>>);
+#[cfg(test)]
+impl HeldReply {
+    /// Ends the request as if its reply were lost.
+    pub fn lose(self) {
+        drop(self.0);
+    }
+}
+#[cfg(test)]
+pub(crate) struct CapturedViewWrite {
+    pub write: ViewWrite,
+    reply: tokio::sync::oneshot::Sender<Result<CommandReply, CommandFailure>>,
+}
+#[cfg(test)]
+impl CapturedViewWrite {
+    pub fn finish(self, result: Result<RuntimeCursor, String>) -> ViewWrite {
+        let reply = result
+            .map(CommandReply::Mutation)
+            .map_err(CommandFailure::Rejected);
+        assert!(self.reply.send(reply).is_ok());
+        self.write
+    }
+
+    /// Ends the write as if its reply were lost after the Daemon admitted it.
+    pub fn finish_unconfirmed(self, message: &str) {
+        let reply = Err(CommandFailure::Unknown(message.into()));
         assert!(self.reply.send(reply).is_ok());
     }
 }
@@ -438,6 +515,15 @@ async fn run_namespace(
 ) -> Result<MutationReceipt<crate::daemon::NamespaceOutcome>, crate::daemon::DaemonClientError> {
     use crate::daemon::{NamespaceMutation as N, NamespaceOutcome as O};
     match request {
+        N::CreateGroup(body) => {
+            client
+                .create_group(&body, epoch)
+                .await
+                .map(|cursor| MutationReceipt {
+                    cursor,
+                    outcome: O::Committed,
+                })
+        }
         N::CollapseGroup(body) => {
             client
                 .collapse_group(&body, epoch)
@@ -583,6 +669,14 @@ async fn run_queued_command(
             CommandRequest::Namespace(mutation) => run_namespace(client, mutation, epoch)
                 .await
                 .map(CommandReply::Namespace),
+            CommandRequest::SidebarView(patch) => client
+                .set_sidebar_view(&patch, epoch)
+                .await
+                .map(CommandReply::Mutation),
+            CommandRequest::WorkspaceOrdering(patch) => client
+                .set_workspace_ordering(&patch, epoch)
+                .await
+                .map(CommandReply::Mutation),
             CommandRequest::Session { id, request } => match request {
                 SessionRequest::SmartRename => {
                     client
@@ -778,10 +872,17 @@ pub struct SessionFeed {
     /// grant, so it is recorded once per connection and read by the local-write
     /// gate on the home view.
     cityhall: Arc<AtomicBool>,
+    /// Whether the attached Daemon serves read-only, also a handshake property.
+    read_only: Arc<AtomicBool>,
     commands: Option<tokio::sync::mpsc::Sender<SessionCommand>>,
     pending: HashMap<String, PendingCommand>,
     pending_creations: HashMap<String, PendingCreation>,
     pending_namespace: Option<PendingNamespace>,
+    pending_sidebar_view: Option<PendingWrite>,
+    /// Picks made while a sidebar view write is in flight, sent once it settles so its
+    /// outcome is still reported.
+    queued_sidebar_view: Option<QueuedSidebarView>,
+    pending_ordering: Option<PendingWrite>,
     namespace_quarantined: bool,
     row_outcomes: Vec<(String, SessionCommandOutcome)>,
     bulk_queue: VecDeque<(String, SessionRequest)>,
@@ -814,10 +915,14 @@ impl SessionFeed {
             grant: Arc::new(AtomicU64::new(0)),
             native_grant: Arc::new(AtomicU64::new(0)),
             cityhall: Arc::new(AtomicBool::new(false)),
+            read_only: Arc::new(AtomicBool::new(false)),
             commands: None,
             pending: HashMap::new(),
             pending_creations: HashMap::new(),
             pending_namespace: None,
+            pending_sidebar_view: None,
+            queued_sidebar_view: None,
+            pending_ordering: None,
             namespace_quarantined: false,
             row_outcomes: Vec::new(),
             applied: None,
@@ -854,6 +959,8 @@ impl SessionFeed {
         self.native_grant = native_grant.clone();
         let cityhall = Arc::new(AtomicBool::new(false));
         self.cityhall = cityhall.clone();
+        let read_only = Arc::new(AtomicBool::new(false));
+        self.read_only = read_only.clone();
         let (commands, requests) = tokio::sync::mpsc::channel::<SessionCommand>(COMMAND_CAPACITY);
         self.commands = Some(commands);
         let (progress, progress_receiver) = tokio::sync::watch::channel(None);
@@ -878,6 +985,7 @@ impl SessionFeed {
                 let epoch = connection.info().epoch.clone();
                 diagnostics.send_replace(connection.info().owner_diagnostics.clone());
                 cityhall.store(connection.info().cityhall_mode, Ordering::SeqCst);
+                read_only.store(connection.info().read_only, Ordering::SeqCst);
                 set_grant(&grant, connection.mutations_allowed());
                 set_grant(&native_grant, connection.native_interaction_allowed());
                 quit_control.send_replace(Some(QuitCancellationHandle {
@@ -1025,6 +1133,11 @@ impl SessionFeed {
         self.cityhall.load(Ordering::SeqCst)
     }
 
+    /// True when the attached Daemon was started read-only.
+    pub(crate) fn daemon_read_only(&self) -> bool {
+        self.read_only.load(Ordering::SeqCst)
+    }
+
     pub(crate) fn native_interaction_available(&self) -> bool {
         self.native_grant.load(Ordering::SeqCst) & 1 == 1
             && self
@@ -1142,6 +1255,162 @@ impl SessionFeed {
         );
         self.namespace_quarantined = false;
         Ok(())
+    }
+
+    /// The current lease, when the Daemon admits writes under it.
+    fn admitted_lease(&self) -> anyhow::Result<u64> {
+        anyhow::ensure!(self.commands.is_some(), "the Daemon is not connected");
+        let lease = self.grant.load(Ordering::SeqCst);
+        anyhow::ensure!(lease & 1 == 1, "the Daemon is read-only or unhealthy");
+        Ok(lease)
+    }
+
+    fn send_view_write(&self, request: CommandRequest, lease: u64) -> anyhow::Result<PendingWrite> {
+        let commands = self
+            .commands
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("the Daemon is not connected"))?;
+        let (result, receiver) = tokio::sync::oneshot::channel();
+        commands
+            .try_send(SessionCommand {
+                request,
+                lease,
+                native: None,
+                result,
+            })
+            .map_err(|_| anyhow::anyhow!("the runtime command queue is unavailable"))?;
+        Ok(PendingWrite::Sent(receiver))
+    }
+
+    /// Send a sidebar grouping or sort change, or queue it behind the one in flight. Until
+    /// they resolve, snapshots keep the local choice rather than reverting it to the value
+    /// from before the write.
+    pub(crate) fn submit_sidebar_view(
+        &mut self,
+        mut patch: crate::daemon::SidebarViewPatch,
+    ) -> anyhow::Result<()> {
+        patch.client = Some(crate::session::config::ClientKind::Tui);
+        let lease = self.admitted_lease()?;
+        if self.pending_sidebar_view.is_none() {
+            self.pending_sidebar_view =
+                Some(self.send_view_write(CommandRequest::SidebarView(patch), lease)?);
+            return Ok(());
+        }
+        // A pick admitted under an earlier lease is stale; this one replaces it.
+        let queued = self
+            .queued_sidebar_view
+            .take()
+            .filter(|queued| Arc::ptr_eq(&queued.grant, &self.grant) && queued.lease == lease)
+            .map_or_else(Default::default, |queued| queued.patch);
+        self.queued_sidebar_view = Some(QueuedSidebarView {
+            patch: crate::daemon::SidebarViewPatch {
+                group_by: patch.group_by.or(queued.group_by),
+                sort: patch.sort.or(queued.sort),
+                client: patch.client,
+                ..Default::default()
+            },
+            grant: self.grant.clone(),
+            lease,
+        });
+        Ok(())
+    }
+
+    /// Replace the shared Custom order of rows, of Repository headers, or both.
+    pub(crate) fn submit_workspace_ordering(
+        &mut self,
+        patch: crate::daemon::WorkspaceOrderingPatch,
+    ) -> anyhow::Result<()> {
+        let lease = self.admitted_lease()?;
+        self.pending_ordering =
+            Some(self.send_view_write(CommandRequest::WorkspaceOrdering(patch), lease)?);
+        Ok(())
+    }
+
+    pub(crate) fn ordering_pending(&self) -> bool {
+        self.pending_ordering.is_some()
+    }
+
+    pub(crate) fn sidebar_view_pending(&self) -> bool {
+        self.pending_sidebar_view.is_some()
+    }
+
+    /// The outcome of the oldest sidebar view write once its snapshot, or one from a
+    /// replacement Daemon, is applied, or its failure. `None` while it is in flight or when
+    /// none was sent. A settled write sends the queued picks, if any.
+    pub(crate) fn drain_sidebar_view_result(&mut self) -> Option<Result<ViewWriteSettled, String>> {
+        let mut slot = self.pending_sidebar_view.take();
+        let result = self.poll_write(&mut slot);
+        self.pending_sidebar_view = slot;
+        let result = result?.map_err(|failure| failure.to_string());
+        let Some(queued) = self.queued_sidebar_view.take() else {
+            return Some(result);
+        };
+        let sent = if Arc::ptr_eq(&queued.grant, &self.grant)
+            && self.grant.load(Ordering::SeqCst) == queued.lease
+        {
+            self.send_view_write(CommandRequest::SidebarView(queued.patch), queued.lease)
+                .map(|write| self.pending_sidebar_view = Some(write))
+        } else {
+            Err(anyhow::anyhow!(
+                "the Daemon connection changed before the pick was sent"
+            ))
+        };
+        match (result, sent) {
+            (result, Ok(())) => Some(result),
+            (Ok(_), Err(error)) => Some(Err(error.to_string())),
+            (Err(failure), Err(error)) => Some(Err(format!("{failure}; {error}"))),
+        }
+    }
+
+    /// [`Self::drain_sidebar_view_result`] for the shared Custom order, which tells a
+    /// superseded receipt apart so the move it confirms does not continue.
+    pub(crate) fn drain_workspace_ordering_result(
+        &mut self,
+    ) -> Option<Result<ViewWriteSettled, ViewWriteFailure>> {
+        let mut slot = self.pending_ordering.take();
+        let result = self.poll_write(&mut slot);
+        self.pending_ordering = slot;
+        result
+    }
+
+    fn poll_write(
+        &self,
+        slot: &mut Option<PendingWrite>,
+    ) -> Option<Result<ViewWriteSettled, ViewWriteFailure>> {
+        let failure = match slot.as_mut()? {
+            PendingWrite::Sent(receiver) => match receiver.try_recv() {
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return None,
+                Ok(Ok(reply)) => {
+                    *slot = Some(PendingWrite::Committed(reply.cursor().clone()));
+                    return self.poll_write(slot);
+                }
+                Ok(Err(
+                    CommandFailure::Rejected(message) | CommandFailure::CreateHookFailed(message),
+                )) => ViewWriteFailure::Refused(message),
+                Ok(Err(CommandFailure::Unknown(message))) => ViewWriteFailure::Unconfirmed(message),
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                    ViewWriteFailure::Unconfirmed("the runtime connection closed".to_string())
+                }
+            },
+            PendingWrite::Committed(cursor) => {
+                // A replacement Daemon's snapshot can never confirm the old epoch's receipt.
+                let replaced = self
+                    .applied
+                    .as_ref()
+                    .is_some_and(|snapshot| snapshot.cursor.epoch != cursor.epoch);
+                let settled = if replaced {
+                    ViewWriteSettled::Superseded
+                } else if self.receipt_applied(cursor) {
+                    ViewWriteSettled::Applied(cursor.clone())
+                } else {
+                    return None;
+                };
+                *slot = None;
+                return Some(Ok(settled));
+            }
+        };
+        *slot = None;
+        Some(Err(failure))
     }
 
     pub(crate) fn submit_request(
@@ -2312,6 +2581,28 @@ impl SessionFeed {
         }
     }
 
+    /// Captures shared-order and sidebar-view writes; any other command panics.
+    #[cfg(test)]
+    pub(crate) fn view_write_driver_for_test(
+        &mut self,
+    ) -> impl FnMut() -> Option<CapturedViewWrite> {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<SessionCommand>(COMMAND_CAPACITY);
+        self.commands = Some(sender);
+        set_grant(&self.grant, true);
+        move || {
+            let command = receiver.try_recv().ok()?;
+            let write = match command.request {
+                CommandRequest::WorkspaceOrdering(patch) => ViewWrite::Ordering(patch),
+                CommandRequest::SidebarView(patch) => ViewWrite::SidebarView(patch),
+                _ => panic!("expected a shared-order or sidebar-view write"),
+            };
+            Some(CapturedViewWrite {
+                write,
+                reply: command.result,
+            })
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn namespace_driver_for_test(
         &mut self,
@@ -2339,6 +2630,44 @@ impl SessionFeed {
         }
     }
 
+    /// Takes each namespace request without replying; dropping its reply loses the outcome.
+    #[cfg(test)]
+    pub(crate) fn namespace_capture_for_test(
+        &mut self,
+    ) -> impl FnMut() -> Option<(crate::daemon::NamespaceMutation, HeldReply)> {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<SessionCommand>(COMMAND_CAPACITY);
+        self.commands = Some(sender);
+        set_grant(&self.grant, true);
+        set_grant(&self.native_grant, true);
+        move || {
+            let command = receiver.try_recv().ok()?;
+            let CommandRequest::Namespace(request) = command.request else {
+                panic!("expected a namespace command");
+            };
+            Some((request, HeldReply(command.result)))
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sidebar_view_driver_for_test(
+        &mut self,
+    ) -> impl FnMut(Result<RuntimeCursor, String>) -> Option<crate::daemon::SidebarViewPatch> {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<SessionCommand>(COMMAND_CAPACITY);
+        self.commands = Some(sender);
+        set_grant(&self.grant, true);
+        move |reply| {
+            let command = receiver.try_recv().ok()?;
+            let CommandRequest::SidebarView(patch) = command.request else {
+                panic!("expected a sidebar view command");
+            };
+            let reply = reply
+                .map(CommandReply::Mutation)
+                .map_err(CommandFailure::Rejected);
+            assert!(command.result.send(reply).is_ok());
+            Some(patch)
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn publish_for_test(&self, result: SessionFeedResult) {
         self.sender.send_replace(Some(result));
@@ -2357,6 +2686,13 @@ impl SessionFeed {
             .map_or(2, |snapshot| snapshot.cursor.revision + 1)
     }
 
+    /// What a reconnect leaves behind: no applied snapshot until the new connection's first.
+    #[cfg(test)]
+    pub(crate) fn forget_applied_for_test(&mut self) {
+        (self.sender, self.receiver) = tokio::sync::watch::channel(None);
+        self.applied = None;
+    }
+
     #[cfg(test)]
     pub(crate) fn set_mutation_permission_for_test(&self, allowed: bool) {
         set_grant(&self.grant, allowed);
@@ -2370,6 +2706,11 @@ impl SessionFeed {
     #[cfg(test)]
     pub(crate) fn set_cityhall_for_test(&self, cityhall: bool) {
         self.cityhall.store(cityhall, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_read_only_for_test(&self, read_only: bool) {
+        self.read_only.store(read_only, Ordering::SeqCst);
     }
 
     /// Puts a store move on screen for an applied Session. Hold the receiver to keep the lane open.
@@ -2395,7 +2736,10 @@ impl SessionFeed {
                 sessions: vec![row],
                 profiles: vec![],
                 workspace_ordering: vec![],
+                placed_workspaces: vec![],
+                repository_order: vec![],
                 global_projects: vec![],
+                sidebar_view: Default::default(),
             },
         }));
         let (commands, requests) = tokio::sync::mpsc::channel(COMMAND_CAPACITY);
@@ -2696,6 +3040,120 @@ mod tests {
             }
             drop(feed.commands.take());
             writer.await.unwrap();
+            server.abort();
+            let _ = server.await;
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_outcome_is_sent_once_and_follows_the_next_snapshot() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let requests: [fn() -> SessionRequest; 7] = [
+            || SessionRequest::Trash {
+                body: crate::daemon::TrashSessionBody {
+                    kill_pane: true,
+                    expected_generation: None,
+                    expected_profile: None,
+                },
+                expected_epoch: "test".into(),
+            },
+            || SessionRequest::Restore,
+            || SessionRequest::Purge(crate::daemon::DeleteSessionBody::default()),
+            || {
+                SessionRequest::Mutation(SessionMutation::Archive(
+                    crate::daemon::UpdateArchiveBody {
+                        archived: true,
+                        kill_pane: true,
+                    },
+                ))
+            },
+            || {
+                SessionRequest::Mutation(SessionMutation::Snooze(crate::daemon::UpdateSnoozeBody {
+                    minutes: Some(30),
+                }))
+            },
+            || {
+                SessionRequest::Mutation(SessionMutation::Unread(crate::daemon::UpdateUnreadBody {
+                    unread: true,
+                }))
+            },
+            || {
+                SessionRequest::Mutation(SessionMutation::Pin(
+                    crate::daemon::UpdatePinBody::Unscoped { pinned: true },
+                ))
+            },
+        ];
+        for request in requests {
+            let hits = Arc::new(AtomicUsize::new(0));
+            let counter = hits.clone();
+            let app = axum::Router::new().fallback(move || {
+                let counter = counter.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    axum::http::StatusCode::BAD_GATEWAY
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client = crate::daemon::DaemonClient::new(
+                &format!("http://{}", listener.local_addr().unwrap()),
+                None,
+            )
+            .unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let (mut feed, commands) = feed_with_native_lane();
+            let mut instance = crate::session::Instance::new("before", "/tmp/unknown");
+            instance.id = "row".into();
+            instance.source_profile = "test".into();
+            let row = crate::server::api::sessions::session_response_from_instance(&instance);
+            let mut original = snapshot("test", 1);
+            Arc::make_mut(&mut original)
+                .contents
+                .sessions
+                .push(row.clone());
+            feed.publish_for_test(SessionFeedResult::Snapshot(original.clone()));
+            feed.mark_snapshot_applied(original);
+            let writer = tokio::spawn(run_command_writer(
+                client,
+                "test".into(),
+                feed.grant.clone(),
+                commands,
+                None,
+            ));
+            feed.submit_request("row".into(), request()).unwrap();
+            let errors = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                loop {
+                    let errors = feed.drain_command_errors();
+                    if !errors.is_empty() {
+                        break errors;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("writer reports the 502");
+            assert_eq!(errors.len(), 1);
+            assert!(errors[0].outcome_unknown);
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+            assert!(!feed.can_submit("row"));
+
+            let mut canonical = row;
+            canonical.title = "after".into();
+            let mut next = snapshot("test", 2);
+            Arc::make_mut(&mut next).contents.sessions.push(canonical);
+            feed.publish_for_test(SessionFeedResult::Snapshot(next.clone()));
+            feed.mark_snapshot_applied(next);
+            assert!(feed.drain_command_errors().is_empty());
+            assert_eq!(feed.applied_session("row").unwrap().title, "after");
+            assert!(!feed.can_submit("row"));
+            feed.resolve_indeterminate("row").unwrap();
+            assert!(feed.can_submit("row"));
+            drop(feed.commands.take());
+            writer.await.unwrap();
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                1,
+                "the request is never replayed"
+            );
             server.abort();
             let _ = server.await;
         }
@@ -3276,7 +3734,10 @@ mod tests {
                 sessions: vec![],
                 profiles: vec![],
                 workspace_ordering: vec![],
+                placed_workspaces: vec![],
+                repository_order: vec![],
                 global_projects: vec![],
+                sidebar_view: Default::default(),
             },
         })
     }
