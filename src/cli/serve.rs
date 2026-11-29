@@ -1918,11 +1918,12 @@ async fn apply_cityhall_bundle() -> Result<()> {
         tracing::warn!(target: "serve.cityhall", "{failure}");
     }
 
-    // Cache last: a document that failed to apply must not be remembered as the
-    // configuration this workspace is running.
-    // Owner-only: it holds the git token and MCP headers.
-    if let Err(e) = cityhall_bundle::write_owner_only(&cache, &raw) {
-        tracing::warn!(target: "serve.cityhall", error = %e, "could not cache the bundle");
+    // Cache only a bundle that fully applied, so a failed one is not remembered as the
+    // running configuration. Owner-only: it holds the git token and MCP headers.
+    if report.failures.is_empty() {
+        if let Err(e) = cityhall_bundle::write_owner_only(&cache, &raw) {
+            tracing::warn!(target: "serve.cityhall", error = %e, "could not cache the bundle");
+        }
     }
     Ok(())
 }
