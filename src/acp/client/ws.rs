@@ -49,7 +49,7 @@ use crate::daemon::{
     websocket::{self, NativeSocket},
     WsError,
 };
-use crate::daemon::{DaemonEndpoint, RUNTIME_PROTOCOL_VERSION};
+use crate::daemon::{ApiErrorCode, DaemonEndpoint, RUNTIME_PROTOCOL_VERSION};
 
 /// One message off the structured view WebSocket.
 #[derive(Debug, Clone)]
@@ -176,10 +176,21 @@ pub async fn connect_with(
     let session_id = crate::daemon::transport::path_segment(session_id)?;
     require_matching_protocol(endpoint).await?;
     let path = format!("/sessions/{session_id}/acp/ws");
-    let query = format!("since={since}&frames={}", u8::from(forward_frames));
-    match connect_session(endpoint, &path, &query).await? {
-        NativeSocket::Unix(stream) => Ok(start_reader(*stream)),
-        NativeSocket::Tcp(stream) => Ok(start_reader(*stream)),
+    let query = format!(
+        "since={since}&frames={}&protocol={RUNTIME_PROTOCOL_VERSION}",
+        u8::from(forward_frames)
+    );
+    match connect_session(endpoint, &path, &query).await {
+        Ok(NativeSocket::Unix(stream)) => Ok(start_reader(*stream)),
+        Ok(NativeSocket::Tcp(stream)) => Ok(start_reader(*stream)),
+        Err(WsError::Rejected {
+            code: Some(ApiErrorCode::ProtocolMismatch),
+            ..
+        }) => Err(WsError::ProtocolSkew {
+            expected: RUNTIME_PROTOCOL_VERSION,
+            actual: None,
+        }),
+        Err(error) => Err(error),
     }
 }
 
@@ -194,7 +205,7 @@ async fn require_matching_protocol(endpoint: &DaemonEndpoint) -> Result<(), WsEr
     if info.protocol_version != RUNTIME_PROTOCOL_VERSION {
         return Err(WsError::ProtocolSkew {
             expected: RUNTIME_PROTOCOL_VERSION,
-            actual: info.protocol_version,
+            actual: Some(info.protocol_version),
         });
     }
     Ok(())
@@ -478,7 +489,13 @@ mod tests {
                 axum::routing::get(move |uri: Uri, headers: HeaderMap, ws: WebSocketUpgrade| {
                     counter.fetch_add(1, Ordering::SeqCst);
                     assert_eq!(uri.path(), "/sessions/s%2F1%3Fx%23%25/acp/ws");
-                    assert_eq!(uri.query(), Some("since=42&frames=0"));
+                    assert_eq!(
+                        uri.query(),
+                        Some(
+                            format!("since=42&frames=0&protocol={RUNTIME_PROTOCOL_VERSION}")
+                                .as_str()
+                        )
+                    );
                     assert_eq!(
                         headers.get("authorization").unwrap(),
                         format!("Bearer {}", "b".repeat(64)).as_str()
@@ -511,7 +528,7 @@ mod tests {
                 assert!(matches!(
                     result,
                     Err(WsError::ProtocolSkew { expected, actual })
-                        if expected == RUNTIME_PROTOCOL_VERSION && actual == protocol_version
+                        if expected == RUNTIME_PROTOCOL_VERSION && actual == Some(protocol_version)
                 ));
                 assert_eq!(upgrades.load(Ordering::SeqCst), 0);
             }
