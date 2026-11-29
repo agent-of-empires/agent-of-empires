@@ -400,7 +400,7 @@ struct ReplayDrain {
     done: bool,
     /// Set when retention kept passing the cursor; the folds are partial and must not be published.
     incomplete: bool,
-    /// Floor from the first read of the current pass; a gap that predates the pass is not pruning.
+    /// Floor sampled before the current pass's first page; a gap that predates it is not pruning.
     pass_floor: Option<Option<u64>>,
     /// Runs between the page read and the floor read, with the page's `after`.
     #[cfg(test)]
@@ -442,9 +442,11 @@ impl ReplayDrain {
             let store = Arc::clone(&self.store);
             let session = self.session_id.clone();
             let (after, through, page_rows) = (self.after, self.through, self.page_rows);
+            let sample_baseline = self.pass_floor.is_none();
             #[cfg(test)]
             let between = self.between_reads.clone();
             let read = tokio::task::spawn_blocking(move || {
+                let baseline = sample_baseline.then(|| store.retained_bounds(&session).0);
                 let page = through
                     .is_none_or(|t| after < t)
                     .then(|| store.replay_page(&session, after, Some(page_rows)));
@@ -455,15 +457,15 @@ impl ReplayDrain {
                 // Read after the page: the floor only rises, so a floor still at or below
                 // `after + 1` proves the page started without a gap.
                 let (floor, highest) = store.retained_bounds(&session);
-                (floor, highest, page)
+                (baseline, floor, highest, page)
             })
             .await;
-            let Ok((floor, highest, page)) = read else {
+            let Ok((baseline, floor, highest, page)) = read else {
                 warn!(target: "acp.ws", session_id = %self.session_id, "replay page read task failed");
                 self.done = true;
                 return None;
             };
-            let started_at = *self.pass_floor.get_or_insert(floor);
+            let started_at = *self.pass_floor.get_or_insert(baseline.unwrap_or(floor));
             let passed = self.after > 0
                 && floor > started_at
                 && floor.is_some_and(|floor| self.after < floor.saturating_sub(1));
@@ -1998,6 +2000,29 @@ mod tests {
             vec![1, 2, 5, 6, 7, 8],
             "no retained row is skipped"
         );
+    }
+
+    #[tokio::test]
+    async fn paged_drain_restarts_when_retention_passes_between_first_page_and_floor_read() {
+        let store = Arc::new(crate::acp::event_store::EventStore::temporary_for_test(4).unwrap());
+        for seq in 1..=4 {
+            store.record("s-1", seq, &Event::ThinkingStarted).unwrap();
+        }
+        // Rows 5..8 prune 1..4 once, after the first page is read and before the floor is.
+        let writer = Arc::clone(&store);
+        let pruned = std::sync::atomic::AtomicBool::new(false);
+        let (forwarded, last, restarts, incomplete) = drain_history(store, move |after| {
+            if after == 0 && !pruned.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                for seq in 5..=8 {
+                    writer.record("s-1", seq, &Event::ThinkingStarted).unwrap();
+                }
+            }
+        })
+        .await;
+        assert_eq!(restarts, 1);
+        assert!(!incomplete);
+        assert_eq!(last, 8);
+        assert_eq!(forwarded, vec![1, 2, 5, 6, 7, 8]);
     }
 
     #[tokio::test]
