@@ -157,16 +157,14 @@ async fn handle(
     }
 
     // Replay events newer than `since` immediately on connect.
-    let replay_count = drain_replay_into_socket(
-        &mut socket,
-        &state,
+    let drain = ReplayDrain::new(
+        Arc::clone(&state.acp_event_store),
         &session_id,
         since,
         forward_frames,
-        projection,
-        &mut folds,
-    )
-    .await;
+        seed.clone(),
+    );
+    let replay_count = drain_replay_into_socket(&mut socket, drain, projection, &mut folds).await;
     // Carried out of `folds` so the live loop can keep the control fold
     // idempotent against the drain/broadcast overlap.
     let mut last_applied_seq = folds.last_applied_seq;
@@ -305,14 +303,14 @@ async fn handle(
                             cold: &mut cold,
                             last_applied_seq: 0,
                         };
-                        let mut cursor = 0;
-                        while let Some(page) = read_replay_page(&state, &session_id, cursor).await {
-                            fold_connect_history(page.events, since, &mut folds, false);
-                            match page.last_scanned_seq {
-                                Some(next) if page.has_more && next > cursor => cursor = next,
-                                _ => break,
-                            }
-                        }
+                        let mut drain = ReplayDrain::new(
+                            Arc::clone(&state.acp_event_store),
+                            &session_id,
+                            since,
+                            false,
+                            seed.clone(),
+                        );
+                        while drain.next_page(&mut folds).await.is_some() {}
                         let highest = folds.last_applied_seq;
                         reduced = rebuilt;
                         transcript = rebuilt_transcript;
@@ -362,41 +360,135 @@ async fn handle(
 
 /// Replay the retained history page by page, fold it into both projections, and (unless the
 /// client opted out with `frames=0`) forward events with `seq > since` as `AcpBroadcastFrame`s.
-/// One bounded page of retained events after `after`; `None` when the read task failed.
-async fn read_replay_page(
-    state: &AppState,
-    session_id: &str,
+/// Retention may pass the cursor mid-drain; each restart refolds from the new floor.
+const MAX_DRAIN_RESTARTS: u8 = 2;
+
+/// Pages the retained history through a head fixed at the start. Later events arrive over the
+/// broadcast subscription. If retention prunes past the cursor between pages, the folds are
+/// rebuilt from the new floor.
+struct ReplayDrain {
+    store: Arc<crate::acp::event_store::EventStore>,
+    session_id: String,
+    since: u64,
+    forward_frames: bool,
+    seed: (AgentName, Option<String>),
+    page_rows: usize,
     after: u64,
-) -> Option<crate::acp::event_store::ReplayPage> {
-    let store = Arc::clone(&state.acp_event_store);
-    let session = session_id.to_string();
-    let page = tokio::task::spawn_blocking(move || {
-        store.replay_page(&session, after, Some(REPLAY_PAGE_ROWS))
-    })
-    .await;
-    match page {
-        Ok(page) => Some(page),
-        Err(error) => {
-            warn!(target: "acp.ws", %session_id, %error, "replay page read task failed");
-            None
+    through: Option<u64>,
+    restarts: u8,
+    done: bool,
+    #[cfg(test)]
+    before_page: Option<Box<dyn FnMut(u64) + Send>>,
+}
+
+impl ReplayDrain {
+    fn new(
+        store: Arc<crate::acp::event_store::EventStore>,
+        session_id: &str,
+        since: u64,
+        forward_frames: bool,
+        seed: (AgentName, Option<String>),
+    ) -> Self {
+        Self {
+            store,
+            session_id: session_id.to_string(),
+            since,
+            forward_frames,
+            seed,
+            page_rows: REPLAY_PAGE_ROWS,
+            after: 0,
+            through: None,
+            restarts: 0,
+            done: false,
+            #[cfg(test)]
+            before_page: None,
+        }
+    }
+
+    /// Fold the next page into `folds`. Returns the events to forward, or `None` once drained.
+    async fn next_page(&mut self, folds: &mut ConnectionFolds<'_>) -> Option<Vec<(u64, Event)>> {
+        loop {
+            if self.done {
+                return None;
+            }
+            #[cfg(test)]
+            if let Some(hook) = self.before_page.as_mut() {
+                hook(self.after);
+            }
+            let store = Arc::clone(&self.store);
+            let session = self.session_id.clone();
+            let (after, through, page_rows) = (self.after, self.through, self.page_rows);
+            let read = tokio::task::spawn_blocking(move || {
+                let (floor, highest) = store.retained_bounds(&session);
+                let passed =
+                    after > 0 && floor.is_some_and(|floor| after < floor.saturating_sub(1));
+                let page = (!passed && through.is_none_or(|t| after < t))
+                    .then(|| store.replay_page(&session, after, Some(page_rows)));
+                (passed, highest, page)
+            })
+            .await;
+            let Ok((passed, highest, page)) = read else {
+                warn!(target: "acp.ws", session_id = %self.session_id, "replay page read task failed");
+                self.done = true;
+                return None;
+            };
+            if passed {
+                if self.restarts >= MAX_DRAIN_RESTARTS {
+                    warn!(
+                        target: "acp.ws",
+                        session_id = %self.session_id,
+                        "retention kept passing the replay cursor; publishing the partial fold"
+                    );
+                    self.done = true;
+                    return None;
+                }
+                self.restarts += 1;
+                self.after = 0;
+                self.through = None;
+                *folds.reduced = AcpState::new(
+                    AcpSessionId(self.session_id.clone()),
+                    self.seed.0.clone(),
+                    self.seed.1.clone(),
+                );
+                *folds.transcript = TranscriptModel::new();
+                folds.last_applied_seq = 0;
+                continue;
+            }
+            let through = *self.through.get_or_insert(highest);
+            let Some(page) = page else {
+                self.done = true;
+                return None;
+            };
+            let mut events = page.events;
+            events.retain(|(seq, _)| *seq <= through);
+            match page.last_scanned_seq {
+                Some(next) if page.has_more && next > self.after && next < through => {
+                    self.after = next;
+                }
+                _ => self.done = true,
+            }
+            return Some(fold_connect_history(
+                events,
+                self.since,
+                folds,
+                self.forward_frames,
+            ));
         }
     }
 }
 
 async fn drain_replay_into_socket(
     socket: &mut WebSocket,
-    state: &AppState,
-    session_id: &str,
-    since: u64,
-    forward_frames: bool,
+    mut drain: ReplayDrain,
     projection: SnapshotProjection,
     folds: &mut ConnectionFolds<'_>,
 ) -> usize {
     let mut sent = 0usize;
-    let mut cursor = 0;
+    let session_id = drain.session_id.clone();
+    let session_id = session_id.as_str();
+    let since = drain.since;
     // Folds from seq 0, not from `since`, so state is rebuilt; only `seq > since` is forwarded.
-    while let Some(page) = read_replay_page(state, session_id, cursor).await {
-        let to_forward = fold_connect_history(page.events, since, folds, forward_frames);
+    while let Some(to_forward) = drain.next_page(folds).await {
         for (seq, event) in to_forward {
             let frame = AcpBroadcastFrame {
                 session_id: session_id.to_string(),
@@ -416,10 +508,6 @@ async fn drain_replay_into_socket(
                 return sent;
             }
             sent += 1;
-        }
-        match page.last_scanned_seq {
-            Some(next) if page.has_more && next > cursor => cursor = next,
-            _ => break,
         }
     }
     let snapshot_seq = folds.last_applied_seq.max(since);
@@ -1792,6 +1880,60 @@ mod tests {
         drop(socket);
         server.abort();
         let _ = server.await;
+    }
+
+    /// Drain a 4-row history two rows at a time; `between` runs before each page read.
+    async fn drain_history(
+        store: Arc<crate::acp::event_store::EventStore>,
+        between: impl FnMut(u64) + Send + 'static,
+    ) -> (Vec<u64>, u64, u8) {
+        let seed = (AgentName(String::new()), None);
+        let mut drain = ReplayDrain::new(store, "s-1", 0, true, seed.clone());
+        drain.page_rows = 2;
+        drain.before_page = Some(Box::new(between));
+        let mut reduced = AcpState::new(AcpSessionId("s-1".into()), seed.0, seed.1);
+        let mut transcript = TranscriptModel::new();
+        let mut cold = ColdFieldCache::default();
+        let mut folds = ConnectionFolds {
+            reduced: &mut reduced,
+            transcript: &mut transcript,
+            cold: &mut cold,
+            last_applied_seq: 0,
+        };
+        let mut forwarded = Vec::new();
+        while let Some(page) = drain.next_page(&mut folds).await {
+            forwarded.extend(page.into_iter().map(|(seq, _)| seq));
+        }
+        (forwarded, folds.last_applied_seq, drain.restarts)
+    }
+
+    #[tokio::test]
+    async fn paged_drain_restarts_when_retention_passes_the_cursor() {
+        let store = Arc::new(crate::acp::event_store::EventStore::temporary_for_test(4).unwrap());
+        for seq in 1..=4 {
+            store.record("s-1", seq, &Event::ThinkingStarted).unwrap();
+        }
+        // No pruning: every row folds once from a fixed head.
+        let (forwarded, last, restarts) = drain_history(Arc::clone(&store), |_| {}).await;
+        assert_eq!((forwarded, last, restarts), (vec![1, 2, 3, 4], 4, 0));
+
+        // Rows 5..8 push 1..4 out after the first page is read.
+        let writer = Arc::clone(&store);
+        let (forwarded, last, restarts) = drain_history(store, move |after| {
+            if after == 2 {
+                for seq in 5..=8 {
+                    writer.record("s-1", seq, &Event::ThinkingStarted).unwrap();
+                }
+            }
+        })
+        .await;
+        assert_eq!(restarts, 1);
+        assert_eq!(last, 8);
+        assert_eq!(
+            forwarded,
+            vec![1, 2, 5, 6, 7, 8],
+            "no retained row is skipped"
+        );
     }
 
     /// Text frame kinds up to and including the first `transcript_snapshot`.
