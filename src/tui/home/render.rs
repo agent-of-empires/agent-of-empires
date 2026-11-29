@@ -1382,7 +1382,9 @@ impl HomeView {
         if let Some(view) = &self.connections_view {
             let web = self.connections_web_state(Some(view.web()));
             let daemon = self.daemon_attention();
+            let reason = self.version_skew_detail();
             if let Some(view) = &mut self.connections_view {
+                view.set_reason(reason);
                 view.refresh(daemon, web);
             }
         }

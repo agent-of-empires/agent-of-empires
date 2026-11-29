@@ -29,7 +29,7 @@ From the TUI, press `R` (`Ctrl+R` with strict hotkeys), shown as `R Web` in the 
 
 Connections also replaces the home screen when the local Daemon answers but can't be used, and the Daemon row gives the state:
 
-- **Outdated**: the Daemon predates your aoe upgrade. `r` restarts it in place, as `aoe serve --restart` would, then reconnects. Under `--no-autostart` the dialog shows that command instead, and for a Daemon aoe didn't start it says to restart it from its terminal or service manager; in both cases `r` checks again.
+- **Outdated**: the Daemon predates your aoe upgrade. `r` restarts it in place, as `aoe serve --restart` would, then reconnects. Under `--no-autostart` the dialog shows that command instead, and for a Daemon aoe didn't start it says to restart it from its terminal or service manager; in both cases `r` checks again. A Daemon on a different aoe version but the same protocol also shows as Outdated in Connections (or "Daemon newer" if it is newer than this aoe), without replacing the home screen, and `r` there restarts an older one.
 - **Restarting**: the restart is running, with its progress. `q` waits for it; `Ctrl+C` still quits.
 - **Restart failed**: the dialog shows the error, and `r` reconnects to check where the Daemon stands.
 

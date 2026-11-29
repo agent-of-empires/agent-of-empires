@@ -1470,7 +1470,7 @@ fn launch_is_replayable(pid: u32) -> Result<bool> {
 
 /// Who can restart the outdated Daemon at `pid`. A restart offer follows the
 /// startup migration offer's rule, so `--no-autostart` only ever gets the command.
-fn outdated_daemon_remedy(pid: u32) -> crate::daemon::OutdatedDaemonRemedy {
+pub(crate) fn outdated_daemon_remedy(pid: u32) -> crate::daemon::OutdatedDaemonRemedy {
     use crate::daemon::{DaemonIncarnation, OutdatedDaemonRemedy};
     if !launch_is_replayable(pid).unwrap_or(false) {
         return OutdatedDaemonRemedy::External;
