@@ -517,7 +517,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
         aria-hidden="true"
         data-pane-frame
         className={`pointer-events-none absolute inset-0 z-10 ring-inset transition-shadow ${
-          coarse ? "" : `ring-1 ${inputFocused ? "ring-terminal-active" : "ring-surface-700/40"}`
+          coarse ? "" : `ring-2 ${inputFocused ? "ring-terminal-active" : "ring-surface-700/40"}`
         }`}
       />
 
