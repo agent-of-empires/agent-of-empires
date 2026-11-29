@@ -351,7 +351,7 @@ Loopback HTTP does not verify the listener's OS user. If another local user bind
 
 Runtime snapshots include stored launch commands on both transports to preserve CLI output. Commands may contain inline secrets; treat clients allowed to read snapshots as trusted, and do not expose `--auth none` to untrusted peers. Human output from served reads strips C0/C1 control characters from daemon-provided fields; JSON retains the original values.
 
-Wire protocol **version 4** sends a `Hello` followed by a `Snapshot`. Profiles carry `name`, `listed` and `aliases`; aliases select the same physical store while preserving the requested spelling. Alias-only external stores are available through scoped reads but excluded from ordinary profile inventories and all-profile lists.
+Wire protocol **version 6** sends a `Hello` followed by a `Snapshot`. Sessions and their workspace repos carry `base_branch_override` and `diff_base_generation`. Profiles carry `name`, `listed` and `aliases`; aliases select the same physical store while preserving the requested spelling. Alias-only external stores are available through scoped reads but excluded from ordinary profile inventories and all-profile lists.
 
 Eligible verified-local CLI JSON listings include the display-only scope glob
 `aoe-session-<escaped-id>-*.scope` when local systemd scopes are enabled and
@@ -1306,6 +1306,18 @@ unverified checkout stays visible in Trash until those checks can settle it.
 UI requests capture their original profile, generation, and runtime epoch;
 replacement state requires fresh consent.
 
+
+## PATCH /api/sessions/{id}/diff-base
+
+Set or clear the diff base override of a session or one of its workspace repos. JSON fields:
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `base_branch` | `null` | The ref to diff against. `null` or an empty string clears the override. |
+| `repo` | omitted | Workspace repo name. Optional for a session without workspace repos or with exactly one; required otherwise. |
+| `expected_generation` | omitted | Require the target's `diff_base_generation`; a mismatch returns `409 diff_base_superseded` without mutation. Omitted writes unconditionally. |
+
+Read the override and its generation as `base_branch_override` and `diff_base_generation` in the session response, and in each `workspace_repos` entry. `aoe session show --json` returns the same fields. The generation belongs to the target: the top-level value for a session without workspace repos, the repo's value for a workspace session. It starts at 0 and increases on every accepted write, including a clear and a repeat of the current value, so a client holding a token cannot overwrite a change that was made and reverted. `aoe session set-base --expected-generation <n>` applies the same rule, and both paths bump the same counter. A session in trash refuses the write with `409 session_trashed`.
 
 ## Explicit structured worker stop
 
