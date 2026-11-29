@@ -1630,7 +1630,7 @@ impl PluginManifest {
                 format!("agent_integrations[{i}].session_id requires api_version >= 22"),
             );
             check(
-                self.api_version >= 29
+                self.api_version >= 30
                     || integration
                         .launch
                         .as_ref()
@@ -1640,7 +1640,7 @@ impl PluginManifest {
                                 != crate::agent_integration::AgentCaptureBackend::ExtensionSidecar
                         }),
                 format!(
-                    "agent_integrations[{i}].launch.capture.backend = \"extension_sidecar\" requires api_version >= 29"
+                    "agent_integrations[{i}].launch.capture.backend = \"extension_sidecar\" requires api_version >= 30"
                 ),
             );
             for (table, declared) in [
@@ -2065,7 +2065,7 @@ mod tests {
     const HEAD: &str = "id = \"a.b\"\nname = \"B\"\nversion = \"1.0.0\"\napi_version = ";
 
     #[test]
-    fn extension_sidecar_capture_requires_api_29() {
+    fn extension_sidecar_capture_requires_api_30() {
         let manifest = |api_version: u32| {
             format!(
                 "id = \"acme.sidecar\"\nname = \"Sidecar\"\nversion = \"1.0.0\"\napi_version = {api_version}\n\
@@ -2074,16 +2074,16 @@ mod tests {
                  [agent_integrations.launch.capture]\nbackend = \"extension_sidecar\"\nhost = \"pane_scoped\"\nsandbox = \"pane_scoped\"\n"
             )
         };
-        // The hooks and trust gates already took 28, and a host at 28 cannot
-        // decode this backend, so sidecar capture moves past them instead of
-        // sharing their version.
-        for version in [26, 27, 28] {
+        // The hooks and trust gates took 28 and lazy panes took 29, and a host
+        // at 29 cannot decode this backend, so sidecar capture moves past them
+        // instead of sharing their version.
+        for version in [26, 27, 28, 29] {
             let error = PluginManifest::from_toml_str(&manifest(version))
                 .unwrap_err()
                 .to_string();
-            assert!(error.contains("requires api_version >= 29"), "{error}");
+            assert!(error.contains("requires api_version >= 30"), "{error}");
         }
-        assert!(PluginManifest::from_toml_str(&manifest(29)).is_ok());
+        assert!(PluginManifest::from_toml_str(&manifest(30)).is_ok());
     }
 
     fn object_list_toml(api_version: u32) -> String {

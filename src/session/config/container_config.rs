@@ -9207,7 +9207,7 @@ sandbox = "SANDBOX"
 id = "acme.sidecar"
 name = "Sidecar"
 version = "1.0.0"
-api_version = 29
+api_version = 30
 
 [[agent_integrations]]
 tool = "sidecario"
