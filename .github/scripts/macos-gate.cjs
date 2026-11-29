@@ -3,7 +3,6 @@
 
 const PREFIXES = [
   'src/process/', 'src/git/', 'src/migrations/', 'src/containers/',
-  'aoe-daemon-client/',
   'src/session/config/container_config/',
   '.github/actions/rust-toolchain/',
 ];
@@ -19,6 +18,9 @@ const EXACT = [
   'src/session/instance/container.rs',
   'src/session/sandbox_store_reclaim.rs',
   'build.rs', 'rust-toolchain.toml',
+  // Unix socket transport; the rest of the client is portable data types.
+  'aoe-daemon-client/Cargo.toml', 'aoe-daemon-client/src/endpoint.rs',
+  'aoe-daemon-client/src/transport.rs', 'aoe-daemon-client/src/transport_tests.rs',
 ];
 // A PR lockfile bump runs post-merge; the queue still checks it.
 const QUEUE_ONLY = ['Cargo.lock'];

@@ -47,6 +47,8 @@ test('path and cfg rules', async () => {
     ['added macOS cfg', [{ filename: 'src/a.rs', patch: '@@\n+#[cfg(target_os = "macos")]' }], 'true'],
     ['cfg only in context', [{ filename: 'src/a.rs', patch: '@@\n #[cfg(target_os = "macos")]\n+x' }], 'false'],
     ['Rust file without a patch', [{ filename: 'src/big.rs' }], 'true'],
+    ['portable daemon client wire types', [{ filename: 'aoe-daemon-client/src/wire.rs', patch: '+x' }], 'false'],
+    ['daemon client Unix transport', [{ filename: 'aoe-daemon-client/src/transport.rs', patch: '+x' }], 'true'],
     ['PR lockfile bump', [{ filename: 'Cargo.lock', patch: '+x' }], 'false'],
   ];
   for (const [name, files, run] of cases) {
