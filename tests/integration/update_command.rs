@@ -9,7 +9,8 @@
 //! so the outer `#[test]` (sync) can drive it without async plumbing.
 
 use std::process::Command;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc};
 use std::thread;
 
 fn aoe_binary() -> &'static str {
@@ -23,6 +24,8 @@ fn aoe_binary() -> &'static str {
 /// the server early if needed.
 struct FixtureServer {
     base_url: String,
+    /// Requests the fixture has served on the release-list endpoint.
+    list_hits: Arc<AtomicUsize>,
     _shutdown: mpsc::Sender<()>,
 }
 
@@ -42,6 +45,8 @@ fn spawn_fixture_with(latest: serde_json::Value, releases: serde_json::Value) ->
     let latest = latest.to_string();
     let releases_value = releases.clone();
     let releases = releases.to_string();
+    let list_hits = Arc::new(AtomicUsize::new(0));
+    let route_hits = list_hits.clone();
 
     thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -97,6 +102,7 @@ fn spawn_fixture_with(latest: serde_json::Value, releases: serde_json::Value) ->
                     "/repos/agent-of-empires/agent-of-empires/releases",
                     axum::routing::get(move || {
                         let body = releases.clone();
+                        route_hits.fetch_add(1, Ordering::SeqCst);
                         async move {
                             (
                                 [(axum::http::header::CONTENT_TYPE, "application/json")],
@@ -119,6 +125,7 @@ fn spawn_fixture_with(latest: serde_json::Value, releases: serde_json::Value) ->
     let port = port_rx.recv().expect("port from fixture");
     FixtureServer {
         base_url: format!("http://127.0.0.1:{port}"),
+        list_hits,
         _shutdown: shutdown_tx,
     }
 }
@@ -215,6 +222,11 @@ fn update_check_hints_newer_nightly_on_stderr_only() {
     assert!(
         stderr.contains("v999.0.0-nightly.29990102") && stderr.contains("--channel nightly"),
         "stderr was: {stderr}"
+    );
+    assert_eq!(
+        fixture.list_hits.load(Ordering::SeqCst),
+        1,
+        "the nightly hint must reuse the update check's release list"
     );
 }
 
@@ -370,6 +382,7 @@ fn spawn_failing_tag_fixture() -> FixtureServer {
     });
     FixtureServer {
         base_url: format!("http://127.0.0.1:{}", port_rx.recv().expect("fixture port")),
+        list_hits: Arc::new(AtomicUsize::new(0)),
         _shutdown: shutdown_tx,
     }
 }

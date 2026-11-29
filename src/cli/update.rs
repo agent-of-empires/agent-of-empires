@@ -9,7 +9,7 @@ use crate::update::install::{
     detect_install_method, format_prompt_block, parent_is_writable, perform_update, InstallMethod,
 };
 use crate::update::{
-    check_for_update, needs_migration_warning, newer_nightly, resolve_target, Channel, Target,
+    check_for_update_with_nightly, needs_migration_warning, resolve_target, Channel, Target,
     UpdateInfo,
 };
 
@@ -76,10 +76,10 @@ pub async fn run(args: UpdateArgs) -> Result<()> {
             }
         }
         None => {
-            let info = check_for_update(current_version, true)
+            let (info, nightly) = check_for_update_with_nightly(current_version)
                 .await
                 .context("checking for updates")?;
-            if let Some(nightly) = newer_nightly(current_version).await {
+            if let Some(nightly) = nightly {
                 eprintln!(
                     "A newer nightly is available (v{nightly}, less tested than a stable \
                      release): aoe update --channel nightly"

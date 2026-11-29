@@ -117,14 +117,33 @@ fn save_cache(cache: &UpdateCache) -> Result<()> {
 
 #[tracing::instrument(target = "update.fetch", skip_all, fields(current = %current_version, force))]
 pub async fn check_for_update(current_version: &str, force: bool) -> Result<UpdateInfo> {
+    check(current_version, force, false)
+        .await
+        .map(|(info, _)| info)
+}
+
+/// A forced check that also returns the newest nightly ahead of a stable `current_version`,
+/// taken from the same release list; `None` when checks are off or the list has none.
+pub async fn check_for_update_with_nightly(
+    current_version: &str,
+) -> Result<(UpdateInfo, Option<String>)> {
+    check(current_version, true, true).await
+}
+
+async fn check(
+    current_version: &str,
+    force: bool,
+    want_nightly: bool,
+) -> Result<(UpdateInfo, Option<String>)> {
     let settings = get_update_settings();
 
     if !settings.update_check_mode.is_enabled() {
-        return Ok(UpdateInfo {
+        let info = UpdateInfo {
             available: false,
             current_version: current_version.to_string(),
             latest_version: String::new(),
-        });
+        };
+        return Ok((info, None));
     }
 
     if !force {
@@ -143,11 +162,12 @@ pub async fn check_for_update(current_version: &str, force: bool) -> Result<Upda
                     "update cache hit"
                 );
                 let available = is_newer_version(&cache.latest_version, current_version);
-                return Ok(UpdateInfo {
+                let info = UpdateInfo {
                     available,
                     current_version: current_version.to_string(),
                     latest_version: cache.latest_version,
-                });
+                };
+                return Ok((info, None));
             }
             tracing::info!(
                 target: "update.cache",
@@ -160,13 +180,14 @@ pub async fn check_for_update(current_version: &str, force: bool) -> Result<Upda
 
     let client = github_client()?;
 
-    let releases = match fetch_releases(&client, current_version).await {
+    let want_nightly = want_nightly && !is_nightly(current_version);
+    let (releases, nightly) = match fetch_releases(&client, current_version, want_nightly).await {
         Ok(r) => r,
         // Nightlies have no fallback; caching an empty list would report "up to date".
         Err(e) if is_nightly(current_version) => return Err(e),
         Err(e) => {
             tracing::debug!(target: "update.fetch", "Failed to fetch releases: {e}");
-            Vec::new()
+            (Vec::new(), None)
         }
     };
 
@@ -191,11 +212,12 @@ pub async fn check_for_update(current_version: &str, force: bool) -> Result<Upda
             warn!("Failed to save update cache: {}", e);
         }
 
-        return Ok(UpdateInfo {
+        let info = UpdateInfo {
             available: is_newer_version(&version, current_version),
             current_version: current_version.to_string(),
             latest_version: version,
-        });
+        };
+        return Ok((info, None));
     }
 
     let cache = UpdateCache {
@@ -217,11 +239,13 @@ pub async fn check_for_update(current_version: &str, force: bool) -> Result<Upda
         "version compared"
     );
 
-    Ok(UpdateInfo {
+    let info = UpdateInfo {
         available,
         current_version: current_version.to_string(),
         latest_version,
-    })
+    };
+    let nightly = nightly.filter(|v| is_newer_version(v, current_version));
+    Ok((info, nightly))
 }
 
 fn github_client() -> Result<crate::github::GitHubClient> {
@@ -238,9 +262,21 @@ fn github_client() -> Result<crate::github::GitHubClient> {
 async fn fetch_releases(
     client: &crate::github::GitHubClient,
     current_version: &str,
-) -> Result<Vec<ReleaseInfo>> {
-    let releases = client.list_releases(GITHUB_OWNER, GITHUB_REPO, 20).await?;
-    Ok(channel_releases(releases, is_nightly(current_version)))
+    want_nightly: bool,
+) -> Result<(Vec<ReleaseInfo>, Option<String>)> {
+    // Stable tags interleave with nightlies, so finding the newest nightly needs a deep page.
+    let per_page = if want_nightly { 100 } else { 20 };
+    let releases = client
+        .list_releases(GITHUB_OWNER, GITHUB_REPO, per_page)
+        .await?;
+    let nightly = want_nightly
+        .then(|| channel_releases(releases.clone(), true).into_iter().next())
+        .flatten()
+        .map(|r| r.version);
+    Ok((
+        channel_releases(releases, is_nightly(current_version)),
+        nightly,
+    ))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -309,17 +345,6 @@ fn release_tag_for(input: &str) -> String {
     } else {
         release_tag(input)
     }
-}
-
-/// Newest nightly that is ahead of a stable `current_version`; `None` on any failure.
-pub async fn newer_nightly(current_version: &str) -> Option<String> {
-    if is_nightly(current_version) || !get_update_settings().update_check_mode.is_enabled() {
-        return None;
-    }
-    resolve_target(&Target::Channel(Channel::Nightly))
-        .await
-        .ok()
-        .filter(|v| is_newer_version(v, current_version))
 }
 
 /// Stable to nightly, or any downgrade, may leave data an older binary cannot read.
