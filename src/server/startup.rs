@@ -1611,13 +1611,9 @@ fn serve_plugin_socket(
     None
 }
 
-/// Best-effort launch of `url` in the user's default browser. Goes through the
-/// same seam as every other open, so the reachability rules are decided in one
-/// place: this used to carry its own copy that refused every SSH session and
-/// ignored `BROWSER`, which disagreed with the preview's link handling on the
-/// same host. Failures are logged but never propagate; the server keeps running.
+/// Launch the chosen browser URL without failing startup if it cannot open.
 pub(super) fn maybe_open_browser(url: &str) {
-    if let Err(e) = crate::tui::open_url::open_url(url) {
+    if let Err(e) = crate::util::open_url::open_url(url) {
         tracing::info!(target: "http.middleware", "--open skipped: {e}");
     }
 }

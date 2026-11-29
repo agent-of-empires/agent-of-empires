@@ -184,10 +184,10 @@ pub struct ServeArgs {
 
     /// Open the dashboard URL in the default browser once the server is ready.
     /// Ignored in a build with no dashboard bundle, under --daemon or --remote,
-    /// and whenever no browser the user could see is reachable (see
-    /// `tui::open_url`): over SSH without a forwarded display, or on Linux/BSD
-    /// with no display server. `BROWSER` overrides the check on platforms whose
-    /// launcher reads it, which excludes macOS.
+    /// and whenever no browser the user could see is reachable: over SSH
+    /// without a forwarded display, or on Linux/BSD with no display server.
+    /// `BROWSER` overrides the check on platforms whose launcher reads it,
+    /// which excludes macOS.
     #[arg(long)]
     pub open: bool,
 
