@@ -1747,6 +1747,62 @@ mod tests {
         }
     }
 
+    /// Runs `hook` when a `Stopped` is written.
+    struct StoppedHook {
+        inner: Arc<super::super::ChannelSink>,
+        hook: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl BroadcastSink for StoppedHook {
+        fn publish(&self, id: &str, seq: u64, event: &Event) {
+            self.inner.publish(id, seq, event);
+        }
+
+        fn publish_persisted(&self, id: &str, seq: u64, event: &Event) -> bool {
+            if matches!(event, Event::Stopped { .. }) {
+                if let Some(hook) = self.hook.lock().unwrap().take() {
+                    hook();
+                }
+            }
+            self.inner.publish_persisted(id, seq, event)
+        }
+    }
+
+    /// A stop racing the abandon, mid-write, finds nothing left to own.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn abandoning_carried_prompts_excludes_a_concurrent_stop() {
+        let _home = isolate_home();
+        let (inner, store, _rx, _store_tmp) = channel_sink();
+        let carried = crate::acp::acp_client::CarriedPrompts::for_test(&["a"]);
+        let (raced_tx, raced_rx) = std::sync::mpsc::channel();
+        let racer = carried.clone();
+        let sink = Arc::new(StoppedHook {
+            inner,
+            hook: std::sync::Mutex::new(Some(Box::new(move || {
+                let (done_tx, done_rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let _ = done_tx.send(racer.close_and_clear());
+                });
+                // Unblocked at once without the lock; otherwise it waits for it.
+                let _ = raced_tx.send(
+                    done_rx
+                        .recv_timeout(std::time::Duration::from_millis(300))
+                        .ok(),
+                );
+            }))),
+        });
+        let sup = Supervisor::new(sink);
+        sup.abandon_carried_prompts("racing-stop", &carried);
+        assert_ne!(raced_rx.recv().unwrap(), Some(true), "a second owner");
+        let stopped = store
+            .replay_from("racing-stop", 0)
+            .into_iter()
+            .filter(|(_, event)| matches!(event, Event::Stopped { .. }))
+            .count();
+        assert_eq!(stopped, 1);
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn a_stale_stop_leaves_a_replacements_carried_prompts_alone() {
@@ -1755,18 +1811,13 @@ mod tests {
             let (sink, store, _rx, _store_tmp) = channel_sink();
             let sup = Supervisor::new(sink);
             let id = "stale-stop";
-            let fake = |sup: &Supervisor<_>| {
-                let (client, tx) =
-                    crate::acp::acp_client::AcpClient::fake_for_test(AcpSessionId(id.into()));
-                let _ = sup;
-                (client, tx)
-            };
-            let (client, _tx_a) = fake(&sup);
+            let fake = || crate::acp::acp_client::AcpClient::fake_for_test(AcpSessionId(id.into()));
+            let (client, _tx_a) = fake();
             let retired = sup
                 .test_install_handle(id, client, WorkerKind::Attached, None)
                 .await;
             sup.test_remove_worker(id).await;
-            let (client, _tx_b) = fake(&sup);
+            let (client, _tx_b) = fake();
             let current = sup
                 .test_install_handle(id, client, WorkerKind::Attached, None)
                 .await;

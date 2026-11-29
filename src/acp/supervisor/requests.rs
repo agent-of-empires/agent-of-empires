@@ -257,31 +257,30 @@ impl<S: BroadcastSink> Supervisor<S> {
         from_restart || from_lease
     }
 
-    /// Ends the turns of carried prompts that never reached a worker. A failed
+    /// Ends the turns of carried prompts that never reached a worker, under the
+    /// list's lock so a stop or the replacement cannot interleave. A failed
     /// write leaves the Stopped owed: to the lease's stop debt, or, with no
     /// lease, to the next call.
     pub(crate) fn abandon_carried_prompts(&self, session_id: &str, carried: &CarriedPrompts) {
-        if carried.is_empty() {
-            return;
-        }
-        let persisted = super::publish_next_persisted(
-            self.sink.as_ref(),
-            &self.next_seqs,
-            session_id,
-            &Event::Stopped {
-                reason: "user_stopped".into(),
-            },
-        )
-        .1;
-        if persisted {
-            carried.clear();
-            return;
-        }
-        warn!(target: "acp.supervisor", session = %session_id, "abandoned carried prompts: Stopped write failed");
-        if let Some(lease) = lock_recover(&self.lifecycle).current_lease(session_id) {
-            lease.owe_stop_completion_with(Some("user_stopped"), StopTerminal::Publish);
-            carried.clear();
-        }
+        let lease = lock_recover(&self.lifecycle).current_lease(session_id);
+        carried.end_turns(|| {
+            let persisted = super::publish_next_persisted(
+                self.sink.as_ref(),
+                &self.next_seqs,
+                session_id,
+                &Event::Stopped {
+                    reason: "user_stopped".into(),
+                },
+            )
+            .1;
+            if !persisted {
+                warn!(target: "acp.supervisor", session = %session_id, "abandoned carried prompts: Stopped write failed");
+                if let Some(lease) = &lease {
+                    lease.owe_stop_completion_with(Some("user_stopped"), StopTerminal::Publish);
+                }
+            }
+            persisted || lease.is_some()
+        });
     }
 
     /// User-initiated "Force stop".
