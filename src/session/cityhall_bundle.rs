@@ -138,6 +138,7 @@ pub struct ApplyReport {
     /// Projects already checked out and already registered, so this run had nothing to do.
     pub preserved: Vec<String>,
     /// Names of the MCP servers now managed in `mcp.json`.
+    #[serde(default)]
     pub mcp_servers: Vec<String>,
     /// Per-section failures, pre-formatted for display.
     pub failures: Vec<String>,
@@ -742,6 +743,19 @@ headers = { Authorization = "Bearer secret-token" }
         let bare = CityHallBundle::from_toml("schema_version = 1\n").unwrap();
         assert!(bare.mcp_servers.is_empty());
         assert!(!bare.to_toml().unwrap().contains("mcp_servers"));
+    }
+
+    #[test]
+    fn an_apply_report_from_an_older_daemon_still_deserializes() {
+        let report: ApplyReport = serde_json::from_value(json!({
+            "settings_applied": 1,
+            "cloned": [],
+            "registered": [],
+            "preserved": [],
+            "failures": []
+        }))
+        .unwrap();
+        assert!(report.mcp_servers.is_empty());
     }
 
     #[test]
