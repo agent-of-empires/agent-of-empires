@@ -1321,6 +1321,22 @@ fn auto_present_elicitation(state: &mut StructuredViewState, toast_deadline: &mu
         return;
     }
     state.auto_presented_elicitation = Some(nonce);
+    if matches!(
+        state
+            .transcript
+            .pending_elicitations
+            .first()
+            .map(|e| &e.kind),
+        Some(crate::acp::elicitations::ElicitationKind::Url { .. })
+    ) {
+        set_toast(
+            state,
+            toast_deadline,
+            "link request pending, press a to review".into(),
+            ToastKind::Info,
+        );
+        return;
+    }
     start_elicitation_answer(state, toast_deadline);
 }
 
@@ -1365,7 +1381,7 @@ const URL_OPEN: &str = "open";
 
 /// Never opens on its own: the user reads the full URL and picks.
 fn url_picker(nonce: String, message: &str, url: &str) -> ChoicePicker {
-    let context = [message.trim(), url]
+    let context = [url, message.trim()]
         .into_iter()
         .filter(|text| !text.is_empty())
         .collect::<Vec<_>>()
@@ -1384,6 +1400,32 @@ fn url_picker(nonce: String, message: &str, url: &str) -> ChoicePicker {
             url: url.to_string(),
         },
     }
+}
+
+/// `url_resolution`, unless the elicitation was answered while the picker was open.
+fn pending_url_resolution(
+    state: &mut StructuredViewState,
+    toast_deadline: &mut Option<Instant>,
+    nonce: &str,
+    value: &str,
+    url: &str,
+) -> Option<ElicitationResolution> {
+    if !state
+        .transcript
+        .pending_elicitations
+        .iter()
+        .any(|e| e.nonce == nonce)
+    {
+        state.choice = None;
+        set_toast(
+            state,
+            toast_deadline,
+            "request already answered".into(),
+            ToastKind::Info,
+        );
+        return None;
+    }
+    url_resolution(state, toast_deadline, value, url)
 }
 
 /// The answer to a URL picker row. Accept only follows a successful open, so
@@ -1638,7 +1680,9 @@ async fn accept_choice(state: &mut StructuredViewState, toast_deadline: &mut Opt
             send_picked_elicitation(state, toast_deadline, &nonce, &resolution).await;
         }
         ChoicePurpose::ElicitationUrl { nonce, url } => {
-            if let Some(resolution) = url_resolution(state, toast_deadline, &value, &url) {
+            if let Some(resolution) =
+                pending_url_resolution(state, toast_deadline, &nonce, &value, &url)
+            {
                 send_picked_elicitation(state, toast_deadline, &nonce, &resolution).await;
             }
         }
@@ -2839,6 +2883,58 @@ mod tests {
             .toast
             .as_ref()
             .is_some_and(|t| t.text.contains("open failed")));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn stale_url_picker_does_not_open_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("opened");
+        std::env::set_var("AOE_OPEN_URL_TO", &log);
+        let mut state = test_state();
+        let mut deadline = None;
+        state
+            .transcript
+            .pending_elicitations
+            .push(pending_url("n-1"));
+        start_elicitation_answer(&mut state, &mut deadline);
+        state.transcript.resolve_elicitation_locally("n-1");
+        let resolution = pending_url_resolution(
+            &mut state,
+            &mut deadline,
+            "n-1",
+            URL_OPEN,
+            "https://example.com",
+        );
+        std::env::remove_var("AOE_OPEN_URL_TO");
+        assert!(resolution.is_none());
+        assert!(!log.exists());
+        assert!(state.choice.is_none());
+        assert!(state
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.text.contains("already answered")));
+    }
+
+    #[test]
+    fn url_elicitation_is_not_auto_presented_but_a_opens_it() {
+        let mut state = test_state();
+        let mut deadline = None;
+        state
+            .transcript
+            .pending_elicitations
+            .push(pending_url("n-1"));
+        auto_present_elicitation(&mut state, &mut deadline);
+        assert!(state.choice.is_none());
+        assert!(state
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.text.contains("press a to review")));
+        start_elicitation_answer(&mut state, &mut deadline);
+        assert!(matches!(
+            state.choice.as_ref().map(|c| &c.purpose),
+            Some(ChoicePurpose::ElicitationUrl { .. })
+        ));
     }
 
     #[test]
