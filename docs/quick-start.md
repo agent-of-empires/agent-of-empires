@@ -8,7 +8,7 @@ aoe
 
 The TUI starts or reuses the local Daemon through its private Unix socket and reads canonical session rows from it. Starting the TUI does not open a web listener. The shared Daemon keeps running when you quit the TUI; `aoe serve --stop` stops it.
 
-If no Daemon can be reached or started, `aoe` exits with the error. If the connection drops later, the TUI shows the diagnostic and masks daemon-owned session state. Press `r` to reconnect after fixing the cause, or `q` to quit. A Daemon left over from before an upgrade shows as **Outdated** instead: when aoe can restart it, `r` does so in place and reconnects; otherwise the dialog says how and `r` checks again. See [Starting the server](guides/web-dashboard.md#starting-the-server).
+If no Daemon can be reached or started, `aoe` exits with the error. If the connection drops later, the TUI shows the diagnostic and masks daemon-owned session state. Press `r` to reconnect after fixing the cause, or `q` to quit. A Daemon left over from before an upgrade shows as **Outdated** instead: when aoe can restart it, `r` does so in place and reconnects; otherwise the dialog says how and `r` checks again. A Daemon on a different aoe version but the same protocol also shows as **Outdated** (or **Daemon newer** if it is newer than this aoe) in Connections (`R`), where `r` restarts an older one. See [Starting the server](guides/web-dashboard.md#starting-the-server).
 
 | Key | Action |
 |-----|--------|
@@ -64,7 +64,9 @@ chosen height.
 
 A **project** is a saved directory path you register once so you can start sessions from it without retyping. Registering is only a convenience: `n` and `aoe add <path>` work on any path. Add one with `aoe project add /path/to/repo`, or press `p` in the TUI and then `a`. Once a project exists, `b` starts a session from it. See [Multi-repo workspaces](guides/multi-repo-workspaces.md#the-project-registry).
 
-A **group** is unrelated: it is a label you assign to existing sessions to sort them in the sidebar, set from the rename dialog or with `aoe group move`. Projects are where sessions start; groups are how they are bucketed once they exist. See [the grouping axes](guides/web/dashboard.md#sidebar-grouping-repo-organization-group-both-or-status).
+A **group** is unrelated: it is a label you assign to existing sessions to sort them in the sidebar, set from the rename dialog or with `aoe group move`. Projects are where sessions start; groups are how they are bucketed once they exist. See [the sidebar groupings](guides/web/dashboard.md#sidebar-grouping-and-sort).
+
+In the TUI, `g` opens Group By and `o` opens the sort. The last Group By entry, **+ New group…**, asks for a name and the sessions to move in, with the selected one checked; a group always starts with at least one session. On a read-only Daemon or under CityHall both popups show the current choice and why it cannot change. When the web changes the grouping or sort and the list moves, the TUI says so in the status bar, and while a web dashboard applies a plugin sort the title shows `(plugin sort on web)` after the sort the TUI keeps.
 
 Rows keep their place when a session needs you. A session needs you when it is Waiting, in Error, flagged urgent, or finished and unread, and each header shows `●N` for those under it. `w` jumps to the next one, or to a session that just finished. **Show only sessions that need you** in the `Ctrl+K` palette hides the rest without reordering the list; a session that stops needing you while selected stays listed until you move off it.
 

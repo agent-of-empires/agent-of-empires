@@ -66,9 +66,8 @@ export interface SessionResponse {
    *  keeping the directory). The wizard's Recent-projects list filters
    *  scratch sessions out. */
   scratch: boolean;
-  favorited: boolean;
   urgent?: boolean;
-  /** Web pin time; `pinned_at != null` is the pinned state. */
+  /** Pin time; `pinned_at != null` is the pinned state, which every Client honors. */
   pinned_at?: string | null;
   archived_at?: string | null;
   /** Ignored because another session manages it; distinct from archive and trash. */
@@ -453,6 +452,8 @@ export interface CreateSessionRequest {
   custom_instruction?: string;
   /** Typed into the agent as its first turn once it is ready. */
   initial_prompt?: string;
+  /** Untrusted source text; the server composes it into the prompt. Omitted when empty. */
+  issue_text?: string;
   /** Links the new Session to the suggestion it starts from; omitted by "Start another". */
   suggestion?: { provider_id: string; id: string };
   profile?: string;

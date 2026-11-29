@@ -251,27 +251,7 @@ impl TunnelHandle {
         );
 
         // Pre-flight 1.
-        let caps = match check_funnel_capability(program).await {
-            Ok(caps) => {
-                if let Some(allowed) = funnel_port_refusal(&caps, https_port) {
-                    anyhow::bail!(
-                        "this tailnet allows Tailscale Funnel only on {allowed}, not port \
-                         {https_port}. Pass a --funnel-port it allows, change the `funnel` nodeAttr \
-                         at https://login.tailscale.com/admin/acls/file, or pass --no-tailscale to \
-                         use Cloudflare."
-                    );
-                }
-                caps
-            }
-            Err(e) => {
-                debug!(reason = %e, "spawn_tailscale: funnel cap check failed");
-                anyhow::bail!(
-                    "Tailscale Funnel is not enabled for this tailnet. \
-                     Enable it at https://login.tailscale.com/admin/acls/file \
-                     (add `funnel` to nodeAttrs), or pass --no-tailscale to use Cloudflare."
-                );
-            }
-        };
+        let caps = check_funnel_port(program, https_port).await?;
 
         // Held until this start succeeds or its reset ends; the guard owns it, so it's released
         // after the guard's own `off`. Another aoe daemon can't activate in between.
@@ -1414,6 +1394,57 @@ fn funnel_preflight_on(
          Funnel would make all of it public. Check `tailscale serve status` and move that config \
          off :{https_port} (or make it public yourself), or pass --no-tailscale to use Cloudflare."
     ))
+}
+
+/// Refuse a Funnel port the tailnet doesn't allow, or a tailnet without Funnel; returns the caps.
+pub(crate) async fn check_funnel_port(
+    program: &std::ffi::OsStr,
+    https_port: u16,
+) -> anyhow::Result<Vec<String>> {
+    match check_funnel_capability(program).await {
+        Ok(caps) => {
+            if let Some(allowed) = funnel_port_refusal(&caps, https_port) {
+                anyhow::bail!(
+                    "this tailnet allows Tailscale Funnel only on {allowed}, not port \
+                     {https_port}. Pass a --funnel-port it allows, change the `funnel` nodeAttr \
+                     at https://login.tailscale.com/admin/acls/file, or pass --no-tailscale to \
+                     use Cloudflare."
+                );
+            }
+            Ok(caps)
+        }
+        Err(e) => {
+            debug!(reason = %e, "check_funnel_port: funnel cap check failed");
+            anyhow::bail!(
+                "Tailscale Funnel is not enabled for this tailnet. \
+                 Enable it at https://login.tailscale.com/admin/acls/file \
+                 (add `funnel` to nodeAttrs), or pass --no-tailscale to use Cloudflare."
+            );
+        }
+    }
+}
+
+/// `check_funnel_port` against the installed `tailscale`, for callers that only need the verdict.
+pub(crate) async fn preflight_funnel_port(https_port: u16) -> anyhow::Result<()> {
+    check_funnel_port_within(std::ffi::OsStr::new("tailscale"), https_port, PROBE_TIMEOUT).await
+}
+
+/// `check_funnel_port` that gives up after `deadline`; dropping it kills the `tailscale` child.
+async fn check_funnel_port_within(
+    program: &std::ffi::OsStr,
+    https_port: u16,
+    deadline: std::time::Duration,
+) -> anyhow::Result<()> {
+    tokio::time::timeout(deadline, check_funnel_port(program, https_port))
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "`tailscale` didn't answer within {}s, so aoe couldn't check the Funnel port. \
+                 The running daemon was left untouched.",
+                deadline.as_secs_f32()
+            )
+        })?
+        .map(|_| ())
 }
 
 const FUNNEL_CAP_PREFIX: &str = "https://tailscale.com/cap/funnel-ports";
@@ -2698,6 +2729,32 @@ esac
         );
     }
 
+    /// A fake that answers gets a deadline no load can reach, so only a wedged one times out.
+    const ANSWERS_WITHIN: std::time::Duration = std::time::Duration::from_secs(60);
+    const WEDGE_BOUND: std::time::Duration = std::time::Duration::from_secs(1);
+
+    /// Runs `probe` with the deadline for `wedged`. A wedged fake sleeps 600s, so a probe that
+    /// returns in under a minute gave up at its deadline instead of waiting for the child, at
+    /// any machine load.
+    #[cfg(unix)]
+    fn bounded_probe<T>(
+        wedged: bool,
+        what: &str,
+        probe: impl FnOnce(std::time::Duration) -> T,
+    ) -> T {
+        let timeout = if wedged { WEDGE_BOUND } else { ANSWERS_WITHIN };
+        let started = std::time::Instant::now();
+        let got = probe(timeout);
+        let took = started.elapsed();
+        if wedged {
+            assert!(
+                (WEDGE_BOUND..std::time::Duration::from_secs(60)).contains(&took),
+                "{what}: took {took:?}"
+            );
+        }
+        got
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_wedged_tailscale_times_out_within_the_probe_bound() {
@@ -2726,34 +2783,20 @@ esac
             let fake = tmp.path().join(format!("tailscale-{i}"));
             std::fs::write(&fake, format!("#!/bin/sh\n{body}\n")).unwrap();
             std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let timeout = std::time::Duration::from_secs(1);
-            let started = std::time::Instant::now();
-            assert_eq!(
+            let wedged = probe == TailscaleProbe::TimedOut;
+            let sync = bounded_probe(wedged, &format!("sync: {body}"), |timeout| {
                 tailscale_probe_sync_with(
                     fake.as_os_str(),
                     timeout,
                     &tokio_util::sync::CancellationToken::new(),
-                ),
-                probe,
-                "sync: {body}"
-            );
-            assert!(
-                started.elapsed() < std::time::Duration::from_secs(3),
-                "sync: {body}: took {:?}",
-                started.elapsed()
-            );
+                )
+            });
+            assert_eq!(sync, probe, "sync: {body}");
             // The Daemon's async probe gets the same bound.
-            let started = std::time::Instant::now();
-            assert_eq!(
-                runtime.block_on(tailscale_probe_with(fake.as_os_str(), timeout)),
-                probe,
-                "async: {body}"
-            );
-            assert!(
-                started.elapsed() < std::time::Duration::from_secs(3),
-                "async: {body}: took {:?}",
-                started.elapsed()
-            );
+            let r#async = bounded_probe(wedged, &format!("async: {body}"), |timeout| {
+                runtime.block_on(tailscale_probe_with(fake.as_os_str(), timeout))
+            });
+            assert_eq!(r#async, probe, "async: {body}");
         }
     }
 
@@ -2779,21 +2822,14 @@ esac
             let fake = tmp.path().join(format!("tailscale-{i}"));
             std::fs::write(&fake, format!("#!/bin/sh\n{body}\n")).unwrap();
             std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let timeout = std::time::Duration::from_secs(1);
-            let started = std::time::Instant::now();
-            assert_eq!(
+            let got = bounded_probe(want == FunnelCapability::TimedOut, &body, |timeout| {
                 tailscale_funnel_cap_sync_with(
                     fake.as_os_str(),
                     timeout,
                     &tokio_util::sync::CancellationToken::new(),
-                ),
-                want,
-                "{body}"
-            );
-            assert!(
-                started.elapsed() < std::time::Duration::from_secs(3),
-                "{body}"
-            );
+                )
+            });
+            assert_eq!(got, want, "{body}");
         }
     }
 
@@ -3008,6 +3044,48 @@ esac
                 None => assert!(!why.contains("--funnel-port"), "{used:?} {caps:?}: {why}"),
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_funnel_port_check_refuses_before_anything_starts() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("tailscale");
+        let script = |body: &str| {
+            std::fs::write(&fake, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let status = format!(r#"{{"Self":{{"CapMap":{{"{FUNNEL_CAP_PREFIX}?ports=443":null}}}}}}"#);
+        script(&format!("echo '{status}'"));
+        let check = |port| check_funnel_port(fake.as_os_str(), port);
+        assert_eq!(check(443).await.unwrap().len(), 1);
+        let refused = check(8443).await.unwrap_err().to_string();
+        assert!(
+            refused.contains("allows Tailscale Funnel only on ports 443, not port 8443"),
+            "{refused}"
+        );
+        script("exit 1");
+        let off = check(443).await.unwrap_err().to_string();
+        assert!(off.starts_with("Tailscale Funnel is not enabled"), "{off}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_hung_tailscale_fails_the_funnel_port_check_at_the_deadline() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("tailscale");
+        std::fs::write(&fake, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let started = std::time::Instant::now();
+        let err =
+            check_funnel_port_within(fake.as_os_str(), 443, std::time::Duration::from_millis(200))
+                .await
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains("didn't answer"), "{err}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
     }
 
     #[test]

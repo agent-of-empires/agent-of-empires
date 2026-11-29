@@ -419,10 +419,65 @@ a disconnect does not cancel admitted work or authorize replay.
 ## PATCH /api/sidebar-view
 
 Change the one sidebar grouping and sort the Daemon owns. The body is
-`{"group_by": "project" | "group", "sort": "custom" | "newest" | "name"}`; an
-omitted field keeps its value. The response is the whole value, with the mutation receipt
-headers, and every Client receives it as `sidebar_view` in the runtime snapshot;
-the TUI shows it. Refused under `--read-only` and in CityHall mode.
+
+```json
+{
+  "group_by": "project" | "group",
+  "sort": "custom" | "newest" | "name",
+  "client": "tui" | "web",
+  "web_plugin_sort": "Cost" | null
+}
+```
+
+An omitted field keeps its value; unknown fields are refused with 422. The
+response is the whole value, with the mutation receipt headers, and every Client
+receives it as `sidebar_view` in the runtime snapshot and shows it. Refused under
+`--read-only` and in CityHall mode.
+
+- `client` names the sending Client's kind. When the patch changes the grouping
+  or the sort, the Daemon records it as `changed_by`; a patch that changes
+  neither keeps the previous `changed_by`. A Client uses `changed_by` to say why
+  its list moved, and stays silent when it names its own kind.
+- `web_plugin_sort` is the label (1 to 64 characters, else 400) of a plugin sort
+  a web dashboard applies in place of `sort`. Plugin sorts run only in browsers,
+  so other Clients keep `sort` and may say a plugin sort is on. `null` clears
+  it, and so does a patch with `"client": "web"` that sets `sort` without
+  `web_plugin_sort`; an explicit `web_plugin_sort` in the same patch wins. The Daemon
+  keeps it in memory only, so a restart clears it; the browser that set it
+  clears it when its page unloads, or on its next load if that clear was lost.
+  With several browsers the marker is the last one set, and any of them can clear it.
+
+The value as published:
+
+```json
+{ "group_by": "project", "sort": "custom", "changed_by": "web", "web_plugin_sort": "Cost" }
+```
+
+`changed_by` and `web_plugin_sort` are omitted while unset.
+
+## POST /api/groups
+
+Create a Group. The body is
+
+```json
+{ "profile": "default", "path": "work/api", "sessions": ["<session id>"] }
+```
+
+With `sessions`, the Group is created and those Sessions, all in `profile`, move
+into it in one commit, so it never exists empty. Duplicates are ignored. The
+response is `201 {"ok": true}` with the mutation receipt headers.
+
+| Status | `AoE-Error-Code` | Meaning |
+| --- | --- | --- |
+| `400` | `group_sessions_required` | `sessions` is present but empty. |
+| `403` | `read_only` | The Daemon runs `--read-only`. |
+| `403` | | CityHall mode and a named Session is not in Structured view. |
+| `404` | | The profile, or a named Session in it, does not exist. |
+| `409` | `session_trashed` | A named Session is in the Trash. |
+| `409` | | The Group already exists, or a named Session is being created or deleted. |
+
+Nothing is written when a request is refused. Without `sessions`, an empty Group
+is created; `aoe group create` does this.
 
 ## GET /api/sessions
 
@@ -438,6 +493,7 @@ The response is an object, not a bare array:
   "workspace_ordering": ["/path/to/repo::main"],
   "repository_order": ["/path/to/repo"],
   "sidebar_view": { "group_by": "project", "sort": "custom" },
+  "group_order": { "default": ["work", "work/api"] },
   "trashed_count": 0
 }
 ```
@@ -452,8 +508,12 @@ The response is an object, not a bare array:
   workspace's position in this list.
 - `repository_order`: repository paths in the shared Custom order of the
   Repository headers; headers not listed come first, newest first.
-- `sidebar_view`: the grouping and sort the Daemon publishes, which the TUI
-  follows (see `PATCH /api/sidebar-view`).
+- `sidebar_view`: the grouping and sort every Client shows, with who changed
+  them last and any web plugin sort (see `PATCH /api/sidebar-view`).
+- `group_order`: each profile's Group paths, nested ones included, in the
+  Custom order of its Group headers (its `groups.json` order). Siblings keep
+  their relative order in the list; `POST /api/reorder` moves one a slot, after
+  arranging its siblings as an optional `siblings` list gives them.
 
 `PUT /api/workspace-ordering` takes `{"order": [...], "repositories": [...]}`;
 an omitted list keeps its value and an empty one clears it. An optional
@@ -461,7 +521,12 @@ an omitted list keeps its value and an empty one clears it. An optional
 write was built from; when either no longer matches, the write is refused with
 409. Take `base.order` from the runtime snapshot's `placed_workspaces` and
 `base.repositories` from its `repository_order`, not from `workspace_ordering`,
-which also lists workspaces never placed. The response holds the merged `order`
+which also lists workspaces never placed. An optional `base_sort` and
+`base_groups` (profile to Group paths) are refused alike once the sort differs
+or the paths both name stand among their siblings in another order.
+`PATCH /api/sidebar-view` takes the same `base_sort`, and a Group move on
+`POST /api/reorder` an optional `base` list of its profile's Group paths and
+`base_sort`, which it answers `stale` on. The response holds the merged `order`
 and the stored `repositories`, so its `order` is not the next write's base.
 
 Clients written against the historical bare-array response must be updated to
@@ -508,6 +573,10 @@ capability gates, card aliases, the daemon-evaluated `fullscreen` setting).
 removed (read `agent_profile.clear_aliases` and `agent_profile.compact_aliases`).
 `claude_fullscreen` is deprecated in favor of `agent_profile.fullscreen` and is
 removed in the next minor release.
+
+Each row also carries `detect_as`, the session's persisted `detect_as` alias (empty
+when unset). A client that reads the session's prompt footer resolves the tool's
+detection manifest from `tool`, then from `detect_as`.
 
 **Example**
 
@@ -768,6 +837,11 @@ persisting the error fails: the error then lives only in memory and a daemon
 restart retries the prompt. A consumed turn whose clear cannot be persisted is suppressed until a daemon restart, which can retype it. A crash between delivery and bookkeeping can
 deliver it twice. A blank or over-64 KiB (65536 bytes) value returns `400`.
 
+`issue_text` is optional. When not blank, it is appended to `initial_prompt` inside an
+`<issue_text>` block, and a literal `</issue_text>` in it is escaped. The 64 KiB
+limit applies to the composed prompt: one over the limit returns `400`, never
+truncated. A blank `issue_text` is ignored.
+
 **Worktree fields**
 
 | Field | Notes |
@@ -966,7 +1040,7 @@ Clients must not wait for `Idle` as an additional attachment grant.
 
 ## GET and PUT /api/sessions/{id}/file
 
-GET accepts `?path=<relative-or-absolute-path>` and returns `content`, `is_binary`, `truncated`, `version`, and `edit_disabled_reason`. Add `editing=true` to request a version and edit-eligibility checks. `version_only=true` requests those checks without the content payload or an atomic-exchange probe. Reads may include out-of-project files proven by the Session's transcript; that provenance never grants writes.
+GET accepts `?path=<relative-or-absolute-path>` and returns `content`, `is_binary`, `truncated`, `version`, and `edit_disabled_reason`. Add `editing=true` to request a version and edit-eligibility checks. `version_only=true` requests those checks without the content payload or an atomic-exchange probe. Reads may include out-of-project files proven by the Session's transcript; that provenance never grants writes. `version_only` polls may be served from a short-lived server cache, while PUT always rechecks content and Sandbox policy.
 
 PUT accepts `{ "path", "version", "content" }` for an existing project UTF-8 text file up to 5 MB. Send the opened GET version. A successful verified atomic exchange returns 204.
 

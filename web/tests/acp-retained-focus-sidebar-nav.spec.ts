@@ -61,6 +61,21 @@ test("sidebar A to B to A focuses retained A's composer and typing reaches only 
   await expect(composerA).toHaveAttribute("data-test-owner", "A");
   await expect(composerA).toBeFocused();
 
+  // The pane frame brightens while the composer holds focus and dims once focus leaves.
+  const frame = composerA
+    .locator('xpath=ancestor::*[@data-testid="structured-view-root"]')
+    .locator("[data-pane-frame]");
+  const settledShadow = () =>
+    frame.evaluate(async (el) => {
+      await Promise.all(el.getAnimations().map((a) => a.finished));
+      return getComputedStyle(el).boxShadow;
+    });
+  const focusedShadow = await settledShadow();
+  await composerA.blur();
+  expect(await settledShadow()).not.toBe(focusedShadow);
+  await composerA.focus();
+  await expect(composerA).toBeFocused();
+
   await page.keyboard.type("only-a");
   await expect(composerA).toHaveValue("only-a");
   await expect(retainedComposer(page)).toHaveValue("");

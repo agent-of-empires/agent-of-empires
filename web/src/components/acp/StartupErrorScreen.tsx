@@ -8,14 +8,15 @@ import { splitInstallHint, useAdapterInstall } from "./adapterRecovery";
 import { BUTTON_INLINE, CAPTION_INLINE } from "../../lib/surfaces";
 import { CommandBlock, InlineCode, RecoveryActionRow, RecoveryScreen, type RecoveryAction } from "./RecoveryActionRow";
 import { RecreateContainerDialog } from "../sidebar/RecreateContainerDialog";
+import type { RecreateContainer } from "../sidebar/sessionActionTargets";
 
 interface Props {
   detail: IncompatibleAgentDetail;
   sessionId: string;
   /** Used until install-info answers. */
   isSandboxed?: boolean;
-  /** The Session's title when the dashboard may recreate its container; omitted otherwise. */
-  recreateContainerTitle?: string;
+  /** Omitted when the screen has no Session to recreate. */
+  recreateContainer?: RecreateContainer;
 }
 
 const SETTING_PATH = 'TUI › Settings › Global › Acp › Advanced › "Let the Web dashboard install Agents"';
@@ -54,7 +55,7 @@ function useInstallInfo(sessionId: string, detail: IncompatibleAgentDetail): Age
 
 /** Replaces the chat when the adapter compatibility check refuses the Session:
  *  the steps that fix it from here, or the command to run by hand. */
-export function StartupErrorScreen({ detail, sessionId, isSandboxed = false, recreateContainerTitle }: Props) {
+export function StartupErrorScreen({ detail, sessionId, isSandboxed = false, recreateContainer }: Props) {
   const info = useInstallInfo(sessionId, detail);
   const sandboxed = info?.sandboxed ?? isSandboxed;
   const name = info?.display_name ?? null;
@@ -152,7 +153,7 @@ export function StartupErrorScreen({ detail, sessionId, isSandboxed = false, rec
     disabled: busy,
   };
   // Waits for install-info, which also names the read-only and CityHall dashboards the server would refuse.
-  const canRecreate = info?.sandboxed === true && !observer && recreateContainerTitle !== undefined;
+  const canRecreate = info?.sandboxed === true && !observer && recreateContainer?.block === null;
   const secondary = [...(webInstall && !containerDown ? [checkAgain] : []), ...(canRecreate ? [recreate] : [])];
 
   return (
@@ -330,11 +331,11 @@ export function StartupErrorScreen({ detail, sessionId, isSandboxed = false, rec
         )}
       </div>
       {recreating &&
-        recreateContainerTitle !== undefined &&
+        recreateContainer?.block === null &&
         createPortal(
           <RecreateContainerDialog
             sessionId={sessionId}
-            sessionTitle={recreateContainerTitle}
+            sessionTitle={recreateContainer.title}
             onClose={() => setRecreating(false)}
           />,
           document.body,

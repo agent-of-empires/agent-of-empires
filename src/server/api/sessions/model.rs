@@ -72,6 +72,7 @@ pub(super) fn session_response_from_instance_with_plan(
         group_path: row.group_path.to_string(),
         sort_index: inst.sort_index,
         tool: row.tool.to_string(),
+        detect_as: inst.detect_as.clone(),
         command: row.command.to_string(),
         extra_args: inst.extra_args.clone(),
         status: status.wire_str().to_string(),
@@ -109,8 +110,6 @@ pub(super) fn session_response_from_instance_with_plan(
             && outside_repository_cached(&inst.project_path),
         scratch: inst.scratch,
         created_without_setup: inst.created_without_setup,
-        favorited: inst.is_favorited(),
-        favorited_at: inst.favorited_at.map(|t| t.to_rfc3339()),
         urgent: inst.is_urgent(),
         pinned_at: timestamp(row.pinned_at),
         archived_at: timestamp(row.archived_at),
@@ -190,12 +189,10 @@ pub(super) fn session_response_from_instance_with_plan(
         structured_view_off: false,
         // Same agent resolution as `acp_agent` above; computed once here so
         // the web dashboard and native TUI stop mirroring the gate.
+        // Config-free; the list overlay refines it from its cached config.
         keeps_context: crate::agents::acp_transcript_cli_resumable(
             &inst.tool,
-            inst.agent_name
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .unwrap_or(inst.tool.as_str()),
+            &inst.effective_acp_agent_with(crate::session::config::SessionConfig::default),
         ),
         claude_fullscreen: inst.tool == "claude" && agent_profile_wire.fullscreen,
         agent_profile: agent_profile_wire,

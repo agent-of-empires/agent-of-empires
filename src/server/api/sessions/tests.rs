@@ -1265,6 +1265,7 @@ async fn metadata_commit_rejects_partial_rows_without_rewriting_them() -> anyhow
     let response = update_session_pin(
         State(state.clone()),
         Path(id.clone()),
+        axum::http::HeaderMap::new(),
         Ok(Json(serde_json::from_value(
             serde_json::json!({"pinned": true}),
         )?)),
@@ -3839,16 +3840,16 @@ async fn abandon_purge_preserves_read_only_and_cityhall_policy() -> anyhow::Resu
 
 #[tokio::test]
 #[serial_test::serial]
-async fn favorite_selector_refuses_busy_namespace_and_hidden_exact_ids() -> anyhow::Result<()> {
+async fn pin_selector_refuses_busy_namespace_and_hidden_exact_ids() -> anyhow::Result<()> {
     use crate::daemon::{ERROR_CODE_HEADER, RUNTIME_EPOCH_HEADER};
     use crate::server::test_support;
     use tower::ServiceExt;
 
     let _home = crate::session::test_support::isolate_app_dir();
-    let mut hidden = Instance::new("Hidden terminal", "/tmp/hidden-favorite");
+    let mut hidden = Instance::new("Hidden terminal", "/tmp/hidden-pin");
     hidden.view = crate::session::View::Terminal;
     hidden.source_profile = "main".into();
-    let mut visible = Instance::new(&hidden.id, "/tmp/visible-favorite");
+    let mut visible = Instance::new(&hidden.id, "/tmp/visible-pin");
     visible.view = crate::session::View::Structured;
     visible.source_profile = "main".into();
     let rows = vec![hidden.clone(), visible.clone()];
@@ -3866,7 +3867,7 @@ async fn favorite_selector_refuses_busy_namespace_and_hidden_exact_ids() -> anyh
     let request = |id: &str, body: serde_json::Value| {
         axum::http::Request::builder()
             .method("PATCH")
-            .uri(format!("/api/sessions/{id}/favorite"))
+            .uri(format!("/api/sessions/{id}/pin"))
             .header("host", "localhost")
             .header("content-type", "application/json")
             .header(RUNTIME_EPOCH_HEADER, &baseline.epoch)
@@ -3882,7 +3883,7 @@ async fn favorite_selector_refuses_busy_namespace_and_hidden_exact_ids() -> anyh
         request(
             "by-selector",
             serde_json::json!({
-                "profile": "main", "selector": selector, "select_favorited": true
+                "profile": "main", "selector": selector, "select_pinned": true
             }),
         )
     };
@@ -3894,7 +3895,7 @@ async fn favorite_selector_refuses_busy_namespace_and_hidden_exact_ids() -> anyh
     )
     .await??;
     let busy = assert_response_status(busy, StatusCode::CONFLICT, "namespace held").await;
-    assert_eq!(busy.headers()[ERROR_CODE_HEADER], "favorite_namespace_busy");
+    assert_eq!(busy.headers()[ERROR_CODE_HEADER], "pin_namespace_busy");
     drop(held);
 
     let absent = serde_json::to_vec(&crate::daemon::SessionLookupError::NotFound)?;
@@ -3903,7 +3904,7 @@ async fn favorite_selector_refuses_busy_namespace_and_hidden_exact_ids() -> anyh
         assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(
             response.headers()[ERROR_CODE_HEADER],
-            "favorite_selection_refused"
+            "pin_selection_refused"
         );
         assert_eq!(
             axum::body::to_bytes(response.into_body(), 1024)
@@ -3913,30 +3914,145 @@ async fn favorite_selector_refuses_busy_namespace_and_hidden_exact_ids() -> anyh
         );
     }
     let storage = Storage::open_unwatched("main")?;
-    assert!(storage.load()?.iter().all(|row| !row.is_favorited()));
+    assert!(storage.load()?.iter().all(|row| !row.is_pinned()));
     assert_eq!(state.runtime.publish(&state).await?.value.cursor, baseline);
     let accepted = app.clone().oneshot(scoped(&visible.id)).await?;
     assert_eq!(accepted.status(), StatusCode::OK);
-    let is_favorited = || -> anyhow::Result<bool> {
+    let is_pinned = || -> anyhow::Result<bool> {
         Ok(storage
             .load()?
             .iter()
             .find(|row| row.id == visible.id)
             .unwrap()
-            .is_favorited())
+            .is_pinned())
     };
-    assert!(is_favorited()?);
+    assert!(is_pinned()?);
 
     let legacy = app
         .oneshot(request(
             &visible.id,
             serde_json::json!({
-                "favorited": false, "client_tag": "batch"
+                "pinned": false, "client_tag": "batch"
             }),
         ))
         .await?;
     assert_eq!(legacy.status(), StatusCode::OK);
-    assert!(!is_favorited()?);
+    assert!(!is_pinned()?);
+    Ok(())
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn by_id_field_updates_persist_and_return_a_runtime_receipt() -> anyhow::Result<()> {
+    use crate::daemon::{RUNTIME_EPOCH_HEADER, RUNTIME_REVISION_HEADER};
+    use crate::server::test_support;
+    use tower::ServiceExt;
+
+    let _home = crate::session::test_support::isolate_app_dir();
+    crate::session::set_unread_enabled(true);
+    let mut row = Instance::new("Field updates", "/tmp/field-updates");
+    row.view = crate::session::View::Structured;
+    row.source_profile = "main".into();
+    let id = row.id.clone();
+    test_support::seed_instances_on_disk_for_test("main", vec![row.clone()]);
+    let state = test_support::build_test_app_state_with_policy_configured(
+        vec![row],
+        vec!["localhost".into()],
+        Vec::new(),
+        None,
+        |_| {},
+    );
+    test_support::refresh_canonical_metadata_for_test(&state).await;
+    let epoch = state
+        .runtime
+        .publish(&state)
+        .await?
+        .value
+        .cursor
+        .epoch
+        .clone();
+    let app = test_support::build_router_for_test(state.clone());
+    let storage = Storage::open_unwatched("main")?;
+    let persisted = || -> anyhow::Result<Instance> {
+        Ok(storage
+            .load()?
+            .into_iter()
+            .find(|row| row.id == id)
+            .unwrap())
+    };
+
+    type Case = (
+        &'static str,
+        serde_json::Value,
+        fn(&Instance) -> bool,
+        fn(&crate::daemon::SessionResponse) -> bool,
+    );
+    let cases: [Case; 3] = [
+        (
+            "pin",
+            serde_json::to_value(crate::daemon::UpdatePinBody::Unscoped { pinned: true })?,
+            Instance::is_pinned,
+            |row| row.pinned_at.is_some(),
+        ),
+        (
+            "unread",
+            serde_json::json!({ "unread": true }),
+            Instance::is_unread,
+            |row| row.unread,
+        ),
+        (
+            "snooze",
+            serde_json::json!({ "minutes": 30 }),
+            Instance::is_snoozed,
+            |row| row.snoozed_until.is_some(),
+        ),
+    ];
+    let mut last_revision = 0;
+    for (route, body, field_set, published_set) in cases {
+        assert!(!field_set(&persisted()?), "{route}: starts unset");
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("PATCH")
+                    .uri(format!("/api/sessions/{id}/{route}"))
+                    .header("host", "localhost")
+                    .header("content-type", "application/json")
+                    .header(RUNTIME_EPOCH_HEADER, &epoch)
+                    .extension(axum::extract::ConnectInfo(
+                        crate::server::peer::ConnectionPeer::UnixOwner {
+                            uid: nix::unistd::geteuid().as_raw(),
+                        },
+                    ))
+                    .body(axum::body::Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK, "{route}");
+        assert_eq!(response.headers()[RUNTIME_EPOCH_HEADER], epoch, "{route}");
+        let revision: u64 = response.headers()[RUNTIME_REVISION_HEADER]
+            .to_str()?
+            .parse()?;
+        assert!(revision > last_revision, "{route}: receipt advances");
+        last_revision = revision;
+        assert!(field_set(&persisted()?), "{route}: persisted");
+        let snapshot = state.runtime.snapshot(&state).await?;
+        assert!(
+            snapshot.value.cursor.revision >= revision,
+            "{route}: snapshot covers the receipt"
+        );
+        let published = snapshot
+            .value
+            .contents
+            .sessions
+            .iter()
+            .find(|row| row.id == id)
+            .unwrap();
+        assert!(
+            published_set(published),
+            "{route}: receipt snapshot carries the update"
+        );
+    }
     Ok(())
 }
 
@@ -4072,7 +4188,7 @@ async fn rename_session_rejects_duplicates_and_preserves_newer_cache() {
                 rows.iter_mut()
                     .find(|row| row.id == target_id)
                     .unwrap()
-                    .favorite();
+                    .pin();
                 Ok(())
             })
             .unwrap();
@@ -4083,7 +4199,7 @@ async fn rename_session_rejects_duplicates_and_preserves_newer_cache() {
             .iter_mut()
             .find(|instance| instance.id == target_id)
             .unwrap()
-            .favorite();
+            .pin();
         crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
         let response = rename_session(
             State(state.clone()),
@@ -4108,7 +4224,7 @@ async fn rename_session_rejects_duplicates_and_preserves_newer_cache() {
         assert_eq!(target.project_path, "/tmp/repo");
         assert_eq!(target.source_profile, "default");
         assert!(
-            target.is_favorited(),
+            target.is_pinned(),
             "newer cached user action must survive rename publication"
         );
     }
@@ -5041,6 +5157,73 @@ async fn list_sessions_resolves_config_once_per_repo_across_linked_worktrees() {
     assert_eq!(
         misses, 1,
         "linked worktrees of one repo must share one resolution; got {misses}",
+    );
+}
+
+// Sessions of one custom claude wrapper in one repo derive `keeps_context` from the shared
+// cached config, so the whole list costs one resolution, not one per row.
+#[tokio::test]
+#[serial_test::serial]
+async fn list_sessions_derives_keeps_context_from_the_cached_config() {
+    use std::sync::atomic::Ordering;
+
+    let tmp_home = tempfile::tempdir().expect("tempdir HOME");
+    let _home = crate::session::test_support::isolate_app_dir_at(tmp_home.path());
+    let project = tempfile::tempdir().expect("tempdir project");
+    const PROFILE: &str = "keeps-context-list-test";
+    let path = crate::session::config::profile_config::get_profile_config_path(PROFILE).unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let store = tmp_home.path().join(".claude");
+    std::fs::write(
+        &path,
+        format!(
+            "[session.agent_execution_as]\ncorp-claude = \"claude\"\n\
+             [session.agent_config_dir]\ncorp-claude = {store:?}\n\
+             [session.agent_detect_as]\ncorp-claude = \"claude\"\n"
+        ),
+    )
+    .unwrap();
+
+    let sessions: Vec<Instance> = (0..3)
+        .map(|_| {
+            let mut inst = Instance::new("test-session", project.path().to_str().unwrap());
+            inst.tool = "corp-claude".to_string();
+            inst.command = "corp-wrapper --serve".to_string();
+            inst.source_profile = PROFILE.to_string();
+            inst
+        })
+        .collect();
+    // The row constructor reads no config; only the list overlay can know this wrapper's identity.
+    let bare = super::model::session_response_from_instance_with_plan(
+        &sessions[0],
+        &crate::json_probe::Memo::default(),
+        None,
+        crate::daemon::AcpWorkerState::Absent,
+        None,
+        None,
+        None,
+    );
+    assert!(!bare.keeps_context);
+    let state = crate::server::test_support::build_test_app_state(sessions);
+
+    let response = list_sessions(
+        axum::extract::State(state.clone()),
+        axum::extract::Query(ListSessionsQuery { state: None }),
+        axum::http::HeaderMap::new(),
+    )
+    .await
+    .into_response();
+    let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let envelope: crate::daemon::SessionsEnvelope = serde_json::from_slice(&body).unwrap();
+
+    assert_eq!(envelope.sessions.len(), 3);
+    assert!(envelope.sessions.iter().all(|s| s.keeps_context));
+    let misses = state.list_sessions_resolver_misses.load(Ordering::Relaxed);
+    assert_eq!(
+        misses, 1,
+        "rows sharing a profile and repo must share one resolution; got {misses}",
     );
 }
 
@@ -6169,7 +6352,7 @@ fn session_response_from_instance_reports_managed_worktree_for_workspace_session
 #[test]
 #[serial_test::serial(hook_base)]
 fn session_response_from_instance_surfaces_hook_urgent_flag() {
-    // #1640: the web Attention sort needs `Instance::is_urgent()` on the wire.
+    // #1640: the web needs-you count reads `Instance::is_urgent()` from the wire.
     // Write the hook-side attention.json the agent would emit and confirm it
     // round-trips, then that a session with no hook file reports urgent: false.
     let (_g, _, _tmp_base) = crate::hooks::test_support::BaseGuard::ready();
@@ -9669,7 +9852,7 @@ async fn composed_group_only_rename_preserves_authoritative_title_and_peer_field
     let id = stale.id.clone();
     let mut durable = stale.clone();
     durable.title = "durable title".into();
-    durable.favorite();
+    durable.pin();
     let (storage, state) = build_rename_test_state(vec![durable], vec![stale]);
     crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
     let response = rename_session(
@@ -9692,7 +9875,7 @@ async fn composed_group_only_rename_preserves_authoritative_title_and_peer_field
         .unwrap();
     assert_eq!(row.title, "durable title");
     assert_eq!(row.group_path, "assigned");
-    assert!(row.is_favorited());
+    assert!(row.is_pinned());
     let snapshot = state.runtime.snapshot(&state).await?;
     let published = snapshot
         .value
@@ -11319,12 +11502,19 @@ async fn create_rejects_blank_or_oversized_initial_prompt() {
         |supervisor| supervisor,
     );
     let oversized = "x".repeat(crate::session::MAX_INITIAL_PROMPT_BYTES + 1);
-    for prompt in ["  \n", oversized.as_str()] {
+    let at_limit = "x".repeat(crate::session::MAX_INITIAL_PROMPT_BYTES);
+    // (prompt, issue_text): the limit applies to the composed prompt.
+    for (prompt, issue_text) in [
+        ("  \n", None),
+        (oversized.as_str(), None),
+        (at_limit.as_str(), Some("issue")),
+    ] {
         let (status, body) = post_create(
             &state,
             serde_json::json!({
                 "title": "bad-prompt", "path": "", "tool": "claude",
                 "scratch": true, "view": "structured", "initial_prompt": prompt,
+                "issue_text": issue_text,
             }),
         )
         .await;
@@ -11614,15 +11804,12 @@ async fn concurrent_starts_of_one_suggestion_create_one_session() {
 #[serial_test::serial]
 async fn a_dropped_suggestion_create_frees_its_link() {
     let (_guards, state) = suggestion_state().await;
-    let release = create::panic_hook::arm("drop-link");
+    let gate = create::panic_hook::arm("drop-link");
     let first = tokio::spawn({
         let state = state.clone();
         async move { post_create(&state, linked_body("dropped", Some("drop-link"))).await }
     });
-    wait_for("the create to be registered", || {
-        state.create_progress.snapshot("drop-link", None).is_some()
-    })
-    .await;
+    gate.wait_until_entered().await;
     first.abort();
     assert!(first.await.unwrap_err().is_cancelled());
     let host = state.plugin_host.clone().unwrap();
@@ -11644,7 +11831,7 @@ async fn a_dropped_suggestion_create_frees_its_link() {
             .is_some_and(|id| !id.is_empty()),
         "the 409 names the Session being created: {starting}"
     );
-    release.notify_one();
+    gate.release();
     wait_for("the failed create to free its link", || linked() == 0).await;
     let (status, retry) = post_create(&state, linked_body("retry", None)).await;
     assert_eq!(status, axum::http::StatusCode::CREATED, "{retry}");
@@ -12595,19 +12782,16 @@ async fn a_dropped_panicking_create_is_replayed_to_its_retry() {
         "view": "structured", "profile": "test", "idempotency_key": "drop-panic",
     });
 
-    let release = create::panic_hook::arm("drop-panic");
+    let gate = create::panic_hook::arm("drop-panic");
     let (_logs, log) = crate::server::test_helpers::capture_logs();
     let first = tokio::spawn({
         let (state, body) = (state.clone(), body.clone());
         async move { post_create(&state, body).await }
     });
-    wait_for("the create to be registered", || {
-        state.create_progress.snapshot("drop-panic", None).is_some()
-    })
-    .await;
+    gate.wait_until_entered().await;
     first.abort();
     assert!(first.await.unwrap_err().is_cancelled());
-    release.notify_one();
+    gate.release();
 
     let (status, failed) = post_create(&state, body).await;
     assert_eq!(
@@ -13588,9 +13772,9 @@ async fn committed_setting_reports_unconfirmed_until_canonical_recovery() -> any
     let response = super::update::commit_profile_update(
         &state,
         "default".into(),
-        "favorite adoption",
+        "pin adoption",
         move |rows| {
-            rows[0].favorited_at = Some(crate::time::Timestamp::now());
+            rows[0].pinned_at = Some(crate::time::Timestamp::now());
             failing_state
                 .canonical_metadata
                 .blocking_write()
@@ -13607,8 +13791,8 @@ async fn committed_setting_reports_unconfirmed_until_canonical_recovery() -> any
     let bytes = axum::body::to_bytes(response.into_body(), 8192).await?;
     let body: serde_json::Value = serde_json::from_slice(&bytes)?;
     assert_eq!(body["error"], "outcome_unconfirmed");
-    assert!(storage.load()?[0].favorited_at.is_some());
-    assert!(state.instances.read().await[0].favorited_at.is_none());
+    assert!(storage.load()?[0].pinned_at.is_some());
+    assert!(state.instances.read().await[0].pinned_at.is_none());
     assert!(matches!(
         *state.canonical_health.read().await,
         crate::daemon::RuntimeHealth::Degraded { .. }
@@ -13630,7 +13814,7 @@ async fn committed_setting_reports_unconfirmed_until_canonical_recovery() -> any
         crate::daemon::RuntimeHealth::Healthy
     );
     let snapshot = state.runtime.snapshot(&state).await?;
-    assert!(snapshot.value.contents.sessions[0].favorited);
+    assert!(snapshot.value.contents.sessions[0].pinned_at.is_some());
     Ok(())
 }
 

@@ -21,9 +21,9 @@ use crate::tui::dialogs::{
     builtin_commands, CommandPaletteDialog, ConfirmDialog, ContextMenuAction, ContextMenuDialog,
     DeleteDialogConfig, DialogResult, GroupDeleteOptions, GroupDeleteOptionsDialog,
     HooksInstallDialog, InfoDialog, IntroOutcome, NewSessionData, NewSessionDialog, NoAgentsAction,
-    PaletteAction, PaletteCommand, PaletteGroup, ProfilePickerAction, ProjectsDialog, RenameDialog,
-    RenameMode, RepoTrustAction, RestartDialog, SendMessageDialog, TipsDialog, TipsOutcome,
-    UnifiedDeleteDialog, WorktreeNameDialog,
+    PaletteAction, PaletteCommand, PaletteGroup, Pick, ProfilePickerAction, ProjectsDialog,
+    RenameDialog, RenameMode, RepoTrustAction, RestartDialog, SendMessageDialog, TipsDialog,
+    TipsOutcome, UnifiedDeleteDialog, WorktreeNameDialog,
 };
 use crate::tui::dialogs::{DashboardLaunch, ServeAction, ServeView};
 use crate::tui::diff::{DiffAction, DiffView};
@@ -2039,6 +2039,11 @@ impl HomeView {
             self.press_dialog_key(key);
             return true;
         }
+        if let Some(dialog) = &mut self.new_group_dialog {
+            let key = dialog.handle_click(col, row);
+            self.press_dialog_key(key);
+            return true;
+        }
         if let Some(dialog) = &mut self.restart_dialog {
             let _ = dialog.handle_click(col, row);
             return true;
@@ -2061,10 +2066,11 @@ impl HomeView {
         if let Some(dialog) = &mut self.sort_picker_dialog {
             match dialog.handle_click(col, row) {
                 DialogResult::Continue => {}
-                DialogResult::Cancel => {
+                // The sort picker has no action entry.
+                DialogResult::Cancel | DialogResult::Submit(Pick::Action) => {
                     self.sort_picker_dialog = None;
                 }
-                DialogResult::Submit(order) => {
+                DialogResult::Submit(Pick::Option(order)) => {
                     self.sort_picker_dialog = None;
                     self.apply_sort_order(order);
                 }
@@ -2077,11 +2083,15 @@ impl HomeView {
                 DialogResult::Cancel => {
                     self.group_picker_dialog = None;
                 }
-                DialogResult::Submit(mode) => {
+                DialogResult::Submit(Pick::Option(mode)) => {
                     self.group_picker_dialog = None;
                     if mode != self.group_by {
                         self.apply_group_by(mode);
                     }
+                }
+                DialogResult::Submit(Pick::Action) => {
+                    self.group_picker_dialog = None;
+                    self.open_new_group_dialog();
                 }
             }
             return true;
@@ -2639,6 +2649,18 @@ impl HomeView {
             }
         }
 
+        if self.connections_view.is_some()
+            && key.code == KeyCode::Char('r')
+            && key.modifiers == KeyModifiers::NONE
+        {
+            if let Some(crate::tui::dialogs::DaemonAttention::VersionSkew(
+                crate::tui::dialogs::SkewRemedy::Restart(daemon),
+            )) = self.daemon_attention()
+            {
+                self.connections_view = None;
+                return Some(Action::RestartDaemon(daemon));
+            }
+        }
         if let Some(view) = &mut self.connections_view {
             match view.handle_key(key, self.strict_hotkeys, std::time::Instant::now()) {
                 DialogResult::Continue => {}
@@ -2931,6 +2953,21 @@ impl HomeView {
             return None;
         }
 
+        if let Some(dialog) = &mut self.new_group_dialog {
+            match dialog.handle_key(key) {
+                DialogResult::Continue => {}
+                DialogResult::Cancel => self.new_group_dialog = None,
+                DialogResult::Submit(data) => match self.create_group_with_sessions(data) {
+                    Ok(()) => self.new_group_dialog = None,
+                    Err(error) => {
+                        self.info_dialog =
+                            Some(InfoDialog::new("New Group Failed", &error.to_string()))
+                    }
+                },
+            }
+            return None;
+        }
+
         if let Some(dialog) = &mut self.restart_dialog {
             match dialog.handle_key(key) {
                 DialogResult::Continue => {}
@@ -2996,11 +3033,15 @@ impl HomeView {
                 DialogResult::Cancel => {
                     self.group_picker_dialog = None;
                 }
-                DialogResult::Submit(mode) => {
+                DialogResult::Submit(Pick::Option(mode)) => {
                     self.group_picker_dialog = None;
                     if mode != self.group_by {
                         self.apply_group_by(mode);
                     }
+                }
+                DialogResult::Submit(Pick::Action) => {
+                    self.group_picker_dialog = None;
+                    self.open_new_group_dialog();
                 }
             }
             return None;
@@ -3041,10 +3082,11 @@ impl HomeView {
         if let Some(dialog) = &mut self.sort_picker_dialog {
             match dialog.handle_key(key) {
                 DialogResult::Continue => {}
-                DialogResult::Cancel => {
+                // The sort picker has no action entry.
+                DialogResult::Cancel | DialogResult::Submit(Pick::Action) => {
                     self.sort_picker_dialog = None;
                 }
-                DialogResult::Submit(order) => {
+                DialogResult::Submit(Pick::Option(order)) => {
                     self.sort_picker_dialog = None;
                     self.apply_sort_order(order);
                 }
@@ -3708,10 +3750,9 @@ impl HomeView {
                     self.info_dialog = Some(InfoDialog::new("Order not changed", &e.to_string()));
                 }
             }
-            ActionId::ToggleFavorite => {
-                if let Err(e) = self.toggle_favorite_at_cursor() {
-                    self.info_dialog =
-                        Some(InfoDialog::new("Favorite not changed", &e.to_string()));
+            ActionId::TogglePin => {
+                if let Err(e) = self.toggle_pin_at_cursor() {
+                    self.info_dialog = Some(InfoDialog::new("Pin not changed", &e.to_string()));
                 }
             }
             // Snooze shares non-strict `h` with the vim-style collapse, which a header keeps.
@@ -3952,21 +3993,18 @@ impl HomeView {
         let Some(to_structured) = self.session_switch_view_target(&id).map(|s| !s) else {
             return;
         };
-        // Claude keeps context on the way back to the terminal (the switch resumes
-        // `claude --resume`), so the warning must not threaten data loss for it. Mirrors
-        // the backend gate (agents::acp_transcript_cli_resumable), approximated here by
-        // agent_name or the tool. See #2252.
-        let keeps_context = self.get_instance(&id).is_some_and(|inst| {
-            let acp_agent = inst.agent_name.as_deref().unwrap_or(&inst.tool);
-            crate::agents::acp_transcript_cli_resumable(&inst.tool, acp_agent)
-        });
+        // Mirrors the backend gate (agents::acp_transcript_cli_resumable). See #2252.
+        let keeps_context = self
+            .get_instance(&id)
+            .is_some_and(|inst| inst.acp_transcript_cli_resumable(&inst.effective_acp_agent()));
         let (title, body) = if to_structured && keeps_context {
             (
                 "Switch to structured view",
                 "Switch this session to the structured view? The tmux pane and its \
                  scrollback are cleared, but the conversation continues in structured \
-                 view; the agent restarts under the aoe serve daemon (a local one is \
-                 started if none is running).",
+                 view when it has a saved transcript, otherwise it starts fresh; the \
+                 agent restarts under the aoe serve daemon (a local one is started if \
+                 none is running).",
             )
         } else if to_structured {
             (
@@ -3980,8 +4018,8 @@ impl HomeView {
             (
                 "Switch to terminal",
                 "Switch this session back to a tmux terminal? The conversation \
-                 continues in the terminal (the agent resumes it with \
-                 `--resume`); the structured view is closed.",
+                 continues in the terminal when it can be resumed with `--resume`, \
+                 otherwise the agent starts fresh; the structured view is closed.",
             )
         } else {
             (
@@ -5255,31 +5293,78 @@ impl HomeView {
         let Some(view) = self
             .session_feed
             .applied_snapshot()
-            .map(|snapshot| snapshot.contents.sidebar_view)
+            .map(|snapshot| snapshot.contents.sidebar_view.clone())
         else {
             self.observed_sidebar_view = None;
             return false;
         };
-        self.observed_sidebar_view = Some(view);
-        if (view.group_by, view.sort) == (self.group_by, self.sort_order) {
-            return false;
-        }
-        self.show_sidebar_view(view.group_by, view.sort);
-        true
+        let seen = self.observed_sidebar_view.replace(view.clone());
+        self.follow_sidebar_view(&view, seen.as_ref())
     }
 
     /// Follow the Daemon's grouping and sort when a snapshot changes it, unless this view's
     /// own change is still on its way there.
     pub(super) fn adopt_sidebar_view(&mut self, view: crate::session::config::SidebarView) {
+        self.web_plugin_sort = view.web_plugin_sort.is_some();
         // Pending first: a value seen while this view's write is in flight stays unrecorded,
         // so the next snapshot still counts as a change.
         if self.session_feed.sidebar_view_pending()
-            || self.observed_sidebar_view.replace(view) == Some(view)
-            || (view.group_by == self.group_by && view.sort == self.sort_order)
+            || self.observed_sidebar_view.as_ref() == Some(&view)
         {
             return;
         }
+        let seen = self.observed_sidebar_view.replace(view.clone());
+        self.follow_sidebar_view(&view, seen.as_ref());
+    }
+
+    /// Show the Daemon's grouping and sort, saying which Client changed them when another
+    /// kind of Client did and the list on screen moved. Only a change from `seen`, the value
+    /// last observed, is named, so a refused local pick falling back is not blamed on a peer.
+    /// Returns whether anything changed.
+    pub(super) fn follow_sidebar_view(
+        &mut self,
+        view: &crate::session::config::SidebarView,
+        seen: Option<&crate::session::config::SidebarView>,
+    ) -> bool {
+        use crate::session::config::ClientKind;
+        if (view.group_by, view.sort) == (self.group_by, self.sort_order) {
+            return false;
+        }
+        let before = self.visible_list();
+        let shown = (self.group_by, self.sort_order);
         self.show_sidebar_view(view.group_by, view.sort);
+        let place = match view.changed_by {
+            Some(ClientKind::Web) => "on the web",
+            Some(ClientKind::Tui) | None => return true,
+        };
+        let Some(seen) = seen else {
+            return true;
+        };
+        // Name only what moved on screen and since `seen`; a local pick already showing a value
+        // is not the peer's change.
+        let grouping = seen.group_by != view.group_by && shown.0 != view.group_by;
+        let sort = seen.sort != view.sort && shown.1 != view.sort;
+        if (grouping || sort) && self.visible_list() != before {
+            let what = match (grouping, sort) {
+                (true, true) => "Grouping and sort",
+                (true, false) => "Grouping",
+                _ => "Sort",
+            };
+            self.flash_status(format!("{what} changed {place}"));
+        }
+        true
+    }
+
+    /// The rows and headers on screen, in order.
+    fn visible_list(&self) -> Vec<(bool, Option<String>, String)> {
+        self.flat_items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Group { path, profile, .. } => Some((true, profile.clone(), path.clone())),
+                Item::Session { id, .. } => Some((false, None, id.clone())),
+                Item::Suggested { .. } => None,
+            })
+            .collect()
     }
 
     /// Info-dialog copy for a rename/delete attempted on a header under the Repository grouping.
@@ -5300,7 +5385,7 @@ impl HomeView {
             && super::rows::split_project_view_path(path).1.is_some();
         Some(if nested_group {
             (
-                "Manage Groups Under My Groups".to_string(),
+                "Switch to Groups to Manage".to_string(),
                 format!("This is one of your Groups. {}", how("rename or delete it")),
             )
         } else {
@@ -6935,6 +7020,9 @@ impl HomeView {
         if let Some(dialog) = &mut self.sandbox_login_dialog {
             overlay_changed |= dialog.handle_hover(col, row);
         }
+        if let Some(dialog) = &mut self.new_group_dialog {
+            overlay_changed |= dialog.handle_hover(col, row);
+        }
         if let Some(dialog) = &mut self.send_message_dialog {
             overlay_changed |= dialog.handle_hover(col, row);
         }
@@ -7146,6 +7234,10 @@ impl HomeView {
             return;
         }
         if let Some(ref mut dialog) = self.sandbox_login_dialog {
+            dialog.handle_paste(text);
+            return;
+        }
+        if let Some(ref mut dialog) = self.new_group_dialog {
             dialog.handle_paste(text);
             return;
         }
@@ -7973,6 +8065,10 @@ impl HomeView {
             dialog.handle_paste(&s);
             return;
         }
+        if let Some(ref mut dialog) = self.new_group_dialog {
+            dialog.handle_paste(&s);
+            return;
+        }
 
         if let Some((id, title, target)) = self.resolve_send_target() {
             let label = live_send::format_target_label(&title, &target);
@@ -8706,6 +8802,7 @@ mod tests {
             fork_seed: None,
             structured: false,
             initial_prompt: None,
+            issue_text: None,
             suggestion: None,
         }
     }
