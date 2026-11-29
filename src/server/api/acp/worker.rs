@@ -2928,6 +2928,8 @@ mod tests {
             carried: &'static [&'static str],
             prompts: &'static [&'static str],
             assigned_first: bool,
+            /// A force stop lands on the old worker before the restart.
+            force_stop_first: bool,
             replacement: Replacement,
             delivered: &'static [&'static str],
             /// Whether the old worker's stop owes a published `Stopped`; test
@@ -2942,6 +2944,7 @@ mod tests {
                 carried: &[],
                 prompts: &["a"],
                 assigned_first: false,
+                force_stop_first: false,
                 replacement: Replacement::Takes,
                 delivered: &["a"],
                 old_stop_publishes: false,
@@ -2952,6 +2955,7 @@ mod tests {
                 carried: &[],
                 prompts: &["a", "b"],
                 assigned_first: false,
+                force_stop_first: false,
                 replacement: Replacement::Takes,
                 delivered: &["a", "b"],
                 old_stop_publishes: false,
@@ -2962,6 +2966,7 @@ mod tests {
                 carried: &[],
                 prompts: &["a"],
                 assigned_first: true,
+                force_stop_first: false,
                 replacement: Replacement::Takes,
                 delivered: &[],
                 old_stop_publishes: true,
@@ -2972,6 +2977,7 @@ mod tests {
                 carried: &[],
                 prompts: &[],
                 assigned_first: false,
+                force_stop_first: false,
                 replacement: Replacement::Takes,
                 delivered: &[],
                 old_stop_publishes: true,
@@ -2982,6 +2988,7 @@ mod tests {
                 carried: &[],
                 prompts: &["a", "b"],
                 assigned_first: false,
+                force_stop_first: false,
                 replacement: Replacement::Fails,
                 delivered: &[],
                 old_stop_publishes: false,
@@ -2992,6 +2999,7 @@ mod tests {
                 carried: &[],
                 prompts: &["a"],
                 assigned_first: false,
+                force_stop_first: false,
                 replacement: Replacement::ForceStopped,
                 delivered: &[],
                 old_stop_publishes: false,
@@ -3002,6 +3010,7 @@ mod tests {
                 carried: &[],
                 prompts: &["a"],
                 assigned_first: false,
+                force_stop_first: false,
                 replacement: Replacement::UserStopped,
                 delivered: &[],
                 old_stop_publishes: false,
@@ -3012,6 +3021,7 @@ mod tests {
                 carried: &["a"],
                 prompts: &["b"],
                 assigned_first: false,
+                force_stop_first: false,
                 replacement: Replacement::Takes,
                 delivered: &["a", "b"],
                 old_stop_publishes: false,
@@ -3022,16 +3032,29 @@ mod tests {
                 carried: &["a"],
                 prompts: &[],
                 assigned_first: false,
+                force_stop_first: false,
                 replacement: Replacement::Takes,
                 delivered: &["a"],
                 old_stop_publishes: false,
                 stopped: &[],
             },
             Case {
+                name: "force stop before the restart",
+                carried: &[],
+                prompts: &["a"],
+                assigned_first: false,
+                force_stop_first: true,
+                replacement: Replacement::Takes,
+                delivered: &[],
+                old_stop_publishes: true,
+                stopped: &["user_forced"],
+            },
+            Case {
                 name: "user stop after the second restart",
                 carried: &["a"],
                 prompts: &["b"],
                 assigned_first: false,
+                force_stop_first: false,
                 replacement: Replacement::UserStopped,
                 delivered: &[],
                 old_stop_publishes: false,
@@ -3110,6 +3133,9 @@ mod tests {
                 state.acp_supervisor.test_mark_worker_assigned(&id).await;
             }
 
+            if case.force_stop_first {
+                state.acp_supervisor.force_end_turn(&id).await;
+            }
             let restarting = {
                 let state = Arc::clone(&state);
                 let id = id.clone();

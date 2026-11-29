@@ -67,6 +67,14 @@ impl PreAssignment {
         prompts
     }
 
+    /// Drops the unassigned prompts without handing them off; a later prompt
+    /// is tracked again.
+    pub(super) fn discard_unassigned(&self) {
+        if let State::Unassigned(prompts) = &mut *self.state.lock().expect("pre-assignment mutex") {
+            prompts.clear();
+        }
+    }
+
     /// True for a prompt a replacement worker now owns.
     pub(super) fn is_handed_off(&self, token: u64) -> bool {
         matches!(&*self.state.lock().expect("pre-assignment mutex"), State::HandedOff(tokens) if tokens.contains(&token))
@@ -77,24 +85,38 @@ impl PreAssignment {
 /// restart, its launch lease and the replacement's connection, which takes
 /// them once its session exists.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct CarriedPrompts(std::sync::Arc<Mutex<Vec<PromptInput>>>);
+pub(crate) struct CarriedPrompts(std::sync::Arc<Mutex<CarriedState>>);
+
+#[derive(Debug, Default)]
+struct CarriedState {
+    prompts: Vec<PromptInput>,
+    /// Set by a stop; later prompts are dropped instead of carried.
+    closed: bool,
+}
 
 impl CarriedPrompts {
     pub(crate) fn extend(&self, prompts: Vec<PromptInput>) {
-        self.0
-            .lock()
-            .expect("carried prompts mutex")
-            .extend(prompts);
+        let mut state = self.0.lock().expect("carried prompts mutex");
+        if !state.closed {
+            state.prompts.extend(prompts);
+        }
     }
 
     /// Leaves the list empty, so each prompt is delivered or dropped once.
     pub(crate) fn take(&self) -> Vec<PromptInput> {
-        std::mem::take(&mut *self.0.lock().expect("carried prompts mutex"))
+        std::mem::take(&mut self.0.lock().expect("carried prompts mutex").prompts)
     }
 
     /// Drops the prompts and reports whether any remained.
     pub(crate) fn clear(&self) -> bool {
         !self.take().is_empty()
+    }
+
+    /// Like `clear`, and refuses every later `extend`.
+    pub(crate) fn close_and_clear(&self) -> bool {
+        let mut state = self.0.lock().expect("carried prompts mutex");
+        state.closed = true;
+        !std::mem::take(&mut state.prompts).is_empty()
     }
 
     #[cfg(test)]
@@ -170,6 +192,30 @@ mod tests {
         tracker.mark_assigned();
         assert!(tracker.is_handed_off(prompt.token));
         assert!(tracker.take_for_handoff().is_empty());
+    }
+
+    #[test]
+    fn discarded_prompts_are_not_handed_off_and_later_ones_are_tracked() {
+        let tracker = PreAssignment::new(false);
+        tracker.register(input("one"));
+        tracker.discard_unassigned();
+        assert!(tracker.take_for_handoff().is_empty());
+
+        let tracker = PreAssignment::new(false);
+        tracker.register(input("one"));
+        tracker.discard_unassigned();
+        tracker.register(input("two"));
+        let taken = tracker.take_for_handoff();
+        assert_eq!(taken.iter().map(text).collect::<Vec<_>>(), ["two"]);
+    }
+
+    #[test]
+    fn a_closed_carried_list_refuses_later_prompts() {
+        let carried = CarriedPrompts::for_test(&["a"]);
+        assert!(carried.close_and_clear());
+        carried.extend(vec![input("late")]);
+        assert!(carried.take().is_empty());
+        assert!(!carried.close_and_clear());
     }
 
     #[test]

@@ -1093,6 +1093,11 @@ impl AcpClient {
         self.pre_assignment.take_for_handoff()
     }
 
+    /// Drops the prompts accepted before assignment, so a restart carries none.
+    pub(crate) fn discard_unassigned_prompts(&self) {
+        self.pre_assignment.discard_unassigned();
+    }
+
     /// A client whose session is not assigned yet, as a fresh start is.
     #[cfg(test)]
     pub(crate) fn unassigned_for_test(mut self) -> Self {

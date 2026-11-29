@@ -240,11 +240,11 @@ impl<S: BroadcastSink> Supervisor<S> {
     pub(super) fn drop_carried_prompts(&self, session_id: &str) -> bool {
         let from_restart = lock_recover(&self.restart_requests)
             .get(session_id)
-            .is_some_and(|(.., carried)| carried.clear());
+            .is_some_and(|(.., carried)| carried.close_and_clear());
         let from_lease = lock_recover(&self.lifecycle)
             .current_lease(session_id)
             .and_then(|lease| lease.carried_prompts())
-            .is_some_and(|carried| carried.clear());
+            .is_some_and(|carried| carried.close_and_clear());
         from_restart || from_lease
     }
 
@@ -265,7 +265,10 @@ impl<S: BroadcastSink> Supervisor<S> {
         debug!(target: "acp.supervisor", session = %session_id, "force stop requested");
         let _ = self.drop_carried_prompts(session_id);
         let delivered = match self.client_for_session(session_id).await {
-            Ok(client) => client.force_cancel().await.map_err(SupervisorError::Acp),
+            Ok(client) => {
+                client.discard_unassigned_prompts();
+                client.force_cancel().await.map_err(SupervisorError::Acp)
+            }
             Err(error) => Err(error),
         };
         if let Err(error) = delivered {
