@@ -25,8 +25,8 @@ these guidelines do not guarantee acceptance.
 
 ## Setup
 
-Install Rust, Git, and tmux. Node.js and npm are needed only for the web
-dashboard.
+Install Rust, Git, tmux, and [cargo-nextest](https://nexte.st) (`cargo install
+cargo-nextest --locked`). Node.js and npm are needed only for the web dashboard.
 
 ```sh
 git clone https://github.com/YOUR_USERNAME/agent-of-empires.git
@@ -35,7 +35,6 @@ git remote add upstream https://github.com/agent-of-empires/agent-of-empires.git
 cargo build
 cargo nextest run --workspace
 ```
-Tests run with [cargo-nextest](https://nexte.st), as in CI: `cargo install cargo-nextest --locked`.
 
 See [Development](docs/development.md) for local builds, logging, the web dev
 server, and the optional shared build cache.

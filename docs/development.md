@@ -1,6 +1,7 @@
 # Development
 
-Install Rust and tmux. Node.js and npm are needed only for the web dashboard.
+Install Rust, tmux, and cargo-nextest (`cargo install cargo-nextest --locked`).
+Node.js and npm are needed only for the web dashboard.
 
 ```sh
 cargo build                         # debug: TUI + daemon, no Node
