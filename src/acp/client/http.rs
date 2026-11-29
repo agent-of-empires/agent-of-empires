@@ -687,14 +687,14 @@ impl HttpClient {
             && crate::daemon::ApiErrorCode::from_headers(res.status(), res.headers(), false)
                 == Some(crate::daemon::ApiErrorCode::StaleTarget)
         {
-            let body: serde_json::Value = res.json().await.unwrap_or_default();
+            let body: serde_json::Value = crate::daemon::decode_json(res).await.unwrap_or_default();
             return Err(HttpError::StaleTarget {
                 turn_seq: body["turn_seq"].as_u64(),
                 highest_seq: body["highest_seq"].as_u64().unwrap_or(0),
             });
         }
         let res = check_status(res, session_id)?;
-        let body: serde_json::Value = res.json().await.unwrap_or_default();
+        let body: serde_json::Value = crate::daemon::decode_json(res).await.unwrap_or_default();
         Ok(body["disposition"]
             .as_str()
             .unwrap_or("requested")
