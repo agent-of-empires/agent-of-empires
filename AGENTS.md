@@ -137,6 +137,12 @@ template, and [MAINTAINERS.md](MAINTAINERS.md) for review and merge rules.
   areas.
 - When reviewing, follow the [rubric](CONTRIBUTING.md#review-rubric), and treat
   documentation a PR leaves materially stale as a finding worth raising.
+- When reviewing, check open issues and epics (and ADRs/`CONTEXT.md`) for the
+  architectural or design direction a change touches. Agent support is migrating
+  out of core into plugins (#5308, #5289): core keeps generic mechanisms and
+  agent-specific behavior belongs in plugins. A PR that contradicts an agreed
+  migration plan is a blocking finding even when it is locally correct; name the
+  issue or ADR it conflicts with.
 
 Codecov gates web changes at 75% patch coverage and prevents a project drop
 beyond its threshold. Do not add tautological tests merely to move coverage.
