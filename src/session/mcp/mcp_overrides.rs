@@ -225,8 +225,10 @@ fn check_text(label: &str, value: &str) -> std::result::Result<(), McpWriteError
 
 fn check_url(url: &str) -> std::result::Result<(), McpWriteError> {
     check_text("url", url)?;
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return invalid("url must start with http:// or https://");
+    let valid = reqwest::Url::parse(url)
+        .is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some());
+    if !valid {
+        return invalid("url must be an http:// or https:// URL with a host");
     }
     Ok(())
 }
@@ -539,6 +541,19 @@ mod tests {
                     .map(|(k, v)| (k.to_string(), v.to_string()))
                     .collect(),
             },
+        }
+    }
+
+    #[test]
+    fn check_url_needs_an_http_scheme_and_a_host() {
+        for (url, ok) in [
+            ("https://e/mcp", true),
+            ("http://localhost:8080", true),
+            ("https://", false),
+            ("ftp://e/mcp", false),
+            ("e/mcp", false),
+        ] {
+            assert_eq!(check_url(url).is_ok(), ok, "{url}");
         }
     }
 
