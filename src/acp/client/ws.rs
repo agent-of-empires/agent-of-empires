@@ -562,6 +562,52 @@ mod tests {
         }
     }
 
+    #[test]
+    fn parse_text_reads_background_task_records_and_rejects_legacy_strings() {
+        let frame = |tasks: serde_json::Value| {
+            serde_json::json!({
+                "kind": "reduced_state",
+                "session_id": "s-1",
+                "seq": 7,
+                "state": {
+                    "session_id": "s-1",
+                    "agent": "claude",
+                    "model": null,
+                    "mode": "Default",
+                    "current_plan": null,
+                    "todos": [],
+                    "in_flight_tool": null,
+                    "pending_approvals": [],
+                    "thinking": null,
+                    "rate_limit": null,
+                    "turn_active": true,
+                    "last_seq": 7,
+                    "updated_at": "2026-08-16T00:00:00Z",
+                    "background_tasks": tasks,
+                },
+            })
+            .to_string()
+        };
+
+        let record = serde_json::json!([
+            {"task_id": "t-1", "command": "sleep 9", "status": "failed", "exit_code": 2},
+        ]);
+        match parse_text(&frame(record)) {
+            Ok(Some(WsMessage::ReducedState { state, .. })) => {
+                let task = &state.background_tasks[0];
+                assert_eq!(task.command, "sleep 9");
+                assert_eq!(task.status, crate::acp::state::BackgroundTaskStatus::Failed);
+                assert_eq!(task.exit_code, Some(2));
+            }
+            other => panic!("expected reduced state, got {other:?}"),
+        }
+
+        // A pre-record daemon sends task ids; the runtime protocol version
+        // gate keeps such a daemon from reaching this parser.
+        let legacy = frame(serde_json::json!(["t-1"]));
+        assert!(matches!(parse_text(&legacy), Err(WsError::Parse)));
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn session_headers_add_nothing_when_a_bearer_token_resolves() {
