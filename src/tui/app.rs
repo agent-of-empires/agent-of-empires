@@ -16,6 +16,7 @@ use super::home::update_bar::{DrawnBar, UpdateBar};
 use super::home::{bindings, HomeView, TerminalMode};
 use super::image_pull::{
     self, Applied, ImageOffer, PullAnswer, PullReport, PullRequest, PullSource, PullWatch,
+    CANCEL_NO_ID,
 };
 use super::styles::Theme;
 use crate::containers::image_update::ImageUpdate;
@@ -82,8 +83,6 @@ type PullRunner = Box<
 type DismissRunner = Box<dyn FnMut(String) -> tokio::sync::oneshot::Receiver<bool> + Send>;
 
 const CANCEL_UNSENT: &str = "Nothing was cancelled: the Daemon didn't answer the download's start.";
-const CANCEL_UNCONFIRMED: &str =
-    "Can't cancel yet: the Daemon hasn't confirmed the download started.";
 const DISMISS_UNSAVED: &str = "Hidden for this session: the Daemon couldn't save it";
 
 use super::home::bindings::CONFIRM_CANCEL_PULL;
@@ -1848,6 +1847,11 @@ impl App {
         let flight = (request == PullRequest::Cancel)
             .then(|| self.pull.cancel_flight())
             .flatten();
+        // Image-only, it could stop another client's pull that replaced the one shown.
+        if request == PullRequest::Cancel && flight.is_none() {
+            self.set_pull_status(CANCEL_NO_ID);
+            return;
+        }
         self.pull_rx = Some((request, (self.pull_runner)(request, image, flight)));
     }
 
@@ -2412,8 +2416,8 @@ impl App {
             && self.pull.running();
         // Ctrl+E only asks; `y` within the prompt's time cancels.
         if cancels_pull {
-            if !self.pull.arm_cancel(std::time::Instant::now()) {
-                self.set_pull_status(CANCEL_UNCONFIRMED);
+            if let Err(refusal) = self.pull.arm_cancel(std::time::Instant::now()) {
+                self.set_pull_status(refusal);
             }
             return Ok(());
         }
@@ -5376,7 +5380,9 @@ mod tests {
     }
 
     /// A cancel while the Start is in flight waits for it, then goes out, of the image the pull
-    /// started with although the default has since changed. A Start the Daemon didn't answer
+    /// started with although the default has since changed, but only if that answer named the
+    /// pull: an older Daemon's image-only cancel could stop another client's replacement. A
+    /// Start the Daemon didn't answer
     /// polls again at once rather than dropping the watch, and sends no cancel, deferred or
     /// by a fresh Ctrl+E, until a poll shows the pull running.
     #[tokio::test]
@@ -5389,7 +5395,30 @@ mod tests {
         let sent = hold_pull_requests(&mut app);
         let ctrl_e = bindings::key_event(bindings::ActionId::CancelImagePull, false).unwrap();
         let confirm = KeyEvent::new(CONFIRM_CANCEL_PULL, KeyModifiers::NONE);
+        let running = |flight| PullAnswer {
+            flight,
+            ..PullReport::State(PullState::Running(Default::default())).into()
+        };
 
+        app.start_pull(IMAGE.into());
+        app.handle_key(ctrl_e, &mut terminal).await.unwrap();
+        app.handle_key(confirm, &mut terminal).await.unwrap();
+        answer_sent(&mut app, &sent, 0, running(None));
+        assert!(
+            sent_requests(&sent).is_empty(),
+            "a cancel without the pull's id went out"
+        );
+        assert!(app.pull.running(), "a pull without an id stopped showing");
+        assert_eq!(
+            app.update_status.as_ref().map(|s| s.text.as_str()),
+            Some(CANCEL_NO_ID)
+        );
+        app.handle_key(ctrl_e, &mut terminal).await.unwrap();
+        assert!(!app.pull.cancel_prompt(std::time::Instant::now()));
+
+        app.pull_rx = None;
+        app.pull = image_pull::PullWatch::default();
+        app.update_status = None;
         app.start_pull(IMAGE.into());
         crate::session::update_config(|c| {
             c.sandbox.default_image = Some("ghcr.io/example/new".into())
@@ -5404,12 +5433,7 @@ mod tests {
         );
         assert!(app.pull.running());
 
-        answer_sent(
-            &mut app,
-            &sent,
-            0,
-            PullReport::State(PullState::Running(Default::default())),
-        );
+        answer_sent(&mut app, &sent, 0, running(Some(3)));
         assert_eq!(sent_requests(&sent), [(PullRequest::Cancel, IMAGE.into())]);
         assert!(
             app.pull.running(),
@@ -5488,7 +5512,7 @@ mod tests {
                 assert!(!app.pull.cancel_prompt(std::time::Instant::now()));
                 assert_eq!(
                     app.update_status.as_ref().map(|s| s.text.as_str()),
-                    Some(CANCEL_UNCONFIRMED)
+                    Some(image_pull::CANCEL_UNCONFIRMED)
                 );
             }
             app.handle_key(confirm, &mut terminal).await.unwrap();
@@ -5496,11 +5520,7 @@ mod tests {
                 sent_requests(&sent).is_empty(),
                 "armed before the answer: {armed_before_answer}: a cancel named a pull nothing showed"
             );
-            answer_pull(
-                &mut app,
-                PullRequest::Poll,
-                PullReport::State(PullState::Running(Default::default())),
-            );
+            answer_pull(&mut app, PullRequest::Poll, running(Some(9)));
             app.handle_key(ctrl_e, &mut terminal).await.unwrap();
             app.handle_key(confirm, &mut terminal).await.unwrap();
             assert_eq!(
@@ -6133,10 +6153,11 @@ mod tests {
         let sent = record_pull_requests(&mut app);
         let confirm = KeyEvent::new(CONFIRM_CANCEL_PULL, KeyModifiers::NONE);
         app.pull.start();
+        app.pull.note_flight(Some(1));
         let armed = std::time::Instant::now()
             - crate::tui::image_pull::CANCEL_CONFIRM_TTL
             - std::time::Duration::from_secs(1);
-        assert!(app.pull.arm_cancel(armed));
+        assert_eq!(app.pull.arm_cancel(armed), Ok(()));
         app.drawn_bar = Some(DrawnBar::CancelPrompt);
         let hidden = app.home.hide_stopped_in_groups;
         app.handle_key(confirm, &mut terminal).await.unwrap();
@@ -6184,8 +6205,13 @@ mod tests {
         assert_eq!(app.drawn_bar, notice, "another key");
 
         app.handle_key(ctrl_e, &mut terminal).await.unwrap();
-        app.pull.arm_cancel(
-            std::time::Instant::now() - image_pull::CANCEL_CONFIRM_TTL - Duration::from_millis(1),
+        assert_eq!(
+            app.pull.arm_cancel(
+                std::time::Instant::now()
+                    - image_pull::CANCEL_CONFIRM_TTL
+                    - Duration::from_millis(1),
+            ),
+            Ok(())
         );
         draw(&mut app);
         assert_eq!(app.drawn_bar, notice, "the prompt's time");
@@ -6313,6 +6339,7 @@ mod tests {
             let (_, mut terminal) = key_app();
             let sent = record_pull_requests(&mut app);
             app.pull.start();
+            app.pull.note_flight(Some(1));
             if case == "prompt" {
                 app.handle_key(ctrl_e, &mut terminal).await.unwrap();
                 assert!(app.pull.cancel_prompt(std::time::Instant::now()), "{path}");
@@ -6381,6 +6408,7 @@ mod tests {
             let confirm = KeyEvent::new(CONFIRM_CANCEL_PULL, KeyModifiers::NONE);
             let prompt = |app: &App| app.pull.cancel_prompt(std::time::Instant::now());
             app.pull.start();
+            app.pull.note_flight(Some(1));
 
             app.handle_key(ctrl_e, &mut terminal).await.unwrap();
             assert!(prompt(&app), "strict={strict}: the first Ctrl+E didn't ask");
@@ -6495,6 +6523,7 @@ mod tests {
             let sent = record_pull_requests(&mut app);
             let prompt = |app: &App| app.pull.cancel_prompt(std::time::Instant::now());
             app.pull.start();
+            app.pull.note_flight(Some(1));
             let screen = draw(&mut app);
             assert!(
                 screen.contains("[F8] cancel") && !screen.contains("Ctrl+E"),
@@ -6541,6 +6570,7 @@ mod tests {
             let query = |app: &App| app.home.search_query.value().to_string();
 
             app.pull.start();
+            app.pull.note_flight(Some(1));
             app.handle_key(ctrl_e, &mut terminal).await.unwrap();
             app.handle_key(ctrl_e, &mut terminal).await.unwrap();
             assert!(

@@ -16,6 +16,9 @@ const CANCEL_GATED: &str =
     "Couldn't cancel the sandbox image download: image pulls are off on the Daemon.";
 pub(crate) const CANCEL_REPLACED: &str =
     "That download already ended and another one is running, so nothing was cancelled.";
+pub(crate) const CANCEL_UNCONFIRMED: &str =
+    "Can't cancel yet: the Daemon hasn't confirmed the download started.";
+pub(crate) const CANCEL_NO_ID: &str = "Can't cancel: this Daemon doesn't name its downloads, so a cancel could stop another client's. Update aoe where the Daemon runs.";
 pub(crate) const UNKNOWN_ENDED: &str = "The sandbox image download ended in a state this version of aoe doesn't recognize. Update aoe to see it.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -229,6 +232,8 @@ pub(crate) struct PullWatch {
     seen_running: bool,
     /// The Start got no reply, so whether it registered is unknown until a poll says.
     start_unanswered: bool,
+    /// The Start awaits its answer, which may name the pull for a cancel held behind it.
+    start_pending: bool,
     cancel_armed: Option<Instant>,
     /// Another client's pull found while an outcome waits to be acknowledged: it takes the line
     /// once the outcome is acknowledged, so the outcome isn't lost unread.
@@ -306,9 +311,13 @@ impl PullWatch {
         self.watched = true;
         self.seen_running = false;
         self.start_unanswered = false;
+        self.start_pending = true;
     }
 
     pub(crate) fn apply(&mut self, request: PullRequest, report: PullReport) -> Applied {
+        if request == PullRequest::Start {
+            self.start_pending = false;
+        }
         if request == PullRequest::Poll && self.showing_outcome() {
             if let Some(applied) = self.track_behind(&report) {
                 return applied;
@@ -416,21 +425,28 @@ impl PullWatch {
             .then(|| self.is_drawn(drawn))
     }
 
-    /// Whether a cancel may go out for this pull. After a Start with no reply, only a poll
-    /// showing it running proves it is this TUI's; a cancel, keyed by image, could otherwise
-    /// stop another client's pull.
-    fn cancellable(&self) -> bool {
-        self.running() && !self.start_unanswered
+    /// Why a cancel may not go out for this pull, if it may not. After a Start with no reply,
+    /// only a poll showing it running proves it is this TUI's. A cancel must name the pull's
+    /// id: one keyed by image alone could stop another client's pull that replaced it. Until
+    /// the Start answers, a cancel may wait for the id that answer brings.
+    fn cancel_refusal(&self) -> Option<&'static str> {
+        if !self.running() || self.start_unanswered {
+            Some(CANCEL_UNCONFIRMED)
+        } else if self.shown_flight.is_none() && !self.start_pending {
+            Some(CANCEL_NO_ID)
+        } else {
+            None
+        }
     }
 
     /// Ctrl+E on a cancellable pull opens the cancel prompt, or restarts its time; it never
-    /// cancels, so a held key's repeats can't confirm. Returns whether it opened.
-    pub(crate) fn arm_cancel(&mut self, now: Instant) -> bool {
-        if !self.cancellable() {
-            return false;
+    /// cancels, so a held key's repeats can't confirm. Otherwise, why it can't cancel.
+    pub(crate) fn arm_cancel(&mut self, now: Instant) -> Result<(), &'static str> {
+        if let Some(refusal) = self.cancel_refusal() {
+            return Err(refusal);
         }
         self.cancel_armed = Some(now);
-        true
+        Ok(())
     }
 
     /// Every key ends the cancel prompt; the key path takes it first, so a key a reader or an
@@ -442,7 +458,8 @@ impl PullWatch {
     /// Whether the confirming key, pressed `now` with the prompt `armed` before it, cancels.
     pub(crate) fn confirms_cancel(&self, armed: Option<Instant>, now: Instant) -> bool {
         armed.is_some_and(|at| {
-            self.cancellable() && now.saturating_duration_since(at) <= CANCEL_CONFIRM_TTL
+            self.cancel_refusal().is_none()
+                && now.saturating_duration_since(at) <= CANCEL_CONFIRM_TTL
         })
     }
 
@@ -1032,7 +1049,7 @@ mod tests {
     fn ctrl_e_asks_and_only_the_confirming_key_cancels() {
         let at = Instant::now();
         let mut watch = PullWatch::default();
-        assert!(!watch.arm_cancel(at), "nothing to cancel");
+        assert!(watch.arm_cancel(at).is_err(), "nothing to cancel");
         let armed = watch.take_cancel_arm();
         assert!(!watch.confirms_cancel(armed, at), "no prompt to confirm");
         watch.start();
@@ -1041,7 +1058,7 @@ mod tests {
             (at + CANCEL_CONFIRM_TTL + Duration::from_millis(1), false),
         ] {
             for repeat in 0..5 {
-                assert!(watch.arm_cancel(at), "Ctrl+E #{repeat} didn't ask");
+                assert_eq!(watch.arm_cancel(at), Ok(()), "Ctrl+E #{repeat} didn't ask");
             }
             assert_eq!(watch.cancel_prompt(confirm), expected, "{:?}", confirm - at);
             let armed = watch.take_cancel_arm();
@@ -1053,7 +1070,7 @@ mod tests {
             );
             assert!(!watch.cancel_prompt(at), "the prompt outlived its answer");
         }
-        assert!(watch.arm_cancel(at));
+        assert_eq!(watch.arm_cancel(at), Ok(()));
         assert!(
             !watch.note_flight(Some(3)),
             "our pull's first id changed the bar"
@@ -1078,15 +1095,38 @@ mod tests {
         assert!(watch.other_key(watch.drawn().as_ref()));
         assert_eq!(watch.line(), None);
 
+        // Once the Start answers, a cancel needs the pull's id: an older Daemon names none,
+        // and a cancel by image alone could stop another client's pull that replaced this one.
+        watch.start();
+        watch.apply(PullRequest::Start, running(1));
+        assert_eq!(watch.arm_cancel(at), Err(CANCEL_NO_ID));
+        assert!(
+            !watch.confirms_cancel(Some(at), at),
+            "a prompt without an id confirmed"
+        );
+        assert_eq!(
+            watch.line(),
+            Some(&PullLine::Running(match running(1) {
+                PullReport::State(PullState::Running(snapshot)) => snapshot,
+                _ => unreachable!(),
+            })),
+            "the pull without an id stopped showing"
+        );
+        assert!(!watch.note_flight(Some(4)));
+        assert_eq!(watch.arm_cancel(at), Ok(()));
+        let armed = watch.take_cancel_arm();
+        assert!(watch.confirms_cancel(armed, at));
+        watch.apply(PullRequest::Poll, PullReport::State(PullState::Cancelled));
+
         // A Start with no reply ends the prompt, so a poll then showing a pull running, under
         // an id this TUI never saw and maybe another client's, doesn't bring it back.
         watch.start();
-        assert!(watch.arm_cancel(at));
+        assert_eq!(watch.arm_cancel(at), Ok(()));
         watch.apply(PullRequest::Start, PullReport::Unavailable);
         watch.apply(PullRequest::Poll, running(1));
         assert!(!watch.note_flight(Some(7)));
         assert_eq!(watch.cancel_flight(), Some(7));
-        assert!(watch.cancellable());
+        assert_eq!(watch.cancel_refusal(), None);
         assert!(!watch.cancel_prompt(at), "the prompt came back on a poll");
     }
 
