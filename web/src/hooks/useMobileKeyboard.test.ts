@@ -129,10 +129,16 @@ describe("useMobileKeyboard", () => {
     resizeTo(920);
     resizeTo(500);
     expect(result.current.keyboardOpen).toBe(true);
-    // The dismissal blurs, and the viewport settles with no further event.
+    // The dismissal blurs before the viewport settles, with no further event.
     act(() => {
-      vp.setHeight(800);
+      const start = frameTime;
       input.blur();
+      drainRaf((t) => vp.setHeight(Math.min(800, 500 + (t - start) * 2)));
+    });
+    expect(result.current).toMatchObject({ keyboardOpen: false, keyboardHeight: 0 });
+    // Refocusing (a hardware keyboard, say) at the whole viewport finds no occlusion against the repaired baseline.
+    act(() => {
+      input.focus();
       drainRaf();
     });
     expect(result.current).toMatchObject({ keyboardOpen: false, keyboardHeight: 0 });

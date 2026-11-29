@@ -709,11 +709,14 @@ export function MobileLiveTerminal({
     syncView,
   ]);
 
-  // After the key event: iOS can ignore a blur made while it still handles the Enter that caused it.
+  // The Enter arrives through this view's input or App's keyboard proxy. The blur waits until after the key event,
+  // since iOS can ignore one made while it still handles the Enter, and skips focus that has moved on meanwhile.
   const dismissSoftKeyboard = useCallback(() => {
+    const owner = document.activeElement;
+    if (!(owner instanceof HTMLElement)) return;
+    if (owner !== inputRef.current && !owner.matches("[data-keyboard-proxy]")) return;
     setTimeout(() => {
-      const ta = inputRef.current;
-      if (ta && document.activeElement === ta) ta.blur();
+      if (document.activeElement === owner) owner.blur();
     }, 0);
   }, [inputRef]);
 
