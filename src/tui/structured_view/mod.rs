@@ -1107,11 +1107,13 @@ pub(super) fn handle_hover(state: &mut StructuredViewState, col: u16, row: u16) 
     changed
 }
 
-/// The earliest instant the view changes without an event: the toast clearing
-/// or a notice timing out. Shared with the embedded variant.
+/// The earliest instant the view changes without an event: the toast clearing,
+/// a notice timing out, or the wakeup badge changing. Shared with the embedded
+/// variant.
 fn next_wake(state: &StructuredViewState, toast_deadline: Option<Instant>) -> Option<Instant> {
     let notice = state.next_notice_deadline().map(Instant::from_std);
-    [toast_deadline, notice].into_iter().flatten().min()
+    let wakeup = state.next_wakeup_deadline().map(Instant::from_std);
+    [toast_deadline, notice, wakeup].into_iter().flatten().min()
 }
 
 /// Clear an elapsed toast, then let the next buffered plugin notification take
