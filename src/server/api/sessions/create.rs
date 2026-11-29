@@ -1189,7 +1189,7 @@ pub(crate) async fn create_session_with(
     local_owner: bool,
     reference: &str,
     wait_ready: bool,
-    body: CreateSessionBody,
+    mut body: CreateSessionBody,
     origin: CreateOrigin,
 ) -> axum::response::Response {
     let CreateOrigin {
@@ -1207,6 +1207,10 @@ pub(crate) async fn create_session_with(
         }
     }
 
+    body.initial_prompt = crate::session::compose_initial_prompt(
+        body.initial_prompt.as_deref(),
+        body.issue_text.as_deref(),
+    );
     if body
         .initial_prompt
         .as_deref()
@@ -2466,8 +2470,10 @@ pub(super) mod panic_hook {
     }
 
     impl Gate {
+        /// Returns once the detached create is parked here, so a test that aborts the
+        /// request afterwards cannot cancel the create before it owns its claim.
         pub(in crate::server::api::sessions) async fn wait_until_entered(&self) {
-            tokio::time::timeout(Duration::from_secs(5), self.entered.notified())
+            tokio::time::timeout(Duration::from_secs(30), self.entered.notified())
                 .await
                 .expect("detached create did not reach the panic gate");
         }

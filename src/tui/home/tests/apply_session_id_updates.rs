@@ -82,6 +82,7 @@ fn settings_repo_scope_saves_where_a_workspace_runtime_reads() {
                 branch_preexisting: false,
                 base_branch: None,
                 base_branch_override: None,
+                diff_base_generation: 0,
             }],
         });
     });

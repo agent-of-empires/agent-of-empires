@@ -2731,6 +2731,15 @@ fn runner_group_executing_with_deadline(
     Ok(false)
 }
 
+pub(super) fn launched_process_matches(
+    pid: u32,
+    entry: &str,
+    _birth: Option<&super::ProcessBirthIdentity>,
+) -> bool {
+    std::fs::read(format!("/proc/{pid}/environ"))
+        .is_ok_and(|environment| super::environment_has_entry(&environment, entry))
+}
+
 pub(super) fn process_start_id(pid: u32) -> anyhow::Result<Option<String>> {
     let stat = match fs::read(format!("/proc/{pid}/stat")) {
         Ok(stat) => stat,

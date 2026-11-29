@@ -459,7 +459,7 @@ impl EmbeddedView {
     pub(crate) fn for_test(session_id: &str, endpoint: Option<DaemonEndpoint>) -> Self {
         let endpoint = endpoint.unwrap_or_else(|| {
             crate::daemon::DaemonEndpoint::new(
-                "http://127.0.0.1:8080".into(),
+                "http://127.0.0.1:1".into(),
                 None,
                 crate::daemon::Source::Env,
             )
@@ -535,7 +535,7 @@ impl EmbeddedView {
         let restored = self.state.restored_prompt.take();
         self.state.submit_rejected = false;
         match restored {
-            Some(text) if text == self.state.composer.lines().join("\n").trim() => {
+            Some(text) if text == self.state.composer.lines().join("\n") => {
                 self.state.take_composer_text()
             }
             _ => String::new(),

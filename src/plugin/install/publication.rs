@@ -499,7 +499,10 @@ pub(super) fn recover(app_path: &Path) -> Result<()> {
                 remove_owned_tree_checked(&plugins, final_name, record.new_tree)?;
             }
             if backup.is_some() {
-                record.restore(&plugins)?;
+                let root = plugins.path();
+                super::rename_writable(&root.join(&backup_name), &root.join(final_name), || {
+                    record.restore(&plugins)
+                })?;
             }
         }
         Phase::Committed { .. } => {

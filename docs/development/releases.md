@@ -12,6 +12,8 @@ Until #5504 moves it to a GitHub App, `RELEASE_TOKEN` is a personal access token
 
 Configuration lives in `release-plz.toml`: only `agent-of-empires` is tagged, versions come from `v*` tags, and nothing is published to crates.io. The workspace crates share its version, so a change confined to a workspace member still bumps the release and appears in its changelog. The changelog groups commits by conventional-commit type; `pr-title-check.yml` keeps PR titles, which become squash-commit subjects, within those types.
 
+A new workspace crate starts at the root's version and gets a `[[package]]` entry in the `aoe` version group, plus `changelog_include` on `agent-of-empires`. Until a `v*` tag contains it, also give it a `git_tag_name` that matches no tag, such as `"<crate>-v{{ version }}"`: every package otherwise looks itself up in the latest `v*` tag, and release-plz fails when it is absent there. Delete that override once the next release is tagged, or the crate's already released commits return to every changelog.
+
 release-plz force-pushes the release PR on every update, so edits made on its branch are lost. To ship a different version, merge a normal PR that sets the same version in all workspace `Cargo.toml` files and in `Cargo.lock`. The version group takes the highest proposed version, so a root-only override loses to child commits. release-plz keeps a version that is already ahead of the last tag.
 
 ## Rebuilding an existing tag

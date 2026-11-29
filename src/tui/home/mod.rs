@@ -33,7 +33,7 @@ mod status;
 mod store_move;
 mod suggested;
 #[cfg(test)]
-mod tests;
+pub(in crate::tui) mod tests;
 pub(crate) mod update_bar;
 mod user_action;
 mod watchers;
@@ -65,8 +65,8 @@ use super::settings::SettingsView;
 
 use self::icons::{
     ICON_ARCHIVED_SECTION, ICON_COLLAPSED, ICON_DELETING, ICON_DORMANT, ICON_ERROR, ICON_EXPANDED,
-    ICON_FAVORITE, ICON_IDLE, ICON_PINNED, ICON_STOPPED, ICON_SUGGESTED, ICON_TERMINAL,
-    ICON_TRASH_SECTION, ICON_UNKNOWN, ICON_UNREAD, UNREAD_DWELL,
+    ICON_IDLE, ICON_PINNED, ICON_STOPPED, ICON_SUGGESTED, ICON_TERMINAL, ICON_TRASH_SECTION,
+    ICON_UNKNOWN, ICON_UNREAD, UNREAD_DWELL,
 };
 use self::preview::{PreviewCache, PreviewSelection, PreviewTextView, PreviewTimings};
 use self::rows::{project_group_key, project_view_path};
@@ -263,6 +263,7 @@ impl PendingStructuredInput {
         (self.completed, self.draft)
     }
 
+    #[cfg(test)]
     pub(super) fn from_parts(completed: Vec<String>, draft: String) -> Self {
         Self { completed, draft }
     }
@@ -341,6 +342,8 @@ pub struct HomeView {
     /// The Daemon's grouping and sort as of the last applied snapshot. Cleared on reconnect,
     /// so the new connection's first value is adopted.
     pub(in crate::tui) observed_sidebar_view: Option<crate::session::config::SidebarView>,
+    /// A web dashboard applies a plugin sort in place of the shared one.
+    pub(super) web_plugin_sort: bool,
     /// An order write that offers Undo once it commits.
     pending_order_change: Option<reorder::OrderChange>,
     /// What "Undo switch to Custom" writes back.
@@ -399,6 +402,7 @@ pub struct HomeView {
     pub(super) group_delete_options_dialog: Option<GroupDeleteOptionsDialog>,
     pub(super) rename_dialog: Option<RenameDialog>,
     pub(super) worktree_name_dialog: Option<WorktreeNameDialog>,
+    pub(super) new_group_dialog: Option<crate::tui::dialogs::NewGroupDialog>,
     pub(super) restart_dialog: Option<RestartDialog>,
     pub(super) context_menu: Option<ContextMenuDialog>,
     pub(super) group_rename_context: Option<GroupRenameContext>,
