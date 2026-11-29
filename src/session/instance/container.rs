@@ -796,7 +796,7 @@ impl Instance {
         container_config::place_shadowed_credential_mountpoints(&config);
         checkpoint()?;
         // Held across create so the inode cannot be freed and reused meanwhile.
-        let root_before = self.open_workspace_root(&config);
+        let root_before = Self::open_workspace_root(&config);
         config.workspace_root_identity = root_before.as_ref().map(|(_, identity)| *identity);
         let (container_id, created) = container.create(&config)?;
         self.identity_publisher_launched = self.identity_publisher_launched_from(
@@ -824,11 +824,11 @@ impl Instance {
         Ok((container, created))
     }
 
-    /// The project root as the container config mounts it, with its identity: the
-    /// mount source walked to the workdir, so the mount and the identity share one
-    /// resolution. `None` unless that is the directory ACP will pin.
+    /// The workdir as the container config mounts it, with its identity: the mount
+    /// source walked to the workdir, so the mount and the identity share one
+    /// resolution. A root ACP does not pin then fails its check; `None` only when
+    /// no mount covers the workdir or it cannot be read.
     fn open_workspace_root(
-        &self,
         config: &crate::containers::ContainerConfig,
     ) -> Option<(
         crate::session::AnchoredDir,
@@ -844,9 +844,6 @@ impl Instance {
             })
             .max_by_key(|(volume, _)| volume.container_path.len())?;
         let source = Path::new(&volume.host_path);
-        if source.join(relative) != Path::new(&self.project_path).canonicalize().ok()? {
-            return None;
-        }
         let mount = crate::session::AnchoredDir::open_traversal(source).ok()?;
         let dir = if relative.as_os_str().is_empty() {
             mount
@@ -4291,19 +4288,12 @@ mod tests {
             ..Default::default()
         };
 
-        let inst = Instance::new("t", project.to_str().unwrap());
-        let (_dir, identity) = inst.open_workspace_root(&config).unwrap();
+        let (_dir, identity) = Instance::open_workspace_root(&config).unwrap();
         let expected = crate::session::AnchoredDir::open_traversal(&project)
             .unwrap()
             .directory_identity()
             .unwrap();
         assert_eq!(identity, expected);
-
-        // A project path that is not the mount's workdir is not recorded.
-        let other = temp.path().canonicalize().unwrap().join("other");
-        std::fs::create_dir(&other).unwrap();
-        let inst = Instance::new("t", other.to_str().unwrap());
-        assert!(inst.open_workspace_root(&config).is_none());
     }
 
     #[test]
