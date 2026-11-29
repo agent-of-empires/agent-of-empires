@@ -525,7 +525,7 @@ impl Session {
                 if !turn.flags.cancelling {
                     turn.start_cancel_grace(self.request_cancel().await);
                 }
-                if let Err(e) = self.send_cancel().await {
+                if let Err(e) = self.send_cancel_for(expect).await {
                     self.shared.turns.release_cancel(claimed);
                     return Err(e);
                 }
