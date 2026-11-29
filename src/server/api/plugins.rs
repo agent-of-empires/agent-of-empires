@@ -2843,7 +2843,8 @@ id = "voice"
                 let frame = tokio::time::timeout(std::time::Duration::from_secs(10), stdin.recv())
                     .await
                     .expect("the worker is asked to render")
-                    .expect("the host keeps the channel open");
+                    .expect("the host keeps the channel open")
+                    .line();
                 let request: serde_json::Value = serde_json::from_str(&frame).unwrap();
                 assert_eq!(request["method"], "ui.pane.render");
                 assert_eq!(

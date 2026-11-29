@@ -68,6 +68,7 @@ pub enum ApiErrorCode {
     ProviderSuperseded,
     ProviderMethodNotFound,
     ProviderRejected,
+    ProviderQueueFull,
     TerminalSwitchRefused(TerminalSwitchReason),
 }
 
@@ -129,6 +130,7 @@ impl ApiErrorCode {
             Self::ProviderSuperseded => "provider_superseded",
             Self::ProviderMethodNotFound => "provider_method_not_found",
             Self::ProviderRejected => "provider_rejected",
+            Self::ProviderQueueFull => "provider_queue_full",
             Self::TerminalSwitchRefused(reason) => reason.as_str(),
         }
     }
@@ -172,7 +174,7 @@ impl ApiErrorCode {
             | Self::ProviderWorkerGone
             | Self::ProviderMethodNotFound
             | Self::ProviderRejected => StatusCode::BAD_GATEWAY,
-            Self::ProviderNoWorker => StatusCode::SERVICE_UNAVAILABLE,
+            Self::ProviderNoWorker | Self::ProviderQueueFull => StatusCode::SERVICE_UNAVAILABLE,
             Self::ProviderTimeout => StatusCode::GATEWAY_TIMEOUT,
             Self::ProviderSuperseded => StatusCode::CONFLICT,
             Self::TlsRequired => StatusCode::UPGRADE_REQUIRED,
@@ -277,6 +279,7 @@ impl ApiErrorCode {
             b"provider_superseded" => Self::ProviderSuperseded,
             b"provider_method_not_found" => Self::ProviderMethodNotFound,
             b"provider_rejected" => Self::ProviderRejected,
+            b"provider_queue_full" => Self::ProviderQueueFull,
             other => Self::TerminalSwitchRefused(
                 TerminalSwitchReason::ALL
                     .into_iter()
