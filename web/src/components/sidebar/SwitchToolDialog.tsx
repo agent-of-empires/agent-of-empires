@@ -5,6 +5,9 @@ import { reportError, reportInfo } from "../../lib/toastBus";
 import { CancelButton, ConfirmButton, Dialog } from "../Dialog";
 import { useConfirmKeys, useDialogFocus } from "../dialogHooks";
 
+// The Daemon persists the tool swap before launch hooks, so a failed restart may still have switched.
+const MAY_HAVE_APPLIED = "The switch may already have applied.";
+
 /** Restarts a terminal session on another installed tool; it stays open on a refusal. */
 export function SwitchToolDialog({
   sessionId,
@@ -58,10 +61,11 @@ export function SwitchToolDialog({
     setError(null);
     const result = await restartSession(sessionId, { tool: picked });
     sendingRef.current = false;
-    const message = result.message ?? "please try again.";
+    const message = (result.message ?? "please try again").replace(/[.\s]+$/, "");
     if (result.ok) reportInfo(`Restarting ${sessionTitle} on ${picked}…`);
     // Closed before the Daemon answered: a toast keeps a refusal visible.
-    else if (!mountedRef.current) reportError(`Couldn't switch ${sessionTitle} to ${picked}: ${message}`);
+    else if (!mountedRef.current)
+      reportError(`Couldn't switch ${sessionTitle} to ${picked}: ${message}. ${MAY_HAVE_APPLIED}`);
     if (!mountedRef.current) return;
     setBusy(false);
     if (result.ok) onClose();
@@ -140,7 +144,7 @@ export function SwitchToolDialog({
       )}
       {error && (
         <p role="alert" className="mt-3 text-[13px] text-text-primary">
-          Couldn&apos;t switch the agent: {error}
+          Couldn&apos;t switch the agent: {error}. {MAY_HAVE_APPLIED}
         </p>
       )}
     </Dialog>

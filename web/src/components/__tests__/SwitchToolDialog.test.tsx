@@ -85,7 +85,9 @@ describe("SwitchToolDialog", () => {
 
     fireEvent.click(await screen.findByTestId("switch-tool-option-codex"));
     fireEvent.click(screen.getByTestId("switch-tool-confirm"));
-    expect((await screen.findByRole("alert")).textContent).toContain("codex is not installed");
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "Couldn't switch the agent: codex is not installed. The switch may already have applied.",
+    );
     expect(restartCalls(spy)).toHaveLength(1);
     expect(onClose).not.toHaveBeenCalled();
     // The tool may already have changed, so the original is no longer locked or marked current.
@@ -175,7 +177,11 @@ describe("SwitchToolDialog", () => {
     expect(onClose).toHaveBeenCalledOnce();
     unmount();
     settle(jsonResponse({ error: "start_failed", message: "codex is not installed" }, 500));
-    await vi.waitFor(() => expect(error).toHaveBeenCalledWith(expect.stringContaining("codex is not installed")));
+    await vi.waitFor(() =>
+      expect(error).toHaveBeenCalledWith(
+        expect.stringContaining("codex is not installed. The switch may already have applied."),
+      ),
+    );
     expect(consoleError).not.toHaveBeenCalled();
     consoleError.mockRestore();
   });
