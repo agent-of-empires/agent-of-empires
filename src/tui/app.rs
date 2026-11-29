@@ -729,7 +729,6 @@ impl App {
                 .structured_preview
                 .as_ref()
                 .and_then(|v| v.next_deadline());
-            let mut woke_via_embedded_deadline = false;
 
             tokio::select! {
                 event = self.event_stream.as_mut().expect("event_stream missing").next() => {
@@ -1221,9 +1220,7 @@ impl App {
                         Some(at) => tokio::time::sleep_until(at.into()).await,
                         None => std::future::pending::<()>().await,
                     }
-                } => {
-                    woke_via_embedded_deadline = true;
-                }
+                } => {}
                 _ = preview_wake.notified() => {
                     woke_via_preview = true;
                 }
@@ -1504,7 +1501,7 @@ impl App {
                 // Another arm can win while the deadline has also elapsed; paint it once.
                 let deadline_elapsed =
                     embedded_deadline.is_some_and(|d| d <= std::time::Instant::now());
-                needs_full_refresh |= view.tick() || woke_via_embedded_deadline || deadline_elapsed;
+                needs_full_refresh |= view.tick() || deadline_elapsed;
             }
 
             // Live-send refreshes on every tick; preview wakes carry changed content.
