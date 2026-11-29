@@ -732,7 +732,7 @@ Snooze a session for a duration (temporary archive, auto wakes)
 
 ###### **Options:**
 
-* `--minutes <MINUTES>` — Snooze duration in minutes; if omitted, uses `session.snooze_duration_minutes` from the active config (default 30)
+* `--minutes <MINUTES>` — Snooze duration in minutes; if omitted, the Daemon uses `session.snooze_duration_minutes` from the session's profile config (default 30)
 
 
 
@@ -2283,6 +2283,11 @@ Update aoe to the latest release
 * `-y`, `--yes` — Skip confirmation prompt
 * `--check` — Print update status and exit (no install)
 * `--dry-run` — Detect install method and print what would happen, no download
+* `--channel <CHANNEL>` — Switch to the newest release of a channel (tarball installs only)
+
+  Possible values: `stable`, `nightly`
+
+* `--version <TAG>` — Install one exact release, e.g. v1.25.0 or nightly-20261125 (tarball installs only)
 
 
 

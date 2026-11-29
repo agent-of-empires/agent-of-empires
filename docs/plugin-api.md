@@ -8,7 +8,7 @@ A manifest carries two independent version axes.
 
 | Key | Meaning |
 |---|---|
-| `api_version` | The manifest *schema* version. The current schema is `31`. The host rejects a manifest whose `api_version` is newer than it supports. |
+| `api_version` | The manifest *schema* version. The current schema is `32`. The host rejects a manifest whose `api_version` is newer than it supports. |
 | `aoe_version` | A semver requirement on the *host app* version, e.g. `">=1.11.0, <2.0.0"`. The host refuses to install, and skips loading, a plugin whose requirement excludes the running version. Optional; requires `api_version >= 4`. |
 
 Each key below notes the `api_version` it needs. Target the newest schema your plugin uses, and set `aoe_version` to the host range you have tested.
@@ -19,7 +19,7 @@ Each key below notes the `api_version` it needs. Target the newest schema your p
 id = "dev.example.my-plugin"
 name = "My Plugin"
 version = "0.1.0"
-api_version = 31
+api_version = 32
 aoe_version = ">=1.11.0, <2.0.0"
 description = "What the plugin does."
 capabilities = ["runtime.worker"]
@@ -30,7 +30,7 @@ capabilities = ["runtime.worker"]
 | `id` | string | yes | Plugin id (see [Plugin id](#plugin-id)). Namespaces config, events, and action names. |
 | `name` | string | yes | Human-readable display name. |
 | `version` | string | yes | Semantic version of the plugin. |
-| `api_version` | integer | yes | Manifest schema version, `1` to `31`. |
+| `api_version` | integer | yes | Manifest schema version, `1` to `32`. |
 | `description` | string | no | Shown in plugin listings. Defaults to empty. |
 | `aoe_version` | string | no | Host-app semver requirement. Requires `api_version >= 4`. |
 | `capabilities` | array of string | no | Runtime grants the worker needs (see [Capabilities](#capabilities)). A manifest with `[runtime]` must declare `runtime.worker`. Static contributions need none; provider-native agent status and replies require `session.integration`. |
@@ -237,6 +237,7 @@ Capabilities gate plugin resource access and host interactions. They are prompte
 | `session.integration` | Provider-native status and user-requested replies for an agent (`api_version >= 19`). Launch-only agent metadata does not require this capability. |
 | `mcp.rewrite` | Serving the `mcp.rewrite` hook. The worker receives each session's resolved MCP server definitions **including secret env and header values**, and returns the set AoE forwards to the agent (`api_version >= 24`). A distinct, high-severity grant, never implied by another. See [Hooks](#hooks). |
 | `mcp.serve` | Serving MCP servers from the plugin's worker (`api_version >= 26`, requires a `[runtime]` worker). Gives the plugin an authenticated per-session MCP endpoint, so it can answer tool calls an agent makes in that session; the worker never sees the credentials. A distinct, high-severity grant, never implied by another. |
+| `session.transcript.read` | Reading agent text from **any** structured session via `sessions.last_turn.get`. Transcript content is sensitive, so this is a separate grant, never implied by `session.read` or `session.message` (`api_version >= 32`). |
 
 A capability this host version does not recognize is rejected, not granted.
 
@@ -443,6 +444,7 @@ With `api_version >= 9` a worker can discover ACP capabilities and create host-o
 | `sessions.create` | `session.create` (+ `session.prompt` for an initial turn, + `session.unattended` for an unattended mode) | Create a structured session, optionally with an initial turn and a plugin-scoped idempotency key. |
 | `sessions.turn.send` | `session.prompt` | Deliver a turn to a session **this plugin created**. |
 | `sessions.message.send` | `session.message` | Deliver a short text message to **any** session, like `aoe send`. See [Messaging any session](#messaging-any-session). `api_version >= 15`. |
+| `sessions.last_turn.get` | `session.transcript.read` | Read the text of a structured session's last completed agent turn. See [Reading the last turn](#reading-the-last-turn). `api_version >= 32`. |
 | `plugin.storage.get` / `set` / `cas` / `remove` | `runtime.worker` | Plugin-private durable key/value storage (see [Plugin storage](#plugin-storage)). |
 | `suggestions.set` / `error` / `sources` / `checks.set` | `runtime.worker` | Publish suggested sessions (see [Suggested sessions](#suggested-sessions)). `api_version >= 23`. |
 | `projects.list` | `session.read` | Registered projects of the host profile, `{ projects: [{ name, path }] }`. `api_version >= 23`. |
@@ -475,7 +477,7 @@ Status notifications follow canonical row adoption. Rejected or stale operations
 
 ## Messaging any session
 
-`sessions.message.send` takes `{ session_id, message }` and delivers `message` to the session. For a structured session the message is marked as sent by the plugin, never as typed by the user: the transcript row and a queued message carry the plugin id, and the web and TUI show it. A terminal session receives the message as plain terminal input, with no attribution. It is for pings such as a PR notification, not for driving a session: it cannot create sessions or read their output, and there is no idempotency key.
+`sessions.message.send` takes `{ session_id, message }` and delivers `message` to the session. For a structured session the message is marked as sent by the plugin, never as typed by the user: the transcript row and a queued message carry the plugin id, and the web and TUI show it. A terminal session receives the message as plain terminal input, with no attribution. It is for pings such as a PR notification, not for driving a session: it cannot create sessions, and there is no idempotency key. To read a session's output, see [Reading the last turn](#reading-the-last-turn).
 
 **Result.** `{ disposition, revived }`. `disposition` is `sent`, `steered` or `queued`. A structured session takes the same path as the web composer: a running agent that accepts steering takes the message mid-turn (`steered`), one that does not has it parked on the session's queue until the turn ends (`queued`), and an idle one starts a turn (`sent`). A busy agent is never refused. A terminal session always reports `sent`. `revived` is `true` when the host had to start something to take the message. For a structured session that is a stopped, dormant or snoozed worker, which is resumed and given the message immediately rather than queued, unless it is a sandbox waiting on its agent's sandbox login (`sandbox_login_required` below). For a terminal session it is a stopped or dead pane that was started or respawned. A snoozed terminal keeps its live pane, so it reports `revived: false`; the message still clears the snooze.
 
@@ -627,6 +629,35 @@ max_bytes = 1048576
 The host sends a JSON-RPC request with method `provider.<name>`, the params as sent, and a string id like `h-1`; answer with the same id. A worker that does not implement the method replies with JSON-RPC "method not found".
 
 Failures keep their cause and map to distinct statuses and `AoE-Error-Code` values: plugin not active or call not declared (404), params over `max_bytes` (413), reply over `max_bytes` (502), no running worker (503), worker exited, method not found or request rejected (502), timeout (504), worker launched from a different manifest (409).
+
+## Reading the last turn
+
+`sessions.last_turn.get` takes `{ session_id }` and returns the agent's last cleanly completed turn, so a plugin that sees `session.status.changed` to `Idle` can read what the agent said. It needs `session.transcript.read` (`api_version >= 32`). Any structured session can be read, with no ownership check and no profile limit, like `sessions.message.send`: the grant is the gate. Calls are audited by plugin and session, never by content.
+
+**Result.** `{ turn_id, text, truncated, at, mid_turn }`.
+
+| Field | Meaning |
+|---|---|
+| `turn_id` | Opaque string, stable for a turn and different for every later completed turn. Compare it to tell whether you have seen a turn. |
+| `text` | The agent's messages of that turn, separated by a blank line. Tool calls, tool output, thinking and the user's prompt are not included. Empty when the turn produced no text. |
+| `truncated` | `true` when `text` was cut to 32 KiB, or when retention removed part of the turn. The end of the turn is kept, since that is where a question to the user sits. |
+| `at` | RFC 3339 time the turn ended. |
+| `mid_turn` | `true` when the session has open work after this turn: a running turn, a working subagent, or background work whose follow-up turn is pending. A newer turn is likely to follow, and a status of `Idle` may not be final. |
+
+Only a turn that ended cleanly counts. A turn that was cancelled, stopped or parked by a rate limit is skipped, so the result can be older than the latest activity; compare `turn_id` and `mid_turn` rather than assuming it is the newest turn. The text comes from the retained event log. A turn whose start was pruned returns the surviving end with `truncated: true`, and one whose closing event was pruned is not found.
+
+**Terminal sessions** have no turns to read and are refused with `not_structured`. The host does not guess from the pane.
+
+**Errors.** All carry a stable `data.kind`:
+
+| `data.kind` | Meaning |
+|---|---|
+| `session_not_found` | No such session. |
+| `not_structured` | A terminal session. |
+| `no_completed_turn` | The session has no cleanly completed turn yet, for example before its first reply finishes. Retry after the next `Idle`. |
+| `capability_missing` | The manifest lacks, or the user has not approved, `session.transcript.read`. |
+
+A failed read of the event log is an internal error with no `data.kind`, not `no_completed_turn`. Retry it.
 
 ## Plugin storage
 

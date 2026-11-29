@@ -627,6 +627,7 @@ impl HomeView {
                 id,
                 crate::daemon::SessionMutation::Snooze(crate::daemon::UpdateSnoozeBody {
                     minutes: None,
+                    use_default: false,
                 }),
             );
         }
@@ -642,6 +643,7 @@ impl HomeView {
             id.to_owned(),
             crate::daemon::SessionMutation::Snooze(crate::daemon::UpdateSnoozeBody {
                 minutes: Some(minutes),
+                use_default: false,
             }),
         )?;
         Ok(())
