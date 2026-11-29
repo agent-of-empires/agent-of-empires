@@ -1902,12 +1902,20 @@ fn project_mode_nests_groups_under_their_repository() {
             instance_in("api-feature", "/repos/api", "work/feature"),
             instance_in("api-loose", "/repos/api", ""),
             instance_in("api-same", "/repos/api", "api"),
+            instance_in("api-same-sub", "/repos/api", "api/sub"),
+            instance_in("api-sub", "/repos/api", "sub"),
             archived,
         ],
         false,
     );
     env.view.group_by = GroupByMode::Project;
     env.view.archived_section_collapsed = false;
+    env.view.rebuild_flat_items();
+
+    // A collapse saved on the repeated header must not hide its descendants.
+    env.view
+        .project_group_collapsed
+        .insert("api/api".to_string(), true);
     env.view.rebuild_flat_items();
 
     let rows: Vec<(String, usize)> = env
@@ -1931,6 +1939,10 @@ fn project_mode_nests_groups_under_their_repository() {
         ("api", 0),
         ("api-loose", 1),
         ("api-same", 1),
+        ("api/api/sub", 1),
+        ("api-same-sub", 2),
+        ("api/sub", 1),
+        ("api-sub", 2),
         ("api/work", 1),
         ("api/work/feature", 2),
         ("api-feature", 3),
@@ -1942,6 +1954,16 @@ fn project_mode_nests_groups_under_their_repository() {
         !rows.iter().any(|(l, _)| l == "api/api"),
         "no Group header repeats its repository: {rows:?}"
     );
+    let names: Vec<&str> = env
+        .view
+        .flat_items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Group { path, name, .. } if path.ends_with("sub") => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(names, ["api/sub", "sub"], "{rows:?}");
     assert!(
         at(&archived_project_sub_path("api")) < at("api-old"),
         "{rows:?}"

@@ -39,6 +39,45 @@ pub(super) fn split_project_view_path(path: &str) -> (&str, Option<&str>) {
     }
 }
 
+/// Whether `path` is the header a Group named after its repository would draw inside it. Its
+/// own rows sit under the repository header, so only a descendant Group recreates it.
+fn repeats_its_repository(path: &str) -> bool {
+    matches!(split_project_view_path(path), (label, Some(group)) if group == label)
+}
+
+/// Drops each header `repeats_its_repository` names and lifts its subtree one level, labelling
+/// the lifted Groups by their full path so `api/sub` stays apart from a `sub` Group. Paths are
+/// kept, so collapse and ordering still address the original Groups.
+fn hide_repeated_repository_headers(items: Vec<Item>) -> Vec<Item> {
+    let mut hidden: Option<(String, usize)> = None;
+    let mut out = Vec::with_capacity(items.len());
+    for mut item in items {
+        if hidden.as_ref().is_some_and(|(_, at)| item.depth() <= *at) {
+            hidden = None;
+        }
+        if let Item::Group { path, depth, .. } = &item {
+            if hidden.is_none() && repeats_its_repository(path) {
+                hidden = Some((split_project_view_path(path).0.to_string(), *depth));
+                continue;
+            }
+        }
+        if let Some((label, at)) = &hidden {
+            match &mut item {
+                Item::Group { name, depth, .. } => {
+                    if *depth == at + 1 {
+                        *name = format!("{label}/{name}");
+                    }
+                    *depth -= 1;
+                }
+                Item::Session { depth, .. } => *depth -= 1,
+                Item::Suggested { .. } => {}
+            }
+        }
+        out.push(item);
+    }
+    out
+}
+
 /// Header path to profile to the number of its sessions that need you.
 #[derive(Default)]
 pub(super) struct NeedsYouCounts(HashMap<String, HashMap<String, usize>>);
@@ -534,7 +573,11 @@ impl HomeView {
                 )
             });
         tree.append_groups(scratch);
-        for (path, _) in self.project_group_collapsed.iter().filter(|(_, &c)| c) {
+        for (path, _) in self
+            .project_group_collapsed
+            .iter()
+            .filter(|(p, &c)| c && !repeats_its_repository(p))
+        {
             tree.set_collapsed(path, true);
         }
         // Seeded and ranked before filtering, so a header keeps its place while its sessions
@@ -557,12 +600,12 @@ impl HomeView {
             paths
         });
         let grouped = self.shown_in_groups(grouped, hide_stopped);
-        let mut items = flatten_tree(
+        let mut items = hide_repeated_repository_headers(flatten_tree(
             &tree,
             &grouped,
             ranked.as_deref().unwrap_or(&grouped),
             self.sort_order,
-        );
+        ));
         if let Some(paths) = listed_paths {
             items.retain(|item| match item {
                 Item::Group { path, .. } => paths.contains(path),
