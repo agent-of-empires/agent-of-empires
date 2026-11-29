@@ -302,7 +302,14 @@ impl NativeRuntime {
             placed_workspaces: metadata.workspace_ordering.clone(),
             repository_order: metadata.repository_order.clone(),
             global_projects: metadata.global_projects.clone(),
-            sidebar_view: metadata.sidebar_view,
+            sidebar_view: crate::session::config::SidebarView {
+                web_plugin_sort: state
+                    .web_plugin_sort
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone(),
+                ..metadata.sidebar_view.clone()
+            },
         };
         if contents.health == RuntimeHealth::Healthy {
             self.owner_diagnostics.send_if_modified(|current| {
@@ -509,9 +516,11 @@ pub(super) async fn mutation_scope(
         .await
     {
         Ok(response) => response,
-        Err(RuntimeWorkError::ShuttingDown) => {
-            axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response()
-        }
+        Err(RuntimeWorkError::ShuttingDown) => (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "runtime_shutting_down",
+        )
+            .into_response(),
         Err(RuntimeWorkError::Interrupted) => {
             axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
@@ -1216,7 +1225,8 @@ mod tests {
                 crate::server::api::update_session_pin(
                     State(state),
                     axum::extract::Path(id),
-                    Ok(Json(crate::daemon::UpdatePinBody { pinned })),
+                    axum::http::HeaderMap::new(),
+                    Ok(Json(crate::daemon::UpdatePinBody::Unscoped { pinned })),
                 )
                 .await
                 .into_response()

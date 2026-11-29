@@ -13,9 +13,8 @@ use super::update_bar::UpdateBar;
 use super::ConfirmationToken;
 use super::{
     get_indent, live_send, DragKind, HomeView, TerminalMode, ViewMode, ICON_ARCHIVED_SECTION,
-    ICON_COLLAPSED, ICON_DELETING, ICON_DORMANT, ICON_ERROR, ICON_EXPANDED, ICON_FAVORITE,
-    ICON_IDLE, ICON_PINNED, ICON_STOPPED, ICON_SUGGESTED, ICON_TERMINAL, ICON_TRASH_SECTION,
-    ICON_UNKNOWN, ICON_UNREAD,
+    ICON_COLLAPSED, ICON_DELETING, ICON_DORMANT, ICON_ERROR, ICON_EXPANDED, ICON_IDLE, ICON_PINNED,
+    ICON_STOPPED, ICON_SUGGESTED, ICON_TERMINAL, ICON_TRASH_SECTION, ICON_UNKNOWN, ICON_UNREAD,
 };
 use crate::session::config::{GroupByMode, NarrowLayout, RowTagMode, SidebarPosition, SortOrder};
 use crate::session::{Item, Status};
@@ -36,21 +35,26 @@ fn session_offset(created_at: &Timestamp) -> usize {
 /// Build the list-pane title. `prefix` is the leading label ("aoe", "Terminals",
 /// "Tool: <name>"); `profile` is `Some(name)` only when a real filter is active, so the
 /// default all-profiles state drops the `[<profile>]` segment. Group and sort state hang
-/// off the prefix as `· groups` / `· name`, each dropped when it is the default.
+/// off the prefix as `· groups` / `· name`, each dropped when it is the default, unless a
+/// web plugin sort applies, which names the sort this view keeps.
 fn compose_list_title(
     prefix: &str,
     profile: Option<&str>,
     group_by: GroupByMode,
     sort_order: SortOrder,
+    web_plugin_sort: bool,
 ) -> String {
     let mut suffix = String::new();
     if group_by != GroupByMode::default() {
         suffix.push_str(" · ");
         suffix.push_str(&group_by.label().to_lowercase());
     }
-    if sort_order != SortOrder::default() {
+    if sort_order != SortOrder::default() || web_plugin_sort {
         suffix.push_str(" · ");
         suffix.push_str(&sort_order.label().to_lowercase());
+    }
+    if web_plugin_sort {
+        suffix.push_str(" (plugin sort on web)");
     }
     let profile_tag = match profile {
         Some(name) => format!(" [{}]", name),
@@ -1396,6 +1400,7 @@ impl HomeView {
             rename_dialog,
             worktree_name_dialog,
             sandbox_login_dialog,
+            new_group_dialog,
             restart_dialog,
             hooks_install_dialog,
             volume_ignores_glob_dialog,
@@ -1409,7 +1414,9 @@ impl HomeView {
         if let Some(view) = &self.connections_view {
             let web = self.connections_web_state(Some(view.web()));
             let daemon = self.daemon_attention();
+            let reason = self.version_skew_detail();
             if let Some(view) = &mut self.connections_view {
+                view.set_reason(reason);
                 view.refresh(daemon, web);
             }
         }
@@ -1569,20 +1576,18 @@ impl HomeView {
     fn render_list(&mut self, frame: &mut Frame, area: Rect, theme: &Theme, layout: ListLayout) {
         self.list_area = area;
         let profile = self.active_profile_display();
-        let mut title = match &self.view_mode {
-            ViewMode::Structured => {
-                compose_list_title("aoe", profile, self.group_by, self.sort_order)
-            }
-            ViewMode::Terminal => {
-                compose_list_title("Terminals", profile, self.group_by, self.sort_order)
-            }
-            ViewMode::Tool(name) => compose_list_title(
-                &format!("Tool: {}", name),
-                profile,
-                self.group_by,
-                self.sort_order,
-            ),
+        let prefix = match &self.view_mode {
+            ViewMode::Structured => "aoe".to_owned(),
+            ViewMode::Terminal => "Terminals".to_owned(),
+            ViewMode::Tool(name) => format!("Tool: {name}"),
         };
+        let mut title = compose_list_title(
+            &prefix,
+            profile,
+            self.group_by,
+            self.sort_order,
+            self.web_plugin_sort,
+        );
         if self.needs_you_only {
             title.insert_str(title.len() - 1, " · needs you");
         }
@@ -1721,7 +1726,7 @@ impl HomeView {
         self.shelf_inner_area = shelf_region;
 
         let hover_idx = self.hovered_index();
-        let favorite_gutter = self.favorite_gutter();
+        let pin_gutter = self.pin_gutter();
         let needs_you = self.needs_you_counts();
 
         // --- Workspace list (every row before the shelf) ---
@@ -1765,7 +1770,7 @@ impl HomeView {
                 is_match,
                 theme,
                 inner.width,
-                favorite_gutter,
+                pin_gutter,
                 &needs_you,
             );
             // Selection wins over hover, so the already-selected row under the
@@ -1847,7 +1852,7 @@ impl HomeView {
                     is_match,
                     theme,
                     inner.width,
-                    favorite_gutter,
+                    pin_gutter,
                     &needs_you,
                 );
                 if is_selected || is_hovered {
@@ -1945,6 +1950,7 @@ impl HomeView {
             || self.rename_dialog.is_some()
             || self.worktree_name_dialog.is_some()
             || self.sandbox_login_dialog.is_some()
+            || self.new_group_dialog.is_some()
             || self.repo_trust_dialog.is_some()
             || self.create_hook_failed.is_some()
             || self.hooks_install_dialog.is_some()
@@ -1969,15 +1975,10 @@ impl HomeView {
             || serve_open
     }
 
-    /// Reserve the favorite gutter on every row while any session is a pinned favorite,
-    /// so titles stay aligned and collapsing a group does not shift the list. Favorites
-    /// pin only with favorites-first on (the `Context::FavoritesUsable` predicate).
-    pub(super) fn favorite_gutter(&self) -> bool {
-        crate::session::favorites_first()
-            && self
-                .instances
-                .values()
-                .any(crate::session::is_live_favorite)
+    /// Reserve the pin gutter on every row while any session is pinned, so titles stay
+    /// aligned and collapsing a group does not shift the list.
+    pub(super) fn pin_gutter(&self) -> bool {
+        self.instances.values().any(crate::session::is_live_pin)
     }
 
     #[cfg(test)]
@@ -1988,7 +1989,7 @@ impl HomeView {
         is_match: bool,
         theme: &Theme,
         list_width: u16,
-        favorite_gutter: bool,
+        pin_gutter: bool,
     ) -> Line<'static> {
         let needs_you = self.needs_you_counts();
         self.render_list_line(
@@ -1997,7 +1998,7 @@ impl HomeView {
             is_match,
             theme,
             list_width,
-            favorite_gutter,
+            pin_gutter,
             &needs_you,
         )
     }
@@ -2011,7 +2012,7 @@ impl HomeView {
         is_match: bool,
         theme: &Theme,
         list_width: u16,
-        favorite_gutter: bool,
+        pin_gutter: bool,
         attention: &super::rows::NeedsYouCounts,
     ) -> Line<'static> {
         let indent = get_indent(item.depth());
@@ -2227,17 +2228,17 @@ impl HomeView {
         };
 
         let mut line_spans = Vec::with_capacity(6);
-        if favorite_gutter {
-            let favorited = matches!(item, Item::Session { id, .. }
-                if self.get_instance(id).is_some_and(crate::session::is_live_favorite));
-            line_spans.push(if favorited {
-                let star_style = Style::default().fg(theme.favorite);
+        if pin_gutter {
+            let pinned = matches!(item, Item::Session { id, .. }
+                if self.get_instance(id).is_some_and(crate::session::is_live_pin));
+            line_spans.push(if pinned {
+                let pin_style = Style::default().fg(theme.accent);
                 Span::styled(
-                    format!("{ICON_FAVORITE} "),
+                    format!("{ICON_PINNED} "),
                     if is_selected {
-                        selected_row_style(star_style, theme)
+                        selected_row_style(pin_style, theme)
                     } else {
-                        star_style
+                        pin_style
                     },
                 )
             } else {
@@ -4801,12 +4802,8 @@ impl HomeView {
             if self.selected_session.is_some() {
                 let (click, key) = bound(ActionId::ToggleSnooze);
                 groups.push((1, click, mk(&key, "Snooze")));
-            }
-            // Fav follows the key's own gate (`Context::FavoritesUsable`), so the footer
-            // advertises it wherever `f` actually does something.
-            if self.selected_session.is_some() && crate::session::favorites_first() {
-                let (click, key) = bound(ActionId::ToggleFavorite);
-                groups.push((2, click, mk(&key, "Fav")));
+                let (click, key) = bound(ActionId::TogglePin);
+                groups.push((2, click, mk(&key, "Pin")));
             }
 
             // Committed-search cue: search-next cycles matches and `Esc` clears (#3038). The
@@ -5422,29 +5419,48 @@ mod tests {
         // Repository and Custom are the defaults and add no suffix; the profile tag shows only
         // while a profile filter is active.
         let cases = [
-            ("aoe", None, Project, Custom, " aoe "),
+            ("aoe", None, Project, Custom, false, " aoe "),
             (
                 "aoe",
                 Some("my-profile"),
                 Project,
                 Custom,
+                false,
                 " aoe [my-profile] ",
             ),
-            ("aoe", None, Group, Custom, " aoe · groups "),
-            ("aoe", None, Project, Name, " aoe · name "),
-            ("aoe", None, Project, Newest, " aoe · newest first "),
-            ("aoe", None, Group, Name, " aoe · groups · name "),
+            ("aoe", None, Group, Custom, false, " aoe · groups "),
+            ("aoe", None, Project, Name, false, " aoe · name "),
+            ("aoe", None, Project, Newest, false, " aoe · newest first "),
+            ("aoe", None, Group, Name, false, " aoe · groups · name "),
             (
                 "Terminals",
                 Some("work"),
                 Group,
                 Name,
+                false,
                 " Terminals [work] · groups · name ",
             ),
+            // A web plugin sort names the sort this view keeps, the default included.
+            (
+                "aoe",
+                None,
+                Project,
+                Custom,
+                true,
+                " aoe · custom (plugin sort on web) ",
+            ),
+            (
+                "aoe",
+                None,
+                Group,
+                Name,
+                true,
+                " aoe · groups · name (plugin sort on web) ",
+            ),
         ];
-        for (prefix, profile, group_by, sort, expected) in cases {
+        for (prefix, profile, group_by, sort, plugin, expected) in cases {
             assert_eq!(
-                compose_list_title(prefix, profile, group_by, sort),
+                compose_list_title(prefix, profile, group_by, sort, plugin),
                 expected,
                 "{prefix} {profile:?} {group_by:?} {sort:?}"
             );

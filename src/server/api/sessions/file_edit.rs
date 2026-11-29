@@ -1,7 +1,9 @@
 //! Existing project text files: versioned reads and confined atomic saves.
 
+use std::collections::HashMap;
 use std::path::{Path as FsPath, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use axum::extract::{rejection::JsonRejection, Path, State};
 use axum::http::StatusCode;
@@ -11,6 +13,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use super::diff::{SessionFileResponse, SessionFileScope, MAX_CONTENTS_BYTES};
+use crate::containers::container_interface::InspectedContainer;
 use crate::server::api::file_provenance::{self, Confined};
 use crate::server::api::{api_error, cityhall_block, find_instance, read_only_block};
 use crate::server::AppState;
@@ -74,12 +77,54 @@ fn project_file(roots: &[PathBuf], path: &FsPath) -> Result<Confined, FileError>
     file_provenance::confine_path(&roots, Default::default, path)
 }
 
-fn sandbox_reason(instance: &Instance, canonical: &FsPath) -> Option<&'static str> {
+#[cfg(not(test))]
+const INSPECT_TTL: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const INSPECT_TTL: Duration = Duration::from_secs(3600);
+// Polls only: a save always inspects the container fresh.
+static INSPECTS: LazyLock<
+    parking_lot::Mutex<HashMap<String, (Instant, Option<InspectedContainer>)>>,
+> = LazyLock::new(Default::default);
+
+#[cfg(test)]
+type InspectHook = Box<dyn Fn(&str) -> Option<InspectedContainer>>;
+#[cfg(test)]
+thread_local! {
+    static INSPECT_HOOK: std::cell::RefCell<Option<InspectHook>> = const { std::cell::RefCell::new(None) };
+}
+
+fn inspect_fresh(id: &str) -> Option<InspectedContainer> {
+    #[cfg(test)]
+    if let Some(inspected) = INSPECT_HOOK.with_borrow(|hook| hook.as_ref().map(|hook| hook(id))) {
+        return inspected;
+    }
+    crate::containers::DockerContainer::from_session_id(id)
+        .inspect()
+        .ok()
+        .flatten()
+}
+
+fn inspect_container(id: &str, cached: bool) -> Option<InspectedContainer> {
+    if !cached {
+        return inspect_fresh(id);
+    }
+    if let Some((at, inspected)) = INSPECTS.lock().get(id) {
+        if at.elapsed() < INSPECT_TTL {
+            return inspected.clone();
+        }
+    }
+    let inspected = inspect_fresh(id);
+    let mut inspects = INSPECTS.lock();
+    inspects.retain(|_, (at, _)| at.elapsed() < INSPECT_TTL);
+    inspects.insert(id.into(), (Instant::now(), inspected.clone()));
+    inspected
+}
+
+fn sandbox_reason(instance: &Instance, canonical: &FsPath, cached: bool) -> Option<&'static str> {
     if !instance.is_sandboxed() {
         return None;
     }
-    let inspected = crate::containers::DockerContainer::from_session_id(&instance.id).inspect();
-    let Ok(Some(container)) = inspected else {
+    let Some(container) = inspect_container(&instance.id, cached) else {
         return Some("Cannot verify this Sandbox's shared files");
     };
     if instance
@@ -94,7 +139,7 @@ fn sandbox_reason(instance: &Instance, canonical: &FsPath) -> Option<&'static st
 }
 
 fn sandbox_mount_reason(
-    container: &crate::containers::InspectedContainer,
+    container: &InspectedContainer,
     canonical: &FsPath,
 ) -> Option<&'static str> {
     let bind = container
@@ -204,6 +249,45 @@ struct Snapshot {
     disabled: Option<&'static str>,
 }
 
+#[derive(Clone, Copy)]
+struct Kind {
+    is_binary: bool,
+    truncated: bool,
+    valid_utf8: bool,
+}
+
+impl Kind {
+    fn editable(self) -> bool {
+        !self.truncated && !self.is_binary && self.valid_utf8
+    }
+}
+
+fn edit_disabled(
+    roots: &[PathBuf],
+    confined: &Confined,
+    read_only: bool,
+    probe_exchange: bool,
+    kind: Kind,
+    permissions_readonly: bool,
+    sandbox: impl FnOnce() -> Option<&'static str>,
+) -> Option<&'static str> {
+    if read_only {
+        Some("The dashboard is read-only")
+    } else if kind.truncated {
+        Some("File exceeds the 5 MB editing limit")
+    } else if kind.is_binary {
+        Some("Binary files cannot be edited")
+    } else if !kind.valid_utf8 {
+        Some("Only UTF-8 text files can be edited")
+    } else if project_file(roots, &confined.canonical).is_err() {
+        Some("Files outside the Session's project are read-only")
+    } else if permissions_readonly {
+        Some("File permissions are read-only")
+    } else {
+        sandbox().or_else(|| probe_exchange.then(|| exchange_reason(confined)).flatten())
+    }
+}
+
 fn snapshot(
     roots: &[PathBuf],
     confined: &Confined,
@@ -212,29 +296,153 @@ fn snapshot(
     probe_exchange: bool,
 ) -> Result<Snapshot, FileError> {
     let read = file_provenance::read_confined(confined, MAX_CONTENTS_BYTES)?;
-    let disabled = if read_only {
-        Some("The dashboard is read-only")
-    } else if read.truncated {
-        Some("File exceeds the 5 MB editing limit")
-    } else if read.is_binary {
-        Some("Binary files cannot be edited")
-    } else if !read.valid_utf8 {
-        Some("Only UTF-8 text files can be edited")
-    } else if project_file(roots, &confined.canonical).is_err() {
-        Some("Files outside the Session's project are read-only")
-    } else if read.metadata.permissions().readonly() {
-        Some("File permissions are read-only")
-    } else {
-        instance
-            .and_then(|inst| sandbox_reason(inst, &confined.canonical))
-            .or_else(|| probe_exchange.then(|| exchange_reason(confined)).flatten())
+    let kind = Kind {
+        is_binary: read.is_binary,
+        truncated: read.truncated,
+        valid_utf8: read.valid_utf8,
     };
-    let version = (!read.truncated && !read.is_binary && read.valid_utf8)
+    let disabled = edit_disabled(
+        roots,
+        confined,
+        read_only,
+        probe_exchange,
+        kind,
+        read.metadata.permissions().readonly(),
+        || instance.and_then(|inst| sandbox_reason(inst, &confined.canonical, false)),
+    );
+    let version = kind
+        .editable()
         .then(|| version(read.content.as_bytes(), &confined.canonical, &read.metadata));
     Ok(Snapshot {
         read,
         version,
         disabled,
+    })
+}
+
+const POLL_CACHE_MAX: usize = 64;
+const RACY_NS: i128 = 2_000_000_000;
+
+/// The opened file's identity and timestamps; any change invalidates a cached version.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime_ns: i128,
+    ctime_ns: i128,
+    mode: u32,
+}
+
+impl Stamp {
+    fn of(metadata: &cap_std::fs::Metadata) -> Self {
+        use cap_std::fs::MetadataExt;
+        let ns = |secs: i64, nanos: i64| i128::from(secs) * 1_000_000_000 + i128::from(nanos);
+        Self {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            len: metadata.len(),
+            mtime_ns: ns(metadata.mtime(), metadata.mtime_nsec()),
+            ctime_ns: ns(metadata.ctime(), metadata.ctime_nsec()),
+            mode: metadata.mode(),
+        }
+    }
+
+    /// A write within the timestamp granularity of `now` could leave the stamp unchanged.
+    fn racy(&self, now: SystemTime) -> bool {
+        let now_ns = now
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos() as i128);
+        self.mtime_ns.max(self.ctime_ns) >= now_ns - RACY_NS
+    }
+}
+
+#[derive(Clone)]
+struct Polled {
+    stamp: Stamp,
+    kind: Kind,
+    version: Option<String>,
+}
+
+// Polls only: a save always hashes the file fresh.
+static FILE_POLLS: LazyLock<parking_lot::Mutex<HashMap<PathBuf, Polled>>> =
+    LazyLock::new(Default::default);
+
+#[cfg(test)]
+thread_local! {
+    static POLL_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn stat_stamp(confined: &Confined) -> Result<Stamp, FileError> {
+    let (_, metadata) = file_provenance::open_confined(confined)?;
+    Ok(Stamp::of(&metadata))
+}
+
+fn hash_polled(confined: &Confined, before: Stamp, now: SystemTime) -> Result<Polled, FileError> {
+    #[cfg(test)]
+    POLL_READS.with(|reads| reads.set(reads.get() + 1));
+    let read = file_provenance::read_confined(confined, MAX_CONTENTS_BYTES)?;
+    let kind = Kind {
+        is_binary: read.is_binary,
+        truncated: read.truncated,
+        valid_utf8: read.valid_utf8,
+    };
+    let version = kind
+        .editable()
+        .then(|| version(read.content.as_bytes(), &confined.canonical, &read.metadata));
+    let stamp = Stamp::of(&read.metadata);
+    let polled = Polled {
+        stamp,
+        kind,
+        version,
+    };
+    if stamp == before && !stamp.racy(now) && stat_stamp(confined)? == stamp {
+        let mut polls = FILE_POLLS.lock();
+        if polls.len() >= POLL_CACHE_MAX && !polls.contains_key(&confined.canonical) {
+            if let Some(evicted) = polls.keys().next().cloned() {
+                polls.remove(&evicted);
+            }
+        }
+        polls.insert(confined.canonical.clone(), polled.clone());
+    }
+    Ok(polled)
+}
+
+/// `version_only` poll of an editable file: skips the read and hash while the opened
+/// file's stamp is unchanged. Content-independent checks still run on every poll.
+fn poll_snapshot(
+    roots: &[PathBuf],
+    confined: &Confined,
+    instance: Option<&Instance>,
+    read_only: bool,
+    now: SystemTime,
+) -> Result<SessionFileResponse, FileError> {
+    let (_, metadata) = file_provenance::open_confined(confined)?;
+    let stamp = Stamp::of(&metadata);
+    let hit = FILE_POLLS
+        .lock()
+        .get(&confined.canonical)
+        .filter(|polled| polled.stamp == stamp)
+        .cloned();
+    let polled = match hit {
+        Some(polled) => polled,
+        None => hash_polled(confined, stamp, now)?,
+    };
+    let disabled = edit_disabled(
+        roots,
+        confined,
+        read_only,
+        false,
+        polled.kind,
+        metadata.permissions().readonly(),
+        || instance.and_then(|inst| sandbox_reason(inst, &confined.canonical, true)),
+    );
+    Ok(SessionFileResponse {
+        content: String::new(),
+        is_binary: polled.kind.is_binary,
+        truncated: polled.kind.truncated,
+        version: polled.version,
+        edit_disabled_reason: disabled.map(String::from),
     })
 }
 
@@ -246,12 +454,15 @@ pub(super) fn read_file_snapshot(
     editing: bool,
     version_only: bool,
 ) -> Result<SessionFileResponse, FileError> {
+    if editing && version_only {
+        return poll_snapshot(roots, confined, instance, read_only, SystemTime::now());
+    }
     let (read, version, disabled) = if editing {
         let Snapshot {
             read,
             version,
             disabled,
-        } = snapshot(roots, confined, instance, read_only, !version_only)?;
+        } = snapshot(roots, confined, instance, read_only, true)?;
         (read, version, disabled)
     } else {
         let read = file_provenance::read_confined(confined, MAX_CONTENTS_BYTES)?;
@@ -292,7 +503,7 @@ fn save_file(
     let confined = project_file(roots, path)?;
     // Outside `SAVES`: a runtime probe can take a minute. The caller's instance
     // lock keeps the container from being replaced before publication.
-    if let Some(reason) = sandbox_reason(instance, &confined.canonical) {
+    if let Some(reason) = sandbox_reason(instance, &confined.canonical, false) {
         return Err((StatusCode::FORBIDDEN, reason).into());
     }
     let _save = SAVES.lock();
@@ -422,6 +633,247 @@ mod tests {
             version: version.into(),
             content: content.into(),
         }
+    }
+
+    fn poll_at(
+        roots: &[PathBuf],
+        instance: &Instance,
+        path: &str,
+        now: SystemTime,
+    ) -> Result<SessionFileResponse, FileError> {
+        let confined = project_file(roots, FsPath::new(path))?;
+        poll_snapshot(roots, &confined, Some(instance), false, now)
+    }
+
+    fn cacheable() -> SystemTime {
+        SystemTime::now() + Duration::from_secs(60)
+    }
+
+    fn poll_reads() -> usize {
+        POLL_READS.get()
+    }
+
+    #[test]
+    fn unchanged_polls_skip_the_read_and_match_the_save_version() {
+        let (_dir, roots, instance) = fixture();
+        fs::write(roots[0].join("a.txt"), "original").unwrap();
+        let first = poll_at(&roots, &instance, "a.txt", cacheable()).unwrap();
+        let reads = poll_reads();
+        let second = poll_at(&roots, &instance, "a.txt", cacheable()).unwrap();
+        assert_eq!(poll_reads(), reads, "a hit must not read the file");
+        assert_eq!(first.version, second.version);
+        assert_eq!(
+            first.version,
+            snapshot(&roots, &instance, "a.txt").version,
+            "poll and save versions must agree"
+        );
+        save_file(
+            &roots,
+            &instance,
+            request("a.txt", second.version.as_deref().unwrap(), "saved"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_changed_file_is_never_served_from_the_poll_cache() {
+        let (_dir, roots, instance) = fixture();
+        for action in ["edit", "replace", "delete", "chmod"] {
+            let target = roots[0].join("a.txt");
+            fs::write(&target, "original").unwrap();
+            let before = poll_at(&roots, &instance, "a.txt", cacheable()).unwrap();
+            poll_at(&roots, &instance, "a.txt", cacheable()).unwrap();
+            match action {
+                "edit" => fs::write(&target, "a longer edit").unwrap(),
+                "replace" => {
+                    fs::write(roots[0].join("b.txt"), "original").unwrap();
+                    fs::rename(roots[0].join("b.txt"), &target).unwrap();
+                }
+                "delete" => fs::remove_file(&target).unwrap(),
+                _ => fs::set_permissions(&target, fs::Permissions::from_mode(0o444)).unwrap(),
+            }
+            let after = poll_at(&roots, &instance, "a.txt", cacheable());
+            if action == "delete" {
+                assert_eq!(after.err().map(|e| e.0), Some(StatusCode::NOT_FOUND));
+                continue;
+            }
+            let after = after.unwrap();
+            assert_ne!(after.version, before.version, "{action}");
+            if action == "chmod" {
+                assert!(after.edit_disabled_reason.is_some());
+            }
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_just_written_file_is_never_admitted_to_the_poll_cache() {
+        let (_dir, roots, instance) = fixture();
+        fs::write(roots[0].join("a.txt"), "original").unwrap();
+        for _ in 0..2 {
+            let reads = poll_reads();
+            poll_at(&roots, &instance, "a.txt", SystemTime::now()).unwrap();
+            assert_eq!(poll_reads(), reads + 1, "a racy stamp must be rehashed");
+        }
+    }
+
+    #[test]
+    fn a_same_size_edit_with_restored_mtime_is_seen_by_the_next_poll() {
+        let (_dir, roots, instance) = fixture();
+        let target = roots[0].join("a.txt");
+        fs::write(&target, "original").unwrap();
+        let modified = fs::metadata(&target).unwrap().modified().unwrap();
+        let before = poll_at(&roots, &instance, "a.txt", SystemTime::now()).unwrap();
+        fs::write(&target, "0riginal").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&target)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+        let after = poll_at(&roots, &instance, "a.txt", SystemTime::now()).unwrap();
+        assert_ne!(after.version, before.version);
+    }
+
+    #[test]
+    fn a_cached_stamp_is_invalidated_by_ctime_alone() {
+        use std::os::unix::fs::MetadataExt;
+        let (_dir, roots, instance) = fixture();
+        let target = roots[0].join("a.txt");
+        fs::write(&target, "original").unwrap();
+        let modified = fs::metadata(&target).unwrap().modified().unwrap();
+        let before = poll_at(&roots, &instance, "a.txt", cacheable()).unwrap();
+        let ctime = |m: &fs::Metadata| (m.ctime(), m.ctime_nsec());
+        let cached = ctime(&fs::metadata(&target).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // A coarse clock may not have ticked since the cached write.
+        while ctime(&fs::metadata(&target).unwrap()) == cached {
+            assert!(Instant::now() < deadline, "ctime never advanced");
+            fs::write(&target, "0riginal").unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&target)
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_modified(modified))
+                .unwrap();
+        }
+        let after = poll_at(&roots, &instance, "a.txt", cacheable()).unwrap();
+        assert_ne!(after.version, before.version);
+    }
+
+    #[test]
+    fn stamps_inside_or_after_the_racy_window_are_not_trusted() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        let stamp = |mtime: u64, ctime: u64| Stamp {
+            dev: 1,
+            ino: 1,
+            len: 1,
+            mtime_ns: i128::from(mtime) * 1_000_000_000,
+            ctime_ns: i128::from(ctime) * 1_000_000_000,
+            mode: 0o644,
+        };
+        for (mtime, ctime, racy) in [
+            (990, 990, false),
+            (990, 999, true),
+            (999, 990, true),
+            (1_005, 990, true),
+        ] {
+            assert_eq!(stamp(mtime, ctime).racy(now), racy, "{mtime} {ctime}");
+        }
+    }
+
+    #[test]
+    fn a_stale_save_version_conflicts_after_a_poll_cache_hit() {
+        let (_dir, roots, instance) = fixture();
+        let target = roots[0].join("a.txt");
+        fs::write(&target, "original").unwrap();
+        poll_at(&roots, &instance, "a.txt", cacheable()).unwrap();
+        let stale = poll_at(&roots, &instance, "a.txt", cacheable())
+            .unwrap()
+            .version
+            .unwrap();
+        fs::write(&target, "agent update").unwrap();
+        let error = save_file(&roots, &instance, request("a.txt", &stale, "browser")).unwrap_err();
+        assert_eq!(error.0, StatusCode::CONFLICT);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "agent update");
+    }
+
+    #[test]
+    fn container_inspection_is_cached_for_polls_and_fresh_for_saves() {
+        use crate::containers::VolumeMount;
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct ResetInspectHook;
+        impl Drop for ResetInspectHook {
+            fn drop(&mut self) {
+                INSPECT_HOOK.set(None);
+            }
+        }
+        let _reset = ResetInspectHook;
+        let (_dir, roots, mut instance) = fixture();
+        instance.sandbox_info = Some(crate::session::SandboxInfo {
+            provider: None,
+            enabled: true,
+            container_id: Some("c1".into()),
+            image: "alpine:latest".into(),
+            container_name: "c".into(),
+            extra_env: None,
+            custom_instruction: None,
+            before_start_env: Vec::new(),
+            before_start_hook_env: Vec::new(),
+            container_workdir: None,
+        });
+        fs::write(roots[0].join("a.txt"), "original").unwrap();
+        let calls = Rc::new(Cell::new(0));
+        let live_id = Rc::new(std::cell::RefCell::new(String::from("c1")));
+        let (counted, id, root) = (calls.clone(), live_id.clone(), roots[0].clone());
+        INSPECT_HOOK.set(Some(Box::new(move |_| {
+            counted.set(counted.get() + 1);
+            Some(InspectedContainer {
+                id: id.borrow().clone(),
+                running: true,
+                runtime_handler: None,
+                bind_mounts: vec![VolumeMount {
+                    host_path: root.to_string_lossy().into_owned(),
+                    container_path: "/workspace".into(),
+                    read_only: false,
+                }],
+                ordinary_mounts: vec![],
+                opaque_mounts: vec![],
+            })
+        })));
+        let confined = project_file(&roots, FsPath::new("a.txt")).unwrap();
+        let mut version = None;
+        for _ in 0..3 {
+            let poll =
+                read_file_snapshot(&roots, &confined, Some(&instance), false, true, true).unwrap();
+            assert!(poll.edit_disabled_reason.is_none());
+            version = poll.version;
+        }
+        assert_eq!(calls.get(), 1, "polls share one inspection");
+        let version = version.unwrap();
+        save_file(&roots, &instance, request("a.txt", &version, "saved")).unwrap();
+        assert_eq!(calls.get(), 2);
+        let stale = save_file(&roots, &instance, request("a.txt", &version, "again")).unwrap_err();
+        assert_eq!(stale.0, StatusCode::CONFLICT);
+        assert_eq!(calls.get(), 3, "every save inspects fresh");
+        *live_id.borrow_mut() = "replaced".into();
+        let current = snapshot(&roots, &instance, "a.txt").version.unwrap();
+        let blocked = save_file(&roots, &instance, request("a.txt", &current, "x")).unwrap_err();
+        assert_eq!(blocked.0, StatusCode::FORBIDDEN);
+        let poll =
+            read_file_snapshot(&roots, &confined, Some(&instance), false, true, true).unwrap();
+        assert!(poll.edit_disabled_reason.is_none(), "cached within the TTL");
+        INSPECTS.lock().get_mut(&instance.id).unwrap().0 =
+            Instant::now().checked_sub(INSPECT_TTL * 2).unwrap();
+        let poll =
+            read_file_snapshot(&roots, &confined, Some(&instance), false, true, true).unwrap();
+        assert!(
+            poll.edit_disabled_reason.is_some(),
+            "expired entries re-inspect"
+        );
+        assert_eq!(fs::read_to_string(roots[0].join("a.txt")).unwrap(), "saved");
     }
 
     #[test]

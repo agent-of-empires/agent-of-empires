@@ -533,6 +533,24 @@ impl serde::Serialize for ScopedSessions<'_> {
     }
 }
 
+/// Each profile's Group paths in `groups.json` order, the Custom order of its Group headers.
+struct GroupOrder<'a>(&'a [crate::daemon::ProfileSnapshot]);
+
+impl serde::Serialize for GroupOrder<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(self.0.iter().map(|profile| {
+            (
+                &profile.name,
+                profile
+                    .groups
+                    .iter()
+                    .map(|group| &group.path)
+                    .collect::<Vec<_>>(),
+            )
+        }))
+    }
+}
+
 pub(crate) struct SessionsView {
     snapshot: Arc<crate::server::runtime::PublishedSnapshot>,
     filter: SessionFilter,
@@ -545,7 +563,8 @@ impl serde::Serialize for SessionsView {
             sessions: ScopedSessions<'a>,
             workspace_ordering: &'a [String],
             repository_order: &'a [String],
-            sidebar_view: crate::session::config::SidebarView,
+            sidebar_view: &'a crate::session::config::SidebarView,
+            group_order: GroupOrder<'a>,
             trashed_count: usize,
         }
         let rows = &self.snapshot.value.contents.sessions;
@@ -556,7 +575,8 @@ impl serde::Serialize for SessionsView {
             },
             workspace_ordering: &self.snapshot.value.contents.workspace_ordering,
             repository_order: &self.snapshot.value.contents.repository_order,
-            sidebar_view: self.snapshot.value.contents.sidebar_view,
+            sidebar_view: &self.snapshot.value.contents.sidebar_view,
+            group_order: GroupOrder(&self.snapshot.value.contents.profiles),
             trashed_count: rows.iter().filter(|row| row.trashed_at.is_some()).count(),
         }
         .serialize(serializer)
@@ -793,13 +813,19 @@ pub async fn update_workspace_ordering(
         return refused;
     }
     // A request dropped while it waits for the guards leaves nothing behind; once it holds
-    // them, the spawned commit owns them through reconciliation.
+    // them, the spawned commit owns them through reconciliation. One conditioned on the sort
+    // holds the sort's lane, taken before publication as a sort write takes it.
     let namespace = state.profile_namespace.clone().read_owned().await;
+    let lane = match body.base_sort {
+        Some(_) => Some(state.sidebar_view_lane.clone().lock_owned().await),
+        None => None,
+    };
     let publication = state.publication.clone().write_owned().await;
     match tokio::spawn(commit_workspace_ordering(
         state,
         body,
         namespace,
+        lane,
         publication,
     ))
     .await
@@ -815,16 +841,30 @@ async fn commit_workspace_ordering(
     state: Arc<AppState>,
     body: crate::daemon::WorkspaceOrderingPatch,
     namespace: tokio::sync::OwnedRwLockReadGuard<()>,
+    lane: Option<tokio::sync::OwnedMutexGuard<()>>,
     publication: tokio::sync::OwnedRwLockWriteGuard<()>,
 ) -> axum::response::Response {
     if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
-    if let Some(base) = &body.base {
+    {
         let metadata = state.canonical_metadata.read().await;
-        if base.order != metadata.workspace_ordering
-            || base.repositories != metadata.repository_order
-        {
+        let stale_orders = body.base.as_ref().is_some_and(|base| {
+            base.order != metadata.workspace_ordering
+                || base.repositories != metadata.repository_order
+        });
+        let stale_sort = body
+            .base_sort
+            .is_some_and(|sort| sort != metadata.sidebar_view.sort);
+        let stale_groups = body.base_groups.iter().flatten().any(|(name, paths)| {
+            let stored = metadata
+                .profiles
+                .iter()
+                .find(|profile| &profile.name == name)
+                .map_or(&[][..], |profile| &profile.groups[..]);
+            !crate::server::api::groups::same_sibling_order(stored, paths)
+        });
+        if stale_orders || stale_sort || stale_groups {
             return (
                 StatusCode::CONFLICT,
                 Json(serde_json::json!({
@@ -874,6 +914,7 @@ async fn commit_workspace_ordering(
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     state.runtime.request_publish();
     drop(publication);
+    drop(lane);
     drop(namespace);
     let snapshot = match state.runtime.publish(&state).await {
         Ok(snapshot) => snapshot,
@@ -901,6 +942,20 @@ pub async fn update_sidebar_view(
         Ok(b) => b,
         Err(rej) => return rej.into_response(),
     };
+    if let Some(Some(label)) = &patch.web_plugin_sort {
+        let invalid = if label.trim().is_empty() || label.chars().count() > 64 {
+            Some("The plugin sort label must be 1 to 64 characters.".to_owned())
+        } else {
+            crate::server::api::validate_display_label(label, "plugin sort label").err()
+        };
+        if let Some(message) = invalid {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "message": message })),
+            )
+                .into_response();
+        }
+    }
     // Same lock order and admission as the ordering write: namespace, then this write's lane.
     let namespace = state.profile_namespace.clone().read_owned().await;
     let lane = state.sidebar_view_lane.clone().lock_owned().await;
@@ -920,13 +975,38 @@ async fn commit_sidebar_view(
     if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
+    // Sort writes hold the lane, so the stored sort cannot change before this one commits.
+    let stored_sort = state.canonical_metadata.read().await.sidebar_view.sort;
+    if patch.base_sort.is_some_and(|sort| sort != stored_sort) {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "message": "The sort changed elsewhere; try again on the refreshed list"
+            })),
+        )
+            .into_response();
+    }
+    let marker = match patch.web_plugin_sort.clone() {
+        Some(marker) => Some(marker),
+        None if patch.sort.is_some()
+            && patch.client == Some(crate::session::config::ClientKind::Web) =>
+        {
+            Some(None)
+        }
+        None => None,
+    };
     let result = tokio::task::spawn_blocking(move || {
         crate::session::update_app_state(|app| {
+            let before = app.sidebar_view();
             if let Some(group_by) = patch.group_by {
                 app.group_by = Some(group_by);
             }
             if let Some(sort) = patch.sort {
                 app.sort_order = Some(sort);
+            }
+            let after = app.sidebar_view();
+            if (after.group_by, after.sort) != (before.group_by, before.sort) {
+                app.sidebar_view_changed_by = patch.client;
             }
             app.sidebar_view()
         })
@@ -956,6 +1036,13 @@ async fn commit_sidebar_view(
         .mutation_epoch
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let publication = state.publication.write().await;
+    // The sort is saved, so its marker change applies even if the publish below is refused.
+    if let Some(marker) = marker {
+        *state
+            .web_plugin_sort
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = marker;
+    }
     if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
@@ -970,7 +1057,7 @@ async fn commit_sidebar_view(
     };
     crate::server::runtime::mutation_response(
         &snapshot.value.cursor,
-        Json(snapshot.value.contents.sidebar_view),
+        Json(snapshot.value.contents.sidebar_view.clone()),
     )
 }
 
@@ -985,33 +1072,85 @@ mod sidebar_view_tests {
     async fn a_patch_changes_only_its_own_field_and_reaches_the_snapshot() {
         let _home = crate::session::test_support::isolate_app_dir();
         let state = crate::server::test_support::build_test_app_state(Vec::new());
+        use crate::session::config::ClientKind::{Tui, Web};
+        let view = |group_by, sort, changed_by, marker: Option<&str>| SidebarView {
+            group_by,
+            sort,
+            changed_by,
+            web_plugin_sort: marker.map(str::to_owned),
+        };
         let steps = [
             (
-                SidebarViewPatch {
-                    group_by: Some(GroupByMode::Group),
-                    sort: None,
-                },
-                SidebarView {
-                    group_by: GroupByMode::Group,
-                    sort: SortOrder::Custom,
-                },
+                r#"{"group_by":"group","client":"tui"}"#,
+                StatusCode::OK,
+                view(GroupByMode::Group, SortOrder::Custom, Some(Tui), None),
             ),
             (
-                SidebarViewPatch {
-                    group_by: None,
-                    sort: Some(SortOrder::Newest),
-                },
-                SidebarView {
-                    group_by: GroupByMode::Group,
-                    sort: SortOrder::Newest,
-                },
+                r#"{"sort":"newest","client":"web"}"#,
+                StatusCode::OK,
+                view(GroupByMode::Group, SortOrder::Newest, Some(Web), None),
+            ),
+            // The marker is not a grouping or sort change.
+            (
+                r#"{"web_plugin_sort":"Cost","client":"web"}"#,
+                StatusCode::OK,
+                view(
+                    GroupByMode::Group,
+                    SortOrder::Newest,
+                    Some(Web),
+                    Some("Cost"),
+                ),
+            ),
+            // A patch that changes nothing keeps who changed it last, and only the web's
+            // sort picks clear the marker.
+            (
+                r#"{"sort":"newest","client":"tui"}"#,
+                StatusCode::OK,
+                view(
+                    GroupByMode::Group,
+                    SortOrder::Newest,
+                    Some(Web),
+                    Some("Cost"),
+                ),
+            ),
+            (
+                r#"{"sort":"name","client":"tui"}"#,
+                StatusCode::OK,
+                view(GroupByMode::Group, SortOrder::Name, Some(Tui), Some("Cost")),
+            ),
+            (
+                r#"{"sort":"name","client":"web"}"#,
+                StatusCode::OK,
+                view(GroupByMode::Group, SortOrder::Name, Some(Tui), None),
+            ),
+            (
+                r#"{"web_plugin_sort":"Cost"}"#,
+                StatusCode::OK,
+                view(GroupByMode::Group, SortOrder::Name, Some(Tui), Some("Cost")),
+            ),
+            (
+                r#"{"web_plugin_sort":null}"#,
+                StatusCode::OK,
+                view(GroupByMode::Group, SortOrder::Name, Some(Tui), None),
+            ),
+            // A write built on a sort since replaced is refused.
+            (
+                r#"{"sort":"newest","base_sort":"custom"}"#,
+                StatusCode::CONFLICT,
+                view(GroupByMode::Group, SortOrder::Name, Some(Tui), None),
             ),
         ];
-        for (patch, expected) in steps {
+        for (body, status, expected) in steps {
+            let patch: SidebarViewPatch = serde_json::from_str(body).unwrap();
             let response = update_sidebar_view(State(state.clone()), Ok(Json(patch)))
                 .await
                 .into_response();
-            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.status(), status);
+            // A reload of state.toml, as the Daemon's reload installs it, keeps the marker.
+            state.canonical_metadata.write().await.sidebar_view = crate::session::Config::load()
+                .unwrap()
+                .app_state
+                .sidebar_view();
             let snapshot = state.runtime.publish(&state).await.unwrap();
             assert_eq!(snapshot.value.contents.sidebar_view, expected);
             assert_eq!(
@@ -1019,7 +1158,10 @@ mod sidebar_view_tests {
                     .unwrap()
                     .app_state
                     .sidebar_view(),
-                expected
+                SidebarView {
+                    web_plugin_sort: None,
+                    ..expected
+                }
             );
         }
     }
@@ -1054,10 +1196,23 @@ mod sidebar_view_tests {
             code: crate::daemon::ReloadFailureCode::Metadata,
             profiles: Vec::new(),
         };
-        for (name, state, status) in [
-            ("read-only", read_only, StatusCode::FORBIDDEN),
-            ("CityHall", cityhall, StatusCode::FORBIDDEN),
-            ("degraded", degraded, StatusCode::SERVICE_UNAVAILABLE),
+        let writable = test_support::build_test_app_state_with_policy(
+            Vec::new(),
+            vec!["localhost".into()],
+            Vec::new(),
+            None,
+        );
+        let sort = r#"{"sort":"name"}"#;
+        for (name, state, body, status) in [
+            ("read-only", read_only, sort, StatusCode::FORBIDDEN),
+            ("CityHall", cityhall, sort, StatusCode::FORBIDDEN),
+            ("degraded", degraded, sort, StatusCode::SERVICE_UNAVAILABLE),
+            (
+                "blank plugin sort",
+                writable,
+                r#"{"sort":"name","web_plugin_sort":" "}"#,
+                StatusCode::BAD_REQUEST,
+            ),
         ] {
             let response = test_support::build_router_for_test(state)
                 .oneshot(
@@ -1069,7 +1224,7 @@ mod sidebar_view_tests {
                         .extension(axum::extract::ConnectInfo(
                             "127.0.0.1:5555".parse::<std::net::SocketAddr>().unwrap(),
                         ))
-                        .body(axum::body::Body::from(r#"{"sort":"name"}"#))
+                        .body(axum::body::Body::from(body))
                         .unwrap(),
                 )
                 .await
@@ -1085,6 +1240,55 @@ mod sidebar_view_tests {
                 "{name}"
             );
         }
+    }
+
+    /// An ordering write conditioned on the sort waits for a sort write in flight, so it
+    /// checks the sort that write leaves.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_ordering_write_on_the_sort_waits_for_a_sort_write() {
+        use std::time::Duration;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            crate::session::update_app_state(|_| {
+                held_tx.send(()).unwrap();
+                let _ = release_rx.recv();
+            })
+            .unwrap();
+        });
+        held_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let patch = SidebarViewPatch {
+            sort: Some(SortOrder::Name),
+            ..Default::default()
+        };
+        let sort = tokio::spawn(update_sidebar_view(State(state.clone()), Ok(Json(patch))));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while state.sidebar_view_lane.try_lock().is_ok() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the sort write never started"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let ordering = tokio::spawn(update_workspace_ordering(
+            State(state.clone()),
+            Ok(Json(crate::daemon::WorkspaceOrderingPatch {
+                order: Some(Vec::new()),
+                base_sort: Some(SortOrder::Custom),
+                ..Default::default()
+            })),
+        ));
+        tokio::task::yield_now().await;
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        assert_eq!(sort.await.unwrap().into_response().status(), StatusCode::OK);
+        assert_eq!(
+            ordering.await.unwrap().into_response().status(),
+            StatusCode::CONFLICT
+        );
     }
 
     /// A stalled write holds no publication guard, and once admitted it finishes after its
@@ -1109,8 +1313,8 @@ mod sidebar_view_tests {
             held_rx.recv_timeout(Duration::from_secs(10)).unwrap();
 
             let patch = SidebarViewPatch {
-                group_by: None,
                 sort: Some(SortOrder::Name),
+                ..Default::default()
             };
             let write = tokio::spawn(update_sidebar_view(State(state.clone()), Ok(Json(patch))));
             let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -1169,8 +1373,8 @@ mod sidebar_view_tests {
         let state = crate::server::test_support::build_test_app_state(Vec::new());
         let exclusive = state.profile_namespace.write().await;
         let patch = SidebarViewPatch {
-            group_by: None,
             sort: Some(SortOrder::Name),
+            ..Default::default()
         };
         let write = tokio::spawn(update_sidebar_view(State(state.clone()), Ok(Json(patch))));
         let ordering = tokio::spawn(update_workspace_ordering(
@@ -1282,6 +1486,7 @@ mod workspace_ordering_tests {
             parent_session_id: None,
             group_path: String::new(),
             tool: "claude".to_string(),
+            detect_as: String::new(),
             command: String::new(),
             extra_args: String::new(),
             status: "Idle".to_string(),
@@ -1302,6 +1507,7 @@ mod workspace_ordering_tests {
             main_repo_path: None,
             base_branch: None,
             base_branch_override: None,
+            diff_base_generation: 0,
             worktree_created_at: None,
             is_sandboxed: false,
             sandbox_container_name: None,
@@ -1361,8 +1567,6 @@ mod workspace_ordering_tests {
             next_wakeup_reason: None,
             monitor_active: false,
             monitor_description: None,
-            favorited: false,
-            favorited_at: None,
             urgent: false,
             pinned_at: None,
             archived_at: None,
@@ -1446,6 +1650,47 @@ mod workspace_ordering_tests {
         assert_eq!(
             snapshot["workspace_ordering"],
             serde_json::to_value(expected_order)?
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn listing_publishes_each_profiles_group_order() -> anyhow::Result<()> {
+        let temp = tempdir()?;
+        let _guard = setup_test_home(temp.path());
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        state.canonical_metadata.write().await.profiles = ["work", "home"]
+            .into_iter()
+            .map(|name| crate::daemon::ProfileSnapshot {
+                name: name.into(),
+                description: None,
+                groups: ["zeta", "alpha/b", "alpha"]
+                    .into_iter()
+                    .map(|path| crate::session::Group::new(path, path))
+                    .take(if name == "work" { 3 } else { 1 })
+                    .collect(),
+                projects: Vec::new(),
+            })
+            .collect();
+        state.runtime.publish(&state).await?;
+        let response = list_sessions(
+            State(state),
+            axum::extract::Query(ListSessionsQuery { state: None }),
+            axum::http::HeaderMap::new(),
+        )
+        .await;
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024).await?;
+        let envelope: crate::daemon::SessionsEnvelope = serde_json::from_slice(&bytes)?;
+        assert_eq!(
+            envelope.group_order,
+            std::collections::BTreeMap::from([
+                ("home".into(), vec!["zeta".into()]),
+                (
+                    "work".into(),
+                    vec!["zeta".into(), "alpha/b".into(), "alpha".into()]
+                ),
+            ])
         );
         Ok(())
     }
@@ -1576,10 +1821,45 @@ mod workspace_ordering_tests {
         }
         assert_eq!(snapshot.contents.placed_workspaces, placed);
 
-        // A write built on an order since replaced is refused; one on the stored order lands.
-        for (base, expected) in [
-            (Vec::new(), StatusCode::CONFLICT),
-            (placed.clone(), StatusCode::OK),
+        state.canonical_metadata.write().await.profiles = vec![crate::daemon::ProfileSnapshot {
+            name: "work".into(),
+            description: None,
+            groups: ["x", "y"]
+                .into_iter()
+                .map(|path| crate::session::Group::new(path, path))
+                .collect(),
+            projects: Vec::new(),
+        }];
+        let groups = |paths: &[&str]| {
+            Some(std::collections::BTreeMap::from([(
+                "work".to_string(),
+                paths.iter().map(|p| p.to_string()).collect(),
+            )]))
+        };
+        // A write built on an order, sort or Group order since replaced is refused; one on
+        // the stored values lands, whatever Groups only one side names.
+        use crate::session::config::SortOrder;
+        let stored_sort = state.canonical_metadata.read().await.sidebar_view.sort;
+        let other_sort = if stored_sort == SortOrder::Name {
+            SortOrder::Newest
+        } else {
+            SortOrder::Name
+        };
+        for (base, base_sort, base_groups, expected) in [
+            (Vec::new(), None, None, StatusCode::CONFLICT),
+            (placed.clone(), Some(other_sort), None, StatusCode::CONFLICT),
+            (
+                placed.clone(),
+                None,
+                groups(&["y", "x"]),
+                StatusCode::CONFLICT,
+            ),
+            (
+                placed.clone(),
+                Some(stored_sort),
+                groups(&["x", "new", "y"]),
+                StatusCode::OK,
+            ),
         ] {
             let patch = crate::daemon::WorkspaceOrderingPatch {
                 order: Some(Vec::new()),
@@ -1588,6 +1868,8 @@ mod workspace_ordering_tests {
                     order: base,
                     repositories: vec!["/repo/b".into(), "/repo/a".into()],
                 }),
+                base_sort,
+                base_groups,
             };
             let response = update_workspace_ordering(State(state.clone()), Ok(Json(patch)))
                 .await

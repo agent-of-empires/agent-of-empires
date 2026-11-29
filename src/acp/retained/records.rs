@@ -176,13 +176,14 @@ thread_local! {
 
 pub(super) struct RowArena {
     pub context: Rc<Context>,
-    collections: [i64; 5],
+    collections: [i64; 6],
     pub length: u64,
 }
 impl RowArena {
     pub fn new(context: Rc<Context>) -> io::Result<Self> {
         let store = &context.store;
         let collections = [
+            store.collection()?,
             store.collection()?,
             store.collection()?,
             store.collection()?,
@@ -204,7 +205,7 @@ impl RowArena {
         let store = &self.context.store;
         let head: Head = store.read(self.collections[0], index)?;
         let detail: Detail = store.read(self.collections[1], index)?;
-        if head.flags.0 & !15 != 0 {
+        if head.flags.0 & !31 != 0 {
             return Err(invalid("invalid retained row flags"));
         }
         let tool = if head.flags.0 & 1 != 0 {
@@ -240,6 +241,11 @@ impl RowArena {
         } else {
             None
         };
+        let origin_session = if head.flags.0 & 16 != 0 {
+            Some(store.read(self.collections[5], index)?)
+        } else {
+            None
+        };
         Ok(crate::acp::transcript::TranscriptRow {
             id: head.id,
             group_id: head.group,
@@ -251,6 +257,7 @@ impl RowArena {
             output: detail.output,
             attachments: detail.attachments,
             origin_plugin: detail.origin,
+            origin_session,
             merged_prompt_ids: detail.prompt_ids,
             diff_comments,
             elicitation_answers: detail.answers,
@@ -263,7 +270,8 @@ impl RowArena {
         let flags = u8::from(row.tool.is_some())
             | (u8::from(row.diff_comments.is_some()) << 1)
             | (u8::from(row.async_subagent) << 2)
-            | (u8::from(row.message_start) << 3);
+            | (u8::from(row.message_start) << 3)
+            | (u8::from(row.origin_session.is_some()) << 4);
         store.write(
             self.collections[0],
             index,
@@ -322,6 +330,9 @@ impl RowArena {
                     comments: comments.comments,
                 },
             )?;
+        }
+        if let Some(origin_session) = row.origin_session {
+            store.write(self.collections[5], index, &origin_session)?;
         }
         Ok(())
     }

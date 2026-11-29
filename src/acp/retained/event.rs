@@ -241,6 +241,7 @@ impl Context {
                 merged_prompt_ids,
                 synthesized: object.boolean("synthesized", Some(false))?,
                 origin_plugin: object.optional_text("origin_plugin")?,
+                origin_session: object.optional_text("origin_session")?,
             });
         }
         if is("UserDiffCommentsPrompt")? {

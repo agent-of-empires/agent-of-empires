@@ -265,7 +265,7 @@ fn launch_error_response(context: &str, error: &anyhow::Error) -> Response {
             .into_response();
     }
     if error.is::<crate::session::NativeStoreUnavailable>() {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        return (StatusCode::SERVICE_UNAVAILABLE, "native_store_unavailable").into_response();
     }
     (
         StatusCode::INTERNAL_SERVER_ERROR,

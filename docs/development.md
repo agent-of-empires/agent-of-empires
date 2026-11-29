@@ -1,13 +1,14 @@
 # Development
 
-Install Rust and tmux. Node.js and npm are needed only for the web dashboard.
+Install Rust, tmux, and cargo-nextest (`cargo install cargo-nextest --locked`).
+Node.js and npm are needed only for the web dashboard.
 
 ```sh
 cargo build                         # debug: TUI + daemon, no Node
 cargo build --release               # shipping build with LTO
 cargo build --profile dev-release   # optimized, without LTO
 cargo build --features web          # include the web dashboard
-cargo test --workspace
+cargo nextest run --workspace
 cargo fmt --all
 cargo clippy --workspace
 ```
@@ -87,7 +88,7 @@ Debug also uses an app-directory tmux socket, which `AOE_TMUX_SOCKET` overrides.
 
 ## Build cache across worktrees
 
-Each worktree has its own `target/`. Developers with many worktrees can opt into [kache](https://github.com/kunobi-ninja/kache), which shares dependency artifacts through a local content-addressed store. It is optional locally; CI uses it through `.github/actions/kache`, and Nix and release builds do not use it.
+Each worktree has its own `target/`. Developers with many worktrees can opt into [kache](https://github.com/kunobi-ninja/kache), which shares dependency artifacts through a local content-addressed store. It is optional locally; CI uses it through `.github/actions/kache`, where merge-queue jobs are read-only (kache v2.0.0 applies the PR cache prefix only to `pull_request`), and Nix and release builds do not use it.
 
 ```sh
 cargo binstall kache

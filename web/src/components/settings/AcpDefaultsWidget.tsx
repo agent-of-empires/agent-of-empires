@@ -7,6 +7,7 @@ import { fetchAcpOptionCatalog, fetchAgents } from "../../lib/api";
 import type { AgentOptionEntry } from "../../lib/api";
 import type { ConfigOptionCategory, ConfigOptionDescriptor } from "../../lib/acpTypes";
 import type { AgentInfo } from "../../lib/types";
+import { rowGroupProps } from "./rowLabel";
 import type { CustomWidgetProps } from "./customWidgets";
 import { INPUT } from "../../lib/surfaces";
 import { BUTTON_GHOST_SM, FIELD_DESCRIPTION, FIELD_LABEL, INSET } from "../../lib/surfaces";
@@ -282,7 +283,7 @@ export function AcpDefaultsWidget({ value, save, row }: CustomWidgetProps) {
   };
 
   return (
-    <div role="group" aria-labelledby={row.labelId} className="space-y-3">
+    <div {...rowGroupProps(row)} className="space-y-3">
       {acpAgents.length === 0 ? (
         <PanelMessage>No ACP-capable agents detected.</PanelMessage>
       ) : (

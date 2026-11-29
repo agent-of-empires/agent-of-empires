@@ -454,6 +454,7 @@ async fn home_pending_frame_cannot_route_mouse_to_reordered_sessions() {
     snapshot.contents.sidebar_view = crate::session::config::SidebarView {
         group_by: GroupByMode::Group,
         sort: SortOrder::Custom,
+        ..Default::default()
     };
     for row in &mut snapshot.contents.sessions {
         row.view = View::Terminal;

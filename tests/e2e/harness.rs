@@ -1075,6 +1075,7 @@ last_seen_version = "{}"
             .env_remove("NO_COLOR")
             .env_remove("AOE_NO_AUTOSTART")
             .env_remove("AGENT_OF_EMPIRES_PROFILE")
+            .env_remove("CLAUDE_CONFIG_DIR")
             .envs(self.extra_env.iter().map(|(key, value)| (key, value)))
             .output()
             .expect("failed to run tmux new-session");
@@ -1135,6 +1136,7 @@ last_seen_version = "{}"
             .env("TERM", "xterm-256color")
             .env_remove("NO_COLOR")
             .env_remove("AGENT_OF_EMPIRES_PROFILE")
+            .env_remove("CLAUDE_CONFIG_DIR")
             .envs(self.extra_env.iter().map(|(key, value)| (key, value)))
             .output()
             .expect("failed to run tmux new-session");
@@ -1585,6 +1587,8 @@ last_seen_version = "{}"
             .env_remove("AOE_DAEMON_TOKEN")
             // The harness creates only the `default` profile.
             .env_remove("AGENT_OF_EMPIRES_PROFILE")
+            // AoE reads the Claude store from this before `$HOME/.claude`.
+            .env_remove("CLAUDE_CONFIG_DIR")
             .envs(self.extra_env.iter().map(|(key, value)| (key, value)));
         for key in &self.extra_env_remove {
             command.env_remove(key);
@@ -1855,6 +1859,23 @@ fn tui_input_barrier_handles_shell_metacharacters_in_home() {
     harness.wait_for_exit(Duration::from_secs(5));
 }
 
+#[test]
+#[serial_test::parallel]
+fn cli_commands_drop_the_callers_claude_config_dir_unless_a_test_sets_it() {
+    require_tmux!();
+    let mut harness = TuiTestHarness::new("claude_config_dir");
+    let env = |harness: &TuiTestHarness| {
+        harness
+            .cli_command(&["--version"])
+            .get_envs()
+            .find(|(key, _)| *key == "CLAUDE_CONFIG_DIR")
+            .map(|(_, value)| value.map(ToOwned::to_owned))
+    };
+    assert_eq!(env(&harness), Some(None));
+    harness.set_env("CLAUDE_CONFIG_DIR", "/seeded");
+    assert_eq!(env(&harness), Some(Some("/seeded".into())));
+}
+
 #[cfg(unix)]
 #[test]
 #[serial_test::parallel]
@@ -1871,6 +1892,7 @@ fn tui_launch_sets_autostart_policy_on_a_running_tmux_server() {
             .env("XDG_CONFIG_HOME", harness.home_path().join(".config"))
             .env("PATH", harness.env_path())
             .env_remove("AOE_NO_AUTOSTART")
+            .env_remove("CLAUDE_CONFIG_DIR")
             .envs(harness.extra_env.iter().map(|(key, value)| (key, value)));
         for key in &harness.extra_env_remove {
             tmux.env_remove(key);
@@ -1956,7 +1978,8 @@ fn tui_launch_isolates_daemon_endpoint_from_the_tmux_server() {
             let mut tmux = harness.tmux();
             tmux.env("HOME", harness.home_path())
                 .env("XDG_CONFIG_HOME", harness.home_path().join(".config"))
-                .env("PATH", harness.env_path());
+                .env("PATH", harness.env_path())
+                .env_remove("CLAUDE_CONFIG_DIR");
             for (key, value) in &harness.extra_env {
                 tmux.env(key, value);
             }

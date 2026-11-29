@@ -566,7 +566,9 @@ async fn persisted_attachment_forms_render_and_copy_the_same_prompt_and_count() 
     for attachments in forms {
         let mut inst = crate::session::Instance::new("attachment prompt", "/tmp");
         inst.trash();
-        let raw = serde_json::json!({"UserPromptSent":{"text":"ATTACHMENT-PROMPT","attachments":attachments}});
+        let raw = serde_json::json!({"UserPromptSent":{
+            "text":"ATTACHMENT-PROMPT","attachments":attachments,"origin_session":"αβγδεζηθ-tail"
+        }});
         crate::events::insert_event(&connection, &schema, &inst.id, 1, &raw.to_string(), 0)
             .unwrap();
         instances.push(inst);
@@ -596,7 +598,7 @@ async fn persisted_attachment_forms_render_and_copy_the_same_prompt_and_count() 
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 12)).unwrap();
         wait_for(&mut view, &mut terminal, 0, |view, text| {
             view.effective_offset().is_some()
-                && text.contains("ATTACHMENT-PROMPT")
+                && text.contains("[session αβγδεζηθ] ATTACHMENT-PROMPT")
                 && text.contains("2 attachment(s)")
         })
         .await;
@@ -615,7 +617,7 @@ async fn persisted_attachment_forms_render_and_copy_the_same_prompt_and_count() 
             .unwrap();
         let mut text = String::new();
         file.read_to_string(&mut text).unwrap();
-        assert!(text.contains("ATTACHMENT-PROMPT"));
+        assert!(text.contains("[session αβγδεζηθ] ATTACHMENT-PROMPT"));
         assert!(text.contains("2 attachment(s)"));
         copies.push(text);
     }

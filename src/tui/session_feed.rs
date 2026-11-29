@@ -46,6 +46,75 @@ fn classify_connect_failure(error: &anyhow::Error) -> SessionFeedResult {
     }
 }
 
+/// A reachable local Daemon on this protocol but another aoe version.
+#[derive(Debug, Clone)]
+pub(crate) struct VersionMismatch {
+    pub attention: crate::tui::dialogs::DaemonAttention,
+    /// Both versions, for the Connections row.
+    pub detail: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum VersionOrder {
+    Older,
+    Newer,
+}
+
+/// `None` when the versions match. An unknown or unparsable Daemon version counts as older.
+fn compare_versions(daemon: Option<&str>, app: &str) -> Option<VersionOrder> {
+    let parse = |version: &str| semver::Version::parse(version).ok();
+    let (Some(daemon), Some(app)) = (daemon.and_then(parse), parse(app)) else {
+        return Some(VersionOrder::Older);
+    };
+    match daemon.cmp(&app) {
+        std::cmp::Ordering::Equal => None,
+        std::cmp::Ordering::Less => Some(VersionOrder::Older),
+        std::cmp::Ordering::Greater => Some(VersionOrder::Newer),
+    }
+}
+
+/// `pid` is the peer-verified Daemon; without one no restart is offered.
+fn version_mismatch(daemon: Option<&str>, pid: Option<u32>) -> Option<VersionMismatch> {
+    use crate::daemon::OutdatedDaemonRemedy as Remedy;
+    use crate::tui::dialogs::{DaemonAttention, SkewRemedy};
+    let app = env!("CARGO_PKG_VERSION");
+    let remedy = match compare_versions(daemon, app)? {
+        VersionOrder::Newer => SkewRemedy::Newer,
+        VersionOrder::Older => {
+            match pid.map_or(Remedy::External, crate::cli::serve::outdated_daemon_remedy) {
+                Remedy::Restart(daemon) => SkewRemedy::Restart(daemon),
+                Remedy::Command => SkewRemedy::Command,
+                Remedy::External => SkewRemedy::Manual,
+            }
+        }
+    };
+    let daemon = daemon.map_or("unknown version".to_owned(), |version| {
+        format!("v{version}")
+    });
+    Some(VersionMismatch {
+        attention: DaemonAttention::VersionSkew(remedy),
+        detail: format!("{daemon}, AoE is v{app}"),
+    })
+}
+
+/// The Daemon's version and pid from one peer-verified probe. Without a verified peer the
+/// handshake version is all there is, and there is no pid.
+async fn pinned_daemon(
+    client: &crate::daemon::DaemonClient,
+    handshake_version: Option<String>,
+) -> (Option<String>, Option<u32>) {
+    if client.unix_path().is_none() {
+        return (handshake_version, None);
+    }
+    let Ok(Some(pid)) = tokio::task::spawn_blocking(crate::cli::serve::daemon_pid).await else {
+        return (handshake_version, None);
+    };
+    match client.runtime_info_for_peer(pid).await {
+        Ok(info) => (info.app_version, Some(pid)),
+        Err(_) => (handshake_version, None),
+    }
+}
+
 /// Where the sidebar's daemon-owned state currently comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SidebarSource {
@@ -196,7 +265,7 @@ impl CommandFailure {
                     && *status != reqwest::StatusCode::REQUEST_TIMEOUT
                     && *code != Some(crate::daemon::ApiErrorCode::CreateOutcomeUnknown)
             }
-            DaemonClientError::FavoriteSelection(_) => true,
+            DaemonClientError::PinSelection(_) => true,
             DaemonClientError::RuntimeCursorUnsupported => !submitted,
             DaemonClientError::InvalidBaseUrl { .. }
             | DaemonClientError::InvalidPathSegment
@@ -515,6 +584,15 @@ async fn run_namespace(
 ) -> Result<MutationReceipt<crate::daemon::NamespaceOutcome>, crate::daemon::DaemonClientError> {
     use crate::daemon::{NamespaceMutation as N, NamespaceOutcome as O};
     match request {
+        N::CreateGroup(body) => {
+            client
+                .create_group(&body, epoch)
+                .await
+                .map(|cursor| MutationReceipt {
+                    cursor,
+                    outcome: O::Committed,
+                })
+        }
         N::CollapseGroup(body) => {
             client
                 .collapse_group(&body, epoch)
@@ -863,6 +941,9 @@ pub struct SessionFeed {
     /// grant, so it is recorded once per connection and read by the local-write
     /// gate on the home view.
     cityhall: Arc<AtomicBool>,
+    /// Whether the attached Daemon serves read-only, also a handshake property.
+    read_only: Arc<AtomicBool>,
+    version_mismatch: Arc<std::sync::Mutex<Option<VersionMismatch>>>,
     commands: Option<tokio::sync::mpsc::Sender<SessionCommand>>,
     pending: HashMap<String, PendingCommand>,
     pending_creations: HashMap<String, PendingCreation>,
@@ -904,6 +985,8 @@ impl SessionFeed {
             grant: Arc::new(AtomicU64::new(0)),
             native_grant: Arc::new(AtomicU64::new(0)),
             cityhall: Arc::new(AtomicBool::new(false)),
+            read_only: Arc::new(AtomicBool::new(false)),
+            version_mismatch: Arc::default(),
             commands: None,
             pending: HashMap::new(),
             pending_creations: HashMap::new(),
@@ -928,6 +1011,7 @@ impl SessionFeed {
             task.abort();
         }
         self.commands = None;
+        (self.sender, self.receiver) = tokio::sync::watch::channel(None);
     }
 
     pub(crate) fn connect_prepared(&mut self, profile: String, prepared: Option<Prepared>) {
@@ -947,6 +1031,10 @@ impl SessionFeed {
         self.native_grant = native_grant.clone();
         let cityhall = Arc::new(AtomicBool::new(false));
         self.cityhall = cityhall.clone();
+        let read_only = Arc::new(AtomicBool::new(false));
+        self.read_only = read_only.clone();
+        let mismatch_cell = Arc::new(std::sync::Mutex::new(None));
+        self.version_mismatch = mismatch_cell.clone();
         let (commands, requests) = tokio::sync::mpsc::channel::<SessionCommand>(COMMAND_CAPACITY);
         self.commands = Some(commands);
         let (progress, progress_receiver) = tokio::sync::watch::channel(None);
@@ -971,6 +1059,14 @@ impl SessionFeed {
                 let epoch = connection.info().epoch.clone();
                 diagnostics.send_replace(connection.info().owner_diagnostics.clone());
                 cityhall.store(connection.info().cityhall_mode, Ordering::SeqCst);
+                read_only.store(connection.info().read_only, Ordering::SeqCst);
+                let (app_version, pid) =
+                    pinned_daemon(&client, connection.info().app_version.clone()).await;
+                let mismatch = tokio::task::spawn_blocking(move || {
+                    version_mismatch(app_version.as_deref(), pid)
+                })
+                .await?;
+                *mismatch_cell.lock().unwrap() = mismatch;
                 set_grant(&grant, connection.mutations_allowed());
                 set_grant(&native_grant, connection.native_interaction_allowed());
                 quit_control.send_replace(Some(QuitCancellationHandle {
@@ -1116,6 +1212,15 @@ impl SessionFeed {
     /// a narrower mutation policy than the local owner this process runs as.
     pub(crate) fn cityhall_mode(&self) -> bool {
         self.cityhall.load(Ordering::SeqCst)
+    }
+
+    /// True when the attached Daemon was started read-only.
+    pub(crate) fn daemon_read_only(&self) -> bool {
+        self.read_only.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn version_mismatch(&self) -> Option<VersionMismatch> {
+        self.version_mismatch.lock().unwrap().clone()
     }
 
     pub(crate) fn native_interaction_available(&self) -> bool {
@@ -1267,8 +1372,9 @@ impl SessionFeed {
     /// from before the write.
     pub(crate) fn submit_sidebar_view(
         &mut self,
-        patch: crate::daemon::SidebarViewPatch,
+        mut patch: crate::daemon::SidebarViewPatch,
     ) -> anyhow::Result<()> {
+        patch.client = Some(crate::session::config::ClientKind::Tui);
         let lease = self.admitted_lease()?;
         if self.pending_sidebar_view.is_none() {
             self.pending_sidebar_view =
@@ -1285,6 +1391,8 @@ impl SessionFeed {
             patch: crate::daemon::SidebarViewPatch {
                 group_by: patch.group_by.or(queued.group_by),
                 sort: patch.sort.or(queued.sort),
+                client: patch.client,
+                ..Default::default()
             },
             grant: self.grant.clone(),
             lease,
@@ -1461,6 +1569,7 @@ impl SessionFeed {
                 crate::daemon::UpdateDiffBaseBody {
                     base_branch,
                     repo: None,
+                    expected_generation: None,
                 },
             )),
             None,
@@ -2681,8 +2790,18 @@ impl SessionFeed {
     }
 
     #[cfg(test)]
+    pub(crate) fn set_version_mismatch_for_test(&self, mismatch: Option<VersionMismatch>) {
+        *self.version_mismatch.lock().unwrap() = mismatch;
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_cityhall_for_test(&self, cityhall: bool) {
         self.cityhall.store(cityhall, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_read_only_for_test(&self, read_only: bool) {
+        self.read_only.store(read_only, Ordering::SeqCst);
     }
 
     /// Puts a store move on screen for an applied Session. Hold the receiver to keep the lane open.
@@ -2767,6 +2886,38 @@ impl Drop for SessionFeed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_daemon_on_another_aoe_version_is_outdated_unless_it_is_newer() {
+        use super::{compare_versions, VersionOrder::*};
+        // (daemon version, this aoe, expected)
+        let cases = [
+            (Some("1.22.1"), "1.22.1", None),
+            (Some("1.22.0"), "1.22.1", Some(Older)),
+            (Some("1.21.9"), "1.22.1", Some(Older)),
+            (Some("1.22.1-rc.1"), "1.22.1", Some(Older)),
+            (None, "1.22.1", Some(Older)),
+            (Some("not a version"), "1.22.1", Some(Older)),
+            (Some("1.23.0"), "1.22.1", Some(Newer)),
+        ];
+        for (daemon, app, expected) in cases {
+            assert_eq!(
+                compare_versions(daemon, app),
+                expected,
+                "{daemon:?} vs {app}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_outdated_daemon_without_a_verified_peer_is_never_offered_a_restart() {
+        use crate::tui::dialogs::{DaemonAttention, SkewRemedy};
+        let skew = version_mismatch(Some("0.0.1"), None).expect("older Daemon");
+        assert_eq!(
+            skew.attention,
+            DaemonAttention::VersionSkew(SkewRemedy::Manual)
+        );
+    }
 
     #[test]
     fn create_transport_timeout_is_not_reported_as_refusal() {
@@ -3012,6 +3163,120 @@ mod tests {
             }
             drop(feed.commands.take());
             writer.await.unwrap();
+            server.abort();
+            let _ = server.await;
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_outcome_is_sent_once_and_follows_the_next_snapshot() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let requests: [fn() -> SessionRequest; 7] = [
+            || SessionRequest::Trash {
+                body: crate::daemon::TrashSessionBody {
+                    kill_pane: true,
+                    expected_generation: None,
+                    expected_profile: None,
+                },
+                expected_epoch: "test".into(),
+            },
+            || SessionRequest::Restore,
+            || SessionRequest::Purge(crate::daemon::DeleteSessionBody::default()),
+            || {
+                SessionRequest::Mutation(SessionMutation::Archive(
+                    crate::daemon::UpdateArchiveBody {
+                        archived: true,
+                        kill_pane: true,
+                    },
+                ))
+            },
+            || {
+                SessionRequest::Mutation(SessionMutation::Snooze(crate::daemon::UpdateSnoozeBody {
+                    minutes: Some(30),
+                }))
+            },
+            || {
+                SessionRequest::Mutation(SessionMutation::Unread(crate::daemon::UpdateUnreadBody {
+                    unread: true,
+                }))
+            },
+            || {
+                SessionRequest::Mutation(SessionMutation::Pin(
+                    crate::daemon::UpdatePinBody::Unscoped { pinned: true },
+                ))
+            },
+        ];
+        for request in requests {
+            let hits = Arc::new(AtomicUsize::new(0));
+            let counter = hits.clone();
+            let app = axum::Router::new().fallback(move || {
+                let counter = counter.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    axum::http::StatusCode::BAD_GATEWAY
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client = crate::daemon::DaemonClient::new(
+                &format!("http://{}", listener.local_addr().unwrap()),
+                None,
+            )
+            .unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let (mut feed, commands) = feed_with_native_lane();
+            let mut instance = crate::session::Instance::new("before", "/tmp/unknown");
+            instance.id = "row".into();
+            instance.source_profile = "test".into();
+            let row = crate::server::api::sessions::session_response_from_instance(&instance);
+            let mut original = snapshot("test", 1);
+            Arc::make_mut(&mut original)
+                .contents
+                .sessions
+                .push(row.clone());
+            feed.publish_for_test(SessionFeedResult::Snapshot(original.clone()));
+            feed.mark_snapshot_applied(original);
+            let writer = tokio::spawn(run_command_writer(
+                client,
+                "test".into(),
+                feed.grant.clone(),
+                commands,
+                None,
+            ));
+            feed.submit_request("row".into(), request()).unwrap();
+            let errors = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                loop {
+                    let errors = feed.drain_command_errors();
+                    if !errors.is_empty() {
+                        break errors;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("writer reports the 502");
+            assert_eq!(errors.len(), 1);
+            assert!(errors[0].outcome_unknown);
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+            assert!(!feed.can_submit("row"));
+
+            let mut canonical = row;
+            canonical.title = "after".into();
+            let mut next = snapshot("test", 2);
+            Arc::make_mut(&mut next).contents.sessions.push(canonical);
+            feed.publish_for_test(SessionFeedResult::Snapshot(next.clone()));
+            feed.mark_snapshot_applied(next);
+            assert!(feed.drain_command_errors().is_empty());
+            assert_eq!(feed.applied_session("row").unwrap().title, "after");
+            assert!(!feed.can_submit("row"));
+            feed.resolve_indeterminate("row").unwrap();
+            assert!(feed.can_submit("row"));
+            drop(feed.commands.take());
+            writer.await.unwrap();
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                1,
+                "the request is never replayed"
+            );
             server.abort();
             let _ = server.await;
         }

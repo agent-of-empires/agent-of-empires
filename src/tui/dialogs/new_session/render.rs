@@ -159,6 +159,7 @@ impl NewSessionDialog {
         let is_host_only = self.selected_tool_host_only();
         let has_sandbox = self.docker_available && !is_host_only;
         let has_yolo = !self.selected_tool_always_yolo();
+        let has_issue_text = self.has_issue_text();
         let has_structured = self.structured_capable;
         let dialog_width = 80;
         // Captured before the loop below shadows `area` per field, or the
@@ -190,6 +191,9 @@ impl NewSessionDialog {
         }
         if has_yolo {
             constraints.push(Constraint::Length(2)); // YOLO mode checkbox
+        }
+        if has_issue_text {
+            constraints.push(Constraint::Length(2)); // Issue text checkbox
         }
         if !is_host_only {
             constraints.push(Constraint::Length(2)); // Worktree Branch
@@ -392,6 +396,34 @@ impl NewSessionDialog {
             let area = chunks[ci];
             frame.render_widget(Paragraph::new(yolo_line), area);
             self.focusable_rects.push((fields.yolo, area));
+            ci += 1;
+        }
+
+        if has_issue_text {
+            let focused = self.focused_field == fields.issue_text;
+            let on = self.issue_text_enabled;
+            let label_style = if focused {
+                Style::default().fg(theme.accent).underlined()
+            } else {
+                Style::default().fg(theme.text)
+            };
+            let state_style = if on {
+                Style::default().fg(theme.accent)
+            } else {
+                Style::default().fg(theme.dimmed)
+            };
+            let line = Line::from(vec![
+                Span::styled("Issue text:", label_style),
+                Span::raw(" "),
+                Span::styled(if on { "[x]" } else { "[ ]" }, state_style),
+                Span::styled(
+                    " Add the GitHub issue to the prompt. Not checked by AoE.",
+                    state_style,
+                ),
+            ]);
+            let area = chunks[ci];
+            frame.render_widget(Paragraph::new(line), area);
+            self.focusable_rects.push((fields.issue_text, area));
             ci += 1;
         }
 
@@ -1417,6 +1449,7 @@ impl NewSessionDialog {
             + if has_profile_selection { 3 } else { 0 }
             + if has_tool_selection { 3 } else { 0 }
             + if has_sandbox { 3 } else { 0 }
+            + if self.has_issue_text() { 3 } else { 0 }
             + if show_sandbox_options_help { 12 } else { 0 }
             + 3;
 
@@ -1442,6 +1475,7 @@ impl NewSessionDialog {
                 "Profile" => has_profile_selection,
                 "Tool" => has_tool_selection,
                 "YOLO Mode" => !self.selected_tool_always_yolo(),
+                "Issue text" => self.has_issue_text(),
                 "Sandbox" => has_sandbox,
                 "Image" | "Environment" | "Host hook env" => show_sandbox_options_help,
                 _ => true,

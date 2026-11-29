@@ -96,23 +96,39 @@ pub(super) fn document<'a>(
                 continue;
             }
             Kind::UserPrompt => {
-                let text =
-                    if row.origin_plugin.is_none() && context.list_length(row.attachments)? == 0 {
-                        row.text
-                    } else {
-                        let mut writer = context.spool.writer();
-                        if let Some(plugin) = row.origin_plugin {
-                            writer.write_all(b"[plugin ")?;
-                            context.spool.copy_to(plugin, &mut writer)?;
-                            writer.write_all(b"] ")?;
+                let text = if row.origin_plugin.is_none()
+                    && row.origin_session.is_none()
+                    && context.list_length(row.attachments)? == 0
+                {
+                    row.text
+                } else {
+                    let mut writer = context.spool.writer();
+                    if let Some(plugin) = row.origin_plugin {
+                        writer.write_all(b"[plugin ")?;
+                        context.spool.copy_to(plugin, &mut writer)?;
+                        writer.write_all(b"] ")?;
+                    } else if let Some(session) = row.origin_session {
+                        let source = context.spool.view(session)?;
+                        let mut cursor =
+                            pulldown_cmark::disk::Cursor::new(&source, 0..session.len)?;
+                        for _ in 0..8 {
+                            if cursor.next_char()?.is_none() {
+                                break;
+                            }
                         }
-                        context.spool.copy_to(row.text, &mut writer)?;
-                        let attachments = context.list_length(row.attachments)?;
-                        if attachments != 0 {
-                            write!(&mut writer, " [{attachments} attachment(s)]")?;
-                        }
-                        writer.finish()?
-                    };
+                        writer.write_all(b"[session ")?;
+                        context
+                            .spool
+                            .copy_to(session.subrange(0..cursor.position())?, &mut writer)?;
+                        writer.write_all(b"] ")?;
+                    }
+                    context.spool.copy_to(row.text, &mut writer)?;
+                    let attachments = context.list_length(row.attachments)?;
+                    if attachments != 0 {
+                        write!(&mut writer, " [{attachments} attachment(s)]")?;
+                    }
+                    writer.finish()?
+                };
                 user(&source, &mut document, text, theme)?;
                 document.blank_lines(1)?;
             }

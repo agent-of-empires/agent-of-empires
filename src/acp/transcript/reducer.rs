@@ -244,6 +244,7 @@ impl<B: Backend> Core<B> {
                 merged_prompt_ids,
                 synthesized,
                 origin_plugin,
+                origin_session,
             } => {
                 self.begin_turn();
                 if synthesized {
@@ -262,6 +263,9 @@ impl<B: Backend> Core<B> {
                 )?;
                 row.attachments = self.backend.retain_attachments(attachments)?;
                 row.origin_plugin = origin_plugin
+                    .map(|value| self.backend.retain(value))
+                    .transpose()?;
+                row.origin_session = origin_session
                     .map(|value| self.backend.retain(value))
                     .transpose()?;
                 row.merged_prompt_ids = self.backend.retain_prompt_ids(merged_prompt_ids)?;
@@ -961,6 +965,7 @@ impl<B: Backend> Core<B> {
             output: B::Output::default(),
             attachments: B::Attachments::default(),
             origin_plugin: None,
+            origin_session: None,
             merged_prompt_ids: B::PromptIds::default(),
             diff_comments: None,
             elicitation_answers: B::Answers::default(),

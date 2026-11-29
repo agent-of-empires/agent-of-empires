@@ -105,6 +105,7 @@ async fn retained_queue_drain_retry_preserves_merged_ids_without_duplicate_rows(
         merged_prompt_ids: vec!["queued-second".into(), "queued-third".into()],
         synthesized: false,
         origin_plugin: None,
+        origin_session: None,
         origin: crate::daemon::PromptOrigin::Unknown,
     };
     for sequence in 1..=2 {

@@ -59,6 +59,12 @@ function listValidator(validation: SettingsValidation): ((value: string) => stri
 /** Custom widgets that edit a map or many values, so they need the row's full width. */
 const WIDE_CUSTOM_WIDGETS = new Set(["logging-targets", "smart-rename-model", "acp-defaults"]);
 
+/** Composites the row names as a group: they have no single control for the label to focus. */
+function isGroup(d: SettingsFieldDescriptor): boolean {
+  const w = d.widget;
+  return w.kind === "list" || w.kind === "object_list" || (w.kind === "custom" && WIDE_CUSTOM_WIDGETS.has(w.id));
+}
+
 function placement(d: SettingsFieldDescriptor): ControlPlacement {
   const w = d.widget;
   switch (w.kind) {
@@ -243,7 +249,7 @@ export function SchemaSection({
         data-settings-field={`${d.section}.${d.field}`}
         className={isTarget ? "animate-settings-highlight" : undefined}
       >
-        <SettingRow descriptor={d} placement={placement(d)} hideKey={hideKeys}>
+        <SettingRow descriptor={d} placement={placement(d)} group={isGroup(d)} hideKey={hideKeys}>
           {(row) => node(row)}
         </SettingRow>
       </div>
