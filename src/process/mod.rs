@@ -1808,7 +1808,10 @@ impl RunnerProcessGuard {
         let mut owned = std::collections::HashSet::from([self.pid]);
         let mut unproven = false;
         // The walk is in parent-first order, so a parent is accepted before its children.
-        for pid in platform::collect_pid_tree(self.pid) {
+        let Some(tree) = platform::collect_descendant_pids(self.pid) else {
+            return Ok((handles, true));
+        };
+        for pid in tree {
             if pid == self.pid {
                 continue;
             }
@@ -1826,9 +1829,13 @@ impl RunnerProcessGuard {
             };
             // The parent is read after the handle pins the incarnation, and only trusted if that
             // incarnation is still alive: a PID reused since the walk has an unrelated parent.
-            let parent = platform::process_parent(pid).ok().flatten();
-            let still_alive = handle.physically_exited().is_ok_and(|exited| !exited);
-            if still_alive && parent.is_some_and(|parent| owned.contains(&parent)) {
+            let (Ok(parent), Ok(exited)) =
+                (platform::process_parent(pid), handle.physically_exited())
+            else {
+                unproven = true;
+                continue;
+            };
+            if !exited && parent.is_some_and(|parent| owned.contains(&parent)) {
                 owned.insert(pid);
                 handles.push(handle);
             }
@@ -2789,6 +2796,22 @@ mod tests {
                 Instant::now() < deadline,
                 "the child never ran in its own group"
             );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // The runner's exec changes its macOS identity, so capture only after it.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let comm = Command::new("ps")
+                .args(["-o", "comm=", "-p", &runner.id().to_string()])
+                .output()
+                .unwrap();
+            if String::from_utf8_lossy(&comm.stdout)
+                .trim()
+                .ends_with("cat")
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the runner never exec'd cat");
             std::thread::sleep(Duration::from_millis(10));
         }
         let birth = runner_birth_identity(runner.id()).unwrap().unwrap();

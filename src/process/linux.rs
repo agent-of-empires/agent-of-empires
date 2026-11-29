@@ -2512,11 +2512,11 @@ pub(super) fn collect_pid_tree(pid: u32) -> Vec<u32> {
     pids
 }
 
-pub(super) fn build_children_map() -> HashMap<u32, Vec<u32>> {
+fn try_children_map() -> Option<HashMap<u32, Vec<u32>>> {
     let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
     let proc_dir = Path::new("/proc");
     let Ok(entries) = fs::read_dir(proc_dir) else {
-        return children_map;
+        return None;
     };
 
     for entry in entries.flatten() {
@@ -2537,7 +2537,19 @@ pub(super) fn build_children_map() -> HashMap<u32, Vec<u32>> {
         }
     }
 
-    children_map
+    Some(children_map)
+}
+
+pub(super) fn build_children_map() -> HashMap<u32, Vec<u32>> {
+    try_children_map().unwrap_or_default()
+}
+
+/// `pid`'s descendants, or `None` when the process table could not be read.
+pub(super) fn collect_descendant_pids(pid: u32) -> Option<Vec<u32>> {
+    let children_map = try_children_map()?;
+    let mut pids = vec![pid];
+    super::collect_descendants_from_map(pid, &children_map, &mut pids);
+    Some(pids)
 }
 
 /// One `/proc` walk deciding, for each candidate `i`, whether a live process

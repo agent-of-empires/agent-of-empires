@@ -1831,18 +1831,18 @@ pub(super) fn collect_pid_tree(pid: u32) -> Vec<u32> {
     pids
 }
 
-pub(super) fn build_children_map() -> HashMap<u32, Vec<u32>> {
+fn try_children_map() -> Option<HashMap<u32, Vec<u32>>> {
     let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
 
     let Ok(Some(output)) = crate::process::run_with_timeout(
         Command::new("ps").args(["-o", "pid=,ppid=", "-A"]),
         std::time::Duration::from_secs(5),
     ) else {
-        return children_map;
+        return None;
     };
 
     if !output.status.success() {
-        return children_map;
+        return None;
     }
 
     for line in String::from_utf8_lossy(&output.stdout).lines() {
@@ -1854,7 +1854,19 @@ pub(super) fn build_children_map() -> HashMap<u32, Vec<u32>> {
         }
     }
 
-    children_map
+    Some(children_map)
+}
+
+pub(super) fn build_children_map() -> HashMap<u32, Vec<u32>> {
+    try_children_map().unwrap_or_default()
+}
+
+/// `pid`'s descendants, or `None` when the process table could not be read.
+pub(super) fn collect_descendant_pids(pid: u32) -> Option<Vec<u32>> {
+    let children_map = try_children_map()?;
+    let mut pids = vec![pid];
+    super::collect_descendants_from_map(pid, &children_map, &mut pids);
+    Some(pids)
 }
 
 /// One `ps -A -ww -E -o command=` fork deciding, for each candidate `i`,
