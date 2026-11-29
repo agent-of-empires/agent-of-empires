@@ -690,8 +690,8 @@ fn refusal(error: DaemonClientError) -> anyhow::Error {
             code: Some(ApiErrorCode::InvalidSnoozeDuration),
             ..
         } => anyhow::anyhow!(
-            "session.snooze_duration_minutes in the profile config must be between 1 and {} \
-             minutes; fix the setting or pass --minutes",
+            "session.snooze_duration_minutes could not be read from the profile config or is \
+             outside 1..{}; fix the config or pass --minutes",
             crate::session::config::SNOOZE_MAX_MINUTES
         ),
         error => anyhow::anyhow!("{}", super::terminal_text(&error.to_string())),
@@ -3862,8 +3862,8 @@ mod daemon_route_tests {
         let error = client.restore_session("snooze", "epoch").await.unwrap_err();
         assert_eq!(
             super::refusal(error).to_string(),
-            "session.snooze_duration_minutes in the profile config must be between 1 and 43200 \
-             minutes; fix the setting or pass --minutes"
+            "session.snooze_duration_minutes could not be read from the profile config or is \
+             outside 1..43200; fix the config or pass --minutes"
         );
         let error = client.restore_session("busy", "epoch").await.unwrap_err();
         assert!(restore_refusal(error).to_string().contains("busy"));

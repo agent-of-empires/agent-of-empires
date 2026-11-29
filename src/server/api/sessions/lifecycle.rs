@@ -5159,9 +5159,15 @@ pub async fn update_session_snooze(
     };
 
     let minutes = if body.use_default {
-        let minutes = crate::session::config::profile_config::resolve_config_or_warn(&profile)
-            .session
-            .snooze_duration_minutes;
+        let minutes = match crate::session::config::profile_config::resolve_config(&profile) {
+            Ok(config) => config.session.snooze_duration_minutes,
+            Err(e) => {
+                return crate::server::api::api_error_with_code_header(
+                    crate::daemon::ApiErrorCode::InvalidSnoozeDuration,
+                    format!("could not read the config for profile '{profile}': {e:#}"),
+                );
+            }
+        };
         if let Err(msg) = crate::session::validate_snooze_duration(minutes as u64) {
             return crate::server::api::api_error_with_code_header(
                 crate::daemon::ApiErrorCode::InvalidSnoozeDuration,
