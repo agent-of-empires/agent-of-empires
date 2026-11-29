@@ -8,7 +8,7 @@ use rusqlite::Connection;
 
 use aoe_plugin_api::acp::ApprovalClass;
 
-use crate::acp::agent_profiles::ResolvedProfile;
+use crate::acp::agent_profiles::AgentProfile;
 use crate::acp::option_catalog::AgentOptionEntry;
 use crate::acp::state::ConfigOptionCategory;
 use crate::events;
@@ -41,12 +41,11 @@ pub(crate) enum ModeDecision {
 }
 
 pub(crate) fn classify_mode(
-    resolved: &ResolvedProfile,
+    profile: &AgentProfile,
     mode_id: Option<&str>,
     catalog: Option<&AgentOptionEntry>,
 ) -> ModeDecision {
-    let profile = &resolved.profile;
-    let reviewed = resolved.reviewed();
+    let reviewed = profile.reviewed;
 
     let Some(mode_id) = mode_id else {
         return ModeDecision::Class(if reviewed {
@@ -263,8 +262,6 @@ mod tests {
         use ApprovalClass::*;
         use ModeDecision::*;
         let catalog = catalog_with_modes(&["default", "plan", "acceptEdits", "customMode"]);
-        let registry =
-            std::sync::Arc::new(crate::plugin::PluginRegistry::from_test_plugins(Vec::new()));
 
         // agent, mode, catalog discovered, decision
         let cases = [
@@ -289,12 +286,8 @@ mod tests {
             ("shady-agent", Some("acceptEdits"), false, Class(Unattended)),
         ];
         for (agent, mode, discovered, expected) in cases {
-            let resolved = crate::acp::agent_profiles::resolve_for(
-                registry.clone(),
-                agent,
-                std::iter::empty(),
-            );
-            let seen = classify_mode(&resolved, mode, discovered.then_some(&catalog));
+            let profile = crate::acp::agent_profiles::resolve(agent);
+            let seen = classify_mode(profile, mode, discovered.then_some(&catalog));
             assert_eq!(seen, expected, "{agent} {mode:?} discovered={discovered}");
         }
     }

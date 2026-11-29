@@ -370,14 +370,6 @@ impl DeclaredAgent {
     fn plugin_id(&self) -> &str {
         self.registry.all()[self.plugin_index].id()
     }
-
-    /// Whether the declaring plugin is in a reserved namespace.
-    pub(crate) fn reserved_namespace(&self) -> bool {
-        self.registry.all()[self.plugin_index]
-            .manifest
-            .id
-            .is_reserved_namespace()
-    }
 }
 
 /// Whether any active plugin declares a launch command for `tool`.
@@ -4092,15 +4084,14 @@ command = "acme-omp-shim"
     }
 
     #[test]
-    fn a_plugin_profile_resolves_by_selection_and_reviews_by_namespace() {
+    fn a_plugin_profile_resolves_by_selection() {
         use crate::acp::agent_profiles::{resolve_for, to_wire, ProfileSource};
-        // (plugins, tool, source, clear aliases, reviewed)
+        // (plugins, tool, source, clear aliases)
         type Case = (
             Vec<(String, bool)>,
             &'static str,
             ProfileSource,
             Vec<&'static str>,
-            bool,
         );
         let cases: Vec<Case> = vec![
             // A new tool id has no core entry: the plugin supplies the profile.
@@ -4110,9 +4101,8 @@ command = "acme-omp-shim"
                     true,
                 )],
                 "fresh",
-                ProfileSource::Plugin { reviewed: false },
+                ProfileSource::Plugin,
                 vec!["/reset"],
-                false,
             ),
             // An ordinary plugin cannot replace the bundled claude profile.
             (
@@ -4123,18 +4113,16 @@ command = "acme-omp-shim"
                 "claude",
                 ProfileSource::Core,
                 vec!["/clear"],
-                true,
             ),
-            // A reserved plugin replaces it, and is reviewed.
+            // A reserved plugin replaces it.
             (
                 vec![(
                     profile_manifest("aoe.claude", "claude", "clear_aliases = [\"/wipe\"]\n"),
                     true,
                 )],
                 "claude",
-                ProfileSource::Plugin { reviewed: true },
+                ProfileSource::Plugin,
                 vec!["/wipe"],
-                true,
             ),
             // A disabled plugin declares nothing.
             (
@@ -4145,19 +4133,15 @@ command = "acme-omp-shim"
                 "fresh",
                 ProfileSource::Default,
                 vec![],
-                false,
             ),
-            // A core profile outside the reviewed set stays unreviewed.
-            (vec![], "opencode", ProfileSource::Core, vec!["/new"], false),
-            (vec![], "codex", ProfileSource::Core, vec!["/new"], true),
-            (vec![], "unknown", ProfileSource::Default, vec![], false),
+            (vec![], "codex", ProfileSource::Core, vec!["/new"]),
+            (vec![], "unknown", ProfileSource::Default, vec![]),
         ];
-        for (index, (plugins, tool, source, clear, reviewed)) in cases.into_iter().enumerate() {
+        for (index, (plugins, tool, source, clear)) in cases.into_iter().enumerate() {
             let resolved = resolve_for(test_registry(&plugins), tool, std::iter::empty());
             let context = format!("case {index} {tool}");
             assert_eq!(resolved.source, source, "{context}");
             assert_eq!(resolved.profile.clear_aliases, clear, "{context}");
-            assert_eq!(resolved.reviewed(), reviewed, "{context}");
             let wire = to_wire(&resolved.profile, false);
             assert_eq!(wire.clear_aliases, clear, "{context}");
         }
@@ -4181,25 +4165,56 @@ command = "acme-omp-shim"
     }
 
     #[test]
-    fn a_shadowing_custom_agent_gets_the_unreviewed_profile() {
-        use crate::acp::agent_profiles::{resolve_for, ProfileSource};
+    fn a_plugin_profile_never_changes_approval_classification() {
+        use crate::acp::agent_profiles::{resolve, resolve_for, to_wire};
         use crate::plugin::automation_policy::{classify_mode, ModeDecision};
-        use aoe_plugin_api::acp::ApprovalClass;
+        use aoe_plugin_api::acp::ApprovalClass::{Interactive, Unattended};
+        // (plugin id, tool, mode, wire clear alias, classification)
+        let cases = [
+            // An unfeatured aoe.* dev plugin with a new tool id: presented, never reviewed.
+            ("aoe.fresh", "fresh", None, "/reset", Unattended),
+            ("aoe.fresh", "fresh", Some("default"), "/reset", Unattended),
+            // An aoe.* plugin for claude: its profile is presented, core still classifies.
+            ("aoe.claude", "claude", None, "/wipe", Interactive),
+            (
+                "aoe.claude",
+                "claude",
+                Some("default"),
+                "/wipe",
+                Interactive,
+            ),
+        ];
+        for (id, tool, mode, alias, expected) in cases {
+            let registry = test_registry(&[(
+                profile_manifest(id, tool, &format!("clear_aliases = [\"{alias}\"]\n")),
+                true,
+            )]);
+            let resolved = resolve_for(registry, tool, std::iter::empty());
+            assert_eq!(to_wire(&resolved.profile, false).clear_aliases, [alias]);
+            // The profile admission and the mode lists classify with ignores plugins, custom
+            // agents and `agent_acp_cmd` overrides.
+            assert_eq!(
+                classify_mode(resolve(tool), mode, None),
+                ModeDecision::Class(expected),
+                "{id} {tool} {mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_shadowing_custom_agent_gets_no_plugin_profile() {
+        use crate::acp::agent_profiles::{resolve_for, ProfileSource};
         let registry = test_registry(&[(
             profile_manifest("aoe.fresh", "fresh", "clear_aliases = [\"/reset\"]\n"),
             true,
         )]);
         let plugin = resolve_for(registry.clone(), "fresh", std::iter::empty());
-        assert_eq!(plugin.source, ProfileSource::Plugin { reviewed: true });
+        assert_eq!(plugin.source, ProfileSource::Plugin);
         assert_eq!(plugin.profile.clear_aliases, ["/reset"]);
 
         let custom = resolve_for(registry, "fresh", ["fresh"]);
         assert_eq!(custom.source, ProfileSource::Default);
         assert!(custom.profile.clear_aliases.is_empty());
-        assert_eq!(
-            classify_mode(&custom, None, None),
-            ModeDecision::Class(ApprovalClass::Unattended)
-        );
     }
 
     #[test]

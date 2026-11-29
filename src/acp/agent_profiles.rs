@@ -524,7 +524,7 @@ pub fn resolve_with_config(
     session: &crate::session::config::SessionConfig,
 ) -> Arc<AgentProfile> {
     let resolved = resolve_for(registry, key, custom_agent_names(session));
-    if matches!(resolved.source, ProfileSource::Plugin { .. }) {
+    if matches!(resolved.source, ProfileSource::Plugin) {
         return resolved.profile;
     }
     match session.clear_alias_profile(key) {
@@ -556,14 +556,11 @@ pub fn resolve(key: &str) -> &'static AgentProfile {
     core_profile(key).unwrap_or(&DEFAULT)
 }
 
-/// Where a resolved profile came from. It decides whether automation trusts the agent's modes.
+/// Where a resolved profile came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProfileSource {
     Core,
-    /// A plugin declaration; `reviewed` when the plugin is in a reserved namespace.
-    Plugin {
-        reviewed: bool,
-    },
+    Plugin,
     Default,
 }
 
@@ -573,23 +570,11 @@ pub struct ResolvedProfile {
     pub source: ProfileSource,
 }
 
-impl ResolvedProfile {
-    /// Whether the agent's mode taxonomy is reviewed: a reviewed core profile or a reserved
-    /// plugin. Anything else fails closed.
-    pub fn reviewed(&self) -> bool {
-        match self.source {
-            ProfileSource::Core => self.profile.reviewed,
-            ProfileSource::Plugin { reviewed } => reviewed,
-            ProfileSource::Default => false,
-        }
-    }
-}
-
 /// The profile of a `key` no plugin declares a profile for, which no custom agent can shadow,
 /// so it needs no session config. `None` when a plugin declaration carries a `profile`.
 pub fn resolve_undeclared(key: &str) -> Option<Arc<AgentProfile>> {
     let resolved = resolve_for(crate::plugin::registry(), key, std::iter::empty());
-    (!matches!(resolved.source, ProfileSource::Plugin { .. })).then_some(resolved.profile)
+    (!matches!(resolved.source, ProfileSource::Plugin)).then_some(resolved.profile)
 }
 
 /// [`resolve_undeclared`] for a built-in `key`: the profile that needs no session config.
@@ -611,9 +596,7 @@ pub fn resolve_for<'a>(
         if let Some(declaration) = &agent.contribution().profile {
             return ResolvedProfile {
                 profile: Arc::new(AgentProfile::from_declaration(key, declaration)),
-                source: ProfileSource::Plugin {
-                    reviewed: agent.reserved_namespace(),
-                },
+                source: ProfileSource::Plugin,
             };
         }
     }
