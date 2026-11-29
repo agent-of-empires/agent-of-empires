@@ -35,9 +35,16 @@ export function recreateContainerBlock(s: SessionResponse, archived: boolean): R
 export const canRecreateContainer = (s: SessionResponse, archived: boolean) =>
   recreateContainerBlock(s, archived) === null;
 
-/** The title the startup error screen's Recreate container needs, or undefined when it isn't offered. */
-export const recreateContainerTitle = (s: SessionResponse) =>
-  canRecreateContainer(s, !!s.archived_at) ? s.title : undefined;
+/** What Recreate container needs on a Session's screens: offered when `block` is null, named by `title`. */
+export interface RecreateContainer {
+  block: RecreateContainerBlock | null;
+  title: string;
+}
+
+export const recreateContainer = (s: SessionResponse): RecreateContainer => ({
+  block: recreateContainerBlock(s, !!s.archived_at),
+  title: s.title,
+});
 
 const ELIGIBLE: Record<SessionAction, (s: SessionResponse, archived: boolean) => boolean> = {
   stop: (s) => !["Stopped", "Deleting", "Creating"].includes(s.status),
@@ -59,6 +66,10 @@ const ELIGIBLE: Record<SessionAction, (s: SessionResponse, archived: boolean) =>
   showOnly: (s) => !s.trashed_at,
   openOwnWindow: (s) => !s.trashed_at,
 };
+
+/** Whether one Session may take `action`, as its sidebar row menu decides. */
+export const sessionActionEligible = (action: SessionAction, s: SessionResponse) =>
+  ELIGIBLE[action](s, !!s.archived_at);
 
 export type SessionActionTargets = Record<SessionAction, SessionResponse[]>;
 

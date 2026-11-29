@@ -57,9 +57,10 @@ without a token. To connect an agent, see
 | --- | --- | --- |
 | `list_sessions` | `state` (`live`, default, or `all`), `group` (exact path and descendants), `children_of` (direct parent id) | The `{sessions, workspace_ordering}` envelope from the published canonical snapshot. |
 | `whoami` | none | `{session}`: the calling session (same row shape as `GET /api/sessions`) when the request carries its own session credential, `null` otherwise. |
-| `create_session` | `path`, `tool`, and optionally `title`, `view` (`terminal`, default, or `structured`), `agent_name`, `agent_model`, `agent_effort`, `group`, `worktree_enabled`, `worktree_branch`, `create_new_branch`, `base_branch`, `sandbox`, `sandbox_image`, `yolo_mode`, `profile`, `prompt`, `parent_session_id`, `idempotency_key` | `{session, fresh, prompt_sent, prompt_delivery, prompt_error?}`. `fresh` is false when `idempotency_key` matched an earlier create, whose session it returns. `prompt_delivery` is one of: `none` (no `prompt`); `pending_initial_turn` (a structured session stored it as its first turn); `sent` (typed into a terminal session once its agent's status rules show an empty or live input box); `blocked_waiting` (the terminal agent is waiting on a dialog, such as Claude's folder-trust question, so nothing was typed: a person answers it in the terminal, then `send` the prompt); `not_ready` (the terminal agent did not reach its input prompt within 30 s, so nothing was typed; an agent without a status manifest has no input-prompt rule to read, so it gets `not_ready` at once. `send` can deliver the prompt, but it has no dialog check for such an agent either, so check the pane first (`read_output`)); `ignored` (the session was ignored, because another session manages it, before the prompt could be typed, so nothing was typed: take ownership back, then `send` the prompt); `not_running` (the terminal session did not start); `replayed` (a retry of an earlier create with the same key; the prompt is not delivered again, and the first create's outcome is not reported, so read it with `read_output`); `failed` (typing it failed). `prompt_error` explains `failed`, `blocked_waiting`, `not_ready` and `ignored`. A `prompt` that strips to nothing is refused with `invalid_request`. An omitted `parent_session_id` defaults to the calling session when that session is top-level, in the profile being created in, and no `group` is given; otherwise the new session is top-level. |
-| `send` | `session_id`, `message` | `{disposition, reason?, queued_id?, seq?}`. A structured session reports `sent`, `steered` or `queued` and the prompt's event `seq`; a terminal session reports `sent` with no seq. A message that strips to nothing is refused with `invalid_request` in either view. A terminal session is refused with `waiting`, and nothing is typed, when its agent's status rules detect a dialog or question waiting on a person (such as Claude's folder-trust question), or, for an agent with a status manifest, when its pane can't be captured. This check is only as good as those rules: a dialog they don't recognise, or any pane of an agent without a status manifest, is typed into, so `send` is not a way to keep an agent's questions or approvals for a person. HTTP `POST /send` still types into such a pane. A stopped terminal session is refused with `not_running`; `send` doesn't start it. A structured prompt that was recorded before its agent stopped is refused with `send_failed`; `read_output` shows it, so don't resend it. A structured prompt held for the sandbox login, or because the session's `before_start` hook failed, stays in the queue and is refused with `send_failed` naming its `queued_id`; it goes out after the login, so don't resend it. |
+| `create_session` | `path`, `tool`, and optionally `title`, `view` (`terminal`, default, or `structured`), `agent_name`, `agent_model`, `agent_effort`, `group`, `worktree_enabled`, `worktree_branch`, `create_new_branch`, `base_branch`, `sandbox`, `sandbox_image`, `yolo_mode`, `profile`, `prompt`, `parent_session_id`, `idempotency_key` | `{session, fresh, prompt_sent, prompt_delivery, prompt_error?, prompt_error_code?}`. `fresh` is false when `idempotency_key` matched an earlier create, whose session it returns. `prompt_delivery` is one of: `none` (no `prompt`); `pending_initial_turn` (a structured session stored it as its first turn); `sent` (typed into a terminal session once its agent's status rules show an empty or live input box); `blocked_waiting` (the terminal agent is waiting on a dialog, such as Claude's folder-trust question, so nothing was typed: a person answers it in the terminal, then `send` the prompt); `not_ready` (the terminal agent did not reach its input prompt within 30 s, or its input box held a person's unsent text, so nothing was typed; an agent without a status manifest has no input-prompt rule to read, so it gets `not_ready` at once. `send` can deliver the prompt, but it has no dialog check for such an agent either, so check the pane first (`read_output`)); `ignored` (the session was ignored, because another session manages it, before the prompt could be typed, so nothing was typed: take ownership back, then `send` the prompt); `not_running` (the terminal session did not start); `replayed` (a retry of an earlier create with the same key; the prompt is not delivered again, and the first create's outcome is not reported, so read it with `read_output`); `failed` (typing it failed). `prompt_error` explains `failed`, `blocked_waiting`, `not_ready` and `ignored`. `prompt_error_code` is `input_line_busy` when the input box held a person's draft, the code `send` returns for one; it is absent otherwise. With `input_line_busy`, nothing was typed, whether `prompt_delivery` is `not_ready` or `failed`: once the draft clears, `send` the prompt to the returned session, since a retried create with the same key is `replayed` and doesn't deliver it. A `prompt` that strips to nothing is refused with `invalid_request`. An omitted `parent_session_id` defaults to the calling session when that session is top-level, in the profile being created in, and no `group` is given; otherwise the new session is top-level. |
+| `send` | `session_id`, `message` | `{disposition, reason?, queued_id?, seq?}`. A structured session reports `sent`, `steered` or `queued` and the prompt's event `seq`; a terminal session reports `sent` with no seq. A message that strips to nothing is refused with `invalid_request` in either view. A terminal session is refused with `waiting`, and nothing is typed, when its agent's status rules detect a dialog or question waiting on a person (such as Claude's folder-trust question), or, for an agent with a status manifest, when its pane can't be captured. It is refused with `input_line_busy`, without waiting, when Claude Code's input box holds text a person typed and has not sent. This check is only as good as those rules: a dialog they don't recognise, or any pane of an agent without a status manifest, is typed into, so `send` is not a way to keep an agent's questions or approvals for a person. HTTP `POST /send` still types into such a pane. A stopped terminal session is refused with `not_running`; `send` doesn't start it. A structured prompt that was recorded before its agent stopped is refused with `send_failed`; `read_output` shows it, so don't resend it. A structured prompt held for the sandbox login, or because the session's `before_start` hook failed, stays in the queue and is refused with `send_failed` naming its `queued_id`; it goes out after the login, so don't resend it. |
 | `send_to_parent` | `message` | What `send` returns, for a prompt sent to the calling session's parent. Listed in `tools/list` only when the caller has a parent in its own profile that is neither archived nor trashed; otherwise refused with `no_parent`. |
+| `suggest_session` | `title`, `prompt`, and optionally `reason`, `project`, `id` | `{id}`. Adds a suggestion under Suggested sessions (the built-in Agent provider, [guide](guides/suggested-sessions.md#without-a-plugin)); the same `id` replaces it. The item's source reads as the calling session's title. |
 | `read_output` | `session_id`, `since` and `raw` (structured), `lines` (terminal, 1 to 2000, default 200) | A structured session's transcript after `since` as text, or its raw events, with `next_since` and `has_more`; a terminal session's pane capture. A text page holds whole events up to 48 KB, so following `next_since` reads every event once; one event that alone renders past 48 KB comes back whole as the only event on its page. |
 | `wait_for` | `session_id`, and optionally `states` (HTTP status spellings; default `Idle`, `Waiting`, `Stopped`, `Error`), `timeout_s` (default 60, at most 300), `after_seq` (structured) | `{status, timed_out, messages?, next_since?, has_more?, pending_approvals}`. Returns as soon as the status is in `states`, including when it already is; on timeout, `timed_out` is true and `status` is the current one. With `after_seq` (the `seq` from `send`), `Idle` counts only once that turn has ended, and `messages` is the transcript after it, paged like `read_output`; a terminal session ignores it. A session being deleted is refused with `not_found`, and a daemon shutting down with `busy`. |
 | `list_approvals` | `session_id` | `{approvals}`: a structured session's pending approvals, each `{nonce, tool_name, summary, destructive, choice, options}`. Empty for a terminal session, or while the agent is not running. |
@@ -78,14 +79,14 @@ caller, so one session can list every session.
 Every tool declares an `outputSchema` and returns `structuredContent`. A refusal is a
 tool error (`isError`) whose `structuredContent` carries a `code`, such as
 `read_only`, `not_found`, `not_running`, `busy` (retryable), `invalid_request`,
-`waiting` (a terminal pane shows a dialog), `send_failed`, `internal`, `no_parent`, `parent_not_found`, `parent_is_sub_session` or
+`waiting` (a terminal pane shows a dialog), `input_line_busy` (a terminal agent's input box holds a person's unsent text), `send_failed`, `internal`, `no_parent`, `parent_not_found`, `parent_is_sub_session` or
 `hooks_need_trust`, and a `message`.
 `create_session` takes no hook-trust, callback, command-override, environment or
 fork fields, so repository hooks that need approval are refused with
 `hooks_need_trust` until someone trusts them in the dashboard.
 Listing does not persist workspace ordering or rebuild rows from mutable state.
 Read-only mode permits `list_sessions`, `whoami`, `read_output`, `wait_for` and
-`list_approvals`, and refuses `create_session`, `send`, `send_to_parent` and `approve`
+`list_approvals`, and refuses `create_session`, `send`, `send_to_parent`, `suggest_session` and `approve`
 with `read_only`. CityHall rejects `POST /mcp` with `403`,
 as it does other non-allowlisted POST routes, including over the owner socket.
 MCP POST requests remain tracked runtime work: shutdown interrupts them, and a
@@ -415,6 +416,69 @@ Display-update failures must not fail the migration.
 Use canonical snapshots and mutation receipts to settle the original operation;
 a disconnect does not cancel admitted work or authorize replay.
 
+## PATCH /api/sidebar-view
+
+Change the one sidebar grouping and sort the Daemon owns. The body is
+
+```json
+{
+  "group_by": "project" | "group",
+  "sort": "custom" | "newest" | "name",
+  "client": "tui" | "web",
+  "web_plugin_sort": "Cost" | null
+}
+```
+
+An omitted field keeps its value; unknown fields are refused with 422. The
+response is the whole value, with the mutation receipt headers, and every Client
+receives it as `sidebar_view` in the runtime snapshot and shows it. Refused under
+`--read-only` and in CityHall mode.
+
+- `client` names the sending Client's kind. When the patch changes the grouping
+  or the sort, the Daemon records it as `changed_by`; a patch that changes
+  neither keeps the previous `changed_by`. A Client uses `changed_by` to say why
+  its list moved, and stays silent when it names its own kind.
+- `web_plugin_sort` is the label (1 to 64 characters, else 400) of a plugin sort
+  a web dashboard applies in place of `sort`. Plugin sorts run only in browsers,
+  so other Clients keep `sort` and may say a plugin sort is on. `null` clears
+  it, and so does a patch with `"client": "web"` that sets `sort` without
+  `web_plugin_sort`; an explicit `web_plugin_sort` in the same patch wins. The Daemon
+  keeps it in memory only, so a restart clears it; the browser that set it
+  clears it when its page unloads, or on its next load if that clear was lost.
+  With several browsers the marker is the last one set, and any of them can clear it.
+
+The value as published:
+
+```json
+{ "group_by": "project", "sort": "custom", "changed_by": "web", "web_plugin_sort": "Cost" }
+```
+
+`changed_by` and `web_plugin_sort` are omitted while unset.
+
+## POST /api/groups
+
+Create a Group. The body is
+
+```json
+{ "profile": "default", "path": "work/api", "sessions": ["<session id>"] }
+```
+
+With `sessions`, the Group is created and those Sessions, all in `profile`, move
+into it in one commit, so it never exists empty. Duplicates are ignored. The
+response is `201 {"ok": true}` with the mutation receipt headers.
+
+| Status | `AoE-Error-Code` | Meaning |
+| --- | --- | --- |
+| `400` | `group_sessions_required` | `sessions` is present but empty. |
+| `403` | `read_only` | The Daemon runs `--read-only`. |
+| `403` | | CityHall mode and a named Session is not in Structured view. |
+| `404` | | The profile, or a named Session in it, does not exist. |
+| `409` | `session_trashed` | A named Session is in the Trash. |
+| `409` | | The Group already exists, or a named Session is being created or deleted. |
+
+Nothing is written when a request is refused. Without `sessions`, an empty Group
+is created; `aoe group create` does this.
+
 ## GET /api/sessions
 
 List sessions. Returns every session by default, including trashed and
@@ -427,6 +491,9 @@ The response is an object, not a bare array:
 {
   "sessions": [ { "id": "…", "status": "Running" } ],
   "workspace_ordering": ["/path/to/repo::main"],
+  "repository_order": ["/path/to/repo"],
+  "sidebar_view": { "group_by": "project", "sort": "custom" },
+  "group_order": { "default": ["work", "work/api"] },
   "trashed_count": 0
 }
 ```
@@ -435,11 +502,32 @@ The response is an object, not a bare array:
 - `trashed_count`: the trashed rows in the whole snapshot, whatever `state`
   filtered out, so a client that lists without the trash can still show its
   size.
-- `workspace_ordering`: the user's persisted manual workspace order, so a
-  client can render workspaces in place without a second request. Unknown
-  workspaces (present in `sessions`, absent from this list) follow the
-  list, newest first. A client that never issues
-  `PUT /api/workspace-ordering` always receives an empty array.
+- `workspace_ordering`: the shared Custom order of workspaces, so a client can
+  render them in place without a second request. Workspaces never moved come
+  first, newest first, then the persisted order. Each row's `sort_index` is its
+  workspace's position in this list.
+- `repository_order`: repository paths in the shared Custom order of the
+  Repository headers; headers not listed come first, newest first.
+- `sidebar_view`: the grouping and sort every Client shows, with who changed
+  them last and any web plugin sort (see `PATCH /api/sidebar-view`).
+- `group_order`: each profile's Group paths, nested ones included, in the
+  Custom order of its Group headers (its `groups.json` order). Siblings keep
+  their relative order in the list; `POST /api/reorder` moves one a slot, after
+  arranging its siblings as an optional `siblings` list gives them.
+
+`PUT /api/workspace-ordering` takes `{"order": [...], "repositories": [...]}`;
+an omitted list keeps its value and an empty one clears it. An optional
+`"base": {"order": [...], "repositories": [...]}` names the stored orders the
+write was built from; when either no longer matches, the write is refused with
+409. Take `base.order` from the runtime snapshot's `placed_workspaces` and
+`base.repositories` from its `repository_order`, not from `workspace_ordering`,
+which also lists workspaces never placed. An optional `base_sort` and
+`base_groups` (profile to Group paths) are refused alike once the sort differs
+or the paths both name stand among their siblings in another order.
+`PATCH /api/sidebar-view` takes the same `base_sort`, and a Group move on
+`POST /api/reorder` an optional `base` list of its profile's Group paths and
+`base_sort`, which it answers `stale` on. The response holds the merged `order`
+and the stored `repositories`, so its `order` is not the next write's base.
 
 Clients written against the historical bare-array response must be updated to
 read `sessions`; the array is never returned unwrapped.
@@ -476,6 +564,19 @@ an object tagged by `state`, with a `reason` on every state but `available`.
 
 A daemon older than this field omits it entirely. Treat an absent
 `context_resume` as unreported rather than as `unavailable`.
+
+Each row carries `agent_profile`, the server-side profile of the agent that
+classifies the session's prompts and tool calls (reset and compact aliases,
+capability gates, card aliases, the daemon-evaluated `fullscreen` setting).
+`agent_profile.v` is its shape version; a client must ignore a profile with a
+`v` it does not know. The top-level `clear_aliases` and `compact_aliases` are
+removed (read `agent_profile.clear_aliases` and `agent_profile.compact_aliases`).
+`claude_fullscreen` is deprecated in favor of `agent_profile.fullscreen` and is
+removed in the next minor release.
+
+Each row also carries `detect_as`, the session's persisted `detect_as` alias (empty
+when unset). A client that reads the session's prompt footer resolves the tool's
+detection manifest from `tool`, then from `detect_as`.
 
 **Example**
 
@@ -717,7 +818,8 @@ remain sanitized rather than exposing their internal causes.
 `initial_prompt` is sent to the agent as its first turn, never before the
 agent is ready. Structured sessions deliver it once the worker is live and
 retry until it lands. A terminal session running an agent with a ready marker
-waits up to 60 seconds for that marker, then types it. A shell, a
+waits up to 60 seconds for that marker, then types it. A terminal session that has not been launched (`aoe add` without
+`--launch`, status `stopped`) keeps its prompt until the agent starts. A shell, a
 command-override session or an agent without a ready marker is refused
 immediately and surfaces `initial_prompt_error`. On timeout nothing is typed;
 a send error can leave partial input in the pane. Either way the session row
@@ -726,11 +828,19 @@ its one-time Bypass Permissions screen stop the wait within about a second;
 nothing is typed and neither screen is ever accepted for the user. The row
 then also carries `initial_prompt_error_code`: `agent_folder_not_trusted`
 (turn on `session.pre_trust_agent_folders`, or trust the folder once) or
-`agent_bypass_not_accepted` (open the session once and accept it). The code is
+`agent_bypass_not_accepted` (open the session once and accept it). Text a
+person typed into Claude Code's input box and has not sent keeps the wait
+going; if it is still there at the end, nothing is typed and the code is
+`input_line_busy`. The code is
 absent for every other failure, which has only the message. A failed terminal prompt is not retried, unless
 persisting the error fails: the error then lives only in memory and a daemon
 restart retries the prompt. A consumed turn whose clear cannot be persisted is suppressed until a daemon restart, which can retype it. A crash between delivery and bookkeeping can
 deliver it twice. A blank or over-64 KiB (65536 bytes) value returns `400`.
+
+`issue_text` is optional. When not blank, it is appended to `initial_prompt` inside an
+`<issue_text>` block, and a literal `</issue_text>` in it is escaped. The 64 KiB
+limit applies to the composed prompt: one over the limit returns `400`, never
+truncated. A blank `issue_text` is ignored.
 
 **Worktree fields**
 
@@ -930,7 +1040,7 @@ Clients must not wait for `Idle` as an additional attachment grant.
 
 ## GET and PUT /api/sessions/{id}/file
 
-GET accepts `?path=<relative-or-absolute-path>` and returns `content`, `is_binary`, `truncated`, `version`, and `edit_disabled_reason`. Add `editing=true` to request a version and edit-eligibility checks. `version_only=true` requests those checks without the content payload or an atomic-exchange probe. Reads may include out-of-project files proven by the Session's transcript; that provenance never grants writes.
+GET accepts `?path=<relative-or-absolute-path>` and returns `content`, `is_binary`, `truncated`, `version`, and `edit_disabled_reason`. Add `editing=true` to request a version and edit-eligibility checks. `version_only=true` requests those checks without the content payload or an atomic-exchange probe. Reads may include out-of-project files proven by the Session's transcript; that provenance never grants writes. `version_only` polls may be served from a short-lived server cache, while PUT always rechecks content and Sandbox policy.
 
 PUT accepts `{ "path", "version", "content" }` for an existing project UTF-8 text file up to 5 MB. Send the opened GET version. A successful verified atomic exchange returns 204.
 
@@ -941,6 +1051,10 @@ PUT accepts `{ "path", "version", "content" }` for an existing project UTF-8 tex
 - A failure after publication, such as a directory-sync error, returns 500 with an uncertain-save message. The write may already be applied; check the disk file before retrying.
 
 Read-only and CityHall modes return 403. Escaping paths, binary files, and unverified or separate Sandbox volumes cannot be edited. The browser's opt-in setting and workflow are described in [Editing project files](guides/web/dashboard.md#editing-project-files).
+
+## GET /api/sessions/{id}/diff/files and /diff/file
+
+Both take `?scope=` for what the working tree is compared against: `branch` (the default) is the merge-base with the session's diff base branch, and `uncommitted` is HEAD. Any other value is a `400`. `/diff/file` also takes `?path=` and, for a workspace session, `?repo=`.
 
 ## POST /api/sessions/{id}/send
 
@@ -969,6 +1083,7 @@ Before delivery, the HTTP endpoint removes bracketed-paste delimiters and remain
 | `409` | `{"error": "session_not_running"}` | Session exists but the tmux pane is gone |
 | `409` | `{"error": "resume_failed", "message": "...", "resume_session_id": "..."}` | Auto-revive tried to resume a stored conversation, but the pane exited during the probe. The ID and failure marker are preserved in this call; the next default revival can start fresh. |
 | `409` | `{"error": "session_transient", "status": "..."}` | Session is mid-lifecycle and cannot accept input yet |
+| `409` | `{"error": "input_line_busy", "message": "..."}` | Claude Code's input box held text a person typed and had not sent for the whole 3 s wait, so nothing was typed. See below. |
 | `409` | `{"error": "session_archived" \| "session_trashed", "message": "..."}` | Session is archived or trashed, even with a live pane or `revive: false`; unarchive or restore it first. `/start`, `/ensure`, `/container-terminal` and structured-view prompts refuse the same way. |
 | `409` | `{"error": "sandbox_login_required", "message", "tool", "profile"?, "command"?}` | Reviving a sandbox needs the sandbox login of its agent (`sandbox.shared_credential = "separate_login"`); `tool` is the one to log in. `profile` is the profile the session runs under (pass it as `-p <profile>`, or in the login request's `profile`); `command` only when the session runs its own command for the tool and `aoe sandbox login --tool <tool>` alone would log in another file than the launch waits for (pass it as `--command <command>`). Terminal sessions have no queue, so the message is not kept; send it again after `aoe sandbox login --tool <tool>` |
 | `500` | `{"error": "tmux_error"}` or `{"error": "internal"}` | Unexpected failure (logged server-side) |
@@ -980,6 +1095,17 @@ A structured-view prompt (`POST /api/sessions/{id}/acp/prompt`) that would reviv
 If the session's `host_hooks.before_start` hook fails while that launch is admitted, the prompt is kept the same way and the answer is `502` with `{"error": "before_start_hook_failed", "message", "queued_id"}`. Nothing is held: the next launch that works delivers the queue. `message` is fixed text and never carries the hook's command or output.
 
 `/start`, `/ensure`, `/restart`, `/recreate-container` and `/acp/spawn` refuse a launch that needs the login the same way (`409` `sandbox_login_required`, or `502` `before_start_hook_failed`), without `queued_id`. A restart or recreate is refused before the running agent is stopped or its container is discarded. With Apple Container, which cannot run the login helper, they answer `409` `{"error": "sandbox_login_unsupported", "message"}` instead, and nothing is held. Any other launch (a prompt that revives the session, the reconciler, a terminal send) reports the same message as a launch error, such as the session's startup error, whose `cause` is `{"kind": "sandbox_login_unsupported"}`.
+
+A message typed after a person's unsent text would merge with it and be
+submitted together, so the send first waits up to 3 seconds for Claude Code's
+input box to clear, then refuses with `input_line_busy`. A box showing only
+Claude Code's dimmed suggestion counts as empty. Typing replaces the suggestion,
+so even one typed character is a draft. Other agents, text in a
+colour the check cannot place, and a box not drawn in Claude Code's usual
+layout are typed into as before. The light theme's
+suggestion styling has not been measured, so there it can only fail open.
+MCP `send` refuses a draft at once with the same code, and the TUI's send
+dialog refuses it without waiting.
 
 Concurrent POSTs to the same `id` are serialized server-side, so two
 orchestrators racing on the same session won't interleave keystrokes

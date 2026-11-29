@@ -1,9 +1,9 @@
-import type { AgentLifecycleInfo } from "./agentProfiles";
 import { notifySettingsChanged } from "./settingsEvents";
 import { clientFormFactor } from "./formFactor";
 import { reportError } from "./logger";
 import type { SchemaSettings } from "./generated/settingsKeys";
 import type {
+  AgentLifecycleInfo,
   SessionResponse,
   RichDiffFilesResponse,
   RichFileContentsResponse,
@@ -34,6 +34,7 @@ import type {
 import type { AcpAttachment, ConfigOptionDescriptor, PromptAttachmentInput } from "./acpTypes";
 import { clearDeviceBindingSecret, getOrCreateDeviceBindingSecret } from "./deviceBinding";
 import { INLINE_ELEVATION_HEADER } from "./fetchInterceptor";
+import { scopeParam, type DiffScope } from "./diffScope";
 import { notifySuggestionsChanged } from "./suggestionEvents";
 
 type Payload = Record<string, unknown>;
@@ -193,9 +194,31 @@ export type SessionSettingOutcome =
   | { outcome: "committed"; mutation: SessionMutation }
   | { outcome: Exclude<SaveOutcome, "committed"> };
 
+/** The one grouping and sort every Client shows, owned by the Daemon. */
+export interface SidebarView {
+  group_by: "project" | "group";
+  sort: "custom" | "newest" | "name";
+  /** The Client kind that last changed the grouping or the sort. */
+  changed_by?: "tui" | "web";
+  /** The label of a plugin sort a web dashboard applies in place of `sort`. */
+  web_plugin_sort?: string;
+}
+
+/** A web change of the shared view; `web_plugin_sort: null` clears the marker. */
+export interface SidebarViewPatch {
+  group_by?: SidebarView["group_by"];
+  sort?: SidebarView["sort"];
+  web_plugin_sort?: string | null;
+}
+
 export interface SessionsEnvelope {
   sessions: SessionResponse[];
   workspace_ordering: string[];
+  /** Repository paths in the shared Custom order of the Repository headers. */
+  repository_order?: string[];
+  sidebar_view?: SidebarView;
+  /** Each profile's Group paths in the Custom order of its Group headers. */
+  group_order?: Record<string, string[]>;
   /** Trashed rows in the whole snapshot; the list itself omits them. */
   trashed_count?: number;
   cursor: RuntimeCursor;
@@ -296,11 +319,98 @@ export function fetchRecentProjects(): Promise<RecentProjectsEnvelope | null> {
   return fetchJson<RecentProjectsEnvelope>("/api/recent-projects");
 }
 
-export async function updateWorkspaceOrdering(order: string[]): Promise<boolean> {
+/** An omitted list keeps its value on the Daemon; an empty one clears it. */
+export interface WorkspaceOrderingPatch {
+  order?: string[];
+  repositories?: string[];
+  /** The stored orders this write replaces; the Daemon refuses it with 409 once either changed. */
+  base?: { order: string[]; repositories: string[] };
+  /** With `base`, the sort and each named profile's Group order the write assumes; refused alike once changed. */
+  base_sort?: SidebarView["sort"];
+  base_groups?: Record<string, string[]>;
+}
+
+/** How a shared write ended: its receipt once committed, else `conflict` (refused for a stale `base`), `rejected`
+ *  (refused or not sent), or `uncertain` (no answer, a server error or no receipt, so it may have landed). */
+export type WriteResult =
+  | { receipt: RuntimeCursor; failure?: undefined }
+  | { receipt: null; failure: "conflict" | "rejected" | "uncertain" };
+
+export const NOT_SENT: WriteResult = { receipt: null, failure: "rejected" };
+
+// A write that never answers would hold polls off its value forever; past this it counts as failed.
+const WRITE_RECEIPT_DEADLINE_MS = 15_000;
+
+function writeResult(res: Response): WriteResult {
+  if (res.ok) {
+    const receipt = runtimeCursor(res);
+    return receipt ? { receipt } : { receipt: null, failure: "uncertain" };
+  }
+  if (res.status === 409) return { receipt: null, failure: "conflict" };
+  return { receipt: null, failure: res.status >= 500 ? "uncertain" : "rejected" };
+}
+
+async function writeReceipt(url: string, init: RequestInit): Promise<WriteResult> {
   try {
-    return await fetchOk("/api/workspace-ordering", jsonInit("PUT", { order }));
+    return writeResult(await fetch(url, { ...init, signal: AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS) }));
   } catch {
-    return false;
+    return { receipt: null, failure: "uncertain" };
+  }
+}
+
+export function updateWorkspaceOrdering(patch: WorkspaceOrderingPatch): Promise<WriteResult> {
+  return writeReceipt("/api/workspace-ordering", jsonInit("PUT", patch));
+}
+
+/** Arranges a Group's siblings as `siblings` lists them, then moves it one slot; a Group that did not move, or whose
+ *  profile's Group order no longer has `base`'s sibling order, or whose sort is no longer `baseSort`, is `rejected`. */
+export async function reorderGroup(
+  group: { profile: string; path: string },
+  direction: "up" | "down",
+  siblings: string[],
+  base?: string[],
+  baseSort?: SidebarView["sort"],
+): Promise<WriteResult> {
+  try {
+    const res = await fetch("/api/reorder", {
+      ...jsonInit("POST", { target: "group", group, direction, siblings, base, base_sort: baseSort }),
+      signal: AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS),
+    });
+    const result = writeResult(res);
+    if (!res.ok) return result;
+    const outcome = (await res.json().catch(() => null)) as { status?: string } | null;
+    if (!outcome) return { receipt: null, failure: "uncertain" };
+    return outcome.status === "moved" ? result : NOT_SENT;
+  } catch {
+    return { receipt: null, failure: "uncertain" };
+  }
+}
+
+/** `base_sort` is the sort the write replaces; it is refused with `conflict` once that changed. */
+export function updateSidebarView(patch: SidebarViewPatch & { base_sort?: SidebarView["sort"] }): Promise<WriteResult> {
+  return writeReceipt("/api/sidebar-view", jsonInit("PATCH", { ...patch, client: "web" }));
+}
+
+/** Clears this browser's plugin sort marker as its page goes away; `keepalive` lets the request outlive the page. */
+export function clearWebPluginSortOnUnload(): void {
+  void fetch("/api/sidebar-view", {
+    ...jsonInit("PATCH", { web_plugin_sort: null, client: "web" }),
+    keepalive: true,
+  }).catch(() => {});
+}
+
+export type CreateGroupResult = { ok: true } | { ok: false; status: number; code: string | null };
+
+/** Creates the Group `path` in `profile` with `sessions` moved into it, in one commit. */
+export async function createGroup(profile: string, path: string, sessions: string[]): Promise<CreateGroupResult> {
+  try {
+    const res = await fetch("/api/groups", {
+      ...jsonInit("POST", { profile, path, sessions }),
+      signal: AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS),
+    });
+    return res.ok ? { ok: true } : { ok: false, status: res.status, code: res.headers.get("aoe-error-code") };
+  } catch {
+    return { ok: false, status: 0, code: null };
   }
 }
 
@@ -441,8 +551,9 @@ export async function killTerminal(id: string, index: number): Promise<boolean> 
   }
 }
 
-export function getSessionDiffFiles(id: string): Promise<RichDiffFilesResponse | null> {
-  return fetchJson<RichDiffFilesResponse>(`/api/sessions/${id}/diff/files`);
+export function getSessionDiffFiles(id: string, scope: DiffScope = "branch"): Promise<RichDiffFilesResponse | null> {
+  const param = scopeParam(scope);
+  return fetchJson<RichDiffFilesResponse>(`/api/sessions/${id}/diff/files${param ? `?scope=${param}` : ""}`);
 }
 
 /**
@@ -454,9 +565,12 @@ export function getSessionFileContents(
   id: string,
   filePath: string,
   repoName?: string,
+  scope: DiffScope = "branch",
 ): Promise<RichFileContentsResponse | null> {
   const params = new URLSearchParams({ path: filePath });
   if (repoName) params.set("repo", repoName);
+  const param = scopeParam(scope);
+  if (param) params.set("scope", param);
   return fetchJson<RichFileContentsResponse>(`/api/sessions/${id}/diff/file?${params.toString()}`);
 }
 
@@ -1122,6 +1236,8 @@ export interface PluginUiEntry {
   slot: PluginUiSlot;
   id: string;
   session_id?: string;
+  /** A pane whose `payload` is a stub; its content is fetched on open. */
+  lazy?: boolean;
   payload: Record<string, unknown>;
 }
 
@@ -1173,6 +1289,19 @@ export function fetchPluginSessions(pluginId: string): Promise<{ sessions: Recor
  *  shape on the server when no plugin host is running. */
 export function fetchPluginUiState(init?: RequestInit): Promise<PluginUiState | null> {
   return fetchJson<PluginUiState>("/api/plugins/ui-state", init);
+}
+
+/** The content of a lazy pane, rendered by its worker on request; null when it cannot be rendered. */
+export function fetchPluginPane(
+  pluginId: string,
+  paneId: string,
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<Record<string, unknown> | null> {
+  const query = new URLSearchParams({ session_id: sessionId });
+  return fetchJson(`/api/plugins/${encodeURIComponent(pluginId)}/panes/${encodeURIComponent(paneId)}?${query}`, {
+    signal,
+  });
 }
 
 /** Lets the next frame load of a page's `url` authenticate when device binding is on; the ticket rides an HttpOnly cookie. */
@@ -1528,8 +1657,14 @@ export async function updateProfileSettings(name: string, updates: Record<string
 
 import type { ResolvedTheme } from "./theme";
 
-export async function fetchThemes(): Promise<string[]> {
-  return (await fetchJson<string[]>("/api/themes")) ?? [];
+/** A theme the pickers offer: its config name, and what to call it ("dark" for zinc). */
+export interface ThemeChoice {
+  name: string;
+  label: string;
+}
+
+export async function fetchThemes(): Promise<ThemeChoice[]> {
+  return (await fetchJson<ThemeChoice[]>("/api/themes")) ?? [];
 }
 
 /** Fetch the resolved theme projection (web CSS vars, terminal CSS
@@ -3041,9 +3176,7 @@ export async function setSessionDiffBase(
   }
 }
 
-/** Toggle the web-only "pin" marker on a session. Pinned workspaces sink
- *  to the top of the sidebar in all sort modes (manual and lastActivity).
- *  Distinct from the TUI favorite signal. See #1581. */
+/** Pin or unpin a session; every Client lifts a pinned row to the top of its header. */
 export async function setSessionPin(id: string, pinned: boolean): Promise<SessionResponse | null> {
   try {
     return await sessionUpdate(id, "pin", jsonInit("PATCH", { pinned }));
@@ -3632,13 +3765,25 @@ export function fetchSuggestions(): Promise<SuggestionsSnapshot | null> {
   return fetchJson<SuggestionsSnapshot>("/api/suggestions");
 }
 
-async function suggestionRequest<T>(url: string, method: string, body?: unknown): Promise<SuggestionResult<T>> {
+/** A save the server may take a while on, such as one mapping among many; past this the caller reloads to see what stuck. */
+const SUGGESTION_SAVE_TIMEOUT_MS = 15_000;
+
+async function suggestionRequest<T>(
+  url: string,
+  method: string,
+  body?: unknown,
+  timeoutMs?: number,
+): Promise<SuggestionResult<T>> {
   let res: Response;
   let text: string;
   try {
-    res = await fetch(url, jsonInit(method, body));
+    const init = jsonInit(method, body);
+    res = await fetch(url, timeoutMs ? { ...init, signal: AbortSignal.timeout(timeoutMs) } : init);
     text = await res.text();
   } catch (error) {
+    if (error instanceof DOMException && error.name === "TimeoutError") {
+      return { ok: false, error: "Timed out. It may have saved; reload to check.", stale: false };
+    }
     return {
       ok: false,
       error: `Network error: ${error instanceof Error ? error.message : "connection failed"}`,
@@ -3662,7 +3807,7 @@ async function suggestionMutation(url: string, method: string, body?: unknown): 
   return result;
 }
 
-export const refreshSuggestions = () => suggestionRequest("/api/suggestions/refresh", "POST");
+export const refreshSuggestions = () => suggestionMutation("/api/suggestions/refresh", "POST");
 
 export const runSuggestionFix = (providerId: string) =>
   suggestionRequest("/api/suggestions/fix", "POST", { provider_id: providerId });
@@ -3678,6 +3823,10 @@ export const dismissSuggestion = (providerId: string, id: string, dismissed: boo
 
 export const updateSuggestionSource = (providerId: string, criterion: string, enabled: boolean) =>
   suggestionMutation("/api/suggestions/sources", "PATCH", { provider_id: providerId, criterion, enabled });
+
+/** Turns auto start on for a kind (at most `cap` items per refresh) or off. */
+export const putSuggestionAutoStart = (providerId: string, criterion: string, enabled: boolean, cap?: number) =>
+  suggestionMutation("/api/suggestions/auto-start", "PUT", { provider_id: providerId, criterion, enabled, cap });
 
 /** Resolves the wizard prefill. Creates nothing. */
 export const prepareSuggestion = (providerId: string, id: string) =>
@@ -3735,20 +3884,8 @@ export type StartResult =
   | { kind: "no_project" }
   | { kind: "error"; error: string };
 
-/** Starts a Session from a suggestion with its kind's preset; the server answers 201 once it exists. */
-export async function startSuggestion(
-  providerId: string,
-  id: string,
-  options: StartOptions = {},
-): Promise<StartResult> {
-  let res: Response;
-  let text: string;
-  try {
-    res = await fetch("/api/suggestions/start", jsonInit("POST", { provider_id: providerId, id, ...options }));
-    text = await res.text();
-  } catch (error) {
-    return { kind: "error", error: `Network error: ${error instanceof Error ? error.message : "connection failed"}` };
-  }
+/** What `POST /api/suggestions/start` answered (or `start-batch` for one item), as a {@link StartResult}. */
+function startResult(status: number, text: string): StartResult {
   let body: Record<string, unknown> = {};
   try {
     body = text ? (JSON.parse(text) as Record<string, unknown>) : {};
@@ -3756,7 +3893,7 @@ export async function startSuggestion(
     // Handled below by status.
   }
   const str = (v: unknown) => (typeof v === "string" ? v : undefined);
-  if (res.ok) {
+  if (status >= 200 && status < 300) {
     const sessionId = str(body.session_id);
     if (!sessionId)
       return { kind: "error", error: "Unexpected response from the server. Reload to see the current state." };
@@ -3764,16 +3901,16 @@ export async function startSuggestion(
     return { kind: "started", sessionId, title: str(body.title) ?? "" };
   }
   const code = str(body.error);
-  if (res.status === 409 && code === "already_started") {
+  if (status === 409 && code === "already_started") {
     notifySuggestionsChanged();
     return { kind: "already_started", sessionId: str(body.session_id) ?? "" };
   }
-  if (res.status === 409 && code === "hooks_need_trust") {
+  if (status === 409 && code === "hooks_need_trust") {
     return { kind: code, review: body as unknown as StartHooksReview };
   }
-  if (res.status === 409 && code === "trust_changed") return { kind: "trust_changed" };
-  if (res.status === 409 && code === "stale_suggestion") return { kind: "stale" };
-  if (res.status === 422 && code === "start_failed") {
+  if (status === 409 && code === "trust_changed") return { kind: "trust_changed" };
+  if (status === 409 && code === "stale_suggestion") return { kind: "stale" };
+  if (status === 422 && code === "start_failed") {
     return {
       kind: "failed",
       reason: str(body.reason) ?? str(body.message) ?? "The Session could not be started.",
@@ -3781,8 +3918,55 @@ export async function startSuggestion(
       retryable: body.retryable !== false,
     };
   }
-  if (res.status === 400 && code === "no_project") return { kind: "no_project" };
-  return { kind: "error", error: parseApiErrorText(text, res.status) };
+  if (status === 400 && code === "no_project") return { kind: "no_project" };
+  return { kind: "error", error: parseApiErrorText(text, status) };
+}
+
+/** Starts a Session from a suggestion with its kind's preset; the server answers 201 once it exists. */
+export async function startSuggestion(
+  providerId: string,
+  id: string,
+  options: StartOptions = {},
+): Promise<StartResult> {
+  try {
+    const res = await fetch("/api/suggestions/start", jsonInit("POST", { provider_id: providerId, id, ...options }));
+    return startResult(res.status, await res.text());
+  } catch (error) {
+    return { kind: "error", error: `Network error: ${error instanceof Error ? error.message : "connection failed"}` };
+  }
+}
+
+/** Most items the daemon takes in one batch start. */
+export const START_BATCH_MAX = 25;
+
+/**
+ * Starts the items in one request, one after another on the daemon, never approving hooks.
+ * The results come back in the order sent, each as `startSuggestion` would have answered it.
+ */
+export async function startSuggestions(items: { provider_id: string; id: string }[]): Promise<StartResult[]> {
+  const failAll = (error: string): StartResult[] => items.map(() => ({ kind: "error", error }));
+  let res: Response;
+  let text: string;
+  try {
+    res = await fetch("/api/suggestions/start-batch", jsonInit("POST", { items }));
+    text = await res.text();
+  } catch (error) {
+    return failAll(`Network error: ${error instanceof Error ? error.message : "connection failed"}`);
+  }
+  let results: { status?: unknown; body?: unknown }[] | undefined;
+  try {
+    results = res.ok ? (JSON.parse(text) as { results: typeof results }).results : undefined;
+  } catch {
+    // Handled below.
+  }
+  if (!results || results.length !== items.length) {
+    return failAll(
+      res.ok
+        ? "Unexpected response from the server. Reload to see the current state."
+        : parseApiErrorText(text, res.status),
+    );
+  }
+  return results.map((r) => startResult(typeof r.status === "number" ? r.status : 0, JSON.stringify(r.body ?? {})));
 }
 
 export async function fetchSuggestionMappings(): Promise<SuggestionMapping[] | null> {
@@ -3791,11 +3975,16 @@ export async function fetchSuggestionMappings(): Promise<SuggestionMapping[] | n
 }
 
 export const putSuggestionMapping = (providerId: string, mappingKey: string, projects: string[]) =>
-  suggestionRequest("/api/suggestions/mappings", "PUT", {
-    provider_id: providerId,
-    mapping_key: mappingKey,
-    projects,
-  });
+  suggestionRequest(
+    "/api/suggestions/mappings",
+    "PUT",
+    {
+      provider_id: providerId,
+      mapping_key: mappingKey,
+      projects,
+    },
+    SUGGESTION_SAVE_TIMEOUT_MS,
+  );
 
 export async function fetchSuggestionProjects(): Promise<SuggestionProject[] | null> {
   const body = await fetchJson<{ projects: SuggestionProject[] }>("/api/suggestions/projects");

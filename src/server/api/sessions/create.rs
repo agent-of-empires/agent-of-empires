@@ -1094,6 +1094,38 @@ pub(super) async fn settle_suggestion_link(
     }
 }
 
+/// Counts a Session started from a suggestion, by how it started and by the item's kind.
+async fn record_suggestion_start(
+    state: &Arc<AppState>,
+    origin: &crate::session::SuggestionOrigin,
+    wizard: bool,
+) {
+    use crate::telemetry::feature_use::{record, FeatureUse};
+    record(if wizard {
+        FeatureUse::SuggestStartChanges
+    } else {
+        FeatureUse::SuggestStart
+    });
+    let (Some(host), Some(provider)) = (
+        state.plugin_host.clone(),
+        crate::plugin::suggestions::providers()
+            .into_iter()
+            .find(|p| p.id == origin.provider_id),
+    ) else {
+        return;
+    };
+    let id = origin.id.clone();
+    let criterion = tokio::task::spawn_blocking(move || {
+        host.with_suggestions_db(|conn, profile| {
+            crate::plugin::suggestions::find_item_with_mapping(conn, profile, &provider, &id)
+        })
+    })
+    .await;
+    if let Ok(Ok(Some((item, _)))) = criterion {
+        crate::telemetry::suggestions::record_kind(&origin.provider_id, &item.criterion);
+    }
+}
+
 pub async fn create_session(
     State(state): State<Arc<AppState>>,
     axum::extract::Query(query): axum::extract::Query<CreateSessionQuery>,
@@ -1157,7 +1189,7 @@ pub(crate) async fn create_session_with(
     local_owner: bool,
     reference: &str,
     wait_ready: bool,
-    body: CreateSessionBody,
+    mut body: CreateSessionBody,
     origin: CreateOrigin,
 ) -> axum::response::Response {
     let CreateOrigin {
@@ -1175,6 +1207,10 @@ pub(crate) async fn create_session_with(
         }
     }
 
+    body.initial_prompt = crate::session::compose_initial_prompt(
+        body.initial_prompt.as_deref(),
+        body.issue_text.as_deref(),
+    );
     if body
         .initial_prompt
         .as_deref()
@@ -1926,6 +1962,7 @@ pub(crate) async fn create_session_with(
     if spec.suggestion.is_some() {
         spec.session_id = Some(crate::session::generate_id());
     }
+    let wizard = matches!(via, crate::plugin::suggestions::StartedVia::Wizard);
     let link = match claim_suggestion_link(
         &state,
         spec.suggestion.as_ref(),
@@ -1975,6 +2012,9 @@ pub(crate) async fn create_session_with(
         // Settled here, not in the handler, so a client that dropped mid-create
         // cannot leave the claim pending.
         settle_suggestion_link(&task_state, link.as_ref(), result.is_ok()).await;
+        if let (true, Some((origin, _, _))) = (result.is_ok(), link.as_ref()) {
+            record_suggestion_start(&task_state, origin, wizard).await;
+        }
         result
     })
     .await
@@ -2420,26 +2460,50 @@ fn not_running(runtime: &str) -> String {
 #[cfg(test)]
 pub(super) mod panic_hook {
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
     use tokio::sync::Notify;
 
-    static GATE: Mutex<Option<(String, Arc<Notify>)>> = Mutex::new(None);
+    #[derive(Default)]
+    pub(in crate::server::api::sessions) struct Gate {
+        entered: Notify,
+        release: Notify,
+    }
 
-    pub(in crate::server::api::sessions) fn arm(key: &str) -> Arc<Notify> {
-        let release = Arc::new(Notify::new());
-        *GATE.lock().unwrap() = Some((key.to_owned(), Arc::clone(&release)));
-        release
+    impl Gate {
+        /// Returns once the detached create is parked here, so a test that aborts the
+        /// request afterwards cannot cancel the create before it owns its claim.
+        pub(in crate::server::api::sessions) async fn wait_until_entered(&self) {
+            tokio::time::timeout(Duration::from_secs(30), self.entered.notified())
+                .await
+                .expect("detached create did not reach the panic gate");
+        }
+
+        pub(in crate::server::api::sessions) fn release(&self) {
+            self.release.notify_one();
+        }
+    }
+
+    static GATE: Mutex<Option<(String, Arc<Gate>)>> = Mutex::new(None);
+
+    pub(in crate::server::api::sessions) fn arm(key: &str) -> Arc<Gate> {
+        let gate = Arc::new(Gate::default());
+        *GATE.lock().unwrap() = Some((key.to_owned(), Arc::clone(&gate)));
+        gate
     }
 
     pub(super) async fn fire(key: Option<&str>) {
-        let release = {
+        let armed = {
             let mut gate = GATE.lock().unwrap();
             match gate.as_ref() {
-                Some((armed, _)) if Some(armed.as_str()) == key => gate.take().map(|(_, r)| r),
+                Some((armed, _)) if Some(armed.as_str()) == key => {
+                    gate.take().map(|(_, gate)| gate)
+                }
                 _ => None,
             }
         };
-        if let Some(release) = release {
-            release.notified().await;
+        if let Some(gate) = armed {
+            gate.entered.notify_one();
+            gate.release.notified().await;
             panic!("create panic injected by test");
         }
     }

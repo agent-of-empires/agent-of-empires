@@ -44,6 +44,8 @@ export interface WizardData {
   repoBases: Record<string, string>;
   customInstruction: string;
   initialPrompt: string;
+  /** Send the suggestion's source text as `issue_text`; the text itself stays out of state. */
+  includeIssueText: boolean;
   extraArgs: string;
   commandOverride: string;
   /** Set when the user edits an agent-step field after defaults were applied. */
@@ -97,7 +99,8 @@ export type Action =
   | { type: "SUBMIT_FAILED"; failure: CreateFailure }
   | { type: "SUBMIT_SUCCESS" }
   | { type: "SUBMIT_CANCEL" }
-  | { type: "SET_AGENTS"; agents: AgentInfo[]; agentsFor: string; agentsProject: string }
+  /** `resetTool` replaces a remembered tool the list no longer offers; it is not a user edit, so profileDirty stays. */
+  | { type: "SET_AGENTS"; agents: AgentInfo[]; agentsFor: string; agentsProject: string; resetTool?: string }
   | { type: "AGENTS_FAILED"; agentsFor: string; missing: boolean }
   | { type: "SET_GROUPS"; groups: GroupInfo[]; groupsFor: string }
   | { type: "SET_PROFILES"; profiles: ProfileInfo[] }
@@ -153,6 +156,7 @@ export const initialData: WizardData = {
   profileDirty: false,
   customInstruction: "",
   initialPrompt: "",
+  includeIssueText: false,
   extraArgs: "",
   commandOverride: "",
   scratch: false,
@@ -319,6 +323,9 @@ function reduce(state: WizardState, action: Action): WizardState {
     case "SET_AGENTS":
       return {
         ...state,
+        data: action.resetTool
+          ? { ...state.data, tool: action.resetTool, agentModel: "", agentEffort: "" }
+          : state.data,
         agents: action.agents,
         agentsStatus: "ready",
         agentsFor: action.agentsFor,
@@ -353,6 +360,7 @@ function reduce(state: WizardState, action: Action): WizardState {
           ? false
           : (state.data.projectWorktreeOverride ?? action.worktreeEnabled);
       const keepWorktree = !!action.skipIfDirty && state.data.worktreeDirty;
+      const keepSandbox = !!action.skipIfDirty && state.data.sandboxDirty;
       const structuredViewOffered = action.structuredViewOffered ?? state.data.structuredViewOffered;
       const useStructuredView = seededStructuredView(state.data, action, structuredViewOffered);
       const resolvedSandbox = state.data.importAcpSessionId
@@ -380,7 +388,7 @@ function reduce(state: WizardState, action: Action): WizardState {
         data: {
           ...state.data,
           yoloMode: action.yoloMode,
-          sandboxEnabled: resolvedSandbox,
+          sandboxEnabled: keepSandbox ? state.data.sandboxEnabled : resolvedSandbox,
           profileSandboxDefault: action.sandboxEnabled,
           // A prefilled or typed choice survives the first load; a profile reset drops it.
           useWorktree: keepWorktree ? state.data.useWorktree : resolvedUseWorktree(),
@@ -395,7 +403,7 @@ function reduce(state: WizardState, action: Action): WizardState {
           structuredViewOffered,
           profileDirty: false,
           worktreeDirty: keepWorktree,
-          sandboxDirty: false,
+          sandboxDirty: keepSandbox,
         },
       };
     }

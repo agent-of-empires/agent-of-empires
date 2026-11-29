@@ -303,7 +303,8 @@ export type IncompatibleAgentDetail =
 export type IntegrationLostReason =
   | { kind: "contract_violation"; detail: string }
   | { kind: "hold_overflow" }
-  | { kind: "lease_overflow" };
+  | { kind: "lease_overflow" }
+  | { kind: "proxy_exited" };
 
 // One variant per Event::* in src/acp/state.rs, externally tagged.
 export type AcpEvent =
@@ -473,12 +474,15 @@ export type AcpEvent =
       BackgroundTaskStarted: {
         task_id: string;
         tool_call_id?: string;
-        description: string;
+        description?: string | null;
         workflow?: { run_id: string; name: string; summary?: string | null } | null;
         started_at?: string | null;
       };
     }
   | { BackgroundTaskFinished: { task_id: string; ended_at?: string | null } }
+  | { WorkflowRunStarted: { run_id: string; started_at?: string | null } }
+  | { WorkflowRunProgress: { run_id: string; progress: WorkflowProgress } }
+  | { WorkflowRunFinished: { run_id: string } }
   | { PromptRejected: { reason: string; text: string; attachments?: PromptAttachmentRefWire[] } }
   | { AgentSwitched: { from: string; to: string; reason: string } }
   | { ConversationSummary: { text: string; summarized_until_seq: number } };
@@ -560,6 +564,8 @@ export interface ReducedState {
   }>;
   current_mode_id: string | null;
   auth_status?: AuthStatus | null;
+  /** Absent means no loss. */
+  integration_lost?: IntegrationLostReason | null;
   turn_active: boolean;
   cancelling: boolean;
   compacting: boolean;
@@ -575,6 +581,8 @@ export interface ReducedState {
     ended_at?: string | null;
     finished?: boolean;
   }[];
+  /** Open `_meta.aoe` workflow runs; omitted when there are none. */
+  lifecycle_runs?: { run_id: string; progress?: WorkflowProgress | null }[];
   /** The session's workflow runs; omitted when there are none. */
   /** The subagent roster; the Web projection keeps it for children older than the replay tail. */
   subagents?: SubagentRecord[];
@@ -651,6 +659,8 @@ export interface AcpState {
   startupError: string | null;
   /** Why `startupError` happened, when the Daemon said; set and cleared with it. */
   startupCause: StartupCause | null;
+  /** Why the Agent's plugin integration was lost; cleared when the Agent's session is assigned again. */
+  integrationLost: IntegrationLostReason | null;
   /** Counts the events that cleared the startup error; a late blocked launch from before one is stale. */
   startupRecoveries: number;
   /** `startupRecoveries` as each in-flight prompt was sent, for the refused-launch guard. */
@@ -731,10 +741,25 @@ export interface AcpState {
   backgroundShells: BackgroundShell[];
   /** Workflow runs by the `Workflow` tool call that launched them. */
   workflowRuns: Record<string, WorkflowRun>;
+  /** Open workflow runs reported through `_meta.aoe`, oldest first. */
+  lifecycleRuns: LifecycleRun[];
   /** Agent-pushed advisories for the current turn, oldest first. */
   sessionNotices: SessionNotice[];
   /** Ids dismissed in this tab. Local, so it never clears another client. */
   dismissedNoticeIds: string[];
+}
+
+/** Progress an agent reports for a `_meta.aoe` workflow run. */
+export interface WorkflowProgress {
+  label?: string | null;
+  completed?: number | null;
+  total?: number | null;
+}
+
+/** An open workflow run reported through `_meta.aoe`, with its latest progress. */
+export interface LifecycleRun {
+  runId: string;
+  progress: WorkflowProgress | null;
 }
 
 /** Wire mirror of the Rust `SessionNotice` (src/acp/state.rs). */
@@ -1079,6 +1104,7 @@ export function emptyAcpState(): AcpState {
     lagged: false,
     startupError: null,
     startupCause: null,
+    integrationLost: null,
     startupRecoveries: 0,
     promptRecoveries: {},
     incompatibleAgent: null,
@@ -1112,6 +1138,7 @@ export function emptyAcpState(): AcpState {
     backgroundTasks: [],
     backgroundShells: [],
     workflowRuns: {},
+    lifecycleRuns: [],
     modeSwitchFailed: null,
     lastAgentSwitch: null,
     configOptions: [],
@@ -1126,6 +1153,8 @@ export function emptyAcpState(): AcpState {
 function isSteeredContinuation(state: AcpState): boolean {
   return state.serverTurnActive && !!state.promptCapabilities?.steering;
 }
+
+const PROXY_DEGRADED_NOTICE_ID = "notice-proxy-degraded";
 
 function applyNewTurnResets(next: AcpState): void {
   next.startupRecoveries += 1;
@@ -1156,9 +1185,9 @@ function applyNewTurnResets(next: AcpState): void {
   next.monitorWorkSeen = false;
   next.monitorDescription = null;
   next.contextPrimerAvailable = null;
-  // Advisories describe the turn they arrived in; the transcript keeps history.
-  next.sessionNotices = [];
-  next.dismissedNoticeIds = [];
+  // Advisories describe the turn they arrived in, except the degraded-proxy banner; the transcript keeps history.
+  next.sessionNotices = next.sessionNotices.filter((n) => n.id === PROXY_DEGRADED_NOTICE_ID);
+  next.dismissedNoticeIds = next.dismissedNoticeIds.filter((id) => id === PROXY_DEGRADED_NOTICE_ID);
 }
 
 /** Pure reducer. Drops frames whose seq is not above `state.lastSeq` so replays are idempotent. */
@@ -1181,6 +1210,7 @@ export function applyEvent(state: AcpState, frame: AcpFrame): AcpState {
       next.usageBaseline = { cost: priorUsage + priorBaseline };
       next.sessionUsage = null;
     }
+    if (event === "SessionCleared") next.lifecycleRuns = [];
     return next;
   }
   if ("AgentThoughtChunk" in event) {
@@ -1241,7 +1271,14 @@ export function applyEvent(state: AcpState, frame: AcpFrame): AcpState {
       next.sessionNotices = next.sessionNotices.map((n) => (n.id === id ? entry : n));
       return next;
     }
-    next.sessionNotices = [...next.sessionNotices, entry].slice(-MAX_SESSION_NOTICES);
+    // The degraded-proxy banner outlives the cap, like the daemon's reducer.
+    const notices = [...next.sessionNotices, entry];
+    while (notices.length > MAX_SESSION_NOTICES) {
+      const oldest = notices.findIndex((n) => n.id !== PROXY_DEGRADED_NOTICE_ID);
+      if (oldest < 0) break;
+      notices.splice(oldest, 1);
+    }
+    next.sessionNotices = notices;
     return next;
   }
   if ("AuthStatusUpdated" in event) {
@@ -1338,11 +1375,7 @@ export function applyEvent(state: AcpState, frame: AcpFrame): AcpState {
     return next;
   }
   if ("IntegrationLost" in event) {
-    const { reason } = event.IntegrationLost;
-    next.startupError = `Agent integration lost: ${
-      reason.kind === "contract_violation" ? reason.detail : reason.kind.replace("_", " ")
-    }`;
-    next.startupCause = null;
+    next.integrationLost = event.IntegrationLost.reason;
     next.agentUnresponsive = false;
     closeTurn(next);
     return next;
@@ -1411,6 +1444,7 @@ export function applyEvent(state: AcpState, frame: AcpFrame): AcpState {
     endRestart(next);
     next.startupError = null;
     next.startupCause = null;
+    next.integrationLost = null;
     next.startupRecoveries += 1;
     next.lastError = null;
     next.incompatibleAgent = null;
@@ -1420,6 +1454,8 @@ export function applyEvent(state: AcpState, frame: AcpFrame): AcpState {
     next.agentUnresponsive = false;
     next.agentOrphaned = false;
     next.rateLimit = null;
+    // A degraded worker re-asserts the notice after assignment.
+    next.sessionNotices = next.sessionNotices.filter((n) => n.id !== PROXY_DEGRADED_NOTICE_ID);
     next.rateLimitParked = false;
     return next;
   }
@@ -1431,6 +1467,7 @@ export function applyEvent(state: AcpState, frame: AcpFrame): AcpState {
     return next;
   }
   if ("SessionContextReset" in event) {
+    next.lifecycleRuns = [];
     next.sessionUsage = null;
     next.usageBaseline = null;
     // A session/load failure before any prompt is expected; no primer to offer.
@@ -1467,6 +1504,7 @@ export function applyEvent(state: AcpState, frame: AcpFrame): AcpState {
     next.usageBaseline = null;
     next.startupError = null;
     next.startupCause = null;
+    next.integrationLost = null;
     next.retriedError = null;
     next.lastAgentSwitch = { from, to, reason, at: now };
     // The switch emits Stopped { user_stopped } first; keep its banner hidden through the handshake.
@@ -1591,7 +1629,7 @@ export function applyEvent(state: AcpState, frame: AcpFrame): AcpState {
     if (!workflow) {
       next.backgroundShells = [
         ...next.backgroundShells,
-        { taskId: id, command: description, startedAt: started_at ?? null, endedAt: null, finished: false },
+        { taskId: id, command: description ?? "", startedAt: started_at ?? null, endedAt: null, finished: false },
       ];
     }
     next.workflowRuns = closeWorkflowRun(next.workflowRuns, id, null);
@@ -1614,6 +1652,25 @@ export function applyEvent(state: AcpState, frame: AcpFrame): AcpState {
       next.backgroundShells.map((s) => (s.taskId === id ? { ...s, finished: true, endedAt: endedAt ?? null } : s)),
     );
     next.workflowRuns = closeWorkflowRun(next.workflowRuns, id, endedAt ?? null);
+    return next;
+  }
+  if ("WorkflowRunStarted" in event) {
+    const { run_id: runId } = event.WorkflowRunStarted;
+    if (!next.lifecycleRuns.some((r) => r.runId === runId)) {
+      next.lifecycleRuns = [...next.lifecycleRuns, { runId, progress: null }];
+    }
+    return next;
+  }
+  if ("WorkflowRunProgress" in event) {
+    const { run_id: runId, progress } = event.WorkflowRunProgress;
+    next.lifecycleRuns = next.lifecycleRuns.some((r) => r.runId === runId)
+      ? next.lifecycleRuns.map((r) => (r.runId === runId ? { ...r, progress } : r))
+      : [...next.lifecycleRuns, { runId, progress }];
+    return next;
+  }
+  if ("WorkflowRunFinished" in event) {
+    const { run_id: runId } = event.WorkflowRunFinished;
+    next.lifecycleRuns = next.lifecycleRuns.filter((r) => r.runId !== runId);
     return next;
   }
   // Remaining events carry no client control state.
@@ -1711,6 +1768,9 @@ export function applyReducedState(
     availableModes: holds("available_modes") ? state.availableModes : reduced.available_modes,
     currentModeId: reduced.current_mode_id,
     authStatus: reduced.auth_status ?? null,
+    // The daemon is authoritative: a loss whose frame is outside the replay
+    // window still shows, and a snapshot without the field clears a stale one.
+    integrationLost: reduced.integration_lost ?? null,
     // A false frame cannot suppress a prompt whose POST is still unacknowledged.
     serverTurnActive: reduced.turn_active,
     turnActive: deriveTurnActive({
@@ -1727,6 +1787,7 @@ export function applyReducedState(
     backgroundTasks: reduced.background_tasks ?? [],
     backgroundShells: restoreBackgroundShells(state.backgroundShells, reduced.background_shells ?? []),
     workflowRuns: restoreWorkflowRuns(state.workflowRuns, reduced.workflow_runs ?? []),
+    lifecycleRuns: (reduced.lifecycle_runs ?? []).map((r) => ({ runId: r.run_id, progress: r.progress ?? null })),
     subagents: mergeSubagents(state.subagents, reduced.subagents ?? [], seq === undefined || seq >= state.lastSeq),
     subagentsSeq: seq === undefined ? state.subagentsSeq : Math.max(state.subagentsSeq ?? 0, seq),
     locallyResolved,
@@ -1859,10 +1920,11 @@ export function deriveTurnActive(state: Pick<AcpState, "serverTurnActive" | "inf
  *  Agents are keyed on `endedAt` rather than status, since a stalled agent's own
  *  terminal completion counts as done. */
 export function hasActiveBackgroundAgent(
-  state: Pick<AcpState, "backgroundAgents" | "backgroundTasks" | "subagents">,
+  state: Pick<AcpState, "backgroundAgents" | "backgroundTasks" | "lifecycleRuns" | "subagents">,
 ): boolean {
   return (
     state.backgroundTasks.length > 0 ||
+    state.lifecycleRuns.length > 0 ||
     state.backgroundAgents.some((a) => a.endedAt === null) ||
     state.subagents.some((s) => s.state === "running" || s.state === "requires_action")
   );
@@ -1871,7 +1933,7 @@ export function hasActiveBackgroundAgent(
 /** Display-only busy signal for the runtime spinner. Distinct from `turnActive`,
  *  which tracks only the main turn because send-vs-queue composer gating reads it. */
 export function isVisiblyBusy(
-  state: Pick<AcpState, "turnActive" | "backgroundAgents" | "backgroundTasks" | "subagents">,
+  state: Pick<AcpState, "turnActive" | "backgroundAgents" | "backgroundTasks" | "lifecycleRuns" | "subagents">,
 ): boolean {
   return state.turnActive || hasActiveBackgroundAgent(state);
 }

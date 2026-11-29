@@ -203,6 +203,16 @@ impl PluginHost {
         }))
     }
 
+    /// Wakes [`Self::wait_suggestions_published`]; for publishes that bypass a worker.
+    pub(crate) fn notify_suggestions_published(&self) {
+        self.api.notify_published();
+    }
+
+    /// Resolves after a publish since the last wait, or at once if one is already pending.
+    pub(crate) async fn wait_suggestions_published(&self) {
+        self.api.wait_published().await;
+    }
+
     /// The profile workers publish suggestions under; takes no lock.
     pub(crate) fn suggestions_profile(&self) -> String {
         self.api.suggestions_profile()
@@ -1555,6 +1565,36 @@ impl PluginHost {
             },
         );
         rx
+    }
+
+    /// Publishes session-scoped UI entries as the plugin's live worker would.
+    pub(crate) fn set_test_ui_entries(
+        &self,
+        plugin_id: &str,
+        session_id: &str,
+        entries: &[(UiSlot, &str, Value)],
+    ) {
+        self.api
+            .set_ui_entries_for_test(plugin_id, session_id, entries);
+    }
+
+    /// Answers the host request in `frame` as the worker registered for `plugin_id` would.
+    pub(crate) async fn answer_test_request(
+        &self,
+        plugin_id: &str,
+        frame: &str,
+        outcome: Result<Value, WorkerRequestError>,
+    ) -> bool {
+        let id = serde_json::from_str::<Value>(frame).expect("a JSON-RPC frame")["id"]
+            .as_str()
+            .expect("a string request id")
+            .to_string();
+        let generation = self.state.lock().await.running[plugin_id].supervisor_id;
+        self.pending.resolve(
+            plugin_id,
+            generation,
+            crate::plugin::protocol::WorkerReply { id, outcome },
+        )
     }
 
     /// Registers a fake worker launched from `manifest_hash` and returns what the host writes
@@ -3195,6 +3235,96 @@ rl.on('line', (line) => {
             started.elapsed() < Duration::from_secs(10),
             "must not wait for the timeout"
         );
+        host.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn provider_calls_reach_a_real_worker_and_report_timeout_and_crash() {
+        let temp = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("XDG_CONFIG_HOME", temp.path().to_path_buf()),
+            ("HOME", temp.path().to_path_buf()),
+            ("USERPROFILE", temp.path().to_path_buf()),
+        ]);
+        // Replies to the first request, echoing its envelope id.
+        let echo = r##"["sh", "-c", 'read line; id=${line#*\"id\":\"}; id=${id%%\"*}; echo "{\"jsonrpc\":\"2.0\",\"id\":\"$id\",\"result\":{\"ok\":true}}"; sleep 60']"##;
+        install_worker("acme.echo", echo);
+        let received = temp.path().join("silent-received");
+        install_worker(
+            "acme.silent",
+            &toml::Value::Array(
+                [
+                    "sh",
+                    "-c",
+                    "read line; touch \"$1\"; sleep 60",
+                    "sh",
+                    received.to_str().unwrap(),
+                ]
+                .map(|arg| toml::Value::String(arg.into()))
+                .into(),
+            )
+            .to_string(),
+        );
+        install_worker("acme.quitter", r#"["sh", "-c", "read line; exit 0"]"#);
+        let registry = crate::plugin::reload_registry();
+        let host = PluginHost::new(
+            &temp.path().join("host"),
+            "default",
+            None,
+            Arc::new(crate::server::runtime::RuntimeWork::default()),
+        )
+        .unwrap();
+        host.start(&registry).await;
+
+        let declared = |id: &str, timeout_ms: u64| {
+            aoe_plugin_api::PluginManifest::from_toml_str(&format!(
+                "id = \"{id}\"\nname = \"P\"\nversion = \"1.0.0\"\napi_version = 30\n\
+                 capabilities = [\"runtime.worker\"]\n\n\
+                 [runtime]\nkind = \"command\"\ncommand = [\"bin/w\"]\n\n\
+                 [[provider_calls]]\nname = \"status\"\ntimeout_ms = {timeout_ms}\n"
+            ))
+            .unwrap()
+        };
+        let call = |id: &'static str, timeout_ms: u64| {
+            let manifest = declared(id, timeout_ms);
+            let hash = registry.get(id).unwrap().manifest_hash.clone();
+            let host = host.clone();
+            async move {
+                crate::plugin::provider_call::call(
+                    &*host,
+                    id,
+                    Some((&manifest, &hash)),
+                    "status",
+                    json!({}),
+                )
+                .await
+            }
+        };
+
+        assert_eq!(
+            call("acme.echo", 10_000).await.unwrap(),
+            json!({"ok": true})
+        );
+        let silent = tokio::spawn(call("acme.silent", 2_000));
+        wait_until("the silent worker to receive the request", || async {
+            received.exists()
+        })
+        .await;
+        assert!(matches!(
+            silent.await.unwrap(),
+            Err(crate::plugin::provider_call::ProviderCallError::Worker(
+                WorkerRequestError::Timeout
+            ))
+        ));
+        assert!(matches!(
+            call("acme.quitter", 10_000).await,
+            Err(crate::plugin::provider_call::ProviderCallError::Worker(
+                WorkerRequestError::WorkerGone
+            ))
+        ));
         host.shutdown().await;
     }
 

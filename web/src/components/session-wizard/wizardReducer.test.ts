@@ -88,6 +88,20 @@ describe("APPLY_PROFILE_DEFAULTS", () => {
     expect(late.data).toMatchObject({ yoloMode: true, profileWorktreeDefault: true, useWorktree: true });
   });
 
+  it("a remembered tool the list drops is reset without blocking a late defaults apply", () => {
+    const state = makeState();
+    Object.assign(state.data, { tool: "gone", agentModel: "m", agentEffort: "high" });
+    const reset = reducer(state, {
+      type: "SET_AGENTS",
+      agents: [],
+      agentsFor: "",
+      agentsProject: "",
+      resetTool: "claude",
+    });
+    expect(reset.data).toMatchObject({ tool: "claude", agentModel: "", agentEffort: "", profileDirty: false });
+    expect(reducer(reset, defaults({ yoloMode: true })).data.yoloMode).toBe(true);
+  });
+
   it("a late skipIfDirty apply keeps a manual worktree toggle", () => {
     const edited = reducer(makeState(), set("useWorktree", true));
     expect(edited.data).toMatchObject({ profileDirty: true, worktreeDirty: true });
@@ -409,6 +423,13 @@ describe("SEED_PROJECT_OVERRIDES sandbox", () => {
     expect(withB.data).toMatchObject({ sandboxEnabled: false, projectSandboxOverride: false });
     const switched = reducer(withB, defaults({ sandboxEnabled: true, skipIfDirty: false }));
     expect(switched.data).toMatchObject({ sandboxEnabled: false, sandboxDirty: false });
+  });
+});
+
+describe("includeIssueText", () => {
+  it("is off by default and set through SET_FIELD", () => {
+    expect(makeState().data.includeIssueText).toBe(false);
+    expect(reducer(makeState(), set("includeIssueText", true)).data.includeIssueText).toBe(true);
   });
 });
 

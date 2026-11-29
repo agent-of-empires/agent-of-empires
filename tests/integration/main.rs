@@ -28,6 +28,7 @@ mod frozen_environment;
 mod home_isolation;
 
 mod acp_lint_stream;
+mod agents_detect;
 mod daemon_client;
 #[cfg(debug_assertions)]
 mod hidden_env_batch;
@@ -66,6 +67,8 @@ mod acp_midturn_resume;
 #[cfg(debug_assertions)]
 mod acp_silent_orphan;
 
+#[cfg(unix)]
+mod acp_proxy_launch;
 #[cfg(debug_assertions)]
 mod acp_runner_control;
 mod acp_runner_orphan;

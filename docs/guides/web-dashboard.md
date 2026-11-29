@@ -29,7 +29,7 @@ From the TUI, press `R` (`Ctrl+R` with strict hotkeys), shown as `R Web` in the 
 
 Connections also replaces the home screen when the local Daemon answers but can't be used, and the Daemon row gives the state:
 
-- **Outdated**: the Daemon predates your aoe upgrade. `r` restarts it in place, as `aoe serve --restart` would, then reconnects. Under `--no-autostart` the dialog shows that command instead, and for a Daemon aoe didn't start it says to restart it from its terminal or service manager; in both cases `r` checks again.
+- **Outdated**: the Daemon predates your aoe upgrade. `r` restarts it in place, as `aoe serve --restart` would, then reconnects. Under `--no-autostart` the dialog shows that command instead, and for a Daemon aoe didn't start it says to restart it from its terminal or service manager; in both cases `r` checks again. A Daemon on a different aoe version but the same protocol also shows as Outdated in Connections (or "Daemon newer" if it is newer than this aoe), without replacing the home screen, and `r` there restarts an older one.
 - **Restarting**: the restart is running, with its progress. `q` waits for it; `Ctrl+C` still quits.
 - **Restart failed**: the dialog shows the error, and `r` reconnects to check where the Daemon stands.
 
@@ -37,7 +37,10 @@ The Daemon prints a URL carrying an auth token. Open it in a browser; the token 
 
 When a poll expires, the dashboard aborts its request and shows the server as
 unreachable while retaining the last session list and workspace order. A later
-successful poll restores the online state. A save acknowledgement alone does not
+successful poll restores the online state; **Try again** on the banner reloads
+at once. An installed dashboard that loads with no connection shows the last
+copy of the app it fetched, with that banner, or a page with **Try again** if it
+has none yet. A save acknowledgement alone does not
 clear a cancelled notification choice; it is reconciled against the
 affected session's canonical mutation result.
 
@@ -51,7 +54,7 @@ Run only the private local API, without TCP or a dashboard, with:
 aoe serve --core-only --daemon
 ```
 
-Fresh CLI and TUI acquisitions, including explicit reconnects, resolve global service opt-ins through the same launch preparation as explicit serving. With no inbound service enabled, or with the registered `aoe.web` plugin disabled, they stay private. Enabling the [MCP server](mcp-control.md) otherwise requests the existing loopback TCP API, not a public bind or tunnel. Builds with the `web` Cargo feature also serve the dashboard. Profile overrides cannot change this global policy. Explicit `--core-only` still suppresses TCP.
+Fresh CLI and TUI acquisitions, including explicit reconnects, resolve global service opt-ins through the same launch preparation as explicit serving. With no inbound service enabled, or with the registered `aoe.web` plugin disabled, they stay private. Enabling the [MCP server](mcp-control.md) otherwise requests the existing loopback TCP API. A fresh autostart stays loopback-only unless `[serve] remote` is on; then it opens the configured tunnel and needs `AOE_SERVE_PASSPHRASE` (see the [`[serve]` settings](configuration.md#serve)). Builds with the `web` Cargo feature also serve the dashboard. Profile overrides cannot change this global policy. Explicit `--core-only` still suppresses TCP.
 
 Configured TCP startup failures are reported without automatically starting core-only. See [configured startup recovery](mcp-control.md#when-configured-tcp-cannot-start).
 
@@ -65,7 +68,7 @@ An explicit `aoe serve` request enables Web serving by replacing a managed priva
 
 `aoe serve --restart` replays the current managed launch. A failed replacement has no automatic fallback: use `aoe serve --rollback` to restore the retained launch, including after `--stop`. When readable global configuration disables `aoe.web`, replaying a TCP launch refuses before stopping the current daemon; core-only replay remains available. Missing or mismatched credentials refuse rollback rather than dropping authentication; unavailable prerequisites can still make replay fail.
 
-An absent daemon is different from a restart: the next autostart resolves current configuration, not the vanished daemon's recorded exposure flags. It does not restore a previous LAN bind or tunnel. Persisted Web serving and Tunnel settings remain tracked separately in [#4476](https://github.com/agent-of-empires/agent-of-empires/issues/4476).
+An absent daemon is different from a restart: the next autostart resolves current configuration, not the vanished daemon's recorded exposure flags. It does not restore a previous LAN bind or tunnel, and `aoe serve --restart` replays the recorded launch without re-reading the `[serve]` tunnel settings. Updating those settings from `aoe serve` flags against a running Daemon remains tracked in [#4476](https://github.com/agent-of-empires/agent-of-empires/issues/4476).
 
 TUI restarts preserve the running dashboard's effective passphrase, including when a newly opened TUI has no `AOE_SERVE_PASSPHRASE` variable. A temporarily unavailable runtime credential never substitutes a saved launch default. Restart refuses before stopping the running Daemon if its required credential cannot be recovered. Generating a new Tunnel passphrase saves the new default only after successful startup or verification that a running Daemon uses it. Failed startup without such a Daemon preserves the saved default.
 
