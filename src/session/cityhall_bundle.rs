@@ -150,7 +150,7 @@ impl CityHallBundle {
     }
 
     pub fn from_toml(raw: &str) -> Result<Self> {
-        let bundle: Self = toml::from_str(raw).context("parsing the CityHall bundle")?;
+        let bundle: Self = toml::from_str(raw).map_err(|e| parse_error(raw, &e))?;
         if bundle.schema_version != SCHEMA_VERSION {
             bail!(
                 "unsupported CityHall bundle schema_version {} (this aoe understands {SCHEMA_VERSION})",
@@ -159,6 +159,18 @@ impl CityHallBundle {
         }
         Ok(bundle)
     }
+}
+
+/// A parse error without toml's source snippet, and without its message when it has a
+/// location: type errors there echo the offending value, which may be a header secret.
+fn parse_error(raw: &str, error: &toml::de::Error) -> anyhow::Error {
+    let Some(span) = error.span() else {
+        return anyhow::anyhow!("parsing the CityHall bundle: {}", error.message());
+    };
+    let before = &raw[..span.start.min(raw.len())];
+    let line = before.matches('\n').count() + 1;
+    let column = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+    anyhow::anyhow!("parsing the CityHall bundle: invalid at line {line}, column {column}")
 }
 
 /// Build a bundle from this install's global config and project registry.
@@ -703,6 +715,21 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names, ["git-credentials"], "left a temp file behind");
+    }
+
+    #[test]
+    fn a_parse_error_never_echoes_the_source_line() {
+        let cases = [
+            // Syntax error on a header line.
+            "schema_version = 1\n[[mcp_servers]]\nname = \"a\"\nurl = \"https://e/mcp\"\n[mcp_servers.headers]\nAuthorization = SECRET\n",
+            // Type error on a header value.
+            "schema_version = 1\n[[mcp_servers]]\nname = \"a\"\nurl = \"https://e/mcp\"\nheaders = \"SECRET\"\n",
+        ];
+        for raw in cases {
+            let err = format!("{:#}", CityHallBundle::from_toml(raw).unwrap_err());
+            assert!(err.contains("line "), "no location: {err}");
+            assert!(!err.contains("SECRET"), "echoed the source: {err}");
+        }
     }
 
     fn mcp(name: &str, url: &str, headers: &[(&str, &str)]) -> BundleMcpServer {
