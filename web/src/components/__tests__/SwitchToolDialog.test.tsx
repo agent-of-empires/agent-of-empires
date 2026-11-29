@@ -176,6 +176,26 @@ describe("SwitchToolDialog", () => {
     consoleError.mockRestore();
   });
 
+  it("marks deprecated agents", async () => {
+    const deprecated = { ...agent("codex", true), lifecycle: { state: "deprecated" } };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(async () => jsonResponse([agent("claude", true), deprecated])),
+    );
+    render(
+      <SwitchToolDialog
+        sessionId="s1"
+        sessionTitle="work"
+        currentTool="claude"
+        isSandboxed={false}
+        profile="p"
+        onClose={vi.fn()}
+      />,
+    );
+    expect((await screen.findByTestId("switch-tool-deprecated-codex")).textContent).toBe("(deprecated)");
+    expect(screen.queryByTestId("switch-tool-deprecated-claude")).toBeNull();
+  });
+
   it("opens from the row menu of a terminal session", async () => {
     stubApi(jsonResponse({}, 200));
     openRowMenu(makeWorkspace("w", [makeSession({ id: "s1", view: "terminal", tool: "claude" })]));

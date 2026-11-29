@@ -122,6 +122,11 @@ export function SwitchToolDialog({
                   onChange={() => setPicked(a.name)}
                 />
                 <span>{a.display_name}</span>
+                {a.lifecycle?.state === "deprecated" && (
+                  <span className="text-status-warning" data-testid={`switch-tool-deprecated-${a.name}`}>
+                    (deprecated)
+                  </span>
+                )}
                 {current && <span className="text-text-subtle">(current)</span>}
               </label>
             );
