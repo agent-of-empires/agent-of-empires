@@ -134,7 +134,10 @@ export function useFileContents(
     const timer = setTimeout(() => {
       void fetchContents();
     }, 0);
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      requestIdRef.current++;
+    };
   }, [fetchContents]);
 
   const refresh = useCallback(() => fetchContents(true), [fetchContents]);
