@@ -210,7 +210,6 @@ type SidebarProps = React.ComponentProps<typeof WorkspaceSidebar>;
 export function sidebarProps(workspaces: Workspace[], over: Partial<SidebarProps> = {}): SidebarProps {
   const noop = () => {};
   return {
-    observedById: {},
     runtimeEpoch: "boot",
     onSessionMutation: noop,
     groupBy: "group",
