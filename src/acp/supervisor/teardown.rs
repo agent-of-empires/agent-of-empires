@@ -1837,7 +1837,7 @@ mod tests {
         let original_task = Event::BackgroundTaskStarted {
             task_id: "original-task".into(),
             tool_call_id: None,
-            description: "work".into(),
+            description: Some("work".into()),
             workflow: None,
             started_at: None,
         };

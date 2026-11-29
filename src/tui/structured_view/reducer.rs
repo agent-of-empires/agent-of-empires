@@ -651,6 +651,7 @@ mod tests {
                 attachments: vec![],
                 synthesized: false,
                 origin_plugin: None,
+                origin_session: None,
                 origin: crate::daemon::PromptOrigin::Unknown,
             },
             Event::PromptCapabilities {
@@ -1060,6 +1061,7 @@ mod tests {
             attachments: vec![],
             synthesized: false,
             origin_plugin: None,
+            origin_session: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         };
         let reset = || Event::SessionContextReset {
@@ -1174,6 +1176,7 @@ mod tests {
                 attachments: Vec::new(),
                 synthesized: false,
                 origin_plugin: None,
+                origin_session: None,
                 origin: crate::daemon::PromptOrigin::Unknown,
             },
             Event::AgentMessageChunk {

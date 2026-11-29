@@ -1098,6 +1098,9 @@ pub enum Event {
         /// text was not typed by the user.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         origin_plugin: Option<String>,
+        /// Id of the session that sent this over MCP.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin_session: Option<String>,
         /// Where the prompt entered AoE. `Unknown` on events recorded before it existed.
         #[serde(
             default,
@@ -1896,6 +1899,7 @@ pub(crate) mod test_support {
             attachments: Vec::new(),
             synthesized: false,
             origin_plugin: None,
+            origin_session: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         }
     }
@@ -2002,7 +2006,7 @@ mod tests {
                     Event::BackgroundTaskStarted {
                         task_id: "owned-background-work".into(),
                         tool_call_id: Some("background-tool".into()),
-                        description: "background activity remains observed".into(),
+                        description: Some("background activity remains observed".into()),
                         workflow: None,
                         started_at: None,
                     },

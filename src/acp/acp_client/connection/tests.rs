@@ -2660,7 +2660,8 @@ async fn closing_the_transport_after_a_hello_loses_the_integration() {
 #[tokio::test]
 async fn an_idle_tick_finishes_a_lapsed_background_task() {
     let (ready, mut fake) =
-        spawn_fake_connection_raw("s-h", GOOD_HELLO, None, None, None, |_| vec![]).await;
+        spawn_fake_connection_raw("s-h", None, false, GOOD_HELLO, None, None, None, |_| vec![])
+            .await;
     ready.expect("valid hello accepted");
     let aoe = r#"{"v":2,"key":"k1","background_task":{"id":"b1","state":"started","ttl_ms":50}}"#;
     write_line(&fake.agent_write, &tool_call_frame("t1", aoe)).await;

@@ -781,6 +781,8 @@ describe("transcriptRowToActivity (Tier 4 wire mapping)", () => {
     const base = { id: "u-1", group_id: "g-1", kind: "user_prompt" as const, at: "2026-01-01T00:00:00Z", text: "hi" };
     expect(transcriptRowToActivity({ ...base, origin_plugin: "cron" }, "s-1").originPlugin).toBe("cron");
     expect("originPlugin" in transcriptRowToActivity(base, "s-1")).toBe(false);
+    expect(transcriptRowToActivity({ ...base, origin_session: "s-2" }, "s-1").originSession).toBe("s-2");
+    expect("originSession" in transcriptRowToActivity(base, "s-1")).toBe(false);
   });
 
   it("builds the replay-GET url for attachments and seeds raw_name from name", () => {
