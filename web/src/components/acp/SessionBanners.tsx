@@ -482,9 +482,12 @@ function WorkerStoppedBanner({
 export function TrashedWorkerStoppedBanner({
   sessionId,
   onRestore,
+  terminal = false,
 }: {
   sessionId: string;
   onRestore?: () => Promise<boolean> | void;
+  /** A terminal Session has no retained view yet, so the body says it must be restored to open. */
+  terminal?: boolean;
 }) {
   // On success the banner unmounts, so pending only resets on failure.
   const [restoring, setRestoring] = useState(false);
@@ -510,9 +513,9 @@ export function TrashedWorkerStoppedBanner({
         )
       }
     >
-      This session is in the trash. Its transcript and workspace are kept and shown here read-only, but the worker is
-      stopped and will not respawn. Restore it to resume, or delete it permanently from the Trash section in the
-      sidebar.
+      {terminal
+        ? "This session is in the trash and its terminal is not opened. Restore it to open the terminal, or delete it permanently from the Trash section in the sidebar."
+        : "This session is in the trash. Its transcript and workspace are kept and shown here read-only, but the worker is stopped and will not respawn. Restore it to resume, or delete it permanently from the Trash section in the sidebar."}
     </StoppedPanel>
   );
 }
