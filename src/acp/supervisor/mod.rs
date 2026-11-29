@@ -78,6 +78,9 @@ struct SpawnRequestState {
     /// Admission fences distinguish a temporary purge from an explicit stop.
     stop_fences: HashMap<String, SpawnFence>,
     switches: HashMap<String, usize>,
+    /// Stops that may cancel a launch, per session. Unlike the disk intent it is set
+    /// before the stop cancels or waits on anything.
+    launch_cancelling_stops: HashMap<String, u64>,
 }
 
 struct SpawnFence {
@@ -821,11 +824,23 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     /// Fence new admission without cancelling pending requests or the current constructor.
     pub(crate) fn fence_spawn_admission(&self, session_id: &str) -> StopRequestGuard {
-        self.acquire_spawn_fence(session_id, false)
+        self.acquire_spawn_fence(session_id, false, false)
     }
 
-    fn acquire_spawn_fence(&self, session_id: &str, is_stop: bool) -> StopRequestGuard {
+    fn acquire_spawn_fence(
+        &self,
+        session_id: &str,
+        is_stop: bool,
+        cancels_launches: bool,
+    ) -> StopRequestGuard {
         let mut requests = lock_recover(&self.spawn_requests);
+        if cancels_launches {
+            // Published with the fence, before any launch is cancelled or woken.
+            *requests
+                .launch_cancelling_stops
+                .entry(session_id.to_string())
+                .or_default() += 1;
+        }
         let request_id = if let Some(fence) = requests.stop_fences.get_mut(session_id) {
             fence.owners += 1;
             fence.stop_owners += usize::from(is_stop);
@@ -860,7 +875,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         captured: bool,
         cancel_pending: bool,
     ) -> StopRequestGuard {
-        let mut stop_request = self.acquire_spawn_fence(session_id, true);
+        let mut stop_request = self.acquire_spawn_fence(session_id, true, cancel_pending);
         stop_request.cancelled_pending = {
             let requests = lock_recover(&self.spawn_requests);
             let mut cancelled = 0;
@@ -895,6 +910,24 @@ impl<S: BroadcastSink> Supervisor<S> {
         }
         stop_request.cancelled_launch = cancelled_launch;
         stop_request
+    }
+
+    /// Whether a stop is in flight for this session, so a launch refused now was refused by it.
+    pub(crate) fn stop_in_flight(&self, session_id: &str) -> bool {
+        lock_recover(&self.spawn_requests)
+            .stop_fences
+            .get(session_id)
+            .is_some_and(|fence| fence.stop_owners > 0)
+    }
+
+    /// How many launch-cancelling stops this session has seen; a later read that differs
+    /// means one began in between.
+    pub(crate) fn launch_cancelling_stops(&self, session_id: &str) -> u64 {
+        lock_recover(&self.spawn_requests)
+            .launch_cancelling_stops
+            .get(session_id)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Claim the session's restart lane while holding the same gate used by

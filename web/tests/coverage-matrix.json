@@ -76,6 +76,21 @@
       "notes": "An unfinished Trash member remains reachable beside a live workspace sibling. Retry targets only the pending member and preserves the active live session route."
     },
     {
+      "id": "trash.terminal-no-ensure",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": [
+        "src/components/__tests__/TerminalSessionStack.test.tsx",
+        "src/components/__tests__/PairedShellPane.test.tsx"
+      ],
+      "components": [
+        "web/src/components/TerminalSessionStack.tsx",
+        "web/src/components/PairedTerminal.tsx",
+        "web/src/components/acp/SessionBanners.tsx"
+      ],
+      "notes": "Opening a trashed terminal Session sends no ensure and shows a restore-to-open notice instead of a live terminal."
+    },
+    {
       "id": "trash.restore-receipt-ordering",
       "kind": "vitest",
       "risk": "high",
@@ -1132,7 +1147,8 @@
       "components": [
         "web/src/components/settings/SettingsSearch.tsx",
         "web/src/components/settings/settingsSearchIndex.ts"
-      ]
+      ],
+      "notes": "A row is found by its label, the summary it shows, its section and its field, not by the developer description. #5838."
     },
     {
       "id": "suggestions.review-and-start",
@@ -1423,7 +1439,7 @@
       "risk": "medium",
       "specs": ["tests/toast-keyboard.spec.ts"],
       "components": ["web/src/components/Toasts.tsx"],
-      "notes": "In a real browser, a session push toast and a plugin ui.open_url link toast are reached with Tab (the opener first, Dismiss after it); Enter or Space opens the target exactly once (window.open and the open-session event are counted), and Dismiss from the keyboard removes the toast without opening anything."
+      "notes": "In a real browser, a session push toast and a plugin ui.open_url link toast are reached with Tab (the opener first, Dismiss after it); Enter or Space opens the target exactly once (window.open and the open-session event are counted), and Dismiss from the keyboard removes the toast without opening anything. Activating a toast never leaves focus on the page body: it moves to the next toast's opener, else an earlier one, else the control focused before the keyboard entered the toast column."
     },
     {
       "id": "settings.security-readonly",
@@ -1713,11 +1729,13 @@
         "src/components/session-wizard/__tests__/CreateFailureBox.test.tsx",
         "src/components/session-wizard/createFailureView.test.ts",
         "src/components/__tests__/Toasts.test.tsx",
-        "src/hooks/__tests__/useWizardReopen.test.tsx"
+        "src/hooks/__tests__/useWizardReopen.test.tsx",
+        "src/components/__tests__/DialogLoading.test.tsx"
       ],
       "components": [
         "web/src/components/DirectoryBrowser.tsx",
         "web/src/components/session-wizard/SessionWizard.tsx",
+        "web/src/components/DialogLoading.tsx",
         "web/src/components/session-wizard/LaunchFooter.tsx",
         "web/src/components/session-wizard/steps/AgentPickerEssentials.tsx",
         "web/src/components/session-wizard/steps/AgentPanel.tsx",
@@ -2604,6 +2622,8 @@
         "src/components/__tests__/WorkspaceSidebarTrash.test.tsx",
         "src/components/__tests__/TrashReadFailed.test.tsx",
         "tests/session-trash-read-failure.spec.ts",
+        "tests/session-trash.spec.ts",
+        "tests/live/session-list-revalidation.spec.ts",
         "tests/plugin-pages.spec.ts"
       ],
       "components": [
@@ -3214,7 +3234,7 @@
         "web/src/hooks/useAcpSession.ts",
         "web/src/lib/acpTypes.ts"
       ],
-      "notes": "A prompt a plugin sent through sessions.message.send carries a \"Sent by plugin\" label instead of passing for the user's own; the server stamps the sender on the row, and Send now on a queued row names it so the daemon keeps that sender."
+      "notes": "A prompt a plugin sent through sessions.message.send carries a \"Sent by plugin\" label instead of passing for the user's own; the server stamps the sender on the row, and Send now on a queued row names it so the daemon keeps that sender. A prompt another session sent over MCP carries a \"Sent by session\" label with the first 8 characters of the sender id."
     },
     {
       "id": "acp.agent-message-boundaries",
@@ -3432,14 +3452,15 @@
       "id": "diff-comments.send-flow",
       "kind": "mocked-playwright",
       "risk": "high",
-      "specs": ["tests/diff-comments.spec.ts"],
+      "specs": ["tests/diff-comments.spec.ts", "src/components/diff/comments/__tests__/SendCommentsDialog.test.tsx"],
       "components": [
         "web/src/components/diff/comments/SendCommentsDialog.tsx",
         "web/src/components/diff/comments/CloseOnEscape.tsx",
         "web/src/components/diff/comments/CommentsBanner.tsx",
         "web/src/components/diff/comments/CommentForm.tsx",
         "web/src/components/diff/comments/CommentCard.tsx"
-      ]
+      ],
+      "notes": "A refused send shows the server's non-empty JSON message, and falls back to the status line and body when none is usable. The draft stays editable."
     },
     {
       "id": "diff-comments.terminal-send-flow",
@@ -6698,7 +6719,7 @@
         "web/src/components/settings/FormFields.tsx",
         "web/src/components/setup/steps/SandboxStep.tsx"
       ],
-      "notes": "Each Settings row shows its label, tags (Needs restart, Web dashboard only, Terminal app only, Structured view only, Linux only), a lock on passphrase rows, the summary as its plain line (none without a summary, plugin rows included), and its section.field key with a copy button. The setup wizard hides the key. Every control is named by its row label. #5302."
+      "notes": "Each Settings row shows its label, tags (Needs restart, Web dashboard only, Terminal app only, Structured view only, Linux only), a lock on passphrase rows, the summary as its plain line (none without a summary, plugin rows included), and its section.field key with a copy button. The setup wizard hides the key. Every control is named by its row label and described by its tags, lock and summary; clicking the label focuses a single control, and a composite (list, object list, the logging, smart-rename-model and ACP defaults widgets) is a group named by the label. #5302, #5838."
     },
     {
       "id": "settings.row-key-reveal",

@@ -272,7 +272,7 @@ pub(super) fn fixture_profiles() -> Vec<crate::daemon::ProfileSnapshot> {
         .collect()
 }
 
-pub(super) fn fixture_snapshot(
+pub(in crate::tui) fn fixture_snapshot(
     sessions: Vec<crate::daemon::SessionResponse>,
     default_profile: &str,
     epoch: &str,

@@ -2843,7 +2843,8 @@ id = "voice"
                 let frame = tokio::time::timeout(std::time::Duration::from_secs(10), stdin.recv())
                     .await
                     .expect("the worker is asked to render")
-                    .expect("the host keeps the channel open");
+                    .expect("the host keeps the channel open")
+                    .line();
                 let request: serde_json::Value = serde_json::from_str(&frame).unwrap();
                 assert_eq!(request["method"], "ui.pane.render");
                 assert_eq!(
@@ -2968,6 +2969,45 @@ id = "voice"
             let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(json["error"], code, "{path}: {json}");
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn ui_state_validator_changes_with_the_snapshot() {
+        use axum::http::{header, HeaderMap};
+        let _app_dir = AppDirEnvGuard::new();
+        let state =
+            crate::server::test_support::build_test_app_state_configured(Vec::new(), |state| {
+                state.plugin_host = Some(
+                    plugin::host::PluginHost::new(
+                        &crate::session::get_app_dir().unwrap(),
+                        "default",
+                        None,
+                        state.runtime.work.clone(),
+                    )
+                    .unwrap(),
+                );
+            });
+
+        let first = plugin_ui_state(State(state.clone()), HeaderMap::new()).await;
+        let etag = first.headers()[header::ETAG].clone();
+
+        state.plugin_host.as_ref().unwrap().notify_host(
+            "acme.worker",
+            plugin::ui_state::Tone::Info,
+            "changed".into(),
+            None,
+        );
+
+        let mut revalidate = HeaderMap::new();
+        revalidate.insert(header::IF_NONE_MATCH, etag.clone());
+        let after = plugin_ui_state(State(state), revalidate).await;
+        assert_eq!(
+            after.status(),
+            StatusCode::OK,
+            "a changed snapshot is resent"
+        );
+        assert_ne!(after.headers()[header::ETAG], etag);
     }
 
     #[tokio::test]

@@ -14,7 +14,7 @@ const EXACT = [
   'src/hooks/dir_guard.rs',
   'src/server/api/sessions/file_edit.rs', 'src/session/anchored_fs.rs',
   'src/session/mod.rs', 'src/sound/playback.rs',
-  'src/tui/clipboard.rs', 'src/tui/open_url.rs',
+  'src/tui/clipboard.rs', 'src/util/open_url.rs',
   'src/session/config/container_config.rs',
   'src/session/instance/container.rs',
   'src/session/sandbox_store_reclaim.rs',
