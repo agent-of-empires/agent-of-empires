@@ -10926,6 +10926,47 @@ async fn list_sessions_applies_project_smart_rename_override_to_worktree_session
     assert_eq!(states, ["inactive", "inactive", "pending"]);
 }
 
+// A session path that reaches a registered project through a symlink still finds its override.
+#[test]
+#[serial_test::serial]
+fn project_override_matches_a_verbatim_or_symlinked_path_and_not_a_stranger() {
+    let tmp_home = tempfile::tempdir().expect("tempdir HOME");
+    let _home = crate::session::test_support::isolate_app_dir_at(tmp_home.path());
+    let repo = tempfile::tempdir().expect("repo");
+    let stranger = tempfile::tempdir().expect("stranger");
+    let link = tmp_home.path().join("repo-link");
+    std::os::unix::fs::symlink(repo.path(), &link).unwrap();
+    crate::session::projects::add(
+        "default",
+        crate::session::ProjectScope::Global,
+        crate::session::Project::new(
+            "demo",
+            repo.path().to_string_lossy(),
+            crate::session::ProjectScope::Global,
+        )
+        .with_overrides(crate::session::ProjectOverrides {
+            smart_rename: Some(false),
+            ..Default::default()
+        }),
+        false,
+    )
+    .unwrap();
+    let cfg = crate::session::config::SessionConfig::default();
+    let mut cache = ProjectRegistryCache::new();
+    for (case, path, want) in [
+        ("verbatim", repo.path(), Some(false)),
+        ("symlinked", link.as_path(), Some(false)),
+        ("symlinked again", link.as_path(), Some(false)),
+        ("stranger", stranger.path(), None),
+    ] {
+        assert_eq!(
+            cache.smart_rename_override("default", false, path.to_str().unwrap(), &cfg),
+            want,
+            "{case}"
+        );
+    }
+}
+
 #[test]
 fn native_runtime_frame_stays_readable_with_a_valid_full_text_queue() {
     use crate::daemon::{

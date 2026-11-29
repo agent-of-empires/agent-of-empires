@@ -389,6 +389,15 @@ fn fingerprint<'a>(
         .or_insert_with(|| crate::session::config::read_file(path))
 }
 
+/// [`fingerprint`] for the `.git` entry, which is compared by its bytes alone.
+fn git_fingerprint<'a>(
+    seen: &'a mut HashMap<std::path::PathBuf, Fingerprint>,
+    path: &std::path::Path,
+) -> &'a Fingerprint {
+    seen.entry(path.to_path_buf())
+        .or_insert_with(|| crate::session::config::read_file_bytes(path))
+}
+
 /// `(profile, repo config source)` config resolutions kept across requests. Each
 /// request revalidates them against the bytes of their input files, so an edit
 /// shows on the next publish. See #5665.
@@ -454,7 +463,7 @@ impl<'a> SessionCfgCache<'a> {
             return std::path::PathBuf::new();
         }
         let project = std::path::Path::new(project_path);
-        let git = fingerprint(&mut self.seen, &project.join(".git")).clone();
+        let git = git_fingerprint(&mut self.seen, &project.join(".git")).clone();
         // Resolve from the `.git` bytes just read, with its gitdir looked up afresh, so a
         // rewrite or a retargeted link is never missed. A linked worktree needs nothing more.
         let gitdir = git
@@ -581,11 +590,20 @@ impl<'a> SessionCfgCache<'a> {
     }
 }
 
-/// Per-request cache of each profile's merged project registry, keyed by canonical path, so a
-/// per-project override lookup (e.g. `smart_rename`) reads and canonicalizes the registry once per
-/// profile per request rather than once per session row.
+/// A profile's merged project registry. Canonical keys are built only when a session path
+/// matches no entry verbatim; `load_merged` keeps entries unique by canonical key, so a
+/// verbatim match is the entry the canonical match would pick.
+struct ProfileRegistry {
+    projects: Vec<crate::session::Project>,
+    keys: Option<Vec<String>>,
+    targets: HashMap<String, String>,
+}
+
+/// Per-request cache of each profile's merged project registry, so a per-project override
+/// lookup (e.g. `smart_rename`) reads the registry once per profile per request rather than
+/// once per session row.
 pub(super) struct ProjectRegistryCache {
-    by_profile: HashMap<String, Vec<(String, crate::session::Project)>>,
+    by_profile: HashMap<String, ProfileRegistry>,
 }
 
 impl ProjectRegistryCache {
@@ -597,21 +615,31 @@ impl ProjectRegistryCache {
 
     fn find(&mut self, profile: &str, project_path: &str) -> Option<&crate::session::Project> {
         use crate::session::projects::{canonical_key, load_merged};
-        let projects = self
+        let registry = self
             .by_profile
             .entry(profile.to_string())
-            .or_insert_with(|| {
-                load_merged(profile)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|p| (canonical_key(&p.path), p))
-                    .collect()
+            .or_insert_with(|| ProfileRegistry {
+                projects: load_merged(profile).unwrap_or_default(),
+                keys: None,
+                targets: HashMap::new(),
             });
-        let target = canonical_key(project_path);
-        projects
+        if let Some(at) = registry
+            .projects
             .iter()
-            .find(|(key, _)| *key == target)
-            .map(|(_, p)| p)
+            .position(|p| p.path == project_path)
+        {
+            return registry.projects.get(at);
+        }
+        let projects = &registry.projects;
+        let keys = registry
+            .keys
+            .get_or_insert_with(|| projects.iter().map(|p| canonical_key(&p.path)).collect());
+        let target = registry
+            .targets
+            .entry(project_path.to_string())
+            .or_insert_with(|| canonical_key(project_path));
+        let at = keys.iter().position(|key| key == target)?;
+        projects.get(at)
     }
 
     /// Scratch sessions have no stable path to key a registry entry on, so their override lives
