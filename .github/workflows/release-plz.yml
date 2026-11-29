@@ -148,13 +148,16 @@ jobs:
         run: |
           set -euo pipefail
           # One unpinnable upstream release must not hold back the others' pins.
-          cargo xtask bump-featured-pins \
+          # The summary names the source tree behind each pin, which is what the
+          # release PR reviewer reads: docs/development/releases.md
+          cargo xtask bump-featured-pins --summary "$RUNNER_TEMP/pins.md" \
             || echo "::warning title=Featured pins::Some plugin releases could not be pinned; see this step's log."
           if git diff --quiet -- plugins/featured.toml; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           cp plugins/featured.toml "$RUNNER_TEMP/featured.toml"
+          cat "$RUNNER_TEMP/pins.md" >> "$GITHUB_STEP_SUMMARY"
           echo "changed=true" >> "$GITHUB_OUTPUT"
 
       - name: Check out the release PR
@@ -182,7 +185,16 @@ jobs:
             echo "::notice::The release PR already carries these pins."
             exit 0
           fi
-          git commit -m "chore(plugins): pin featured plugin releases"
+          # A hash is not reviewable, so the commit body names each pinned
+          # release's source tree for the reviewer who approves this PR.
+          {
+            echo "chore(plugins): pin featured plugin releases"
+            echo
+            echo "Source tree of each added pin:"
+            echo
+            cat "$RUNNER_TEMP/pins.md"
+          } > "$RUNNER_TEMP/message.txt"
+          git commit -F "$RUNNER_TEMP/message.txt"
           # The write credential rides this one push, not the checkout.
           git -c 'credential.helper=!f() { echo username=x-access-token; echo password=$TOKEN; }; f' \
             push origin "HEAD:$BRANCH"

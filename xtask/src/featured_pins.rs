@@ -9,8 +9,8 @@ use toml_edit::DocumentMut;
 const INDEX_PATH: &str = "plugins/featured.toml";
 const MANIFEST_FILE: &str = "aoe-plugin.toml";
 
-pub fn run() {
-    match bump(Path::new(INDEX_PATH)) {
+pub fn run(summary: Option<&Path>) {
+    match bump(Path::new(INDEX_PATH), summary) {
         Ok(0) => println!("Featured pins are current."),
         Ok(added) => println!("Added {added} pin(s) to {INDEX_PATH}."),
         Err(error) => {
@@ -20,9 +20,28 @@ pub fn run() {
     }
 }
 
+/// One release pin, kept so `--summary` can name the source tree behind it.
+struct Pin {
+    id: String,
+    version: semver::Version,
+    tag: String,
+    repository: String,
+}
+
+impl Pin {
+    /// A reviewers' line: the hash says nothing readable, so a pinned release is
+    /// only reviewable through the tree it was hashed from.
+    fn review_line(&self) -> String {
+        format!(
+            "- {} {}: https://github.com/{}/tree/{}",
+            self.id, self.version, self.repository, self.tag
+        )
+    }
+}
+
 /// Pins every release above a plugin's newest pinned version, so an install naming
 /// any published `@ref` verifies. Returns how many pins were added.
-fn bump(path: &Path) -> Result<usize> {
+fn bump(path: &Path, summary: Option<&Path>) -> Result<usize> {
     let text =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let mut document: DocumentMut = text
@@ -34,6 +53,7 @@ fn bump(path: &Path) -> Result<usize> {
         .ok_or_else(|| anyhow!("{} has no [plugins] table", path.display()))?;
 
     let mut added = 0;
+    let mut pins = Vec::new();
     let mut failures = Vec::new();
     let ids: Vec<String> = plugins.iter().map(|(id, _)| id.to_owned()).collect();
     for id in ids {
@@ -82,6 +102,12 @@ fn bump(path: &Path) -> Result<usize> {
                 Ok(hash) => {
                     println!("  {id} {version} {hash}");
                     versions.insert(version.to_string(), hash.into());
+                    pins.push(Pin {
+                        id: id.clone(),
+                        version,
+                        tag,
+                        repository: repository.clone(),
+                    });
                     added += 1;
                 }
                 Err(Unpinned::Skipped(reason)) => {
@@ -103,6 +129,9 @@ fn bump(path: &Path) -> Result<usize> {
         std::fs::write(path, document.to_string())
             .with_context(|| format!("writing {}", path.display()))?;
     }
+    if let Some(summary) = summary {
+        write_summary(summary, &pins)?;
+    }
     if !failures.is_empty() {
         bail!(
             "could not pin {} release(s):\n{}",
@@ -111,6 +140,17 @@ fn bump(path: &Path) -> Result<usize> {
         );
     }
     Ok(added)
+}
+
+/// Written even when some releases failed to pin, because the pins that did land
+/// are committed and each one needs its source tree named for review.
+fn write_summary(path: &Path, pins: &[Pin]) -> Result<()> {
+    let mut body = String::new();
+    for pin in pins {
+        body.push_str(&pin.review_line());
+        body.push('\n');
+    }
+    std::fs::write(path, body).with_context(|| format!("writing {}", path.display()))
 }
 
 /// The releases a plugin still needs pinned: everything above its newest pinned
@@ -270,7 +310,7 @@ fn repository_url(repository: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        ambiguous_versions, featurable, manifest_read_error, release_version, releases_to_pin,
+        ambiguous_versions, featurable, manifest_read_error, release_version, releases_to_pin, Pin,
         Unpinned,
     };
 
@@ -344,6 +384,20 @@ mod tests {
         let denied =
             manifest_read_error(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
         assert!(matches!(denied, Unpinned::Failed(_)));
+    }
+
+    #[test]
+    fn a_pin_names_the_source_tree_a_reviewer_reads() {
+        let pin = Pin {
+            id: "acme.thing".to_owned(),
+            version: version("1.2.0"),
+            tag: "v1.2.0".to_owned(),
+            repository: "acme/plugin-thing".to_owned(),
+        };
+        assert_eq!(
+            pin.review_line(),
+            "- acme.thing 1.2.0: https://github.com/acme/plugin-thing/tree/v1.2.0"
+        );
     }
 
     #[test]

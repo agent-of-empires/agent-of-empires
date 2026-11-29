@@ -1,10 +1,16 @@
 # Curated / featured plugin index (issue #2364).
 #
-# This file is compiled into the aoe binary. Each entry is a maintainer's
-# attestation that an exact plugin source tree was reviewed: install and update
-# refuse unless the plugin's fetched source slug matches, and a featured entry
-# is the only thing that lets a community install claim a reserved (`aoe.*` /
-# `agent-of-empires.*`) namespace.
+# This file is compiled into the aoe binary. Each entry attests an exact plugin
+# source tree: install and update refuse unless the plugin's fetched source slug
+# matches, and a featured entry is the only thing that lets a community install
+# claim a reserved (`aoe.*` / `agent-of-empires.*`) namespace.
+#
+# The attestation is about the source; a `tree_hash` only records which tree an
+# install must match, so a pin is only vetted by reading the release it names.
+# The release PR that adds pins lists
+# `https://github.com/<plugin repo>/tree/<tag>` for each one in its commit body
+# and its job summary. Review those trees, diffed against that plugin's
+# previously pinned release, before approving the release PR.
 #
 # Each entry lists one or more vetted releases as `version -> tree_hash`. An
 # install whose fetched source tree hashes to any listed value is
