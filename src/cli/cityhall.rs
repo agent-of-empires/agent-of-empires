@@ -53,6 +53,15 @@ fn run_export(args: ExportArgs) -> Result<()> {
 /// Applying clones repositories, which outlasts the client's default timeout.
 const APPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
+/// An older Daemon ignores `mcp_servers`, so refuse before it applies a partial bundle.
+fn require_mcp_support(daemon_supports: bool) -> Result<()> {
+    anyhow::ensure!(
+        daemon_supports,
+        "Daemon does not support MCP servers in a CityHall bundle; run `aoe serve --restart`, then apply again"
+    );
+    Ok(())
+}
+
 async fn run_apply(args: ApplyArgs) -> Result<()> {
     let raw = if args.file == "-" {
         std::io::read_to_string(std::io::stdin()).context("reading the bundle from stdin")?
@@ -61,9 +70,13 @@ async fn run_apply(args: ApplyArgs) -> Result<()> {
     };
 
     // Fail on a malformed bundle before starting a Daemon for it.
-    CityHallBundle::from_toml(&raw)?;
-    let value = super::daemon_client()
-        .await?
+    let bundle = CityHallBundle::from_toml(&raw)?;
+    let client = super::daemon_client().await?;
+    if !bundle.mcp_servers.is_empty() {
+        let info = client.daemon_client().await?.runtime_info().await?;
+        require_mcp_support(info.cityhall_mcp)?;
+    }
+    let value = client
         .mutate_with(Method::POST, "/api/cityhall/apply", |request| {
             request
                 .header(reqwest::header::CONTENT_TYPE, "application/toml")
@@ -135,6 +148,13 @@ mod tests {
             mcp_removed: Vec::new(),
             failures: own(failures),
         }
+    }
+
+    #[test]
+    fn mcp_support_gate() {
+        let err = require_mcp_support(false).unwrap_err().to_string();
+        assert!(err.contains("aoe serve --restart"));
+        assert!(require_mcp_support(true).is_ok());
     }
 
     #[test]

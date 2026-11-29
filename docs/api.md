@@ -664,6 +664,7 @@ launching the agent. Launch is a separate epoch-checked request. The CLI client
 allows up to 30 minutes for creation and launch, including host hooks. Requests without
 `cli` keep the existing lifecycle. `GET /api/runtime` advertises `cli_creation: true`;
 clients must require it before sending CLI intent to avoid an older Daemon ignoring it.
+It also advertises `cityhall_mcp: true`, which the CLI checks before applying a bundle with `[[mcp_servers]]`.
 Concurrent CLI requests with the same title and working directory cannot create duplicates.
 Interrupting the CLI while launch is pending leaves the created session intact;
 inspect Daemon state before retrying launch.
