@@ -329,7 +329,7 @@ impl NativeRuntime {
         let mutation_epoch = inputs.mutation_epoch;
         let health = state.canonical_health.read().await.clone();
         let project_started = std::time::Instant::now();
-        let mut sessions = super::api::sessions::project_sessions(state).await;
+        let mut sessions = super::api::sessions::project_sessions(state, &inputs.workers).await;
         let project_ms = project_started.elapsed().as_secs_f64() * 1000.0;
         self.projection_runs.fetch_add(1, Ordering::Relaxed);
         let metadata = state.canonical_metadata.read().await;
@@ -470,6 +470,7 @@ impl NativeRuntime {
     }
 
     /// Read before projecting, so a change during the projection is seen by the next tick.
+    /// `publish` projects from `workers` itself, so the recorded snapshot is what was published.
     async fn projection_inputs(&self, state: &AppState) -> ProjectionInputs {
         ProjectionInputs {
             generation: self.projection_generation.load(Ordering::SeqCst),

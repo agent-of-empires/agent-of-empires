@@ -5524,7 +5524,7 @@ async fn list_sessions_advertises_the_running_agents_reset_command() {
         crate::acp::supervisor::test_support::save_agent_record("runs-bridge", "bridge", true);
     crate::acp::supervisor::test_support::save_agent_record("dead-bridge", "bridge", false);
 
-    let advertised: Vec<_> = project_sessions(&state)
+    let advertised: Vec<_> = project_current(&state)
         .await
         .into_iter()
         .map(|s| {
@@ -9645,9 +9645,7 @@ async fn rename_session_quiesces_structured_worker_only_on_profile_move() -> any
         state.acp_supervisor.test_insert_worker(id).await;
 
         assert_eq!(
-            project_sessions(&state).await[0]
-                .agent_profile
-                .clear_aliases,
+            project_current(&state).await[0].agent_profile.clear_aliases,
             ["/clear"]
         );
         let response = rename_session(
@@ -9675,9 +9673,7 @@ async fn rename_session_quiesces_structured_worker_only_on_profile_move() -> any
                 .await;
             let _live = crate::acp::supervisor::test_support::save_agent_record(id, "bridge", true);
             assert_eq!(
-                project_sessions(&state).await[0]
-                    .agent_profile
-                    .clear_aliases,
+                project_current(&state).await[0].agent_profile.clear_aliases,
                 ["/new"]
             );
             state
@@ -10828,14 +10824,14 @@ async fn list_sessions_projects_pending_approvals_only_for_running_workers() {
         .expect("record pending approval");
 
     // A durable nonce without a live worker cannot be resolved.
-    let response = project_sessions(&state).await;
+    let response = project_current(&state).await;
     assert!(
         response[0].pending_approvals.is_empty(),
         "a pending approval on a non-running worker must not be projected"
     );
 
     state.acp_supervisor.test_insert_worker(&id).await;
-    let response = project_sessions(&state).await;
+    let response = project_current(&state).await;
     assert_eq!(
         response[0].pending_approvals,
         vec![PendingApproval {
@@ -17320,6 +17316,36 @@ async fn an_entirely_limited_pool_is_attempted_once_per_account() {
     assert!(!live.is_idle_dormant());
 }
 
+async fn project_current(state: &Arc<AppState>) -> Vec<SessionResponse> {
+    let workers = state.acp_supervisor.worker_states_snapshot().await;
+    project_sessions(state, &workers).await
+}
+
+// The projection reports the caller's worker snapshot, not a fresh read, so a
+// recorded snapshot always matches what was published.
+#[tokio::test]
+#[serial_test::serial]
+async fn project_sessions_reports_the_supplied_worker_snapshot() {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let state = crate::server::test_support::build_test_app_state(vec![Instance::new(
+        "w",
+        "/tmp/projection-worker",
+    )]);
+    let id = state.instances.read().await[0].id.clone();
+    assert!(state
+        .acp_supervisor
+        .worker_states_snapshot()
+        .await
+        .is_empty());
+    let resuming =
+        std::collections::HashMap::from([(id, (crate::daemon::AcpWorkerState::Resuming, None))]);
+    let response = project_sessions(&state, &resuming).await;
+    assert_eq!(
+        response[0].acp_worker_state,
+        crate::daemon::AcpWorkerState::Resuming
+    );
+}
+
 // A projection must resolve each profile's config once, not once per row (#5665).
 #[tokio::test]
 #[serial_test::serial]
@@ -17339,7 +17365,7 @@ async fn project_sessions_resolves_profile_config_once_per_profile() {
     let resolves_for = |rows: Vec<Instance>| async move {
         let state = crate::server::test_support::build_test_app_state(rows);
         crate::session::config::profile_config::RESOLVES.with(|n| n.set(0));
-        project_sessions(&state).await;
+        project_current(&state).await;
         crate::session::config::profile_config::RESOLVES.with(|n| n.get())
     };
     let one = resolves_for(terminal_rows(1)).await;
@@ -17365,7 +17391,7 @@ async fn project_sessions_omits_context_resume_for_archived_and_trashed_rows() {
     let mut trashed = row("trashed");
     trashed.trashed_at = Some(crate::time::Timestamp::now());
     let state = crate::server::test_support::build_test_app_state(vec![live, archived, trashed]);
-    let response = project_sessions(&state).await;
+    let response = project_current(&state).await;
     let resume = |id: &str| {
         response
             .iter()
@@ -17505,7 +17531,7 @@ async fn the_list_projects_each_queues_count_and_what_it_waits_on() {
         );
     }
 
-    let response = project_sessions(&state).await;
+    let response = project_current(&state).await;
     assert!(response[5].rate_limit.is_some(), "the park is projected");
     assert_eq!(
         response[6].acp_worker_state,
