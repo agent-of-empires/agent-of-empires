@@ -51,6 +51,9 @@ test('path and cfg rules', async () => {
     ['daemon client Unix transport', [{ filename: 'aoe-daemon-client/src/transport.rs', patch: '+x' }], 'true'],
     ['daemon client peer fixture', [{ filename: 'aoe-daemon-client/src/tests.rs', patch: '+x' }], 'true'],
     ['daemon client Unix clients', [{ filename: 'aoe-daemon-client/src/lib.rs', patch: '+x' }], 'true'],
+    ['daemon client build script', [{ filename: 'aoe-daemon-client/build.rs', patch: '+x' }], 'true'],
+    ['added cfg(unix) in a portable client file', [{ filename: 'aoe-daemon-client/src/wire.rs', patch: '@@\n+#[cfg(unix)]' }], 'true'],
+    ['cfg(unix) outside the client crate', [{ filename: 'src/a.rs', patch: '@@\n+#[cfg(unix)]' }], 'false'],
     ['PR lockfile bump', [{ filename: 'Cargo.lock', patch: '+x' }], 'false'],
   ];
   for (const [name, files, run] of cases) {
