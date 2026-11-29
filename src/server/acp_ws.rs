@@ -2007,23 +2007,36 @@ mod tests {
             |supervisor| supervisor,
         );
         let total = REPLAY_PAGE_ROWS as u64 * 2 + 3;
+        let mode_seq = REPLAY_PAGE_ROWS as u64 + 1;
         for seq in 1..=total {
-            state
-                .acp_event_store
-                .record("s-1", seq, &Event::ThinkingStarted)
-                .unwrap();
+            let event = if seq == mode_seq {
+                Event::CurrentModeChanged {
+                    current_mode_id: "plan".into(),
+                }
+            } else if seq == total {
+                Event::AgentMessageChunk {
+                    text: "last words".into(),
+                    message_id: None,
+                }
+            } else {
+                Event::ThinkingStarted
+            };
+            state.acp_event_store.record("s-1", seq, &event).unwrap();
         }
         let (mut socket, server) = connect_test_socket_query(state.clone(), "since=0").await;
-        let (forwarded, snapshot_seq) =
+        let (forwarded, reduced, transcript) =
             tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                let mut forwarded = 0u64;
+                let (mut forwarded, mut reduced) = (Vec::new(), serde_json::Value::Null);
                 loop {
                     let message = socket.next().await.expect("socket remains open").unwrap();
                     if let tokio_tungstenite::tungstenite::Message::Text(text) = message {
                         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
                         match value["kind"].as_str() {
-                            None if value.get("event").is_some() => forwarded += 1,
-                            Some("reduced_state") => return (forwarded, value["seq"].as_u64()),
+                            None if value.get("event").is_some() => {
+                                forwarded.push(value["seq"].as_u64().unwrap());
+                            }
+                            Some("reduced_state") => reduced = value,
+                            Some("transcript_snapshot") => return (forwarded, reduced, value),
                             _ => {}
                         }
                     }
@@ -2031,8 +2044,18 @@ mod tests {
             })
             .await
             .expect("expected websocket frames");
-        assert_eq!(forwarded, total, "every page is forwarded");
-        assert_eq!(snapshot_seq, Some(total), "the fold reached past page one");
+        assert_eq!(forwarded, (1..=total).collect::<Vec<_>>());
+        assert_eq!(reduced["state"]["current_mode_id"], "plan");
+        assert!(
+            transcript["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("last words"))),
+            "the last page reached the transcript: {transcript}"
+        );
         drop(socket);
         server.abort();
         let _ = server.await;
