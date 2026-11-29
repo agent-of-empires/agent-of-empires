@@ -1451,12 +1451,11 @@ impl SessionService {
             }
             None => true,
         };
-        let forwarded = if matches!(
-            published.disposition,
-            crate::acp::supervisor::PromptDisposition::Forward
-        ) && receiver_ready
-        {
-            let eligible = takes_default_instructions(text, synthesized, origin);
+        let forwarded = if receiver_ready {
+            let eligible = matches!(
+                published.disposition,
+                crate::acp::supervisor::PromptDisposition::Forward
+            ) && takes_default_instructions(text, synthesized, origin);
             self.with_default_instructions(id, text, published.seq, eligible)
                 .await
         } else {
@@ -3934,9 +3933,11 @@ mod tests {
     #[serial_test::serial]
     async fn default_instructions_apply_once_across_event_retention() {
         // (first text, session id, expected payloads)
-        let cases = [
-            ("one", "retained", ["Be terse.\n\none", "two"]),
-            ("/compact", "retained-cmd", ["/compact", "two"]),
+        let cases: [(&str, &str, &[&str]); 3] = [
+            ("one", "retained", &["Be terse.\n\none", "two"]),
+            ("/compact", "retained-cmd", &["/compact", "two"]),
+            // A driven reset forwards no prompt, but still consumes the flag.
+            ("/clear", "retained-clear", &["two"]),
         ];
         for (first, id, expected) in cases {
             default_instructions_once_after_retention(first, id, expected).await;
@@ -3946,7 +3947,7 @@ mod tests {
     async fn default_instructions_once_after_retention(
         first: &'static str,
         id: &'static str,
-        expected: [&str; 2],
+        expected: &[&str],
     ) {
         let home = crate::session::test_support::isolate_app_dir();
         let config = crate::session::get_app_dir().unwrap().join("config.toml");
@@ -4007,6 +4008,11 @@ mod tests {
 
         send(first).await;
         assert_eq!(store.first_user_prompt(id).as_deref(), Some(first));
+        assert!(storage
+            .load()
+            .unwrap()
+            .iter()
+            .any(|i| i.id == id && i.default_instructions_sent));
 
         // Retention pruning the first prompt, with the next prompt still retained.
         store
