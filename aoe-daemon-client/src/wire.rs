@@ -270,6 +270,9 @@ pub struct CreateSessionBody {
     /// Typed into the agent as its first turn, only once it is ready.
     #[serde(default)]
     pub initial_prompt: Option<String>,
+    /// Untrusted source text the user chose to append to `initial_prompt`; omitted is off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue_text: Option<String>,
     /// Suggestion this session starts from; omitted by "Start another".
     #[serde(default)]
     pub suggestion: Option<SuggestionOrigin>,
@@ -393,6 +396,16 @@ pub struct GroupLocation {
     pub path: String,
 }
 
+/// `POST /api/groups`. With `sessions`, the Group is created and those Sessions move
+/// into it in one commit, so it never exists empty.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CreateGroupBody {
+    #[serde(flatten)]
+    pub group: GroupLocation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sessions: Option<Vec<String>>,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct MoveGroupBody {
     pub source: GroupLocation,
@@ -411,6 +424,14 @@ pub struct WorkspaceOrderingPatch {
     /// stored one, the write is refused with 409 so it cannot undo a peer's change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<WorkspaceOrderingBase>,
+    /// The sort this write was built under, refused with 409 like `base` once it changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_sort: Option<crate::SortOrder>,
+    /// Group paths per profile in the order this write was built under, refused with 409
+    /// once the paths both it and the stored order name stand among their siblings in
+    /// another order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_groups: Option<std::collections::BTreeMap<String, Vec<String>>>,
 }
 
 /// The row order a move under Name or Newest first shows, which it commits as the shared
@@ -424,6 +445,9 @@ pub struct FrozenOrder {
     /// The profile's stored group paths, in stored order, which `headers` or `siblings`
     /// replace.
     pub groups: Vec<String>,
+    /// The Repository header order shown, committed with `order` when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repositories: Option<Vec<String>>,
 }
 
 /// The stored row and Repository header orders, as published in a runtime snapshot.
@@ -434,14 +458,37 @@ pub struct WorkspaceOrderingBase {
     pub repositories: Vec<String>,
 }
 
-/// Change the shared grouping, the sort, or both; an absent field keeps its value.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+/// Change the shared grouping, the sort, the web plugin sort marker, or several; an
+/// absent field keeps its value.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SidebarViewPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_by: Option<crate::GroupByMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sort: Option<crate::SortOrder>,
+    /// The sort this write replaces, refused with 409 once it changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_sort: Option<crate::SortOrder>,
+    /// The sending Client's kind, recorded as `changed_by` when the grouping or sort changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<crate::ClientKind>,
+    /// `null` clears the marker; a web patch that sets `sort` clears it too.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub web_plugin_sort: Option<Option<String>>,
+}
+
+/// Reads a present `null` as `Some(None)`, so it differs from an absent field.
+fn deserialize_nullable<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -547,6 +594,15 @@ pub enum ReorderBody {
         siblings: Option<Vec<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         freeze: Option<FrozenOrder>,
+        /// The profile's Group paths in the order the move was built under; the move is
+        /// refused as stale once the paths both this and the stored order name stand among
+        /// their siblings in another order.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base: Option<Vec<String>>,
+        /// The sort the move was built under; the move is refused as stale once the shared
+        /// sort is another.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_sort: Option<crate::SortOrder>,
     },
 }
 
@@ -927,26 +983,21 @@ pub enum PurgeOutcome {
     },
 }
 
-#[derive(Serialize, Deserialize)]
-pub struct UpdatePinBody {
-    pub pinned: bool,
-}
-
 #[derive(Serialize)]
 #[serde(untagged)]
-pub enum UpdateFavoriteBody {
+pub enum UpdatePinBody {
     Scoped {
         profile: String,
         selector: String,
         // A distinct value key makes older Daemons reject the scoped request.
-        select_favorited: bool,
+        select_pinned: bool,
     },
     Unscoped {
-        favorited: bool,
+        pinned: bool,
     },
 }
 
-impl<'de> Deserialize<'de> for UpdateFavoriteBody {
+impl<'de> Deserialize<'de> for UpdatePinBody {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         // Keep the scoped form map-only, but allow legacy clients' extra fields.
         #[derive(Deserialize)]
@@ -955,13 +1006,13 @@ impl<'de> Deserialize<'de> for UpdateFavoriteBody {
             Request {
                 profile: String,
                 selector: String,
-                select_favorited: bool,
+                select_pinned: bool,
             },
         }
 
         #[derive(Deserialize)]
         struct Legacy {
-            favorited: bool,
+            pinned: bool,
             #[serde(
                 default,
                 rename = "profile",
@@ -976,15 +1027,15 @@ impl<'de> Deserialize<'de> for UpdateFavoriteBody {
             _selector: (),
             #[serde(
                 default,
-                rename = "select_favorited",
+                rename = "select_pinned",
                 deserialize_with = "reject_selector_field"
             )]
-            _select_favorited: (),
+            _select_pinned: (),
         }
 
         fn reject_selector_field<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
             Err(serde::de::Error::custom(
-                "selector field in legacy favorite request",
+                "selector field in legacy pin request",
             ))
         }
 
@@ -999,18 +1050,18 @@ impl<'de> Deserialize<'de> for UpdateFavoriteBody {
             Request::Scoped(Scoped::Request {
                 profile,
                 selector,
-                select_favorited,
+                select_pinned,
             }) => Self::Scoped {
                 profile,
                 selector,
-                select_favorited,
+                select_pinned,
             },
-            Request::Legacy(Legacy { favorited, .. }) => Self::Unscoped { favorited },
+            Request::Legacy(Legacy { pinned, .. }) => Self::Unscoped { pinned },
         })
     }
 }
 
-pub const FAVORITE_BY_SELECTOR: &str = "by-selector";
+pub const PIN_BY_SELECTOR: &str = "by-selector";
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1024,7 +1075,7 @@ pub enum SessionLookupError {
 }
 
 #[derive(Serialize, Deserialize)]
-pub struct FavoriteOutcome {
+pub struct PinOutcome {
     pub title: String,
 }
 
@@ -1068,6 +1119,10 @@ pub struct UpdateDiffBaseBody {
     /// Required for a workspace; absent for a single-repo session.
     #[serde(default)]
     pub repo: Option<String>,
+    /// Refuse with 409 `diff_base_superseded` unless the target's
+    /// `diff_base_generation` equals this. Absent writes unconditionally.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_generation: Option<u64>,
 }
 
 /// Missing fields preserve overrides; null restores inherited defaults.
@@ -1233,6 +1288,9 @@ pub struct QueuedPromptEntry {
     /// Plugin that queued this through `sessions.message.send`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_plugin: Option<String>,
+    /// Session that queued this over MCP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_session: Option<String>,
     /// Where it was queued from, assigned by the daemon.
     #[serde(default, skip_serializing_if = "PromptOrigin::is_unknown")]
     pub origin: PromptOrigin,
@@ -1354,6 +1412,10 @@ pub struct SessionResponse {
     pub sort_index: Option<u32>,
     #[serde(default)]
     pub tool: String,
+    /// Built-in agent the session's pane heuristics follow; empty when the
+    /// session has no alias of its own.
+    #[serde(default)]
+    pub detect_as: String,
     #[serde(default)]
     pub command: String,
     #[serde(default)]
@@ -1418,6 +1480,10 @@ pub struct SessionResponse {
     /// default, and auto-detection. See #970.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_branch_override: Option<String>,
+    /// Generation of `base_branch_override`; the token for a conditional write
+    /// when the session has no `workspace_repos`.
+    #[serde(default)]
+    pub diff_base_generation: u64,
     #[serde(default)]
     pub is_sandboxed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1431,28 +1497,15 @@ pub struct SessionResponse {
     /// Created with its `on_create` hooks skipped, so their setup never ran.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub created_without_setup: bool,
-    /// True when the session is marked as a user favorite. Mirrors
-    /// `Instance::is_favorited()`; surfaced so the web sidebar can pin
-    /// favorited rows and render the `*` marker without re-implementing
-    /// the predicate. Cross-feature parity with the TUI's `f`/`F` keybind.
-    #[serde(default)]
-    pub favorited: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub favorited_at: Option<String>,
     /// True when the agent has flagged this session as urgent via the
     /// `attention-urgent` hook (read from `/tmp/aoe-hooks-<euid>/{id}/attention.json`
-    /// by `Instance::is_urgent()`). The web sidebar's Attention sort floats
-    /// urgent rows above all non-urgent ones within their triage tier,
-    /// matching the TUI's `attention_session_key` urgent-bias. `is_urgent()`
-    /// returns false for archived/snoozed sessions, so a sunk row never
-    /// claws back to the top. See #1640.
+    /// by `Instance::is_urgent()`). Clients count an urgent row as needing
+    /// you. `is_urgent()` returns false for archived/snoozed sessions. See #1640.
     #[serde(default)]
     pub urgent: bool,
-    /// RFC3339 timestamp at which the session was web-pinned, or omitted
-    /// when not pinned. Distinct from `favorited`: favorite is the TUI
-    /// within-tier attention-sort signal, while pin is the hard
-    /// top-of-sort surfacing primitive used by the web sidebar. The
-    /// client derives a "pinned" boolean as `pinned_at != null`; no
+    /// RFC3339 timestamp at which the session was pinned, or omitted when
+    /// not pinned. Every Client lifts a pinned row to the top of its header.
+    /// The client derives a "pinned" boolean as `pinned_at != null`; no
     /// separate boolean field is exposed (the timestamp itself is the
     /// source of truth, matching `archived_at` and `snoozed_until`). See
     /// #1581.
@@ -1543,11 +1596,10 @@ pub struct SessionResponse {
     #[serde(default)]
     pub cleanup_defaults: CleanupDefaults,
     pub remote_owner: Option<String>,
-    /// Host-scoped identity for `remote_owner` ("owner@host"), so the web
-    /// sidebar's org axis can bucket by this instead of the bare owner: two
-    /// owners of the same name on different hosts (GitHub "acme" vs GitLab
-    /// "acme") must never merge into one group or one bulk-archive scope.
-    /// `remote_owner` stays the display label. Populated the same way and on
+    /// Host-scoped identity for `remote_owner` ("owner@host"), so two owners
+    /// of the same name on different hosts (GitHub "acme" vs GitLab "acme")
+    /// stay apart, as the web owner avatar needs. `remote_owner` stays the
+    /// display label. Populated the same way and on
     /// the same cadence as `remote_owner` (see the cache fill in
     /// `list_sessions`); `None` whenever `remote_owner` is `None`.
     pub remote_owner_key: Option<String>,
@@ -1742,6 +1794,8 @@ pub struct WorkspaceRepoSummary {
     pub base_branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_branch_override: Option<String>,
+    #[serde(default)]
+    pub diff_base_generation: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, JsonSchema)]
@@ -1767,6 +1821,9 @@ pub struct SessionsEnvelope {
     /// The grouping and sort every Client shows.
     #[serde(default)]
     pub sidebar_view: crate::SidebarView,
+    /// Each profile's Group paths in the Custom order of its Group headers.
+    #[serde(default)]
+    pub group_order: std::collections::BTreeMap<String, Vec<String>>,
     /// Trashed rows in the whole snapshot, whatever the scope filtered out.
     #[serde(default)]
     pub trashed_count: usize,

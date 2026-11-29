@@ -445,6 +445,7 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
         extra_env: Vec::new(),
         hook_env: explicit_hook_env(&args.hook_env),
         initial_prompt,
+        issue_text: None,
         extra_repo_paths: args
             .extra_repos
             .iter()

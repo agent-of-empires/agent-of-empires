@@ -700,6 +700,7 @@ impl Instance {
 mod tests {
 
     use super::*;
+
     #[test]
     #[serial_test::serial]
     fn clean_kill_removes_the_dead_pane_without_respawning_a_shell() {
@@ -763,6 +764,7 @@ mod tests {
             .success());
         assert!(!marker.exists(), "dead cleanup must never spawn a shell");
     }
+
     #[test]
     #[serial_test::serial]
     fn revival_refuses_a_window_linked_to_another_session() {
