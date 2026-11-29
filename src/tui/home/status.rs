@@ -261,7 +261,7 @@ impl HomeView {
             self.pending_created_attach = None;
             self.cancel_native_attachment();
             self.teardown_live_send();
-            self.structured_preview = None;
+            self.close_structured_preview();
             self.preview_capture_worker = None;
             self.preview_capture_target = None;
         }
