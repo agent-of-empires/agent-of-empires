@@ -7,9 +7,11 @@
 
 use std::path::Path;
 
+use serde::{Deserialize, Serialize};
+
 use crate::acp::agent_registry::AgentRegistry;
 use crate::acp::install_hints::AOE_AGENT_BINARY;
-use crate::session::config::{AcpConfig, StructuredView, DEFAULT_ACP_AGENT};
+use crate::session::config::{AcpConfig, StructuredView};
 
 /// The agent AoE bundles, and the quickstart's default.
 pub const BUNDLED_AGENT: &str = AOE_AGENT_BINARY;
@@ -38,7 +40,8 @@ pub struct Detection {
     pub gateway_credential: Option<GatewayCredential>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum GatewayCredential {
     /// `OTARI_API_KEY`.
     Otari,
@@ -93,7 +96,7 @@ pub fn bundled_ready(app_dir: Option<&Path>) -> bool {
 
 /// What the quickstart will do, once detection is folded in with the user's
 /// existing configuration.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Plan {
     /// The agent `acp.default_agent` should name.
     pub agent: String,
@@ -114,9 +117,23 @@ pub struct Plan {
     pub fallback: Option<&'static str>,
 }
 
+impl Plan {
+    /// The plan fields a write carries, so a Daemon applies the decision a
+    /// Client made on its own host.
+    pub fn requested(agent: &str, gateway_credential: Option<GatewayCredential>) -> Self {
+        Self {
+            agent: agent.to_string(),
+            bundled: agent == BUNDLED_AGENT,
+            gateway_credential,
+            ..Self::default()
+        }
+    }
+}
+
 /// Decide the default from detection plus the current config. An existing
-/// value the user chose wins over everything: the quickstart never overwrites
-/// it.
+/// value the user saved wins over everything: the quickstart never overwrites
+/// it. An absent `acp.default_agent` is the built-in default, which the plan
+/// may replace.
 pub fn plan(detection: &Detection, config: &AcpConfig, install_allowed: bool) -> Plan {
     let alternatives: Vec<String> = detection
         .present_agents
@@ -125,14 +142,10 @@ pub fn plan(detection: &Detection, config: &AcpConfig, install_allowed: bool) ->
         .cloned()
         .collect();
 
-    let configured = config.default_agent.trim();
-    let user_default =
-        (!configured.is_empty() && configured != DEFAULT_ACP_AGENT).then(|| configured.to_string());
-
-    let (agent, bundled, fallback) = match user_default {
+    let (agent, bundled, fallback) = match configured_agent(config) {
         Some(existing) => {
             let bundled = existing == BUNDLED_AGENT;
-            (existing, bundled, None)
+            (existing.to_string(), bundled, None)
         }
         None if detection.bundled_installed || install_allowed => {
             (BUNDLED_AGENT.to_string(), true, None)
@@ -160,19 +173,35 @@ pub fn plan(detection: &Detection, config: &AcpConfig, install_allowed: bool) ->
     }
 }
 
-/// The model the bundled agent has to run on here. With only the Otari key the
-/// adapter's own default is an Anthropic id, which needs an Anthropic
-/// credential, so the plan names an Otari model instead. A detected
-/// `OPENAI_BASE_URL` gateway is left alone: its model ids are the user's.
+/// The saved `acp.default_agent`, when the user set one. A blank value counts
+/// as unset, since a hand edit can leave one behind.
+fn configured_agent(config: &AcpConfig) -> Option<&str> {
+    config
+        .default_agent
+        .as_deref()
+        .map(str::trim)
+        .filter(|agent| !agent.is_empty())
+}
+
+/// The model the bundled agent has to run on here, given a detected credential.
+/// Unless the environment carries the user's own `OPENAI_BASE_URL` gateway, the
+/// adapter's default is an Anthropic id that neither the Otari key nor a key yet
+/// to be exported can authenticate, so the bundled agent names an Otari model.
+pub fn bundled_gateway_model(credential: Option<GatewayCredential>) -> Option<&'static str> {
+    (credential != Some(GatewayCredential::Gateway)).then_some(OTARI_MODEL_EXAMPLE)
+}
+
+/// [`bundled_gateway_model`] for the agent this plan chose.
 pub fn gateway_model(plan: &Plan) -> Option<&'static str> {
-    (plan.bundled && plan.gateway_credential == Some(GatewayCredential::Otari))
-        .then_some(OTARI_MODEL_EXAMPLE)
+    plan.bundled
+        .then(|| bundled_gateway_model(plan.gateway_credential))
+        .flatten()
 }
 
 /// The settings a plan has to write, given what the config already says.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Changes {
-    /// `acp.default_agent`, when it is still the built-in default.
+    /// `acp.default_agent`, while nothing is saved there.
     pub default_agent: Option<String>,
     /// `acp.structured_view`, when it is still `auto`.
     pub structured_view: bool,
@@ -186,20 +215,20 @@ impl Changes {
     }
 }
 
-/// Settings to write for `plan`. Only a value that is still the built-in
-/// default is written, so a user-set value and a concurrent write are both left
-/// alone. `explicit` is an `--agent` request, which replaces whatever is there:
-/// that is the user asking for this default, not a plan guessing at one.
+/// Settings to write for `plan`. Only a setting with no stored value is
+/// written, so a saved value and a concurrent write are both left alone.
+/// `explicit` is an `--agent` request, which replaces whatever is saved: that is
+/// the user asking for this default, not a plan guessing at one.
 pub fn changes(config: &AcpConfig, plan: &Plan, explicit: bool) -> Changes {
-    let configured = config.default_agent.trim();
-    let still_default = configured.is_empty() || configured == DEFAULT_ACP_AGENT;
+    let configured = configured_agent(config);
+    let still_default = configured.is_none();
     let has_model = config
         .acp_defaults
         .get(BUNDLED_AGENT)
         .and_then(|defaults| defaults.model.as_deref())
         .is_some_and(|model| !model.trim().is_empty());
     Changes {
-        default_agent: ((still_default || explicit) && configured != plan.agent)
+        default_agent: ((still_default || explicit) && configured != Some(plan.agent.as_str()))
             .then(|| plan.agent.clone()),
         structured_view: config.structured_view == StructuredView::Auto,
         model: (!has_model)
@@ -208,9 +237,54 @@ pub fn changes(config: &AcpConfig, plan: &Plan, explicit: bool) -> Changes {
     }
 }
 
+/// What a quickstart write applied, with the values a caller can offer as undo.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Applied {
+    /// `acp.default_agent`, when it was written.
+    pub default_agent: Option<String>,
+    /// The value it replaced, or `None` when the key was absent.
+    pub previous_default_agent: Option<String>,
+    /// `acp.structured_view` moved from `auto` to `structured`.
+    pub structured_view: bool,
+    /// `acp.acp_defaults.<bundled>.model`, when it was written.
+    pub model: Option<String>,
+}
+
+impl Applied {
+    pub fn is_empty(&self) -> bool {
+        self.default_agent.is_none() && !self.structured_view && self.model.is_none()
+    }
+}
+
+/// Write [`changes`] into `config`. The Daemon owns this write, so a remote
+/// Client and the config the Daemon reads cannot disagree.
+pub fn apply(config: &mut AcpConfig, plan: &Plan, explicit: bool) -> Applied {
+    let changes = changes(config, plan, explicit);
+    let mut applied = Applied::default();
+    if let Some(agent) = changes.default_agent {
+        applied.previous_default_agent = config.default_agent.take();
+        config.default_agent = Some(agent.clone());
+        applied.default_agent = Some(agent);
+    }
+    if changes.structured_view {
+        config.structured_view = StructuredView::Structured;
+        applied.structured_view = true;
+    }
+    if let Some(model) = changes.model {
+        config
+            .acp_defaults
+            .entry(BUNDLED_AGENT.to_string())
+            .or_default()
+            .model = Some(model.clone());
+        applied.model = Some(model);
+    }
+    applied
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::config::DEFAULT_ACP_AGENT;
 
     fn detection(present: &[&str], bundled_installed: bool, credential: bool) -> Detection {
         Detection {
@@ -220,9 +294,9 @@ mod tests {
         }
     }
 
-    fn config(default_agent: &str, structured_view: StructuredView) -> AcpConfig {
+    fn config(default_agent: Option<&str>, structured_view: StructuredView) -> AcpConfig {
         AcpConfig {
-            default_agent: default_agent.to_string(),
+            default_agent: default_agent.map(str::to_string),
             structured_view,
             ..AcpConfig::default()
         }
@@ -248,7 +322,7 @@ mod tests {
             ),
         ];
         for (name, detection, install_allowed) in cases {
-            let config = config(DEFAULT_ACP_AGENT, StructuredView::Auto);
+            let config = config(None, StructuredView::Auto);
             let plan = plan(&detection, &config, install_allowed);
             assert_eq!(plan.agent, BUNDLED_AGENT, "{name}");
             assert!(plan.bundled, "{name}");
@@ -268,7 +342,7 @@ mod tests {
 
     #[test]
     fn a_detected_agent_wins_only_when_the_bundled_one_cannot_run() {
-        let config = config(DEFAULT_ACP_AGENT, StructuredView::Auto);
+        let config = config(None, StructuredView::Auto);
 
         let fallback = plan(
             &detection(&["claude", "codex"], false, true),
@@ -291,9 +365,11 @@ mod tests {
 
     #[test]
     fn an_existing_default_is_never_overwritten() {
-        let cases = ["codex", "claude", BUNDLED_AGENT];
+        // The built-in default counts when it is saved: a stored value is a
+        // choice, and only an absent one is the compiled default.
+        let cases = ["codex", "claude", BUNDLED_AGENT, DEFAULT_ACP_AGENT];
         for existing in cases {
-            let config = config(existing, StructuredView::Auto);
+            let config = config(Some(existing), StructuredView::Auto);
             let detection = detection(&["aoe-agent", "claude", "codex"], true, true);
             let plan = plan(&detection, &config, true);
             assert_eq!(plan.agent, existing);
@@ -312,17 +388,18 @@ mod tests {
     fn writes_happen_only_where_the_config_is_still_default() {
         let plan = plan(
             &detection(&[], false, false),
-            &config("", StructuredView::Auto),
+            &config(None, StructuredView::Auto),
             true,
         );
 
-        let fresh = changes(&config("", StructuredView::Auto), &plan, false);
+        let fresh = changes(&config(None, StructuredView::Auto), &plan, false);
         assert_eq!(fresh.default_agent.as_deref(), Some(BUNDLED_AGENT));
         assert!(fresh.structured_view);
         assert!(!fresh.is_empty());
 
-        // Second run: nothing left to write.
-        let settled = config(BUNDLED_AGENT, StructuredView::Structured);
+        // Second run: the same write leaves nothing to change.
+        let mut settled = config(None, StructuredView::Auto);
+        apply(&mut settled, &plan, false);
         assert!(changes(&settled, &plan, false).is_empty());
 
         // The user's view choice is theirs, whatever it is.
@@ -331,7 +408,7 @@ mod tests {
             StructuredView::Off,
             StructuredView::Structured,
         ] {
-            let chosen = config(DEFAULT_ACP_AGENT, view);
+            let chosen = config(Some(DEFAULT_ACP_AGENT), view);
             assert!(!changes(&chosen, &plan, false).structured_view, "{view:?}");
         }
     }
@@ -340,11 +417,11 @@ mod tests {
     fn a_default_written_after_planning_is_not_replaced() {
         let plan = plan(
             &detection(&[], false, false),
-            &config(DEFAULT_ACP_AGENT, StructuredView::Auto),
+            &config(None, StructuredView::Auto),
             true,
         );
         // Another writer set a default while the install ran: the plan is stale.
-        let raced = config("codex", StructuredView::Auto);
+        let raced = config(Some("codex"), StructuredView::Auto);
         assert_eq!(changes(&raced, &plan, false).default_agent, None);
 
         // An `--agent` request replaces even a non-default value: that is the
@@ -356,8 +433,8 @@ mod tests {
     }
 
     #[test]
-    fn only_the_otari_credential_supplies_a_model() {
-        let configured = config("", StructuredView::Auto);
+    fn the_model_follows_the_detected_credential() {
+        let configured = config(None, StructuredView::Auto);
         let otari = plan(&detection(&[], true, true), &configured, false);
         // Without this the adapter's own default is an Anthropic id, which the
         // Otari key cannot authenticate.
@@ -367,7 +444,7 @@ mod tests {
         );
 
         // A model already set for the bundled agent is kept.
-        let mut pinned = config("", StructuredView::Auto);
+        let mut pinned = config(None, StructuredView::Auto);
         pinned.acp_defaults.insert(
             BUNDLED_AGENT.to_string(),
             crate::session::config::AcpAgentDefaults {
@@ -386,14 +463,21 @@ mod tests {
         let gateway_plan = plan(&gateway, &configured, false);
         assert_eq!(changes(&configured, &gateway_plan, false).model, None);
 
-        // No credential: the guidance asks for a key instead of pinning a model.
+        // No credential yet: the model is still written, so a key exported
+        // after onboarding reaches an Otari model rather than the adapter's
+        // Anthropic default, which that key cannot authenticate either.
         let credentialless = plan(&detection(&[], true, false), &configured, true);
-        assert_eq!(changes(&configured, &credentialless, false).model, None);
+        assert_eq!(
+            changes(&configured, &credentialless, false)
+                .model
+                .as_deref(),
+            Some(OTARI_MODEL_EXAMPLE)
+        );
     }
 
     #[test]
     fn the_otari_guidance_tracks_the_gateway_credential() {
-        let config = config(DEFAULT_ACP_AGENT, StructuredView::Auto);
+        let config = config(None, StructuredView::Auto);
         assert!(
             plan(&detection(&[], true, false), &config, true).needs_gateway_key,
             "no credential means the account guidance applies"

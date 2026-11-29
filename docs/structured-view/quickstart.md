@@ -18,7 +18,7 @@ aoe add . --agent aoe-agent --structured-view \
 ```
 
 Two things have to be in place first. The model id is what routes the turn through Otari, so
-this command needs `OTARI_API_KEY` ([Create an Otari account](#create-an-otari-account)
+a session needs `OTARI_API_KEY` ([Create an Otari account](#create-an-otari-account)
 below); a direct-provider model such as `claude-opus-4-7` uses that provider's key instead,
 and [Choosing the model](#choosing-the-model) has the other forms. And the bundled adapter
 has to be installed: if no install was agreed to, `aoe setup` falls back to an agent that is
@@ -31,9 +31,9 @@ running this.
 | Step | Effect |
 |------|--------|
 | Detect | Reads what `aoe agents` and `aoe acp doctor` already report: which agents resolve on this machine, and whether the bundled adapter is installed. |
-| Default the agent | Writes `acp.default_agent = "aoe-agent"`, the one adapter AoE ships and maintains, while the value is still the built-in `claude-code`. A value you already set is kept, and `--agent` is how you change it. |
+| Default the agent | Writes `acp.default_agent = "aoe-agent"`, the one adapter AoE ships and maintains, while nothing is saved there. A saved value is kept, and `--agent` is how you change it. |
 | Default the view | Writes `acp.structured_view = "structured"` while it is still `auto`. `terminal` and `off` are left alone. |
-| Pick the model | With only `OTARI_API_KEY` in the environment, writes `acp.acp_defaults.aoe-agent.model = "openai-compatible:anthropic/claude-fable-5"` while that agent has no model. Without it the adapter's own default is an Anthropic id your Otari key cannot authenticate. A model you set for `aoe-agent` is kept, and a detected `OPENAI_BASE_URL` gateway is left to its own model ids. |
+| Pick the model | Unless a detected `OPENAI_BASE_URL` gateway supplies its own model ids, writes `acp.acp_defaults.aoe-agent.model = "openai-compatible:anthropic/claude-fable-5"` while that agent has no model. Without it the adapter's own default is an Anthropic id your Otari key cannot authenticate. The model is written before a key exists, so exporting `OTARI_API_KEY` afterwards is enough. A model you set for `aoe-agent` is kept. |
 | Install the adapter | Offers the bundled `aoe-agent` adapter with consent. It installs into the data dir with bundled Node's npm, exactly as `aoe acp doctor --fix --adapter aoe-agent` does. |
 | Otari guidance | With no gateway credential present, prints the account steps below. Setup never blocks on it. |
 
@@ -48,9 +48,10 @@ Flags:
   and needs no provider key of its own.
 
 Re-running is safe: a setting already at the target value is not written again, and a run
-without `--agent` never overwrites a default you chose (including one written by an earlier
+without `--agent` never overwrites a default you saved (including one written by an earlier
 `--agent` run). To undo, edit `config.toml` (see
-`aoe settings explain acp.default_agent`) and set the key back to `claude-code` or `auto`.
+`aoe settings explain acp.default_agent`) and remove the key, which restores the built-in
+`claude-code`, or set it to the agent you want.
 
 ## Create an Otari account
 
@@ -58,11 +59,13 @@ without `--agent` never overwrites a default you chose (including one written by
 
 1. Create a free account with GitHub, Google or email: https://otari.ai/dashboard/#/signup
 2. Create an API key in the dashboard.
-3. Export it where `aoe serve` runs, then re-run `aoe setup`:
+3. Export it where `aoe serve` runs. The Otari model `aoe setup` saved is already in place,
+   so nothing else needs configuring:
    ```bash
    export OTARI_API_KEY="paste-the-key-here"
    ```
-4. Pin the model on the session, using an id from Otari's catalogue:
+4. Start a session, pinning an id from Otari's catalogue if you want one other than the saved
+   model:
    ```bash
    aoe add . --agent aoe-agent --structured-view \
      --model openai-compatible:anthropic/claude-fable-5
@@ -76,7 +79,8 @@ part of the path). Its model ids are vendor-namespaced, so a gateway id always c
 - Support: Mozilla AI Discord at https://discord.gg/4gf3zXrQUc
 
 `OTARI_API_KEY` and `OTARI_BASE_URL` are on the `aoe-agent` provider allowlist, so the Daemon
-passes them to the adapter without an `environment` override. Neither is ever printed.
+passes them to the adapter without an `environment` override. The key is never printed; when
+it is unset, the adapter's warning names the gateway base URL it would have used.
 
 ## Choosing the model
 

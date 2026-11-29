@@ -8,11 +8,11 @@ use std::io::IsTerminal;
 
 use anyhow::{bail, Result};
 use clap::Args;
+use reqwest::Method;
 
 use crate::acp::quickstart::{
     self, Detection, GatewayCredential, OTARI_QUICKSTART_URL, OTARI_SIGNUP_URL, OTARI_SUPPORT_URL,
 };
-use crate::session::config::{StructuredView, DEFAULT_ACP_AGENT};
 
 #[derive(Args)]
 pub struct SetupArgs {
@@ -118,49 +118,26 @@ pub async fn run(args: SetupArgs) -> Result<()> {
         install_failed = !adapter_ready;
     }
 
-    let mut written: Vec<(&'static str, String, Undo)> = Vec::new();
-    let result = crate::session::config::update_config(|config| {
-        let changes = quickstart::changes(&config.acp, &plan, args.agent.is_some());
-        if let Some(agent) = changes.default_agent {
-            // The undo value is whatever was there, so `--agent` over an
-            // existing default can be reverted.
-            let previous = config.acp.default_agent.trim().to_string();
-            let previous = if previous.is_empty() {
-                DEFAULT_ACP_AGENT.to_string()
-            } else {
-                previous
-            };
-            config.acp.default_agent = agent.clone();
-            written.push(("acp.default_agent", agent, Undo::Value(previous)));
-        }
-        if changes.structured_view {
-            config.acp.structured_view = StructuredView::Structured;
-            written.push((
-                "acp.structured_view",
-                "structured".to_string(),
-                Undo::Value("auto".to_string()),
-            ));
-        }
-        if let Some(model) = changes.model {
-            config
-                .acp
-                .acp_defaults
-                .entry(quickstart::BUNDLED_AGENT.to_string())
-                .or_default()
-                .model = Some(model.clone());
-            written.push(("acp.acp_defaults.aoe-agent.model", model, Undo::Remove));
-        }
+    // The Daemon owns the config it reads (ADR 0004), so the write goes through
+    // it: a remote Daemon would otherwise report a default it never uses.
+    let body = serde_json::json!({
+        "agent": plan.agent,
+        "explicit": args.agent.is_some(),
+        "gateway_credential": plan.gateway_credential,
     });
-    let write_error = match result {
-        Ok(()) => None,
-        Err(e) => {
-            println!("Could not write the configuration: {e}");
-            Some(e)
-        }
-    };
+    let (applied, write_error) =
+        match super::runtime_write(Method::POST, "/api/acp/quickstart", Some(body)).await {
+            Ok(value) => match serde_json::from_value::<quickstart::Applied>(value) {
+                Ok(applied) => (applied, None),
+                Err(e) => (quickstart::Applied::default(), Some(anyhow::Error::from(e))),
+            },
+            Err(e) => (quickstart::Applied::default(), Some(e)),
+        };
+    let write_error = write_error.inspect(|e| println!("Could not write the configuration: {e}"));
     // Recovery guidance still prints below; a failed write is returned at the
     // end so a script cannot read the run as configured.
     if write_error.is_none() {
+        let written = undo_lines(&applied);
         if written.is_empty() {
             println!("Configuration already set; nothing to change.");
         } else {
@@ -299,7 +276,7 @@ fn print_otari_guidance() {
     println!("  1. Create a free account (GitHub, Google or email):");
     println!("       {OTARI_SIGNUP_URL}");
     println!("  2. Create an API key in the dashboard.");
-    println!("  3. Export it where the daemon runs, then re-run setup:");
+    println!("  3. Export it where the daemon runs. The model is already configured:");
     println!("       export OTARI_API_KEY=\"paste-the-key-here\"");
     println!("  Docs: {OTARI_QUICKSTART_URL}");
     println!("  Support: Mozilla AI Discord {OTARI_SUPPORT_URL}");
@@ -312,6 +289,38 @@ enum Undo {
     /// Remove the key: a placeholder value is itself a value the next setup
     /// would treat as chosen.
     Remove,
+}
+
+/// The keys an applied write changed, with the value and how to undo it.
+fn undo_lines(applied: &quickstart::Applied) -> Vec<(&'static str, String, Undo)> {
+    let mut written = Vec::new();
+    if let Some(agent) = &applied.default_agent {
+        // The undo value is whatever was there, so `--agent` over a saved
+        // default can be reverted. A blank one is an unset key to remove.
+        written.push((
+            "acp.default_agent",
+            agent.clone(),
+            match applied.previous_default_agent.as_deref().map(str::trim) {
+                Some(previous) if !previous.is_empty() => Undo::Value(previous.to_string()),
+                _ => Undo::Remove,
+            },
+        ));
+    }
+    if applied.structured_view {
+        written.push((
+            "acp.structured_view",
+            "structured".to_string(),
+            Undo::Value("auto".to_string()),
+        ));
+    }
+    if let Some(model) = &applied.model {
+        written.push((
+            "acp.acp_defaults.aoe-agent.model",
+            model.clone(),
+            Undo::Remove,
+        ));
+    }
+    written
 }
 
 /// The printed line that undoes one written key.
@@ -356,7 +365,7 @@ mod tests {
             gateway_credential: Some(GatewayCredential::Otari),
         };
         let native = crate::session::config::AcpConfig {
-            default_agent: "claude".to_string(),
+            default_agent: Some("claude".to_string()),
             ..Default::default()
         };
         // A saved native default: implicit setup keeps it, an explicit native

@@ -290,10 +290,13 @@ impl IntroDialog {
             },
             // Keyed off the chosen row, not the plan: the user can pick the
             // bundled agent on a machine whose configured default was another.
-            acp_default_model: (self.structured_visited
-                && self.chosen_agent_is_bundled()
-                && self.plan.gateway_credential == Some(quickstart::GatewayCredential::Otari))
-            .then(|| quickstart::OTARI_MODEL_EXAMPLE.to_string()),
+            // The model is saved before any Otari key exists, so a user who
+            // creates one afterwards reaches a turn on it without editing
+            // configuration.
+            acp_default_model: (self.structured_visited && self.chosen_agent_is_bundled())
+                .then(|| quickstart::bundled_gateway_model(self.plan.gateway_credential))
+                .flatten()
+                .map(str::to_string),
         }
     }
 
@@ -1334,7 +1337,7 @@ mod tests {
     #[test]
     fn a_configured_default_is_preselected_and_kept() {
         let acp = crate::session::config::AcpConfig {
-            default_agent: "codex".to_string(),
+            default_agent: Some("codex".to_string()),
             ..Default::default()
         };
         let mut dialog = park(
@@ -1388,6 +1391,15 @@ mod tests {
         let mut dialog = bundled_row(Some(quickstart::GatewayCredential::Gateway));
         let _ = dialog.handle_key(key(KeyCode::Enter));
         assert_eq!(dialog.outcome().acp_default_model, None);
+
+        // No key yet: the model is saved anyway, so exporting the Otari key
+        // after onboarding still reaches a turn on it (#5836).
+        let mut dialog = bundled_row(None);
+        let _ = dialog.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            dialog.outcome().acp_default_model.as_deref(),
+            Some(quickstart::OTARI_MODEL_EXAMPLE)
+        );
 
         // Skipping the wizard writes nothing.
         assert_eq!(fresh().outcome().acp_default_model, None);

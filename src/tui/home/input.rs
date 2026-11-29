@@ -145,8 +145,8 @@ fn apply_intro_outcome(outcome: &IntroOutcome) {
         if let Some(agent) = &outcome.acp_default_agent {
             // The page preselects the current default, so this only moves a
             // choice the user made on it.
-            if config.acp.default_agent.trim() != agent.as_str() {
-                config.acp.default_agent = agent.clone();
+            if config.acp.default_agent.as_deref() != Some(agent.as_str()) {
+                config.acp.default_agent = Some(agent.clone());
             }
             if config.acp.structured_view == StructuredView::Auto {
                 config.acp.structured_view = StructuredView::Structured;
