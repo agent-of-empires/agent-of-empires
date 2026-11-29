@@ -88,6 +88,10 @@ describe("SwitchToolDialog", () => {
     expect((await screen.findByRole("alert")).textContent).toContain("codex is not installed");
     expect(restartCalls(spy)).toHaveLength(1);
     expect(onClose).not.toHaveBeenCalled();
+    // The tool may already have changed, so the original is no longer locked or marked current.
+    const original = screen.getByTestId("switch-tool-option-claude") as HTMLInputElement;
+    expect(original.disabled).toBe(false);
+    expect(screen.getByRole("dialog").textContent).not.toContain("(current)");
   });
 
   it("lists the agents of the session's profile", async () => {

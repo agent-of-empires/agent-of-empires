@@ -27,6 +27,8 @@ export function SwitchToolDialog({
   const [picked, setPicked] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // The Daemon may have swapped the tool before a failure, so the original is no longer known to be current.
+  const [currentUnknown, setCurrentUnknown] = useState(false);
   // A ref, not state, so an Enter+click double fire sends one request.
   const sendingRef = useRef(false);
   const mountedRef = useRef(true);
@@ -63,7 +65,10 @@ export function SwitchToolDialog({
     if (!mountedRef.current) return;
     setBusy(false);
     if (result.ok) onClose();
-    else setError(message);
+    else {
+      setCurrentUnknown(true);
+      setError(message);
+    }
   };
   // Confirm starts disabled, so focus lands on Cancel.
   const cancelRef = useRef<HTMLButtonElement | null>(null);
@@ -104,7 +109,7 @@ export function SwitchToolDialog({
       {agents && (
         <div role="radiogroup" aria-label="Agent" className="mt-3 flex flex-col gap-1">
           {agents.map((a) => {
-            const current = a.name === currentTool;
+            const current = !currentUnknown && a.name === currentTool;
             return (
               <label
                 key={a.name}
