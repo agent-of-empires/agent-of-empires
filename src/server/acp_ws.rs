@@ -1550,7 +1550,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn events_without_control_changes_send_no_reduced_state() {
+    async fn chunks_send_no_reduced_state_but_control_events_do() {
         let _home = crate::session::test_support::isolate_app_dir();
         let state = crate::server::test_support::build_test_app_state(Vec::new());
         let (mut socket, server) = connect_test_socket(state.clone()).await;
