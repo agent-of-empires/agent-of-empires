@@ -257,6 +257,8 @@ export interface WizardRestore {
 
 interface Props {
   onClose: () => void;
+  /** The element focused before the wizard opened, when something above a lazy boundary captured it. */
+  opener?: HTMLElement | null;
   /** Opens a Settings tab in the app; the wizard closes first. */
   onOpenSettingsTab: (tab: string) => void;
   onCreated: (session?: SessionResponse) => void;
@@ -303,6 +305,7 @@ function SourceStrip({ source }: { source: NonNullable<WizardPrefill["source"]> 
 
 export function SessionWizard({
   onClose,
+  opener,
   onOpenSettingsTab,
   onCreated,
   onCreatedInBackground,
@@ -346,7 +349,7 @@ export function SessionWizard({
   const viewGroupRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
-  useFocusTrap(() => panelRef.current, { restoreFocus: true });
+  useFocusTrap(() => panelRef.current, { restoreFocus: true, opener });
   // A fine pointer's fields focus themselves; a coarse one starts on Close, which opens no keyboard.
   useEffect(() => {
     if (!hasFinePointer() && !panelRef.current?.contains(document.activeElement)) closeRef.current?.focus();

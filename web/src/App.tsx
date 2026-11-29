@@ -193,10 +193,15 @@ const DiffFileViewer = lazyView(
   () => import("./components/diff/DiffFileViewer").then((m) => m.DiffFileViewer),
   <LazyFallback label="Loading diff…" />,
 );
-const SessionWizard = lazyView(
+const LazySessionWizard = lazyView(
   () => import("./components/session-wizard/SessionWizard").then((m) => m.SessionWizard),
-  (p) => <WizardLoading onClose={p.onClose} />,
+  (p) => <WizardLoading onClose={p.onClose} opener={p.opener ?? null} />,
 );
+// Captures the opener above the lazy boundary, so the loading modal and the wizard restore focus to the same element.
+function SessionWizard(props: Omit<ComponentProps<typeof LazySessionWizard>, "opener">) {
+  const [opener] = useState(() => document.activeElement as HTMLElement | null);
+  return <LazySessionWizard {...props} opener={opener} />;
+}
 const SetupWizardPage = lazyView(
   () => import("./components/setup/SetupWizardPage").then((m) => m.SetupWizardPage),
   <LazyFallback label="Loading setup…" />,
