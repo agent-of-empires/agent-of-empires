@@ -96,8 +96,9 @@ export interface MobileLiveTerminalProps {
   inputRef: RefObject<HTMLTextAreaElement | null>;
   /** On touch devices input focus means the soft keyboard is up. */
   onInputFocusChange: (focused: boolean) => void;
-  /** Bottom-align a short screen chat-style (agents); paired shells top-align like a normal terminal. */
-  bottomAlign: boolean;
+  /** An agent's chat: a short screen bottom-aligns and a sent line puts the soft keyboard away. A paired shell
+   *  behaves like a normal terminal, keeping the keyboard up until the user closes it. */
+  chatStyle: boolean;
   /** The soft keyboard occludes the viewport; defers the row latch so keyboard-shrunk rows never reach tmux. */
   keyboardOpen: boolean;
 }
@@ -125,14 +126,6 @@ function pushFlickSample(samples: FlickSample[], sample: FlickSample) {
   while (samples.length > 1 && sample.t - samples[0]!.t > FLICK_VELOCITY_WINDOW_MS) samples.shift();
 }
 
-/** After the key event: iOS can ignore a blur made while it still handles the Enter that caused it. */
-function dismissSoftKeyboard() {
-  setTimeout(() => {
-    const el = document.activeElement;
-    if (el instanceof HTMLElement) el.blur();
-  }, 0);
-}
-
 export function MobileLiveTerminal({
   readOnly,
   frame: streamFrame,
@@ -158,7 +151,7 @@ export function MobileLiveTerminal({
   clearCtrl,
   inputRef,
   onInputFocusChange,
-  bottomAlign,
+  chatStyle,
   keyboardOpen,
 }: MobileLiveTerminalProps) {
   const { settings, update } = useWebSettings();
@@ -716,6 +709,14 @@ export function MobileLiveTerminal({
     syncView,
   ]);
 
+  // After the key event: iOS can ignore a blur made while it still handles the Enter that caused it.
+  const dismissSoftKeyboard = useCallback(() => {
+    setTimeout(() => {
+      const ta = inputRef.current;
+      if (ta && document.activeElement === ta) ta.blur();
+    }, 0);
+  }, [inputRef]);
+
   const input = useTerminalInput({
     active,
     inputRef,
@@ -726,9 +727,8 @@ export function MobileLiveTerminal({
     uploadPastedImage,
     captureWriteAdmission,
     onTabEscape,
-    // Sending a line puts the soft keyboard away so the reply has the screen, as in a chat app. A hardware
-    // keyboard never occludes, so it keeps focus for the next line.
-    onSubmit: coarse && keyboardOpen ? dismissSoftKeyboard : undefined,
+    // A hardware keyboard never occludes, so it keeps focus for the next line.
+    onSubmit: chatStyle && coarse && keyboardOpen ? dismissSoftKeyboard : undefined,
   });
 
   const cursorRow = connected && !reading ? live.row : -1;
@@ -791,7 +791,7 @@ export function MobileLiveTerminal({
           MMMMMMMMMMMMMMMMMMMM
         </span>
         {/* `mt-auto` bottom-aligns a short screen; it collapses once content overflows. */}
-        <div className={`relative whitespace-pre ${bottomAlign ? "mt-auto" : ""}`} data-live-content>
+        <div className={`relative whitespace-pre ${chatStyle ? "mt-auto" : ""}`} data-live-content>
           {blocks.flatMap(({ padLines, start, end }, block) => [
             padLines > 0 ? (
               <div key={`pad-${block}`} style={{ height: `${padLines * lineH}px` }} aria-hidden="true" />

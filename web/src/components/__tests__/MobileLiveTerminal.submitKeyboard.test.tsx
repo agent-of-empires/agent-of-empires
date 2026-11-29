@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
-// A plain Enter puts the soft keyboard away; a hardware keyboard, which never occludes, keeps focus for the next line.
+// In an agent's chat a plain Enter puts the soft keyboard away; a hardware keyboard, which never occludes, and a
+// paired shell keep focus for the next line.
 
 import { describe, expect, it, vi } from "vitest";
 import { act, fireEvent } from "@testing-library/react";
@@ -13,10 +14,11 @@ installResizeObserver();
 
 describe("MobileLiveTerminal Enter and the keyboard", () => {
   it.each([
-    ["the soft keyboard is put away", true, false],
-    ["a hardware keyboard keeps focus", false, true],
-  ])("%s", async (_name, keyboardOpen, keepsFocus) => {
-    const { scroller, input } = renderLiveTerminal({ keyboardOpen, sendData: vi.fn(() => true) });
+    ["the soft keyboard is put away", true, true, false],
+    ["a hardware keyboard keeps focus", true, false, true],
+    ["a paired shell keeps the soft keyboard", false, true, true],
+  ])("%s", async (_name, chatStyle, keyboardOpen, keepsFocus) => {
+    const { scroller, input } = renderLiveTerminal({ chatStyle, keyboardOpen, sendData: vi.fn(() => true) });
     fireEvent.click(scroller);
     fireEvent.keyDown(input(), { key: "Enter", code: "Enter" });
     await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
