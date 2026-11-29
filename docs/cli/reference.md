@@ -179,7 +179,7 @@ Run without arguments to launch the TUI dashboard.
 * `sounds` — Test the built-in sound effects
 * `theme` — Manage color themes (list, export, customize)
 * `settings` — Inspect resolved settings and their provenance
-* `cityhall` — Export and apply the CityHall config bundle (settings + projects)
+* `cityhall` — Export and apply the CityHall config bundle (settings, projects, MCP servers)
 * `telemetry` — Manage anonymous opt-in usage telemetry
 * `mcp` — Inspect the effective MCP server set (provenance, conflicts, drift)
 * `skill` — Query and manage agent skills
@@ -1491,7 +1491,7 @@ Explain where a setting's effective value comes from. KEY is a core `section.fie
 
 ## `aoe cityhall`
 
-Export and apply the CityHall config bundle (settings + projects)
+Export and apply the CityHall config bundle (settings, projects, MCP servers)
 
 **Usage:** `aoe cityhall <COMMAND>`
 

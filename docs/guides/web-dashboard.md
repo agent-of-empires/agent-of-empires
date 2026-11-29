@@ -157,11 +157,18 @@ default_agent = "claude-code"
 name = "cityhall"
 remote = "https://github.com/agent-of-empires/cityhall.git"
 default_base_branch = "main"
+
+[[mcp_servers]]
+name = "docs"
+url = "https://mcp.example.com/mcp"
+headers = { Authorization = "Bearer <token>" }
 ```
 
 Projects use git remotes, not the administrator's paths; `apply` clones into `<app_dir>/repos/<name>` and registers them. Settings are sparse section/field patches, validated like `PATCH /api/settings`.
 
 Export with `aoe cityhall export --out cityhall.toml` or **Settings > CityHall**. Exports omit host-specific/local-only fields and all credentials. Apply with `aoe cityhall apply cityhall.toml`. Application is idempotent: existing checkouts and uncommitted work stay untouched, registrations are not duplicated, and one failed clone does not stop others. Bundles set values but cannot unset them.
+
+`[[mcp_servers]]` entries (HTTP only) are written into the global `<app_dir>/mcp.json` at mode 0600, and the cached bundle is owner-only too. Servers the bundle added are replaced or removed on each apply; servers you added yourself are never touched, and a name clash with one fails the whole MCP section while other sections still apply. Exports never include MCP servers. An older aoe ignores the section.
 
 `AOE_CITYHALL_BUNDLE_URL` fetches a bundle before config loading; `AOE_CITYHALL_BUNDLE_TOKEN` supplies its bearer token. Without a cached bundle, fetch failure aborts startup. After a successful application, later fetch failure warns and uses the cache. Malformed bundles or unknown settings remain fatal.
 
