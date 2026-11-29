@@ -51,6 +51,15 @@ fn capture_for_status(
     metadata: Option<&tmux::PaneMetadata>,
     lines: usize,
 ) -> String {
+    try_capture_for_status(session, metadata, lines).unwrap_or_default()
+}
+
+/// [`capture_for_status`], with a failed capture told apart from a blank pane.
+fn try_capture_for_status(
+    session: &tmux::Session,
+    metadata: Option<&tmux::PaneMetadata>,
+    lines: usize,
+) -> Option<String> {
     let known = session
         .live_channel_pane(&tmux::TmuxCommandDeadline::new())
         .or_else(|| {
@@ -61,7 +70,6 @@ fn capture_for_status(
     known
         .and_then(|pane_id| session.capture_pane_at(&pane_id, lines))
         .or_else(|| session.capture_first_pane(lines))
-        .unwrap_or_default()
 }
 
 /// One read of the hook file, taken at `read_at`.
@@ -992,7 +1000,10 @@ impl Instance {
 
         // Stamped before the capture, never after.
         let captured_at = Timestamp::now().as_unix_secs();
-        let pane_content = capture_for_status(session, metadata, policy.scope.lines());
+        let captured = try_capture_for_status(session, metadata, policy.scope.lines());
+        // A failed capture must not stamp the hook, or the next poll skips the retry.
+        let hook_stamp = captured.as_ref().and(hook_stamp);
+        let pane_content = captured.unwrap_or_default();
         let clean = tmux::utils::strip_ansi(&pane_content);
         let detection = plan.detect(&clean, &observation);
 
@@ -1253,6 +1264,7 @@ mod tests {
         let name = tmux::Session::generate_name(&inst.id, &inst.title);
         let cache = crate::tmux::SessionCacheGuard::capture();
         cache.force_present(&[name.as_str()]);
+        let _pane = spawn_pane(&name, "sleep 300");
         let metadata = agent_pane_metadata("claude", Some(100));
         write_hook_status(&inst.id, "idle");
 
@@ -1279,6 +1291,32 @@ mod tests {
             .expect("rewrite the hook mtime");
         assert!(poll_forks(&mut inst) > 0, "a hook write captures");
         assert_eq!(poll_forks(&mut inst), 0, "once");
+
+        crate::hooks::cleanup_hook_status_dir(&inst.id);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn failed_capture_of_hooked_session_is_retried_on_the_next_poll() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut inst = Instance::new("aoe_test_5788_hook_retry", "/tmp");
+        inst.tool = "claude".into();
+        inst.view = crate::session::View::Terminal;
+        let name = tmux::Session::generate_name(&inst.id, &inst.title);
+        let cache = crate::tmux::SessionCacheGuard::capture();
+        cache.force_present(&[name.as_str()]);
+        let metadata = agent_pane_metadata("claude", Some(100));
+        write_hook_status(&inst.id, "idle");
+
+        for poll in ["first", "unchanged"] {
+            let _ = crate::tmux::fork_probe::take();
+            let _probe = crate::tmux::fork_probe::arm();
+            inst.update_status_with_metadata(Some(&metadata), None);
+            assert!(
+                crate::tmux::fork_probe::take() > 0,
+                "{poll} poll recaptures after a failed capture"
+            );
+        }
 
         crate::hooks::cleanup_hook_status_dir(&inst.id);
     }
