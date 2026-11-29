@@ -943,6 +943,22 @@ impl HttpClient {
         self.daemon_client_with(false).await
     }
 
+    pub(crate) async fn runtime_info(&self) -> Result<crate::daemon::RuntimeInfo, HttpError> {
+        use crate::daemon::DaemonClientError;
+        let may_login = self.may_retry_with_login();
+        let result = self.daemon_client().await?.runtime_info().await;
+        match result {
+            Err(DaemonClientError::Status {
+                status: StatusCode::UNAUTHORIZED,
+                ..
+            }) if may_login => {
+                self.passphrase_session.invalidate(&self.endpoint);
+                Ok(self.daemon_client_with(true).await?.runtime_info().await?)
+            }
+            result => Ok(result?),
+        }
+    }
+
     pub(crate) async fn runtime_mutation_client(
         &self,
     ) -> Result<

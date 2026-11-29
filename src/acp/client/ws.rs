@@ -45,11 +45,11 @@ use super::passphrase_session::{self, Credential, PassphraseSessionCache};
 use crate::acp::protocol::AcpBroadcastFrame;
 use crate::acp::state::AcpState;
 use crate::acp::transcript::{TranscriptDelta, TranscriptRow};
-use crate::daemon::DaemonEndpoint;
 use crate::daemon::{
     websocket::{self, NativeSocket},
     WsError,
 };
+use crate::daemon::{DaemonEndpoint, RUNTIME_PROTOCOL_VERSION};
 
 /// One message off the structured view WebSocket.
 #[derive(Debug, Clone)]
@@ -174,12 +174,30 @@ pub async fn connect_with(
     forward_frames: bool,
 ) -> Result<WsHandle, WsError> {
     let session_id = crate::daemon::transport::path_segment(session_id)?;
+    require_matching_protocol(endpoint).await?;
     let path = format!("/sessions/{session_id}/acp/ws");
     let query = format!("since={since}&frames={}", u8::from(forward_frames));
     match connect_session(endpoint, &path, &query).await? {
         NativeSocket::Unix(stream) => Ok(start_reader(*stream)),
         NativeSocket::Tcp(stream) => Ok(start_reader(*stream)),
     }
+}
+
+/// Refuse a daemon on another runtime protocol before upgrading, so a
+/// mixed-version client never parses frames it cannot decode.
+async fn require_matching_protocol(endpoint: &DaemonEndpoint) -> Result<(), WsError> {
+    let client = super::HttpClient::new(endpoint.clone()).map_err(WsError::Auth)?;
+    let info = client.runtime_info().await.map_err(|error| match error {
+        super::HttpError::Daemon(error) => WsError::Daemon(error),
+        error => WsError::Auth(error),
+    })?;
+    if info.protocol_version != RUNTIME_PROTOCOL_VERSION {
+        return Err(WsError::ProtocolSkew {
+            expected: RUNTIME_PROTOCOL_VERSION,
+            actual: info.protocol_version,
+        });
+    }
+    Ok(())
 }
 
 fn start_reader<S>(stream: WebSocketStream<S>) -> WsHandle
@@ -413,38 +431,92 @@ mod tests {
         DaemonEndpoint::new(base.to_string(), token.map(str::to_string), Source::Env)
     }
 
-    #[tokio::test]
-    async fn websocket_auth_never_uses_url_credentials() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let (tcp, _) = listener.accept().await.unwrap();
-            let mut ws = tokio_tungstenite::accept_hdr_async(
-                tcp,
-                |request: &tokio_tungstenite::tungstenite::handshake::server::Request, response| {
+    /// Serves `/api/runtime` at `protocol_version` plus the session upgrade
+    /// route; the counter records upgrades the client attempted.
+    async fn mock_daemon(
+        protocol_version: u16,
+    ) -> (
+        String,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use axum::extract::ws::WebSocketUpgrade;
+        use axum::http::{HeaderMap, Uri};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let info = crate::daemon::RuntimeInfo {
+            owner_diagnostics: Vec::new(),
+            owner_instance_id: None,
+            protocol_version,
+            app_version: None,
+            cli_creation: true,
+            epoch: "epoch".into(),
+            namespace: "ns".into(),
+            tmux_socket: None,
+            local_owner: false,
+            profiles: Vec::new(),
+            read_only: false,
+            cityhall_mode: false,
+            health: crate::daemon::RuntimeHealth::Healthy,
+            interaction_capabilities: crate::daemon::RuntimeCapabilities {
+                mutations: true,
+                native_interaction: true,
+            },
+        };
+        let upgrades = Arc::new(AtomicUsize::new(0));
+        let counter = upgrades.clone();
+        let router = axum::Router::new()
+            .route(
+                "/api/runtime",
+                axum::routing::get(move || {
+                    let info = info.clone();
+                    async move { axum::Json(info) }
+                }),
+            )
+            .route(
+                "/sessions/{id}/acp/ws",
+                axum::routing::get(move |uri: Uri, headers: HeaderMap, ws: WebSocketUpgrade| {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(uri.path(), "/sessions/s%2F1%3Fx%23%25/acp/ws");
+                    assert_eq!(uri.query(), Some("since=42&frames=0"));
                     assert_eq!(
-                        request.uri().path_and_query().unwrap().as_str(),
-                        "/sessions/s%2F1%3Fx%23%25/acp/ws?since=42&frames=0"
-                    );
-                    assert_eq!(
-                        request.headers().get("authorization").unwrap(),
+                        headers.get("authorization").unwrap(),
                         format!("Bearer {}", "b".repeat(64)).as_str()
                     );
-                    Ok(response)
-                },
-            )
-            .await
-            .unwrap();
-            let _ = ws.next().await;
-        });
-        let endpoint = DaemonEndpoint::new(
-            format!("http://{address}"),
-            Some("b".repeat(64)),
-            Source::Env,
-        );
-        let handle = connect_with(&endpoint, "s/1?x#%", 42, false).await.unwrap();
-        handle.shutdown().await;
-        server.await.unwrap();
+                    async move { ws.on_upgrade(|_| async {}) }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        (base, upgrades, server)
+    }
+
+    #[tokio::test]
+    async fn connect_requires_matching_protocol_and_never_puts_credentials_in_the_url() {
+        use std::sync::atomic::Ordering;
+
+        for (protocol_version, connects) in [
+            (RUNTIME_PROTOCOL_VERSION, true),
+            (RUNTIME_PROTOCOL_VERSION + 1, false),
+            (RUNTIME_PROTOCOL_VERSION - 1, false),
+        ] {
+            let (base, upgrades, server) = mock_daemon(protocol_version).await;
+            let endpoint = endpoint(&base, Some(&"b".repeat(64)));
+            let result = connect_with(&endpoint, "s/1?x#%", 42, false).await;
+            if connects {
+                result.unwrap().shutdown().await;
+                assert_eq!(upgrades.load(Ordering::SeqCst), 1);
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(WsError::ProtocolSkew { expected, actual })
+                        if expected == RUNTIME_PROTOCOL_VERSION && actual == protocol_version
+                ));
+                assert_eq!(upgrades.load(Ordering::SeqCst), 0);
+            }
+            server.abort();
+        }
     }
 
     /// How each `{"kind":...}` frame the daemon can send must classify, and
