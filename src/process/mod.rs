@@ -1835,9 +1835,16 @@ impl RunnerProcessGuard {
                 unproven = true;
                 continue;
             };
-            if !exited && parent.is_some_and(|parent| owned.contains(&parent)) {
+            if exited {
+                continue;
+            }
+            // A live process outside the owned tree is either a reused PID or an orphan whose
+            // parent exited; the two cannot be told apart, so neither is signalled.
+            if parent.is_some_and(|parent| owned.contains(&parent)) {
                 owned.insert(pid);
                 handles.push(handle);
+            } else {
+                unproven = true;
             }
         }
         Ok((handles, unproven))

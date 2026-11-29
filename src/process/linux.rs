@@ -2528,8 +2528,11 @@ fn try_children_map() -> Option<HashMap<u32, Vec<u32>>> {
         };
 
         let stat_path = entry.path().join("stat");
-        let Ok(content) = fs::read_to_string(&stat_path) else {
-            continue;
+        // `comm` may hold arbitrary bytes, so read lossily; only a vanished entry is skipped.
+        let content = match fs::read(&stat_path) {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
         };
 
         if let Some(ppid) = parse_stat_field(&content, 3) {
@@ -3299,8 +3302,9 @@ pub(super) fn foreground_arguments(shell_pid: u32) -> Vec<super::ProcessArgument
 }
 
 pub(super) fn process_parent(pid: u32) -> anyhow::Result<Option<u32>> {
-    match fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Ok(stat) => Ok(parse_stat_field(&stat, 3).and_then(|ppid| u32::try_from(ppid).ok())),
+    match fs::read(format!("/proc/{pid}/stat")) {
+        Ok(stat) => Ok(parse_stat_field(&String::from_utf8_lossy(&stat), 3)
+            .and_then(|ppid| u32::try_from(ppid).ok())),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }
