@@ -238,7 +238,12 @@ impl<S: BroadcastSink> Supervisor<S> {
     /// from either side of the replacement's admission. True if any remained,
     /// which makes the caller owner of their `Stopped`. A stop captured for
     /// another lease than the current one drops nothing.
-    pub(super) fn drop_carried_prompts(&self, session_id: &str, captured: Option<&Lease>) -> bool {
+    pub(super) fn drop_carried_prompts(
+        &self,
+        session_id: &str,
+        captured: Option<&Lease>,
+        claim: impl Fn(),
+    ) -> bool {
         if captured.is_some_and(|captured| {
             lock_recover(&self.lifecycle)
                 .current_lease(session_id)
@@ -249,11 +254,15 @@ impl<S: BroadcastSink> Supervisor<S> {
         }
         let from_restart = lock_recover(&self.restart_requests)
             .get(session_id)
-            .is_some_and(|(.., carried)| carried.close_and_clear());
+            .is_some_and(|(.., carried)| carried.close_and_clear_with(&claim));
         let from_lease = lock_recover(&self.lifecycle)
             .current_lease(session_id)
             .and_then(|lease| lease.carried_prompts())
-            .is_some_and(|carried| carried.close_and_clear());
+            .is_some_and(|carried| carried.close_and_clear_with(&claim));
+        #[cfg(test)]
+        if let Some(hook) = self.carried_cleared_hook.lock().unwrap().take() {
+            hook();
+        }
         from_restart || from_lease
     }
 
@@ -286,7 +295,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     /// User-initiated "Force stop".
     pub async fn force_end_turn(&self, session_id: &str) {
         debug!(target: "acp.supervisor", session = %session_id, "force stop requested");
-        let _ = self.drop_carried_prompts(session_id, None);
+        let _ = self.drop_carried_prompts(session_id, None, || {});
         let delivered = match self.client_for_session(session_id).await {
             Ok(client) => {
                 client.discard_unassigned_prompts();
