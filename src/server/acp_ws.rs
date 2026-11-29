@@ -375,6 +375,8 @@ struct ReplayDrain {
     through: Option<u64>,
     restarts: u8,
     done: bool,
+    /// Floor from the first read of the current pass; a gap that predates the pass is not pruning.
+    pass_floor: Option<Option<u64>>,
     /// Runs between the page read and the floor read, with the page's `after`.
     #[cfg(test)]
     between_reads: Option<std::sync::Arc<dyn Fn(u64) + Send + Sync>>,
@@ -399,6 +401,7 @@ impl ReplayDrain {
             through: None,
             restarts: 0,
             done: false,
+            pass_floor: None,
             #[cfg(test)]
             between_reads: None,
         }
@@ -426,16 +429,18 @@ impl ReplayDrain {
                 // Read after the page: the floor only rises, so a floor still at or below
                 // `after + 1` proves the page started without a gap.
                 let (floor, highest) = store.retained_bounds(&session);
-                let passed =
-                    after > 0 && floor.is_some_and(|floor| after < floor.saturating_sub(1));
-                (passed, highest, page)
+                (floor, highest, page)
             })
             .await;
-            let Ok((passed, highest, page)) = read else {
+            let Ok((floor, highest, page)) = read else {
                 warn!(target: "acp.ws", session_id = %self.session_id, "replay page read task failed");
                 self.done = true;
                 return None;
             };
+            let started_at = *self.pass_floor.get_or_insert(floor);
+            let passed = self.after > 0
+                && floor > started_at
+                && floor.is_some_and(|floor| self.after < floor.saturating_sub(1));
             if passed {
                 if self.restarts >= MAX_DRAIN_RESTARTS {
                     warn!(
@@ -449,6 +454,7 @@ impl ReplayDrain {
                 self.restarts += 1;
                 self.after = 0;
                 self.through = None;
+                self.pass_floor = None;
                 *folds.reduced = AcpState::new(
                     AcpSessionId(self.session_id.clone()),
                     self.seed.0.clone(),
@@ -1911,6 +1917,22 @@ mod tests {
             forwarded.extend(page.into_iter().map(|(seq, _)| seq));
         }
         (forwarded, folds.last_applied_seq, drain.restarts)
+    }
+
+    #[tokio::test]
+    async fn paged_drain_ignores_a_gap_that_predates_the_pass() {
+        let pinned = || Event::AcpSessionAssigned {
+            acp_session_id: "a".into(),
+        };
+        let store = Arc::new(crate::acp::event_store::EventStore::temporary_for_test(2).unwrap());
+        store.record("s-1", 1, &pinned()).unwrap();
+        store.record("s-1", 2, &pinned()).unwrap();
+        for seq in 3..=6 {
+            store.record("s-1", seq, &Event::ThinkingStarted).unwrap();
+        }
+        // Rows 3 and 4 were pruned before the drain; the first page holds only pinned rows.
+        let (forwarded, last, restarts) = drain_history(store, |_| {}).await;
+        assert_eq!((forwarded, last, restarts), (vec![1, 2, 5, 6], 6, 0));
     }
 
     #[tokio::test]
