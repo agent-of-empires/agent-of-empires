@@ -318,6 +318,7 @@ pub(super) fn test_sandbox(name: &str, workdir: Option<&str>) -> SandboxInfo {
         before_start_env: Vec::new(),
         before_start_hook_env: Vec::new(),
         container_workdir: workdir.map(str::to_string),
+        workspace_root_identity: None,
     }
 }
 
