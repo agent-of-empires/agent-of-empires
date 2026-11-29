@@ -2600,6 +2600,7 @@ impl App {
 
         match EmbeddedView::connect(endpoint, session_id).await {
             Ok(view) => {
+                self.home.close_structured_preview();
                 self.home.structured_preview = Some(view);
                 self.preview_mount_pending = None;
                 self.structured_mount_failed = None;
@@ -2687,6 +2688,7 @@ impl App {
         match result {
             Ok(view) if wanted && !mounted => {
                 self.structured_mount_failed = None;
+                self.home.close_structured_preview();
                 self.home.structured_preview = Some(view);
                 if self.structured_mount_activate.as_deref() == Some(target.as_str()) {
                     self.structured_mount_activate = None;
@@ -4243,6 +4245,44 @@ mod tests {
             "the reader's text follows the segment, on its own line"
         );
         assert!(!app.home.pending_paste_for_structured_view.contains_key(&id));
+    }
+
+    /// A landing mount for another row replaces the mounted preview; the
+    /// outgoing composer text must survive as that row's draft.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_replacing_mount_parks_the_outgoing_previews_draft() {
+        use crate::tui::structured_view::embedded::EmbeddedView;
+        let (mut app, _guard, ids) = app_on_two_structured_rows();
+        app.home.structured_preview = Some(EmbeddedView::for_test(&ids[0]));
+        app.home
+            .structured_preview
+            .as_mut()
+            .expect("mounted")
+            .paste_text_with_file_load("unsent for the first row")
+            .await;
+
+        app.home.selected_session = Some(ids[1].clone());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.structured_mount = Some((ids[1].clone(), rx));
+        assert!(tx.send(Ok(EmbeddedView::for_test(&ids[1]))).is_ok());
+        assert!(app.poll_structured_mount());
+
+        assert_eq!(
+            app.home
+                .structured_preview
+                .as_ref()
+                .map(|view| view.session_id().to_owned()),
+            Some(ids[1].clone())
+        );
+        assert_eq!(
+            app.home
+                .pending_paste_for_structured_view
+                .get(&ids[0])
+                .map(PendingStructuredInput::text)
+                .as_deref(),
+            Some("unsent for the first row")
+        );
     }
 
     /// The held text is parked as the reader typed it: trimming would drop
