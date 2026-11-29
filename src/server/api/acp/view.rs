@@ -763,7 +763,15 @@ async fn terminal_plan(
     agent: &str,
     source_event_seq: u64,
 ) -> anyhow::Result<TerminalPlan> {
-    let plan = agent_terminal_plan(state, id, instance, agent, source_event_seq).await?;
+    let mut plan = agent_terminal_plan(state, id, instance, agent, source_event_seq).await?;
+    // A stopped container's store can't be read, so starting fresh could drop a conversation
+    // that exists inside it.
+    if matches!(plan, TerminalPlan::StartsFresh(_))
+        && instance.is_sandboxed()
+        && !super::install::container_running(id).await
+    {
+        plan = TerminalPlan::Blocked(TerminalSwitchReason::Sandboxed);
+    }
     Ok(match plan {
         TerminalPlan::Blocked(_) => plan,
         // Retirement replaces a pending rebind's command and conversation, so the old command's
@@ -843,15 +851,7 @@ async fn agent_terminal_plan(
     };
     Ok(match native_store {
         Some(native_store) => TerminalPlan::Continues { native_store },
-        // A stopped container's store can't be read, so nothing can carry; starting fresh
-        // would drop a conversation that may exist inside it.
-        None if instance.is_sandboxed() => {
-            if super::install::container_running(id).await {
-                TerminalPlan::StartsFresh(Sandboxed)
-            } else {
-                TerminalPlan::Blocked(Sandboxed)
-            }
-        }
+        None if instance.is_sandboxed() => TerminalPlan::StartsFresh(Sandboxed),
         None => TerminalPlan::StartsFresh(ConversationNotBound),
     })
 }
@@ -4874,47 +4874,58 @@ mod tests {
         let _home = crate::session::test_support::isolate_app_dir();
         let project = tempfile::tempdir()?;
         let path = project.path().to_str().unwrap();
-        let mut row = structured_claude_row("stopped sandbox", path, Some("sid-box"));
-        row.sandbox_info = Some(crate::session::SandboxInfo {
-            provider: None,
-            enabled: true,
-            container_id: None,
-            image: "alpine".into(),
-            container_name: "stopped-sandbox-switch".into(),
-            extra_env: None,
-            custom_instruction: None,
-            before_start_env: Vec::new(),
-            before_start_hook_env: Vec::new(),
-            container_workdir: None,
-        });
-        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
-        let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+        // Bound-store failure, a non-resumable agent, and no conversation yet.
+        let mut rows = vec![
+            structured_claude_row("unbound", path, Some("sid-box")),
+            structured_claude_row("non-resumable agent", path, Some("sid-codex")),
+            structured_claude_row("unborn", path, None),
+        ];
+        rows[1].tool = "codex".into();
+        rows[1].agent_name = Some("codex".into());
+        for (n, row) in rows.iter_mut().enumerate() {
+            row.sandbox_info = Some(crate::session::SandboxInfo {
+                provider: None,
+                enabled: true,
+                container_id: None,
+                image: "alpine".into(),
+                container_name: format!("stopped-sandbox-switch-{n}"),
+                extra_env: None,
+                custom_instruction: None,
+                before_start_env: Vec::new(),
+                before_start_hook_env: Vec::new(),
+                container_workdir: None,
+            });
+        }
+        crate::server::test_support::seed_instances_on_disk_for_test("default", rows.clone());
+        let state = crate::server::test_support::build_test_app_state(rows.clone());
         crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
 
-        let checked = acp_terminal_check(State(state.clone()), Path(row.id.clone())).await;
-        let checked = response_json(checked).await?.1;
-        assert_eq!(checked["context"], "blocked", "{checked}");
-        assert_eq!(checked["reason"], "sandboxed");
+        for row in &rows {
+            let checked = acp_terminal_check(State(state.clone()), Path(row.id.clone())).await;
+            let checked = response_json(checked).await?.1;
+            assert_eq!(checked["context"], "blocked", "{}: {checked}", row.title);
+            assert_eq!(checked["reason"], "sandboxed", "{}", row.title);
 
-        for body in [
-            &b""[..],
-            br#"{"conversation":"fresh"}"#,
-            br#"{"conversation":"continue"}"#,
-        ] {
-            let response = acp_disable(
-                State(state.clone()),
-                Path(row.id.clone()),
-                axum::body::Bytes::copy_from_slice(body),
-            )
-            .await
-            .into_response();
-            let (status, json) = response_json(response).await?;
-            assert_eq!(status, StatusCode::CONFLICT, "{json}");
-            assert_eq!(json["error"], "sandboxed");
-            let stored = crate::session::Storage::open_unwatched("default")?.load()?;
-            let stored = stored.iter().find(|r| r.id == row.id).unwrap();
-            assert_eq!(stored.view, View::Structured);
-            assert!(stored.terminal_handoff.is_none());
+            for body in [
+                &b""[..],
+                br#"{"conversation":"fresh"}"#,
+                br#"{"conversation":"continue"}"#,
+            ] {
+                let response = acp_disable(
+                    State(state.clone()),
+                    Path(row.id.clone()),
+                    axum::body::Bytes::copy_from_slice(body),
+                )
+                .await
+                .into_response();
+                let (status, json) = response_json(response).await?;
+                assert_eq!(status, StatusCode::CONFLICT, "{}: {json}", row.title);
+                assert_eq!(json["error"], "sandboxed", "{}", row.title);
+                let stored = crate::session::Storage::open_unwatched("default")?.load()?;
+                let stored = stored.iter().find(|r| r.id == row.id).unwrap();
+                assert_eq!(stored.view, View::Structured);
+                assert!(stored.terminal_handoff.is_none());
+            }
         }
         Ok(())
     }
