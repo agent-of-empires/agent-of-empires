@@ -32,7 +32,7 @@ fn migrate_database(path: &Path) -> Result<()> {
             &format!(
                 "UPDATE acp_events
                     SET event_json = json_set(event_json, '{ELICITATION}.mode', 'form')
-                  WHERE discriminant = 'ElicitationRequested'
+                  WHERE json_extract(event_json, '$.ElicitationRequested') IS NOT NULL
                     AND json_extract(event_json, '{ELICITATION}.mode') IS NULL"
             ),
             [],
@@ -112,5 +112,30 @@ mod tests {
             elicitation.kind,
             ElicitationKind::Form { questions: vec![] }
         );
+    }
+
+    #[test]
+    fn migrates_a_store_without_the_discriminant_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("acp_events.db");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE acp_events (session_id TEXT, seq INTEGER, event_json TEXT, ts INTEGER);",
+        )
+        .unwrap();
+        let form = r#"{"ElicitationRequested":{"elicitation":{"nonce":"n"}}}"#;
+        let other = r#"{"ThinkingStarted":null}"#;
+        for (seq, json) in [(1, form), (2, other)] {
+            conn.execute(
+                "INSERT INTO acp_events VALUES ('s', ?1, ?2, 1)",
+                rusqlite::params![seq, json],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        migrate_database(&path).unwrap();
+        assert!(stored(&path, 1).contains(r#""mode":"form""#));
+        assert_eq!(stored(&path, 2), other);
     }
 }
