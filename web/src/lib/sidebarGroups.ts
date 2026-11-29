@@ -35,6 +35,9 @@ export interface SidebarGroup {
   pinned: boolean;
   /** Pinned with no live workspace. */
   pinnedEmpty: boolean;
+  /** A Repository subgroup whose rows render straight under the repo header: Ungrouped, or a Group named after
+   *  its repository. Never collapsed, since it has no header to expand it. */
+  headerless?: boolean;
 }
 
 function isSyntheticRepoGroup(id: string): boolean {
@@ -204,8 +207,8 @@ export function archivableWorkspaces(group: SidebarGroup): Workspace[] {
     });
 }
 
-// A Repository header with its workspaces split into the user's Groups. Ungrouped rows render straight under the
-// header, as in the TUI, which also keeps Scratch sessions out of Groups.
+// A Repository header with its workspaces split into the user's Groups. Ungrouped rows, and a Group named after its
+// repository, render straight under the header, as in the TUI, which also keeps Scratch sessions out of Groups.
 export interface NestedSidebarGroup {
   repo: SidebarGroup;
   subgroups: SidebarGroup[];
@@ -228,8 +231,14 @@ export function buildNestedSidebarGroups(
       compareWorkspace: opts.compareWorkspace,
       comparePaths: opts.comparePaths,
       isCollapsed: (_groupId, groupPath) => opts.isSubgroupCollapsed(repo.id, groupPath),
-    });
-    return { repo, subgroups };
+    }).map((sg) =>
+      sg.id === UNGROUPED_GROUP_ID || sg.groupPath === repo.displayName
+        ? { ...sg, headerless: true, collapsed: false }
+        : sg,
+    );
+    // Headerless rows lead, matching the render order that selection ranges and keyboard navigation follow.
+    const headerless = subgroups.filter((sg) => sg.headerless);
+    return { repo, subgroups: [...headerless, ...subgroups.filter((sg) => !sg.headerless)] };
   });
 }
 

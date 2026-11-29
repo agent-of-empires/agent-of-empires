@@ -21,9 +21,10 @@ pub(super) fn project_group_key(inst: &Instance) -> String {
 
 /// Repository-mode tree path: the repository header, then the session's own Group nested
 /// inside it. Repository labels are basenames, so the first segment is always the repository.
+/// A Group named after its repository would repeat the header, so its rows sit under the header.
 pub(super) fn project_view_path(inst: &Instance) -> String {
     let key = project_group_key(inst);
-    if inst.scratch || inst.group_path.is_empty() {
+    if inst.scratch || inst.group_path.is_empty() || inst.group_path == key {
         key
     } else {
         format!("{key}/{}", inst.group_path)

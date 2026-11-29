@@ -488,7 +488,7 @@ export function useSidebarModel({
       const compare = groupPathComparator(mergeGroupOrder(after));
       const lists = groupBy === "project" ? nested.groups.map((n) => n.subgroups) : [session.groups];
       return lists.every((list) => {
-        const paths = list.flatMap((g) => (g.groupPath ? [g.groupPath] : []));
+        const paths = list.flatMap((g) => (g.groupPath && !g.headerless ? [g.groupPath] : []));
         return paths.every((p, i) => i === 0 || compare(paths[i - 1]!, p) < 0);
       });
     },

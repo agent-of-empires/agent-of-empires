@@ -5,6 +5,8 @@ import { cleanup, fireEvent, render, screen, within } from "@testing-library/rea
 
 import { WorkspaceSidebar } from "../WorkspaceSidebar";
 import { SessionActionProvider } from "../sidebar/SessionActionProvider";
+import { buildNestedSidebarGroups } from "../../lib/sidebarGroups";
+import { compareWorkspacesByCustomOrder } from "../../lib/sidebarSort";
 import type { SessionResponse, Workspace } from "../../lib/types";
 import { makeSession, makeWorkspace, sidebarProps, stubFetch } from "./fixtures";
 
@@ -126,6 +128,48 @@ describe("arranging in CityHall", () => {
     expect(document.querySelectorAll("[aria-roledescription='Press and hold to reorder']")).toHaveLength(0);
     const headers = screen.getAllByTestId("sidebar-group-header");
     expect(headers.map((h) => h.getAttribute("data-draggable"))).toEqual([draggable]);
+  });
+});
+
+describe("the Repository grouping", () => {
+  it("lists a Group named after its repository under the repo header, and nests other Groups", () => {
+    const workspaces = [
+      ws("loose"),
+      ws("same", { group_path: "repo-a", status: "Waiting" }),
+      ws("other", { group_path: "team" }),
+    ];
+    const nestedGroups = buildNestedSidebarGroups(
+      [
+        {
+          id: "/repo-a",
+          repoPath: "/repo-a",
+          displayName: "repo-a",
+          remoteOwner: null,
+          remoteOwnerKey: null,
+          workspaces,
+          status: "idle",
+          collapsed: false,
+          registeredProjects: [],
+        },
+      ],
+      {
+        idleDecayWindowMs: 60_000,
+        compareWorkspace: compareWorkspacesByCustomOrder(workspaces.map((w) => w.id)),
+        isSubgroupCollapsed: () => false,
+      },
+    );
+    renderSidebar(workspaces, { groupBy: "project", nestedGroups });
+    const headers = () => screen.getAllByTestId("sidebar-group-header").map((h) => h.getAttribute("data-group-id"));
+    expect(headers()).toEqual(["/repo-a", "team"]);
+    expect(titles().map((t) => t.match(/loose|same|other/)?.[0])).toEqual(["loose", "same", "other"]);
+    const subgroup = screen.getByTestId("sidebar-nested-subgroup");
+    expect(within(subgroup).queryByText(/same/)).toBeNull();
+
+    // The repository's name still matches the flattened rows; Needs you keeps them under the repo header.
+    toggleFilter();
+    fireEvent.click(screen.getByTestId("sidebar-filter-needs-you"));
+    expect(titles().map((t) => t.match(/loose|same|other/)?.[0])).toEqual(["same"]);
+    expect(headers()).toEqual(["/repo-a"]);
   });
 });
 

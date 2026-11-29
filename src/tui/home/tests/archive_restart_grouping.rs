@@ -1887,8 +1887,8 @@ fn archived_section_pinned_to_bottom_in_every_sort() {
     }
 }
 
-/// Repository mode nests each live session's Group under its repository header; archived
-/// rows bucket by repository alone.
+/// Repository mode nests each live session's Group under its repository header, except a
+/// Group named after its repository; archived rows bucket by repository alone.
 #[test]
 #[serial]
 fn project_mode_nests_groups_under_their_repository() {
@@ -1901,6 +1901,7 @@ fn project_mode_nests_groups_under_their_repository() {
         &[
             instance_in("api-feature", "/repos/api", "work/feature"),
             instance_in("api-loose", "/repos/api", ""),
+            instance_in("api-same", "/repos/api", "api"),
             archived,
         ],
         false,
@@ -1929,6 +1930,7 @@ fn project_mode_nests_groups_under_their_repository() {
     for (label, depth) in [
         ("api", 0),
         ("api-loose", 1),
+        ("api-same", 1),
         ("api/work", 1),
         ("api/work/feature", 2),
         ("api-feature", 3),
@@ -1936,6 +1938,10 @@ fn project_mode_nests_groups_under_their_repository() {
         assert_eq!(rows[at(label)].1, depth, "{label}: {rows:?}");
     }
     assert!(at("api/work") < at("api/work/feature") && at("api/work/feature") < at("api-feature"));
+    assert!(
+        !rows.iter().any(|(l, _)| l == "api/api"),
+        "no Group header repeats its repository: {rows:?}"
+    );
     assert!(
         at(&archived_project_sub_path("api")) < at("api-old"),
         "{rows:?}"
