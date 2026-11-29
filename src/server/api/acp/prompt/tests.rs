@@ -417,6 +417,11 @@ async fn conditional_cancel_and_stop_refuse_a_turn_that_is_not_live() {
     let id = "sess-stale-target".to_string();
     let state = state_with_live_turn(&id).await;
     let before = state.acp_event_store.highest_seq(&id);
+    let pending_restart = state
+        .acp_supervisor
+        .try_begin_restart_with_reason(&id)
+        .await
+        .expect("claim the restart lane");
     let responses = [
         acp_cancel(State(state.clone()), Path(id.clone()), if_turn_seq(1))
             .await
@@ -450,6 +455,10 @@ async fn conditional_cancel_and_stop_refuse_a_turn_that_is_not_live() {
         e,
         Event::CancelRequested { .. }
     )));
+    assert!(
+        !pending_restart.cancellation().is_cancelled(),
+        "a stale stop leaves a pending restart alone"
+    );
 }
 
 /// A stop that fails or is dropped releases its claim, so a later conditional

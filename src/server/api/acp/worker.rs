@@ -734,14 +734,12 @@ pub async fn shutdown_acp(
             if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
-            // Narrows the window: `begin_stop_request` and `cancel_restart_request` run
-            // before the claim and cancel pending launches, so a later refusal can still
-            // have touched the worker. The claim is taken under the locks below.
-            if let Some(seq) = condition.if_turn_seq {
-                if let Err(resp) = resolve_turn(&state, &id, seq).await {
-                    return resp;
-                }
-            }
+            // Claim before any lifecycle effect, so a stale target is refused with
+            // nothing cancelled. The claim is rechecked where the worker is captured.
+            let stop_claim = match claim_turn_for_stop(&state, &id, condition.if_turn_seq).await {
+                Ok(claim) => claim,
+                Err(resp) => return resp,
+            };
             let stop_request = state
                 .acp_supervisor
                 .begin_stop_request(&id, "user_stopped", None, false)
@@ -761,10 +759,6 @@ pub async fn shutdown_acp(
             };
             let lock = state.instance_lock(&id).await;
             let _guard = lock.lock().await;
-            let stop_claim = match claim_turn_for_stop(&state, &id, condition.if_turn_seq).await {
-                Ok(claim) => claim,
-                Err(resp) => return resp,
-            };
             let Some(instance) = find_instance(&state, &id).await else {
                 return if cancelled_target {
                     StatusCode::NO_CONTENT.into_response()
