@@ -455,11 +455,22 @@ impl ReplayDrain {
                 snapshot
             })
             .await;
-            let Ok(snapshot) = read else {
-                warn!(target: "acp.ws", session_id = %self.session_id, "replay page read task failed");
-                self.done = true;
-                self.incomplete = true;
-                return None;
+            let read = read
+                .map_err(|e| e.to_string())
+                .and_then(|snapshot| snapshot.map_err(|e| e.to_string()));
+            let snapshot = match read {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    warn!(
+                        target: "acp.ws",
+                        session_id = %self.session_id,
+                        %error,
+                        "replay page read failed"
+                    );
+                    self.done = true;
+                    self.incomplete = true;
+                    return None;
+                }
             };
             let floor = snapshot.floor;
             let page = snapshot.page;
@@ -2008,6 +2019,24 @@ mod tests {
             store.record("s-1", seq, &Event::ThinkingStarted).unwrap();
         }
         let (_, _, _, incomplete) = drain_history(store, |_| panic!("injected read failure")).await;
+        assert!(incomplete);
+    }
+
+    #[tokio::test]
+    async fn paged_drain_is_incomplete_when_a_page_scan_fails() {
+        let store = Arc::new(crate::acp::event_store::EventStore::temporary_for_test(10).unwrap());
+        for seq in 1..=4 {
+            store.record("s-1", seq, &Event::ThinkingStarted).unwrap();
+        }
+        // The event table becomes unreadable after the first page: no panic, only a failed scan.
+        let breaker = Arc::clone(&store);
+        let (forwarded, _, _, incomplete) = drain_history(store, move |after| {
+            if after == 0 {
+                breaker.test_set_unavailable(true);
+            }
+        })
+        .await;
+        assert_eq!(forwarded, vec![1, 2]);
         assert!(incomplete);
     }
 

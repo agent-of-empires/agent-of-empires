@@ -456,9 +456,13 @@ pub async fn acp_replay(
                     .replay_page_before(&id, before, Some(limit));
                 ReplaySnapshot { page, floor: None }
             }
-            None => state
+            None => match state
                 .acp_event_store
-                .replay_page_with_floor(&id, q.since, Some(limit)),
+                .replay_page_with_floor(&id, q.since, Some(limit))
+            {
+                Ok(snapshot) => snapshot,
+                Err(error) => return blocking_failed("replay read failed", error),
+            },
         };
         (snapshot, None)
     };
@@ -1258,5 +1262,31 @@ done
             let body = serde_json::from_slice::<ReplayResponse>(&bytes).unwrap();
             assert_eq!(body.lost, lost, "since {since}");
         }
+    }
+
+    #[tokio::test]
+    async fn acp_replay_fails_when_the_event_table_cannot_be_read() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        state
+            .acp_event_store
+            .record("s-1", 1, &Event::ThinkingStarted)
+            .unwrap();
+        state.acp_event_store.test_set_unavailable(true);
+        let q = ReplayQuery {
+            since: 0,
+            limit: None,
+            before: None,
+            view: None,
+            history_identity: None,
+        };
+        let resp = acp_replay(
+            State(Arc::clone(&state)),
+            Path("s-1".to_string()),
+            axum::extract::Query(q),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 }
