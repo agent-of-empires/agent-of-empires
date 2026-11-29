@@ -543,7 +543,11 @@ impl TunnelHandle {
 
         if let TunnelKind::Tailnet { program } = self.kind {
             let port = self.port;
-            match tokio::task::spawn_blocking(move || remove_tailnet_route(&program, port)).await {
+            match tokio::task::spawn_blocking(move || {
+                remove_tailnet_route(&program, port, TAILNET_REMOVE_BUDGET)
+            })
+            .await
+            {
                 Ok(Ok(true)) => tracing::info!(target: "serve.tunnel", "Removed the tailnet route"),
                 Ok(Ok(false)) => tracing::warn!(
                     target: "serve.tunnel",
@@ -1176,16 +1180,31 @@ fn tailnet_route_is_ours(status: Option<&std::process::Output>, port: u16) -> bo
     !public && funnel_ownership(status, port, TAILNET_HTTPS_PORT) == FunnelOwnership::Ours
 }
 
+/// One shared budget for reading the status and turning the route off. It must stay under the
+/// plugin reap window of the daemon's shutdown grace (4s of 5s), or a forced exit cuts the
+/// removal short.
+const TAILNET_REMOVE_BUDGET: std::time::Duration = std::time::Duration::from_millis(3500);
+
 /// Turns off the :443 route when it is still this daemon's. Ok(false) means it was left alone;
-/// Err includes a status that can't be read, since the route's owner is then unknown.
+/// Err includes a status that can't be read, since the route's owner is then unknown, and a
+/// `budget` spent before the route is off.
 /// Blocking and bounded, so `Drop` can use it.
-fn remove_tailnet_route(program: &std::ffi::OsStr, port: u16) -> Result<bool, String> {
+fn remove_tailnet_route(
+    program: &std::ffi::OsStr,
+    port: u16,
+    budget: std::time::Duration,
+) -> Result<bool, String> {
+    let deadline = std::time::Instant::now() + budget;
     let run = |args: &[&str]| {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Ok(None);
+        }
         crate::process::run_with_timeout(
             std::process::Command::new(program)
                 .args(args)
                 .stdin(std::process::Stdio::null()),
-            FUNNEL_OFF_TIMEOUT,
+            left,
         )
     };
     let status = match run(&["serve", "status", "--json"]) {
@@ -1204,7 +1223,7 @@ fn remove_tailnet_route(program: &std::ffi::OsStr, port: u16) -> Result<bool, St
             out.status.code(),
             String::from_utf8_lossy(&out.stderr).trim()
         )),
-        Ok(None) => Err(format!("timed out after {}s", FUNNEL_OFF_TIMEOUT.as_secs())),
+        Ok(None) => Err(format!("timed out after {}ms", budget.as_millis())),
         Err(e) => Err(e.to_string()),
     }
 }
@@ -1227,7 +1246,11 @@ impl TailnetStartGuard {
     async fn fail(&mut self, error: anyhow::Error) -> anyhow::Error {
         self.armed = false;
         let (program, port) = (self.program.clone(), self.port);
-        match tokio::task::spawn_blocking(move || remove_tailnet_route(&program, port)).await {
+        match tokio::task::spawn_blocking(move || {
+            remove_tailnet_route(&program, port, TAILNET_REMOVE_BUDGET)
+        })
+        .await
+        {
             Ok(Err(why)) => anyhow::anyhow!(
                 "{error:#}. Couldn't remove the tailnet route ({why}); run `tailscale serve \
                  --https=443 off`"
@@ -1240,7 +1263,8 @@ impl TailnetStartGuard {
 impl Drop for TailnetStartGuard {
     fn drop(&mut self) {
         if self.armed {
-            if let Err(why) = remove_tailnet_route(&self.program, self.port) {
+            if let Err(why) = remove_tailnet_route(&self.program, self.port, TAILNET_REMOVE_BUDGET)
+            {
                 warn!(target: "serve.tunnel", %why, "Couldn't remove the route a cancelled tailnet start added");
             }
         }
@@ -3597,6 +3621,39 @@ esac
         std::fs::remove_file(dir.path().join("serve-state")).unwrap();
         handle.shutdown().await;
         assert!(!argv_log(dir.path()).iter().any(|c| c == SERVE_OFF));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_slow_status_then_a_slow_off_share_one_removal_budget() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("tailscale");
+        let script = format!(
+            r#"#!/bin/sh
+echo "$*" >> '{log}'
+case "$*" in
+  "serve status --json") sleep 0.4; echo '{route}' ;;
+  "serve --https=443 off") exec sleep 30 ;;
+esac
+"#,
+            log = dir.path().join("argv.log").display(),
+            route = TAILNET_ROUTE,
+        );
+        std::fs::write(&fake, script).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Each call alone fits a fixed per-call timeout; together they must not exceed the budget.
+        let budget = std::time::Duration::from_millis(900);
+        let started = std::time::Instant::now();
+        let result = remove_tailnet_route(fake.as_os_str(), 8081, budget);
+        let elapsed = started.elapsed();
+        assert!(result.is_err(), "{result:?}");
+        assert!(
+            elapsed < budget + std::time::Duration::from_secs(2),
+            "removal took {elapsed:?} for a {budget:?} budget"
+        );
+        assert_eq!(argv_log(dir.path()), ["serve status --json", SERVE_OFF]);
     }
 
     #[cfg(unix)]
