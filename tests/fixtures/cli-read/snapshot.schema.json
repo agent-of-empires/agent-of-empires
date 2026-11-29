@@ -242,7 +242,7 @@
         "source_path": { "$ref": "#/$defs/absolute_path" },
         "branch": { "type": "string" },
         "base_branch_override": {
-          "oneOf": [{ "$ref": "#/$defs/safe_text" }, { "type": "null" }]
+          "oneOf": [{ "type": "string" }, { "type": "null" }]
         },
         "diff_base_generation": { "type": "integer", "minimum": 0 }
       }
@@ -338,7 +338,7 @@
           "oneOf": [{ "$ref": "#/$defs/worktree_read" }, { "type": "null" }]
         },
         "base_branch_override": {
-          "oneOf": [{ "$ref": "#/$defs/safe_text" }, { "type": "null" }]
+          "oneOf": [{ "type": "string" }, { "type": "null" }]
         },
         "diff_base_generation": { "type": "integer", "minimum": 0 },
         "workspace_repos": { "type": "array", "items": { "$ref": "#/$defs/workspace_repo" } }
