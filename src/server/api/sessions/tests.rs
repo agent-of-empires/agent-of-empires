@@ -18212,3 +18212,124 @@ host_only = true
     );
     drop(home);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn a_host_only_agent_declared_after_the_early_check_leaves_a_structured_worker_running() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = crate::session::test_support::isolate_app_dir();
+    let _reload = crate::plugin::ReloadRegistryOnDrop;
+    let project = tempfile::tempdir().unwrap();
+    crate::session::test_support::install_agent_plugin(
+        "acme.host-only",
+        r#"id = "acme.host-only"
+name = "Host only"
+version = "1.0.0"
+api_version = 21
+
+[[agent_integrations]]
+tool = "hostplug"
+command = "hostplug"
+
+[agent_integrations.launch]
+host_only = true
+"#,
+    );
+    // The early check sees an override, so `hostplug` is not host-only yet.
+    crate::session::config::update_config(|c| {
+        c.session
+            .agent_command_override
+            .insert("hostplug".into(), "true".into());
+    })
+    .unwrap();
+    let bin = tempfile::tempdir().unwrap();
+    for binary in ["docker", "podman", "container"] {
+        let script = bin.path().join(binary);
+        std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let _path = crate::session::test_support::path_prepended(bin.path());
+    let marker = project.path().join("hook-ran");
+    crate::session::config::update_config(|c| {
+        c.host_hooks.before_start = vec![format!("touch '{}'", marker.display())];
+    })
+    .unwrap();
+    let mut row = Instance::new("host-only-structured", project.path().to_str().unwrap());
+    row.source_profile = "default".into();
+    row.tool = "claude".into();
+    row.view = crate::session::View::Structured;
+    row.status = Status::Idle;
+    row.sandbox_info = Some(crate::session::SandboxInfo {
+        provider: None,
+        enabled: true,
+        container_id: Some("host-only-structured-container".into()),
+        image: "ubuntu:latest".to_string(),
+        container_name: "host-only-structured-test".to_string(),
+        extra_env: None,
+        custom_instruction: None,
+        before_start_env: Vec::new(),
+        before_start_hook_env: Vec::new(),
+        container_workdir: None,
+    });
+    crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+    state.acp_supervisor.test_insert_worker(&row.id).await;
+    let (entered, release) =
+        lifecycle::launch_hook_gate::arm(&row.id, lifecycle::launch_hook_gate::Stage::BeforeLocks);
+    let restart = tokio::spawn({
+        let state = state.clone();
+        let id = row.id.clone();
+        async move {
+            lifecycle::prepare_agent_session(
+                state,
+                id,
+                Ok(None),
+                lifecycle::AgentPreparation::Restart,
+                Some(Arc::new(crate::daemon::RestartSessionBody {
+                    tool: Some("hostplug".into()),
+                    ..Default::default()
+                })),
+            )
+            .await
+        }
+    });
+    entered.await.expect("the restart waits for its locks");
+    crate::session::config::update_config(|c| {
+        c.session.agent_command_override.remove("hostplug");
+    })
+    .unwrap();
+    release.send(()).unwrap();
+
+    let response = restart.await.unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["error"], "host_only_agent_in_sandbox");
+    assert_eq!(
+        state.acp_supervisor.worker_state(&row.id).await,
+        crate::daemon::AcpWorkerState::Running,
+        "the worker was stopped before the refusal"
+    );
+    assert!(!marker.exists(), "the before_start hook ran");
+    assert_eq!(state.instances.read().await[0].tool, "claude");
+    let stored = crate::session::Storage::open_unwatched("default")
+        .unwrap()
+        .load()
+        .unwrap();
+    assert_eq!(stored[0].tool, "claude");
+    assert_eq!(stored[0].status, Status::Idle);
+    assert_eq!(
+        stored[0]
+            .sandbox_info
+            .as_ref()
+            .and_then(|info| info.container_id.as_deref()),
+        Some("host-only-structured-container"),
+        "the container was discarded"
+    );
+    drop(home);
+}

@@ -2703,6 +2703,18 @@ fn reserve_structured_restart(
             .map_err(LifecycleTargetError::Blocked)?;
         return Err(LifecycleTargetError::Busy.into());
     }
+    // The early check ran on an unlocked row; admit_restart swaps the tool, so check first.
+    let mut target_row = probe.clone();
+    if let Some(target) = body
+        .profile
+        .as_deref()
+        .filter(|target| *target != instance.source_profile)
+    {
+        target_row.source_profile = target.into();
+    }
+    if let Some(message) = host_only_sandbox_refusal(&target_row, body) {
+        return Err(LifecycleTargetError::HostOnlyRefused(message).into());
+    }
     let account_swap = keeps_account(
         &probe,
         body.profile
