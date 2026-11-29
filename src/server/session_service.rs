@@ -6454,7 +6454,7 @@ mod tests {
 id = "acme.marker"
 name = "Marker"
 version = "1.0.0"
-api_version = 29
+api_version = 31
 [[agent_integrations]]
 tool = "marker-helper"
 command = "marker-helper"

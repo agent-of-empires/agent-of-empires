@@ -1676,9 +1676,9 @@ impl PluginManifest {
                 .is_some_and(|launch| !launch.ready_markers.is_empty())
             {
                 check(
-                    self.api_version >= 29,
+                    self.api_version >= 31,
                     format!(
-                        "agent_integrations[{i}].launch.ready_markers requires api_version >= 29"
+                        "agent_integrations[{i}].launch.ready_markers requires api_version >= 31"
                     ),
                 );
             }
