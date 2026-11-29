@@ -2525,6 +2525,21 @@ fn place_publication_tree(
     tree: &Path,
     destination: &Path,
 ) -> Result<()> {
+    rename_writable(tree, destination, || match journal {
+        Some(journal) => journal.place(destination),
+        None => std::fs::rename(tree, destination).map_err(Into::into),
+    })
+    .with_context(|| format!("publishing plugin into {}", destination.display()))
+}
+
+/// Runs `rename` of the directory `tree` with owner write granted on it, then
+/// restores its mode. A read-only directory cannot otherwise be renamed: macOS
+/// 15 refuses even within one parent, and moving across parents updates `..`.
+fn rename_writable(
+    tree: &Path,
+    destination: &Path,
+    rename: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     use nix::fcntl::{open, OFlag};
     use nix::sys::stat::{fchmod, fstat, Mode};
 
@@ -2533,18 +2548,13 @@ fn place_publication_tree(
         OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
         Mode::empty(),
     )
-    .context("opening publication root")?;
+    .with_context(|| format!("opening {}", tree.display()))?;
     let mode = Mode::from_bits_truncate(fstat(&directory)?.st_mode);
-    // Moving a directory across parents can require updating its read-only `..`.
     fchmod(&directory, mode | Mode::S_IWUSR)?;
-    let result = match journal {
-        Some(journal) => journal.place(destination),
-        None => std::fs::rename(tree, destination).map_err(Into::into),
-    }
-    .with_context(|| format!("publishing plugin into {}", destination.display()));
+    let result = rename();
     if let Err(error) = fchmod(&directory, mode) {
         return Err(super::execution::RecoveryRequired(format!(
-            "restoring publication root permissions for {} -> {}: {error}; rename outcome: {result:?}",
+            "restoring directory permissions for {} -> {}: {error}; rename outcome: {result:?}",
             tree.display(),
             destination.display()
         ))
@@ -2689,10 +2699,10 @@ fn replace_and_build(
         if had_prior {
             #[cfg(test)]
             fetch::test_gate::reach(final_dir, "publication-backup");
-            match journal.as_deref() {
+            rename_writable(final_dir, &backup_dir, || match journal.as_deref() {
                 Some(journal) => journal.displace(final_dir),
                 None => std::fs::rename(final_dir, &backup_dir).map_err(Into::into),
-            }
+            })
             .with_context(|| format!("backing up current {plugin_id} before update"))?;
         }
         #[cfg(test)]
@@ -2754,10 +2764,11 @@ fn replace_and_build(
                     })?;
                 }
                 if had_prior {
-                    let restore = match journal.as_deref() {
-                        Some(journal) => journal.restore_backup(final_dir),
-                        None => std::fs::rename(&backup_dir, final_dir).map_err(Into::into),
-                    };
+                    let restore =
+                        rename_writable(&backup_dir, final_dir, || match journal.as_deref() {
+                            Some(journal) => journal.restore_backup(final_dir),
+                            None => std::fs::rename(&backup_dir, final_dir).map_err(Into::into),
+                        });
                     restore.map_err(|error| {
                         super::execution::RecoveryRequired(format!(
                             "restoring {} from {}: {error}; original failure: {e:#}; metadata restoration: {metadata:?}",
@@ -4664,6 +4675,7 @@ mod tests {
             icon: None,
             entry: None,
             deep_link: false,
+            lazy: false,
         }
     }
 

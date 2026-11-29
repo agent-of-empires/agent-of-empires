@@ -59,10 +59,11 @@
 //!     is producing frames, sent on the first frame and whenever it flips.
 //!     `false` means the capture fallback, which cannot suppress a half-drawn
 //!     repaint; `reason` is present when another process owns the pane's
-//!     `pipe-pane`. After a `claim` succeeds on such a socket, the daemon
-//!     keeps trying to arm the grid on it for a few seconds (the other
-//!     process frees the pipe when it loses the lock), then sends
-//!     `grid: true`; the client does not reconnect.
+//!     `pipe-pane`. Once such a socket becomes the size owner (`claim`,
+//!     `claim_if_vacant`, `resize`, or auto-reclaim), the daemon keeps trying
+//!     to arm the grid on it for a few seconds (the other process frees the
+//!     pipe when it loses the lock), then sends `grid: true`; the client does
+//!     not reconnect. Losing the lock releases a grid armed this way.
 //!   `{"type":"clipboard","text":"..."}`: an OSC 52 clipboard write emitted
 //!     by the pane. The browser resolves it against the user gesture that
 //!     triggered the agent's copy action.
@@ -168,6 +169,16 @@ const GRID_REARM_WINDOW: Duration = Duration::from_secs(crate::tmux::VT_OWNER_TT
 /// Gap between those arming attempts.
 #[cfg(unix)]
 const GRID_REARM_RETRY: Duration = Duration::from_millis(250);
+
+/// One re-arm attempt: the lock is re-checked before and after acquiring so a
+/// socket that lost it never adopts the channel.
+#[cfg(unix)]
+enum Rearm {
+    Armed(Arc<crate::tmux::vt::VtChannel>),
+    LockLost,
+    Retry,
+}
+
 /// How often the grid path re-checks the window's pane count. A split window
 /// is composited from `capture-pane`, which the single-pane grid cannot do.
 const PANE_COUNT_PROBE_INTERVAL: Duration = Duration::from_secs(1);
@@ -1028,9 +1039,20 @@ async fn handle_live_ws(
         transport,
         enter_delay_ms,
         #[cfg(test)]
-        false,
+        TestHooks::default(),
     )
     .await;
+}
+
+/// Runs between a re-arm's channel acquire and its final lock check.
+#[cfg(test)]
+type RearmHook = Arc<dyn Fn() + Send + Sync>;
+
+#[cfg(test)]
+#[derive(Default)]
+struct TestHooks {
+    witness_cycles: bool,
+    rearm: Option<RearmHook>,
 }
 
 #[cfg(test)]
@@ -1056,7 +1078,7 @@ async fn handle_live_ws_inner(
     shutdown: tokio_util::sync::CancellationToken,
     transport: LiveTransport,
     enter_delay_ms: u64,
-    #[cfg(test)] witness_cycles: bool,
+    #[cfg(test)] test_hooks: TestHooks,
 ) {
     let LiveInput { read_only, wake } = input;
     let wake = wake.map(InputWake::spawn);
@@ -1154,8 +1176,15 @@ async fn handle_live_ws_inner(
         // This connection's own change receiver.
         #[cfg(unix)]
         let mut vt_rx = capture_vt.as_ref().map(|ch| ch.subscribe());
+        // Opened on the fallback because another process held the pipe: taking
+        // the size lock may let this socket arm the grid.
+        #[cfg(unix)]
+        let rearm_eligible = vt_pipe_owned;
         #[cfg(unix)]
         let mut vt_pipe_owned = vt_pipe_owned;
+        // The grid in `capture_vt` came from a re-arm, so losing the lock releases it.
+        #[cfg(unix)]
+        let mut rearmed_vt = false;
         #[cfg(unix)]
         let mut last_grid_rearm = Instant::now() - GRID_REARM_RETRY;
         // Pane count of the window, re-probed at most once per PANE_COUNT_PROBE_INTERVAL
@@ -1188,31 +1217,78 @@ async fn handle_live_ws_inner(
             if capture_cancelled.is_cancelled() {
                 break;
             }
+            // Whatever demoted this socket, a re-armed grid is not its to keep.
+            // Other viewers keep their own handles.
+            #[cfg(unix)]
+            if rearmed_vt && !capture_settings.is_owner.load(Ordering::Relaxed) {
+                capture_vt = None;
+                vt_rx = None;
+                // Drop outside the guard so channel teardown does not run under the mutex.
+                let released = capture_slot.lock().unwrap().take();
+                drop(released);
+                rearmed_vt = false;
+            }
             // A take-over freed the pipe another process held when this socket
             // opened: arm the grid here rather than make the client reconnect,
             // which would release the lock it just took.
             #[cfg(unix)]
-            if vt_pipe_owned
+            if rearm_eligible
                 && capture_vt.is_none()
+                && capture_settings.is_owner.load(Ordering::Relaxed)
                 && capture_settings.grid_rearm_pending()
                 && last_grid_rearm.elapsed() >= GRID_REARM_RETRY
             {
                 let name = capture_tmux.clone();
+                let who = capture_owner.clone();
+                #[cfg(test)]
+                let hook = test_hooks.rearm.clone();
                 let armed = tokio::task::spawn_blocking(move || {
+                    let session = crate::tmux::Session::from_name(&name);
+                    if !session.refresh_size_owner(&who) {
+                        return Rearm::LockLost;
+                    }
                     let deadline = crate::tmux::TmuxCommandDeadline::new();
-                    crate::tmux::vt::VtChannel::acquire_with_deadline(&name, &deadline)
+                    match crate::tmux::vt::VtChannel::acquire_with_deadline(&name, &deadline) {
+                        Ok(ch) => {
+                            #[cfg(test)]
+                            if let Some(hook) = hook.as_ref() {
+                                hook();
+                            }
+                            if session.refresh_size_owner(&who) {
+                                Rearm::Armed(ch)
+                            } else {
+                                Rearm::LockLost
+                            }
+                        }
+                        Err(_) => Rearm::Retry,
+                    }
                 })
                 .await;
                 last_grid_rearm = Instant::now();
-                if let Ok(Ok(ch)) = armed {
-                    vt_clipboard_seen = ch.clipboard_sequence();
-                    vt_rx = Some(ch.subscribe());
-                    *capture_slot.lock().unwrap() = Some(Arc::clone(&ch));
-                    capture_vt = Some(ch);
-                    vt_pipe_owned = false;
-                    // A fresh seed gets the same settle wait as a socket that opened on it.
-                    last_published = None;
-                    first_publish_wait_started = None;
+                match armed {
+                    Ok(Rearm::Armed(ch)) => {
+                        vt_clipboard_seen = ch.clipboard_sequence();
+                        vt_rx = Some(ch.subscribe());
+                        *capture_slot.lock().unwrap() = Some(Arc::clone(&ch));
+                        capture_vt = Some(ch);
+                        vt_pipe_owned = false;
+                        rearmed_vt = true;
+                        // A fresh seed gets the same settle wait as a socket that opened on it.
+                        last_published = None;
+                        first_publish_wait_started = None;
+                    }
+                    Ok(Rearm::LockLost) => {
+                        capture_settings.is_owner.store(false, Ordering::Relaxed);
+                        send_size_owner(
+                            &capture_tx,
+                            &capture_settings,
+                            &capture_tmux,
+                            false,
+                            &capture_owner,
+                        )
+                        .await;
+                    }
+                    _ => {}
                 }
             }
             // The grid serves single-pane windows within its scrollback depth;
@@ -1324,7 +1400,7 @@ async fn handle_live_ws_inner(
 
             #[cfg(test)]
             let _cycle_witness = CaptureCycleWitness(
-                if witness_cycles {
+                if test_hooks.witness_cycles {
                     capture_tx.clone().reserve_owned().await.ok()
                 } else {
                     None
@@ -1424,6 +1500,10 @@ async fn handle_live_ws_inner(
                             capture_settings.record_owner_resize(claimed);
                             if claimed {
                                 capture_settings.is_owner.store(true, Ordering::Relaxed);
+                                #[cfg(unix)]
+                                if rearm_eligible && capture_vt.is_none() {
+                                    capture_settings.request_grid_rearm();
+                                }
                                 last_heartbeat = std::time::Instant::now();
                                 send_size_owner(
                                     &capture_tx,
@@ -1896,6 +1976,10 @@ async fn handle_live_ws_inner(
                                 .unwrap_or(false);
                                 settings.record_owner_resize(owned);
                                 settings.is_owner.store(owned, Ordering::Relaxed);
+                                #[cfg(unix)]
+                                if owned && vt_pipe_owned {
+                                    settings.request_grid_rearm();
+                                }
                                 send_size_owner(&out_tx, &settings, &tmux_name, owned, &owner_id).await;
                                 nudge.notify_one();
                             }
@@ -1929,6 +2013,10 @@ async fn handle_live_ws_inner(
                                 .await
                                 .unwrap_or(false);
                                 settings.is_owner.store(owned, Ordering::Relaxed);
+                                #[cfg(unix)]
+                                if owned && vt_pipe_owned {
+                                    settings.request_grid_rearm();
+                                }
                                 send_size_owner(&out_tx, &settings, &tmux_name, owned, &owner_id).await;
                                 nudge.notify_one();
                             }
@@ -1944,8 +2032,6 @@ async fn handle_live_ws_inner(
                                 let rows = settings.screen_rows.load(Ordering::Relaxed) as u16;
                                 #[cfg(unix)]
                                 let claim_vt = vt_slot.lock().unwrap().clone();
-                                #[cfg(unix)]
-                                let rearm = vt_pipe_owned && claim_vt.is_none();
                                 let (owned, resized) = tokio::task::spawn_blocking(move || {
                                     let session = crate::tmux::Session::from_name(&name);
                                     if !session.steal_size_owner(&who) {
@@ -1971,7 +2057,7 @@ async fn handle_live_ws_inner(
                                 settings.record_owner_resize(resized);
                                 settings.is_owner.store(owned, Ordering::Relaxed);
                                 #[cfg(unix)]
-                                if owned && rearm {
+                                if owned && vt_pipe_owned {
                                     settings.request_grid_rearm();
                                 }
                                 send_size_owner(&out_tx, &settings, &tmux_name, owned, &owner_id).await;
@@ -2720,7 +2806,10 @@ mod tests {
                                 shutdown,
                                 LiveTransport::Grid,
                                 0,
-                                true,
+                                TestHooks {
+                                    witness_cycles: true,
+                                    ..TestHooks::default()
+                                },
                             )
                             .await;
                             let _ = closed_tx.send(());
@@ -2879,6 +2968,108 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    struct LiveServer {
+        address: std::net::SocketAddr,
+        shutdown: tokio_util::sync::CancellationToken,
+        closed_rx: tokio::sync::mpsc::UnboundedReceiver<()>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    /// Serves `handle_live_ws_inner` for `name`; `closed_rx` gets one message per handler exit.
+    #[cfg(unix)]
+    async fn spawn_live_server(name: &str) -> LiveServer {
+        spawn_live_server_with_hook(name, None).await
+    }
+
+    #[cfg(unix)]
+    async fn spawn_live_server_with_hook(name: &str, rearm_hook: Option<RearmHook>) -> LiveServer {
+        let (closed_tx, closed_rx) = tokio::sync::mpsc::unbounded_channel();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let route_shutdown = shutdown.clone();
+        let name = name.to_string();
+        let router = axum::Router::new().route(
+            "/live",
+            axum::routing::get(move |ws: WebSocketUpgrade| {
+                let name = name.clone();
+                let shutdown = route_shutdown.clone();
+                let closed_tx = closed_tx.clone();
+                let rearm_hook = rearm_hook.clone();
+                async move {
+                    ws.on_upgrade(move |socket| async move {
+                        handle_live_ws_inner(
+                            socket,
+                            name,
+                            LiveInput {
+                                read_only: false,
+                                wake: None,
+                            },
+                            shutdown,
+                            LiveTransport::Grid,
+                            0,
+                            TestHooks {
+                                rearm: rearm_hook,
+                                ..TestHooks::default()
+                            },
+                        )
+                        .await;
+                        let _ = closed_tx.send(());
+                    })
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_shutdown = shutdown.clone();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router)
+                .with_graceful_shutdown(server_shutdown.cancelled_owned())
+                .await
+                .unwrap();
+        });
+        LiveServer {
+            address,
+            shutdown,
+            closed_rx,
+            server,
+        }
+    }
+
+    /// Reads text frames until `done` accepts one, within `timeout`.
+    #[cfg(unix)]
+    async fn until<S>(
+        client: &mut S,
+        timeout: Duration,
+        what: &str,
+        mut done: impl FnMut(&serde_json::Value) -> bool,
+    ) -> serde_json::Value
+    where
+        S: futures_util::Stream<
+                Item = Result<
+                    tokio_tungstenite::tungstenite::Message,
+                    tokio_tungstenite::tungstenite::Error,
+                >,
+            > + Unpin,
+    {
+        tokio::time::timeout(timeout, async {
+            loop {
+                let message = client
+                    .next()
+                    .await
+                    .expect("open websocket")
+                    .expect("websocket message");
+                if let tokio_tungstenite::tungstenite::Message::Text(text) = message {
+                    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    if done(&value) {
+                        return value;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+    }
+
     /// A tab that opened while the TUI was in live mode is on the capture fallback. Taking
     /// control must bring it onto the grid on the same socket: reconnecting would release the
     /// lock it just took. The TUI's VT lease here is a stand-in that is never refreshed;
@@ -2927,80 +3118,16 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let progress_timeout = crate::tmux::TMUX_COMMAND_TIMEOUT * 3;
-            let (closed_tx, mut closed_rx) = tokio::sync::mpsc::unbounded_channel();
-            let shutdown = tokio_util::sync::CancellationToken::new();
-            let route_shutdown = shutdown.clone();
-            let name = pane.name().to_string();
-            let router = axum::Router::new().route(
-                "/live",
-                axum::routing::get(move |ws: WebSocketUpgrade| {
-                    let name = name.clone();
-                    let shutdown = route_shutdown.clone();
-                    let closed_tx = closed_tx.clone();
-                    async move {
-                        ws.on_upgrade(move |socket| async move {
-                            handle_live_ws_inner(
-                                socket,
-                                name,
-                                LiveInput {
-                                    read_only: false,
-                                    wake: None,
-                                },
-                                shutdown,
-                                LiveTransport::Grid,
-                                0,
-                                false,
-                            )
-                            .await;
-                            let _ = closed_tx.send(());
-                        })
-                    }
-                }),
-            );
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let address = listener.local_addr().unwrap();
-            let server_shutdown = shutdown.clone();
-            let server = tokio::spawn(async move {
-                axum::serve(listener, router)
-                    .with_graceful_shutdown(server_shutdown.cancelled_owned())
-                    .await
-                    .unwrap();
-            });
+            let LiveServer {
+                address,
+                shutdown,
+                mut closed_rx,
+                server,
+            } = spawn_live_server(pane.name()).await;
             let (mut client, _) = tokio_tungstenite::connect_async(format!("ws://{address}/live"))
                 .await
                 .unwrap();
             let checked = std::panic::AssertUnwindSafe(async {
-                // Reads text frames until `done` accepts one, within the progress budget.
-                async fn until<S>(
-                    client: &mut S,
-                    timeout: Duration,
-                    what: &str,
-                    mut done: impl FnMut(&serde_json::Value) -> bool,
-                ) -> serde_json::Value
-                where
-                    S: futures_util::Stream<
-                            Item = Result<Ws, tokio_tungstenite::tungstenite::Error>,
-                        > + Unpin,
-                {
-                    tokio::time::timeout(timeout, async {
-                        loop {
-                            let message = client
-                                .next()
-                                .await
-                                .expect("open websocket")
-                                .expect("websocket message");
-                            if let Ws::Text(text) = message {
-                                let value: serde_json::Value = serde_json::from_str(&text).unwrap();
-                                if done(&value) {
-                                    return value;
-                                }
-                            }
-                        }
-                    })
-                    .await
-                    .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
-                }
-
                 client
                     .send(Ws::Text(r#"{"type":"resize","cols":40,"rows":6}"#.into()))
                     .await
@@ -3100,6 +3227,404 @@ mod tests {
             closed
                 .expect("upgraded handler exits")
                 .expect("handler completion witness");
+            served.expect("HTTP server exits");
+        });
+        session.release_size_owner(tui_size);
+    }
+
+    /// Every path that makes a fallback socket the size owner moves it onto the grid, and a
+    /// socket that loses the lock gives the grid back while other viewers keep theirs.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_fallback_socket_arms_the_grid_only_while_it_holds_the_size_lock() {
+        use futures_util::FutureExt;
+        use tokio_tungstenite::tungstenite::Message as Ws;
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        if crate::tmux::tmux_command().arg("-V").output().is_err() {
+            eprintln!("Skipping test: tmux unavailable");
+            return;
+        }
+        let pane = crate::tmux::test_helpers::TmuxTestSession::new("aoe_test_ws_rearm");
+        let output = crate::tmux::tmux_command()
+            .args([
+                "new-session",
+                "-d",
+                "-s",
+                pane.name(),
+                "-x",
+                "40",
+                "-y",
+                "6",
+                "printf 'REARM'; exec cat",
+            ])
+            .output()
+            .expect("create pane");
+        assert!(output.status.success());
+        let target = crate::tmux::test_helpers::only_pane_id(pane.name());
+        crate::tmux::test_helpers::wait_for_pane_command(&target, "cat");
+        let session = crate::tmux::Session::from_name(pane.name());
+        let (tui_size, tui_vt) = ("tui-test-1", "tui-test-vt");
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let progress_timeout = crate::tmux::TMUX_COMMAND_TIMEOUT * 3;
+            let LiveServer {
+                address,
+                shutdown,
+                mut closed_rx,
+                server,
+            } = spawn_live_server(pane.name()).await;
+            let checked = std::panic::AssertUnwindSafe(async {
+                for case in [
+                    "auto_reclaim",
+                    "claim_if_vacant",
+                    "resize",
+                    "lock_lost_in_window",
+                    "lock_lost_after_adoption",
+                    "claim_refused_after_adoption",
+                ] {
+                    // The TUI in live mode holds the size lock and a fresh pipe lease, so an
+                    // arming attempt fails on the lease instead of forking a pipe helper.
+                    assert!(session.steal_size_owner(tui_size), "{case}");
+                    assert!(
+                        session.claim_vt_owner(tui_vt, crate::tmux::VT_OWNER_TTL),
+                        "{case}"
+                    );
+                    let (mut client, _) =
+                        tokio_tungstenite::connect_async(format!("ws://{address}/live"))
+                            .await
+                            .unwrap();
+                    let own = |v: &serde_json::Value, owner: bool| {
+                        v["type"] == "size_owner" && v["is_owner"] == owner
+                    };
+                    // Auto-reclaim is on by default; these triggers must not lean on it.
+                    let fast_off = matches!(case, "claim_if_vacant" | "resize");
+                    if fast_off {
+                        client
+                            .send(Ws::Text(r#"{"type":"cadence","fast":false}"#.into()))
+                            .await
+                            .unwrap();
+                    }
+                    client
+                        .send(Ws::Text(r#"{"type":"resize","cols":40,"rows":6}"#.into()))
+                        .await
+                        .unwrap();
+                    // The refused resize's reply shows the reader has also applied the cadence.
+                    let (mut refused, mut fallback) = (false, None);
+                    until(&mut client, progress_timeout, case, |v| {
+                        refused |= own(v, false);
+                        if v["type"] == "transport" {
+                            fallback = Some(v.clone());
+                        }
+                        refused && fallback.is_some()
+                    })
+                    .await;
+                    let fallback = fallback.unwrap();
+                    assert_eq!(fallback["reason"], "pipe_owned", "{case}: {fallback}");
+
+                    let grid_dir = tempfile::tempdir().unwrap();
+                    match case {
+                        "auto_reclaim" => {
+                            client
+                                .send(Ws::Text(r#"{"type":"cadence","fast":true}"#.into()))
+                                .await
+                                .unwrap();
+                            session.release_size_owner(tui_size);
+                            until(&mut client, progress_timeout, case, |v| own(v, true)).await;
+                        }
+                        _ => {
+                            session.release_size_owner(tui_size);
+                            let trigger = if case == "resize" {
+                                r#"{"type":"resize","cols":40,"rows":6}"#
+                            } else {
+                                r#"{"type":"claim_if_vacant"}"#
+                            };
+                            client.send(Ws::Text(trigger.into())).await.unwrap();
+                            until(&mut client, progress_timeout, case, |v| own(v, true)).await;
+                        }
+                    }
+                    if case == "lock_lost_in_window" {
+                        // Stolen before any grid exists: the next arming attempt must see it.
+                        assert!(session.steal_size_owner(tui_size));
+                        until(&mut client, progress_timeout, case, |v| own(v, false)).await;
+                    }
+
+                    // The grid an attempt adopts, sized to the pane as an armed channel seeds.
+                    let registered = Instant::now();
+                    let grid = crate::tmux::vt::register_live_for_test(
+                        pane.name(),
+                        grid_dir.path(),
+                        false,
+                        false,
+                    );
+                    let mut drain = grid.hold_drain_for_test();
+                    drain.acknowledge_next();
+                    assert_eq!(
+                        grid.set_grid_size_with_deadline(
+                            40,
+                            6,
+                            &crate::tmux::TmuxCommandDeadline::new()
+                        ),
+                        crate::tmux::vt::VtRefreshResult::Refreshed
+                    );
+                    let viewer = Arc::clone(&grid);
+
+                    if case == "lock_lost_in_window" {
+                        // Keep watching until a retry was due, and at least two frames: the
+                        // second began after the first, so any attempt this socket would
+                        // make has run.
+                        let mut frames = 0;
+                        while frames < 2 || registered.elapsed() < GRID_REARM_RETRY {
+                            let marker = format!("MARK{frames}");
+                            frames += 1;
+                            let typed = crate::tmux::tmux_command()
+                                .args(["send-keys", "-t", &target, "-l", &marker])
+                                .output()
+                                .expect("type into pane");
+                            assert!(typed.status.success());
+                            until(&mut client, progress_timeout, &marker, |v| {
+                                assert!(
+                                    !(v["type"] == "transport" && v["grid"] == true),
+                                    "a socket without the lock adopted the grid: {v}"
+                                );
+                                v["type"] == "frame"
+                                    && v["content"]
+                                        .as_str()
+                                        .is_some_and(|c| c.contains(marker.as_str()))
+                            })
+                            .await;
+                        }
+                    } else {
+                        let armed = until(&mut client, progress_timeout, case, |v| {
+                            v["type"] == "transport" && v["grid"] == true
+                        })
+                        .await;
+                        assert!(armed.get("reason").is_none(), "{case}: {armed}");
+                    }
+                    let mut after_demotion = None;
+                    if case.ends_with("_after_adoption") {
+                        assert!(session.steal_size_owner(tui_size));
+                        if case == "claim_refused_after_adoption" {
+                            // The reader task demotes the socket; the capture loop must notice.
+                            client
+                                .send(Ws::Text(r#"{"type":"claim_if_vacant"}"#.into()))
+                                .await
+                                .unwrap();
+                        }
+                        until(&mut client, progress_timeout, case, |v| {
+                            v["type"] == "transport" && v["grid"] == false
+                        })
+                        .await;
+                        after_demotion = Some(Arc::strong_count(&grid));
+                        assert!(viewer.is_alive());
+
+                        // Demotion must not end re-arming: the same socket regains the lock.
+                        session.release_size_owner(tui_size);
+                        client
+                            .send(Ws::Text(r#"{"type":"claim_if_vacant"}"#.into()))
+                            .await
+                            .unwrap();
+                        until(&mut client, progress_timeout, case, |v| own(v, true)).await;
+                        let rearmed = until(&mut client, progress_timeout, case, |v| {
+                            v["type"] == "transport" && v["grid"] == true
+                        })
+                        .await;
+                        assert!(rearmed.get("reason").is_none(), "{case}: {rearmed}");
+                    }
+                    let close = tokio::time::timeout(progress_timeout, client.close(None)).await;
+                    tokio::time::timeout(progress_timeout, closed_rx.recv())
+                        .await
+                        .expect("upgraded handler exits");
+                    // Once the handler is gone no socket handle is left, so a demotion that
+                    // already released the grid leaves the same count behind.
+                    if let Some(count) = after_demotion {
+                        assert_eq!(Arc::strong_count(&grid), count, "demotion kept the grid");
+                    }
+                    drop(viewer);
+                    drop(drain);
+                    crate::tmux::vt::unregister_for_test(pane.name());
+                    close
+                        .expect("websocket close completes")
+                        .expect("close websocket");
+                }
+            })
+            .catch_unwind()
+            .await;
+            shutdown.cancel();
+            let served = server.await;
+            crate::tmux::vt::unregister_for_test(pane.name());
+            if let Err(panic) = checked {
+                std::panic::resume_unwind(panic);
+            }
+            served.expect("HTTP server exits");
+        });
+        session.release_size_owner(tui_size);
+    }
+
+    /// A lock stolen after the channel is acquired but before it is adopted must leave the
+    /// socket on capture and release the channel.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_lock_lost_between_acquire_and_adoption_leaves_the_grid_unadopted() {
+        use tokio_tungstenite::tungstenite::Message as Ws;
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        if crate::tmux::tmux_command().arg("-V").output().is_err() {
+            eprintln!("Skipping test: tmux unavailable");
+            return;
+        }
+        let pane = crate::tmux::test_helpers::TmuxTestSession::new("aoe_test_ws_rearm_gap");
+        let output = crate::tmux::tmux_command()
+            .args([
+                "new-session",
+                "-d",
+                "-s",
+                pane.name(),
+                "-x",
+                "40",
+                "-y",
+                "6",
+                "exec cat",
+            ])
+            .output()
+            .expect("create pane");
+        assert!(output.status.success());
+        let target = crate::tmux::test_helpers::only_pane_id(pane.name());
+        crate::tmux::test_helpers::wait_for_pane_command(&target, "cat");
+        let session = crate::tmux::Session::from_name(pane.name());
+        let (tui_size, tui_vt) = ("tui-test-gap", "tui-test-gap-vt");
+        assert!(session.steal_size_owner(tui_size));
+        assert!(session.claim_vt_owner(tui_vt, crate::tmux::VT_OWNER_TTL));
+
+        let (reached_tx, mut reached_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let hook: RearmHook = Arc::new(move || {
+            let _ = reached_tx.send(());
+            let _ = release_rx.lock().unwrap().recv();
+        });
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            use futures_util::FutureExt;
+
+            let progress_timeout = crate::tmux::TMUX_COMMAND_TIMEOUT * 3;
+            let LiveServer {
+                address,
+                shutdown,
+                mut closed_rx,
+                server,
+            } = spawn_live_server_with_hook(pane.name(), Some(hook)).await;
+            let grid_dir = tempfile::tempdir().unwrap();
+            let checked = std::panic::AssertUnwindSafe(async {
+                let (mut client, _) =
+                    tokio_tungstenite::connect_async(format!("ws://{address}/live"))
+                        .await
+                        .unwrap();
+                let own = |v: &serde_json::Value, owner: bool| {
+                    v["type"] == "size_owner" && v["is_owner"] == owner
+                };
+                client
+                    .send(Ws::Text(r#"{"type":"resize","cols":40,"rows":6}"#.into()))
+                    .await
+                    .unwrap();
+                until(&mut client, progress_timeout, "fallback", |v| {
+                    v["type"] == "transport"
+                })
+                .await;
+                session.release_size_owner(tui_size);
+                client
+                    .send(Ws::Text(r#"{"type":"claim_if_vacant"}"#.into()))
+                    .await
+                    .unwrap();
+                until(&mut client, progress_timeout, "claim", |v| own(v, true)).await;
+
+                let grid = crate::tmux::vt::register_live_for_test(
+                    pane.name(),
+                    grid_dir.path(),
+                    false,
+                    false,
+                );
+                let mut drain = grid.hold_drain_for_test();
+                drain.acknowledge_next();
+                assert_eq!(
+                    grid.set_grid_size_with_deadline(
+                        40,
+                        6,
+                        &crate::tmux::TmuxCommandDeadline::new()
+                    ),
+                    crate::tmux::vt::VtRefreshResult::Refreshed
+                );
+
+                // The attempt holds the channel and still passed its first lock check.
+                tokio::time::timeout(progress_timeout, reached_rx.recv())
+                    .await
+                    .expect("re-arm acquired the channel")
+                    .expect("hook alive");
+                assert!(session.steal_size_owner(tui_size));
+                release_tx.send(()).unwrap();
+
+                until(&mut client, progress_timeout, "lock lost", |v| {
+                    assert!(
+                        !(v["type"] == "transport" && v["grid"] == true),
+                        "a socket that lost the lock adopted the grid: {v}"
+                    );
+                    own(v, false)
+                })
+                .await;
+                // Two frames captured after the demotion. The socket never left the
+                // fallback, so the transport it announced stays unchanged.
+                for marker in ["FIRST", "SECOND"] {
+                    let typed = crate::tmux::tmux_command()
+                        .args(["send-keys", "-t", &target, "-l", marker])
+                        .output()
+                        .expect("type into pane");
+                    assert!(typed.status.success());
+                    until(&mut client, progress_timeout, marker, |v| {
+                        assert!(
+                            v["type"] != "transport",
+                            "a socket that lost the lock changed transport: {v}"
+                        );
+                        v["type"] == "frame"
+                            && v["content"].as_str().is_some_and(|c| c.contains(marker))
+                    })
+                    .await;
+                }
+                let released = Arc::strong_count(&grid);
+
+                let close = tokio::time::timeout(progress_timeout, client.close(None)).await;
+                tokio::time::timeout(progress_timeout, closed_rx.recv())
+                    .await
+                    .expect("upgraded handler exits");
+                assert_eq!(
+                    Arc::strong_count(&grid),
+                    released,
+                    "the unadopted channel was kept"
+                );
+                drop(drain);
+                crate::tmux::vt::unregister_for_test(pane.name());
+                close
+                    .expect("websocket close completes")
+                    .expect("close websocket");
+            })
+            .catch_unwind()
+            .await;
+            drop(release_tx);
+            shutdown.cancel();
+            let served = server.await;
+            crate::tmux::vt::unregister_for_test(pane.name());
+            if let Err(panic) = checked {
+                std::panic::resume_unwind(panic);
+            }
             served.expect("HTTP server exits");
         });
         session.release_size_owner(tui_size);

@@ -52,6 +52,7 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             "/api/workspace-ordering",
             put(api::update_workspace_ordering),
         )
+        .route("/api/sidebar-view", patch(api::update_sidebar_view))
         // Atomic multi-session workspace delete.
         .route(
             "/api/workspaces",
@@ -148,10 +149,6 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             post(api::attach_session_project),
         )
         .route("/api/sessions/{id}/pin", patch(api::update_session_pin))
-        .route(
-            "/api/sessions/{id}/favorite",
-            patch(api::update_session_favorite).layer(read_only.clone()),
-        )
         .route(
             "/api/sessions/{id}/ignored",
             patch(api::update_session_ignored).layer(read_only.clone()),
@@ -372,6 +369,7 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/plugins/{id}/action", post(api::invoke_plugin_action))
         .route("/api/plugins/{id}/sessions", get(api::plugin_sessions))
+        .route("/api/plugins/{id}/panes/{pane_id}", get(api::plugin_pane))
         .route(
             "/api/plugins/{id}/settings/options/resolve",
             post(api::resolve_options),

@@ -12,9 +12,8 @@ use super::bindings::ActionId;
 use super::update_bar::UpdateBar;
 use super::{
     get_indent, live_send, DragKind, HomeView, TerminalMode, ViewMode, ICON_ARCHIVED_SECTION,
-    ICON_COLLAPSED, ICON_DELETING, ICON_DORMANT, ICON_ERROR, ICON_EXPANDED, ICON_FAVORITE,
-    ICON_IDLE, ICON_PINNED, ICON_STOPPED, ICON_SUGGESTED, ICON_TERMINAL, ICON_TRASH_SECTION,
-    ICON_UNKNOWN, ICON_UNREAD,
+    ICON_COLLAPSED, ICON_DELETING, ICON_DORMANT, ICON_ERROR, ICON_EXPANDED, ICON_IDLE, ICON_PINNED,
+    ICON_STOPPED, ICON_SUGGESTED, ICON_TERMINAL, ICON_TRASH_SECTION, ICON_UNKNOWN, ICON_UNREAD,
 };
 use crate::session::config::{GroupByMode, NarrowLayout, RowTagMode, SidebarPosition, SortOrder};
 use crate::session::{Item, Status};
@@ -35,23 +34,26 @@ fn session_offset(created_at: &Timestamp) -> usize {
 /// Build the list-pane title. `prefix` is the leading label ("aoe", "Terminals",
 /// "Tool: <name>"); `profile` is `Some(name)` only when a real filter is active, so the
 /// default all-profiles state drops the `[<profile>]` segment. Group and sort state hang
-/// off the prefix as `· project` / `· <sort label>`, each dropped when it is the default.
+/// off the prefix as `· groups` / `· name`, each dropped when it is the default, unless a
+/// web plugin sort applies, which names the sort this view keeps.
 fn compose_list_title(
     prefix: &str,
     profile: Option<&str>,
     group_by: GroupByMode,
     sort_order: SortOrder,
+    web_plugin_sort: bool,
 ) -> String {
     let mut suffix = String::new();
-    match group_by {
-        GroupByMode::Project => suffix.push_str(" · project"),
-        GroupByMode::Org => suffix.push_str(" · org"),
-        GroupByMode::Status => suffix.push_str(" · status"),
-        GroupByMode::Manual => {}
-    }
-    if sort_order != SortOrder::default() {
+    if group_by != GroupByMode::default() {
         suffix.push_str(" · ");
-        suffix.push_str(sort_order.label());
+        suffix.push_str(&group_by.label().to_lowercase());
+    }
+    if sort_order != SortOrder::default() || web_plugin_sort {
+        suffix.push_str(" · ");
+        suffix.push_str(&sort_order.label().to_lowercase());
+    }
+    if web_plugin_sort {
+        suffix.push_str(" (plugin sort on web)");
     }
     let profile_tag = match profile {
         Some(name) => format!(" [{}]", name),
@@ -491,7 +493,6 @@ enum SunkRow {
 /// row; see [`SunkRow`].
 fn decorate_row(
     inst: &crate::session::Instance,
-    in_attention: bool,
     seed: RowSeed,
     sunk: SunkRow,
     theme: &Theme,
@@ -515,17 +516,14 @@ fn decorate_row(
         // is the textual cue, so this is a dim color with no italic modifier.
         icon = sunk_icon;
         style = Style::default().fg(theme.dimmed);
-    } else if in_attention && (inst.is_snoozed() || inst.is_ignored()) {
-        // Snooze and ignore decoration is Attention-only; elsewhere the row paints its
-        // real state. Ignored rows stay present and live, unlike archive and trash.
+    } else if inst.is_snoozed() || inst.is_ignored() {
+        // Ignored rows stay present and live, unlike archive and trash.
         icon = sunk_icon;
         style = Style::default()
             .fg(theme.dimmed)
             .add_modifier(Modifier::ITALIC)
             .add_modifier(Modifier::DIM);
-    } else if in_attention && inst.is_urgent() {
-        // Urgent decoration is Attention-only: the flag persists in other modes, but the
-        // cross-tier promoter visual only means something when tiers order the list.
+    } else if inst.is_urgent() {
         style = Style::default()
             .fg(theme.error)
             .add_modifier(Modifier::BOLD)
@@ -533,15 +531,13 @@ fn decorate_row(
     }
 
     // Prefix priority: archive (none) > snooze (`z `) > ignore (`i `) > urgent (`! `).
-    // Snooze, ignore and urgent are Attention-only so other sorts show no decoration
-    // for state the user did not opt into.
     let title_text = if inst.is_archived() || inst.is_trashed() {
         Cow::Owned(inst.title.clone())
-    } else if in_attention && inst.is_snoozed() {
+    } else if inst.is_snoozed() {
         Cow::Owned(format!("z {}", inst.title))
-    } else if in_attention && inst.is_ignored() {
+    } else if inst.is_ignored() {
         Cow::Owned(format!("i {}", inst.title))
-    } else if in_attention && inst.is_urgent() {
+    } else if inst.is_urgent() {
         Cow::Owned(format!("! {}", inst.title))
     } else {
         Cow::Owned(inst.title.clone())
@@ -820,7 +816,7 @@ fn format_relative_age(ts: Option<Timestamp>) -> String {
 /// Format a remaining snooze as a compact countdown that fits `LAST_ACTIVITY_SLOT` (`23m`,
 /// `1h`, `5d`), falling back to `<1m` so a sub-minute remainder reads as "about to wake".
 /// The validator caps at 30 days, which the day branch covers.
-pub(super) fn format_snooze_remaining(delta: crate::time::Duration) -> String {
+fn format_snooze_remaining(delta: crate::time::Duration) -> String {
     let secs = delta.whole_seconds();
     if secs < 60 {
         return "<1m".to_string();
@@ -1039,11 +1035,11 @@ fn plan_plugin_statuses<'a>(
     plan
 }
 
-/// The activity column's text: remaining snooze under Attention sort, else the age of a
+/// The activity column's text: remaining snooze, else the age of a
 /// resting (Idle or Unknown) row, else blank. `last_accessed_at` is only a fallback for a
 /// missing `idle_entered_at`; on an active row it reads as idle time.
-fn row_age(inst: &crate::session::Instance, in_attention: bool) -> String {
-    if let Some(remaining) = in_attention.then(|| inst.snooze_remaining()).flatten() {
+fn row_age(inst: &crate::session::Instance) -> String {
+    if let Some(remaining) = inst.snooze_remaining() {
         return format_snooze_remaining(remaining);
     }
     if !matches!(inst.status, Status::Idle | Status::Unknown) {
@@ -1372,6 +1368,7 @@ impl HomeView {
             rename_dialog,
             worktree_name_dialog,
             sandbox_login_dialog,
+            new_group_dialog,
             restart_dialog,
             hooks_install_dialog,
             volume_ignores_glob_dialog,
@@ -1536,20 +1533,21 @@ impl HomeView {
     fn render_list(&mut self, frame: &mut Frame, area: Rect, theme: &Theme, layout: ListLayout) {
         self.list_area = area;
         let profile = self.active_profile_display();
-        let mut title = match &self.view_mode {
-            ViewMode::Structured => {
-                compose_list_title("aoe", profile, self.group_by, self.sort_order)
-            }
-            ViewMode::Terminal => {
-                compose_list_title("Terminals", profile, self.group_by, self.sort_order)
-            }
-            ViewMode::Tool(name) => compose_list_title(
-                &format!("Tool: {}", name),
-                profile,
-                self.group_by,
-                self.sort_order,
-            ),
+        let prefix = match &self.view_mode {
+            ViewMode::Structured => "aoe".to_owned(),
+            ViewMode::Terminal => "Terminals".to_owned(),
+            ViewMode::Tool(name) => format!("Tool: {name}"),
         };
+        let mut title = compose_list_title(
+            &prefix,
+            profile,
+            self.group_by,
+            self.sort_order,
+            self.web_plugin_sort,
+        );
+        if self.needs_you_only {
+            title.insert_str(title.len() - 1, " · needs you");
+        }
         if !self.legacy_duplicate_reports.is_empty() {
             // Fail-closed surface (#3459): ambiguous copies are hidden from
             // the list, so without this marker the loss is silent.
@@ -1682,7 +1680,8 @@ impl HomeView {
         self.shelf_inner_area = shelf_region;
 
         let hover_idx = self.hovered_index();
-        let favorite_gutter = self.favorite_gutter();
+        let pin_gutter = self.pin_gutter();
+        let needs_you = self.needs_you_counts();
 
         // --- Workspace list (every row before the shelf) ---
         let list_visible_height = if self.search_bar_visible() {
@@ -1719,13 +1718,14 @@ impl HomeView {
             let is_hovered = !is_selected && Some(abs_idx) == hover_idx;
             let is_match =
                 !self.search_matches.is_empty() && self.search_matches.contains(&abs_idx);
-            let mut line = self.render_item_line(
+            let mut line = self.render_list_line(
                 item,
                 is_selected,
                 is_match,
                 theme,
                 inner.width,
-                favorite_gutter,
+                pin_gutter,
+                &needs_you,
             );
             // Selection wins over hover, so the already-selected row under the
             // mouse keeps the brighter selected background.
@@ -1800,13 +1800,14 @@ impl HomeView {
                 let is_hovered = !is_selected && Some(abs_idx) == hover_idx;
                 let is_match =
                     !self.search_matches.is_empty() && self.search_matches.contains(&abs_idx);
-                let mut line = self.render_item_line(
+                let mut line = self.render_list_line(
                     item,
                     is_selected,
                     is_match,
                     theme,
                     inner.width,
-                    favorite_gutter,
+                    pin_gutter,
+                    &needs_you,
                 );
                 if is_selected || is_hovered {
                     let pad = (inner.width as usize).saturating_sub(line.width());
@@ -1900,6 +1901,7 @@ impl HomeView {
             || self.rename_dialog.is_some()
             || self.worktree_name_dialog.is_some()
             || self.sandbox_login_dialog.is_some()
+            || self.new_group_dialog.is_some()
             || self.repo_trust_dialog.is_some()
             || self.create_hook_failed.is_some()
             || self.hooks_install_dialog.is_some()
@@ -1924,18 +1926,13 @@ impl HomeView {
             || serve_open
     }
 
-    /// Reserve the favorite gutter on every row while any session is a pinned favorite,
-    /// so titles stay aligned and collapsing a group does not shift the list. Favorite
-    /// pins under Attention sort, or in any sort with favorites-first on (the
-    /// `Context::FavoritesUsable` predicate).
-    pub(super) fn favorite_gutter(&self) -> bool {
-        (self.sort_order == SortOrder::Attention || crate::session::favorites_first())
-            && self
-                .instances
-                .values()
-                .any(crate::session::is_live_favorite)
+    /// Reserve the pin gutter on every row while any session is pinned, so titles stay
+    /// aligned and collapsing a group does not shift the list.
+    pub(super) fn pin_gutter(&self) -> bool {
+        self.instances.values().any(crate::session::is_live_pin)
     }
 
+    #[cfg(test)]
     pub(super) fn render_item_line(
         &self,
         item: &Item,
@@ -1943,15 +1940,33 @@ impl HomeView {
         is_match: bool,
         theme: &Theme,
         list_width: u16,
-        favorite_gutter: bool,
+        pin_gutter: bool,
+    ) -> Line<'static> {
+        let needs_you = self.needs_you_counts();
+        self.render_list_line(
+            item,
+            is_selected,
+            is_match,
+            theme,
+            list_width,
+            pin_gutter,
+            &needs_you,
+        )
+    }
+
+    /// One list row, with `attention` counted once for the frame.
+    #[allow(clippy::too_many_arguments)]
+    fn render_list_line(
+        &self,
+        item: &Item,
+        is_selected: bool,
+        is_match: bool,
+        theme: &Theme,
+        list_width: u16,
+        pin_gutter: bool,
+        attention: &super::rows::NeedsYouCounts,
     ) -> Line<'static> {
         let indent = get_indent(item.depth());
-
-        // Snooze and urgent visuals render only under Attention sort, so the sidebar
-        // stays clean for users who don't run a triage workflow. Archive is universal:
-        // it is a lifecycle action and its rows live in the pinned Archived section in
-        // every sort mode.
-        let in_attention = self.sort_order == SortOrder::Attention;
 
         use std::borrow::Cow;
 
@@ -1974,6 +1989,7 @@ impl HomeView {
                 // pinned project reads as deliberate rather than stale. Project view
                 // only; the registry lookup is keyed by the header label.
                 let pinned = self.group_by == GroupByMode::Project
+                    && !path.contains('/')
                     && !crate::session::is_synthetic_project_header(path)
                     && self.is_project_label_pinned(name);
                 // Top-level shelf section headers get a leading type glyph so they read
@@ -2003,12 +2019,24 @@ impl HomeView {
                     })
                     .map(|p| format!("[{p}] "))
                     .unwrap_or_default();
-                let text = if let Some(glyph) = section_glyph {
-                    Cow::Owned(format!("{} {} ({})", glyph, name, session_count))
-                } else if pinned {
-                    Cow::Owned(format!("{} ({}) {}", name, session_count, ICON_PINNED))
+                let needs_you = if section_glyph.is_some()
+                    || crate::session::is_within_archived_section(path)
+                {
+                    0
                 } else {
-                    Cow::Owned(format!("{}{} ({})", profile_tag, name, session_count))
+                    attention.under(path, profile.as_deref(), self.group_by)
+                };
+                let session_count = if needs_you > 0 {
+                    format!("{session_count}) \u{25cf}{needs_you}")
+                } else {
+                    format!("{session_count})")
+                };
+                let text = if let Some(glyph) = section_glyph {
+                    Cow::Owned(format!("{} {} ({}", glyph, name, session_count))
+                } else if pinned {
+                    Cow::Owned(format!("{} ({} {}", name, session_count, ICON_PINNED))
+                } else {
+                    Cow::Owned(format!("{}{} ({}", profile_tag, name, session_count))
                 };
                 let mut style = Style::default().fg(theme.group).bold();
                 // Shelf headers and their nested project sub-folders sit below the sort
@@ -2139,7 +2167,7 @@ impl HomeView {
                             )
                         }
                     };
-                    decorate_row(inst, in_attention, seed, sunk, theme)
+                    decorate_row(inst, seed, sunk, theme)
                 } else {
                     (
                         "?",
@@ -2151,17 +2179,17 @@ impl HomeView {
         };
 
         let mut line_spans = Vec::with_capacity(6);
-        if favorite_gutter {
-            let favorited = matches!(item, Item::Session { id, .. }
-                if self.get_instance(id).is_some_and(crate::session::is_live_favorite));
-            line_spans.push(if favorited {
-                let star_style = Style::default().fg(theme.favorite);
+        if pin_gutter {
+            let pinned = matches!(item, Item::Session { id, .. }
+                if self.get_instance(id).is_some_and(crate::session::is_live_pin));
+            line_spans.push(if pinned {
+                let pin_style = Style::default().fg(theme.accent);
                 Span::styled(
-                    format!("{ICON_FAVORITE} "),
+                    format!("{ICON_PINNED} "),
                     if is_selected {
-                        selected_row_style(star_style, theme)
+                        selected_row_style(pin_style, theme)
                     } else {
-                        star_style
+                        pin_style
                     },
                 )
             } else {
@@ -2237,7 +2265,7 @@ impl HomeView {
             + terminal_badge.as_ref().map_or(0, |s| s.len())
             + setup_badge.map_or(0, |s| s.len());
         let age = if self.show_activity_age {
-            row_age(inst, in_attention)
+            row_age(inst)
         } else {
             String::new()
         };
@@ -4723,24 +4751,11 @@ impl HomeView {
                 let (click, key) = bound(ActionId::Delete);
                 groups.push((3, click, mk(&key, "Del")));
             }
-            // Archive renders only in Attention sort: it shapes the Attention queue. Snooze
-            // works on a session row in every sort, so its hint follows the key.
-            let in_attention = self.sort_order == SortOrder::Attention;
-            if in_attention && !on_suggested && !self.flat_items.is_empty() {
-                let (click, key) = bound(ActionId::ToggleArchive);
-                groups.push((1, click, mk(&key, "Archive")));
-            }
             if self.selected_session.is_some() {
                 let (click, key) = bound(ActionId::ToggleSnooze);
                 groups.push((1, click, mk(&key, "Snooze")));
-            }
-            // Fav follows the key's own gate (`Context::FavoritesUsable`), so the footer
-            // advertises it wherever `f` actually does something.
-            if self.selected_session.is_some()
-                && (in_attention || crate::session::favorites_first())
-            {
-                let (click, key) = bound(ActionId::ToggleFavorite);
-                groups.push((2, click, mk(&key, "Fav")));
+                let (click, key) = bound(ActionId::TogglePin);
+                groups.push((2, click, mk(&key, "Pin")));
             }
 
             // Committed-search cue: search-next cycles matches and `Esc` clears (#3038). The
@@ -5351,57 +5366,53 @@ mod tests {
 
     #[test]
     fn compose_list_title_cases() {
-        use crate::session::config::GroupByMode::{Manual, Org, Project};
-        use crate::session::config::SortOrder::{LastActivity, Newest, Oldest, AZ, ZA};
-        // Newest and Manual are the defaults and add no suffix; the profile tag shows only
+        use crate::session::config::GroupByMode::{Group, Project};
+        use crate::session::config::SortOrder::{Custom, Name, Newest};
+        // Repository and Custom are the defaults and add no suffix; the profile tag shows only
         // while a profile filter is active.
         let cases = [
-            ("aoe", None, Manual, Newest, " aoe "),
+            ("aoe", None, Project, Custom, false, " aoe "),
             (
                 "aoe",
                 Some("my-profile"),
-                Manual,
-                Newest,
+                Project,
+                Custom,
+                false,
                 " aoe [my-profile] ",
             ),
-            ("aoe", None, Project, Newest, " aoe · project "),
-            ("aoe", None, Org, Newest, " aoe · org "),
-            ("aoe", None, Manual, LastActivity, " aoe · Recent "),
-            ("aoe", None, Manual, Oldest, " aoe · Oldest "),
-            ("aoe", None, Manual, ZA, " aoe · Z-A "),
+            ("aoe", None, Group, Custom, false, " aoe · groups "),
+            ("aoe", None, Project, Name, false, " aoe · name "),
+            ("aoe", None, Project, Newest, false, " aoe · newest first "),
+            ("aoe", None, Group, Name, false, " aoe · groups · name "),
+            (
+                "Terminals",
+                Some("work"),
+                Group,
+                Name,
+                false,
+                " Terminals [work] · groups · name ",
+            ),
+            // A web plugin sort names the sort this view keeps, the default included.
             (
                 "aoe",
                 None,
                 Project,
-                LastActivity,
-                " aoe · project · Recent ",
+                Custom,
+                true,
+                " aoe · custom (plugin sort on web) ",
             ),
             (
                 "aoe",
-                Some("alpha"),
-                Manual,
-                LastActivity,
-                " aoe [alpha] · Recent ",
-            ),
-            (
-                "aoe",
-                Some("alpha"),
-                Project,
-                LastActivity,
-                " aoe [alpha] · project · Recent ",
-            ),
-            ("Tool: foo", None, Manual, AZ, " Tool: foo · A-Z "),
-            (
-                "Terminals",
-                Some("work"),
-                Project,
-                Newest,
-                " Terminals [work] · project ",
+                None,
+                Group,
+                Name,
+                true,
+                " aoe · groups · name (plugin sort on web) ",
             ),
         ];
-        for (prefix, profile, group_by, sort, expected) in cases {
+        for (prefix, profile, group_by, sort, plugin, expected) in cases {
             assert_eq!(
-                compose_list_title(prefix, profile, group_by, sort),
+                compose_list_title(prefix, profile, group_by, sort, plugin),
                 expected,
                 "{prefix} {profile:?} {group_by:?} {sort:?}"
             );
@@ -5704,19 +5715,15 @@ mod tests {
             (Status::Error, ""),
         ] {
             inst.status = status;
-            assert_eq!(row_age(&inst, false), expected, "{status:?}");
+            assert_eq!(row_age(&inst), expected, "{status:?}");
         }
         inst.idle_entered_at = None;
         inst.status = Status::Idle;
-        assert_eq!(row_age(&inst, false), "5m", "falls back to last access");
+        assert_eq!(row_age(&inst), "5m", "falls back to last access");
 
         inst.status = Status::Running;
         inst.snooze(30);
-        assert_eq!(row_age(&inst, false), "", "snooze hidden outside Attention");
-        assert!(
-            !row_age(&inst, true).is_empty(),
-            "snooze shown under Attention"
-        );
+        assert!(!row_age(&inst).is_empty(), "snooze shows on a running row");
     }
 
     /// The bracketed tag must occupy `max_width + 2` cells as the renderer paints them:

@@ -2165,8 +2165,7 @@ impl SessionService {
     /// Until #3465 this was invisible. `apply_status_intent` restamped the
     /// field on every worker-event transition, so a queued turn's Running/Idle
     /// edges kept recency fresh by accident; dropping that stamp is what made
-    /// the missing gesture-side write observable in the attention sort and the
-    /// TUI activity column.
+    /// the missing gesture-side write observable in the TUI activity column.
     ///
     /// Deliberately does NOT take [`Self::prompt_submission`]: `acp_prompt`
     /// calls this through `buffer_and_enqueue` while already holding it, and
@@ -5966,9 +5965,19 @@ mod tests {
         let inst = terminal_turn_instance("sess-pane", "term-pane", "unused");
         let pane = start_terminal_pane(&inst, READY_AGENT_SCRIPT, false);
         let tmux = crate::tmux::Session::from_name(pane.name());
-        let pane_id = crate::server::api::sessions::ready_agent_pane_for_automatic_input(&inst)
-            .unwrap()
-            .expect("agent pane");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let pane_id = loop {
+            if let Some(pane_id) =
+                crate::server::api::sessions::ready_agent_pane_for_automatic_input(&inst).unwrap()
+            {
+                break pane_id;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "agent pane did not become ready"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
         let tmux_ok = |args: &[&str]| {
             let out = crate::tmux::tmux_command().args(args).output().unwrap();
             assert!(out.status.success(), "{args:?}");
@@ -6955,9 +6964,7 @@ mod tests {
     /// transition, so the queued turn's Running/Idle edges kept it fresh.
     /// Dropping that stamp left the web composer's `POST /queue` path (the one
     /// it takes for a follow-up typed behind a live turn) advancing nothing, so
-    /// an actively-queued session aged into the top of the attention sort as
-    /// the most neglected one (`groups.rs::attention_session_key` sorts
-    /// `last_accessed_at` ASC) and the TUI activity column showed a stale age.
+    /// the TUI activity column showed an actively-queued session's stale age.
     ///
     /// The sink assertion is the other half: mirroring this field with
     /// `touch_last_accessed()` instead of a monotone max would pass the recency

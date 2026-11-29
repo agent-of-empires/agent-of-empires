@@ -500,19 +500,12 @@ fn unread_dot_suppressed_on_archived_snoozed_and_ignored() {
         "an idle unread row should paint the unread dot"
     );
 
-    env.view.sort_order = SortOrder::Newest;
+    env.view.sort_order = SortOrder::Custom;
     env.view.mutate_instance(&id, |inst| inst.snooze(30));
     env.view.flat_items = env.view.build_flat_items();
     assert!(
         !render(&mut env).contains('●'),
-        "a snoozed unread row must not paint the unread dot outside Attention sort"
-    );
-
-    env.view.sort_order = SortOrder::Attention;
-    env.view.flat_items = env.view.build_flat_items();
-    assert!(
-        !render(&mut env).contains('●'),
-        "a snoozed unread row must not paint the unread dot in Attention sort"
+        "a snoozed unread row must not paint the unread dot"
     );
 
     env.view.mutate_instance(&id, |inst| {
@@ -770,9 +763,10 @@ fn native_unread_respects_visits_and_canonical_feedback() {
     );
     expect_request(respond(Ok(cursor(2))), &a, true);
     publish(&mut env, 2, true, false);
-    env.view.toggle_favorite_at_cursor().unwrap();
+    env.view.handle_key(key(KeyCode::Char('f')), None);
     assert!(
-        matches!(respond(Err("favorite rejected".into())), Some((id, SessionMutation::Favorite(_))) if id == a)
+        matches!(respond(Err("pin rejected".into())), Some((id, SessionMutation::Pin(body))) if id == a && matches!(body, crate::daemon::UpdatePinBody::Unscoped { pinned: true })),
+        "f asks the Daemon to pin the row"
     );
     env.view.apply_session_feed();
     env.view.info_dialog = None;
@@ -1134,7 +1128,7 @@ async fn test_b_opens_project_add_flow_when_no_projects() {
         test_support::build_router_for_test(state.clone()),
     )
     .await;
-    let endpoint = crate::daemon::DaemonEndpoint::local_unix(socket.clone(), None);
+    let endpoint = crate::daemon::local_unix_endpoint(socket.clone(), None);
     let connection = crate::daemon::RuntimeConnection::connect(&endpoint, Some("test"))
         .await
         .unwrap();
@@ -1146,7 +1140,7 @@ async fn test_b_opens_project_add_flow_when_no_projects() {
         connection.snapshot().contents.health,
         crate::daemon::RuntimeHealth::Healthy
     ));
-    let client = crate::daemon::DaemonClient::new_unix(socket).unwrap();
+    let client = crate::daemon::local_unix_client(socket).unwrap();
     env.view
         .session_feed
         .connect_prepared(profile.clone(), Some((connection, client)));
@@ -1274,15 +1268,15 @@ fn test_g_key_opens_group_picker() {
     use crate::session::config::GroupByMode;
 
     let mut env = create_test_env_with_sessions(3);
-    env.view.group_by = GroupByMode::Manual;
+    env.view.group_by = GroupByMode::Group;
 
     // 'g' opens the picker without changing the current mode.
     env.view.handle_key(key(KeyCode::Char('g')), None);
     assert!(env.view.group_picker_dialog.is_some());
-    assert_eq!(env.view.group_by, GroupByMode::Manual);
+    assert_eq!(env.view.group_by, GroupByMode::Group);
 
-    // Down + Enter selects the next option (Project).
-    env.view.handle_key(key(KeyCode::Down), None);
+    // Up + Enter selects the other option (Repository).
+    env.view.handle_key(key(KeyCode::Up), None);
     env.view.handle_key(key(KeyCode::Enter), None);
     assert!(env.view.group_picker_dialog.is_none());
     assert_eq!(env.view.group_by, GroupByMode::Project);
@@ -1294,19 +1288,12 @@ fn test_g_key_opens_group_picker() {
     assert!(env.view.group_picker_dialog.is_none());
     assert_eq!(env.view.group_by, GroupByMode::Project);
 
-    // 'g' again, Down + Enter advances Project -> Org.
+    // 'g' again, Down + Enter goes back to Groups.
     env.view.handle_key(key(KeyCode::Char('g')), None);
     env.view.handle_key(key(KeyCode::Down), None);
     env.view.handle_key(key(KeyCode::Enter), None);
     assert!(env.view.group_picker_dialog.is_none());
-    assert_eq!(env.view.group_by, GroupByMode::Org);
-
-    // 'g' again, Down + Enter advances Org -> Status (#4867).
-    env.view.handle_key(key(KeyCode::Char('g')), None);
-    env.view.handle_key(key(KeyCode::Down), None);
-    env.view.handle_key(key(KeyCode::Enter), None);
-    assert!(env.view.group_picker_dialog.is_none());
-    assert_eq!(env.view.group_by, GroupByMode::Status);
+    assert_eq!(env.view.group_by, GroupByMode::Group);
 }
 
 #[test]
@@ -1621,4 +1608,77 @@ fn a_blocked_suggestion_start_keeps_the_view_open_with_the_reason() {
         .as_deref()
         .unwrap()
         .contains("already being created"));
+}
+
+/// A pinned workspace sits above every unpinned one in its header, so a move across that
+/// boundary would change nothing on screen; it is refused instead of writing the order. A
+/// row sharing a pinned row's worktree is lifted with it, unless a filter hides the pin.
+#[test]
+#[serial]
+fn a_row_does_not_move_across_the_pinned_boundary() {
+    let pinned_env = |shared_worktree: bool| {
+        let mut env = create_test_env_with_sessions(3);
+        let ids: Vec<String> = (0..3).map(|i| env.view.instance_at(i).id.clone()).collect();
+        env.view.mutate_instance(&ids[1], |inst| inst.pin());
+        if shared_worktree {
+            for id in [&ids[1], &ids[2]] {
+                env.view.mutate_instance(id, |inst| {
+                    inst.worktree_info = Some(crate::session::WorktreeInfo {
+                        branch: "feat".into(),
+                        main_repo_path: "/tmp/repo".into(),
+                        managed_by_aoe: true,
+                        created_at: crate::time::Timestamp::now(),
+                        base_branch: None,
+                    });
+                });
+            }
+        }
+        (env, ids)
+    };
+    let shown_rows = |view: &HomeView| -> Vec<String> {
+        view.flat_items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Session { id, .. } => Some(id.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    for shared_worktree in [false, true] {
+        let (mut env, ids) = pinned_env(shared_worktree);
+        let lifted = if shared_worktree { 2 } else { 1 };
+        env.view.flat_items = env.view.build_flat_items();
+        let rows = shown_rows(&env.view);
+        assert!(rows[..lifted].contains(&ids[1]), "{shared_worktree}");
+        assert!(!rows[..lifted].contains(&ids[0]), "{shared_worktree}");
+        for (id, delta) in [(&rows[lifted], -1), (&rows[lifted - 1], 1)] {
+            env.view.select_session_by_id(id);
+            env.view.move_row_at_cursor(delta).unwrap();
+            assert!(!env.view.session_feed.ordering_pending(), "{delta}");
+            assert_eq!(
+                env.view.status_flash_text(),
+                Some("Pinned rows stay at the top of their header")
+            );
+        }
+    }
+
+    // A pin the needs-you filter hides lifts nothing, so its worktree's other row may move.
+    let (mut env, ids) = pinned_env(true);
+    for id in [&ids[0], &ids[2]] {
+        env.view
+            .mutate_instance(id, |inst| inst.status = crate::session::Status::Waiting);
+    }
+    env.view.toggle_needs_you_only();
+    env.view.flat_items = env.view.build_flat_items();
+    let rows = shown_rows(&env.view);
+    assert!(!rows.contains(&ids[1]));
+    let at = rows.iter().position(|id| id == &ids[2]).unwrap();
+    env.view.select_session_by_id(&ids[2]);
+    env.view
+        .move_row_at_cursor(if at == 0 { 1 } else { -1 })
+        .unwrap();
+    assert_ne!(
+        env.view.status_flash_text(),
+        Some("Pinned rows stay at the top of their header")
+    );
 }
