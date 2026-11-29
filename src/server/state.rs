@@ -421,7 +421,7 @@ impl AppState {
         tokio::task::spawn_blocking(move || {
             let _namespace = namespace;
             #[cfg(test)]
-            served_profile_pause(&profile);
+            let _pause = served_profile_pause(&profile);
             work(&profile)
         })
         .await
@@ -590,28 +590,51 @@ pub(super) async fn instance_lock_in(
 #[cfg(test)]
 pub(crate) struct ServedProfilePause {
     pub(crate) profile: String,
-    pub(crate) entered: tokio::sync::oneshot::Sender<()>,
+    pub(crate) stops: tokio::sync::mpsc::UnboundedSender<PauseStop>,
     pub(crate) resume: std::sync::mpsc::Receiver<()>,
 }
 
-/// Pauses blocking work on the named served profile while it holds the namespace.
+#[cfg(test)]
+#[derive(Debug, PartialEq)]
+pub(crate) enum PauseStop {
+    Start,
+    End,
+}
+
+#[cfg(test)]
+impl ServedProfilePause {
+    fn stop(&self, at: PauseStop) {
+        let _ = self.stops.send(at);
+        // A disconnected resume is a failing test's cleanup releasing the work.
+        let _ = self.resume.recv_timeout(std::time::Duration::from_secs(10));
+    }
+}
+
+/// Stops blocking work on the named served profile before it runs and again after it returns,
+/// both while it holds the namespace.
 #[cfg(test)]
 pub(crate) static SERVED_PROFILE_PAUSE: std::sync::Mutex<Option<ServedProfilePause>> =
     std::sync::Mutex::new(None);
 
+/// Makes the `End` stop when dropped, after the work.
 #[cfg(test)]
-pub(crate) fn served_profile_pause(profile: &str) {
+pub(crate) struct ServedProfileEnd(ServedProfilePause);
+
+#[cfg(test)]
+impl Drop for ServedProfileEnd {
+    fn drop(&mut self) {
+        self.0.stop(PauseStop::End);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn served_profile_pause(profile: &str) -> Option<ServedProfileEnd> {
     let pause = SERVED_PROFILE_PAUSE
         .lock()
         .unwrap()
-        .take_if(|pause| pause.profile == profile);
-    if let Some(pause) = pause {
-        let _ = pause.entered.send(());
-        pause
-            .resume
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .unwrap();
-    }
+        .take_if(|pause| pause.profile == profile)?;
+    pause.stop(PauseStop::Start);
+    Some(ServedProfileEnd(pause))
 }
 
 #[cfg(test)]
