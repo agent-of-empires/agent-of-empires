@@ -3981,25 +3981,34 @@ async fn by_id_field_updates_persist_and_return_a_runtime_receipt() -> anyhow::R
             .unwrap())
     };
 
-    let cases: [(&str, serde_json::Value, fn(&Instance) -> bool); 3] = [
+    type Case = (
+        &'static str,
+        serde_json::Value,
+        fn(&Instance) -> bool,
+        fn(&crate::daemon::SessionResponse) -> bool,
+    );
+    let cases: [Case; 3] = [
         (
             "favorite",
             serde_json::to_value(crate::daemon::UpdateFavoriteBody::Unscoped { favorited: true })?,
             Instance::is_favorited,
+            |row| row.favorited,
         ),
         (
             "unread",
             serde_json::json!({ "unread": true }),
             Instance::is_unread,
+            |row| row.unread,
         ),
         (
             "snooze",
             serde_json::json!({ "minutes": 30 }),
             Instance::is_snoozed,
+            |row| row.snoozed_until.is_some(),
         ),
     ];
     let mut last_revision = 0;
-    for (route, body, field_set) in cases {
+    for (route, body, field_set, published_set) in cases {
         assert!(!field_set(&persisted()?), "{route}: starts unset");
         let response = app
             .clone()
@@ -4027,6 +4036,22 @@ async fn by_id_field_updates_persist_and_return_a_runtime_receipt() -> anyhow::R
         assert!(revision > last_revision, "{route}: receipt advances");
         last_revision = revision;
         assert!(field_set(&persisted()?), "{route}: persisted");
+        let snapshot = state.runtime.snapshot(&state).await?;
+        assert!(
+            snapshot.value.cursor.revision >= revision,
+            "{route}: snapshot covers the receipt"
+        );
+        let published = snapshot
+            .value
+            .contents
+            .sessions
+            .iter()
+            .find(|row| row.id == id)
+            .unwrap();
+        assert!(
+            published_set(published),
+            "{route}: receipt snapshot carries the update"
+        );
     }
     Ok(())
 }
