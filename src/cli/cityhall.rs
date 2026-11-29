@@ -122,6 +122,7 @@ mod tests {
             cloned: own(cloned),
             registered: own(registered),
             preserved: own(preserved),
+            mcp_servers: Vec::new(),
             failures: own(failures),
         }
     }

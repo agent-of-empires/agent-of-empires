@@ -5,7 +5,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use super::config::settings_schema::{
@@ -13,6 +13,8 @@ use super::config::settings_schema::{
 };
 use super::config::{update_config, Config};
 use super::get_app_dir;
+use super::mcp::mcp_overrides::reconcile_cityhall_servers;
+use super::mcp::project_mcp::{ProjectMcpServer, ProjectMcpTransport};
 use super::projects::{self, Project, ProjectScope};
 
 /// Format version. [`apply`] refuses anything else rather than guessing at a
@@ -50,6 +52,11 @@ pub struct CityHallBundle {
     /// written by [`export`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git: Option<GitIdentity>,
+
+    /// Global MCP servers (HTTP), written to `mcp.json`. Never written by [`export`]. No schema
+    /// bump: an older aoe ignores the section.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_servers: Vec<BundleMcpServer>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -68,6 +75,25 @@ pub struct BundleProject {
     pub remote: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_base_branch: Option<String>,
+}
+
+/// An HTTP MCP server. Headers may hold tokens, so `Debug` omits their values.
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct BundleMcpServer {
+    pub name: String,
+    pub url: String,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for BundleMcpServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BundleMcpServer")
+            .field("name", &self.name)
+            .field("url", &self.url)
+            .field("headers", &self.headers.keys().collect::<Vec<_>>())
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -111,7 +137,9 @@ pub struct ApplyReport {
     pub registered: Vec<String>,
     /// Projects already checked out and already registered, so this run had nothing to do.
     pub preserved: Vec<String>,
-    /// Per-project failures, pre-formatted for display.
+    /// Names of the MCP servers now managed in `mcp.json`.
+    pub mcp_servers: Vec<String>,
+    /// Per-section failures, pre-formatted for display.
     pub failures: Vec<String>,
 }
 
@@ -171,11 +199,12 @@ pub fn export() -> Result<CityHallBundle> {
         settings,
         projects: projects_out,
         git: None,
+        mcp_servers: Vec::new(),
     })
 }
 
-/// Apply a bundle to this install: merge its settings, install its git identity, then clone and
-/// register its projects.
+/// Apply a bundle to this install: merge its settings, install its git identity, clone and
+/// register its projects, then reconcile its MCP servers.
 pub fn apply(bundle: &CityHallBundle) -> Result<ApplyReport> {
     if bundle.schema_version != SCHEMA_VERSION {
         bail!(
@@ -194,8 +223,28 @@ pub fn apply(bundle: &CityHallBundle) -> Result<ApplyReport> {
     }
 
     apply_projects(&bundle.projects, &app_dir, &mut report);
+    apply_mcp_servers(&bundle.mcp_servers, &mut report);
 
     Ok(report)
+}
+
+/// Write the bundle's MCP servers into the global `mcp.json`, all or nothing. Errors name the
+/// server but never carry header values.
+fn apply_mcp_servers(wanted: &[BundleMcpServer], report: &mut ApplyReport) {
+    let servers: Vec<ProjectMcpServer> = wanted
+        .iter()
+        .map(|s| ProjectMcpServer {
+            name: s.name.clone(),
+            transport: ProjectMcpTransport::Http {
+                url: s.url.clone(),
+                headers: s.headers.clone(),
+            },
+        })
+        .collect();
+    match reconcile_cityhall_servers(&servers) {
+        Ok(()) => report.mcp_servers = wanted.iter().map(|s| s.name.clone()).collect(),
+        Err(e) => report.failures.push(format!("mcp_servers: {e:#}")),
+    }
 }
 
 /// Merge the sparse settings patch into the global `config.toml`, going through
@@ -332,7 +381,7 @@ fn credential_line(host: &str, username: &str, token: &str) -> String {
 }
 
 /// Write a secret so it is owner-only from the moment it exists.
-fn write_owner_only(path: &Path, contents: &str) -> std::io::Result<()> {
+pub(crate) fn write_owner_only(path: &Path, contents: &str) -> std::io::Result<()> {
     use std::io::Write;
 
     let mut opts = std::fs::OpenOptions::new();
@@ -642,6 +691,169 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "fresh");
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600, "mode was {:o}", mode & 0o777);
+    }
+
+    fn mcp(name: &str, url: &str, headers: &[(&str, &str)]) -> BundleMcpServer {
+        BundleMcpServer {
+            name: name.into(),
+            url: url.into(),
+            headers: headers
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        }
+    }
+
+    fn mcp_bundle(servers: Vec<BundleMcpServer>) -> CityHallBundle {
+        CityHallBundle {
+            schema_version: SCHEMA_VERSION,
+            mcp_servers: servers,
+            ..Default::default()
+        }
+    }
+
+    fn mcp_json() -> PathBuf {
+        get_app_dir().unwrap().join("mcp.json")
+    }
+
+    #[test]
+    fn mcp_servers_parse_and_an_older_bundle_without_them_still_does() {
+        let bundle = CityHallBundle::from_toml(
+            r#"
+schema_version = 1
+
+[[mcp_servers]]
+name = "docs"
+url = "https://mcp.example/mcp"
+headers = { Authorization = "Bearer secret-token" }
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            bundle.mcp_servers,
+            vec![mcp(
+                "docs",
+                "https://mcp.example/mcp",
+                &[("Authorization", "Bearer secret-token")]
+            )]
+        );
+        assert!(!format!("{bundle:?}").contains("secret-token"));
+
+        let bare = CityHallBundle::from_toml("schema_version = 1\n").unwrap();
+        assert!(bare.mcp_servers.is_empty());
+        assert!(!bare.to_toml().unwrap().contains("mcp_servers"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn apply_reconciles_managed_mcp_servers() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let path = mcp_json();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{ "extra": 7, "mcpServers": { "mine": { "command": "m" } } }"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        let docs = mcp("docs", "https://e/mcp", &[("Authorization", "Bearer t")]);
+        let report = apply(&mcp_bundle(vec![
+            docs.clone(),
+            mcp("old", "https://e/old", &[]),
+        ]))
+        .unwrap();
+        assert_eq!(report.mcp_servers, vec!["docs", "old"]);
+        assert!(report.failures.is_empty(), "{:?}", report.failures);
+
+        let after_first = std::fs::read_to_string(&path).unwrap();
+        let root: Value = serde_json::from_str(&after_first).unwrap();
+        assert_eq!(root["extra"], json!(7));
+        assert_eq!(root["mcpServers"]["mine"], json!({"command": "m"}));
+        assert_eq!(
+            root["mcpServers"]["docs"],
+            json!({
+                "type": "http",
+                "url": "https://e/mcp",
+                "headers": {"Authorization": "Bearer t"},
+                "_aoe": {"managed_by": "cityhall"}
+            })
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "mode was {:o}", mode & 0o777);
+        }
+
+        // Idempotent, and the entry the bundle dropped goes away while user entries stay.
+        apply(&mcp_bundle(vec![
+            docs.clone(),
+            mcp("old", "https://e/old", &[]),
+        ]))
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), after_first);
+        apply(&mcp_bundle(vec![docs])).unwrap();
+        let root: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(root["mcpServers"].get("old").is_none());
+        assert!(root["mcpServers"].get("docs").is_some());
+        assert!(root["mcpServers"].get("mine").is_some());
+
+        // An empty section removes everything the bundle owned.
+        apply(&mcp_bundle(vec![])).unwrap();
+        let root: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(root["mcpServers"], json!({"mine": {"command": "m"}}));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_bad_mcp_section_leaves_the_file_alone_and_other_sections_apply() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let path = mcp_json();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let original = r#"{"mcpServers":{"mine":{"command":"m"}}}"#;
+        std::fs::write(&path, original).unwrap();
+
+        let ok = mcp("ok", "https://e/mcp", &[]);
+        let cases = [
+            (
+                "collision",
+                vec![ok.clone(), mcp("mine", "https://e/x", &[])],
+            ),
+            ("bad url", vec![ok.clone(), mcp("bad", "ftp://e", &[])]),
+            ("bad name", vec![ok.clone(), mcp("a b", "https://e/x", &[])]),
+            (
+                "bad header",
+                vec![ok.clone(), mcp("h", "https://e/x", &[("K", "v\nw")])],
+            ),
+            ("duplicate", vec![ok.clone(), ok.clone()]),
+        ];
+        for (label, servers) in cases {
+            let mut bundle = mcp_bundle(servers);
+            bundle.settings = json!({"acp": {"max_concurrent_workers": 7}});
+            let report = apply(&bundle).unwrap();
+            assert_eq!(report.settings_applied, 1, "{label}");
+            assert!(report.mcp_servers.is_empty(), "{label}");
+            assert_eq!(report.failures.len(), 1, "{label}: {:?}", report.failures);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original, "{label}");
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn an_apply_error_never_echoes_a_header_value() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let report = apply(&mcp_bundle(vec![mcp(
+            "h",
+            "https://e/x",
+            &[("K", "tok\u{7}en-secret")],
+        )]))
+        .unwrap();
+        assert!(!report.failures.concat().contains("en-secret"));
     }
 
     #[test]

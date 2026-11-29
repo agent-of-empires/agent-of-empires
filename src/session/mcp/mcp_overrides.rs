@@ -368,6 +368,92 @@ pub fn update_global_server_with(
     })
 }
 
+/// Entry key marking a server a CityHall bundle owns, so the next apply can replace or remove it.
+const MANAGED_KEY: &str = "_aoe";
+const CITYHALL_OWNER: &str = "cityhall";
+
+fn is_cityhall_managed(entry: &Value) -> bool {
+    entry
+        .get(MANAGED_KEY)
+        .and_then(|m| m.get("managed_by"))
+        .and_then(Value::as_str)
+        == Some(CITYHALL_OWNER)
+}
+
+fn into_anyhow(error: McpWriteError) -> anyhow::Error {
+    match error {
+        McpWriteError::Invalid(m)
+        | McpWriteError::Exists(m)
+        | McpWriteError::NotFound(m)
+        | McpWriteError::ReadOnly(m) => anyhow::anyhow!(m),
+        McpWriteError::Io(e) => e,
+    }
+}
+
+/// Makes the CityHall-managed entries of the global `mcp.json` exactly `wanted` (HTTP servers
+/// only). Stale managed entries are removed; unmarked entries and unknown keys are untouched.
+/// All-or-nothing: an invalid item, a duplicate name or a clash with an unmarked server leaves
+/// the file unchanged. Errors never include header values.
+pub fn reconcile_cityhall_servers(wanted: &[ProjectMcpServer]) -> Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    let mut entries = Vec::with_capacity(wanted.len());
+    for server in wanted {
+        let ProjectMcpTransport::Http { url, headers } = &server.transport else {
+            anyhow::bail!("MCP server \"{}\" is not an http server", server.name);
+        };
+        let check = || -> std::result::Result<(), McpWriteError> {
+            validate_name(&server.name)?;
+            check_url(url)?;
+            for (name, value) in headers {
+                check_text("header name", name)?;
+                check_text("header value", value)?;
+            }
+            Ok(())
+        };
+        check()
+            .map_err(into_anyhow)
+            .with_context(|| format!("MCP server \"{}\"", server.name))?;
+        if !seen.insert(server.name.as_str()) {
+            anyhow::bail!("duplicate MCP server name \"{}\"", server.name);
+        }
+        let Value::Object(mut entry) = server_to_entry(server) else {
+            unreachable!("server_to_entry returns an object")
+        };
+        entry.insert(
+            MANAGED_KEY.into(),
+            serde_json::json!({ "managed_by": CITYHALL_OWNER }),
+        );
+        entries.push((server.name.clone(), Value::Object(entry)));
+    }
+
+    let path = global_mcp_path()?;
+    if !path.exists() {
+        if entries.is_empty() {
+            return Ok(());
+        }
+    } else {
+        // An unchanged file is never rewritten, so a looser mode would survive; the file holds
+        // tokens.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("restricting {}", path.display()))?;
+        }
+    }
+
+    with_global_servers(|servers| -> Result<()> {
+        for (name, _) in &entries {
+            if servers.get(name).is_some_and(|e| !is_cityhall_managed(e)) {
+                anyhow::bail!("MCP server \"{name}\" already exists and is not bundle-managed");
+            }
+        }
+        servers.retain(|_, entry| !is_cityhall_managed(entry));
+        servers.extend(entries);
+        Ok(())
+    })
+}
+
 /// Removes a global server, leaving everything else in the file as is.
 pub fn delete_global_server(name: &str) -> std::result::Result<(), McpWriteError> {
     with_global_servers(|servers| servers.remove(name).map(drop).ok_or_else(|| missing(name)))

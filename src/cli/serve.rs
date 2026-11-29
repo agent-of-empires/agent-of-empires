@@ -1911,6 +1911,7 @@ async fn apply_cityhall_bundle() -> Result<()> {
         cloned = ?report.cloned,
         registered = ?report.registered,
         preserved = ?report.preserved,
+        mcp_servers = ?report.mcp_servers,
         "applied the CityHall config bundle"
     );
     for failure in &report.failures {
@@ -1919,7 +1920,8 @@ async fn apply_cityhall_bundle() -> Result<()> {
 
     // Cache last: a document that failed to apply must not be remembered as the
     // configuration this workspace is running.
-    if let Err(e) = std::fs::write(&cache, &raw) {
+    // Owner-only: it holds the git token and MCP headers.
+    if let Err(e) = cityhall_bundle::write_owner_only(&cache, &raw) {
         tracing::warn!(target: "serve.cityhall", error = %e, "could not cache the bundle");
     }
     Ok(())
