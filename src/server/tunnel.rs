@@ -1180,7 +1180,7 @@ fn tailnet_route_is_ours(status: Option<&std::process::Output>, port: u16) -> bo
 const TAILNET_REMOVE_BUDGET: std::time::Duration = std::time::Duration::from_millis(3500);
 
 /// Turns off the :443 route when it is still this daemon's. Ok(false) means it was left alone;
-/// Err includes a status that can't be read, since the route's owner is then unknown, and a
+/// Err includes a status that can't be read or parsed, since the route's owner is then unknown, and a
 /// `budget` spent before the route is off.
 /// Blocking and bounded, so `Drop` can use it.
 fn remove_tailnet_route(
@@ -1207,6 +1207,9 @@ fn remove_tailnet_route(
         Ok(None) => return Err("serve status timed out".into()),
         Err(e) => return Err(e.to_string()),
     };
+    if serde_json::from_slice::<serde_json::Value>(&status.stdout).is_err() {
+        return Err("serve status was not valid JSON".into());
+    }
     if !tailnet_route_is_ours(Some(&status), port) {
         return Ok(false);
     }
@@ -3644,6 +3647,26 @@ esac
         std::fs::remove_file(dir.path().join("serve-state")).unwrap();
         handle.shutdown().await;
         assert!(!argv_log(dir.path()).iter().any(|c| c == SERVE_OFF));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unparsable_status_is_a_removal_failure_and_never_runs_off() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("tailscale");
+        let script = format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\necho 'not json'\n",
+            dir.path().join("argv.log").display()
+        );
+        std::fs::write(&fake, script).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let result =
+            remove_tailnet_route(fake.as_os_str(), 8081, std::time::Duration::from_secs(5));
+        let err = result.expect_err("an unparsable status must be an error");
+        assert!(err.contains("valid JSON"), "{err}");
+        assert_eq!(argv_log(dir.path()), ["serve status --json"]);
     }
 
     #[cfg(unix)]
