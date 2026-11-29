@@ -242,6 +242,10 @@ impl DockerContainer {
         self.runtime.carries_shared_credential_label(&self.name)
     }
 
+    pub fn workspace_root_identity(&self) -> Result<Option<crate::session::DirectoryIdentity>> {
+        self.runtime.workspace_root_identity(&self.name)
+    }
+
     pub fn agent_tool_matches(&self, identity: &str) -> Result<Option<bool>> {
         self.runtime.agent_tool_matches(&self.name, identity)
     }

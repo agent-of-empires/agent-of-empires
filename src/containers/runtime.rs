@@ -713,6 +713,28 @@ impl ContainerRuntime {
         )
     }
 
+    /// `None` when the container carries no readable label: built before it existed
+    /// or on a runtime without labels.
+    pub fn workspace_root_identity(
+        &self,
+        name: &str,
+    ) -> Result<Option<crate::session::DirectoryIdentity>> {
+        if !self.base.supports_labels {
+            return Ok(None);
+        }
+        let value = self.inspect_container_label(
+            name,
+            crate::containers::container_interface::WORKSPACE_ROOT_LABEL,
+        )?;
+        Ok(value.as_deref().and_then(|value| {
+            let (dev, ino) = value.split_once(':')?;
+            Some(crate::session::DirectoryIdentity {
+                dev: dev.parse().ok()?,
+                ino: ino.parse().ok()?,
+            })
+        }))
+    }
+
     pub fn agent_tool_matches(&self, name: &str, identity: &str) -> Result<Option<bool>> {
         self.label_matches(
             name,
