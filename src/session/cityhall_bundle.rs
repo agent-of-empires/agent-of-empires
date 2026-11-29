@@ -161,11 +161,11 @@ impl CityHallBundle {
     }
 }
 
-/// A parse error without toml's source snippet, and without its message when it has a
-/// location: type errors there echo the offending value, which may be a header secret.
+/// A parse error without toml's source snippet or message: type errors echo the offending
+/// value, which may be a header secret.
 fn parse_error(raw: &str, error: &toml::de::Error) -> anyhow::Error {
     let Some(span) = error.span() else {
-        return anyhow::anyhow!("parsing the CityHall bundle: {}", error.message());
+        return anyhow::anyhow!("parsing the CityHall bundle: invalid document");
     };
     let before = &raw[..span.start.min(raw.len())];
     let line = before.matches('\n').count() + 1;
@@ -404,6 +404,7 @@ pub(crate) fn write_owner_only(path: &Path, contents: &str) -> std::io::Result<(
     // Created 0600 on unix, and dropped (removed) if anything below fails.
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
     file.write_all(contents.as_bytes())?;
+    file.as_file().sync_all()?;
     file.persist(path).map_err(|e| e.error)?;
     Ok(())
 }
