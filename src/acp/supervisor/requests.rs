@@ -259,17 +259,20 @@ impl<S: BroadcastSink> Supervisor<S> {
             .current_lease(session_id)
             .and_then(|lease| lease.carried_prompts())
             .is_some_and(|carried| carried.close_and_clear_with(&claim));
+        let from_orphan = lock_recover(&self.orphan_carried)
+            .remove(session_id)
+            .is_some_and(|carried| carried.close_and_clear_with(&claim));
         #[cfg(test)]
         if let Some(hook) = self.carried_cleared_hook.lock().unwrap().take() {
             hook();
         }
-        from_restart || from_lease
+        from_restart || from_lease || from_orphan
     }
 
     /// Ends the turns of carried prompts that never reached a worker, under the
     /// list's lock so a stop or the replacement cannot interleave. A failed
     /// write leaves the Stopped owed: to the lease's stop debt, or, with no
-    /// lease, to the next call.
+    /// lease, to the periodic teardown pass.
     pub(crate) fn abandon_carried_prompts(&self, session_id: &str, carried: &CarriedPrompts) {
         let lease = lock_recover(&self.lifecycle).current_lease(session_id);
         carried.end_turns(|| {
@@ -284,8 +287,14 @@ impl<S: BroadcastSink> Supervisor<S> {
             .1;
             if !persisted {
                 warn!(target: "acp.supervisor", session = %session_id, "abandoned carried prompts: Stopped write failed");
-                if let Some(lease) = &lease {
-                    lease.owe_stop_completion_with(Some("user_stopped"), StopTerminal::Publish);
+                match &lease {
+                    Some(lease) => {
+                        lease.owe_stop_completion_with(Some("user_stopped"), StopTerminal::Publish)
+                    }
+                    None => {
+                        lock_recover(&self.orphan_carried)
+                            .insert(session_id.to_string(), carried.clone());
+                    }
                 }
             }
             persisted || lease.is_some()
