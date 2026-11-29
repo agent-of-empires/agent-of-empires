@@ -655,17 +655,7 @@ impl EmbeddedView {
     /// expire the toast and surface the next queued plugin
     /// notification. Returns `true` when something visible changed.
     pub fn tick(&mut self) -> bool {
-        let mut changed = false;
-        if let Some(deadline) = self.toast_deadline {
-            if Instant::now() >= deadline {
-                self.state.toast = None;
-                self.toast_deadline = None;
-                changed = true;
-            }
-        }
-        let had_toast = self.state.toast.is_some();
-        drain_plugin_toast(&mut self.state, &mut self.toast_deadline);
-        changed || (self.state.toast.is_some() != had_toast)
+        super::expire_toast(&mut self.state, &mut self.toast_deadline)
     }
 
     /// Render into `area` (the home view's preview body), stashing the computed

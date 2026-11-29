@@ -357,8 +357,10 @@ pub async fn run_for_endpoint(
 
     let mut prev_wake: Option<Instant> = None;
     loop {
+        // Expire before waking: input or WS frames can starve the sleep arm.
+        let expired = expire_toast(&mut state, &mut toast_deadline);
         let wake = next_wake(&state, toast_deadline);
-        if repaint_due(prev_wake, Instant::now()) {
+        if expired || repaint_due(prev_wake, Instant::now()) {
             redraw(terminal, theme, &mut state)?;
         }
         prev_wake = wake;
@@ -425,12 +427,7 @@ pub async fn run_for_endpoint(
                 }
             } => {
                 prev_wake = None;
-                if toast_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                    state.toast = None;
-                    toast_deadline = None;
-                }
-                // A freed slot lets the next buffered plugin notification show.
-                drain_plugin_toast(&mut state, &mut toast_deadline);
+                expire_toast(&mut state, &mut toast_deadline);
                 redraw(terminal, theme, &mut state)?;
             }
         }
@@ -1115,6 +1112,23 @@ pub(super) fn handle_hover(state: &mut StructuredViewState, col: u16, row: u16) 
 fn next_wake(state: &StructuredViewState, toast_deadline: Option<Instant>) -> Option<Instant> {
     let notice = state.next_notice_deadline().map(Instant::from_std);
     [toast_deadline, notice].into_iter().flatten().min()
+}
+
+/// Clear an elapsed toast, then let the next buffered plugin notification take
+/// the freed slot. Shared with the embedded variant. True when the toast
+/// changed.
+pub(crate) fn expire_toast(
+    state: &mut StructuredViewState,
+    toast_deadline: &mut Option<Instant>,
+) -> bool {
+    let had_toast = state.toast.is_some();
+    let expired = toast_deadline.is_some_and(|deadline| Instant::now() >= deadline);
+    if expired {
+        state.toast = None;
+        *toast_deadline = None;
+    }
+    drain_plugin_toast(state, toast_deadline);
+    expired || had_toast != state.toast.is_some()
 }
 
 /// True when the previous wake deadline elapsed without a redraw.
@@ -2126,6 +2140,19 @@ mod tests {
 
     fn composer_text(state: &StructuredViewState) -> String {
         state.composer.lines().join("\n")
+    }
+
+    #[test]
+    fn expire_toast_clears_an_elapsed_toast_without_the_sleep_arm() {
+        let mut state = test_state();
+        let mut deadline = None;
+        set_toast(&mut state, &mut deadline, "old".into(), ToastKind::Error);
+        assert!(!expire_toast(&mut state, &mut deadline), "not yet elapsed");
+        assert!(state.toast.is_some());
+        deadline = Some(Instant::now() - Duration::from_millis(1));
+        assert!(expire_toast(&mut state, &mut deadline));
+        assert!(state.toast.is_none());
+        assert_eq!(deadline, None);
     }
 
     #[test]
