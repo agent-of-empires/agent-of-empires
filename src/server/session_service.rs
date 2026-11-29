@@ -1449,16 +1449,32 @@ impl SessionService {
             }
             None => true,
         };
+        let forwarded = if matches!(
+            published.disposition,
+            crate::acp::supervisor::PromptDisposition::Forward
+        ) && receiver_ready
+            && takes_default_instructions(text, synthesized, origin)
+        {
+            self.with_default_instructions(id, text, published.seq)
+                .await
+        } else {
+            text.to_string()
+        };
+        let forwarded = forwarded.as_str();
         let outcome = if !receiver_ready {
             Err(crate::acp::supervisor::SupervisorError::spawn_cancelled(id))
         } else {
             match published.disposition {
                 crate::acp::supervisor::PromptDisposition::Forward => match &receiver {
                     Some((client, _, _)) => client
-                        .send_prompt(text, attachments)
+                        .send_prompt(forwarded, attachments)
                         .await
                         .map_err(Into::into),
-                    None => self.acp_supervisor.send_prompt(id, text, attachments).await,
+                    None => {
+                        self.acp_supervisor
+                            .send_prompt(id, forwarded, attachments)
+                            .await
+                    }
                 },
                 crate::acp::supervisor::PromptDisposition::ResetContext => match &receiver {
                     Some((client, agent, _)) => {
@@ -1494,6 +1510,41 @@ impl SessionService {
                 Err(SendTurnError::WorkerLostAfterPublish)
             }
             Err(e) => Err(SendTurnError::Send(e)),
+        }
+    }
+
+    /// `text` with the configured default instructions prepended when it is the
+    /// session's first user prompt (`seq`); `text` unchanged otherwise.
+    async fn with_default_instructions(&self, id: &str, text: &str, seq: Option<u64>) -> String {
+        let Some(seq) = seq else {
+            return text.to_string();
+        };
+        let (profile, project_path) = {
+            let instances = self.instances.read().await;
+            let Some(inst) = instances.iter().find(|i| i.id == id) else {
+                return text.to_string();
+            };
+            (
+                inst.source_profile.clone(),
+                std::path::PathBuf::from(&inst.project_path),
+            )
+        };
+        let store = Arc::clone(&self.acp_event_store);
+        let sid = id.to_string();
+        let joined = tokio::task::spawn_blocking(move || {
+            let instructions =
+                crate::session::resolve_config_with_repo_or_warn(&profile, &project_path)
+                    .session
+                    .default_instructions;
+            let is_first = store.first_user_prompt_seq(&sid) == Some(seq);
+            (instructions, is_first)
+        })
+        .await;
+        match joined {
+            Ok((instructions, is_first)) => {
+                prepend_instructions(instructions.as_deref(), is_first, text)
+            }
+            Err(_) => text.to_string(),
         }
     }
 
@@ -3781,10 +3832,63 @@ pub(crate) fn apply_prompt_persist_to_disk(disk: &mut crate::session::Instance, 
     }
 }
 
+/// Slash commands and daemon-generated turns never carry the default instructions.
+fn takes_default_instructions(
+    text: &str,
+    synthesized: bool,
+    origin: crate::daemon::PromptOrigin,
+) -> bool {
+    !synthesized && origin != crate::daemon::PromptOrigin::Aoe && !text.starts_with('/')
+}
+
+/// `instructions` and a blank line before `text`, when the instructions are
+/// non-blank and `text` is the session's first prompt.
+fn prepend_instructions(instructions: Option<&str>, is_first: bool, text: &str) -> String {
+    match instructions.map(str::trim) {
+        Some(i) if is_first && !i.is_empty() => format!("{i}\n\n{text}"),
+        _ => text.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::acp::supervisor::test_support::save_agent_record;
+
+    #[test]
+    fn default_instructions_prepend_cases() {
+        use crate::daemon::PromptOrigin::{Aoe, Dashboard};
+        // (text, synthesized, origin, takes)
+        let skip_cases = [
+            ("hi", false, Dashboard, true),
+            ("/clear", false, Dashboard, false),
+            ("hi", true, Dashboard, false),
+            ("hi", false, Aoe, false),
+        ];
+        for (text, synthesized, origin, takes) in skip_cases {
+            assert_eq!(
+                takes_default_instructions(text, synthesized, origin),
+                takes,
+                "{text} synthesized={synthesized} {origin:?}"
+            );
+        }
+
+        // (instructions, is_first, text, expected)
+        let cases = [
+            (Some("Be terse."), true, "hi", "Be terse.\n\nhi"),
+            (Some("  Be terse.\n"), true, "hi", "Be terse.\n\nhi"),
+            (Some("Be terse."), false, "hi", "hi"),
+            (Some("  \n"), true, "hi", "hi"),
+            (None, true, "hi", "hi"),
+        ];
+        for (instructions, is_first, text, expected) in cases {
+            assert_eq!(
+                prepend_instructions(instructions, is_first, text),
+                expected,
+                "{instructions:?} first={is_first}"
+            );
+        }
+    }
 
     fn plugin_instance(plugin_id: &str, key: &str, payload_hash: &str) -> Instance {
         let mut inst = Instance::new("scheduled", "/tmp/aoe-2897-project");
