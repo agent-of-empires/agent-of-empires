@@ -107,6 +107,25 @@ describe("SwitchToolDialog", () => {
     expect(new URL(String(url), "http://x").searchParams.get("profile")).toBe("work-profile");
   });
 
+  it("takes focus on open and keeps it when the agent list loads", async () => {
+    stubApi(jsonResponse({}, 200));
+    render(
+      <SwitchToolDialog
+        sessionId="s1"
+        sessionTitle="work"
+        currentTool="claude"
+        isSandboxed={false}
+        profile="p"
+        onClose={vi.fn()}
+      />,
+    );
+    const dialog = screen.getByRole("dialog");
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    const focused = document.activeElement;
+    await screen.findByTestId("switch-tool-option-codex");
+    expect(document.activeElement).toBe(focused);
+  });
+
   it("warns about container loss only for a sandboxed session", async () => {
     stubApi(jsonResponse({}, 200));
     const props = {

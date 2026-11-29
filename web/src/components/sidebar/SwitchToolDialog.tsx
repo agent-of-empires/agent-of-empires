@@ -3,7 +3,7 @@ import { fetchAgents, restartSession } from "../../lib/api";
 import type { AgentInfo } from "../../lib/types";
 import { reportInfo } from "../../lib/toastBus";
 import { CancelButton, ConfirmButton, Dialog } from "../Dialog";
-import { useConfirmKeys } from "../dialogHooks";
+import { useConfirmKeys, useDialogFocus } from "../dialogHooks";
 
 /** Restarts a terminal session on another installed tool; it stays open on a refusal. */
 export function SwitchToolDialog({
@@ -61,6 +61,9 @@ export function SwitchToolDialog({
   const dismiss = () => {
     if (!busy) onClose();
   };
+  // Confirm starts disabled, so focus lands on Cancel.
+  const cancelRef = useRef<HTMLButtonElement | null>(null);
+  useDialogFocus(cancelRef);
   useConfirmKeys(dismiss, () => void confirm(), busy);
 
   return (
@@ -70,7 +73,7 @@ export function SwitchToolDialog({
       onDismiss={dismiss}
       footer={
         <>
-          <CancelButton onClick={onClose} disabled={busy} />
+          <CancelButton buttonRef={cancelRef} onClick={onClose} disabled={busy} />
           <ConfirmButton onClick={() => void confirm()} busy={busy} disabled={!picked} testId="switch-tool-confirm">
             {busy ? "Switching…" : "Switch agent"}
           </ConfirmButton>
