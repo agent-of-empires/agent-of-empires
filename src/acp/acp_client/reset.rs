@@ -657,9 +657,18 @@ done
             )
             .await
             .unwrap();
+        let mut resolved = false;
+        while stops < 1 {
+            match next(&mut client).await {
+                Event::ElicitationResolved { nonce, .. } if nonce == elicitation.nonce => {
+                    resolved = true
+                }
+                Event::Stopped { .. } => stops += 1,
+                _ => {}
+            }
+        }
         // A second prompt is a wire barrier: the connection survived the notification.
         client.send_prompt("barrier", &[]).await.unwrap();
-        let mut resolved = false;
         while stops < 2 || !resolved {
             match next(&mut client).await {
                 Event::ElicitationResolved { nonce, .. } if nonce == elicitation.nonce => {
