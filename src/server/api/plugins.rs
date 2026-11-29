@@ -1612,7 +1612,7 @@ mod tests {
             )]);
             let response = preview_plugin_install(
                 State(state.clone()),
-                peer.clone(),
+                peer,
                 Json(InstallPreviewBody {
                     source: source.path().display().to_string(),
                     dev: false,
