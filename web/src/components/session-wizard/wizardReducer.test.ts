@@ -365,6 +365,48 @@ describe("tool ownership across profile loads", () => {
       "codex",
     );
   });
+
+  // The agent list can land before or after the profile+settings response. Whichever way, a
+  // default the list does not offer must not become the agent a project exit or Scratch runs.
+  it("keeps the fallback when the loaded list does not offer a late profile default", () => {
+    const claude = { name: "claude" } as WizardState["agents"][number];
+    const state = run(
+      makeState({ path: "/repo" }),
+      { type: "SET_AGENTS", agents: [claude], agentsFor: "", agentsProject: "" },
+      defaults({ tool: "claude" }),
+    );
+    const late = reducer(state, defaults({ tool: "gemini" }));
+    expect(late.data).toMatchObject({ tool: "claude", baseTool: "claude", profileToolDefault: "claude" });
+  });
+
+  it("drops a profile default the list that arrives afterwards does not offer", () => {
+    const claude = { name: "claude" } as WizardState["agents"][number];
+    const seeded = reducer(makeState({ path: "/repo" }), defaults({ tool: "gemini" }));
+    expect(seeded.data).toMatchObject({ tool: "gemini", baseTool: "gemini", profileToolDefault: "gemini" });
+    const loaded = reducer(seeded, {
+      type: "SET_AGENTS",
+      agents: [claude],
+      agentsFor: "",
+      agentsProject: "",
+      resetTool: "claude",
+    });
+    expect(loaded.data).toMatchObject({ tool: "claude", baseTool: "claude", profileToolDefault: "" });
+    // A project with no agent of its own falls back to the profile default, not to `gemini`.
+    expect(reducer(loaded, { type: "SEED_PROJECT_OVERRIDES", overrides: undefined }).data.tool).toBe("claude");
+  });
+
+  it("leaves a project for Scratch with a fallback a late settings response cannot poison", () => {
+    const claude = { name: "claude" } as WizardState["agents"][number];
+    const state = run(
+      makeState({ path: "/repo" }),
+      { type: "SET_AGENTS", agents: [claude], agentsFor: "", agentsProject: "" },
+      defaults({ tool: "claude" }),
+      { type: "SEED_PROJECT_OVERRIDES", overrides: { default_tool: "codex" } },
+    );
+    expect(state.data).toMatchObject({ tool: "codex", baseTool: "claude" });
+    const late = reducer(state, defaults({ tool: "gemini" }));
+    expect(reducer(late, set("scratch", true)).data).toMatchObject({ scratch: true, tool: "claude" });
+  });
 });
 
 describe("native import defaults", () => {

@@ -360,15 +360,20 @@ function reduce(state: WizardState, action: Action): WizardState {
     case "SET_AGENTS": {
       // A remembered agent the list drops must not survive as the fallback a departed project
       // restores, whether or not a project's agent is the one showing.
-      const baseTool =
-        state.data.baseTool && !action.agents.some((a) => a.name === state.data.baseTool)
-          ? (action.resetTool ?? "claude")
-          : state.data.baseTool;
+      const offered = (tool: string) => !tool || action.agents.some((a) => a.name === tool);
+      const baseTool = offered(state.data.baseTool) ? state.data.baseTool : (action.resetTool ?? "claude");
+      // Same for a profile default already applied by a settings response that beat the list: a
+      // project seed or Scratch would otherwise restore an agent this profile cannot run.
+      const profileToolDefault =
+        action.agentsFor === state.data.profile && !offered(state.data.profileToolDefault)
+          ? ""
+          : state.data.profileToolDefault;
+      const reconciled = baseTool !== state.data.baseTool || profileToolDefault !== state.data.profileToolDefault;
       const data = action.resetTool
-        ? { ...state.data, tool: action.resetTool, baseTool, agentModel: "", agentEffort: "" }
-        : baseTool === state.data.baseTool
-          ? state.data
-          : { ...state.data, baseTool };
+        ? { ...state.data, tool: action.resetTool, baseTool, profileToolDefault, agentModel: "", agentEffort: "" }
+        : reconciled
+          ? { ...state.data, baseTool, profileToolDefault }
+          : state.data;
       return {
         ...state,
         data,
@@ -416,7 +421,14 @@ function reduce(state: WizardState, action: Action): WizardState {
       // A prefilled or typed agent survives the initial load; a confirmed profile reset discards
       // it, so its ownership flag goes with the choice it described.
       const keepTool = !!action.skipIfDirty && state.data.toolDirty;
-      const baseTool = keepTool ? state.data.tool : action.tool || state.data.baseTool || state.data.tool;
+      // The list can already be loaded for this profile when the settings response arrives, so a
+      // default it does not offer is not a tool this session can run: keep the fallback instead.
+      const known = state.agentsStatus === "ready" && state.agentsFor === state.data.profile;
+      const seededTool =
+        known && action.tool && !state.agents.some((a) => a.name === action.tool)
+          ? state.data.baseTool || state.data.tool
+          : action.tool;
+      const baseTool = keepTool ? state.data.tool : seededTool || state.data.baseTool || state.data.tool;
       const resolvedTool = keepTool ? state.data.tool : (state.data.projectToolOverride ?? baseTool);
       // The seeded model and effort describe `action.tool`; another agent's are not its defaults.
       const agentDefaults =
@@ -434,9 +446,9 @@ function reduce(state: WizardState, action: Action): WizardState {
             structuredViewOffered,
             profileWorktreeDefault: action.worktreeEnabled,
             profileSandboxDefault: action.sandboxEnabled,
-            profileToolDefault: action.tool,
+            profileToolDefault: seededTool,
             // The fallback scratch restores follows the new default unless the user chose.
-            baseTool: state.data.toolDirty ? state.data.tool : action.tool || state.data.baseTool,
+            baseTool: state.data.toolDirty ? state.data.tool : seededTool || state.data.baseTool,
             useWorktree: state.data.worktreeDirty ? state.data.useWorktree : resolvedUseWorktree(),
             useWorkspace: state.data.workspaceDirty ? state.data.useWorkspace : action.workspaceByDefault,
             sandboxEnabled: state.data.sandboxDirty ? state.data.sandboxEnabled : resolvedSandbox,
@@ -453,7 +465,7 @@ function reduce(state: WizardState, action: Action): WizardState {
           // A prefilled or typed choice survives the first load; a profile reset drops it.
           useWorktree: keepWorktree ? state.data.useWorktree : resolvedUseWorktree(),
           profileWorktreeDefault: action.worktreeEnabled,
-          profileToolDefault: action.tool,
+          profileToolDefault: seededTool,
           useWorkspace: action.workspaceByDefault,
           workspaceDirty: false,
           // The project's agent outranks the profile's, whichever resolved first.
