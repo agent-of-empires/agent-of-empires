@@ -31,6 +31,19 @@ fn is_runtime_timeout(error: &DockerError) -> bool {
     )
 }
 
+/// A present label that is not `dev:ino` is an error, not an absent one.
+fn parse_workspace_root_label(value: &str) -> Result<crate::session::DirectoryIdentity> {
+    let parsed = value.split_once(':').and_then(|(dev, ino)| {
+        Some(crate::session::DirectoryIdentity {
+            dev: dev.parse().ok()?,
+            ino: ino.parse().ok()?,
+        })
+    });
+    parsed.ok_or_else(|| {
+        DockerError::InspectFailed(format!("invalid workspace root label {value:?}"))
+    })
+}
+
 impl ContainerRuntime {
     pub fn docker() -> Self {
         Self {
@@ -713,8 +726,8 @@ impl ContainerRuntime {
         )
     }
 
-    /// `None` when the container carries no readable label: built before it existed
-    /// or on a runtime without labels.
+    /// `None` when the container has no label: built before it existed or on a
+    /// runtime without labels. A label that does not parse is an error.
     pub fn workspace_root_identity(
         &self,
         name: &str,
@@ -726,13 +739,7 @@ impl ContainerRuntime {
             name,
             crate::containers::container_interface::WORKSPACE_ROOT_LABEL,
         )?;
-        Ok(value.as_deref().and_then(|value| {
-            let (dev, ino) = value.split_once(':')?;
-            Some(crate::session::DirectoryIdentity {
-                dev: dev.parse().ok()?,
-                ino: ino.parse().ok()?,
-            })
-        }))
+        value.as_deref().map(parse_workspace_root_label).transpose()
     }
 
     pub fn agent_tool_matches(&self, name: &str, identity: &str) -> Result<Option<bool>> {
@@ -1138,6 +1145,18 @@ mod tests {
         for (kind, expected) in cases {
             let error = DockerError::IoError(std::io::Error::from(kind));
             assert_eq!(is_runtime_timeout(&error), expected, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn workspace_root_label_parses_strictly() {
+        use crate::session::DirectoryIdentity;
+        assert_eq!(
+            parse_workspace_root_label("7:42").unwrap(),
+            DirectoryIdentity { dev: 7, ino: 42 }
+        );
+        for invalid in ["junk", "7:", ":1", "7:x", "7:42:1"] {
+            assert!(parse_workspace_root_label(invalid).is_err(), "{invalid:?}");
         }
     }
 
