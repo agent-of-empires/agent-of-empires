@@ -107,11 +107,7 @@ export function newestPathComparator(workspaces: readonly Workspace[]): (a: stri
 
 // A rebuilt slice keeps the previous object while nothing in it changed, so memoized rows skip unrelated updates.
 const groupSlices = new WeakMap<SessionResponse, Workspace>();
-function sliceWorkspace(
-  ws: Workspace,
-  sessions: SessionResponse[],
-  idleDecayWindowMs: number,
-): Workspace {
+function sliceWorkspace(ws: Workspace, sessions: SessionResponse[], idleDecayWindowMs: number): Workspace {
   const next: Workspace = {
     ...ws,
     sessions,
