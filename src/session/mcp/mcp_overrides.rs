@@ -428,19 +428,16 @@ pub fn reconcile_cityhall_servers(wanted: &[ProjectMcpServer]) -> Result<()> {
     }
 
     let path = global_mcp_path()?;
-    if !path.exists() {
-        if entries.is_empty() {
-            return Ok(());
-        }
-    } else {
-        // An unchanged file is never rewritten, so a looser mode would survive; the file holds
-        // tokens.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-                .with_context(|| format!("restricting {}", path.display()))?;
-        }
+    if !path.exists() && entries.is_empty() {
+        return Ok(());
+    }
+    // An unchanged file is never rewritten, so a looser mode would survive; the file holds
+    // tokens. Anything else at the path is left for the locked open to reject.
+    #[cfg(unix)]
+    if path.is_file() {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("restricting {}", path.display()))?;
     }
 
     with_global_servers(|servers| -> Result<()> {
@@ -568,6 +565,22 @@ mod tests {
                 "mine": { "command": "m" }
             })
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn reconcile_leaves_a_directory_at_the_path_untouched() {
+        use std::os::unix::fs::PermissionsExt;
+        let _home = set_tmp_home();
+        let path = global_mcp_path().unwrap();
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(reconcile_cityhall_servers(&[http("a", "https://a", &[])]).is_err());
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755, "mode was {:o}", mode & 0o777);
     }
 
     #[test]
