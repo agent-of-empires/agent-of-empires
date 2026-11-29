@@ -346,13 +346,13 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("bin")).unwrap();
         std::fs::write(dir.path().join("bin/proxy"), "").unwrap();
         let manifest = "id = \"zeta-plugin\"\nname = \"Zeta\"\nversion = \"1.0.0\"\n\
-             api_version = 30\ncapabilities = [\"acp.agent.provide\"]\n\
+             api_version = 32\ncapabilities = [\"acp.agent.provide\"]\n\
              [[agent_integrations]]\ntool = \"zeta\"\n\
              [agent_integrations.acp]\nid = \"zeta\"\ndisplay_name = \"Zeta\"\n\
              failure_policy = \"refuse\"\n\
              [agent_integrations.acp.env.defaults]\nZZ_ZETA_KEY = \"k\"\n\
              [agent_integrations.acp.proxy]\ncommand = \"bin/proxy\"\n\
-             protocol_version = 1\nprimitive_schema_version = 1\n";
+             protocol_version = 1\nprimitive_schema_version = 2\n";
         let plugin = crate::plugin::LoadedPlugin {
             manifest: toml::from_str(manifest).unwrap(),
             enabled: true,

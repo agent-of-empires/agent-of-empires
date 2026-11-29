@@ -609,13 +609,13 @@ pub(crate) fn install_zeta_acp_plugin(extra: &str) {
     install_agent_plugin(
         "aoe.zeta",
         &format!(
-            "id = \"aoe.zeta\"\nname = \"Zeta\"\nversion = \"1.0.0\"\napi_version = 30\n\
+            "id = \"aoe.zeta\"\nname = \"Zeta\"\nversion = \"1.0.0\"\napi_version = 32\n\
              capabilities = [\"acp.agent.provide\"]\n\
              [[agent_integrations]]\ntool = \"zeta\"\n\
              [agent_integrations.acp]\nid = \"zeta\"\ndisplay_name = \"Zeta\"\n\
              failure_policy = \"neutral_boot\"\n\
              [agent_integrations.acp.proxy]\ncommand = \"bin/proxy\"\n\
-             protocol_version = 1\nprimitive_schema_version = 1\n{extra}"
+             protocol_version = 1\nprimitive_schema_version = 2\n{extra}"
         ),
     );
 }

@@ -897,7 +897,7 @@ mod tests {
     #[test]
     fn a_proxied_adapter_is_held_to_its_declared_compat_not_its_command_policy() {
         let init: InitializeResponse = serde_json::from_str(
-            r#"{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"acme","version":"0.0.1"},"_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":1,"primitive_schema_version":1}}}}"#,
+            r#"{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"acme","version":"0.0.1"},"_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":1,"primitive_schema_version":2}}}}"#,
         )
         .unwrap();
         let spec = |min: Option<&str>| ProxySpec {
@@ -959,7 +959,7 @@ mod tests {
             ))
             .unwrap()
         };
-        let wrong_plugin = r#","_meta":{"aoe":{"proxy":{"plugin_id":"q","protocol_version":1,"primitive_schema_version":1}}}"#;
+        let wrong_plugin = r#","_meta":{"aoe":{"proxy":{"plugin_id":"q","protocol_version":1,"primitive_schema_version":2}}}"#;
         let spec = ProxySpec {
             plugin_id: "p".into(),
             command: "proxy".into(),

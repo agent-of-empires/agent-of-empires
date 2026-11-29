@@ -514,13 +514,13 @@ mod tests {
             .map(|a| format!("\"{a}\""))
             .collect::<Vec<_>>();
         let manifest = format!(
-            "id = \"{plugin_id}\"\nname = \"Acp\"\nversion = \"1.0.0\"\napi_version = 30\n\
+            "id = \"{plugin_id}\"\nname = \"Acp\"\nversion = \"1.0.0\"\napi_version = 32\n\
              capabilities = [\"acp.agent.provide\"]\n\
              [[agent_integrations]]\ntool = \"{tool}\"\n\
              [agent_integrations.acp]\nid = \"{acp_id}\"\naliases = [{}]\n\
              display_name = \"Acp\"\nfailure_policy = \"refuse\"\n\
              [agent_integrations.acp.proxy]\ncommand = \"bin/proxy\"\n\
-             protocol_version = 1\nprimitive_schema_version = 1\n\
+             protocol_version = 1\nprimitive_schema_version = 2\n\
              [agent_integrations.acp.env]\nallowlist = [\"ZZ_KEY\", \"LD_PRELOAD\"]\n",
             aliases.join(", ")
         );

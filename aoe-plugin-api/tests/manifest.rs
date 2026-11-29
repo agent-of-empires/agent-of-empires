@@ -1725,7 +1725,7 @@ const ACP: &str = "[agent_integrations.acp]\n\
     [agent_integrations.acp.proxy]\n\
     command = \"bin/proxy\"\n\
     protocol_version = 1\n\
-    primitive_schema_version = 1\n\
+    primitive_schema_version = 2\n\
     [agent_integrations.acp.adapter]\n\
     upstream_package = \"@example/acp\"\n\
     upstream_pin = \"1.2.3\"\n\
@@ -1755,7 +1755,7 @@ fn acp_body(acp: &str) -> String {
 #[test]
 fn acp_declaration_is_gated_and_round_trips() {
     let body = acp_body(ACP);
-    let parsed = parse(30, &body);
+    let parsed = parse(32, &body);
     let acp = parsed.agent_integrations[0].acp.as_ref().unwrap();
     assert_eq!(acp.id, "example");
     assert_eq!(acp.profile.modes.len(), 1);
@@ -1767,15 +1767,15 @@ fn acp_declaration_is_gated_and_round_trips() {
     );
 
     let errors = invalid(29, &body);
-    let want = "agent_integrations[0].acp requires api_version >= 30";
+    let want = "agent_integrations[0].acp requires api_version >= 32";
     assert!(errors.iter().any(|e| e.contains(want)), "{errors:?}");
 
-    let errors = invalid(30, &agent(ACP));
+    let errors = invalid(32, &agent(ACP));
     let want = "acp requires the acp.agent.provide capability";
     assert!(errors.iter().any(|e| e.contains(want)), "{errors:?}");
 
     let unknown = ACP.replace("display_name", "unknown_field = 1\ndisplay_name");
-    let err = PluginManifest::from_toml_str(&manifest(30, &acp_body(&unknown))).unwrap_err();
+    let err = PluginManifest::from_toml_str(&manifest(32, &acp_body(&unknown))).unwrap_err();
     assert!(err.to_string().contains("unknown_field"), "{err}");
 }
 
@@ -1791,7 +1791,7 @@ fn acp_declaration_rejects_bad_fields() {
         ("command = \"bin/proxy\"", "command = \"../proxy\"", "proxy.command"),
         ("command = \"bin/proxy\"", "command = \"\"", "proxy.command"),
         ("protocol_version = 1", "protocol_version = 2", "protocol_version"),
-        ("primitive_schema_version = 1", "primitive_schema_version = 0", "primitive_schema_version"),
+        ("primitive_schema_version = 2", "primitive_schema_version = 0", "primitive_schema_version"),
         ("upstream_pin = \"1.2.3\"", "upstream_pin = \"^1.2.3\"", "upstream_pin"),
         ("upstream_pin = \"1.2.3\"", "upstream_pin = \">=1.2\"", "upstream_pin"),
         ("package_dir = \"adapter\"", "package_dir = \"../adapter\"", "package_dir"),
@@ -1819,7 +1819,7 @@ fn acp_declaration_rejects_bad_fields() {
     ];
     for (from, to, want) in cases {
         assert!(ACP.contains(from), "{from}");
-        let errors = invalid(30, &acp_body(&ACP.replace(from, to)));
+        let errors = invalid(32, &acp_body(&ACP.replace(from, to)));
         assert!(
             errors.iter().any(|e| e.contains("acp") && e.contains(want)),
             "{to}: {errors:?}"

@@ -4924,7 +4924,7 @@ mod tests {
                 proxy: AcpProxy {
                     command: "bin/proxy".into(),
                     protocol_version: 1,
-                    primitive_schema_version: 1,
+                    primitive_schema_version: 2,
                 },
                 adapter: Some(AcpAdapter {
                     upstream_package: "@acme/helper-acp".into(),
@@ -5045,13 +5045,13 @@ mod tests {
     #[test]
     fn the_acp_capability_is_listed_in_install_and_update_previews() {
         let manifest = PluginManifest::from_toml_str(
-            "id = \"acme.helper\"\nname = \"Helper\"\nversion = \"1.0.0\"\napi_version = 30\n\
+            "id = \"acme.helper\"\nname = \"Helper\"\nversion = \"1.0.0\"\napi_version = 32\n\
              capabilities = [\"acp.agent.provide\"]\n\
              [[agent_integrations]]\ntool = \"helper\"\n\
              [agent_integrations.acp]\nid = \"helper-acp\"\ndisplay_name = \"Helper\"\n\
              failure_policy = \"refuse\"\n\
              [agent_integrations.acp.proxy]\ncommand = \"bin/proxy\"\n\
-             protocol_version = 1\nprimitive_schema_version = 1\n",
+             protocol_version = 1\nprimitive_schema_version = 2\n",
         )
         .unwrap();
         let capabilities = capability_strings(&manifest).unwrap();
