@@ -273,7 +273,12 @@ pub async fn resolve_target(target: &Target) -> Result<String> {
             let release = client
                 .release_by_tag(GITHUB_OWNER, GITHUB_REPO, &release_tag_for(tag))
                 .await
-                .with_context(|| format!("no release found for {tag}"))?;
+                .map_err(|e| match e {
+                    crate::github::GitHubError::NotFound { .. } => {
+                        anyhow::anyhow!("no release found for {tag}")
+                    }
+                    other => anyhow::Error::from(other).context(format!("looking up {tag}")),
+                })?;
             let consistent =
                 release.tag_name == release_tag_for(tag) && tag_matches_title(&release);
             let info = (!release.draft).then(|| release_info_from(release));

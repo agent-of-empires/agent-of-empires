@@ -327,6 +327,53 @@ fn update_channel_nightly_skips_a_release_whose_title_names_another_date() {
     );
 }
 
+/// A failed lookup that is not a 404 must not claim the release does not exist.
+#[test]
+#[serial_test::parallel]
+fn update_explicit_tag_lookup_failure_is_not_reported_as_missing() {
+    let fixture = spawn_failing_tag_fixture();
+    let output = run_update(&fixture, &["--check", "--version", "nightly-29990101"]);
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(!stderr.contains("no release found"), "stderr was: {stderr}");
+    assert!(stderr.contains("looking up"), "stderr was: {stderr}");
+}
+
+/// Answers every release-by-tag request with a 500.
+fn spawn_failing_tag_fixture() -> FixtureServer {
+    let (port_tx, port_rx) = mpsc::channel::<u16>();
+    let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>();
+    thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("fixture runtime");
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind fixture port");
+            port_tx
+                .send(listener.local_addr().expect("local_addr").port())
+                .expect("port channel");
+            let app = axum::Router::new().route(
+                "/repos/agent-of-empires/agent-of-empires/releases/tags/{tag}",
+                axum::routing::get(|| async { axum::http::StatusCode::INTERNAL_SERVER_ERROR }),
+            );
+            tokio::select! {
+                _ = axum::serve(listener, app) => {}
+                _ = tokio::task::spawn_blocking(move || {
+                    let _ = shutdown_rx.recv();
+                }) => {}
+            }
+        });
+    });
+    FixtureServer {
+        base_url: format!("http://127.0.0.1:{}", port_rx.recv().expect("fixture port")),
+        _shutdown: shutdown_tx,
+    }
+}
+
 /// An explicit target on an install that is not an install-script tarball is refused before
 /// any release lookup, so the refusal holds offline.
 #[test]
