@@ -18,8 +18,10 @@ const EXACT = [
   'src/session/instance/container.rs',
   'src/session/sandbox_store_reclaim.rs',
   'build.rs', 'rust-toolchain.toml',
-  // Unix socket transport; the rest of the client is portable data types.
+  // Unix socket transport, its clients and peer fixtures; the other client
+  // modules are portable data types.
   'aoe-daemon-client/Cargo.toml', 'aoe-daemon-client/src/endpoint.rs',
+  'aoe-daemon-client/src/lib.rs', 'aoe-daemon-client/src/tests.rs',
   'aoe-daemon-client/src/transport.rs', 'aoe-daemon-client/src/transport_tests.rs',
 ];
 // A PR lockfile bump runs post-merge; the queue still checks it.

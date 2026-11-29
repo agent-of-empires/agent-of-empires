@@ -49,6 +49,8 @@ test('path and cfg rules', async () => {
     ['Rust file without a patch', [{ filename: 'src/big.rs' }], 'true'],
     ['portable daemon client wire types', [{ filename: 'aoe-daemon-client/src/wire.rs', patch: '+x' }], 'false'],
     ['daemon client Unix transport', [{ filename: 'aoe-daemon-client/src/transport.rs', patch: '+x' }], 'true'],
+    ['daemon client peer fixture', [{ filename: 'aoe-daemon-client/src/tests.rs', patch: '+x' }], 'true'],
+    ['daemon client Unix clients', [{ filename: 'aoe-daemon-client/src/lib.rs', patch: '+x' }], 'true'],
     ['PR lockfile bump', [{ filename: 'Cargo.lock', patch: '+x' }], 'false'],
   ];
   for (const [name, files, run] of cases) {
