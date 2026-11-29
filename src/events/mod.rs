@@ -454,7 +454,8 @@ pub fn lowest_seq(conn: &Connection, schema: &Schema, topic: &str) -> Option<u64
 /// Lowest seq a forward cursor can resume from without a gap. Retention keeps pinned rows,
 /// so the first non-pinned row marks where the pruned history ends. Returns 1 when every
 /// seq below it is still stored. When only pinned rows remain it is the lowest stored seq, or
-/// one past the head if the seqs have a hole.
+/// one past the head if the seqs have a hole. Its queries read one snapshot only when the
+/// caller holds a read transaction on `conn`.
 pub fn replay_floor(
     conn: &Connection,
     schema: &Schema,

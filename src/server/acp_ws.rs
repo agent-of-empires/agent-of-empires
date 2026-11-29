@@ -383,16 +383,16 @@ struct ReplayDrain {
     done: bool,
     /// Set when retention kept passing the cursor; the folds are partial and must not be published.
     incomplete: bool,
-    /// Floor sampled before the current pass's first page; a gap that predates it is not pruning.
+    /// Floor of the current pass's first snapshot; a gap that predates it is not pruning.
     pass_floor: Option<Option<u64>>,
     /// Report once when a pass baseline puts `since` outside the retained history.
     report_cursor: bool,
     /// Bounds `(floor, highest)` of the baseline that put `since` outside, until taken.
     cursor_lost: Option<(Option<u64>, u64)>,
-    /// Runs before the baseline read of each pass.
+    /// Runs before the first snapshot of each pass.
     #[cfg(test)]
     before_baseline: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
-    /// Runs between the page read and the floor read, with the page's `after`.
+    /// Runs after each page snapshot, with the page's `after`.
     #[cfg(test)]
     between_reads: Option<std::sync::Arc<dyn Fn(u64) + Send + Sync>>,
 }
@@ -435,7 +435,8 @@ impl ReplayDrain {
             }
             let store = Arc::clone(&self.store);
             let session = self.session_id.clone();
-            let (after, through, page_rows) = (self.after, self.through, self.page_rows);
+            let (after, page_rows) = (self.after, self.page_rows);
+            #[cfg(test)]
             let sample_baseline = self.pass_floor.is_none();
             #[cfg(test)]
             let between = self.between_reads.clone();
@@ -446,28 +447,25 @@ impl ReplayDrain {
                 if let (true, Some(hook)) = (sample_baseline, &before) {
                     hook();
                 }
-                let baseline = sample_baseline.then(|| store.retained_bounds(&session).0);
-                let page = through
-                    .is_none_or(|t| after < t)
-                    .then(|| store.replay_page(&session, after, Some(page_rows)));
+                let snapshot = store.replay_page_with_floor(&session, after, Some(page_rows));
                 #[cfg(test)]
                 if let Some(hook) = &between {
                     hook(after);
                 }
-                // Read after the page: the floor only rises, so a floor still at or below
-                // `after + 1` proves the page started without a gap.
-                let (floor, highest) = store.retained_bounds(&session);
-                (baseline, floor, highest, page)
+                snapshot
             })
             .await;
-            let Ok((baseline, floor, highest, page)) = read else {
+            let Ok(snapshot) = read else {
                 warn!(target: "acp.ws", session_id = %self.session_id, "replay page read task failed");
                 self.done = true;
                 self.incomplete = true;
                 return None;
             };
+            let floor = snapshot.floor;
+            let page = snapshot.page;
+            let highest = page.highest_seq;
             let pass_start = self.pass_floor.is_none();
-            let started_at = *self.pass_floor.get_or_insert(baseline.unwrap_or(floor));
+            let started_at = *self.pass_floor.get_or_insert(floor);
             let passed = self.after > 0
                 && floor > started_at
                 && floor.is_some_and(|floor| self.after < floor.saturating_sub(1));
@@ -503,10 +501,6 @@ impl ReplayDrain {
                 self.cursor_lost = Some((started_at, highest));
             }
             let through = *self.through.get_or_insert(highest);
-            let Some(page) = page else {
-                self.done = true;
-                return None;
-            };
             let mut events = page.events;
             events.retain(|(seq, _)| *seq <= through);
             match page.last_scanned_seq {
@@ -1945,7 +1939,7 @@ mod tests {
         let _ = server.await;
     }
 
-    /// Drain a 4-row history two rows at a time; `between` runs between each page read and floor read.
+    /// Drain a 4-row history two rows at a time; `between` runs after each page snapshot.
     async fn drain_history(
         store: Arc<crate::acp::event_store::EventStore>,
         between: impl Fn(u64) + Send + Sync + 'static,
@@ -2046,7 +2040,7 @@ mod tests {
         // Rows 5..8 push 1..4 out after the first page is read.
         let writer = Arc::clone(&store);
         let (forwarded, last, restarts, incomplete) = drain_history(store, move |after| {
-            if after == 2 {
+            if after == 0 {
                 for seq in 5..=8 {
                     writer.record("s-1", seq, &Event::ThinkingStarted).unwrap();
                 }
@@ -2064,26 +2058,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn paged_drain_restarts_when_retention_passes_between_first_page_and_floor_read() {
+    async fn paged_drain_keeps_a_snapshot_that_retention_passes_after_the_last_page() {
         let store = Arc::new(crate::acp::event_store::EventStore::temporary_for_test(4).unwrap());
         for seq in 1..=4 {
             store.record("s-1", seq, &Event::ThinkingStarted).unwrap();
         }
-        // Rows 5..8 prune 1..4 once, after the first page is read and before the floor is.
+        // Rows 5..8 prune 1..4 after the last page's snapshot; the page itself stays whole.
         let writer = Arc::clone(&store);
-        let pruned = std::sync::atomic::AtomicBool::new(false);
         let (forwarded, last, restarts, incomplete) = drain_history(store, move |after| {
-            if after == 0 && !pruned.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            if after == 2 {
                 for seq in 5..=8 {
                     writer.record("s-1", seq, &Event::ThinkingStarted).unwrap();
                 }
             }
         })
         .await;
-        assert_eq!(restarts, 1);
+        assert_eq!((forwarded, last, restarts), (vec![1, 2, 3, 4], 4, 0));
         assert!(!incomplete);
-        assert_eq!(last, 8);
-        assert_eq!(forwarded, vec![1, 2, 5, 6, 7, 8]);
     }
 
     #[tokio::test]
@@ -2092,11 +2083,11 @@ mod tests {
         for seq in 1..=4 {
             store.record("s-1", seq, &Event::ThinkingStarted).unwrap();
         }
-        // Every pass loses its cursor: each read past the first page prunes the whole window.
+        // Every pass loses its cursor: each first page is followed by pruning of the whole window.
         let writer = Arc::clone(&store);
         let next_seq = std::sync::atomic::AtomicU64::new(5);
         let (_, _, restarts, incomplete) = drain_history(store, move |after| {
-            if after > 0 {
+            if after == 0 {
                 for _ in 0..4 {
                     let seq = next_seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     writer.record("s-1", seq, &Event::ThinkingStarted).unwrap();
