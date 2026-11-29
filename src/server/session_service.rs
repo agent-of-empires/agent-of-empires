@@ -3994,6 +3994,7 @@ mod tests {
                             synthesized: false,
                             no_revive: false,
                             origin: crate::daemon::PromptOrigin::Unknown,
+                            origin_session: None,
                         },
                         None,
                     )
