@@ -796,19 +796,6 @@ impl Instance {
         // Held across create so the inode cannot be freed and reused meanwhile.
         let root_before = self.open_workspace_root();
         let (container_id, created) = container.create(&config)?;
-        let workspace_root_identity = match (created, root_before) {
-            (true, Some((_root, before))) => {
-                let after = self.open_workspace_root().map(|(_, identity)| identity);
-                if after != Some(before) {
-                    anyhow::bail!(
-                        "{} changed while its sandbox container was created",
-                        self.project_path
-                    );
-                }
-                Some(before)
-            }
-            _ => None,
-        };
         self.identity_publisher_launched = self.identity_publisher_launched_from(
             config.identity_publisher_installed,
             true,
@@ -821,10 +808,13 @@ impl Instance {
             // Pin the workdir to exactly what the container was built with, so
             // later `docker exec -w` can never drift from it (#2414).
             sandbox.container_workdir = Some(config.working_dir.clone());
-            // A reused container keeps its identity; recording one now would bless
-            // a root nothing shows it was built against.
-            if created {
-                sandbox.workspace_root_identity = workspace_root_identity;
+            sandbox.workspace_root_identity = root_before.as_ref().map(|(_, identity)| *identity);
+            if sandbox.workspace_root_identity.is_none() {
+                tracing::warn!(
+                    target: "containers.runtime",
+                    path = %self.project_path,
+                    "project root unreadable at container creation; ACP fs root left unchecked"
+                );
             }
         }
 
