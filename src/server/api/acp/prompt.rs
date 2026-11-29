@@ -350,15 +350,16 @@ pub(crate) async fn submit_prompt(
     // A prompt typed on a foreground surface to a stop-fenced session starts it like an
     // idle wake. The resume admits against this observed intent, so a newer stop wins and
     // refuses the prompt. MCP, plugin and automated prompts keep waiting behind the fence.
-    let mut observed_stop = None;
-    let dispatch = if !req.no_revive
+    let foreground_start = !req.no_revive
         && req.queued_prompt_id.is_none()
         && matches!(
             req.origin,
             crate::daemon::PromptOrigin::Dashboard
                 | crate::daemon::PromptOrigin::Tui
                 | crate::daemon::PromptOrigin::Cli
-        )
+        );
+    let mut observed_stop = None;
+    let dispatch = if foreground_start
         && matches!(
             dispatch,
             PromptDispatch::Queued {
@@ -475,6 +476,15 @@ pub(crate) async fn submit_prompt(
         }
         None => caller,
     };
+    // A foreground start also treats a stop landing after admission as newer than the
+    // stop it saw, even when none was in force at the send.
+    let stop_baseline = match &observed_stop {
+        Some(observed) => Some(observed.clone()),
+        None if foreground_start => {
+            Some(crate::process::worker_registry::stop_intent(id).unwrap_or(None))
+        }
+        None => None,
+    };
     let outcome = state
         .session_service
         .send_turn_observing(
@@ -550,7 +560,7 @@ pub(crate) async fn submit_prompt(
         Err(
             SendTurnError::WorkerNotReady
             | SendTurnError::ResumeFailed(SupervisorError::SpawnCancelled(_)),
-        ) if stop_moved_past(id, observed_stop.as_ref()) => {
+        ) if stop_moved_past(id, stop_baseline.as_ref()) => {
             return Err(PromptSubmitError::StopFenced);
         }
         Err(e) => return Err(PromptSubmitError::Turn(e)),

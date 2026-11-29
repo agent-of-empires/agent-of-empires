@@ -597,14 +597,14 @@ async fn stop_fence_unreadable_intent_refuses_the_prompt_start() {
         .is_empty());
 }
 
-/// A stop that cancels the launch after admission (the start was admitted, the worker
-/// never installs) refuses the prompt with the same 409 as a stop caught at admission,
-/// so a client does not queue it behind a stop the user just asked for.
-#[tokio::test]
-#[serial_test::serial]
-async fn stop_cancelling_the_launch_after_admission_refuses_the_prompt() {
-    let _app_dir = crate::session::test_support::isolate_app_dir();
-    let id = "sess-stop-fence-cancelled-launch".to_string();
+/// Sends a prompt whose start is admitted and blocks in the launcher, lands a stop while
+/// it is blocked, then fails the launch. `fenced` starts from a stop fence; otherwise the
+/// session is idle-dormant with no stop in force.
+async fn prompt_with_stop_landing_during_launch(
+    id: &str,
+    fenced: bool,
+    headers: axum::http::HeaderMap,
+) -> (Arc<AppState>, Response) {
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let launcher: crate::acp::supervisor::Launcher = {
@@ -620,24 +620,23 @@ async fn stop_cancelling_the_launch_after_admission_refuses_the_prompt() {
             })
         })
     };
-    let state = crate::server::test_support::build_test_app_state_with_launcher(
-        vec![structured_instance(&id, false)],
-        launcher,
-    );
+    let mut inst = structured_instance(id, false);
+    if !fenced {
+        inst.mark_idle_dormant();
+    }
+    let state =
+        crate::server::test_support::build_test_app_state_with_launcher(vec![inst], launcher);
     seed_native_row(&state).await;
-    settle_stop_fence(&id);
+    if fenced {
+        settle_stop_fence(id);
+    }
 
     let prompt = tokio::spawn({
-        let (state, id) = (Arc::clone(&state), id.clone());
+        let (state, id) = (Arc::clone(&state), id.to_string());
         async move {
-            acp_prompt(
-                State(state),
-                Path(id),
-                dashboard_headers(),
-                prompt_req("wake up"),
-            )
-            .await
-            .into_response()
+            acp_prompt(State(state), Path(id), headers, prompt_req("wake up"))
+                .await
+                .into_response()
         }
     });
     tokio::time::timeout(Duration::from_secs(10), entered.notified())
@@ -647,17 +646,30 @@ async fn stop_cancelling_the_launch_after_admission_refuses_the_prompt() {
         Duration::from_secs(10),
         state
             .acp_supervisor
-            .begin_stop_request(&id, "user_stopped", None, false),
+            .begin_stop_request(id, "user_stopped", None, false),
     )
     .await
     .expect("the stop request never got the supervisor");
-    settle_stop_fence(&id);
+    settle_stop_fence(id);
     release.notify_one();
     let response = tokio::time::timeout(Duration::from_secs(10), prompt)
         .await
         .expect("the prompt never answered")
         .unwrap();
     drop(stop);
+    (state, response)
+}
+
+/// A stop that cancels the launch after admission (the start was admitted, the worker
+/// never installs) refuses the prompt with the same 409 as a stop caught at admission,
+/// so a client does not queue it behind a stop the user just asked for.
+#[tokio::test]
+#[serial_test::serial]
+async fn stop_cancelling_the_launch_after_admission_refuses_the_prompt() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-stop-fence-cancelled-launch";
+    let (state, response) =
+        prompt_with_stop_landing_during_launch(id, true, dashboard_headers()).await;
 
     assert_eq!(response.status(), StatusCode::CONFLICT);
     assert_eq!(
@@ -666,9 +678,51 @@ async fn stop_cancelling_the_launch_after_admission_refuses_the_prompt() {
     );
     assert!(state
         .session_service
-        .queued_prompts_snapshot(&id)
+        .queued_prompts_snapshot(id)
         .await
         .is_empty());
+}
+
+/// The same refusal holds for a foreground prompt that wakes an idle-dormant session with
+/// no stop in force: any stop landing after admission is newer than what it saw.
+#[tokio::test]
+#[serial_test::serial]
+async fn stop_cancelling_an_unfenced_foreground_launch_refuses_the_prompt() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-stop-unfenced-cancelled-launch";
+    let (state, response) =
+        prompt_with_stop_landing_during_launch(id, false, dashboard_headers()).await;
+
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        crate::daemon::ApiErrorCode::from_headers(response.status(), response.headers(), false),
+        Some(crate::daemon::ApiErrorCode::ResumeFailed)
+    );
+    assert!(state
+        .session_service
+        .queued_prompts_snapshot(id)
+        .await
+        .is_empty());
+}
+
+/// A prompt without a foreground origin keeps the retryable 503 when a stop lands during
+/// its launch.
+#[tokio::test]
+#[serial_test::serial]
+async fn stop_cancelling_a_non_foreground_launch_stays_worker_not_ready() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-stop-unfenced-automated-launch";
+    let (_state, response) =
+        prompt_with_stop_landing_during_launch(id, false, axum::http::HeaderMap::new()).await;
+
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&body).starts_with("worker_not_ready"),
+        "{body:?}"
+    );
 }
 
 /// Without a newer stop, a start that fails after admission is a plain 503
