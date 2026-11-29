@@ -391,7 +391,8 @@ fn into_anyhow(error: McpWriteError) -> anyhow::Error {
 }
 
 /// Makes the CityHall-managed entries of the global `mcp.json` exactly `wanted` (HTTP servers
-/// only). Stale managed entries are removed; unmarked entries and unknown keys are untouched.
+/// only). Stale managed entries are removed; retained ones keep their unknown keys; unmarked
+/// entries are untouched.
 /// All-or-nothing: an invalid item, a duplicate name or a clash with an unmarked server leaves
 /// the file unchanged. Errors never include header values.
 pub fn reconcile_cityhall_servers(wanted: &[ProjectMcpServer]) -> Result<()> {
@@ -448,8 +449,25 @@ pub fn reconcile_cityhall_servers(wanted: &[ProjectMcpServer]) -> Result<()> {
                 anyhow::bail!("MCP server \"{name}\" already exists and is not bundle-managed");
             }
         }
-        servers.retain(|_, entry| !is_cityhall_managed(entry));
-        servers.extend(entries);
+        servers.retain(|name, entry| {
+            !is_cityhall_managed(entry) || entries.iter().any(|(wanted, _)| wanted == name)
+        });
+        for (name, entry) in entries {
+            let Value::Object(fresh) = entry else {
+                unreachable!("entries hold objects")
+            };
+            match servers.get_mut(&name) {
+                Some(Value::Object(existing)) => {
+                    for key in TRANSPORT_KEYS {
+                        existing.remove(key);
+                    }
+                    existing.extend(fresh);
+                }
+                _ => {
+                    servers.insert(name, Value::Object(fresh));
+                }
+            }
+        }
         Ok(())
     })
 }
@@ -507,6 +525,49 @@ mod tests {
                 env: Default::default(),
             },
         }
+    }
+
+    fn http(name: &str, url: &str, headers: &[(&str, &str)]) -> ProjectMcpServer {
+        ProjectMcpServer {
+            name: name.into(),
+            transport: ProjectMcpTransport::Http {
+                url: url.into(),
+                headers: headers
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+            },
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn reconcile_keeps_unknown_keys_on_retained_managed_servers() {
+        let _home = set_tmp_home();
+        let path = global_mcp_path().unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{ "mcpServers": {
+                "keep": { "type": "http", "url": "https://old", "headers": {"A": "1"},
+                          "timeout": 30, "_aoe": {"managed_by": "cityhall"} },
+                "stale": { "type": "http", "url": "https://s", "_aoe": {"managed_by": "cityhall"} },
+                "mine": { "command": "m" }
+            } }"#,
+        )
+        .unwrap();
+
+        reconcile_cityhall_servers(&[http("keep", "https://new", &[("B", "2")])]).unwrap();
+
+        let root: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            root["mcpServers"],
+            serde_json::json!({
+                "keep": { "type": "http", "url": "https://new", "headers": {"B": "2"},
+                          "timeout": 30, "_aoe": {"managed_by": "cityhall"} },
+                "mine": { "command": "m" }
+            })
+        );
     }
 
     #[test]
