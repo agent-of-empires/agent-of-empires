@@ -1755,6 +1755,11 @@ impl std::fmt::Display for StaleStopTarget {
 
 impl std::error::Error for StaleStopTarget {}
 
+/// The turn is still live and runs on the worker of epoch `lease_epoch`.
+fn turn_is_owned(turn: &crate::acp::acp_client::TurnProbe, lease_epoch: Option<u64>) -> bool {
+    turn.is_live() && lease_epoch == Some(turn.generation())
+}
+
 /// `turn` is the claimed turn of a conditional stop, rechecked where the worker
 /// is captured so a turn that ended since the claim is not stopped.
 fn commit_structured_user_stop(
@@ -1774,14 +1779,13 @@ fn commit_structured_user_stop(
     // Capture after the birth flock: a child born before this fence is ours to settle.
     let target = state.acp_supervisor.capture_retirement(id)?;
     // The probe watches the claiming worker's tracker; a respawn since the claim
-    // gives the captured lease another epoch, and that worker does not own the turn.
-    if turn.is_some_and(|turn| {
-        !turn.is_live()
-            || target
-                .lease
-                .as_ref()
-                .is_some_and(|lease| lease.epoch() != turn.generation())
-    }) {
+    // gives the captured lease another epoch (or none), and that worker does not
+    // own the turn.
+    let epoch = target
+        .lease
+        .as_ref()
+        .map(crate::acp::runner_lifecycle::Lease::epoch);
+    if turn.is_some_and(|turn| !turn_is_owned(&turn, epoch)) {
         return Err(StaleStopTarget.into());
     }
     let mut generation = None;
@@ -5177,11 +5181,8 @@ mod durable_stop_tests {
         );
     }
 
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn conditional_stop_rechecks_its_turn_where_the_worker_is_captured() {
-        use crate::acp::acp_client::TurnTracker;
-        let _home = crate::session::test_support::isolate_app_dir();
+    async fn conditional_stop_fixture() -> (impl Sized, Arc<AppState>, Instance) {
+        let home = crate::session::test_support::isolate_app_dir();
         let project = tempfile::tempdir().unwrap();
         let mut row = Instance::new("stale stop", project.path().to_str().unwrap());
         row.source_profile = "default".into();
@@ -5191,6 +5192,14 @@ mod durable_stop_tests {
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
         let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
         crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        ((home, project), state, row)
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn conditional_stop_rechecks_its_turn_where_the_worker_is_captured() {
+        use crate::acp::acp_client::TurnTracker;
+        let (_guards, state, row) = conditional_stop_fixture().await;
 
         let tracker = Arc::new(TurnTracker::default());
         let claimed = tracker.begin_for_test();
@@ -5211,20 +5220,59 @@ mod durable_stop_tests {
             .load()
             .unwrap()
             .remove(0);
-        assert_eq!(stored.status, Status::Running);
         assert_eq!(stored.lifecycle_generation, row.lifecycle_generation);
-        assert!(stored.lifecycle_reservation.is_none());
 
-        // An observer of an already-stopping turn is rechecked the same way.
+        // A live turn is not ownable without a worker lease.
         let live = tracker.begin_for_test();
-        let (_, owner) = tracker.claim_stop(live);
-        let (_, observer) = tracker.claim_stop(live);
-        assert!(
-            stop_structured_with_commit(&state, "default".into(), &row.id, observer.probe())
-                .await
-                .is_ok()
-        );
-        drop(owner);
+        let (_, claim) = tracker.claim_stop(live);
+        assert_stale(&state, &row.id, claim.probe()).await;
+    }
+
+    /// A worker respawned since the claim (another epoch) does not own the turn.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn conditional_stop_refuses_a_respawned_worker() {
+        use crate::acp::acp_client::TurnTracker;
+        let (_guards, state, row) = conditional_stop_fixture().await;
+        let lease = state.acp_supervisor.admit_running_for_test(&row.id);
+        let earlier = Arc::new(TurnTracker::default());
+        earlier.set_generation(lease.epoch() + 1);
+        let live = earlier.begin_for_test();
+        let (_, claim) = earlier.claim_stop(live);
+        assert_stale(&state, &row.id, claim.probe()).await;
+    }
+
+    #[test]
+    fn a_turn_is_owned_only_by_the_worker_epoch_it_runs_on() {
+        use crate::acp::acp_client::TurnTracker;
+        let tracker = Arc::new(TurnTracker::default());
+        tracker.set_generation(3);
+        let live = tracker.begin_for_test();
+        let (_, claim) = tracker.claim_stop(live);
+        let probe = claim.probe().unwrap();
+        assert!(turn_is_owned(&probe, Some(3)));
+        assert!(!turn_is_owned(&probe, Some(4)));
+        assert!(!turn_is_owned(&probe, None));
+        tracker.begin_for_test();
+        assert!(!turn_is_owned(&probe, Some(3)));
+    }
+
+    async fn assert_stale(
+        state: &Arc<AppState>,
+        id: &str,
+        probe: Option<crate::acp::acp_client::TurnProbe>,
+    ) {
+        let response = stop_structured_with_commit(state, "default".into(), id, probe)
+            .await
+            .expect_err("a turn this worker does not own must refuse the stop");
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let stored = Storage::open_unwatched("default")
+            .unwrap()
+            .load()
+            .unwrap()
+            .remove(0);
+        assert_eq!(stored.status, Status::Running);
+        assert!(stored.lifecycle_reservation.is_none());
     }
 
     #[tokio::test]
