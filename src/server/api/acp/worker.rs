@@ -734,8 +734,9 @@ pub async fn shutdown_acp(
             if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
-            // Before `begin_stop_request`: a refused stop must leave the worker untouched.
-            // This only checks; the claim is taken under the locks below.
+            // Narrows the window: `begin_stop_request` and `cancel_restart_request` run
+            // before the claim and cancel pending launches, so a later refusal can still
+            // have touched the worker. The claim is taken under the locks below.
             if let Some(seq) = condition.if_turn_seq {
                 if let Err(resp) = resolve_turn(&state, &id, seq).await {
                     return resp;
