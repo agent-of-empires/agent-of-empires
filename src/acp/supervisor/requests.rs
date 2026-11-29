@@ -250,13 +250,18 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     /// Ends the turns of carried prompts that never reached a worker.
     pub(crate) fn abandon_carried_prompts(&self, session_id: &str, carried: &CarriedPrompts) {
-        if carried.clear() {
-            self.publish_next(
+        if carried.clear()
+            && !super::publish_next_persisted(
+                self.sink.as_ref(),
+                &self.next_seqs,
                 session_id,
                 &Event::Stopped {
                     reason: "user_stopped".into(),
                 },
-            );
+            )
+            .1
+        {
+            warn!(target: "acp.supervisor", session = %session_id, "abandoned carried prompts: Stopped write failed");
         }
     }
 

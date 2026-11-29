@@ -841,16 +841,20 @@ impl<S: BroadcastSink> Supervisor<S> {
         } = policy;
         // A real stop owns the Stopped of prompts a restart is still carrying,
         // so no later path publishes it again.
+        // A write that fails leaves the debt, which retries it.
         let terminal = if terminal == StopTerminal::Publish
             && observed.is_none()
             && self.drop_carried_prompts(session_id)
-        {
-            self.publish_next(
+            && super::publish_next_persisted(
+                self.sink.as_ref(),
+                &self.next_seqs,
                 session_id,
                 &Event::Stopped {
                     reason: "user_stopped".into(),
                 },
-            );
+            )
+            .1
+        {
             StopTerminal::Published
         } else {
             terminal
@@ -1697,6 +1701,39 @@ mod tests {
         fn unresolved_background_agent_ids(&self, id: &str) -> Vec<String> {
             self.inner.unresolved_background_agent_ids(id)
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_failed_stopped_write_for_carried_prompts_is_retried() {
+        let _home = isolate_home();
+        let (inner, store, _rx, _store_tmp) = channel_sink();
+        let sink = Arc::new(CompletionAppendFailure {
+            inner,
+            fail_stopped: true,
+            failed: std::sync::atomic::AtomicBool::new(false),
+        });
+        let sup = Supervisor::new(sink.clone());
+        let id = "failed-carried-stopped";
+        let (client, _client_tx) =
+            crate::acp::acp_client::AcpClient::fake_for_test(AcpSessionId(id.into()));
+        sup.test_install_handle(id, client, WorkerKind::Attached, None)
+            .await;
+        sup.test_current_lease(id)
+            .expect("worker installed")
+            .set_carried_prompts(crate::acp::acp_client::CarriedPrompts::for_test(&["a"]));
+        sup.shutdown(id).await.unwrap();
+        sup.retry_pending_teardowns().await;
+        assert!(sink.failed.load(std::sync::atomic::Ordering::SeqCst));
+        let stopped: Vec<_> = store
+            .replay_from(id, 0)
+            .into_iter()
+            .filter_map(|(_, event)| match event {
+                Event::Stopped { reason } => Some(reason),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(stopped, ["user_stopped"]);
     }
 
     #[tokio::test]
