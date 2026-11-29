@@ -59,7 +59,7 @@ _Avoid_: delete, hard delete
 Hiding a Session until a chosen time. Expired snoozes lift on their own.
 
 **Ignored**:
-A Session managed by another Session, hidden from attention without being Archived or Trashed. It stays live, stays in the list, and accepts direct user input, which clears the marker. Non-user sends (MCP `send_to`, plugin messages and turns) are rejected with an `ignored` error until it is unignored or reclaimed. Archive, Pin, Favorite, or Snooze cancels Ignore, and Archive takes precedence over it; Ignoring clears a Pin but changes no other state. Reclaiming ownership clears the manager link and Ignore together.
+A Session managed by another Session, hidden from attention without being Archived or Trashed. It stays live, stays in the list, and accepts direct user input, which clears the marker. Non-user sends (MCP `send_to`, plugin messages and turns) are rejected with an `ignored` error until it is unignored or reclaimed. Archive, Pin, or Snooze cancels Ignore, and Archive takes precedence over it; Ignoring clears a Pin but changes no other state. Reclaiming ownership clears the manager link and Ignore together.
 _Avoid_: archived, snoozed, deleted
 
 **Managed session**:
@@ -69,11 +69,8 @@ A Session whose `parent_session_id` names the Session that created or drives it.
 A Session that is trashed, snoozed, archived or ignored. The "do not bother me" states as one set.
 
 **Pin**:
-Forcing a Session to the top of the dashboard. Pinning cancels Archive, Ignore and Snooze.
-
-**Favorite**:
-A user mark on a Session. Favoriting cancels Archive, Ignore and Snooze, like Pin. In the TUI, favorites-first (on by default) lifts favorites to the top of their scope, except that Attention sort ranks a favorite only within its tier after urgency and Custom sort keeps manual order; the web sidebar uses favorite only as a tiebreak within its attention tier.
-_Avoid_: star, pin (different concept)
+A user mark that lifts a Session's workspace to the top of its header in every Client, under every sort: every Session sharing the worktree rises with it, in the order it had among them. Lifted workspaces keep the sort's order among themselves, and a header holding one does not move. Pinning cancels Archive, Ignore and Snooze; Archive, Ignore and Snooze clear it.
+_Avoid_: favorite, star
 
 **Unread**:
 A Session with output the user has not looked at since it last changed.
@@ -223,6 +220,16 @@ _Avoid_: server, agent daemon
 **Client**:
 A program that pilots a Daemon: the TUI, the CLI or the Web dashboard. Target (#2734): reaches the Daemon only through its API, holding no Session runtime state. Today the Web dashboard and both local and remote TUI use the Daemon for canonical Session state; the CLI cutover is incomplete.
 _Avoid_: surface, frontend
+
+**Client-only build**:
+An `aoe` build without the Daemon. It cannot start one, so it only pilots a Daemon that is already running. Target (#4504): what Windows ships.
+
+**Pane lifecycle**:
+Creating, respawning and killing the tmux sessions that host a Session's panes, and syncing their environment. Target (#3840): owned by the Daemon.
+_Avoid_: tmux ownership
+
+**Pane I/O**:
+Reading and writing an existing pane without changing its lifecycle: Attach, Live-send, capture and the live preview stream. The TUI does it locally; the Daemon does it for the Web dashboard terminal.
 
 **Remote Daemon**:
 A Daemon on another machine that a Client reaches over the network. Plain Daemon means the one on the user's own machine.

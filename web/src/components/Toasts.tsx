@@ -13,6 +13,7 @@ import { toastBus, type ToastApi, type ToastKind } from "../lib/toastBus";
 import { requestOpenSession } from "../lib/sessionRoute";
 import { openPluginLink } from "../lib/pluginCommands";
 import { isAllowedHref } from "../lib/pluginHref";
+import { BUTTON_INLINE } from "../lib/surfaces";
 
 interface Toast {
   id: number;
@@ -143,12 +144,13 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const pushInfoAction = useCallback(
-    (message: string, label: string, run: () => void) => {
+    (message: string, label: string, run: () => boolean | void) => {
       const id = nextId.current++;
       setToasts((t) => [...t, { id, kind: "info", message, action: { label, run } }]);
       scheduleDismiss(id);
+      return () => dismiss(id);
     },
-    [scheduleDismiss],
+    [scheduleDismiss, dismiss],
   );
 
   const api = useMemo<ToastApi>(
@@ -269,7 +271,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
                     e.stopPropagation();
                     if (t.action!.run() !== false) dismiss(t.id);
                   }}
-                  className="shrink-0 font-medium text-text-primary underline-offset-2 hover:underline cursor-pointer"
+                  className={`${BUTTON_INLINE} shrink-0`}
                 >
                   {t.action.label}
                 </button>

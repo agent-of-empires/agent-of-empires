@@ -1695,6 +1695,28 @@ mod legacy_scope_recovery_tests {
     }
 }
 
+/// Standard system folders directly under $HOME. Several (Downloads, Desktop,
+/// Pictures, Music) are TCC-protected, so opening them prompts. None is ever a
+/// git repo, so the directory browser skips its `.git` probe for them.
+const HOME_SYSTEM_DIRS: &[&str] = &[
+    "Desktop",
+    "Documents",
+    "Downloads",
+    "Movies",
+    "Music",
+    "Pictures",
+    "Public",
+    "Library",
+];
+
+pub(super) fn is_tcc_protected_home_dir(
+    parent: &std::path::Path,
+    name: &str,
+    home: Option<&std::path::Path>,
+) -> bool {
+    home.is_some_and(|home| parent == home && HOME_SYSTEM_DIRS.contains(&name))
+}
+
 pub(super) fn open_read_nonblocking(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
 
@@ -1770,6 +1792,12 @@ fn rename_with_flags(
 /// tokio reads the peer through `LOCAL_PEERCRED`, the macOS counterpart of Linux `SO_PEERCRED`.
 pub(crate) fn unix_peer_uid(stream: &tokio::net::UnixStream) -> std::io::Result<u32> {
     Ok(stream.peer_cred()?.uid())
+}
+
+pub(crate) fn unix_peer_pid(stream: &tokio::net::UnixStream) -> Option<u32> {
+    nix::sys::socket::getsockopt(stream, nix::sys::socket::sockopt::LocalPeerPid)
+        .ok()
+        .and_then(|pid| u32::try_from(pid).ok())
 }
 
 #[cfg(test)]
@@ -2006,6 +2034,33 @@ fn audit_start_id(token: &AuditToken) -> String {
         write!(value, "{word:08x}").unwrap();
     }
     value
+}
+
+pub(super) fn launched_process_matches(
+    pid: u32,
+    entry: &str,
+    birth: Option<&super::ProcessBirthIdentity>,
+) -> bool {
+    let ps = |environment: bool| {
+        let pid = pid.to_string();
+        let mut ps = std::process::Command::new("ps");
+        ps.arg("-ww")
+            .args(environment.then_some("-E"))
+            .args(["-o", "command=", "-p", &pid])
+            .stdin(std::process::Stdio::null());
+        super::run_with_timeout_process_group(&mut ps, std::time::Duration::from_secs(3))
+            .ok()
+            .flatten()
+            .filter(|output| output.status.success())
+            .map(|output| output.stdout)
+    };
+    super::identity_from_ps(
+        ps(true),
+        || ps(false),
+        entry,
+        birth,
+        |birth| super::process_birth_is_live(pid, birth).unwrap_or(false),
+    )
 }
 
 pub(super) fn process_start_id(pid: u32) -> anyhow::Result<Option<String>> {
@@ -3586,8 +3641,11 @@ mod tests {
             "enumeration must include the live leader"
         );
 
-        let guard =
-            super::super::RunnerProcessGuard::capture(pid, Some(birth.fingerprint())).unwrap();
+        let guard = super::super::RunnerProcessGuard::capture(
+            pid,
+            Some(crate::process::process_birth_fingerprint(&birth)),
+        )
+        .unwrap();
         let roots = |guard: &super::super::RunnerProcessGuard| {
             guard
                 .members

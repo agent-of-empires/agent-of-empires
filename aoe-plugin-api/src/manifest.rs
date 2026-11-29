@@ -660,6 +660,9 @@ pub struct UiContribution {
     /// `page` only: the dashboard hands the page the `?link=` value of its URL.
     #[serde(default, skip_serializing_if = "is_false")]
     pub deep_link: bool,
+    /// `pane` only: the worker pushes a stub and renders the content on `ui.pane.render`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub lazy: bool,
 }
 
 /// An opaque page deep-link value: 1 to 128 URL-safe characters, so it never needs escaping.
@@ -832,6 +835,178 @@ fn cli_verb_ok(name: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_')
 }
 
+/// A relative path of plain components, so it cannot leave the config directory.
+fn declaration_rel_path_ok(path: &str) -> bool {
+    use std::path::{Component, Path};
+    (1..=crate::agent_integration::AGENT_HOOK_PATH_MAX).contains(&path.len())
+        && path
+            .chars()
+            .all(|c| !c.is_control() && !matches!(c, ':' | ',' | '\\'))
+        && path.split('/').all(|part| !part.is_empty() && part != ".")
+        && Path::new(path)
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+}
+
+/// A config-directory variable: a launch environment name that is not
+/// credential-shaped, since the host reads its value as a directory.
+fn declaration_config_dir_var_ok(name: &str) -> bool {
+    name.len() <= 64
+        && declaration_env_name_ok(name)
+        && !name.starts_with("XDG_")
+        && !["TOKEN", "SECRET", "KEY", "PASSWORD", "CREDENTIAL", "AUTH"]
+            .iter()
+            .any(|word| name.contains(word))
+}
+
+/// Checks a declared `config_dir_env_var`: well-formed, and declared with a safe
+/// directory in `launch.container_env`, which is where the sandbox mounts it.
+fn validate_config_dir_var(
+    i: usize,
+    table: &str,
+    var: &str,
+    integration: &crate::agent_integration::AgentIntegrationContribution,
+    check: &mut impl FnMut(bool, String),
+) {
+    check(
+        declaration_config_dir_var_ok(var),
+        format!(
+            "agent_integrations[{i}].{table}.config_dir_env_var must be a non-credential \
+             environment variable name"
+        ),
+    );
+    check(
+        integration
+            .launch
+            .as_ref()
+            .and_then(|launch| launch.container_env.get(var))
+            .is_some_and(|dir| crate::agent_integration::container_dir_ok(dir)),
+        format!(
+            "agent_integrations[{i}].{table}.config_dir_env_var must also be a \
+             launch.container_env key whose value is a normalized absolute directory"
+        ),
+    );
+}
+
+fn declaration_text_ok(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= crate::agent_integration::AGENT_HOOK_STRING_MAX
+        && value.chars().all(declaration_character_ok)
+}
+
+fn validate_agent_hooks(
+    i: usize,
+    hooks: &crate::agent_integration::AgentHooksDeclaration,
+    integration: &crate::agent_integration::AgentIntegrationContribution,
+    check: &mut impl FnMut(bool, String),
+) {
+    use crate::agent_integration::{AGENT_HOOK_EVENTS, AGENT_HOOK_EVENTS_MAX};
+    if hooks
+        .events
+        .iter()
+        .any(|event| event.identity_field.is_some())
+    {
+        // The executable names the identity hook's publisher guard; a name the guard
+        // cannot carry would silently lose it.
+        let bare = integration
+            .command
+            .as_deref()
+            .and_then(crate::agent_integration::launch_prefix)
+            .and_then(|(words, _)| words.last().copied())
+            .is_some_and(|program| {
+                !program.is_empty()
+                    && program
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            });
+        check(
+            bare,
+            format!(
+                "agent_integrations[{i}].hooks with an identity_field need a command whose \
+                 executable is a bare name of letters, digits, `.`, `_` and `-`"
+            ),
+        );
+    }
+    check(
+        declaration_rel_path_ok(&hooks.settings_rel_path)
+            && hooks.settings_rel_path.contains('/')
+            && hooks.settings_rel_path.ends_with(".json"),
+        format!(
+            "agent_integrations[{i}].hooks.settings_rel_path must be a relative `.json` file \
+             inside a directory, such as \".example/settings.json\", without `..`"
+        ),
+    );
+    if let Some(var) = &hooks.config_dir_env_var {
+        validate_config_dir_var(i, "hooks", var, integration, check);
+    }
+    check(
+        (1..=AGENT_HOOK_EVENTS_MAX).contains(&hooks.events.len()),
+        format!(
+            "agent_integrations[{i}].hooks.events must hold 1..={AGENT_HOOK_EVENTS_MAX} events"
+        ),
+    );
+    let mut seen = std::collections::HashSet::new();
+    for (j, event) in hooks.events.iter().enumerate() {
+        check(
+            AGENT_HOOK_EVENTS.contains(&event.event.as_str()),
+            format!(
+                "agent_integrations[{i}].hooks.events[{j}].event must be one of {AGENT_HOOK_EVENTS:?}"
+            ),
+        );
+        check(
+            event.status.is_some() || event.identity_field.is_some(),
+            format!(
+                "agent_integrations[{i}].hooks.events[{j}] needs a status or an identity_field"
+            ),
+        );
+        check(
+            event.matcher.as_deref().is_none_or(declaration_text_ok),
+            format!("agent_integrations[{i}].hooks.events[{j}].matcher must be 1..=256 printable characters"),
+        );
+        check(
+            seen.insert((event.event.as_str(), event.matcher.as_deref())),
+            format!("agent_integrations[{i}].hooks.events[{j}] repeats an event and matcher"),
+        );
+        check(
+            event.waiting_tools.len() <= AGENT_HOOK_EVENTS_MAX
+                && event.waiting_tools.iter().all(|tool| declaration_word_ok(tool) && tool.len() <= 128),
+            format!("agent_integrations[{i}].hooks.events[{j}].waiting_tools must be at most 32 plain tool names"),
+        );
+    }
+}
+
+fn validate_agent_trust(
+    i: usize,
+    trust: &crate::agent_integration::AgentTrustDeclaration,
+    integration: &crate::agent_integration::AgentIntegrationContribution,
+    check: &mut impl FnMut(bool, String),
+) {
+    use crate::agent_integration::{parse_trust_pointer, AgentTrustValue};
+    check(
+        declaration_rel_path_ok(&trust.file)
+            && !trust.file.contains('/')
+            && trust.file.ends_with(".json"),
+        format!("agent_integrations[{i}].trust.file must be a single `.json` file name"),
+    );
+    if let Some(var) = &trust.config_dir_env_var {
+        validate_config_dir_var(i, "trust", var, integration, check);
+    }
+    check(
+        parse_trust_pointer(&trust.pointer).is_some(),
+        format!(
+            "agent_integrations[{i}].trust.pointer must be an absolute pointer such as \
+             \"/projects/{{path}}/trusted\" with exactly one `{{path}}` segment and no empty \
+             or numeric segments"
+        ),
+    );
+    if let AgentTrustValue::String(value) = &trust.value {
+        check(
+            declaration_text_ok(value),
+            format!("agent_integrations[{i}].trust.value must be 1..=256 printable characters"),
+        );
+    }
+}
+
 fn validate_agent_declaration(
     i: usize,
     integration: &crate::agent_integration::AgentIntegrationContribution,
@@ -875,6 +1050,8 @@ fn validate_agent_declaration(
         && integration.detection.is_none()
         && integration.reply_fallback.is_none()
         && integration.session_id.is_none()
+        && integration.hooks.is_none()
+        && integration.trust.is_none()
     {
         return;
     }
@@ -885,6 +1062,24 @@ fn validate_agent_declaration(
             .is_some_and(|command| !command.trim().is_empty()),
         format!("agent_integrations[{i}] declarations require a non-blank command"),
     );
+    if let Some(hooks) = &integration.hooks {
+        validate_agent_hooks(i, hooks, integration, check);
+    }
+    if let Some(trust) = &integration.trust {
+        validate_agent_trust(i, trust, integration, check);
+    }
+    if integration.hooks.is_some() && integration.trust.is_some() {
+        check(
+            integration
+                .container_hooks_file()
+                .zip(integration.container_trust_file())
+                .is_none_or(|(hooks, trust)| !std::path::Path::new(&hooks).starts_with(trust)),
+            format!(
+                "agent_integrations[{i}].trust.file must not be, or contain, the sandbox path of \
+                 hooks.settings_rel_path"
+            ),
+        );
+    }
     if let Some(launch) = &integration.launch {
         for (j, alias) in launch.aliases.iter().enumerate() {
             check(!alias.is_empty() && alias.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_') && alias != &integration.tool && !launch.aliases[..j].contains(alias), format!("agent_integrations[{i}].launch.aliases[{j}] must be a unique lowercase agent id"));
@@ -1114,6 +1309,13 @@ impl PluginManifest {
         self.ui
             .iter()
             .any(|u| u.slot == UiSlot::Page && u.id == id && u.deep_link)
+    }
+
+    /// Whether pane `id` is lazy: the host asks the worker for its content when it is opened.
+    pub fn pane_lazy(&self, id: &str) -> bool {
+        self.ui
+            .iter()
+            .any(|u| u.slot == UiSlot::Pane && u.id == id && u.lazy)
     }
 
     pub fn validate(&self) -> Result<(), ManifestError> {
@@ -1418,13 +1620,24 @@ impl PluginManifest {
                     || (integration.launch.is_none()
                         && integration.detection.is_none()
                         && integration.reply_fallback.is_none()
-                        && integration.session_id.is_none()),
+                        && integration.session_id.is_none()
+                        && integration.hooks.is_none()
+                        && integration.trust.is_none()),
                 format!("agent_integrations[{i}] declarations require api_version >= 21"),
             );
             check(
                 self.api_version >= 22 || integration.session_id.is_none(),
                 format!("agent_integrations[{i}].session_id requires api_version >= 22"),
             );
+            for (table, declared) in [
+                ("hooks", integration.hooks.is_some()),
+                ("trust", integration.trust.is_some()),
+            ] {
+                check(
+                    self.api_version >= 28 || !declared,
+                    format!("agent_integrations[{i}].{table} requires api_version >= 28"),
+                );
+            }
             if let Some(delay) = integration
                 .launch
                 .as_ref()
@@ -1762,6 +1975,12 @@ impl PluginManifest {
                 "the mcp.serve capability requires a runtime worker".into(),
             );
         }
+        if self.api_version < 29 {
+            check(
+                self.ui.iter().all(|u| !u.lazy),
+                "lazy requires api_version >= 29".into(),
+            );
+        }
         for key in self.setting_defaults.keys() {
             check(
                 key.contains('.') && !key.starts_with('.') && !key.ends_with('.'),
@@ -1771,6 +1990,10 @@ impl PluginManifest {
         let mut page_ids = std::collections::HashSet::new();
         for (i, u) in self.ui.iter().enumerate() {
             check(!u.id.is_empty(), format!("ui[{i}].id must not be empty"));
+            check(
+                !u.lazy || u.slot == UiSlot::Pane,
+                format!("ui[{i}]: lazy is only valid on a pane slot"),
+            );
             if u.slot != UiSlot::Page {
                 check(
                     u.title.is_none() && u.icon.is_none() && u.entry.is_none() && !u.deep_link,
@@ -2218,6 +2441,30 @@ mod tests {
         ] {
             assert!(!deep_link_value_ok(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn lazy_is_a_pane_only_opt_in() {
+        let pane = |api: u32, extra: &str| {
+            format!("{HEAD}{api}\n\n[[ui]]\nslot = \"pane\"\nid = \"p\"\n{extra}")
+        };
+        let m = PluginManifest::from_toml_str(&pane(29, "lazy = true\n")).expect("parses");
+        assert!(m.pane_lazy("p"));
+        let m = PluginManifest::from_toml_str(&pane(29, "")).expect("parses");
+        assert!(!m.pane_lazy("p"));
+        assert!(!m.pane_lazy("other"));
+        rejects(&[
+            (
+                "lazy before api_version 29",
+                pane(28, "lazy = true\n"),
+                "lazy requires api_version >= 29",
+            ),
+            (
+                "lazy on another slot",
+                format!("{HEAD}29\n\n[[ui]]\nslot = \"card\"\nid = \"c\"\nlazy = true\n"),
+                "lazy is only valid on a pane slot",
+            ),
+        ]);
     }
 
     #[test]

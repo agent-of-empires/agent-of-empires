@@ -96,8 +96,26 @@ const requestCases: RequestCase[] = [
   ],
   [
     "PUT /api/workspace-ordering",
-    () => api.updateWorkspaceOrdering(["a", "b"]),
-    { body: { order: ["a", "b"] }, result: true },
+    () => api.updateWorkspaceOrdering({ repositories: ["/r"] }),
+    { body: { repositories: ["/r"] }, respond: runtimeJson({}), result: { receipt: cursor } },
+  ],
+  [
+    "PATCH /api/sidebar-view",
+    () => api.updateSidebarView({ sort: "name" }),
+    {
+      body: { sort: "name", client: "web" },
+      respond: runtimeJson({ group_by: "project", sort: "name" }),
+      result: { receipt: cursor },
+    },
+  ],
+  [
+    "POST /api/groups",
+    () => api.createGroup("default", "work/api", ["s1"]),
+    {
+      body: { profile: "default", path: "work/api", sessions: ["s1"] },
+      respond: json({ ok: true }),
+      result: { ok: true },
+    },
   ],
   ["POST /api/sessions/s1/terminal?index=0", () => api.ensureTerminal("s1"), { result: { ok: true } }],
   ["POST /api/sessions/s1/container-terminal?index=2", () => api.ensureTerminal("s1", 2, true)],
@@ -178,7 +196,11 @@ const requestCases: RequestCase[] = [
     () => api.getProfileSettings("my work"),
     { respond: json({ description: "x" }), result: { description: "x" } },
   ],
-  ["GET /api/themes", () => api.fetchThemes(), { respond: json(["empire"]), result: ["empire"] }],
+  [
+    "GET /api/themes",
+    () => api.fetchThemes(),
+    { respond: json([{ name: "empire", label: "empire" }]), result: [{ name: "empire", label: "empire" }] },
+  ],
   ["GET /api/themes/My%20Theme", () => api.fetchResolvedTheme("My Theme")],
   ["GET /api/theme/current", () => api.fetchCurrentTheme()],
   [
@@ -598,6 +620,11 @@ const requestCases: RequestCase[] = [
   ["GET /api/plugins/commands", () => api.fetchPluginCommands()],
   ["GET /api/plugins/ui-state", () => api.fetchPluginUiState()],
   [
+    "GET /api/plugins/p/panes/q?session_id=s1",
+    () => api.fetchPluginPane("p", "q", "s1"),
+    { respond: json({ blocks: [] }), result: { blocks: [] } },
+  ],
+  [
     "POST /api/plugins/commands/plugin.a.b/invoke",
     () => api.invokePluginCommand("plugin.a.b", "s1"),
     { body: { session_id: "s1" }, respond: empty(202), result: true },
@@ -831,7 +858,12 @@ const failureCases: [string, () => Promise<unknown>, unknown][] = [
   ["fetchSessions", () => api.fetchSessions(), null],
   ["fetchProjects", () => api.fetchProjects({ profile: "work" }), null],
   ["searchConversations", () => api.searchConversations("q"), []],
-  ["updateWorkspaceOrdering", () => api.updateWorkspaceOrdering([]), false],
+  [
+    "updateWorkspaceOrdering",
+    () => api.updateWorkspaceOrdering({ order: [] }),
+    { receipt: null, failure: "uncertain" },
+  ],
+  ["updateSidebarView", () => api.updateSidebarView({ sort: "custom" }), { receipt: null, failure: "uncertain" }],
   ["getSessionFileContents", () => api.getSessionFileContents("s1", "a"), null],
   ["fetchThemes", () => api.fetchThemes(), []],
   ["fetchAcpAgents", () => api.fetchAcpAgents(), []],
@@ -866,6 +898,38 @@ describe("failure fallbacks", () => {
     expect(await call()).toEqual(fallback);
     offline();
     expect(await call()).toEqual(fallback);
+  });
+});
+
+describe("shared sidebar writes", () => {
+  it.each([
+    ["a stale base", () => api.updateWorkspaceOrdering({ order: [] }), json({}, 409), "conflict"],
+    ["a refusal", () => api.updateSidebarView({ sort: "name" }), json({}, 422), "rejected"],
+    ["no receipt", () => api.updateSidebarView({ sort: "name" }), json({}), "uncertain"],
+    [
+      "a Group at its edge",
+      () => api.reorderGroup({ profile: "p", path: "g" }, "up", []),
+      json({ status: "at_edge" }),
+      "rejected",
+    ],
+  ])("report %s", async (_name, call, response, failure) => {
+    fetchSpy.mockResolvedValueOnce(response);
+    expect(await call()).toEqual({ receipt: null, failure });
+  });
+});
+
+describe("createGroup", () => {
+  it("reports the refusal's status and error code, and a network failure as status 0", async () => {
+    fetchSpy.mockResolvedValueOnce(
+      new Response("{}", { status: 400, headers: { "AoE-Error-Code": "group_sessions_required" } }),
+    );
+    expect(await api.createGroup("default", "g", [])).toEqual({
+      ok: false,
+      status: 400,
+      code: "group_sessions_required",
+    });
+    offline();
+    expect(await api.createGroup("default", "g", ["s1"])).toEqual({ ok: false, status: 0, code: null });
   });
 });
 
@@ -1412,6 +1476,42 @@ describe("createSession errors", () => {
     expect(url).toBe("/api/suggestions/presets?provider_id=acme.sugg&criterion=assigned");
     expect(init?.method).toBe("DELETE");
     expect(init?.body).toBeUndefined();
+  });
+
+  describe("startSuggestions", () => {
+    const items = [
+      { provider_id: "acme.sugg", id: "i1" },
+      { provider_id: "acme.sugg", id: "i2" },
+    ];
+
+    it("posts once and reads each item's status and body like a single start", async () => {
+      fetchSpy.mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            results: [
+              { ...items[0], status: 201, body: { session_id: "s1", title: "Fix it" } },
+              { ...items[1], status: 400, body: { error: "no_project" } },
+            ],
+          }),
+          { status: 200 },
+        ),
+      );
+      expect(await api.startSuggestions(items)).toEqual([
+        { kind: "started", sessionId: "s1", title: "Fix it" },
+        { kind: "no_project" },
+      ]);
+      const [url, init] = fetchSpy.mock.calls.at(-1)!;
+      expect(url).toBe("/api/suggestions/start-batch");
+      expect(JSON.parse(init?.body as string)).toEqual({ items });
+    });
+
+    it("answers every item with the error when the request itself fails", async () => {
+      fetchSpy.mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: "read_only", message: "Read-only mode" }), { status: 403 }),
+      );
+      const results = await api.startSuggestions(items);
+      expect(results.map((r) => r.kind)).toEqual(["error", "error"]);
+    });
   });
 
   describe("startSuggestion", () => {

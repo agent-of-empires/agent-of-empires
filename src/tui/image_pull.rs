@@ -1352,8 +1352,9 @@ mod tests {
             test_support::build_router_for_test(state.clone()),
         )
         .await;
-        let local =
-            PullSource::Daemon(HttpClient::new(DaemonEndpoint::local_unix(socket, None)).unwrap());
+        let local = PullSource::Daemon(
+            HttpClient::new(crate::daemon::local_unix_endpoint(socket, None)).unwrap(),
+        );
         assert!(local.dismiss(&digest).await, "same machine");
         assert_eq!(stored(), Some(digest.clone()), "same machine");
         server.abort();

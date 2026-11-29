@@ -3,6 +3,8 @@
 
 import type { Page } from "@playwright/test";
 
+import { profileFor } from "../../src/lib/__tests__/agentProfileFixtures";
+
 export interface SessionInput extends Record<string, unknown> {
   id: string;
   title?: string;
@@ -11,12 +13,15 @@ export interface SessionInput extends Record<string, unknown> {
 
 export function sessionResponse({ id, title, project_path, ...rest }: SessionInput) {
   const projectPath = project_path ?? `/tmp/${id}`;
+  const tool = typeof rest.tool === "string" ? rest.tool : "claude";
   return {
     id,
     title: title ?? id,
     project_path: projectPath,
-    group_path: projectPath,
-    tool: "claude",
+    // In no Group, as the Daemon creates a session, so Repository shows no Group header of its own.
+    group_path: "",
+    tool,
+    agent_profile: profileFor(tool),
     status: "Idle",
     yolo_mode: false,
     lifecycle_generation: 0,
