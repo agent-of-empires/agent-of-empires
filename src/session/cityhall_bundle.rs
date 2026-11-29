@@ -894,6 +894,10 @@ headers = { Authorization = "Bearer secret-token" }
                 "bad header",
                 vec![ok.clone(), mcp("h", "https://e/x", &[("K", "v\nw")])],
             ),
+            (
+                "bad header name",
+                vec![ok.clone(), mcp("n", "https://e/x", &[("Bad Name", "v")])],
+            ),
             ("duplicate", vec![ok.clone(), ok.clone()]),
         ];
         for (label, servers) in cases {

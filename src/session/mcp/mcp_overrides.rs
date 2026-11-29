@@ -223,6 +223,19 @@ fn check_text(label: &str, value: &str) -> std::result::Result<(), McpWriteError
     Ok(())
 }
 
+/// An RFC 9110 token: ASCII letters, digits and ``!#$%&'*+-.^_`|~``.
+fn check_header_name(name: &str) -> std::result::Result<(), McpWriteError> {
+    let token = !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b));
+    if token {
+        Ok(())
+    } else {
+        invalid("header name must be an RFC 9110 token")
+    }
+}
+
 fn check_url(url: &str) -> std::result::Result<(), McpWriteError> {
     check_text("url", url)?;
     let valid = reqwest::Url::parse(url)
@@ -406,7 +419,7 @@ pub fn reconcile_cityhall_servers(wanted: &[ProjectMcpServer]) -> Result<Vec<Str
             validate_name(&server.name)?;
             check_url(url)?;
             for (name, value) in headers {
-                check_text("header name", name)?;
+                check_header_name(name)?;
                 check_text("header value", value)?;
             }
             Ok(())
