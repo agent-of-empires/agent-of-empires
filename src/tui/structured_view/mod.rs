@@ -1437,7 +1437,7 @@ fn url_resolution(
         return Some(ElicitationResolution::Decline);
     }
     let opened = if crate::acp::elicitations::is_http_url(url) {
-        crate::tui::open_url::open_url(url)
+        crate::util::open_url::open_url(url)
     } else {
         Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
