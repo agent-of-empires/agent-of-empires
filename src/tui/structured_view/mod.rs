@@ -401,9 +401,11 @@ pub async fn run_for_endpoint(
                         apply_ready_ws_messages(&mut state, &mut toast_deadline).await;
                         redraw(terminal, theme, &mut state)?;
                     }
-                    // The channel closed: drop the handle so the arm pends.
+                    // The channel closed: drop the handle so the arm pends. Turn
+                    // boundaries are unobservable now, so drop the lock too.
                     None => {
                         state.ws = None;
+                        state.in_flight = false;
                         redraw(terminal, theme, &mut state)?;
                     }
                 }
