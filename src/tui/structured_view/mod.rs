@@ -355,8 +355,13 @@ pub async fn run_for_endpoint(
     #[cfg(feature = "e2e-tests")]
     crate::tui::app::e2e_render_ack(true)?;
 
+    let mut prev_wake: Option<Instant> = None;
     loop {
         let wake = next_wake(&state, toast_deadline);
+        if repaint_due(prev_wake, Instant::now()) {
+            redraw(terminal, theme, &mut state)?;
+        }
+        prev_wake = wake;
         tokio::select! {
             biased;
             evt = event_stream.next() => {
@@ -419,6 +424,7 @@ pub async fn run_for_endpoint(
                     None => std::future::pending::<()>().await,
                 }
             } => {
+                prev_wake = None;
                 if toast_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                     state.toast = None;
                     toast_deadline = None;
@@ -1109,6 +1115,11 @@ pub(super) fn handle_hover(state: &mut StructuredViewState, col: u16, row: u16) 
 fn next_wake(state: &StructuredViewState, toast_deadline: Option<Instant>) -> Option<Instant> {
     let notice = state.next_notice_deadline().map(Instant::from_std);
     [toast_deadline, notice].into_iter().flatten().min()
+}
+
+/// True when the previous wake deadline elapsed without a redraw.
+fn repaint_due(prev: Option<Instant>, now: Instant) -> bool {
+    prev.is_some_and(|at| at <= now)
 }
 
 /// Messages applied per redraw after the one that woke the loop.
@@ -2115,6 +2126,16 @@ mod tests {
 
     fn composer_text(state: &StructuredViewState) -> String {
         state.composer.lines().join("\n")
+    }
+
+    #[test]
+    fn repaint_due_only_when_the_previous_deadline_elapsed() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(1);
+        assert!(!repaint_due(None, now));
+        assert!(!repaint_due(Some(later), now));
+        assert!(repaint_due(Some(now), now));
+        assert!(repaint_due(Some(now), later));
     }
 
     #[test]
