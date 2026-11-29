@@ -517,8 +517,18 @@ pub fn custom_agent_names(
         .map(|(name, _)| name.as_str())
 }
 
-/// [`resolve_for`] with the session's custom agents, where a custom agent takes the reset alias `session` declares for it.
+/// [`resolve`], except that a custom agent takes the reset alias `session` declares for it.
+/// Plugin declarations never apply here: this decides how the daemon executes prompts.
 pub fn resolve_with_config(
+    key: &str,
+    session: &crate::session::config::SessionConfig,
+) -> &'static AgentProfile {
+    session.clear_alias_profile(key).unwrap_or(resolve(key))
+}
+
+/// The profile clients are shown: [`resolve_for`] with the session's custom agents, where a
+/// custom agent takes the reset alias `session` declares for it.
+pub fn client_profile(
     registry: Arc<crate::plugin::PluginRegistry>,
     key: &str,
     session: &crate::session::config::SessionConfig,
@@ -550,8 +560,8 @@ fn core_profile(key: &str) -> Option<&'static Arc<AgentProfile>> {
     })
 }
 
-/// Resolve a core profile by registry key, the default for an unknown one. Ignores plugins:
-/// use [`resolve_for`] where a plugin may declare the agent.
+/// Resolve a core profile by registry key, the default for an unknown one. Ignores plugins,
+/// so it is what decides how prompts execute; clients get [`resolve_for`].
 pub fn resolve(key: &str) -> &'static AgentProfile {
     core_profile(key).unwrap_or(&DEFAULT)
 }
@@ -570,16 +580,11 @@ pub struct ResolvedProfile {
     pub source: ProfileSource,
 }
 
-/// The profile of a `key` no plugin declares a profile for, which no custom agent can shadow,
-/// so it needs no session config. `None` when a plugin declaration carries a `profile`.
+/// The client profile of a `key` no plugin declares a profile for, which needs no session
+/// config. `None` when a plugin declaration carries a `profile`.
 pub fn resolve_undeclared(key: &str) -> Option<Arc<AgentProfile>> {
     let resolved = resolve_for(crate::plugin::registry(), key, std::iter::empty());
     (!matches!(resolved.source, ProfileSource::Plugin)).then_some(resolved.profile)
-}
-
-/// [`resolve_undeclared`] for a built-in `key`: the profile that needs no session config.
-pub fn resolve_builtin_undeclared(key: &str) -> Option<Arc<AgentProfile>> {
-    is_builtin(key).then(|| resolve_undeclared(key)).flatten()
 }
 
 /// The profile for `key` under `registry`: the declaration of the plugin that wins the tool,
@@ -678,7 +683,7 @@ mod tests {
             ("cursor", "/clear", false),
         ];
         for (agent, text, resets) in cases {
-            let profile = resolve_with_config(empty_registry(), agent, &session);
+            let profile = client_profile(empty_registry(), agent, &session);
             assert_eq!(
                 profile.is_clear_command(text) && profile.clear_requires_driven_reset,
                 resets,
@@ -776,7 +781,7 @@ mod tests {
             "unknown",
             "my-agent",
         ] {
-            let profile = resolve_with_config(empty_registry(), key, &session);
+            let profile = client_profile(empty_registry(), key, &session);
             let value = serde_json::to_value(to_wire(&profile, false)).unwrap();
             let mut keys: Vec<&str> = value
                 .as_object()
@@ -793,7 +798,7 @@ mod tests {
         assert_eq!(claude["clear_aliases"], serde_json::json!(["/clear"]));
         assert_eq!(claude["fullscreen"], true);
         assert!(claude["memory_path_regex"].is_string());
-        let custom = resolve_with_config(empty_registry(), "my-agent", &session);
+        let custom = client_profile(empty_registry(), "my-agent", &session);
         assert_eq!(custom.clear_aliases, ["/new"]);
     }
 

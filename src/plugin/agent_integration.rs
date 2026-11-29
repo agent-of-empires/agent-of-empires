@@ -4149,19 +4149,52 @@ command = "acme-omp-shim"
 
     #[test]
     fn a_custom_agent_named_like_a_plugin_tool_gets_no_plugin_profile() {
-        use crate::acp::agent_profiles::resolve_with_config;
+        use crate::acp::agent_profiles::client_profile;
         let registry = test_registry(&[(
             profile_manifest("acme.new", "fresh", "clear_aliases = [\"/reset\"]\n"),
             true,
         )]);
         let mut session = crate::session::config::SessionConfig::default();
-        let plugin = resolve_with_config(registry.clone(), "fresh", &session);
+        let plugin = client_profile(registry.clone(), "fresh", &session);
         assert_eq!(plugin.clear_aliases, ["/reset"]);
         session
             .custom_agents
             .insert("fresh".into(), "my-fresh".into());
-        let custom = resolve_with_config(registry, "fresh", &session);
+        let custom = client_profile(registry, "fresh", &session);
         assert!(custom.clear_aliases.is_empty());
+    }
+
+    #[test]
+    fn a_plugin_profile_never_changes_how_prompts_execute() {
+        use crate::acp::agent_profiles::{client_profile, resolve_with_config};
+        // (plugin id, tool, declared alias, a prompt that must stay a plain prompt)
+        let cases = [
+            ("aoe.fresh", "fresh", "/reset", "/reset"),
+            ("aoe.claude", "claude", "/wipe", "/wipe"),
+        ];
+        for (id, tool, alias, prompt) in cases {
+            let registry = test_registry(&[(
+                profile_manifest(
+                    id,
+                    tool,
+                    &format!("clear_aliases = [\"{alias}\"]\nclear_requires_driven_reset = true\n"),
+                ),
+                true,
+            )]);
+            let mut session = crate::session::config::SessionConfig::default();
+            session
+                .agent_acp_cmd
+                .insert(tool.into(), "adapter --stdio".into());
+            let shown = client_profile(registry, tool, &session);
+            assert!(shown.is_clear_command(prompt), "{id}: clients see {alias}");
+            let executed = resolve_with_config(tool, &session);
+            assert!(
+                !executed.is_clear_command(prompt),
+                "{id}: daemon ignores {alias}"
+            );
+        }
+        let claude = resolve_with_config("claude", &Default::default());
+        assert!(claude.is_clear_command("/clear"));
     }
 
     #[test]

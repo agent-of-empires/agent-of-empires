@@ -140,7 +140,7 @@ For reply-enabled integrations, the provider report's `reply_keys` must contain 
 
 ### Agent profile (API 33)
 
-`[agent_integrations.profile]` declares how the web dashboard and TUI render and drive the agent's structured view, with the field names of the host's built-in agent profile. It requires `api_version >= 33` and the entry's `command`. Every field is optional.
+`[agent_integrations.profile]` declares how the web dashboard and TUI render the agent's structured view, with the field names of the host's built-in agent profile. It requires `api_version >= 33` and the entry's `command`. Every field is optional.
 
 - Slash commands: `clear_aliases` and `compact_aliases`, each an array of single-token strings starting with `/` (for example `clear_aliases = ["/clear"]`); `clear_requires_driven_reset`.
 - Capabilities: `supports_exit_plan_mode`, `supports_wakeup_tools`, `emits_heartbeat_keepalives`, `supports_subagents`, `todos`, `skills`, `mobile_monitor_only`.
@@ -150,7 +150,7 @@ For reply-enabled integrations, the provider report's `reply_keys` must contain 
 
 A custom agent the user configures with the same name as a plugin's tool shadows that tool, so the plugin's profile does not apply to it.
 
-A profile only changes what the web dashboard and TUI show. It never makes an agent reviewed and never affects approval-mode classification, which follows the host's own profile for the agent id. A plugin profile gains that role once the resolved ACP implementation supplies provenance (#5319).
+A profile only changes the payload the web dashboard and TUI receive. The daemon keeps executing prompts (reset aliases, queue batching) with the host's own profile for the agent id, and a profile never makes an agent reviewed or affects approval-mode classification. A plugin profile gains that role once the resolved ACP implementation supplies provenance (#5319).
 
 Lists hold at most 32 unique, nonempty, printable strings of at most 128 bytes; `memory_path_regex` is at most 256 bytes. The agent key, fullscreen probe, one-shot capture patterns, native config agent, MCP env expansion and legacy mode fallback are not declarable.
 

@@ -156,22 +156,12 @@ pub(crate) enum SessionAgent {
 #[derive(Debug, Clone)]
 pub(crate) struct Classified {
     pub(crate) agent: String,
-    pub(crate) profile: std::sync::Arc<crate::acp::agent_profiles::AgentProfile>,
+    pub(crate) profile: &'static crate::acp::agent_profiles::AgentProfile,
 }
 
 impl SessionAgent {
-    /// The agent's profile under resolved configuration, with any declared reset alias.
-    pub(crate) fn profile_with(
-        &self,
-        registry: &AgentRegistry,
-        session_config: &crate::session::config::SessionConfig,
-        default_agent: &str,
-    ) -> std::sync::Arc<crate::acp::agent_profiles::AgentProfile> {
-        self.classify_with(registry, session_config, default_agent)
-            .profile
-    }
-
-    fn classify_with(
+    /// The agent and its profile under resolved configuration, with any declared reset alias.
+    pub(crate) fn classify_with(
         &self,
         registry: &AgentRegistry,
         session_config: &crate::session::config::SessionConfig,
@@ -189,33 +179,24 @@ impl SessionAgent {
                 )
             }
         };
-        let profile = crate::acp::agent_profiles::resolve_with_config(
-            crate::plugin::registry(),
-            &agent,
-            session_config,
-        );
+        let profile = crate::acp::agent_profiles::resolve_with_config(&agent, session_config);
         Classified { agent, profile }
     }
 
     /// [`Self::profile_with`], naming the agent, for a session whose configuration resolves
     /// from `profile` and `project_path`. A built-in worker skips the configuration read.
     pub(crate) async fn classify(self, profile: &str, project_path: &Path) -> Classified {
-        use crate::acp::agent_profiles::{resolve_builtin_undeclared, resolve_for};
-        // A bundled fallback a plugin declares can be shadowed by a custom agent, so
-        // only an undeclared built-in skips the config read.
-        if let Self::Worker(key) = &self {
-            if let Some(profile) = resolve_builtin_undeclared(key) {
+        use crate::acp::agent_profiles::{is_builtin, resolve};
+        let fallback = match &self {
+            Self::Worker(key) if is_builtin(key) => {
                 return Classified {
                     agent: key.clone(),
-                    profile,
-                };
+                    profile: resolve(key),
+                }
             }
-        }
-        let fallback = match &self {
-            // Fallback for a failed config read: custom agents are unknown.
             Self::Worker(key) => Classified {
                 agent: key.clone(),
-                profile: resolve_for(crate::plugin::registry(), key, std::iter::empty()).profile,
+                profile: resolve(key),
             },
             Self::Next { .. } => self.classify_with(
                 &AgentRegistry::with_defaults(),
