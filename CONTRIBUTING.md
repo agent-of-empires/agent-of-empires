@@ -25,15 +25,15 @@ these guidelines do not guarantee acceptance.
 
 ## Setup
 
-Install Rust, Git, and tmux. Node.js and npm are needed only for the web
-dashboard.
+Install Rust, Git, tmux, and [cargo-nextest](https://nexte.st) (`cargo install
+cargo-nextest --locked`). Node.js and npm are needed only for the web dashboard.
 
 ```sh
 git clone https://github.com/YOUR_USERNAME/agent-of-empires.git
 cd agent-of-empires
 git remote add upstream https://github.com/agent-of-empires/agent-of-empires.git
 cargo build
-cargo test --workspace
+cargo nextest run --workspace
 ```
 
 See [Development](docs/development.md) for local builds, logging, the web dev
@@ -80,7 +80,7 @@ Before requesting review, run:
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace
-cargo test --workspace
+cargo nextest run --workspace
 ```
 
 Web changes have additional checks in [web/AGENTS.md](web/AGENTS.md).
