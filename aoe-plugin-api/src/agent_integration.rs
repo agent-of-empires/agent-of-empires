@@ -276,6 +276,13 @@ pub struct AgentLaunchDeclaration {
     /// cannot be told from a dialog, so a prompt is refused.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ready_markers: Vec<String>,
+    /// Case-insensitive screen substrings that show the agent is blocking input
+    /// on something of its own even though its input box is drawn: a question
+    /// modal, an account limit, a first-run dialog. Any one match refuses the
+    /// prompt, whatever the ready markers say, because a marker can only say
+    /// the box exists, never that the box is the thing accepting input.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_markers: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume: Option<AgentResumeDeclaration>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

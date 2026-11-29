@@ -3148,6 +3148,9 @@ pub(crate) enum TerminalPromptBlocker {
     BypassNotAccepted,
     /// A person's unsent text is in the input box.
     InputLineBusy,
+    /// The agent drew a dialog of its own over the input box; the declaration's
+    /// `blocked_markers` name it.
+    DeclaredBlock,
 }
 
 impl TerminalPromptBlocker {
@@ -3166,11 +3169,24 @@ impl TerminalPromptBlocker {
         }
     }
 
+    /// A blocked marker the tool's own declaration supplies. Ready markers can
+    /// only say the input box exists, so the plugin that knows the agent's
+    /// chrome also names the screens where that box is not the thing taking
+    /// input.
+    pub(crate) fn declared(markers: &[String], screen: &str) -> Option<Self> {
+        let screen = screen.to_lowercase();
+        markers
+            .iter()
+            .any(|marker| screen.contains(marker))
+            .then_some(Self::DeclaredBlock)
+    }
+
     pub(crate) fn code(self) -> &'static str {
         match self {
             Self::FolderNotTrusted => "agent_folder_not_trusted",
             Self::BypassNotAccepted => "agent_bypass_not_accepted",
             Self::InputLineBusy => crate::daemon::ApiErrorCode::InputLineBusy.as_str(),
+            Self::DeclaredBlock => crate::daemon::ApiErrorCode::AgentBlocked.as_str(),
         }
     }
 }
@@ -3192,6 +3208,10 @@ impl std::fmt::Display for TerminalPromptBlocker {
                 "The agent's input box holds text someone typed and has not sent, so the prompt \
                  was not typed. Send it yourself once the box is clear.",
             ),
+            Self::DeclaredBlock => f.write_str(
+                "The agent is showing a dialog of its own, so the prompt was not typed. Answer it \
+                 in the terminal and send the task yourself once the input box is back.",
+            ),
         }
     }
 }
@@ -3211,6 +3231,9 @@ fn pane_accepts_automatic_input(
     crate::tmux::test_helpers::after_screen_captured(pane);
     let screen = crate::tmux::utils::strip_ansi(&capture);
     if let Some(blocker) = TerminalPromptBlocker::detect(&instance.tool, &screen) {
+        return Err(blocker.into());
+    }
+    if let Some(blocker) = TerminalPromptBlocker::declared(&instance.blocked_markers(), &screen) {
         return Err(blocker.into());
     }
     if instance.input_line_of(&capture) == crate::tmux::InputLine::Draft {
@@ -3259,10 +3282,12 @@ fn wait_for_terminal_agent(instance: &Instance, budget: std::time::Duration) -> 
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
     let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    let blocked = instance.blocked_markers();
     let tmux = instance.tmux_session()?;
     let ready = tmux
         .wait_until_ready_unless(remaining, &markers, |screen| {
             TerminalPromptBlocker::detect(&instance.tool, screen)
+                .or_else(|| TerminalPromptBlocker::declared(&blocked, screen))
         })
         .map_err(anyhow::Error::from)?;
     anyhow::ensure!(
@@ -6567,6 +6592,96 @@ ready_markers = ["ask anything"]
                 .is_none(),
             "a shell is not the agent, even with its marker on screen"
         );
+    }
+
+    #[test]
+    fn a_blocked_marker_matches_case_insensitively_and_blocks_nothing_when_empty() {
+        assert_eq!(
+            TerminalPromptBlocker::declared(
+                &["reached the limit".into()],
+                "You HAVE Reached The Limit."
+            ),
+            Some(TerminalPromptBlocker::DeclaredBlock)
+        );
+        assert_eq!(
+            TerminalPromptBlocker::declared(&[], "reached the limit"),
+            None
+        );
+        assert_eq!(
+            TerminalPromptBlocker::declared(&["other".into()], "reached the limit"),
+            None
+        );
+    }
+
+    /// A ready marker says the input box is drawn, not that the box is what
+    /// takes input. A declaration's blocked marker wins over the ready marker on
+    /// the same screen, so a session whose agent drew its own dialog over the
+    /// box is refused with `agent_blocked` instead of receiving a prompt it
+    /// cannot act on.
+    #[test]
+    #[serial_test::serial]
+    fn a_declared_blocked_marker_refuses_automatic_input() {
+        if !crate::tmux::is_tmux_available() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let _app_dir = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let manifest: aoe_plugin_api::PluginManifest = toml::from_str(
+            r#"
+id = "acme.blocked"
+name = "Blocked"
+version = "1.0.0"
+api_version = 32
+[[agent_integrations]]
+tool = "blocked-helper"
+command = "blocked-helper"
+
+[agent_integrations.launch]
+ready_markers = ["ask anything"]
+blocked_markers = ["reached the concurrent session limit"]
+"#,
+        )
+        .unwrap();
+        let _registry =
+            crate::plugin::install_test_registry(vec![crate::plugin::registry::LoadedPlugin {
+                manifest,
+                enabled: true,
+                trust: aoe_plugin_api::TrustLevel::Community,
+                validation: crate::plugin::registry::ValidationState::Local,
+                source: None,
+                dir: None,
+                manifest_hash: String::new(),
+                granted: true,
+            }]);
+
+        let mut inst = terminal_turn_instance("sess-blocked", "term-blocked", "unused");
+        inst.project_path = temp.path().to_string_lossy().to_string();
+        inst.tool = "blocked-helper".into();
+        inst.command = "blocked-helper".into();
+        assert_eq!(
+            inst.blocked_markers(),
+            ["reached the concurrent session limit"]
+        );
+
+        // Both screens carry the ready marker, so only the blocked marker can
+        // refuse this pane.
+        let pane = start_terminal_pane(
+            &inst,
+            "echo 'ask anything'; \
+             echo 'You have reached the concurrent session limit.'; exec cat",
+            false,
+        );
+        let tmux = crate::tmux::Session::from_name(pane.name());
+        let pane_id = tmux
+            .live_pane_target_with_deadline(&crate::tmux::TmuxCommandDeadline::new())
+            .unwrap();
+        let error = pane_accepts_automatic_input(&inst, &tmux, &pane_id)
+            .expect_err("the agent's own dialog refuses the pane");
+        assert_eq!(
+            error.downcast_ref::<TerminalPromptBlocker>(),
+            Some(&TerminalPromptBlocker::DeclaredBlock)
+        );
+        assert_eq!(TerminalPromptBlocker::DeclaredBlock.code(), "agent_blocked");
     }
 
     /// A stored command for the agent's own binary, as a plugin launch writes

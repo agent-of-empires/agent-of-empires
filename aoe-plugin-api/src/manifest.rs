@@ -1160,19 +1160,27 @@ fn validate_agent_declaration(
                 format!("agent_integrations[{i}].launch.container_env[{key:?}] is invalid"),
             );
         }
-        check(
-            launch.ready_markers.len() <= 16,
-            format!("agent_integrations[{i}].launch.ready_markers must declare at most 16 markers"),
-        );
-        for (j, marker) in launch.ready_markers.iter().enumerate() {
+        // Ready and blocked markers are the same kind of value -- on-screen
+        // text compared case-insensitively against a capture -- so they hold to
+        // one set of rules.
+        for (field, markers) in [
+            ("ready_markers", &launch.ready_markers),
+            ("blocked_markers", &launch.blocked_markers),
+        ] {
             check(
-                !marker.trim().is_empty()
-                    && marker.chars().count() <= 128
-                    && marker.chars().all(declaration_character_ok),
-                format!(
-                    "agent_integrations[{i}].launch.ready_markers[{j}] must be a nonempty on-screen string of at most 128 characters"
-                ),
+                markers.len() <= 16,
+                format!("agent_integrations[{i}].launch.{field} must declare at most 16 markers"),
             );
+            for (j, marker) in markers.iter().enumerate() {
+                check(
+                    !marker.trim().is_empty()
+                        && marker.chars().count() <= 128
+                        && marker.chars().all(declaration_character_ok),
+                    format!(
+                        "agent_integrations[{i}].launch.{field}[{j}] must be a nonempty on-screen string of at most 128 characters"
+                    ),
+                );
+            }
         }
         if let Some(hint) = &launch.install_hint {
             check(
@@ -1702,15 +1710,17 @@ impl PluginManifest {
                     ),
                 );
             }
-            if integration
-                .launch
-                .as_ref()
-                .is_some_and(|launch| !launch.ready_markers.is_empty())
-            {
+            if let Some(launch) = integration.launch.as_ref() {
                 check(
-                    self.api_version >= 31,
+                    launch.ready_markers.is_empty() || self.api_version >= 31,
                     format!(
                         "agent_integrations[{i}].launch.ready_markers requires api_version >= 31"
+                    ),
+                );
+                check(
+                    launch.blocked_markers.is_empty() || self.api_version >= 32,
+                    format!(
+                        "agent_integrations[{i}].launch.blocked_markers requires api_version >= 32"
                     ),
                 );
             }

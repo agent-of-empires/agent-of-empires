@@ -494,6 +494,17 @@ pub fn consent_lines(integration: &AgentIntegrationContribution) -> Vec<String> 
                     .join(", ")
             ));
         }
+        if !launch.blocked_markers.is_empty() {
+            lines.push(format!(
+                "  blocked markers: {}",
+                launch
+                    .blocked_markers
+                    .iter()
+                    .map(|value| display_command(value))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
         if !launch.aliases.is_empty() {
             lines.push(format!(
                 "  aliases: {}",
@@ -2453,7 +2464,7 @@ sandbox = "unsupported"
 id = "acme.marker"
 name = "Marker"
 version = "1.0.0"
-api_version = 31
+api_version = 32
 
 [[agent_integrations]]
 tool = "marker-helper"
@@ -2461,6 +2472,7 @@ command = "marker-helper"
 
 [agent_integrations.launch]
 ready_markers = ["Ask anything", "type a message"]
+blocked_markers = ["Reached the concurrent session limit"]
 "#,
         );
         install_test_manifest(
@@ -2513,14 +2525,26 @@ oneshot_flag = "-p"
             ["ask anything", "type a message"]
         );
 
-        // A declaration with no markers cannot tell its input box from a dialog.
+        // The blocked list is resolved the same way and lowercased too, so the
+        // host can match it against a capture and refuse a prompt the ready
+        // markers would have let through.
+        assert_eq!(
+            instance("marker-helper").blocked_markers(),
+            ["reached the concurrent session limit"]
+        );
+
+        // A declaration with no markers cannot tell its input box from a dialog,
+        // and declares nothing that blocks input either.
         assert!(instance("markerless-helper").ready_markers().is_empty());
+        assert!(instance("markerless-helper").blocked_markers().is_empty());
 
         // A built-in keeps the compiled-in table and gains nothing from a plugin.
         assert_eq!(
             instance("claude").ready_markers(),
             crate::agents::ready_markers("claude")
         );
+        // Its dialogs stay in the host's own blocker rules, not in a manifest.
+        assert!(instance("claude").blocked_markers().is_empty());
 
         // The `aoe add --prompt` gate answers the same way before any row exists.
         let declared = |tool: &str| {
@@ -2557,6 +2581,7 @@ oneshot_flag = "-p"
         super::super::reload_registry();
         assert_eq!(declared_launch("marker-helper", std::iter::empty()), None);
         assert!(instance("marker-helper").ready_markers().is_empty());
+        assert!(instance("marker-helper").blocked_markers().is_empty());
     }
 
     /// Two approved providers make the own-name claim ambiguous. A readable
@@ -3325,13 +3350,14 @@ command = "acme-omp-shim"
     /// A marker-only declaration change re-prompts for consent, so the prompt
     /// must show the screen text the user is approving.
     #[test]
-    fn consent_lines_disclose_ready_markers() {
+    fn consent_lines_disclose_marker_text() {
         use aoe_plugin_api::agent_integration::AgentLaunchDeclaration;
         let integration = AgentIntegrationContribution {
             tool: "helper".into(),
             command: Some("helper".into()),
             launch: Some(AgentLaunchDeclaration {
                 ready_markers: vec!["ask anything".into()],
+                blocked_markers: vec!["reached the limit".into()],
                 ..Default::default()
             }),
             ..Default::default()
@@ -3341,6 +3367,14 @@ command = "acme-omp-shim"
             lines
                 .iter()
                 .any(|line| line.contains("ready markers: ask anything")),
+            "{lines:?}"
+        );
+        // A blocked list decides when the host refuses to type, so the install
+        // prompt has to disclose it the same way.
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("blocked markers: reached the limit")),
             "{lines:?}"
         );
     }
