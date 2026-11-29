@@ -843,25 +843,28 @@ impl<S: BroadcastSink> Supervisor<S> {
             terminal,
         } = policy;
         // A real stop owns the Stopped of prompts a restart is still carrying.
-        // The winner claims it on the debt (a Handoff debt keeps its own) before
-        // writing, so a stop arriving meanwhile publishes nothing; a failed
-        // write reopens the debt for the retry.
+        // The winner claims it on the debt (a Handoff debt keeps its own) under
+        // the carrier's lock, so a stop arriving meanwhile publishes nothing; a
+        // failed write reopens the debt for the retry.
         let lease = lock_recover(&self.lifecycle).current_lease(session_id);
         let debt_publishes = lease
             .as_ref()
             .and_then(|lease| lease.pending_stop_completion())
             .is_some_and(|debt| debt.terminal == StopTerminal::Publish);
+        let claim = || {
+            if let (false, Some(lease)) = (debt_publishes, &lease) {
+                lease.owe_stop_completion_with(Some("user_stopped"), StopTerminal::Published);
+            }
+        };
         let terminal = if terminal == StopTerminal::Publish
             && observed.is_none()
             && self.drop_carried_prompts(
                 session_id,
                 expected.and_then(|target| target.lease.as_ref()),
+                claim,
             )
             && !debt_publishes
         {
-            if let Some(lease) = &lease {
-                lease.owe_stop_completion_with(Some("user_stopped"), StopTerminal::Published);
-            }
             let persisted = super::publish_next_persisted(
                 self.sink.as_ref(),
                 &self.next_seqs,
@@ -2022,6 +2025,38 @@ mod tests {
             })
             .collect();
         assert_eq!(stopped, ["user_stopped"]);
+    }
+
+    /// A second stop finishing between the carrier's removal and the inline
+    /// write finds the claim and publishes nothing.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_second_stop_after_the_carrier_is_cleared_publishes_nothing() {
+        let _home = isolate_home();
+        let (inner, store, _rx, _store_tmp) = channel_sink();
+        let sup = Supervisor::new(inner.clone());
+        let id = "claimed-in-carrier-lock";
+        let (client, _client_tx) =
+            crate::acp::acp_client::AcpClient::fake_for_test(AcpSessionId(id.into()));
+        let lease = sup
+            .test_install_handle(id, client, WorkerKind::Attached, None)
+            .await;
+        lease.set_carried_prompts(crate::acp::acp_client::CarriedPrompts::for_test(&["a"]));
+        let (seqs, racer_lease) = (Arc::clone(&sup.next_seqs), lease.clone());
+        *sup.carried_cleared_hook.lock().unwrap() = Some(Box::new(move || {
+            racer_lease.owe_stop_completion_with(Some("user_stopped"), StopTerminal::Publish);
+            assert!(finish_stop_completion(&*inner, &seqs, &racer_lease));
+        }));
+        sup.shutdown(id).await.unwrap();
+        sup.retry_pending_teardowns().await;
+        let stopped = store
+            .replay_from(id, 0)
+            .into_iter()
+            .filter(
+                |(_, event)| matches!(event, Event::Stopped { reason } if reason == "user_stopped"),
+            )
+            .count();
+        assert_eq!(stopped, 1);
     }
 
     /// The winner's claim is reopened for the retry when its write fails.

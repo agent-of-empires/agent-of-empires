@@ -297,6 +297,9 @@ pub struct Supervisor<S: BroadcastSink> {
     agent_key_gate: std::sync::Mutex<Option<test_support::AgentKeyGate>>,
     #[cfg(test)]
     prompt_publish_gate: std::sync::Mutex<Option<Arc<tokio::sync::Barrier>>>,
+    /// Runs once right after a stop empties the carried prompts.
+    #[cfg(test)]
+    carried_cleared_hook: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Build-stale sessions draining a turn before the reconciler respawns them.
     respawn_pending: SharedSet,
     /// Sessions parked on a compatibility rejection, keyed to the failing binary.
@@ -608,6 +611,8 @@ impl<S: BroadcastSink> Supervisor<S> {
             agent_key_gate: std::sync::Mutex::new(None),
             #[cfg(test)]
             prompt_publish_gate: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            carried_cleared_hook: std::sync::Mutex::new(None),
             respawn_pending: Arc::default(),
             incompatible_binaries: Arc::default(),
             force_respawn: Arc::default(),

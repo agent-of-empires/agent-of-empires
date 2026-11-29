@@ -151,9 +151,19 @@ impl CarriedPrompts {
 
     /// Like `clear`, and refuses every later `extend`.
     pub(crate) fn close_and_clear(&self) -> bool {
+        self.close_and_clear_with(|| {})
+    }
+
+    /// Like `close_and_clear`; `claim` runs under the list's lock when
+    /// prompts remained, so taking them and owning their `Stopped` is one step.
+    pub(crate) fn close_and_clear_with(&self, claim: impl FnOnce()) -> bool {
         let mut state = self.0.lock().expect("carried prompts mutex");
         state.closed = true;
-        !std::mem::take(&mut state.prompts).is_empty()
+        let taken = !std::mem::take(&mut state.prompts).is_empty();
+        if taken {
+            claim();
+        }
+        taken
     }
 
     #[cfg(test)]
