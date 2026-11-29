@@ -1517,6 +1517,7 @@ impl SessionService {
     /// session's first user prompt (`seq`); `text` unchanged otherwise.
     async fn with_default_instructions(&self, id: &str, text: &str, seq: Option<u64>) -> String {
         let Some(seq) = seq else {
+            tracing::warn!(target: "server.session_service", session = %id, "default instructions skipped: prompt not persisted");
             return text.to_string();
         };
         let (profile, project_path) = {
@@ -1532,19 +1533,20 @@ impl SessionService {
         let store = Arc::clone(&self.acp_event_store);
         let sid = id.to_string();
         let joined = tokio::task::spawn_blocking(move || {
-            let instructions =
-                crate::session::resolve_config_with_repo_or_warn(&profile, &project_path)
-                    .session
-                    .default_instructions;
-            let is_first = store.first_user_prompt_seq(&sid) == Some(seq);
-            (instructions, is_first)
+            if store.first_user_prompt_seq(&sid) != Some(seq) {
+                return None;
+            }
+            crate::session::resolve_config_with_repo_or_warn(&profile, &project_path)
+                .session
+                .default_instructions
         })
         .await;
         match joined {
-            Ok((instructions, is_first)) => {
-                prepend_instructions(instructions.as_deref(), is_first, text)
+            Ok(instructions) => prepend_instructions(instructions.as_deref(), true, text),
+            Err(e) => {
+                tracing::warn!(target: "server.session_service", session = %id, error = %e, "default instructions skipped: config load failed");
+                text.to_string()
             }
-            Err(_) => text.to_string(),
         }
     }
 
