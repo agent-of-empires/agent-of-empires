@@ -37,6 +37,7 @@ const StructuredView = lazyView(() => import("./acp/StructuredView").then((m) =>
 interface Props {
   /** Start a Session, for a queued row's "Start and send". */
   onStartSession?: (sessionId: string) => void;
+  onRestoreTrashed?: (sessionId: string) => Promise<boolean> | void;
   readOnly: boolean;
   view: RightPanelView;
   pluginPanes: PluginPane[];
@@ -100,6 +101,7 @@ function layerClass(active: boolean): string {
  *  surface owns keyboard input. */
 export function MobileMainPane({
   onStartSession,
+  onRestoreTrashed,
   readOnly,
   view,
   pluginPanes,
@@ -221,6 +223,7 @@ export function MobileMainPane({
                 sessions={sessions.filter((session) => session.view !== "structured")}
                 persistent={webSettings.persistentTerminals}
                 maxPersistentTerminals={webSettings.maxPersistentTerminals}
+                onRestoreTrashed={onRestoreTrashed}
               />
             </div>
           )}
@@ -239,6 +242,7 @@ export function MobileMainPane({
               readOnly={readOnly}
               active={view === "paired"}
               mode={shellMode}
+              onRestoreTrashed={onRestoreTrashed}
             />
           </div>
         )}

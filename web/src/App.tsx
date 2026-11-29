@@ -2421,6 +2421,7 @@ function AppContent({
           session={(shell && sessionById.get(shell.sessionId)) ?? null}
           terminalIndex={shell?.index ?? 0}
           mode={shell ? shellModeFor(shell.sessionId, shell.index) : "host"}
+          onRestoreTrashed={(id) => handleRestoreSession(trashedWorkspaceRestoreIds(workspaces, id))}
         />
       );
     };
@@ -2520,6 +2521,7 @@ function AppContent({
                       sessions={sessions.filter((session) => session.view !== "structured")}
                       persistent={webSettings.persistentTerminals}
                       maxPersistentTerminals={webSettings.maxPersistentTerminals}
+                      onRestoreTrashed={(id) => handleRestoreSession(trashedWorkspaceRestoreIds(workspaces, id))}
                     />
                   )}
                 </div>
@@ -2792,6 +2794,7 @@ function AppContent({
       return (
         <MobileMainPane
           onStartSession={(id) => void handleStartSession(id)}
+          onRestoreTrashed={(id) => handleRestoreSession(trashedWorkspaceRestoreIds(workspaces, id))}
           readOnly={caps.readOnly}
           view={rightPanelView}
           pluginPanes={pluginPanes}

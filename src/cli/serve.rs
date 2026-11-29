@@ -1105,18 +1105,39 @@ pub fn read_serve_funnel() -> crate::server::tunnel::FunnelReach {
     }
 }
 
-/// The sentence Remote Access and `aoe serve --status` show while the Funnel URL is withdrawn.
-pub fn funnel_notice(reach: crate::server::tunnel::FunnelReach) -> Option<&'static str> {
+/// Where a Funnel notice is shown, so the restart hint names that surface's own step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoticeSurface {
+    Tui,
+    Cli,
+}
+
+/// The sentence shown while the Funnel URL is withdrawn, worded for `surface`.
+pub fn funnel_notice(
+    reach: crate::server::tunnel::FunnelReach,
+    surface: NoticeSurface,
+) -> Option<&'static str> {
     use crate::server::tunnel::FunnelReach;
-    match reach {
-        FunnelReach::Ours => None,
-        FunnelReach::Lost => Some(
+    match (reach, surface) {
+        (FunnelReach::Ours, _) => None,
+        (FunnelReach::Lost, NoticeSurface::Tui) => Some(
             "Tailscale Funnel now routes to another server. This dashboard is reachable from this machine only. Restart Remote Access once the other server stops.",
         ),
-        FunnelReach::Unknown => Some(
+        (FunnelReach::Lost, NoticeSurface::Cli) => Some(
+            "Tailscale Funnel now routes to another server. This dashboard is reachable from this machine only. Restart `aoe serve` once the other server stops.",
+        ),
+        (FunnelReach::Unknown, _) => Some(
             "Tailscale isn't answering, so the Funnel link is hidden until it does. This dashboard is reachable from this machine only for now.",
         ),
     }
+}
+
+/// The `Funnel:` line of `aoe serve --status`, only for tailscale mode with a notice.
+fn funnel_status_line(mode: &str, reach: crate::server::tunnel::FunnelReach) -> Option<String> {
+    if mode != "tailscale" {
+        return None;
+    }
+    funnel_notice(reach, NoticeSurface::Cli).map(|notice| format!("Funnel: {notice}"))
 }
 
 fn read_serve_mode_label() -> Option<&'static str> {
@@ -2495,6 +2516,18 @@ async fn replay_managed_launch(
         },
     )?;
     validate_launch_args(&launch.profile, &args).await?;
+    // Refuse a disallowed Funnel port before the running Daemon is stopped.
+    if let Some(port) = args.funnel_port {
+        use crate::server::tunnel::{preflight_funnel_port, skips_tailscale, tailscale_probe};
+        let skipped = skips_tailscale(
+            args.no_tailscale,
+            args.tunnel_name.as_deref(),
+            args.tunnel_url.as_deref(),
+        );
+        if !skipped && tailscale_probe().await.use_funnel()? {
+            preflight_funnel_port(port.number()).await?;
+        }
+    }
     retain_rollback_launch(&transaction, &launch, predecessor_passphrase.as_deref())?;
 
     if announce {
@@ -2970,10 +3003,8 @@ fn print_local_status() -> Result<()> {
     } else {
         println!("URL:    (serve.url missing)");
     }
-    if mode == "tailscale" {
-        if let Some(notice) = funnel_notice(read_serve_funnel()) {
-            println!("Funnel: {notice}");
-        }
+    if let Some(line) = funnel_status_line(mode, read_serve_funnel()) {
+        println!("{line}");
     }
     if let Some(p) = log_path {
         println!("Log:    {}", p.display());
@@ -3002,6 +3033,25 @@ pub fn cached_serve_mode_label() -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn funnel_status_line_uses_cli_wording() {
+        use crate::server::tunnel::FunnelReach;
+        let lost = super::funnel_status_line("tailscale", FunnelReach::Lost).unwrap();
+        assert!(lost.starts_with("Funnel: "));
+        assert!(lost.contains("aoe serve"));
+        assert!(!lost.contains("Remote Access"));
+
+        let unknown = super::funnel_status_line("tailscale", FunnelReach::Unknown).unwrap();
+        assert!(unknown.starts_with("Funnel: Tailscale isn't answering"));
+
+        assert_eq!(
+            super::funnel_status_line("tailscale", FunnelReach::Ours),
+            None
+        );
+        assert_eq!(super::funnel_status_line("local", FunnelReach::Lost), None);
+        assert_eq!(super::funnel_status_line("tunnel", FunnelReach::Lost), None);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn daemon_readiness_outcomes() {
         use std::os::unix::process::ExitStatusExt;
