@@ -1268,6 +1268,10 @@ mod tests {
         let name = tmux::Session::generate_name(&inst.id, &inst.title);
         let cache = crate::tmux::SessionCacheGuard::capture();
         cache.force_present(&[name.as_str()]);
+        if !tmux_available() {
+            eprintln!("skipping: tmux not available");
+            return;
+        }
         let _pane = spawn_pane(&name, "sleep 300");
         let metadata = agent_pane_metadata("claude", Some(100));
         write_hook_status(&inst.id, "idle");
@@ -1320,6 +1324,10 @@ mod tests {
         let name = tmux::Session::generate_name(&inst.id, &inst.title);
         let cache = crate::tmux::SessionCacheGuard::capture();
         cache.force_present(&[name.as_str()]);
+        if !tmux_available() {
+            eprintln!("skipping: tmux not available");
+            return;
+        }
         let _pane = spawn_pane(&name, "echo rules-marker; sleep 300");
         assert!(wait_for_pane(&name, "rules-marker"));
         let metadata = agent_pane_metadata("claude", Some(100));
