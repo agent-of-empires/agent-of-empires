@@ -487,6 +487,9 @@ impl NativeRuntime {
     }
 
     /// Mark a projection input changed by a writer that does not request a publish.
+    /// Current writers: `set_dormant_in_memory`, the identity poller drain, the smart-rename
+    /// sets (`InflightGuard`, `try_smart_rename`, manual rename). A new writer of state
+    /// `project_sessions` reads must call this, or the change waits for the safety net.
     pub(crate) fn bump_projection(&self) {
         self.projection_generation.fetch_add(1, Ordering::SeqCst);
     }
