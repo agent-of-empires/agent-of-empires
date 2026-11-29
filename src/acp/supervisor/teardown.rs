@@ -851,7 +851,10 @@ impl<S: BroadcastSink> Supervisor<S> {
             .is_some_and(|debt| debt.terminal == StopTerminal::Publish);
         let terminal = if terminal == StopTerminal::Publish
             && observed.is_none()
-            && self.drop_carried_prompts(session_id)
+            && self.drop_carried_prompts(
+                session_id,
+                expected.and_then(|target| target.lease.as_ref()),
+            )
             && !debt_publishes
             && super::publish_next_persisted(
                 self.sink.as_ref(),
@@ -1741,6 +1744,58 @@ mod tests {
                 .collect();
             assert_eq!(stopped, ["user_stopped"], "debt_first: {debt_first}");
             assert!(carried.take().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_stale_stop_leaves_a_replacements_carried_prompts_alone() {
+        let _home = isolate_home();
+        for stale in [true, false] {
+            let (sink, store, _rx, _store_tmp) = channel_sink();
+            let sup = Supervisor::new(sink);
+            let id = "stale-stop";
+            let fake = |sup: &Supervisor<_>| {
+                let (client, tx) =
+                    crate::acp::acp_client::AcpClient::fake_for_test(AcpSessionId(id.into()));
+                let _ = sup;
+                (client, tx)
+            };
+            let (client, _tx_a) = fake(&sup);
+            let retired = sup
+                .test_install_handle(id, client, WorkerKind::Attached, None)
+                .await;
+            sup.test_remove_worker(id).await;
+            let (client, _tx_b) = fake(&sup);
+            let current = sup
+                .test_install_handle(id, client, WorkerKind::Attached, None)
+                .await;
+            let carried = crate::acp::acp_client::CarriedPrompts::for_test(&["a"]);
+            current.set_carried_prompts(carried.clone());
+            let target = RetirementTarget {
+                lease: Some(if stale { retired } else { current }),
+                identity: None,
+                scopes: Vec::new(),
+                prime: crate::acp::runner_lifecycle::PrimeOwnership::NotPrime,
+                journalled: false,
+            };
+            let result = sup
+                .shutdown_captured_and_wait(id, &target, std::time::Duration::from_secs(5))
+                .await;
+            let stopped = store
+                .replay_from(id, 0)
+                .into_iter()
+                .filter(|(_, event)| matches!(event, Event::Stopped { .. }))
+                .count();
+            if stale {
+                assert!(result.is_err(), "{result:?}");
+                assert!(!carried.is_empty());
+                assert_eq!(stopped, 0);
+            } else {
+                result.unwrap();
+                assert!(carried.is_empty());
+                assert_eq!(stopped, 1);
+            }
         }
     }
 

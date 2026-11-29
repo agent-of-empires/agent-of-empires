@@ -16,7 +16,7 @@ use crate::acp::acp_client::{
 use crate::acp::approvals::{ApprovalDecision, Nonce};
 use crate::acp::elicitations::ElicitationResolution;
 use crate::acp::event_store::AttachmentBlob;
-use crate::acp::runner_lifecycle::{StopTerminal, WorkerPhase};
+use crate::acp::runner_lifecycle::{Lease, StopTerminal, WorkerPhase};
 use crate::acp::state::{Event, TurnIdentity};
 
 impl<S: BroadcastSink> Supervisor<S> {
@@ -236,8 +236,17 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     /// Drops the prompts a restart is still handing to its replacement worker,
     /// from either side of the replacement's admission. True if any remained,
-    /// which makes the caller owner of their `Stopped`.
-    pub(super) fn drop_carried_prompts(&self, session_id: &str) -> bool {
+    /// which makes the caller owner of their `Stopped`. A stop captured for
+    /// another lease than the current one drops nothing.
+    pub(super) fn drop_carried_prompts(&self, session_id: &str, captured: Option<&Lease>) -> bool {
+        if captured.is_some_and(|captured| {
+            lock_recover(&self.lifecycle)
+                .current_lease(session_id)
+                .as_ref()
+                != Some(captured)
+        }) {
+            return false;
+        }
         let from_restart = lock_recover(&self.restart_requests)
             .get(session_id)
             .is_some_and(|(.., carried)| carried.close_and_clear());
@@ -278,7 +287,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     /// User-initiated "Force stop".
     pub async fn force_end_turn(&self, session_id: &str) {
         debug!(target: "acp.supervisor", session = %session_id, "force stop requested");
-        let _ = self.drop_carried_prompts(session_id);
+        let _ = self.drop_carried_prompts(session_id, None);
         let delivered = match self.client_for_session(session_id).await {
             Ok(client) => {
                 client.discard_unassigned_prompts();
