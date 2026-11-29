@@ -1985,8 +1985,7 @@ struct CarriedFixture {
     carried: CarriedPrompts,
     event_rx: mpsc::Receiver<Event>,
     prompt_rx: mpsc::UnboundedReceiver<String>,
-    /// Answers the turn the agent is holding.
-    /// The `result` or `error` member that answers the held turn.
+    /// The `result` or `error` member that answers the turn the agent is holding.
     answer_tx: mpsc::UnboundedSender<&'static str>,
     agent: tokio::task::JoinHandle<()>,
     connection: tokio::task::JoinHandle<()>,
