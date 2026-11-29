@@ -135,11 +135,12 @@ impl CarriedPrompts {
     }
 
     /// Ends the turns of the remaining prompts in one step: `ended` runs under
-    /// the list's lock, and the prompts drop only if it returns true. Nothing
-    /// pops or stops them meanwhile, so the turns end once.
-    pub(crate) fn end_turns(&self, ended: impl FnOnce() -> bool) {
+    /// the list's lock, then the prompts drop. Nothing pops or stops them
+    /// meanwhile, so the turns end once.
+    pub(crate) fn end_turns(&self, ended: impl FnOnce()) {
         let mut state = self.0.lock().expect("carried prompts mutex");
-        if !state.prompts.is_empty() && ended() {
+        if !state.prompts.is_empty() {
+            ended();
             state.prompts.clear();
         }
     }

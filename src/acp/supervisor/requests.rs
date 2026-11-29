@@ -288,8 +288,9 @@ impl<S: BroadcastSink> Supervisor<S> {
                     None => orphaned = true,
                 }
             }
-            true
         });
+        // Inserted after the carrier lock drops: the set never nests inside it.
+        // A stop in between finds nothing to own, and the drain still settles once.
         if orphaned {
             lock_recover(&self.orphan_stops).insert(session_id.to_string());
         }
