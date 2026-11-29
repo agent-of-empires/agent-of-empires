@@ -636,6 +636,7 @@ pub(crate) fn sandbox_needing_login(home: &Path, inst: &mut crate::session::Inst
         before_start_env: Vec::new(),
         before_start_hook_env: Vec::new(),
         container_workdir: None,
+        workspace_root_identity: None,
     });
     shared
 }

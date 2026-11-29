@@ -185,6 +185,30 @@ impl SessionState {
             FsPolicy::new(roots)
         })
     }
+
+    /// Fails when the pinned cwd root is not the directory the sandbox
+    /// container was created against. Runs on every launch and reattach, so a
+    /// policy reused across a container recreation is rechecked.
+    fn verify_fs_root(
+        &self,
+        cwd: &Path,
+        expected: Option<crate::session::DirectoryIdentity>,
+    ) -> Result<(), AcpError> {
+        let Some(expected) = expected else {
+            return Ok(());
+        };
+        let verified = self
+            .fs_roots
+            .get()
+            .is_some_and(|roots| roots.verify_root(&expected).is_ok());
+        if verified {
+            Ok(())
+        } else {
+            Err(AcpError::FsRootIdentityMismatch {
+                path: cwd.to_path_buf(),
+            })
+        }
+    }
 }
 
 impl Default for SessionState {
@@ -599,6 +623,13 @@ impl AcpClient {
         }
         let state = Arc::<SessionState>::default();
         state.pin_fs_roots(&config.cwd, &config.additional_dirs);
+        state.verify_fs_root(
+            &config.cwd,
+            config
+                .sandbox_info
+                .as_ref()
+                .and_then(|info| info.workspace_root_identity),
+        )?;
         let sandbox = match &config.sandbox_info {
             // Resolving the workdir touches git2 and may shell out to docker.
             Some(info) => {
@@ -847,6 +878,13 @@ impl AcpClient {
             .get(&spec.agent_key)
             .map(|agent| agent.command.clone())
             .unwrap_or_default();
+        spec.state.pin_fs_roots(&spec.cwd, &spec.additional_dirs);
+        spec.state.verify_fs_root(
+            &spec.cwd,
+            spec.sandbox
+                .as_ref()
+                .and_then(|(sandbox, _)| sandbox.sandbox_info.workspace_root_identity),
+        )?;
         let launch = Launch {
             session_id,
             mode,
@@ -1387,6 +1425,30 @@ mod fs_roots_tests {
             Err(AcpError::ProjectPathMissing { path }) => assert_eq!(path, missing),
             other => panic!("expected ProjectPathMissing, got {:?}", other.err()),
         }
+    }
+
+    #[test]
+    fn verify_fs_root_checks_the_recorded_identity_on_every_call() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().join("wt");
+        std::fs::create_dir(&root).unwrap();
+        let recorded = crate::session::AnchoredDir::open_traversal(&root)
+            .unwrap()
+            .directory_identity()
+            .unwrap();
+        let other = crate::session::DirectoryIdentity {
+            ino: recorded.ino + 1,
+            ..recorded
+        };
+        let state = SessionState::default();
+        state.pin_fs_roots(&root, &[]);
+
+        state.verify_fs_root(&root, None).unwrap();
+        state.verify_fs_root(&root, Some(recorded)).unwrap();
+        assert!(matches!(
+            state.verify_fs_root(&root, Some(other)),
+            Err(AcpError::FsRootIdentityMismatch { .. })
+        ));
     }
 
     #[test]

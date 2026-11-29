@@ -93,14 +93,15 @@ pub(crate) use instance::DestinationContainerDeferred;
 pub use instance::LastError;
 pub use instance::{
     compose_initial_prompt, AuxiliaryObservation, AuxiliaryTarget, ConversationBinding,
-    ConversationProvenance, DetectionState, EnsureReadyError, EnsureReadyOutcome, ExecutionBinding,
-    ExecutionLocation, Instance, LaunchSidOutcome, LegacyToolAdoption, LegacyToolIdentity,
-    LegacyToolObservation, LifecycleOperation, LifecycleReservation, LifecycleReservationError,
-    ManagedResumeCause, PaneObservation, PanePresence, PendingInitialTurn, PluginCreateIdempotency,
-    PollerStart, SandboxInfo, SandboxLoginRequired, SandboxLoginUnsupported, SessionBucket,
-    SessionGone, StartBlocked, StartOutcome, Status, SuggestionOrigin, TerminalInfo,
-    TmuxServerIdentity, View, WorkspaceInfo, WorkspaceRepo, WorktreeInfo, MAX_INITIAL_PROMPT_BYTES,
-    TMUX_SERVER_UNREACHABLE_ERROR, TMUX_SESSION_GONE_ERROR,
+    ConversationProvenance, DetectionState, DirectoryIdentity, EnsureReadyError,
+    EnsureReadyOutcome, ExecutionBinding, ExecutionLocation, Instance, LaunchSidOutcome,
+    LegacyToolAdoption, LegacyToolIdentity, LegacyToolObservation, LifecycleOperation,
+    LifecycleReservation, LifecycleReservationError, ManagedResumeCause, PaneObservation,
+    PanePresence, PendingInitialTurn, PluginCreateIdempotency, PollerStart, SandboxInfo,
+    SandboxLoginRequired, SandboxLoginUnsupported, SessionBucket, SessionGone, StartBlocked,
+    StartOutcome, Status, SuggestionOrigin, TerminalInfo, TmuxServerIdentity, View, WorkspaceInfo,
+    WorkspaceRepo, WorktreeInfo, MAX_INITIAL_PROMPT_BYTES, TMUX_SERVER_UNREACHABLE_ERROR,
+    TMUX_SESSION_GONE_ERROR,
 };
 pub(crate) use instance::{
     duplicate_session_error, is_duplicate_session, persist_session_with_storage,
