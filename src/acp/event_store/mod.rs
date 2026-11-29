@@ -21,7 +21,7 @@ use crate::events;
 
 pub use account_limits::{AccountState, WindowLimit};
 pub use attachments::AttachmentBlob;
-pub use rate_limit::RateLimitPark;
+pub use rate_limit::{RateLimitPark, ResetProvenance};
 pub use replay::ReplayPage;
 pub use search::ContentHit;
 pub use turns::{TerminalRepairProbe, UnresolvedBackgroundAgentLaunch};
@@ -61,6 +61,7 @@ const BACKGROUND_WORK_EVENTS: &[(&str, &str, &str, &[&str])] = &[
         "agent_id",
         &[],
     ),
+    ("WorkflowRunStarted", "WorkflowRunFinished", "run_id", &[]),
 ];
 
 /// How often (in seqs) a session's completed background work is swept, which
@@ -68,7 +69,8 @@ const BACKGROUND_WORK_EVENTS: &[(&str, &str, &str, &[&str])] = &[
 const COMPLETED_WORK_SWEEP_INTERVAL: u64 = 64;
 
 /// Rows the retention prune keeps: the non-substantive events above, plus the
-/// background work events of [`BACKGROUND_WORK_EVENTS`].
+/// background work events of [`BACKGROUND_WORK_EVENTS`] and a run's latest
+/// progress (one row per run, see [`replace_run_progress`]).
 const RETENTION_PINNED_EVENT_DISCRIMINANTS: &[&str] = &[
     "AvailableCommandsUpdated",
     "ModesAvailable",
@@ -82,6 +84,9 @@ const RETENTION_PINNED_EVENT_DISCRIMINANTS: &[&str] = &[
     "BackgroundAgentCompleted",
     "BackgroundTaskStarted",
     "BackgroundTaskFinished",
+    "WorkflowRunStarted",
+    "WorkflowRunFinished",
+    "WorkflowRunProgress",
     "SubagentUpdated",
 ];
 
@@ -236,12 +241,57 @@ impl EventStore {
     pub fn record(&self, session_id: &str, seq: u64, event: &Event) -> Result<()> {
         let json = serde_json::to_string(event)
             .with_context(|| format!("serialise event for {session_id}@{seq}"))?;
+        self.record_json(session_id, seq, event, json)
+    }
+
+    /// Append a `RateLimit` whose reset was copied from an earlier event, stamped with when that
+    /// reset was originally reported and the window it was reported for. Only an inherited reset
+    /// carries the stamp; any other `RateLimit` is observed when it is recorded.
+    pub fn record_inherited_rate_limit(
+        &self,
+        session_id: &str,
+        seq: u64,
+        event: &Event,
+        observed_at_ms: i64,
+        source_window: &str,
+    ) -> Result<()> {
+        let json = inherited_json(session_id, seq, event, observed_at_ms, source_window)?;
+        self.record_json(session_id, seq, event, json)
+    }
+
+    /// [`Self::record_inherited_rate_limit`] with the event's own recorded time.
+    #[cfg(test)]
+    pub(crate) fn record_inherited_rate_limit_at(
+        &self,
+        session_id: &str,
+        seq: u64,
+        event: &Event,
+        observed_at_ms: i64,
+        source_window: &str,
+        created_at_ms: i64,
+    ) -> Result<()> {
+        let json = inherited_json(session_id, seq, event, observed_at_ms, source_window)?;
+        events::insert_event(
+            &self.conn(),
+            &self.schema,
+            session_id,
+            seq,
+            &json,
+            created_at_ms,
+        )?;
+        Ok(())
+    }
+
+    fn record_json(&self, session_id: &str, seq: u64, event: &Event, json: String) -> Result<()> {
         let now_ms = crate::time::Timestamp::now().as_millis();
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let inserted = events::insert_event(&tx, &self.schema, session_id, seq, &json, now_ms)?;
         if inserted != 0 {
             rate_limit::update_rate_limit_budget(&tx, &self.schema, session_id, seq, event);
+            if let Event::WorkflowRunProgress { run_id, .. } = event {
+                replace_run_progress(&tx, &self.schema, session_id, run_id)?;
+            }
         }
         tx.commit()?;
         trace!(
@@ -411,6 +461,30 @@ impl EventStore {
     }
 }
 
+/// Keeps only the run's highest-seq progress row, so the pinned progress stays
+/// one row per run even when a lower seq lands late.
+fn replace_run_progress(
+    conn: &Connection,
+    schema: &events::Schema,
+    session_id: &str,
+    run_id: &str,
+) -> Result<()> {
+    conn.execute(
+        &format!(
+            "DELETE FROM {t} WHERE session_id = ?1
+               AND discriminant = 'WorkflowRunProgress'
+               AND json_extract(event_json, '$.WorkflowRunProgress.run_id') = ?2
+               AND seq < (SELECT MAX(seq) FROM {t} WHERE session_id = ?1
+                 AND discriminant = 'WorkflowRunProgress'
+                 AND json_extract(event_json, '$.WorkflowRunProgress.run_id') = ?2)",
+            t = schema.events_table()
+        ),
+        rusqlite::params![session_id, run_id],
+    )
+    .with_context(|| format!("replace progress of {run_id} for {session_id}"))?;
+    Ok(())
+}
+
 /// Deletes background work that has ended and fell past the retention cutoff,
 /// leaving open work pinned. Starts go first, so an end is never removed while
 /// its start survives (that start would then read as open).
@@ -436,6 +510,22 @@ fn prune_completed_background_work(
     let Some(cutoff) = cutoff else {
         return;
     };
+    // Pinned progress of an ended run goes before its end can be deleted.
+    let delete_progress = format!(
+        "DELETE FROM {events} AS progress
+         WHERE progress.session_id = ?1 AND progress.seq <= ?2
+           AND progress.discriminant = 'WorkflowRunProgress'
+           AND EXISTS (
+               SELECT 1 FROM {events} AS ended
+               WHERE ended.session_id = ?1 AND ended.discriminant = 'WorkflowRunFinished'
+                 AND ended.seq > progress.seq
+                 AND json_extract(ended.event_json, '$.WorkflowRunFinished.run_id') =
+                     json_extract(progress.event_json, '$.WorkflowRunProgress.run_id'))"
+    );
+    if let Err(e) = conn.execute(&delete_progress, rusqlite::params![session_id, cutoff]) {
+        warn!(target: "acp.event_store", "prune run progress {session_id}: {e}");
+        return;
+    }
     for (start, end, id, kept_groups) in BACKGROUND_WORK_EVENTS {
         // An end closes only the starts before it: ids may be reused.
         let closed = |started: &str| {
@@ -490,6 +580,31 @@ fn prune_completed_background_work(
             }
         }
     }
+}
+
+/// A `RateLimit`'s JSON stamped as inheriting its reset, see `record_inherited_rate_limit`.
+fn inherited_json(
+    session_id: &str,
+    seq: u64,
+    event: &Event,
+    observed_at_ms: i64,
+    source_window: &str,
+) -> Result<String> {
+    let mut value = serde_json::to_value(event)
+        .with_context(|| format!("serialise event for {session_id}@{seq}"))?;
+    let object = value
+        .get_mut("RateLimit")
+        .and_then(serde_json::Value::as_object_mut)
+        .context("inherited reset on an event that is not a RateLimit")?;
+    object.insert(
+        rate_limit::INHERITED_OBSERVATION_KEY.into(),
+        observed_at_ms.into(),
+    );
+    object.insert(
+        rate_limit::INHERITED_WINDOW_KEY.into(),
+        source_window.into(),
+    );
+    Ok(value.to_string())
 }
 
 fn decode(json: &str) -> Option<Event> {

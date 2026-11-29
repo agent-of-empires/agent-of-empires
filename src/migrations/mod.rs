@@ -72,6 +72,13 @@ mod v060_terminal_handoff_outcome;
 mod v061_unpin_default_sandbox_image;
 mod v062_plugin_staging_evidence;
 mod v063_retire_color_labels;
+mod v064_builtin_sounds;
+mod v065_account_limit_estimate_rows;
+mod v066_retire_agent_update_fields;
+mod v067_retire_restart_wake;
+mod v068_shared_sidebar_view;
+mod v069_shared_custom_order;
+mod v070_favorite_to_pin;
 
 /// Fixtures shared by migrations that rewrite agent hook files.
 #[cfg(test)]
@@ -112,7 +119,7 @@ use anyhow::{Context, Result};
 use std::fs;
 use tracing::{debug, info};
 
-const CURRENT_VERSION: u32 = 63;
+const CURRENT_VERSION: u32 = 70;
 const VERSION_FILE: &str = ".schema_version";
 
 /// Version, log name, and the one-time transformation to run.
@@ -330,6 +337,21 @@ const MIGRATIONS: &[Migration] = &[
         v062_plugin_staging_evidence::run,
     ),
     (63, "retire_color_labels", v063_retire_color_labels::run),
+    (64, "builtin_sounds", v064_builtin_sounds::run),
+    (
+        65,
+        "account_limit_estimate_rows",
+        v065_account_limit_estimate_rows::run,
+    ),
+    (
+        66,
+        "retire_agent_update_fields",
+        v066_retire_agent_update_fields::run,
+    ),
+    (67, "retire_restart_wake", v067_retire_restart_wake::run),
+    (68, "shared_sidebar_view", v068_shared_sidebar_view::run),
+    (69, "shared_custom_order", v069_shared_custom_order::run),
+    (70, "favorite_to_pin", v070_favorite_to_pin::run),
 ];
 
 /// The data-schema version this build targets, i.e. the version every install
@@ -562,7 +584,9 @@ fn run_explicit_recovery(
     crate::cli::serve::with_inactive_serve_state(transaction, Some(serve), |_| {
         recovery::reconcile_repaired_components()?;
         // Not in the helper: registered v046 calls it, and an upgrade must reach v060 in order.
-        v060_terminal_handoff_outcome::run()
+        v060_terminal_handoff_outcome::run()?;
+        v069_shared_custom_order::recover()?;
+        v070_favorite_to_pin::recover()
     })?;
     legacy_scope_recovery::run_under_exclusion(transaction, serve)
 }
@@ -720,13 +744,13 @@ mod tests {
         let app = crate::session::get_app_dir().unwrap();
         fs::create_dir_all(&app).unwrap();
         fs::write(app.join(VERSION_FILE), "34").unwrap();
-        let state = "sort_order = \"oldest\"\n";
+        let state = "sort_order = \"name\"\n";
         fs::write(app.join("state.toml"), state).unwrap();
         assert_eq!(
             crate::session::config::AppStateConfig::load()
                 .unwrap()
                 .sort_order,
-            Some(crate::session::config::SortOrder::Oldest),
+            Some(crate::session::config::SortOrder::Name),
             "the fixture holds a non-default order the previous schema can read"
         );
 
@@ -738,7 +762,7 @@ mod tests {
             crate::session::config::AppStateConfig::load()
                 .unwrap()
                 .sort_order,
-            Some(crate::session::config::SortOrder::Oldest)
+            Some(crate::session::config::SortOrder::Name)
         );
         let migrated_state = fs::read_to_string(app.join("state.toml")).unwrap();
 

@@ -2,7 +2,7 @@ use serial_test::parallel;
 use std::process::Command;
 use std::time::Duration;
 
-use crate::harness::{require_tmux, TuiTestHarness};
+use crate::harness::{recordings_dir, require_tmux, TuiTestHarness};
 
 /// Read sessions.json from the harness's isolated home.
 fn read_sessions_json(h: &TuiTestHarness) -> serde_json::Value {
@@ -70,7 +70,7 @@ fn seed_group_sessions(h: &TuiTestHarness, project: &str, group: &str, sessions:
         .iter()
         .map(|(id, title)| {
             format!(
-                r#"{{"id":"{id}","title":"{title}","project_path":"{project}","group_path":"{group}","command":"","tool":"claude","yolo_mode":false,"status":"idle","terminal_scopes":[],"created_at":"2026-01-01T00:00:00Z"}}"#,
+                r#"{{"id":"{id}","title":"{title}","project_path":"{project}","group_path":"{group}","command":"","tool":"fake-agent","yolo_mode":false,"status":"idle","terminal_scopes":[],"created_at":"2026-01-01T00:00:00Z"}}"#,
             )
         })
         .collect();
@@ -91,7 +91,7 @@ fn seed_sessions(h: &TuiTestHarness, project: &str, titles: &[(&str, &str)]) {
         .iter()
         .map(|(id, title)| {
             format!(
-                r#"{{"id":"{id}","title":"{title}","project_path":"{project}","group_path":"","command":"","tool":"claude","yolo_mode":false,"status":"idle","terminal_scopes":[],"created_at":"2026-01-01T00:00:00Z"}}"#,
+                r#"{{"id":"{id}","title":"{title}","project_path":"{project}","group_path":"","command":"","tool":"fake-agent","yolo_mode":false,"status":"idle","terminal_scopes":[],"created_at":"2026-01-01T00:00:00Z"}}"#,
             )
         })
         .collect();
@@ -102,17 +102,17 @@ fn seed_sessions(h: &TuiTestHarness, project: &str, titles: &[(&str, &str)]) {
     .expect("write sessions.json");
 }
 
-/// Install a persistent `claude` (shadows the exit-0 stub) so a revived session
+/// Install a persistent `fake-agent` (shadows the exit-0 stub) so a revived session
 /// stays Running instead of dying immediately.
-fn install_persistent_claude(h: &mut TuiTestHarness) {
-    let bin = h.install_path_command("claude");
-    let claude = bin.join("claude");
-    std::fs::write(&claude, "#!/bin/sh\nexec sleep 600\n").expect("write persistent claude");
+fn install_persistent_agent(h: &mut TuiTestHarness) {
+    let bin = h.install_path_command("fake-agent");
+    let agent = bin.join("fake-agent");
+    std::fs::write(&agent, "#!/bin/sh\nexec sleep 600\n").expect("write persistent agent");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod claude");
+        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod agent");
     }
 }
 
@@ -130,7 +130,7 @@ fn test_archive_then_unarchive_cycle() {
     require_tmux!();
 
     let mut h = TuiTestHarness::new("archive_restore");
-    install_persistent_claude(&mut h);
+    install_persistent_agent(&mut h);
 
     let project = h.project_path();
     // Two sessions so "cursor advances to the neighbour" is meaningful.
@@ -594,7 +594,7 @@ fn test_archived_waiting_row_reads_idle_and_migrates_once() {
     let project = project.to_str().unwrap();
     let row = |id: &str, title: &str, status: &str| {
         format!(
-            r#"{{"id":"{id}","title":"{title}","project_path":"{project}","group_path":"","command":"","tool":"claude","yolo_mode":false,"status":"{status}","archived_at":"2026-07-13T22:17:21Z","created_at":"2026-01-01T00:00:00Z"}}"#
+            r#"{{"id":"{id}","title":"{title}","project_path":"{project}","group_path":"","command":"","tool":"fake-agent","yolo_mode":false,"status":"{status}","archived_at":"2026-07-13T22:17:21Z","created_at":"2026-01-01T00:00:00Z"}}"#
         )
     };
     let frozen = format!(
@@ -686,11 +686,13 @@ fn trash_retained_transcript_is_read_only() {
     h.append_config("[session]\nlive_send_on_view_switch = true\nshow_diagnostics_pane = true");
     let project = h.project_path();
     let mut retained = Instance::new("TrashRetained", project.to_str().unwrap());
+    retained.tool = "fake-agent".to_string();
     retained.trashed_at = Some(agent_of_empires::time::Timestamp::now());
     retained.status = Status::Stopped;
     retained.mark_unread();
     let id = retained.id.clone();
     let mut empty = Instance::new("TrashEmpty", project.to_str().unwrap());
+    empty.tool = "fake-agent".to_string();
     empty.trashed_at = Some(agent_of_empires::time::Timestamp::now());
     empty.archived_at = empty.trashed_at;
     empty.status = Status::Stopped;
@@ -844,9 +846,9 @@ fn trash_retained_transcript_is_read_only() {
     }
     drop(store);
     let launch_marker = h.home_path().join("agent-launched");
-    let bin = h.install_path_command("claude");
+    let bin = h.install_path_command("fake-agent");
     std::fs::write(
-        bin.join("claude"),
+        bin.join("fake-agent"),
         format!(
             "#!/bin/sh\nprintf started >> {}\n",
             shell_words::quote(launch_marker.to_str().unwrap())
@@ -936,16 +938,7 @@ fn trash_retained_transcript_is_read_only() {
                 .ok_or_else(|| format!("expected {marker:?} in clipboard, got {copied:?}"))
         });
     }
-    if std::env::var_os("RECORD_E2E").is_some() {
-        let directory = std::path::Path::new("target/e2e-recordings");
-        std::fs::create_dir_all(directory).unwrap();
-        std::fs::write(
-            directory.join("trash-unfinished.ansi"),
-            h.capture_screen_styled(),
-        )
-        .unwrap();
-        std::fs::write(directory.join("trash-unfinished.txt"), h.capture_screen()).unwrap();
-    }
+    record_trash_management(&h, "trash-unfinished");
     let before = h.read_sessions();
     let events = EventStore::open(&app_dir.join("acp_events.db"), 0).unwrap();
     events
@@ -978,15 +971,7 @@ fn trash_retained_transcript_is_read_only() {
             .then_some(())
             .ok_or_else(|| format!("expected fresh retained output, got {copied:?}"))
     });
-    if std::env::var_os("RECORD_E2E").is_some() {
-        let directory = std::path::Path::new("target/e2e-recordings");
-        std::fs::write(
-            directory.join("trash-late-output.ansi"),
-            h.capture_screen_styled(),
-        )
-        .unwrap();
-        std::fs::write(directory.join("trash-late-output.txt"), h.capture_screen()).unwrap();
-    }
+    record_trash_management(&h, "trash-late-output");
     let events = EventStore::open(&app_dir.join("acp_events.db"), 0).unwrap();
     events
         .record(
@@ -1033,15 +1018,7 @@ fn trash_retained_transcript_is_read_only() {
             .then_some(())
             .ok_or_else(|| format!("expected stopped retained output, got {copied:?}"))
     });
-    if std::env::var_os("RECORD_E2E").is_some() {
-        let directory = std::path::Path::new("target/e2e-recordings");
-        std::fs::write(
-            directory.join("trash-late-stop.ansi"),
-            h.capture_screen_styled(),
-        )
-        .unwrap();
-        std::fs::write(directory.join("trash-late-stop.txt"), h.capture_screen()).unwrap();
-    }
+    record_trash_management(&h, "trash-late-stop");
     h.send_keys("End");
     h.wait_for("CONCURRENT-TEARDOWN-SUMMARY");
     for _ in 0..10 {
@@ -1110,16 +1087,7 @@ fn trash_retained_transcript_is_read_only() {
             .then_some(())
             .ok_or_else(|| format!("expected retained text in isolated clipboard, got {copied:?}"))
     });
-    if std::env::var_os("RECORD_E2E").is_some() {
-        let directory = std::path::Path::new("target/e2e-recordings");
-        std::fs::create_dir_all(directory).unwrap();
-        std::fs::write(
-            directory.join("trash-readonly.ansi"),
-            h.capture_screen_styled(),
-        )
-        .unwrap();
-        std::fs::write(directory.join("trash-readonly.txt"), h.capture_screen()).unwrap();
-    }
+    record_trash_management(&h, "trash-readonly");
     h.send_keys("PageDown");
     h.wait_for_absent("retained-0010", Duration::from_secs(5));
     h.send_keys("Escape");
@@ -1171,19 +1139,7 @@ fn trash_retained_transcript_is_read_only() {
         .find(|row| row["id"] == empty_id)
         .expect("peer-restored session must survive old confirmation");
     assert!(restored["trashed_at"].is_null());
-    if std::env::var_os("RECORD_E2E").is_some() {
-        let directory = std::path::Path::new("target/e2e-recordings");
-        std::fs::write(
-            directory.join("trash-purge-cancelled.ansi"),
-            h.capture_screen_styled(),
-        )
-        .unwrap();
-        std::fs::write(
-            directory.join("trash-purge-cancelled.txt"),
-            h.capture_screen(),
-        )
-        .unwrap();
-    }
+    record_trash_management(&h, "trash-purge-cancelled");
     h.send_keys("Enter");
     h.wait_for_absent("No readable retained ACP content", Duration::from_secs(5));
     h.wait_for("Archived (");
@@ -1382,9 +1338,7 @@ fn trash_management_menu(h: &mut TuiTestHarness, title: &str) {
 
 fn record_trash_management(h: &TuiTestHarness, name: &str) {
     if std::env::var_os("RECORD_E2E").is_some() {
-        let directory =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/e2e-recordings");
-        std::fs::create_dir_all(&directory).unwrap();
+        let directory = recordings_dir();
         std::fs::write(
             directory.join(format!("{name}.ansi")),
             h.capture_screen_styled(),
@@ -1445,8 +1399,9 @@ fn trash_management_retry_finishes_or_keeps_unverified_files() {
             .then_some(())
             .ok_or_else(|| format!("unverified retry not settled: {row}"))
     });
-    h.wait_for_processed_mutations();
+    h.wait_for("Runtime change");
     h.send_keys("Escape");
+    h.wait_for_processed_mutations();
     trash_management_menu(&mut h, "RetryUnverified");
     h.send_keys("Enter");
     crate::harness::wait_until(Duration::from_secs(10), Duration::from_millis(20), || {
@@ -1462,6 +1417,8 @@ fn trash_management_retry_finishes_or_keeps_unverified_files() {
             .then_some(())
             .ok_or_else(|| format!("second unverified retry not settled: {row}"))
     });
+    h.wait_for("Runtime change");
+    h.send_keys("Escape");
     h.wait_for_processed_mutations();
     let before_purge = h.read_sessions();
     let refused = h.run_cli(&["rm", "--purge", &failed_id]);

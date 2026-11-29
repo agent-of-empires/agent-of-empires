@@ -58,6 +58,7 @@ fn serve_unavailable_error(cli: &Cli) -> Option<clap::Error> {
 }
 
 fn main() -> Result<()> {
+    agent_of_empires::build_info::build_version();
     let mut args = std::env::args();
     let _ = args.next();
     let helper = args.next();
@@ -362,7 +363,12 @@ async fn run(
                 TmuxCommands::Status(args) => cli::tmux::run_status(args),
             });
         }
-        Some(Commands::Agents) => return exit_zero(cli::agents::run()),
+        Some(Commands::Agents { command }) => {
+            return exit_zero(match command {
+                None => cli::agents::run(),
+                Some(cli::agents::AgentsCommand::Detect(args)) => cli::agents::run_detect(args),
+            })
+        }
         Some(Commands::Logs(args)) => return exit_zero(cli::logs::run(args).await),
         Some(Commands::LogLevel(args)) => return exit_zero(cli::log_level::run(args).await),
         Some(Commands::Sounds { command }) => return exit_zero(cli::sounds::run(command).await),
@@ -395,6 +401,15 @@ async fn run(
         Some(Commands::Add(args)) => {
             let profile = cli.profile.as_deref().unwrap_or_default();
             return exit_zero(cli::add::run(profile, *args).await);
+        }
+        Some(Commands::Session {
+            command:
+                command @ (cli::session::SessionCommands::Pin(_)
+                | cli::session::SessionCommands::Unpin(_)),
+        }) => {
+            return exit_zero(
+                cli::session::run(cli.profile.as_deref().unwrap_or_default(), command).await,
+            )
         }
         Some(Commands::Stop { .. }) => return exit_zero(cli::killall::stop_trap()),
         // Before the startup lock and migrations: see `cli::serve::run_control`.
@@ -443,6 +458,9 @@ async fn run(
         Some(Commands::Ps(args)) => cli::ps::run(&profile, profile_explicit, args).await,
         Some(Commands::Remove(args)) => cli::remove::run(&profile, args).await,
         Some(Commands::Send(args)) => cli::send::run(&profile, args).await,
+        Some(Commands::Suggest(args)) => {
+            cli::suggest::run(args, profile_explicit.then_some(profile.as_str())).await
+        }
         Some(Commands::Killall(args)) => cli::killall::run(args).await,
         Some(Commands::Session { command }) => cli::session::run(&profile, command).await,
         Some(Commands::Group { command }) => cli::group::run(&profile, command).await,

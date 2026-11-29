@@ -74,6 +74,10 @@ pub(super) const FIELD_HELP: &[FieldHelp] = &[
             "Skip permission prompts for autonomous operation (--dangerously-skip-permissions)",
     },
     FieldHelp {
+        name: "Issue text",
+        description: "Add the GitHub issue to the prompt. Not checked by AoE.",
+    },
+    FieldHelp {
         name: "Worktree",
         description:
             "Create a git worktree (Ctrl+P to configure name, branch mode, extra repos, and workspace)",
@@ -99,6 +103,18 @@ pub(super) const FIELD_HELP: &[FieldHelp] = &[
         description: "Optional grouping for organization (Ctrl+P to browse existing groups)",
     },
 ];
+
+/// Where a prefilled prompt came from, shown above the form.
+#[derive(Clone)]
+pub struct PromptOrigin {
+    pub provider: String,
+    pub source_ref: String,
+    pub reason: String,
+    /// Untrusted provider text behind the prompt, shown in the Ctrl+O editor.
+    pub source_text: Option<String>,
+    /// Links the created Session to the suggestion; `None` for "Start another".
+    pub suggestion: Option<crate::session::SuggestionOrigin>,
+}
 
 #[derive(Clone)]
 #[cfg_attr(test, derive(Default))]
@@ -135,6 +151,11 @@ pub struct NewSessionData {
     /// Create in the structured (ACP) view instead of a tmux terminal. Only
     /// true for ACP-capable tools; `validate_structured_choice` enforces it.
     pub structured: bool,
+    /// First turn typed into the agent once it is ready.
+    pub initial_prompt: Option<String>,
+    /// The prompt origin's source text, set only when the user ticked "Issue text".
+    pub issue_text: Option<String>,
+    pub suggestion: Option<crate::session::SuggestionOrigin>,
 }
 
 /// The one conversion from wizard output to builder input, so a new field
@@ -172,6 +193,7 @@ impl From<NewSessionData> for crate::session::builder::InstanceParams {
             no_submodules: false,
             tie_workdir_to_name: false,
             worktree_path_id: None,
+            session_id: None,
         }
     }
 }
@@ -210,6 +232,8 @@ pub struct NewSessionDialog {
     pub(super) docker_available: bool,
     pub(super) yolo_mode: bool,
     pub(super) yolo_mode_default: bool,
+    /// Append `prompt_origin.source_text` to the first turn at launch; off by default.
+    pub(super) issue_text_enabled: bool,
     pub(super) structured_enabled: bool,
     /// Configured opening state (`acp.structured_view`), re-applied
     /// when a tool change makes the structured view available again.
@@ -282,6 +306,13 @@ pub struct NewSessionDialog {
     pub(super) fork_seed: Option<crate::session::ForkSeed>,
     /// The title the dialog was opened with, which the user did not type.
     pub(super) suggested_title: String,
+    /// First turn for the agent; `prompt_origin` is set only for a suggestion.
+    prompt: Input,
+    prompt_origin: Option<PromptOrigin>,
+    /// The prompt editor overlay, opened by Ctrl+O; it shows `prompt_origin.source_text` above the prompt.
+    pub(super) prompt_editor: bool,
+    /// A suggestion left the path unresolved: submit waits for the user to pick one.
+    path_required: bool,
     /// `(focused_field_index, rect)` per main-form field, repopulated every
     /// frame and empty while an overlay is up, so a click during one cannot
     /// snap focus to the field that used to sit there.
@@ -468,6 +499,7 @@ pub(super) struct FieldIndices {
     pub tool: usize,
     pub structured: usize,
     pub yolo: usize,
+    pub issue_text: usize,
     pub worktree: usize,
     pub sandbox: usize,
     pub group: usize,
@@ -488,6 +520,7 @@ impl FieldIndices {
             (before.tool, self.tool),
             (before.structured, self.structured),
             (before.yolo, self.yolo),
+            (before.issue_text, self.issue_text),
             (before.worktree, self.worktree),
             (before.sandbox, self.sandbox),
             (before.group, self.group),
@@ -629,6 +662,7 @@ impl NewSessionDialog {
             docker_available,
             yolo_mode,
             yolo_mode_default: yolo_mode,
+            issue_text_enabled: false,
             structured_enabled: structured_capable && structured_default,
             structured_default,
             structured_choice: None,
@@ -660,6 +694,10 @@ impl NewSessionDialog {
             scratch: false,
             fork_seed: None,
             suggested_title: String::new(),
+            prompt: Input::default(),
+            prompt_origin: None,
+            prompt_editor: false,
+            path_required: false,
             focusable_rects: Vec::new(),
             sandbox_config_rects: Vec::new(),
             tool_config_rects: Vec::new(),
@@ -681,6 +719,13 @@ impl NewSessionDialog {
         }
     }
 
+    /// Leaves the path empty and focused until the user picks a project.
+    pub fn require_path(&mut self) {
+        self.path = Input::new(String::new());
+        self.path_required = true;
+        self.focused_field = self.path_field();
+    }
+
     pub fn set_group(&mut self, group: String) {
         self.group = Input::new(group);
     }
@@ -688,6 +733,39 @@ impl NewSessionDialog {
     pub fn set_title(&mut self, title: String) {
         self.title = Input::new(title.clone());
         self.suggested_title = title;
+    }
+
+    /// Applies a preset's rows, each only as far as this form allows. Call after `set_tool`.
+    pub fn set_preset(
+        &mut self,
+        structured: Option<bool>,
+        worktree: bool,
+        sandbox: bool,
+        yolo: bool,
+    ) {
+        if let Some(structured) = structured.filter(|_| self.structured_capable) {
+            self.set_structured(structured);
+        }
+        if !self.selected_tool_host_only() {
+            self.worktree_enabled = worktree;
+            if sandbox && self.docker_available {
+                self.set_sandbox_enabled(true);
+                self.sandbox_dirty = true;
+            }
+        }
+        self.yolo_mode = yolo || self.yolo_mode;
+    }
+
+    /// Prefill the extra repos of a worktree Session; they are sent only while worktree mode is on.
+    pub fn set_extra_repos(&mut self, paths: Vec<String>) {
+        self.workspace_repos_expanded = !paths.is_empty();
+        self.workspace_repos = paths;
+    }
+
+    /// Set the first turn a plugin proposed, edited with Ctrl+O.
+    pub fn set_suggestion(&mut self, prompt: String, origin: PromptOrigin) {
+        self.prompt = Input::new(prompt);
+        self.prompt_origin = Some(origin);
     }
 
     pub fn set_fork_from(&mut self, seed: crate::session::ForkSeed) {
@@ -1122,11 +1200,19 @@ impl NewSessionDialog {
             tool: take(self.available_tools.len() > 1),
             structured: take(self.structured_capable),
             yolo: take(!self.selected_tool_always_yolo()),
+            issue_text: take(self.has_issue_text()),
             worktree: take(!is_host_only),
             sandbox: take(self.docker_available && !is_host_only),
             group: take(true),
             count: next,
         }
+    }
+
+    /// The Issue text row exists only for a suggestion that carries source text.
+    fn has_issue_text(&self) -> bool {
+        self.prompt_origin
+            .as_ref()
+            .is_some_and(|origin| origin.source_text.is_some())
     }
 
     fn path_field(&self) -> usize {
@@ -1271,6 +1357,7 @@ impl NewSessionDialog {
             docker_available: false,
             yolo_mode: false,
             yolo_mode_default: false,
+            issue_text_enabled: false,
             structured_enabled: false,
             structured_default: false,
             structured_choice: None,
@@ -1302,6 +1389,10 @@ impl NewSessionDialog {
             scratch: false,
             fork_seed: None,
             suggested_title: String::new(),
+            prompt: Input::default(),
+            prompt_origin: None,
+            prompt_editor: false,
+            path_required: false,
             focusable_rects: Vec::new(),
             sandbox_config_rects: Vec::new(),
             tool_config_rects: Vec::new(),
@@ -1355,6 +1446,7 @@ impl NewSessionDialog {
             docker_available: false,
             yolo_mode: false,
             yolo_mode_default: false,
+            issue_text_enabled: false,
             structured_enabled: false,
             structured_default: false,
             structured_choice: None,
@@ -1386,6 +1478,10 @@ impl NewSessionDialog {
             scratch: false,
             fork_seed: None,
             suggested_title: String::new(),
+            prompt: Input::default(),
+            prompt_origin: None,
+            prompt_editor: false,
+            path_required: false,
             focusable_rects: Vec::new(),
             sandbox_config_rects: Vec::new(),
             tool_config_rects: Vec::new(),
@@ -1411,6 +1507,10 @@ impl NewSessionDialog {
     pub fn handle_click(&mut self, col: u16, row: u16) -> Option<DialogResult<NewSessionData>> {
         if self.show_help {
             self.show_help = false;
+            return Some(DialogResult::Continue);
+        }
+        if self.prompt_editor {
+            self.prompt_editor = false;
             return Some(DialogResult::Continue);
         }
 
@@ -1570,6 +1670,8 @@ impl NewSessionDialog {
             self.set_structured(!self.structured_enabled);
         } else if self.focused_field == fields.yolo {
             self.yolo_mode = !self.yolo_mode;
+        } else if self.focused_field == fields.issue_text {
+            self.issue_text_enabled = !self.issue_text_enabled;
         } else if self.focused_field == fields.worktree {
             // Worktree and scratch are mutually exclusive, so this surfaces
             // an inline hint rather than silently toggling.
@@ -1595,6 +1697,23 @@ impl NewSessionDialog {
         if self.show_help {
             if matches!(key.code, KeyCode::Esc | KeyCode::Char('?')) {
                 self.show_help = false;
+            }
+            return DialogResult::Continue;
+        }
+
+        if self.prompt_editor {
+            let toggle =
+                key.code == KeyCode::Char('o') && key.modifiers.contains(KeyModifiers::CONTROL);
+            match key.code {
+                _ if toggle => self.prompt_editor = false,
+                KeyCode::Esc => self.prompt_editor = false,
+                KeyCode::Enter => {
+                    self.prompt
+                        .handle(tui_input::InputRequest::InsertChar('\n'));
+                }
+                _ => {
+                    self.prompt.handle_event(&crossterm::event::Event::Key(key));
+                }
             }
             return DialogResult::Continue;
         }
@@ -1695,6 +1814,11 @@ impl NewSessionDialog {
             }
         }
 
+        if key.code == KeyCode::Char('o') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.prompt_editor = true;
+            return DialogResult::Continue;
+        }
+
         if self.handle_path_shortcuts(key) {
             return DialogResult::Continue;
         }
@@ -1716,6 +1840,11 @@ impl NewSessionDialog {
                 self.error_message = None;
                 if self.focused_field == self.path_field() {
                     self.seed_defaults_for_path();
+                }
+                if self.path_required && !self.scratch && self.path.value().trim().is_empty() {
+                    self.error_message = Some("Pick a project path before starting.".into());
+                    self.focused_field = self.path_field();
+                    return DialogResult::Continue;
                 }
                 // The server provisions the scratch dir, so no path check.
                 if !self.scratch {
@@ -1841,6 +1970,12 @@ impl NewSessionDialog {
                 DialogResult::Continue
             }
             KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
+                if self.focused_field == fields.issue_text =>
+            {
+                self.issue_text_enabled = !self.issue_text_enabled;
+                DialogResult::Continue
+            }
+            KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
                 if self.focused_field == fields.structured =>
             {
                 self.set_structured(!self.structured_enabled);
@@ -1852,6 +1987,7 @@ impl NewSessionDialog {
                     && self.focused_field != fields.worktree
                     && self.focused_field != fields.sandbox
                     && self.focused_field != fields.yolo
+                    && self.focused_field != fields.issue_text
                     && self.focused_field != fields.structured
                 {
                     self.current_input_mut()
@@ -2369,6 +2505,12 @@ impl NewSessionDialog {
     }
 
     pub fn handle_paste(&mut self, text: &str) {
+        if self.prompt_editor {
+            for ch in text.replace("\r\n", "\n").replace('\r', "\n").chars() {
+                self.prompt.handle(tui_input::InputRequest::InsertChar(ch));
+            }
+            return;
+        }
         let target: &mut Input = if let Some(ref mut input) = self.env_editing_input {
             input
         } else if let Some(ref mut input) = self.hook_env.editing_input {
@@ -2386,6 +2528,10 @@ impl NewSessionDialog {
         } else if self.sandbox_config_mode && self.sandbox_focused_field == 0 {
             &mut self.sandbox_image
         } else {
+            let fields = self.field_indices();
+            if ![fields.title, fields.path, fields.group].contains(&self.focused_field) {
+                return;
+            }
             self.current_input_mut()
         };
         super::paste_into_input(target, text);
@@ -2495,6 +2641,17 @@ impl NewSessionDialog {
             scratch: self.scratch,
             fork_seed: self.fork_seed.clone(),
             structured: self.structured_enabled && self.structured_capable,
+            initial_prompt: (!self.prompt.value().trim().is_empty())
+                .then(|| self.prompt.value().to_string()),
+            issue_text: self
+                .prompt_origin
+                .as_ref()
+                .and_then(|origin| origin.source_text.clone())
+                .filter(|_| self.issue_text_enabled),
+            suggestion: self
+                .prompt_origin
+                .as_ref()
+                .and_then(|origin| origin.suggestion.clone()),
         })
     }
 

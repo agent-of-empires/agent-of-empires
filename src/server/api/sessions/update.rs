@@ -1,6 +1,8 @@
 //! Group/notification/diff-base updates and the shared persist helper.
 
 use super::*;
+use crate::server::api::api_error_with_code_header;
+use crate::session::diff_base::{apply_diff_base_update, DiffBaseUpdateError};
 
 pub(super) fn apply_session_group(inst: &mut Instance, group: String) {
     inst.group_path = group;
@@ -190,13 +192,9 @@ where
     match persisted {
         Ok((Ok(result), _)) => Ok(result),
         Ok((Err(_), Some(response))) => Err(response),
-        Ok((Err(error), None)) if error.is::<crate::session::SessionCommitApplied>() => Err(
-            super::super::api_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "outcome_unconfirmed",
-                "The change committed, but runtime publication is unconfirmed. Check canonical state before retrying.",
-            ),
-        ),
+        Ok((Err(error), None)) if error.is::<crate::session::SessionCommitApplied>() => {
+            Err(outcome_unconfirmed_response())
+        }
         Ok((Err(error), None)) if error.is::<crate::session::NativeStoreUnavailable>() => {
             Err(StatusCode::SERVICE_UNAVAILABLE.into_response())
         }
@@ -215,6 +213,13 @@ where
             Err(persist_failed_response())
         }
     }
+}
+
+pub(super) fn outcome_unconfirmed_response() -> axum::response::Response {
+    super::super::api_error_with_code_header(
+        crate::daemon::ApiErrorCode::OutcomeUnconfirmed,
+        "The change committed, but runtime publication is unconfirmed. Check canonical state before retrying.",
+    )
 }
 
 pub(super) async fn adopt_profile_update<R>(
@@ -326,44 +331,24 @@ pub async fn update_session_notifications(
     crate::server::runtime::session_mutation_response(&state, &id, None::<()>).await
 }
 
-/// Apply an override to the selected repo or the single-repo checkout.
-pub(super) fn apply_diff_base_override(
-    inst: &mut crate::session::Instance,
-    repo: Option<&str>,
-    value: Option<String>,
-) {
-    match repo {
-        Some(name) => {
-            if let Some(ws) = inst.workspace_info.as_mut() {
-                if let Some(r) = ws.repos.iter_mut().find(|r| r.name == name) {
-                    r.base_branch_override = value;
-                }
-            }
+fn diff_base_refusal(error: DiffBaseUpdateError) -> axum::response::Response {
+    use crate::daemon::ApiErrorCode;
+    match error {
+        DiffBaseUpdateError::SessionNotFound => crate::server::api::session_not_found(),
+        DiffBaseUpdateError::Trashed => {
+            api_error_with_code_header(ApiErrorCode::SessionTrashed, error.to_string())
         }
-        None => inst.base_branch_override = value,
-    }
-}
-
-/// The repo entry a diff-base write lands on. Rejects a target that names no
-/// entry, so a stale client cannot write an override the diff never reads. A
-/// single-repo workspace has one unambiguous entry, so an unnamed write lands
-/// there, matching the diff's one named entry.
-pub(super) fn diff_base_target(
-    inst: &crate::session::Instance,
-    repo: Option<String>,
-) -> Result<Option<String>, String> {
-    match (repo, inst.all_repos()) {
-        (Some(name), repos) if repos.iter().any(|r| r.name == name) => Ok(Some(name)),
-        (Some(_), _) => Err("unknown workspace repo".to_string()),
-        (None, [only]) => Ok(Some(only.name.clone())),
-        (None, []) => Ok(None),
-        (None, repos) => {
-            let names: Vec<&str> = repos.iter().map(|r| r.name.as_str()).collect();
-            Err(format!(
-                "this session is a multi-repo workspace; name the repo to set a diff base for ({})",
-                names.join(", ")
-            ))
+        DiffBaseUpdateError::UnknownRepo | DiffBaseUpdateError::RepoRequired { .. } => {
+            api_error(StatusCode::BAD_REQUEST, "bad_request", error.to_string())
         }
+        DiffBaseUpdateError::GenerationMismatch { .. } => {
+            api_error_with_code_header(ApiErrorCode::DiffBaseSuperseded, error.to_string())
+        }
+        DiffBaseUpdateError::GenerationExhausted => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            error.to_string(),
+        ),
     }
 }
 
@@ -375,7 +360,7 @@ pub async fn update_session_diff_base(
     if state.read_only {
         return crate::server::api::read_only_response();
     }
-    let Json(mut body) = match body {
+    let Json(body) = match body {
         Ok(b) => b,
         Err(rej) => return rej.into_response(),
     };
@@ -392,10 +377,6 @@ pub async fn update_session_diff_base(
         let Some(inst) = instances.iter().find(|i| i.id == id) else {
             return crate::server::api::session_not_found();
         };
-        match diff_base_target(inst, body.repo.take()) {
-            Ok(target) => body.repo = target,
-            Err(message) => return api_error(StatusCode::BAD_REQUEST, "bad_request", message),
-        }
         inst.source_profile.clone()
     };
 
@@ -408,14 +389,21 @@ pub async fn update_session_diff_base(
 
     let persist_id = id.clone();
     let persist_repo = body.repo;
-    let committed = commit_profile_update(
+    let expected_generation = body.expected_generation;
+    let committed = commit_profile_update_with_refusal(
         &state,
         profile,
         "diff-base update",
         move |instances| {
-            if let Some(inst) = instances.iter_mut().find(|i| i.id == persist_id) {
-                apply_diff_base_override(inst, persist_repo.as_deref(), new_override);
-            }
+            apply_diff_base_update(
+                instances,
+                &persist_id,
+                persist_repo.as_deref(),
+                new_override,
+                expected_generation,
+            )
+            .map(drop)
+            .map_err(diff_base_refusal)
         },
         None,
     )

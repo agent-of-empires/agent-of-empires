@@ -87,10 +87,11 @@ impl HomeView {
             if let Err(error) = update_app_state(|state| state.used_system_health = true) {
                 tracing::warn!(target: "tui.home", "failed to persist System Health discovery: {error}");
             } else if let Ok(config) = load_config().map(|config| config.unwrap_or_default()) {
-                self.tips_unseen = tips_unseen_count(&config);
+                self.tips_unseen = self.tips_unseen_count(&config);
             }
         }
         self.system_health_open = true;
+        self.suggestions_focused = false;
         self.system_health_scroll = 0;
         self.diff_view = None;
         self.live_send = None;
@@ -120,7 +121,7 @@ impl HomeView {
         let Ok(config) = load_config().map(|config| config.unwrap_or_default()) else {
             return;
         };
-        self.tips_unseen = tips_unseen_count(&config);
+        self.tips_unseen = self.tips_unseen_count(&config);
         if config.session.show_tips
             && !config.app_state.used_system_health
             && !config
@@ -149,6 +150,7 @@ impl HomeView {
         self.session_feed_failed_cursor = None;
         self.canonical_metadata_lag = None;
         self.pending_created_attach = None;
+        self.observed_sidebar_view = None;
         self.set_sidebar_source(crate::tui::session_feed::SidebarSource::Connecting, None);
         self.session_feed
             .connect_prepared(self.active_profile.clone().unwrap_or_default(), prepared);
@@ -168,14 +170,22 @@ impl HomeView {
         {
             return Some(DaemonAttention::OutcomeUnknown);
         }
+        let version_skew = self.version_skew();
         match self.sidebar_source {
             SidebarSource::Connecting => None,
             SidebarSource::Disconnected => Some(self.offline_attention),
             SidebarSource::Daemon
-                if self.session_feed.cityhall_mode()
-                    || self.session_feed.any_pending()
+                if self.session_feed.any_pending()
                     || self.pending_namespace_intent.is_some()
-                    || self.pending_creation.is_some()
+                    || self.pending_creation.is_some() =>
+            {
+                None
+            }
+            SidebarSource::Daemon if version_skew.is_some() => {
+                version_skew.map(|skew| skew.attention)
+            }
+            SidebarSource::Daemon
+                if self.session_feed.cityhall_mode()
                     || self.session_feed.native_interaction_available() =>
             {
                 None
@@ -185,6 +195,20 @@ impl HomeView {
             }
             SidebarSource::Daemon => Some(DaemonAttention::ReadOnly),
         }
+    }
+
+    /// The Daemon's version skew while it is connected and not serving a City Hall client.
+    fn version_skew(&self) -> Option<crate::tui::session_feed::VersionMismatch> {
+        (self.sidebar_source == crate::tui::session_feed::SidebarSource::Daemon
+            && !self.session_feed.cityhall_mode())
+        .then(|| self.session_feed.version_mismatch())
+        .flatten()
+    }
+
+    /// Both versions, for the Connections row.
+    pub(in crate::tui) fn version_skew_detail(&self) -> Option<String> {
+        let skew = self.version_skew()?;
+        (self.daemon_attention() == Some(skew.attention)).then_some(skew.detail)
     }
 
     /// What the footer used to call "Runtime ready": connected, nothing applying, and native
@@ -197,6 +221,11 @@ impl HomeView {
             && !self.session_feed.any_pending()
             && self.pending_namespace_intent.is_none()
             && self.pending_creation.is_none()
+            && self.runtime_outcome_messages.is_empty()
+            && self
+                .info_dialog
+                .as_ref()
+                .is_none_or(|dialog| dialog.title() != "Runtime change")
             && self.session_feed.native_interaction_available()
     }
 
@@ -232,7 +261,7 @@ impl HomeView {
             self.pending_created_attach = None;
             self.cancel_native_attachment();
             self.teardown_live_send();
-            self.structured_preview = None;
+            self.close_structured_preview();
             self.preview_capture_worker = None;
             self.preview_capture_target = None;
         }
@@ -353,7 +382,6 @@ impl HomeView {
                 || instance.notify_on_idle != row.notify_on_idle
                 || instance.notify_on_error != row.notify_on_error
                 || instance.project_path != row.project_path
-                || instance.sort_index != row.sort_index
                 || instance.agent_session_id != row.agent_session_id
                 || instance.parent_session_id != row.parent_session_id
                 || instance.lifecycle_generation != row.lifecycle_generation
@@ -379,6 +407,19 @@ impl HomeView {
             return false;
         }
         for error in &errors {
+            if self
+                .start_after_trash
+                .as_ref()
+                .is_some_and(|retry| retry.session_id == error.id)
+            {
+                self.start_after_trash = None;
+                if let Some(view) = &mut self.suggestions_view {
+                    view.set_error(format!(
+                        "Couldn't move the blocked Session to Trash, so nothing started: {}",
+                        error.message
+                    ));
+                }
+            }
             if self
                 .pending_archive_cursor
                 .as_ref()
@@ -464,22 +505,35 @@ impl HomeView {
                 .find(|row| row.idempotency_key.as_deref() == Some(pending.request_key.as_str()))
                 .map(|row| row.id.as_str())
         });
+        let shown_profiles: Vec<_> = snapshot
+            .contents
+            .profiles
+            .iter()
+            .filter(|profile| {
+                self.active_profile
+                    .as_ref()
+                    .is_none_or(|active| *active == profile.name)
+            })
+            .collect();
         let mut opened_storages = HashMap::new();
-        let mut profile_loads = HashMap::new();
-        for profile in &snapshot.contents.profiles {
-            if self
-                .active_profile
-                .as_ref()
-                .is_some_and(|active| *active != profile.name)
-            {
-                continue;
-            }
-            if !self.storages.contains_key(&profile.name) {
+        for profile in &shown_profiles {
+            // A peer can delete and recreate the profile between snapshots; a
+            // store bound to the replaced directory never reads again.
+            let bound = self
+                .storages
+                .get(&profile.name)
+                .is_some_and(|storage| storage.verify_bound_profile().is_ok());
+            if !bound {
                 opened_storages.insert(
                     profile.name.clone(),
                     Storage::open(&profile.name, self.file_watch.clone())?,
                 );
             }
+        }
+        // A new store has unread rows and unwired watches.
+        let refresh_metadata = refresh_metadata || !opened_storages.is_empty();
+        let mut profile_loads = HashMap::new();
+        for profile in &shown_profiles {
             let needs_metadata = refresh_metadata
                 || snapshot.contents.sessions.iter().any(|row| {
                     row.profile == profile.name
@@ -490,10 +544,9 @@ impl HomeView {
                             .is_none_or(|local| local.source_profile != row.profile)
                 });
             if needs_metadata {
-                let storage = self
-                    .storages
+                let storage = opened_storages
                     .get(&profile.name)
-                    .or_else(|| opened_storages.get(&profile.name))
+                    .or_else(|| self.storages.get(&profile.name))
                     .expect("profile store staged");
                 profile_loads.insert(profile.name.clone(), storage.load_complete_with_groups()?.0);
             }
@@ -506,6 +559,7 @@ impl HomeView {
             let stores: Vec<(&str, &Storage)> = self
                 .storages
                 .iter()
+                .filter(|(name, _)| !opened_storages.contains_key(*name))
                 .chain(opened_storages.iter())
                 .map(|(name, storage)| (name.as_str(), storage))
                 .collect();
@@ -607,7 +661,6 @@ impl HomeView {
             for (raw, current) in [
                 (row.trashed_at.as_deref(), &mut instance.trashed_at),
                 (row.archived_at.as_deref(), &mut instance.archived_at),
-                (row.favorited_at.as_deref(), &mut instance.favorited_at),
                 (row.snoozed_until.as_deref(), &mut instance.snoozed_until),
                 (row.pinned_at.as_deref(), &mut instance.pinned_at),
                 (
@@ -654,18 +707,7 @@ impl HomeView {
                 GroupTree::new_with_groups(&rows, &profile.groups),
             );
         }
-        // No displayed row, approval, selection, or sound changes before every read and parse succeeds.
-        for (id, instance) in &next {
-            if let Some(previous) = self.instances.get(id) {
-                if previous.status != instance.status {
-                    crate::sound::play_for_transition(
-                        previous.status,
-                        instance.status,
-                        &self.sound_config,
-                    );
-                }
-            }
-        }
+        // No displayed row, approval or selection changes before every read and parse succeeds.
         self.instances = next;
         self.group_trees = trees;
         self.storages.extend(opened_storages);
@@ -681,7 +723,6 @@ impl HomeView {
         if let Some(reports) = duplicate_reports {
             log_legacy_duplicates_once(&reports);
             self.legacy_duplicate_reports = reports;
-            self.remote_owner_cache.borrow_mut().clear();
             let mut disk_profiles: Vec<_> = self.storages.keys().cloned().collect();
             disk_profiles.sort();
             self.rewire_disk_subscriptions(&disk_profiles);
@@ -841,22 +882,27 @@ impl HomeView {
                                 metadata_changed = true;
                                 for row in &snapshot.contents.sessions {
                                     self.apply_daemon_status_update(row);
+                                    self.announce_prompt_failure(row);
                                     if !row.unread
                                         && self.manual_unread_hold.as_deref() == Some(&row.id)
                                     {
                                         self.manual_unread_hold = None;
                                     }
                                 }
+                                self.prompt_failures_seeded = true;
                                 let ids: std::collections::HashSet<_> =
                                     self.instances.keys().map(String::as_str).collect();
                                 self.structured_pending_approvals
                                     .retain(|id, _| ids.contains(id.as_str()));
+                                self.repository_order
+                                    .clone_from(&snapshot.contents.repository_order);
                                 self.refresh_projection_presentation();
                                 self.session_feed_reload_retry_at = None;
                                 self.session_feed_failed_cursor = None;
                                 self.canonical_metadata_lag = None;
                                 self.reload_failure_state.record_canonical(&Ok(()));
                                 self.observed_workspace_ordering = persisted_ordering;
+                                self.adopt_sidebar_view(snapshot.contents.sidebar_view.clone());
                                 metadata_changed |=
                                     self.session_feed.mark_snapshot_applied(snapshot);
                                 snapshot_applied = true;
@@ -922,7 +968,8 @@ impl HomeView {
                 self.clear_unread_on_view(&id);
             }
         }
-        let outcomes_changed = self.apply_runtime_outcomes(promote_dialogs);
+        let outcomes_changed = self.apply_runtime_outcomes(promote_dialogs)
+            | (promote_dialogs && self.promote_prompt_failure());
         let pending_after =
             self.session_feed.any_pending() || self.pending_namespace_intent.is_some();
         updated
@@ -947,9 +994,6 @@ impl HomeView {
         let mut changed = instance.status != status
             || instance.last_error.as_deref() != row.last_error.as_deref()
             || instance.pane_dead_observed != row.pane_dead_observed;
-        if instance.status != status {
-            crate::sound::play_for_transition(instance.status, status, &self.sound_config);
-        }
         instance.status = status;
         match row.last_error.as_deref() {
             Some(error) => instance.last_error.set(error),
@@ -1155,22 +1199,69 @@ impl HomeView {
         let row_outcomes = self.session_feed.drain_session_outcomes();
         let namespace = self.session_feed.drain_namespace_result();
         let mut changed = !row_outcomes.is_empty() || namespace.is_some();
+        match self.session_feed.drain_workspace_ordering_result() {
+            Some(Err(failure)) => {
+                self.pending_order_change = None;
+                self.flash_status(match failure {
+                    crate::tui::session_feed::ViewWriteFailure::Refused(error) => {
+                        format!("Order not saved: {error}")
+                    }
+                    crate::tui::session_feed::ViewWriteFailure::Unconfirmed(error) => format!(
+                        "Order change unconfirmed ({error}); check the list before moving again"
+                    ),
+                });
+                changed = true;
+            }
+            Some(Ok(crate::tui::session_feed::ViewWriteSettled::Applied(receipt))) => {
+                if let Some(change) = self.pending_order_change.take() {
+                    self.order_change_committed(change, &receipt);
+                    changed = true;
+                }
+            }
+            Some(Ok(crate::tui::session_feed::ViewWriteSettled::Superseded))
+                if self.pending_order_change.take().is_some() =>
+            {
+                self.flash_status("The Daemon restarted before the order change showed");
+                changed = true;
+            }
+            _ => {}
+        }
+        if let Some(result) = self.session_feed.drain_sidebar_view_result() {
+            changed |= result.is_err();
+            self.sidebar_view_settled(&result);
+            // Snapshots applied while the write was pending were not shown or recorded, so
+            // converge on the Daemon's value, which may carry another Client's change.
+            changed |= self.converge_sidebar_view();
+        }
         let mut purge_notes: Vec<(String, String)> = Vec::new();
         for (id, outcome) in row_outcomes {
             match outcome {
-                SessionCommandOutcome::Trashed(receipt) => match receipt.outcome.relocation {
-                    crate::daemon::TrashRelocationOutcome::Failed { reason } => {
-                        self.record_runtime_message(format!("{id}: Session is in Trash, but its worktree relocation is incomplete: {reason}"));
+                SessionCommandOutcome::Trashed(receipt) => {
+                    if self
+                        .start_after_trash
+                        .as_ref()
+                        .is_some_and(|retry| retry.session_id == id)
+                    {
+                        if let Some(retry) = self.start_after_trash.take() {
+                            if retry.epoch == receipt.cursor.epoch {
+                                self.suggestions_feed.start_from(retry.key, retry.origin);
+                            }
+                        }
                     }
-                    crate::daemon::TrashRelocationOutcome::TeardownFailed { reason } => {
-                        self.record_runtime_message(format!("{id}: Session is in Trash, but its tmux sessions could not be stopped: {reason}"));
+                    match receipt.outcome.relocation {
+                        crate::daemon::TrashRelocationOutcome::Failed { reason } => {
+                            self.record_runtime_message(format!("{id}: Session is in Trash, but its worktree relocation is incomplete: {reason}"));
+                        }
+                        crate::daemon::TrashRelocationOutcome::TeardownFailed { reason } => {
+                            self.record_runtime_message(format!("{id}: Session is in Trash, but its tmux sessions could not be stopped: {reason}"));
+                        }
+                        crate::daemon::TrashRelocationOutcome::Relocated {
+                            warning: Some(warning),
+                        } => self.record_runtime_message(format!("{id}: {warning}")),
+                        crate::daemon::TrashRelocationOutcome::Relocated { warning: None }
+                        | crate::daemon::TrashRelocationOutcome::Skipped => {}
                     }
-                    crate::daemon::TrashRelocationOutcome::Relocated {
-                        warning: Some(warning),
-                    } => self.record_runtime_message(format!("{id}: {warning}")),
-                    crate::daemon::TrashRelocationOutcome::Relocated { warning: None }
-                    | crate::daemon::TrashRelocationOutcome::Skipped => {}
-                },
+                }
                 SessionCommandOutcome::Purged(receipt) => {
                     self.record_purge_outcome(&id, receipt.outcome, &mut purge_notes)
                 }
@@ -1292,56 +1383,27 @@ impl HomeView {
                     }
                     NamespaceOutcome::Reordered(outcome) => match outcome {
                         ReorderOutcome::Moved { destination } => {
-                            if let Some(NamespaceIntent::ReorderSession { id, .. }) = intent {
-                                self.follow_committed_reorder(&id, destination.as_ref());
-                            } else {
-                                self.rebuild_flat_items_keeping_cursor();
-                                self.update_selected();
-                            }
-                        }
-                        ReorderOutcome::AtEdge => {
-                            if let Some(NamespaceIntent::ReorderSession {
-                                id,
-                                profile,
-                                source_group,
-                                delta,
-                                crossing: false,
-                                continuation_destination,
-                            }) = intent
-                            {
-                                // A keystroke owns both steps, but each receipt has its
-                                // own applied fence. Never retarget to the new cursor.
-                                if self.instances.get(&id).is_some_and(|row| {
-                                    row.source_profile == profile
-                                        && row.group_path == source_group
-                                        && !row.is_archived()
-                                        && !row.is_trashed()
-                                }) {
-                                    if let Some(destination) = continuation_destination {
-                                        if destination.is_empty()
-                                            || self
-                                                .group_trees
-                                                .get(&profile)
-                                                .is_some_and(|tree| tree.group_exists(&destination))
-                                        {
-                                            if let Err(error) = self.submit_session_reorder(
-                                                &id,
-                                                delta,
-                                                Some(destination),
-                                            ) {
-                                                self.record_runtime_message(format!(
-                                                    "Could not cross the group boundary: {error}"
-                                                ));
-                                            }
-                                        } else {
-                                            let _ = self.refresh_after_stale_move();
-                                        }
-                                    }
-                                } else {
-                                    let _ = self.refresh_after_stale_move();
+                            let switch = match intent {
+                                Some(NamespaceIntent::ReorderSession { id, switch }) => {
+                                    self.follow_committed_reorder(&id, destination.as_ref());
+                                    switch
                                 }
+                                Some(NamespaceIntent::ReorderGroup { switch }) => {
+                                    self.rebuild_flat_items_keeping_cursor();
+                                    self.update_selected();
+                                    switch
+                                }
+                                _ => {
+                                    self.rebuild_flat_items_keeping_cursor();
+                                    self.update_selected();
+                                    None
+                                }
+                            };
+                            if let Some(change) = switch {
+                                self.order_change_committed(change, &receipt.cursor);
                             }
                         }
+                        ReorderOutcome::AtEdge => {}
                         ReorderOutcome::Stale => {
                             let _ = self.refresh_after_stale_move();
                         }

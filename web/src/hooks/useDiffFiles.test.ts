@@ -72,6 +72,31 @@ describe("useDiffFiles", () => {
     expect(mockReportSeen).not.toHaveBeenCalled();
   });
 
+  it("reports diff_panel as soon as the panel opens, without waiting for a poll", async () => {
+    mockGetFiles.mockResolvedValue(resp());
+    const { rerender } = renderHook(({ on }) => useDiffFiles("s1", on), { initialProps: { on: false } });
+    await waitFor(() => expect(mockGetFiles).toHaveBeenCalledTimes(1));
+    await act(async () => {});
+    expect(mockReportSeen).not.toHaveBeenCalled();
+
+    rerender({ on: true });
+    await waitFor(() => expect(mockReportSeen.mock.calls).toEqual([["diff_panel"]]));
+    expect(mockGetFiles).toHaveBeenCalledTimes(2);
+  });
+
+  it("lets a load already in flight report when the panel opens, instead of superseding it", async () => {
+    let finish: (r: RichDiffFilesResponse) => void = () => {};
+    mockGetFiles.mockReturnValueOnce(new Promise((r) => (finish = r)));
+    const { rerender, result } = renderHook(({ on }) => useDiffFiles("s1", on), { initialProps: { on: false } });
+    await waitFor(() => expect(mockGetFiles).toHaveBeenCalledTimes(1));
+
+    rerender({ on: true });
+    await act(async () => finish(resp()));
+    await waitFor(() => expect(result.current.revision).toBe(1));
+    expect(mockGetFiles).toHaveBeenCalledTimes(1);
+    expect(mockReportSeen.mock.calls).toEqual([["diff_panel"]]);
+  });
+
   it("keeps revision 0 on a null response, but counts an empty list", async () => {
     mockGetFiles.mockResolvedValue(null);
     const { result } = renderHook(() => useDiffFiles("s1", true));
@@ -183,5 +208,22 @@ describe("useDiffFiles", () => {
     release(resp({ files: [file("b.ts")] }));
     await waitFor(() => expect(result.current.files[0]?.path).toBe("b.ts"));
     expect(result.current.loading).toBe(false);
+  });
+});
+
+describe("useDiffFiles scope", () => {
+  it("asks for the picked scope and keeps it when a request fails", async () => {
+    mockGetFiles.mockImplementation(async (_id, scope) => resp({ files: [file(`${scope}.ts`)] }));
+    const { result, rerender } = renderHook(({ scope }) => useDiffFiles("s1", true, scope), {
+      initialProps: { scope: "branch" as "branch" | "uncommitted" },
+    });
+    await waitFor(() => expect(result.current.files[0]?.path).toBe("branch.ts"));
+    rerender({ scope: "uncommitted" });
+    await waitFor(() => expect(result.current.files[0]?.path).toBe("uncommitted.ts"));
+    expect(result.current.scope).toBe("uncommitted");
+    mockGetFiles.mockResolvedValueOnce(null);
+    await act(() => result.current.refresh());
+    expect([result.current.scope, result.current.files[0]?.path]).toEqual(["uncommitted", "uncommitted.ts"]);
+    expect(mockGetFiles.mock.calls.map((c) => c[1])).toEqual(["branch", "uncommitted", "uncommitted"]);
   });
 });

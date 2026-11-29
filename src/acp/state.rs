@@ -132,23 +132,46 @@ pub struct ThinkingSignal {
     pub started_at: Timestamp,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct RateLimitInfo {
-    pub status: String,
-    /// When the quota window clears, if the agent reported it.
-    pub resets_at: Option<Timestamp>,
-    pub kind: String,
-}
+pub use aoe_daemon_client::RateLimitInfo;
+/// Maximum length of a standalone quota notice.
+pub(super) const AGENT_TEXT_MAX_CHARS: usize = 200;
 
-impl RateLimitInfo {
-    /// A park whose reporting `RateLimit` event was pruned: a limit with no reset time.
-    pub fn undated() -> Self {
-        Self {
-            status: "limited".into(),
-            resets_at: None,
-            kind: "rate_limit".into(),
-        }
+/// Recognize a provider quota notice without interpreting its reset time.
+pub(crate) fn rate_limit_from_agent_text(text: &str) -> Option<RateLimitInfo> {
+    let text = text.trim();
+    if text.is_empty() || text.contains('\n') || text.chars().count() > AGENT_TEXT_MAX_CHARS {
+        return None;
     }
+    let lower = text.to_lowercase().replace('\u{2019}', "'");
+    let clause = lower
+        .split(['·', '∙', '|'])
+        .next()
+        .unwrap_or_default()
+        .trim();
+    const WINDOWS: [&str; 8] = [
+        "5-hour",
+        "five-hour",
+        "session",
+        "daily",
+        "weekly",
+        "monthly",
+        "usage",
+        "opus",
+    ];
+    let named_window = clause
+        .strip_prefix("you've hit your")
+        .and_then(|rest| rest.strip_suffix("limit"))
+        .is_some_and(|name| name.split_whitespace().all(|word| WINDOWS.contains(&word)));
+    let matched = named_window
+        || matches!(
+            clause,
+            "usage limit reached" | "claude usage limit reached" | "claude ai usage limit reached"
+        );
+    matched.then(|| RateLimitInfo {
+        status: text.to_string(),
+        resets_at: None,
+        kind: "rate_limit".into(),
+    })
 }
 
 /// A live advisory the agent pushed outside the turn flow (approaching a rate
@@ -163,6 +186,9 @@ pub struct SessionNotice {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
 }
+
+/// Key of the notice a `neutral_boot` fallback posts; it lasts as long as the degraded session.
+pub const PROXY_DEGRADED_NOTICE_KEY: &str = "proxy-degraded";
 
 /// A keyed notice keeps one id across updates; others are minted from the seq.
 pub fn notice_id(key: Option<&str>, seq: u64) -> String {
@@ -325,11 +351,22 @@ pub struct ConfigOptionSwitchFailure {
 }
 
 /// A startup failure aoe has diagnosed; clients branch on it instead of the message.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StartupCause {
     /// The sandboxed Session's container no longer exists, so a respawn can't reach it.
     ContainerMissing,
+    /// The launch waits for the sandbox login. `command` and `profile` are what its
+    /// `aoe sandbox login` needs, as the 409 body carries them: the session's profile and, only
+    /// when it matters, its command.
+    SandboxLoginRequired {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<String>,
+    },
+    /// The container runtime cannot run the sandbox login; the setting or the runtime has to change.
+    SandboxLoginUnsupported,
 }
 
 impl Event {
@@ -396,6 +433,8 @@ pub enum IntegrationLostReason {
     HoldOverflow,
     /// The proxy held more leases than any real agent does.
     LeaseOverflow,
+    /// The proxy, or the agent behind it, exited after its hello.
+    ProxyExited,
 }
 
 /// Lifecycle status of an async background sub-agent.
@@ -474,6 +513,46 @@ pub struct WorkflowRunRecord {
     pub ended_at: Option<Timestamp>,
 }
 
+/// Progress a `_meta.aoe` workflow run reports.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowProgress {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total: Option<u64>,
+}
+
+/// An open workflow run a `_meta.aoe` primitive reported, with its latest
+/// progress.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LifecycleRunRecord {
+    pub run_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<WorkflowProgress>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<Timestamp>,
+}
+
+/// The latest `ScheduleWakeup`; a client hides it once `at` has passed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingWakeup {
+    pub at: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// An armed `Monitor`, until the user takes over or the work it fired ends.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArmedMonitor {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// A tool call ran since arming, so the next `Stopped` ends the monitor.
+    #[serde(skip)]
+    worked: bool,
+}
+
 /// Finished shells kept for the Background panel's Recent group.
 pub const MAX_FINISHED_BACKGROUND_SHELLS: usize = 20;
 
@@ -549,6 +628,13 @@ pub struct SubagentRecord {
     /// Launched in the background: its card stays open until it goes idle.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub background: bool,
+    /// Number of runs: 1 is the first, each later idle -> active transition adds one.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub runs: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// One tool call a background sub-agent made, parsed from its transcript.
@@ -672,6 +758,13 @@ pub struct AcpState {
     pub background_shells: Vec<BackgroundShellRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workflow_runs: Vec<WorkflowRunRecord>,
+    /// Open workflow runs reported through `_meta.aoe`, not a Claude `Workflow`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lifecycle_runs: Vec<LifecycleRunRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_wakeup: Option<PendingWakeup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub armed_monitor: Option<ArmedMonitor>,
 
     /// Whether the main turn is in flight. Dispatch (`acp::dispatch::decide`)
     /// and the queue drain gate on this directly, so it tracks only the main
@@ -921,8 +1014,10 @@ pub enum Event {
         task_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tool_call_id: Option<String>,
-        /// The Bash command, or the workflow's name.
-        description: String,
+        /// The Bash command, or the workflow's name. A `_meta.aoe` task has
+        /// none and is listed as a commandless shell row labelled with its id.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workflow: Option<WorkflowLaunch>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -996,6 +1091,9 @@ pub enum Event {
         /// text was not typed by the user.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         origin_plugin: Option<String>,
+        /// Id of the session that sent this over MCP.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin_session: Option<String>,
         /// Where the prompt entered AoE. `Unknown` on events recorded before it existed.
         #[serde(
             default,
@@ -1076,6 +1174,20 @@ pub enum Event {
         text: String,
         summarized_until_seq: u64,
     },
+    /// A `_meta.aoe` workflow run started; a repeat for an open run is a
+    /// lease renewal.
+    WorkflowRunStarted {
+        run_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        started_at: Option<Timestamp>,
+    },
+    WorkflowRunProgress {
+        run_id: String,
+        progress: WorkflowProgress,
+    },
+    WorkflowRunFinished {
+        run_id: String,
+    },
 }
 
 impl AcpState {
@@ -1100,6 +1212,7 @@ impl AcpState {
     /// done like any other (#4001).
     pub fn has_active_background_agent(&self) -> bool {
         !self.background_tasks.is_empty()
+            || !self.lifecycle_runs.is_empty()
             || self.background_agents.iter().any(|a| a.ended_at.is_none())
             || self.subagents.iter().any(|s| s.state.is_active())
     }
@@ -1267,11 +1380,15 @@ impl AcpState {
                     Some(existing) => *existing = notice,
                     None => self.session_notices.push(notice),
                 }
-                let excess = self
-                    .session_notices
-                    .len()
-                    .saturating_sub(Self::MAX_SESSION_NOTICES);
-                self.session_notices.drain(..excess);
+                // The degraded-proxy banner outlives the cap: it stays true
+                // until the proxy is back.
+                let degraded = notice_id(Some(PROXY_DEGRADED_NOTICE_KEY), 0);
+                while self.session_notices.len() > Self::MAX_SESSION_NOTICES {
+                    match self.session_notices.iter().position(|n| n.id != degraded) {
+                        Some(oldest) => self.session_notices.remove(oldest),
+                        None => break,
+                    };
+                }
             }
             Event::UsageUpdated { usage } => self.usage = Some(usage),
             Event::ModeChanged { mode } => self.mode = mode,
@@ -1338,13 +1455,24 @@ impl AcpState {
                 self.startup_error = None;
                 self.integration_lost = None;
                 self.rate_limit = None;
+                // A degraded worker re-asserts the notice after assignment.
+                let degraded = notice_id(Some(PROXY_DEGRADED_NOTICE_KEY), 0);
+                self.session_notices.retain(|n| n.id != degraded);
                 self.heal_sidebar_phase();
             }
             Event::RateLimitAutoResumed { .. } => self.heal_sidebar_phase(),
-            Event::SessionContextReset { .. } => self.usage = None,
+            Event::SessionContextReset { .. } => {
+                self.lifecycle_runs.clear();
+                self.pending_wakeup = None;
+                self.armed_monitor = None;
+                self.usage = None;
+            }
             // Clears the conversation; adapter-scoped commands, modes and
             // selectors are never re-announced, so they stay.
             Event::SessionCleared => {
+                self.lifecycle_runs.clear();
+                self.pending_wakeup = None;
+                self.armed_monitor = None;
                 self.usage = None;
                 self.current_plan = None;
                 self.mode = SessionMode::Default;
@@ -1454,7 +1582,7 @@ impl AcpState {
                 if workflow.is_none() {
                     self.background_shells.push(BackgroundShellRecord {
                         task_id: task_id.clone(),
-                        command: description,
+                        command: description.unwrap_or_default(),
                         started_at,
                         ended_at: None,
                         finished: false,
@@ -1492,16 +1620,45 @@ impl AcpState {
                     }
                 }
             }
-            // Titles live on `Instance`; wakeups and monitors are read from the log.
+            Event::WorkflowRunStarted { run_id, started_at } => {
+                if !self.lifecycle_runs.iter().any(|r| r.run_id == run_id) {
+                    self.lifecycle_runs.push(LifecycleRunRecord {
+                        run_id,
+                        progress: None,
+                        started_at,
+                    });
+                }
+            }
+            Event::WorkflowRunProgress { run_id, progress } => {
+                match self.lifecycle_runs.iter_mut().find(|r| r.run_id == run_id) {
+                    Some(run) => run.progress = Some(progress),
+                    None => self.lifecycle_runs.push(LifecycleRunRecord {
+                        run_id,
+                        progress: Some(progress),
+                        started_at: None,
+                    }),
+                }
+            }
+            Event::WorkflowRunFinished { run_id } => {
+                self.lifecycle_runs.retain(|r| r.run_id != run_id);
+            }
+            Event::WakeupScheduled { at, reason } => {
+                self.pending_wakeup = Some(PendingWakeup { at, reason });
+            }
+            Event::MonitorArmed { description } => {
+                self.armed_monitor = Some(ArmedMonitor {
+                    description,
+                    worked: false,
+                });
+            }
+            // Titles live on `Instance`.
             Event::AgentMessageChunk { .. } => self.sidebar_phase = SidebarPhase::Active,
             Event::SessionTitleSuggested { .. }
             | Event::ToolCallContent { .. }
             | Event::ModeSwitchFailed { .. }
             | Event::RawAgentUpdate { .. }
             | Event::ConversationSummary { .. }
-            | Event::ConversationCompactionSummary { .. }
-            | Event::WakeupScheduled { .. }
-            | Event::MonitorArmed { .. } => {}
+            | Event::ConversationCompactionSummary { .. } => {}
         }
         self.last_seq = seq;
         self.updated_at = Timestamp::now();
@@ -1509,6 +1666,9 @@ impl AcpState {
     }
 
     fn start_tool_call(&mut self, tool_call: ToolCall) {
+        if let Some(monitor) = self.armed_monitor.as_mut() {
+            monitor.worked = true;
+        }
         if tool_call.name == COMPACT_TOOL_NAME {
             self.compacting = true;
             self.compaction_tool_id = Some(tool_call.id.clone());
@@ -1531,14 +1691,16 @@ impl AcpState {
     fn open_turn(&mut self) {
         let steered = self.turn_active && self.steering;
         self.turn_active = true;
+        self.armed_monitor = None;
         self.sidebar_phase = SidebarPhase::Active;
         if !steered {
             self.cancelling = false;
         }
         self.rate_limit = None;
         // Advisories describe the turn they arrived in, so a new prompt retires
-        // them. Their transcript rows keep the history.
-        self.session_notices.clear();
+        // them, except the degraded-proxy banner. Their transcript rows keep the history.
+        let degraded = notice_id(Some(PROXY_DEGRADED_NOTICE_KEY), 0);
+        self.session_notices.retain(|n| n.id == degraded);
     }
 
     /// A fresh worker attached: a startup error no longer holds the row.
@@ -1551,6 +1713,9 @@ impl AcpState {
     /// The turn is over however it ended, so every in-turn phase clears.
     fn end_turn(&mut self, reason: &str) {
         self.turn_active = false;
+        if self.armed_monitor.as_ref().is_some_and(|m| m.worked) {
+            self.armed_monitor = None;
+        }
         // A lost integration is an error until a new connection restores it.
         if self.integration_lost.is_none() {
             self.sidebar_phase = SidebarPhase::Idle;
@@ -1584,6 +1749,8 @@ impl AcpState {
         self.config_options = Vec::new();
         self.config_option_switch_failed = None;
         self.subagents = Vec::new();
+        self.pending_wakeup = None;
+        self.armed_monitor = None;
         self.last_agent_switch = Some(AgentSwitchInfo {
             from,
             to,
@@ -1603,7 +1770,7 @@ impl AcpState {
     /// The RFD snapshot is authoritative for the async agent that child
     /// belongs to, so it replaces the transcript tailer's heuristics and,
     /// unlike them, may reopen an idle agent that was messaged again.
-    fn apply_subagent(&mut self, subagent: SubagentRecord, at: Timestamp) {
+    fn apply_subagent(&mut self, mut subagent: SubagentRecord, at: Timestamp) {
         if let Some(tool_call_id) = subagent.parent_tool_call_id.as_deref() {
             if let Some(agent) = self
                 .background_agents
@@ -1618,8 +1785,15 @@ impl AcpState {
             .iter_mut()
             .find(|s| s.session_id == subagent.session_id)
         {
-            Some(existing) => *existing = subagent,
-            None => self.subagents.push(subagent),
+            Some(existing) => {
+                let resumed = existing.state == SubagentState::Idle && subagent.state.is_active();
+                subagent.runs = existing.runs + u32::from(resumed);
+                *existing = subagent;
+            }
+            None => {
+                subagent.runs = subagent.runs.max(1);
+                self.subagents.push(subagent);
+            }
         }
     }
 
@@ -1667,6 +1841,7 @@ pub(crate) mod test_support {
             attachments: Vec::new(),
             synthesized: false,
             origin_plugin: None,
+            origin_session: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         }
     }
@@ -1704,6 +1879,37 @@ mod tests {
             s.apply_event(s.last_seq.saturating_add(1), event).unwrap();
         }
         s
+    }
+
+    #[test]
+    fn usage_limit_is_read_only_from_a_lone_limit_sentence() {
+        let cases = [
+            (
+                "You've hit your 5-hour limit · resets 10pm (America/New_York) · out of usage credits",
+                true,
+            ),
+            ("You\u{2019}ve hit your weekly limit ∙ resets Nov 18, 12am", true),
+            ("  You've hit your limit · resets 3pm\n", true),
+            ("You've hit your weekly Opus limit · resets Mon", true),
+            ("Context limit reached", false),
+            ("You've hit your context limit", false),
+            ("You've hit your token limit · try a shorter prompt", false),
+            ("No usage limit reached", false),
+            ("Claude AI usage limit not reached", false),
+            ("Claude AI usage limit reached|1700000000", true),
+            ("You've hit your limit on retries; trying another approach.", false),
+            ("I fixed the rate limit handling.", false),
+            ("You've hit your limit · resets 3pm\n\nThen the build passed.", false),
+            ("", false),
+        ];
+        for (text, limited) in cases {
+            let info = rate_limit_from_agent_text(text);
+            assert_eq!(info.is_some(), limited, "{text:?}");
+            if let Some(info) = info {
+                assert_eq!(info.status, text.trim());
+                assert_eq!(info.resets_at, None);
+            }
+        }
     }
 
     /// The sidebar projection over event sequences, including the ones the old
@@ -1905,7 +2111,7 @@ mod tests {
                     Event::BackgroundTaskStarted {
                         task_id: "task-1".into(),
                         tool_call_id: None,
-                        description: "sleep".into(),
+                        description: Some("sleep".into()),
                         workflow: None,
                         started_at: None,
                     },
@@ -2005,6 +2211,46 @@ mod tests {
         assert!(
             titles(&applied([notice("stale"), prompt("next")])).is_empty(),
             "a new turn retires the previous turn's advisories"
+        );
+        let degraded = Event::SessionNotice {
+            severity: "warning".into(),
+            title: "Fake features unavailable".into(),
+            description: None,
+            key: Some(PROXY_DEGRADED_NOTICE_KEY.into()),
+        };
+        assert_eq!(
+            titles(&applied([degraded, notice("stale"), prompt("next")])),
+            ["Fake features unavailable"],
+            "a degraded proxy's banner outlives the turn"
+        );
+        let degraded = || Event::SessionNotice {
+            severity: "warning".into(),
+            title: "Fake features unavailable".into(),
+            description: None,
+            key: Some(PROXY_DEGRADED_NOTICE_KEY.into()),
+        };
+        let assigned = Event::AcpSessionAssigned {
+            acp_session_id: "acp-2".into(),
+        };
+        assert_eq!(
+            titles(&applied([degraded(), assigned.clone(), degraded()])),
+            ["Fake features unavailable"],
+            "a degraded worker re-asserts the notice after assignment"
+        );
+        let flood = (0..AcpState::MAX_SESSION_NOTICES + 2).map(|i| notice(&format!("n{i}")));
+        let flooded = applied(
+            std::iter::once(degraded())
+                .chain(flood)
+                .chain([prompt("next")]),
+        );
+        assert_eq!(
+            titles(&flooded),
+            ["Fake features unavailable"],
+            "later notices do not evict the banner, and a turn keeps it"
+        );
+        assert!(
+            titles(&applied([degraded(), assigned])).is_empty(),
+            "a healthy worker's assignment retires the degraded notice"
         );
         assert!(
             titles(&applied([
@@ -2184,6 +2430,40 @@ mod tests {
                 },
                 serde_json::json!({ "AgentStartupError": {
                     "message": "x", "cause": { "kind": "container_missing" }
+                } }),
+            ),
+            (
+                Event::AgentStartupError {
+                    message: "x".into(),
+                    cause: Some(StartupCause::SandboxLoginRequired {
+                        command: Some("my claude".into()),
+                        profile: Some("work".into()),
+                    }),
+                },
+                serde_json::json!({ "AgentStartupError": {
+                    "message": "x",
+                    "cause": { "kind": "sandbox_login_required", "command": "my claude", "profile": "work" }
+                } }),
+            ),
+            (
+                Event::AgentStartupError {
+                    message: "x".into(),
+                    cause: Some(StartupCause::SandboxLoginRequired {
+                        command: None,
+                        profile: None,
+                    }),
+                },
+                serde_json::json!({ "AgentStartupError": {
+                    "message": "x", "cause": { "kind": "sandbox_login_required" }
+                } }),
+            ),
+            (
+                Event::AgentStartupError {
+                    message: "x".into(),
+                    cause: Some(StartupCause::SandboxLoginUnsupported),
+                },
+                serde_json::json!({ "AgentStartupError": {
+                    "message": "x", "cause": { "kind": "sandbox_login_unsupported" }
                 } }),
             ),
         ] {
@@ -2607,9 +2887,32 @@ mod tests {
                 cancel_capable: true,
                 model: None,
                 background: false,
+                runs: 0,
             },
             at: Timestamp::now(),
         }
+    }
+
+    #[test]
+    fn subagent_runs_count_each_resume_and_replay_the_same() {
+        let run = |events: Vec<Event>| applied(events).subagents[0].runs;
+        use SubagentState::{Idle, Running, Unknown};
+        let idle = || subagent(Idle, Some("end_turn"));
+        assert_eq!(run(vec![subagent(Running, None)]), 1);
+        assert_eq!(run(vec![idle()]), 1);
+        let twice = vec![
+            subagent(Running, None),
+            idle(),
+            subagent(Running, None),
+            idle(),
+        ];
+        assert_eq!(run(twice.clone()), 2);
+        assert_eq!(applied(twice.clone()).subagents, applied(twice).subagents);
+        assert_eq!(
+            run(vec![subagent(Unknown, None), subagent(Running, None)]),
+            1
+        );
+        assert_eq!(run(vec![idle(), idle()]), 1);
     }
 
     #[test]
@@ -2786,7 +3089,7 @@ mod tests {
         let started = |id: &str| Event::BackgroundTaskStarted {
             task_id: id.into(),
             tool_call_id: None,
-            description: "sleep".into(),
+            description: Some("sleep".into()),
             workflow: None,
             started_at: None,
         };
@@ -2807,11 +3110,172 @@ mod tests {
     }
 
     #[test]
+    fn a_generic_background_task_is_idempotent_and_lists_a_commandless_shell() {
+        let started = Event::BackgroundTaskStarted {
+            task_id: "g".into(),
+            tool_call_id: None,
+            description: None,
+            workflow: None,
+            started_at: None,
+        };
+        let mut s = applied([prompt("go"), started.clone(), started, stopped("end")]);
+        assert_eq!(s.background_tasks, ["g"], "a renewal adds no second entry");
+        assert_eq!(s.background_shells.len(), 1);
+        assert_eq!(s.background_shells[0].task_id, "g");
+        assert_eq!(s.background_shells[0].command, "");
+        assert!(!s.background_shells[0].finished);
+        assert!(s.workflow_runs.is_empty());
+        assert!(s.has_active_background_agent());
+        s.apply_event(
+            s.last_seq + 1,
+            Event::BackgroundTaskFinished {
+                task_id: "g".into(),
+                ended_at: None,
+            },
+        )
+        .unwrap();
+        assert!(!s.has_active_background_agent());
+        assert!(s.background_shells[0].finished);
+    }
+
+    #[test]
+    fn wakeup_and_monitor_are_reduced_and_monitor_ends_with_its_work() {
+        let at = Timestamp::now();
+        let armed = || Event::MonitorArmed {
+            description: Some("watch ci".into()),
+        };
+        let s = applied([
+            Event::WakeupScheduled {
+                at,
+                reason: Some("check".into()),
+            },
+            armed(),
+            stopped("end"),
+        ]);
+        let wakeup = s.pending_wakeup.expect("wakeup");
+        assert_eq!((wakeup.at, wakeup.reason.as_deref()), (at, Some("check")));
+        assert!(
+            s.armed_monitor.is_some(),
+            "a Stopped with no work since arming keeps it"
+        );
+
+        let worked = |tail| {
+            applied([
+                armed(),
+                Event::ToolCallStarted {
+                    tool_call: tool_call("t"),
+                },
+                tail,
+            ])
+        };
+        assert!(worked(stopped("end")).armed_monitor.is_none());
+        assert!(worked(prompt("hi")).armed_monitor.is_none());
+        assert!(applied([armed(), prompt("hi")]).armed_monitor.is_none());
+    }
+
+    #[test]
+    fn a_reset_or_clear_drops_the_pending_wakeup_and_monitor() {
+        let scheduled = || {
+            [
+                Event::WakeupScheduled {
+                    at: Timestamp::now(),
+                    reason: None,
+                },
+                Event::MonitorArmed { description: None },
+            ]
+        };
+        for end in [
+            Event::SessionContextReset {
+                reason: "reset".into(),
+            },
+            Event::SessionCleared,
+            Event::AgentSwitched {
+                from: "claude".into(),
+                to: "codex".into(),
+                reason: "user".into(),
+            },
+        ] {
+            let mut s = applied(scheduled());
+            assert!(s.pending_wakeup.is_some() && s.armed_monitor.is_some());
+            s.apply_event(s.last_seq + 1, end).unwrap();
+            assert!(s.pending_wakeup.is_none() && s.armed_monitor.is_none());
+        }
+        let mut bare = applied([]);
+        bare.apply_event(
+            bare.last_seq + 1,
+            Event::AgentSwitched {
+                from: "claude".into(),
+                to: "codex".into(),
+                reason: "user".into(),
+            },
+        )
+        .unwrap();
+        assert!(bare.pending_wakeup.is_none() && bare.armed_monitor.is_none());
+    }
+
+    #[test]
+    fn lifecycle_runs_track_progress_and_clear_on_end_and_reset() {
+        let started = |id: &str| Event::WorkflowRunStarted {
+            run_id: id.into(),
+            started_at: None,
+        };
+        let progress = |id: &str, completed| Event::WorkflowRunProgress {
+            run_id: id.into(),
+            progress: WorkflowProgress {
+                label: Some("step".into()),
+                completed: Some(completed),
+                total: Some(3),
+            },
+        };
+        let finished = |id: &str| Event::WorkflowRunFinished { run_id: id.into() };
+        let mut s = applied([prompt("go"), started("a"), progress("a", 1), stopped("end")]);
+        assert!(s.has_active_background_agent(), "an open run keeps it busy");
+
+        s.apply_event(s.last_seq + 1, started("a")).unwrap();
+        s.apply_event(s.last_seq + 1, started("b")).unwrap();
+        assert_eq!(s.lifecycle_runs.len(), 2, "a repeated start adds no run");
+        assert_eq!(
+            s.lifecycle_runs[0]
+                .progress
+                .as_ref()
+                .and_then(|p| p.completed),
+            Some(1),
+            "a renewal keeps the latest progress"
+        );
+        s.apply_event(s.last_seq + 1, progress("a", 2)).unwrap();
+        assert_eq!(
+            s.lifecycle_runs[0]
+                .progress
+                .as_ref()
+                .and_then(|p| p.completed),
+            Some(2)
+        );
+
+        s.apply_event(s.last_seq + 1, finished("a")).unwrap();
+        assert_eq!(s.lifecycle_runs.len(), 1);
+        assert!(s.has_active_background_agent());
+        s.apply_event(
+            s.last_seq + 1,
+            Event::SessionContextReset {
+                reason: "reset".into(),
+            },
+        )
+        .unwrap();
+        assert!(s.lifecycle_runs.is_empty());
+        assert!(!s.has_active_background_agent());
+
+        s.apply_event(s.last_seq + 1, started("c")).unwrap();
+        s.apply_event(s.last_seq + 1, Event::SessionCleared)
+            .unwrap();
+        assert!(s.lifecycle_runs.is_empty());
+    }
+
+    #[test]
     fn background_shells_keep_command_and_outlive_their_task() {
         let started = |id: &str, workflow: Option<WorkflowLaunch>| Event::BackgroundTaskStarted {
             task_id: id.into(),
             tool_call_id: None,
-            description: format!("cmd {id}"),
+            description: Some(format!("cmd {id}")),
             workflow,
             started_at: None,
         };
@@ -2854,7 +3318,7 @@ mod tests {
         let workflow = |id: &str, call: &str| Event::BackgroundTaskStarted {
             task_id: id.into(),
             tool_call_id: Some(call.into()),
-            description: "drafts".into(),
+            description: Some("drafts".into()),
             workflow: Some(WorkflowLaunch {
                 run_id: "wf_1".into(),
                 name: "drafts".into(),
@@ -2888,7 +3352,7 @@ mod tests {
             Event::BackgroundTaskStarted {
                 task_id: "wfx".into(),
                 tool_call_id: Some("toolu_bash".into()),
-                description: "sleep".into(),
+                description: Some("sleep".into()),
                 workflow: None,
                 started_at: None,
             },

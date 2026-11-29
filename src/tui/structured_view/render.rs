@@ -25,7 +25,8 @@ use super::state::{
 use crate::acp::approvals::{tool_target, ToolTarget, CMD_KEYS, PATH_KEYS};
 use crate::acp::session_paths::{relative_display_path, SessionPathRoots};
 use crate::acp::state::{
-    AuthStatusKind, SessionUsage, SubagentRecord, SubagentState, ToolOutputBlock,
+    AuthStatusKind, IntegrationLostReason, SessionUsage, SubagentRecord, SubagentState,
+    ToolOutputBlock,
 };
 use crate::acp::transcript::{TranscriptRow, TranscriptRowKind};
 use crate::tui::components::hover::paint_hover_bg;
@@ -318,8 +319,8 @@ pub(super) fn compute_layout(area: Rect, state: &StructuredViewState) -> ViewLay
         .constraints([
             Constraint::Min(5), // transcript
             Constraint::Length(approval_height),
-            Constraint::Length(notices_strip_height(state)), // 0 when none
-            Constraint::Length(queue_height),                // queued prompts strip (0 when empty)
+            Constraint::Length(notices_strip_height(state, area.width)), // 0 when none
+            Constraint::Length(queue_height), // queued prompts strip (0 when empty)
             Constraint::Length(composer_height(state)),
             Constraint::Length(1), // status line
         ])
@@ -432,10 +433,66 @@ fn queued_strip_height(state: &StructuredViewState) -> u16 {
 const CLOSE_LABEL: &str = " × ";
 const CLOSE_LABEL_WIDTH: u16 = 3;
 
-/// One line per undismissed advisory. Capped daemon-side, so this never
-/// starves the transcript.
-fn notices_strip_height(state: &StructuredViewState) -> u16 {
-    state.visible_notices().count() as u16
+/// What went wrong, per reason; the Daemon holds the session's queue meanwhile.
+fn integration_lost_text(reason: &IntegrationLostReason) -> String {
+    let what = match reason {
+        IntegrationLostReason::ContractViolation { detail } => {
+            format!("The integration broke the protocol: {detail}.")
+        }
+        IntegrationLostReason::HoldOverflow => {
+            "The integration held back too many messages.".to_string()
+        }
+        IntegrationLostReason::LeaseOverflow => {
+            "The integration left too many requests open.".to_string()
+        }
+        IntegrationLostReason::ProxyExited => "The integration process exited.".to_string(),
+    };
+    format!(" {what} Messages you send stay queued.")
+}
+
+/// A long contract-violation detail is cut here rather than crowd the transcript.
+const INTEGRATION_LOST_MAX_ROWS: usize = 3;
+
+/// The lost-integration line wrapped to `width`, ellipsized on its last row.
+fn integration_lost_lines(
+    reason: &IntegrationLostReason,
+    width: u16,
+    title: Style,
+    hint: Style,
+) -> Vec<Line<'static>> {
+    let line = Line::from(vec![
+        Span::styled(" Agent integration lost ", title),
+        Span::styled(integration_lost_text(reason), hint),
+    ]);
+    let mut lines = Vec::new();
+    wrap_line_into(line, width, &mut lines);
+    if lines.len() > INTEGRATION_LOST_MAX_ROWS {
+        let last: String = lines[INTEGRATION_LOST_MAX_ROWS - 1]
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        lines.truncate(INTEGRATION_LOST_MAX_ROWS);
+        let clipped = crate::tui::components::text::truncate_to_width(
+            &format!("{last}\u{2026}"),
+            width as usize,
+        );
+        lines[INTEGRATION_LOST_MAX_ROWS - 1] = Line::from(Span::styled(clipped, hint));
+    }
+    lines
+}
+
+/// The wrapped lost-integration rows, then one line per undismissed advisory.
+/// Advisories are capped daemon-side, so this never starves the transcript.
+fn notices_strip_height(state: &StructuredViewState, width: u16) -> u16 {
+    let lost = state
+        .transcript
+        .integration_lost
+        .as_ref()
+        .map_or(0, |reason| {
+            integration_lost_lines(reason, width, Style::default(), Style::default()).len()
+        });
+    (state.visible_notices().count() + lost) as u16
 }
 
 /// Agent-pushed advisories, toned by severity, each dismissable with `x` or a
@@ -447,7 +504,19 @@ fn render_notices(
     state: &StructuredViewState,
 ) -> Vec<(Rect, Intent)> {
     let mut buttons = Vec::new();
+    let mut first_notice_row = 0;
+    if let Some(reason) = &state.transcript.integration_lost {
+        let title = Style::default()
+            .fg(theme.error)
+            .add_modifier(Modifier::BOLD);
+        let lines =
+            integration_lost_lines(reason, area.width, title, Style::default().fg(theme.hint));
+        first_notice_row = lines.len();
+        let height = (first_notice_row as u16).min(area.height);
+        frame.render_widget(Paragraph::new(lines), Rect { height, ..area });
+    }
     for (row, notice) in state.visible_notices().enumerate() {
+        let row = row + first_notice_row;
         let Some(y) = area
             .y
             .checked_add(row as u16)
@@ -1707,6 +1776,57 @@ pub(super) fn wrap_line_into(mut line: Line<'static>, width: u16, out: &mut Vec<
     emit(&row, out);
 }
 
+/// One-line, clipped text for a status badge.
+fn badge_text(text: &str) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match flat.char_indices().nth(24) {
+        Some((end, _)) => format!("{}...", &flat[..end]),
+        None => flat,
+    }
+}
+
+/// Badges for open background tasks, workflow runs, a pending wakeup and an
+/// armed monitor.
+fn lifecycle_badges(t: &super::reducer::AcpTranscript, now: crate::time::Timestamp) -> Vec<String> {
+    let mut badges = Vec::new();
+    match t.background_task_count {
+        0 => {}
+        1 => badges.push("1 task".to_string()),
+        n => badges.push(format!("{n} tasks")),
+    }
+    match t.lifecycle_runs.as_slice() {
+        [] => {}
+        [run] => {
+            let mut badge = "workflow".to_string();
+            if let Some(p) = &run.progress {
+                if let Some(label) = p.label.as_deref().filter(|l| !l.is_empty()) {
+                    badge = format!("{badge} {}", badge_text(label));
+                }
+                if let (Some(done), Some(total)) = (p.completed, p.total) {
+                    badge = format!("{badge} {done}/{total}");
+                }
+            }
+            badges.push(badge);
+        }
+        runs => badges.push(format!("{} workflows", runs.len())),
+    }
+    if let Some(w) = t.pending_wakeup.as_ref().filter(|w| w.at > now) {
+        let mins = ((w.at - now).whole_seconds() + 59) / 60;
+        let mut badge = format!("wakeup in {mins}m");
+        if let Some(reason) = w.reason.as_deref().filter(|r| !r.is_empty()) {
+            badge = format!("{badge}: {}", badge_text(reason));
+        }
+        badges.push(badge);
+    }
+    if let Some(m) = &t.armed_monitor {
+        badges.push(match m.description.as_deref().filter(|d| !d.is_empty()) {
+            Some(d) => format!("monitor: {}", badge_text(d)),
+            None => "monitor".to_string(),
+        });
+    }
+    badges
+}
+
 fn render_status(
     frame: &mut Frame,
     area: Rect,
@@ -1805,6 +1925,12 @@ fn render_status(
     if state.scroll_offset.get() != u16::MAX {
         spans.push(Span::styled(
             " · G latest ",
+            Style::default().fg(theme.hint),
+        ));
+    }
+    for badge in lifecycle_badges(&state.transcript, crate::time::Timestamp::now()) {
+        spans.push(Span::styled(
+            format!("· {badge} "),
             Style::default().fg(theme.hint),
         ));
     }
@@ -2157,9 +2283,13 @@ fn transcript_lines(
             }
             TranscriptRowKind::UserPrompt => {
                 // Note attachments so an image-only prompt doesn't look empty.
-                let mut text = match &row.origin_plugin {
-                    Some(plugin) => format!("[plugin {plugin}] {}", row.text),
-                    None => row.text.clone(),
+                let mut text = match (&row.origin_plugin, &row.origin_session) {
+                    (Some(plugin), _) => format!("[plugin {plugin}] {}", row.text),
+                    (None, Some(session)) => {
+                        let short: String = session.chars().take(8).collect();
+                        format!("[session {short}] {}", row.text)
+                    }
+                    (None, None) => row.text.clone(),
                 };
                 if !row.attachments.is_empty() {
                     text = format!("{text} [{} attachment(s)]", row.attachments.len());
@@ -2978,6 +3108,97 @@ mod tests {
     }
 
     #[test]
+    fn integration_lost_renders_a_line_per_reason_above_the_notices() {
+        let mut state = test_state();
+        state.transcript.session_notices = vec![SessionNotice {
+            id: "notice-1".into(),
+            severity: "info".into(),
+            title: "Fast mode turned off".into(),
+            description: None,
+        }];
+        let strip = |state: &StructuredViewState| -> Vec<String> {
+            render_rows(state, 100, 24, true)
+                .into_iter()
+                .filter(|row| row.contains("integration") || row.contains('×'))
+                .collect()
+        };
+
+        for (reason, expected) in [
+            (
+                IntegrationLostReason::ProxyExited,
+                "The integration process exited.",
+            ),
+            (
+                IntegrationLostReason::ContractViolation {
+                    detail: "bad seq".into(),
+                },
+                "The integration broke the protocol: bad seq.",
+            ),
+            (
+                IntegrationLostReason::HoldOverflow,
+                "The integration held back too many messages.",
+            ),
+            (
+                IntegrationLostReason::LeaseOverflow,
+                "The integration left too many requests open.",
+            ),
+        ] {
+            state.transcript.integration_lost = Some(reason);
+            let rows = strip(&state);
+            assert_eq!(rows.len(), 2, "{rows:?}");
+            assert!(rows[0].contains("Agent integration lost"), "{rows:?}");
+            assert!(rows[0].contains(expected), "{rows:?}");
+            assert!(
+                rows[0].contains("Messages you send stay queued."),
+                "{rows:?}"
+            );
+            assert!(rows[1].contains("Fast mode turned off"), "{rows:?}");
+        }
+
+        state.transcript.integration_lost = None;
+        assert_eq!(strip(&state).len(), 1);
+    }
+
+    #[test]
+    fn integration_lost_wraps_at_80_columns_and_caps_long_detail() {
+        let mut state = test_state();
+        state.transcript.session_notices = vec![SessionNotice {
+            id: "notice-1".into(),
+            severity: "info".into(),
+            title: "Fast mode turned off".into(),
+            description: None,
+        }];
+        let rows = |state: &StructuredViewState| render_rows(state, 80, 24, true);
+
+        state.transcript.integration_lost = Some(IntegrationLostReason::ProxyExited);
+        let text = rows(&state).join("\n");
+        assert!(text.contains("process exited"), "{text}");
+        assert!(text.contains("queued."), "{text}");
+        let all = rows(&state);
+        let lost = all
+            .iter()
+            .position(|r| r.contains("Agent integration lost"));
+        let notice = all.iter().position(|r| r.contains("Fast mode turned off"));
+        assert!(notice > lost.map(|i| i + 1), "{all:?}");
+        assert!(all[notice.unwrap()].contains('×'), "{all:?}");
+
+        state.transcript.integration_lost = Some(IntegrationLostReason::ContractViolation {
+            detail: "word ".repeat(100),
+        });
+        let all = rows(&state);
+        let lost = all
+            .iter()
+            .position(|r| r.contains("Agent integration lost"))
+            .expect("lost line");
+        let notice = all
+            .iter()
+            .position(|r| r.contains("Fast mode turned off"))
+            .expect("notice row");
+        assert_eq!(notice - lost, 3, "{all:?}");
+        assert!(all[lost + 2].trim_end().ends_with('\u{2026}'), "{all:?}");
+    }
+
+    #[test]
     fn notice_policy_hides_advisories_but_never_errors() {
         use crate::session::config::{NoticeDisplay, NoticePolicy};
 
@@ -3370,6 +3591,7 @@ mod tests {
             cancel_capable: true,
             model: None,
             background: false,
+            runs: 0,
         };
         let mut state = test_state();
         state
@@ -4476,6 +4698,7 @@ mod tests {
                 cancel_capable: true,
                 model: None,
                 background: false,
+                runs: 0,
             }]);
             let mut want: Vec<String> = head.into_iter().map(Into::into).collect();
             want.push("  tool ▶ · Read".into());
@@ -4516,6 +4739,7 @@ mod tests {
                 cancel_capable: true,
                 model: None,
                 background: false,
+                runs: 0,
             }]);
             let lines = tool_lines(&t);
             assert_eq!(lines[0], head);
@@ -4821,6 +5045,53 @@ mod tests {
     }
 
     #[test]
+    fn status_line_shows_lifecycle_badges_and_drops_ended_ones() {
+        use crate::acp::state::{
+            ArmedMonitor, LifecycleRunRecord, PendingWakeup, WorkflowProgress,
+        };
+        let mut state = test_state();
+        let t = &mut state.transcript;
+        t.background_task_count = 2;
+        t.lifecycle_runs = vec![LifecycleRunRecord {
+            run_id: "r".into(),
+            progress: Some(WorkflowProgress {
+                label: Some("build".into()),
+                completed: Some(2),
+                total: Some(5),
+            }),
+            started_at: None,
+        }];
+        t.pending_wakeup = Some(PendingWakeup {
+            at: crate::time::Timestamp::now() + crate::time::Duration::minutes(10),
+            reason: Some("check ci".into()),
+        });
+        t.armed_monitor =
+            Some(serde_json::from_str::<ArmedMonitor>(r#"{"description":"tail logs"}"#).unwrap());
+        let dump = render_dump(&state, 160, 24);
+        for want in [
+            "2 tasks",
+            "workflow build 2/5",
+            "wakeup in 10m: check ci",
+            "monitor: tail logs",
+        ] {
+            assert!(dump.contains(want), "missing {want:?}: {dump}");
+        }
+
+        let t = &mut state.transcript;
+        t.background_task_count = 0;
+        t.lifecycle_runs.clear();
+        t.pending_wakeup = Some(PendingWakeup {
+            at: crate::time::Timestamp::now() - crate::time::Duration::minutes(1),
+            reason: Some("check ci".into()),
+        });
+        t.armed_monitor = None;
+        let dump = render_dump(&state, 160, 24);
+        for gone in ["task", "workflow", "wakeup", "monitor"] {
+            assert!(!dump.contains(gone), "{gone:?} should be gone: {dump}");
+        }
+    }
+
+    #[test]
     fn full_render_layout() {
         let rows = render_rows(&test_state(), 60, 12, true);
         let prompt = rows
@@ -4853,6 +5124,7 @@ mod tests {
                 attachments: Vec::new(),
                 synthesized: false,
                 origin_plugin: None,
+                origin_session: None,
                 origin: crate::daemon::PromptOrigin::Unknown,
             },
             Event::AgentMessageChunk {
@@ -4895,12 +5167,32 @@ mod tests {
                 attachments: Vec::new(),
                 synthesized: false,
                 origin_plugin: Some("cron".into()),
+                origin_session: None,
                 origin: crate::daemon::PromptOrigin::Unknown,
             }]));
         let rows = render_rows(&state, 80, 20, true);
         assert!(
             rows.iter()
                 .any(|row| row.contains("› [plugin cron] PR merged")),
+            "{rows:?}"
+        );
+
+        state
+            .transcript
+            .set_rows(server_rows(&[Event::UserPromptSent {
+                merged_prompt_ids: Vec::new(),
+                prompt_id: None,
+                text: "child done".into(),
+                attachments: Vec::new(),
+                synthesized: false,
+                origin_plugin: None,
+                origin_session: Some("0123456789abcdef".into()),
+                origin: crate::daemon::PromptOrigin::Mcp,
+            }]));
+        let rows = render_rows(&state, 80, 20, true);
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("› [session 01234567] child done")),
             "{rows:?}"
         );
     }

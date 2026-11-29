@@ -19,9 +19,8 @@ use crate::daemon::AcpWorkerState;
 use crate::session::Instance;
 
 pub(crate) use rate_limit::install_rate_limit_continuation;
-pub(crate) use rate_limit::ContinuationOutcome;
 #[cfg(test)]
-pub(crate) use rate_limit::{failover_in_flight, reap_rate_limit_resumes};
+pub(crate) use rate_limit::{failover_in_flight, reap_rate_limit_resumes, ContinuationOutcome};
 pub(crate) use rate_limit::{failover_target, FailoverSettings};
 pub(crate) use resume::{trigger_resume_background, trigger_resume_observing, ResumeTrigger};
 
@@ -1108,6 +1107,7 @@ mod tests {
                 merged_prompt_ids: Vec::new(),
                 synthesized: false,
                 origin_plugin: None,
+                origin_session: None,
                 origin: crate::daemon::PromptOrigin::Unknown,
             },
             Event::Stopped {
@@ -1266,7 +1266,7 @@ mod tests {
         let task = Event::BackgroundTaskStarted {
             task_id: "task".into(),
             tool_call_id: None,
-            description: "build".into(),
+            description: Some("build".into()),
             workflow: None,
             started_at: None,
         };
@@ -1588,6 +1588,7 @@ mod tests {
                     woke_idle_dormant: false,
                     prompt_ids: Vec::new(),
                     synthesized: false,
+                    origin_session: None,
                     no_revive: false,
                     origin: crate::daemon::PromptOrigin::Unknown,
                 },
@@ -1603,6 +1604,7 @@ mod tests {
                 None,
                 crate::server::session_service::QueueSender {
                     plugin: Some("cron".into()),
+                    session: None,
                     origin: crate::daemon::PromptOrigin::Unknown,
                 },
             )
@@ -1689,6 +1691,7 @@ mod tests {
                     woke_idle_dormant: false,
                     prompt_ids: Vec::new(),
                     synthesized: false,
+                    origin_session: None,
                     no_revive: false,
                     origin: crate::daemon::PromptOrigin::Unknown,
                 },
@@ -1704,6 +1707,7 @@ mod tests {
                 None,
                 crate::server::session_service::QueueSender {
                     plugin: Some("cron".into()),
+                    session: None,
                     origin: crate::daemon::PromptOrigin::Unknown,
                 },
             )

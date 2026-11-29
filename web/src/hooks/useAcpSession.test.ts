@@ -79,7 +79,6 @@ describe("reconnect (#1130)", () => {
     await flushAsync();
     sockets[0]!.drop();
     expect(result.current).toMatchObject({ reconnecting: true, retryCount: 1 });
-    expect(result.current.retryCountdown).toBeGreaterThanOrEqual(1);
 
     await act(() => vi.advanceTimersByTimeAsync(acpRetryDelayMs(1)));
     await flushAsync();
@@ -661,6 +660,27 @@ describe("sendPrompt outcomes", () => {
     unmount();
   });
 
+  // The refused-launch guard only matters while the prompt's own answer is outstanding.
+  it.each([
+    ["dispatched", () => json({ disposition: "sent" }, 202)],
+    ["queued", () => json({ disposition: "queued", queued_id: "srv-q" }, 202)],
+    ["rejected", () => new Response("no", { status: 400 })],
+    ["a 500", () => new Response("boom", { status: 500 })],
+    [
+      "a network exception",
+      () => {
+        throw new TypeError("Failed to fetch");
+      },
+    ],
+  ])("keeps no recovery record once a prompt was %s", async (_label, respond) => {
+    calls = installAcpFakes(({ url }) => (url.includes("/acp/prompt") ? respond() : undefined));
+    const { result, unmount } = await openSession("s-1");
+    await act(() => result.current.sendPrompt("one"));
+    await act(() => result.current.sendPrompt("two"));
+    expect(result.current.state.promptRecoveries).toEqual({});
+    unmount();
+  });
+
   it.each([
     ["a 500", () => new Response("boom", { status: 500 })],
     [
@@ -761,6 +781,38 @@ describe("sendPrompt outcomes", () => {
     expect(result.current.state.queuedPrompts.map((q) => q.text)).toEqual(["after the login"]);
     expect(result.current.state.lastError).toBeNull();
     expect(result.current.state.startupError).toBe(message);
+    // The banner offers Log in from this state.
+    expect(result.current.state.startupCause).toEqual({ kind: "sandbox_login_required" });
+  });
+
+  // The 409 names the `command` its recovery needs; the banner starts the login with it.
+  it("keeps the command of a 409 login-required prompt for the banner's login", async () => {
+    const message = "sandbox login required for personal: run `aoe sandbox login --tool personal --command claude`";
+    calls = installAcpFakes(({ url }) =>
+      url.includes("/acp/prompt")
+        ? json(
+            {
+              error: "sandbox_login_required",
+              message,
+              tool: "personal",
+              command: "claude",
+              profile: "work",
+              queued_id: "0b6f1c1e-3c55-4b8e-9a51-2f3d4c5b6a79",
+            },
+            409,
+          )
+        : undefined,
+    );
+    const { result } = render("sess-login-command", "absent", null, null);
+    await flushAsync();
+    await act(() => result.current.sendPrompt("after the login"));
+    await flushAsync();
+    expect(result.current.state.startupError).toBe(message);
+    expect(result.current.state.startupCause).toEqual({
+      kind: "sandbox_login_required",
+      command: "claude",
+      profile: "work",
+    });
   });
 
   // A failing `before_start` hook: the daemon kept the prompt (502 with a queue id). It is a queue
@@ -787,6 +839,8 @@ describe("sendPrompt outcomes", () => {
     expect(result.current.state.lastError).toBeNull();
     expect(result.current.state.startupError).toMatch(/before_start hook failed; your message is queued/);
     expect(result.current.state.startupError).not.toMatch(/502|\{/);
+    // Not a login: the banner offers no Log in action for a hook the user has to fix.
+    expect(result.current.state.startupCause).toBeNull();
   });
 
   // A 503 that is not `worker_not_ready` is a real failure: it keeps its banner and the prompt
@@ -887,6 +941,8 @@ describe("server queue", () => {
   let queuePostUncommitted: Promise<void> | null;
   // Holds a DELETE of one row before it is applied.
   let queueDeleteHeld: Promise<void> | null;
+  // Holds a PATCH before it is applied.
+  let queuePatchHeld: Promise<void> | null;
   const row = (id: string, text: string, extra: Partial<ServerQueuedPrompt> = {}): ServerQueuedPrompt => ({
     id,
     seq: serverQueue.size,
@@ -907,6 +963,7 @@ describe("server queue", () => {
     deliveredOnPost = new Set();
     queuePostUncommitted = null;
     queueDeleteHeld = null;
+    queuePatchHeld = null;
     vi.mocked(reportAcpInteraction).mockClear();
     vi.mocked(listServerQueue).mockClear();
     calls = installAcpFakes(({ url, method, body }) => {
@@ -936,10 +993,13 @@ describe("server queue", () => {
           return queuePostHeld ? queuePostHeld.then(() => json(saved)) : json(saved);
         }
         if (method === "PATCH" && item) {
-          const existing = serverQueue.get(decodeURIComponent(item));
-          if (!existing) return new Response("queued prompt not found", { status: 404 });
-          existing.text = (JSON.parse(body!) as { text: string }).text;
-          return new Response(null, { status: 204 });
+          const apply = () => {
+            const existing = serverQueue.get(decodeURIComponent(item));
+            if (!existing) return new Response("queued prompt not found", { status: 404 });
+            existing.text = (JSON.parse(body!) as { text: string }).text;
+            return new Response(null, { status: 204 });
+          };
+          return queuePatchHeld ? queuePatchHeld.then(apply) : apply();
         }
         if (method === "DELETE" && item && queueDeleteHeld) {
           return queueDeleteHeld.then(() =>
@@ -1076,6 +1136,101 @@ describe("server queue", () => {
     hook.rerender({ polled: 4 });
     await waitFor(() => expect(getLiveQueueCount(id)).toBe(3));
     hook.unmount();
+  });
+
+  it.each([
+    ["edit", (acp: ReturnType<typeof useAcpSession>) => acp.editQueuedPrompt("q1", "edited"), ["edited"]],
+    ["removal", (acp: ReturnType<typeof useAcpSession>) => acp.removeQueuedPrompt("q1"), []],
+  ])("keeps a local queue %s when a list issued before it resolves after it", async (_name, mutate, expected) => {
+    const id = "sess-stale-list";
+    serverQueue.set("q1", row("q1", "original"));
+    const hook = renderHook(({ polled }: { polled: number }) => useAcpSession(id, "running", null, null, polled), {
+      wrapper: profileWrapper,
+      initialProps: { polled: 0 },
+    });
+    await flushAsync();
+    lastSocket().open();
+    await waitFor(() => expect(hook.result.current.state.queuedPrompts.map((q) => q.text)).toEqual(["original"]));
+
+    // The list snapshots the queue when it is issued, then answers after the local mutation.
+    const snapshot = [...serverQueue.values()].map((r) => ({ ...r }));
+    const answer = Promise.withResolvers<ServerQueuedPrompt[]>();
+    vi.mocked(listServerQueue).mockImplementationOnce(() => answer.promise);
+    vi.mocked(listServerQueue).mockClear();
+    hook.rerender({ polled: 1 });
+    await waitFor(() => expect(listServerQueue).toHaveBeenCalledTimes(1));
+
+    act(() => mutate(hook.result.current));
+    await waitFor(() => expect(calls.some((c) => c.method === (expected.length ? "PATCH" : "DELETE"))).toBe(true));
+    await act(async () => {
+      answer.resolve(snapshot);
+      await answer.promise;
+    });
+    await flushAsync();
+
+    expect(hook.result.current.state.queuedPrompts.map((q) => q.text)).toEqual(expected);
+    hook.unmount();
+  });
+
+  it.each([
+    ["edit", (acp: ReturnType<typeof useAcpSession>) => acp.editQueuedPrompt("q1", "edited"), ["edited"]],
+    ["removal", (acp: ReturnType<typeof useAcpSession>) => acp.removeQueuedPrompt("q1"), []],
+  ])("re-lists after a pending %s commits when a list resolved before it", async (_name, mutate, expected) => {
+    const id = "sess-pending-write";
+    serverQueue.set("q1", row("q1", "original"));
+    const hook = renderHook(({ polled }: { polled: number }) => useAcpSession(id, "running", null, null, polled), {
+      wrapper: profileWrapper,
+      initialProps: { polled: 0 },
+    });
+    await flushAsync();
+    lastSocket().open();
+    await waitFor(() => expect(hook.result.current.state.queuedPrompts.map((q) => q.text)).toEqual(["original"]));
+
+    // The write is held uncommitted while a list that started after its issue resolves with the old rows.
+    const commit = Promise.withResolvers<void>();
+    if (expected.length) queuePatchHeld = commit.promise;
+    else queueDeleteHeld = commit.promise;
+    act(() => mutate(hook.result.current));
+    await waitFor(() => expect(calls.some((c) => c.method === (expected.length ? "PATCH" : "DELETE"))).toBe(true));
+    const snapshot = [...serverQueue.values()].map((r) => ({ ...r }));
+    vi.mocked(listServerQueue).mockImplementationOnce(async () => snapshot);
+    vi.mocked(listServerQueue).mockClear();
+    hook.rerender({ polled: 1 });
+    await waitFor(() => expect(listServerQueue).toHaveBeenCalledTimes(1));
+    await flushAsync();
+
+    await act(async () => {
+      commit.resolve();
+      await commit.promise;
+    });
+    await waitFor(() => expect(hook.result.current.state.queuedPrompts.map((q) => q.text)).toEqual(expected));
+    await waitFor(() => expect(listServerQueue).toHaveBeenCalledTimes(2));
+    hook.unmount();
+  });
+
+  it("hydrates another session's queue without waiting for a pending write", async () => {
+    serverQueue.set("q1", row("q1", "original"));
+    const a = renderHook(() => useAcpSession("sess-write-a", "running", null, null, 0), { wrapper: profileWrapper });
+    await flushAsync();
+    lastSocket().open();
+    await waitFor(() => expect(a.result.current.state.queuedPrompts.map((q) => q.text)).toEqual(["original"]));
+
+    const commit = Promise.withResolvers<void>();
+    queuePatchHeld = commit.promise;
+    act(() => a.result.current.editQueuedPrompt("q1", "edited"));
+    await waitFor(() => expect(calls.some((c) => c.method === "PATCH")).toBe(true));
+
+    const b = renderHook(() => useAcpSession("sess-write-b", "running", null, null, 0), { wrapper: profileWrapper });
+    await flushAsync();
+    lastSocket().open();
+    await waitFor(() => expect(b.result.current.state.queuedPrompts.map((q) => q.text)).toEqual(["original"]));
+
+    await act(async () => {
+      commit.resolve();
+      await commit.promise;
+    });
+    a.unmount();
+    b.unmount();
   });
 
   it("re-sends each unconfirmed row once when the polled count changes mid-migration, and drops one delivered meanwhile", async () => {

@@ -768,6 +768,8 @@ for line in sys.stdin:
         Some(tokio::time::Instant::now() + Duration::from_millis(500)),
         None,
         None,
+        None,
+        false,
     )
     .await;
     assert!(
@@ -1465,6 +1467,8 @@ for line in sys.stdin:
         None,
         None,
         None,
+        None,
+        false,
     )
     .await
     .unwrap();
@@ -1637,6 +1641,8 @@ for line in sys.stdin:
         None,
         None,
         None,
+        None,
+        false,
     )
     .await
     .unwrap();
@@ -1785,6 +1791,8 @@ for line in sys.stdin:
             None,
             None,
             None,
+            None,
+            false,
         )
         .await
         .unwrap();
@@ -2274,6 +2282,7 @@ fn supervisor_with_prompt_in_flight(
             prompt_id: None,
             synthesized: false,
             origin_plugin: None,
+            origin_session: None,
             origin: agent_of_empires::daemon::PromptOrigin::Unknown,
         },
     );

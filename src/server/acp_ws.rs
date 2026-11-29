@@ -814,6 +814,7 @@ mod tests {
                 cancel_capable: true,
                 model: None,
                 background: false,
+                runs: 0,
             },
             at: crate::time::Timestamp::from_unix_secs(0).unwrap(),
         };
@@ -1222,6 +1223,7 @@ mod tests {
                 prompt_id: None,
                 synthesized: false,
                 origin_plugin: None,
+                origin_session: None,
                 origin: crate::daemon::PromptOrigin::Unknown,
             },
         );

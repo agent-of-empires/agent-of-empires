@@ -2490,6 +2490,14 @@ pub(crate) fn unix_peer_uid(stream: &tokio::net::UnixStream) -> std::io::Result<
     Ok(stream.peer_cred()?.uid())
 }
 
+pub(crate) fn unix_peer_pid(stream: &tokio::net::UnixStream) -> Option<u32> {
+    stream
+        .peer_cred()
+        .ok()?
+        .pid()
+        .and_then(|pid| u32::try_from(pid).ok())
+}
+
 pub(super) fn collect_pid_tree(pid: u32) -> Vec<u32> {
     let children_map = build_children_map();
     let mut pids = vec![pid];
@@ -2660,6 +2668,15 @@ pub(super) fn runner_group_executing(group: u32) -> anyhow::Result<bool> {
         }
     }
     Ok(false)
+}
+
+pub(super) fn launched_process_matches(
+    pid: u32,
+    entry: &str,
+    _birth: Option<&super::ProcessBirthIdentity>,
+) -> bool {
+    std::fs::read(format!("/proc/{pid}/environ"))
+        .is_ok_and(|environment| super::environment_has_entry(&environment, entry))
 }
 
 pub(super) fn process_start_id(pid: u32) -> anyhow::Result<Option<String>> {
