@@ -1898,6 +1898,17 @@ fn render_status(
             Style::default().fg(color),
         ));
     }
+    if state.transcript.pending_elicitations.iter().any(|p| {
+        matches!(
+            p.kind,
+            crate::acp::elicitations::ElicitationKind::Url { .. }
+        )
+    }) {
+        spans.push(Span::styled(
+            "· link request pending, a to review ",
+            Style::default().fg(theme.title),
+        ));
+    }
     if state.is_working() {
         let banner = state.transcript.status_text.as_deref().unwrap_or("working");
         spans.push(Span::styled(
@@ -5077,6 +5088,24 @@ mod tests {
         state.compaction_reminder_percent = Some(75);
         state.transcript.usage = Some(usage(160_000, 200_000));
         assert!(render_dump(&state, 100, 24).contains("/compact"));
+    }
+
+    #[test]
+    fn status_line_hints_while_a_url_request_is_pending() {
+        let mut state = test_state();
+        state.transcript.pending_elicitations =
+            vec![crate::tui::structured_view::reducer::PendingElicitation {
+                nonce: "n-1".into(),
+                message: "Sign in".into(),
+                kind: crate::acp::elicitations::ElicitationKind::Url {
+                    url: "https://example.com/auth".into(),
+                    elicitation_id: "el-1".into(),
+                },
+            }];
+        assert!(render_dump(&state, 100, 24).contains("link request pending"));
+
+        state.transcript.pending_elicitations.clear();
+        assert!(!render_dump(&state, 100, 24).contains("link request pending"));
     }
 
     #[test]
