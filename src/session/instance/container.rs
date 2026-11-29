@@ -419,6 +419,8 @@ impl Instance {
     fn refresh_container_id(&mut self, container: &containers::DockerContainer) -> Result<()> {
         if let Some(sandbox) = self.sandbox_info.as_mut() {
             sandbox.container_id = Some(container.id()?);
+            // The container's own record, so evidence cannot outlive its generation.
+            sandbox.workspace_root_identity = container.workspace_root_identity()?;
         }
         Ok(())
     }
@@ -794,7 +796,8 @@ impl Instance {
         container_config::place_shadowed_credential_mountpoints(&config);
         checkpoint()?;
         // Held across create so the inode cannot be freed and reused meanwhile.
-        let root_before = self.open_workspace_root();
+        let root_before = self.open_workspace_root(&config);
+        config.workspace_root_identity = root_before.as_ref().map(|(_, identity)| *identity);
         let (container_id, created) = container.create(&config)?;
         self.identity_publisher_launched = self.identity_publisher_launched_from(
             config.identity_publisher_installed,
@@ -808,7 +811,7 @@ impl Instance {
             // Pin the workdir to exactly what the container was built with, so
             // later `docker exec -w` can never drift from it (#2414).
             sandbox.container_workdir = Some(config.working_dir.clone());
-            sandbox.workspace_root_identity = root_before.as_ref().map(|(_, identity)| *identity);
+            sandbox.workspace_root_identity = config.workspace_root_identity;
             if sandbox.workspace_root_identity.is_none() {
                 tracing::warn!(
                     target: "containers.runtime",
@@ -821,15 +824,35 @@ impl Instance {
         Ok((container, created))
     }
 
-    /// The project root as ACP pins it, with its identity.
+    /// The project root as the container config mounts it, with its identity: the
+    /// mount source walked to the workdir, so the mount and the identity share one
+    /// resolution. `None` unless that is the directory ACP will pin.
     fn open_workspace_root(
         &self,
+        config: &crate::containers::ContainerConfig,
     ) -> Option<(
         crate::session::AnchoredDir,
         crate::session::DirectoryIdentity,
     )> {
-        let root = Path::new(&self.project_path).canonicalize().ok()?;
-        let dir = crate::session::AnchoredDir::open_traversal(&root).ok()?;
+        let workdir = Path::new(&config.working_dir);
+        let (volume, relative) = config
+            .volumes
+            .iter()
+            .filter_map(|volume| {
+                let relative = workdir.strip_prefix(&volume.container_path).ok()?;
+                Some((volume, relative))
+            })
+            .max_by_key(|(volume, _)| volume.container_path.len())?;
+        let source = Path::new(&volume.host_path);
+        if source.join(relative) != Path::new(&self.project_path).canonicalize().ok()? {
+            return None;
+        }
+        let mount = crate::session::AnchoredDir::open_traversal(source).ok()?;
+        let dir = if relative.as_os_str().is_empty() {
+            mount
+        } else {
+            mount.child(relative).ok()?
+        };
         let identity = dir.directory_identity().ok()?;
         Some((dir, identity))
     }
@@ -4249,6 +4272,38 @@ mod tests {
             format!("{}/backend", inst.container_workdir())
         );
         assert_eq!(inst.hook_container_workdir(false), inst.container_workdir());
+    }
+
+    #[test]
+    fn workspace_root_is_taken_from_the_mount_the_config_selected() {
+        use crate::containers::container_interface::VolumeMount;
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().canonicalize().unwrap().join("repo");
+        let project = repo.join("main");
+        std::fs::create_dir_all(&project).unwrap();
+        let config = crate::containers::ContainerConfig {
+            working_dir: "/workspace/repo/main".into(),
+            volumes: vec![VolumeMount {
+                host_path: repo.to_str().unwrap().into(),
+                container_path: "/workspace/repo".into(),
+                read_only: false,
+            }],
+            ..Default::default()
+        };
+
+        let inst = Instance::new("t", project.to_str().unwrap());
+        let (_dir, identity) = inst.open_workspace_root(&config).unwrap();
+        let expected = crate::session::AnchoredDir::open_traversal(&project)
+            .unwrap()
+            .directory_identity()
+            .unwrap();
+        assert_eq!(identity, expected);
+
+        // A project path that is not the mount's workdir is not recorded.
+        let other = temp.path().canonicalize().unwrap().join("other");
+        std::fs::create_dir(&other).unwrap();
+        let inst = Instance::new("t", other.to_str().unwrap());
+        assert!(inst.open_workspace_root(&config).is_none());
     }
 
     #[test]
