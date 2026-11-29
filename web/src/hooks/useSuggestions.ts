@@ -321,6 +321,7 @@ export function useSuggestions(
             title: item.title,
             url: item.source_url,
             kindLabel,
+            text: item.preview || undefined,
             failure: failure && { reason: failure.reason, hint: failure.hint },
           },
           { providerId: item.provider_id, criterion: item.criterion },

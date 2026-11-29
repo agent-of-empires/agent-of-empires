@@ -674,16 +674,25 @@ fn probe_owned_pane_with<T>(
     session_name: Option<&str>,
     expected: &crate::session::LegacyToolObservation,
     deadline: &crate::tmux::TmuxCommandDeadline,
+    require_first: bool,
     inspect: impl FnOnce(&str, bool) -> T,
 ) -> Result<Option<(PaneProbe, T, bool)>> {
     anyhow::ensure!(
         crate::process::process_birth_is_live(expected.server.pid, &expected.server.birth)?,
         "original tmux server is unavailable"
     );
-    // Lifecycle probes still own the first pane. Input probes already carry
-    // the exact checked pane; the identity comparison below proves membership.
-    let inventory = session_name.map(|name| {
-        first_window_pane_ids_classified(name, deadline, Some(&expected.server.socket))
+    // Lifecycle probes and first-pane input require the original first pane.
+    // An explicitly selected pane can be in any window; its identity is checked below.
+    let inventory = require_first.then(|| {
+        let socket = Some(expected.server.socket.as_str());
+        match session_name {
+            Some(name) => first_window_pane_ids_classified(name, deadline, socket),
+            None => pane_ids_for_target_classified(
+                &format!("{}:", expected.identity.session_id),
+                deadline,
+                socket,
+            ),
+        }
     });
     match inventory {
         None => {}
@@ -1019,6 +1028,7 @@ pub(crate) fn probe_owned_pane(
         Some(session_name),
         expected,
         deadline,
+        true,
         is_pane_running_shell_command,
     )?
     .map(|(state, shell, exclusive)| OwnedPaneProbe {
@@ -1031,16 +1041,21 @@ pub(crate) fn probe_owned_pane(
 pub(crate) fn probe_owned_pane_readiness(
     expected: &crate::session::LegacyToolObservation,
     deadline: &crate::tmux::TmuxCommandDeadline,
+    require_first: bool,
 ) -> Result<Option<(PaneProbe, bool, String)>> {
-    Ok(
-        probe_owned_pane_with(None, expected, deadline, |command, protected| {
+    Ok(probe_owned_pane_with(
+        None,
+        expected,
+        deadline,
+        require_first,
+        |command, protected| {
             (
                 is_pane_running_shell_command(command, protected),
                 command.to_owned(),
             )
-        })?
-        .map(|(probe, (shell, command), _)| (probe, shell, command)),
-    )
+        },
+    )?
+    .map(|(probe, (shell, command), _)| (probe, shell, command)))
 }
 
 fn first_window_pane_ids_classified(

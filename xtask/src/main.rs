@@ -1,5 +1,7 @@
 //! xtask: development tasks for agent-of-empires.
 
+mod featured_pins;
+
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -25,8 +27,17 @@ enum Commands {
     GenMetaSchema,
     /// Check that contrib skill files reference valid CLI commands
     CheckSkill,
+    /// Pin featured plugin releases newer than the newest pinned version
+    BumpFeaturedPins(BumpFeaturedPinsArgs),
     /// Run the web dashboard backend and Vite dev server together (Ctrl-C stops both)
     Dev(DevArgs),
+}
+
+#[derive(Args)]
+struct BumpFeaturedPinsArgs {
+    /// Write one line per added pin naming the source tree it was hashed from
+    #[arg(long)]
+    summary: Option<std::path::PathBuf>,
 }
 
 #[derive(Args)]
@@ -56,6 +67,7 @@ fn main() {
         Commands::GenLiveWire => generate_live_wire(),
         Commands::GenMetaSchema => generate_meta_schema(),
         Commands::CheckSkill => check_skill(),
+        Commands::BumpFeaturedPins(args) => featured_pins::run(args.summary.as_deref()),
         Commands::Dev(dev) => run_dev(dev),
     }
 }
@@ -390,7 +402,7 @@ fn generate_live_wire() {
     println!("Generated live wire types at {}", path.display());
 }
 
-const META_SCHEMA_PATH: &str = "assets/aoe-meta-v1.schema.json";
+const META_SCHEMA_PATH: &str = "assets/aoe-meta-v2.schema.json";
 
 fn generate_meta_schema() {
     fs::write(

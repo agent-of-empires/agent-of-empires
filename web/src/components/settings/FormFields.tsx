@@ -1,7 +1,7 @@
 import { useId, useState, type ReactNode } from "react";
 import { CARD, FIELD_DESCRIPTION, FIELD_LABEL, INPUT } from "../../lib/surfaces";
 
-import { rowInputProps, type RowLabel } from "./rowLabel";
+import { rowGroupProps, rowInputProps, type RowLabel } from "./rowLabel";
 import { isImeComposing } from "../../lib/ime";
 
 // INPUT carries focus and placeholder styling itself.
@@ -457,7 +457,7 @@ export function ListField({
     </button>
   );
   return (
-    <div role={row ? "group" : undefined} aria-labelledby={row?.labelId}>
+    <div {...(row ? rowGroupProps(row) : {})}>
       {row ? (
         addButton && <div className="flex justify-end mb-1">{addButton}</div>
       ) : (

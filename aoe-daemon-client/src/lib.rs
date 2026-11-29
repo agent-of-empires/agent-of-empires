@@ -126,8 +126,8 @@ pub enum DaemonClientError {
     InvalidMutationReceipt,
     #[error("The selected Daemon does not provide the runtime cursor required by this command. Upgrade the Daemon and run `aoe serve --restart` on its host.")]
     RuntimeCursorUnsupported,
-    #[error("Daemon could not resolve the favorite selector")]
-    FavoriteSelection(SessionLookupError),
+    #[error("Daemon could not resolve the pin selector")]
+    PinSelection(SessionLookupError),
 }
 
 fn committed_failure_message(code: ApiErrorCode) -> &'static str {
@@ -153,13 +153,15 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
     }
     match code {
         Some(ApiErrorCode::ReadOnly) => "Daemon is read-only; request refused".into(),
-        Some(ApiErrorCode::FavoriteNamespaceBusy) => "Profile namespace is busy; no favorite change was made.".into(),
+        Some(ApiErrorCode::PinNamespaceBusy) => "Profile namespace is busy; no pin change was made.".into(),
         Some(ApiErrorCode::OutcomeUnconfirmed) =>
             "The change committed, but runtime publication is unconfirmed. Check canonical state before retrying.".into(),
         Some(ApiErrorCode::ManagedResumeRefused(cause)) => cause.message().into(),
-        Some(ApiErrorCode::LaunchIndeterminate) => committed_failure_message(ApiErrorCode::LaunchIndeterminate).into(),
         Some(ApiErrorCode::AgentHooksNotApproved) =>
             "Agent hook paths have not been approved; run `aoe hooks approve` on the Daemon host before launching".into(),
+        Some(ApiErrorCode::LaunchIndeterminate) => {
+            committed_failure_message(ApiErrorCode::LaunchIndeterminate).into()
+        }
         Some(ApiErrorCode::SmartRenameSkipped) => {
             "Auto-name is unavailable for this session; check its repository and tool configuration"
                 .into()
@@ -592,13 +594,13 @@ impl DaemonClient {
         })
     }
 
-    pub async fn set_favorite_by_selector(
+    pub async fn set_pin_by_selector(
         &self,
-        body: &UpdateFavoriteBody,
+        body: &UpdatePinBody,
         baseline: &RuntimeCursor,
-    ) -> Result<FavoriteOutcome, DaemonClientError> {
-        let url = format!("{}/{FAVORITE_BY_SELECTOR}/favorite", self.sessions_url);
-        let receipt: MutationReceipt<FavoriteOutcome> = self
+    ) -> Result<PinOutcome, DaemonClientError> {
+        let url = format!("{}/{PIN_BY_SELECTOR}/pin", self.sessions_url);
+        let receipt: MutationReceipt<PinOutcome> = self
             .request_mutation_with_outcome(self.http.patch(url).json(body), &baseline.epoch)
             .await?;
         if receipt.cursor.revision <= baseline.revision {
@@ -635,6 +637,7 @@ impl DaemonClient {
             SessionMutation::StopAuxiliary(target) => self.http.post(url).json(target),
             SessionMutation::Stop => self.http.post(url),
             SessionMutation::Access => self.http.patch(url),
+            SessionMutation::InputRecency(body) => self.http.patch(url).json(body),
             _ => self.http.patch(url).json(mutation),
         };
         self.request_mutation(request, epoch).await
@@ -857,10 +860,11 @@ impl DaemonClient {
         self.request_mutation(request, epoch).await
     }
 
-    /// Create an explicit group, rejecting an existing path rather than merging it.
+    /// Create an explicit group, rejecting an existing path rather than merging it, and
+    /// move any `sessions` into it in the same commit.
     pub async fn create_group(
         &self,
-        group: &GroupLocation,
+        group: &CreateGroupBody,
         epoch: &str,
     ) -> Result<RuntimeCursor, DaemonClientError> {
         let url = self
@@ -1044,7 +1048,12 @@ impl DaemonClient {
     }
 
     fn should_read_error_body(&self, code: Option<ApiErrorCode>) -> bool {
-        !self.authenticated() && (!self.is_unix() || code == Some(ApiErrorCode::CreateHookFailed))
+        !self.authenticated()
+            && (!self.is_unix()
+                || matches!(
+                    code,
+                    Some(ApiErrorCode::CreateHookFailed | ApiErrorCode::WorktreeRestoreFailed)
+                ))
     }
 
     async fn request_response(
@@ -1156,9 +1165,9 @@ impl DaemonClient {
                     truncated,
                 });
             }
-            if code == Some(ApiErrorCode::FavoriteSelectionRefused) {
+            if code == Some(ApiErrorCode::PinSelectionRefused) {
                 let body = decode_json_bounded(response, MAX_ERROR_BODY_BYTES).await?;
-                return Err(DaemonClientError::FavoriteSelection(body));
+                return Err(DaemonClientError::PinSelection(body));
             }
             if !self.should_read_error_body(code) {
                 return Err(DaemonClientError::Status {

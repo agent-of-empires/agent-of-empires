@@ -548,6 +548,7 @@ impl WorkspacePlan {
                         .then(|| repo.base_branch.clone())
                         .flatten(),
                     base_branch_override: None,
+                    diff_base_generation: 0,
                 })
                 .collect(),
             created_at: Timestamp::now(),

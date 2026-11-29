@@ -2001,6 +2001,7 @@ mod tests {
             prompt_id: None,
             synthesized: false,
             origin_plugin: None,
+            origin_session: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         };
         let stopped = || Event::Stopped {
@@ -2728,6 +2729,7 @@ mod tests {
                     prompt_id: None,
                     synthesized: false,
                     origin_plugin: None,
+                    origin_session: None,
                     origin: crate::daemon::PromptOrigin::Unknown,
                 },
                 Event::BackgroundAgentLaunched {
@@ -3415,6 +3417,7 @@ mod tests {
                     attachments: Vec::new(),
                     synthesized: false,
                     origin_plugin: None,
+                    origin_session: None,
                     origin: crate::daemon::PromptOrigin::Unknown,
                 },
                 Status::Running,
@@ -3460,12 +3463,13 @@ mod tests {
                     attachments: Vec::new(),
                     synthesized: false,
                     origin_plugin: None,
+                    origin_session: None,
                     origin: crate::daemon::PromptOrigin::Unknown,
                 },
                 crate::acp::Event::BackgroundTaskStarted {
                     task_id: "task-1".into(),
                     tool_call_id: Some("toolu_1".into()),
-                    description: "sleep".into(),
+                    description: Some("sleep".into()),
                     workflow: None,
                     started_at: None,
                 },
@@ -4022,6 +4026,7 @@ mod tests {
                     merged_prompt_ids: Vec::new(),
                     synthesized: false,
                     origin_plugin: None,
+                    origin_session: None,
                     origin: crate::daemon::PromptOrigin::Unknown,
                 },
             ),

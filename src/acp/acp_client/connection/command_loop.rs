@@ -391,6 +391,12 @@ impl Session {
         if shared.connection_state.loss().is_some() {
             return;
         }
+        {
+            let _gate = shared.aoe.lifecycle_gate.lock().await;
+            for event in shared.aoe.lapsed_events(now_ms()) {
+                shared.emit(event).await;
+            }
+        }
         shared.expire_silent_subagents(now_ms()).await;
         let Some(cost_seen) = shared.between_prompt.take_idle_fire(
             now_ms(),
@@ -550,7 +556,9 @@ impl Session {
                 let new_id = new_session.session_id.clone();
                 // session/new is the irreversible commit; the loop picks the
                 // id back up from the ingress on its next iteration.
-                self.shared.aoe.session_reset();
+                for event in self.shared.aoe.session_reset() {
+                    self.shared.emit(event).await;
+                }
                 self.shared.settle_discarded().await;
                 self.channels = SessionChannels::new(
                     new_session.modes.as_ref(),

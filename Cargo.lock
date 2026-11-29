@@ -311,7 +311,7 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
 name = "aoe-daemon-client"
-version = "1.25.0"
+version = "1.26.0"
 dependencies = [
  "futures-util",
  "http-body-util",
@@ -6480,6 +6480,7 @@ name = "xtask"
 version = "1.26.0"
 dependencies = [
  "agent-of-empires",
+ "anyhow",
  "aoe-plugin-api",
  "clap",
  "clap-markdown",
@@ -6487,9 +6488,12 @@ dependencies = [
  "nix 0.31.3",
  "notify",
  "regex",
+ "semver",
  "serde",
+ "serde_json",
  "tempfile",
  "toml",
+ "toml_edit",
 ]
 
 [[package]]

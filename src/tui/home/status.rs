@@ -170,14 +170,22 @@ impl HomeView {
         {
             return Some(DaemonAttention::OutcomeUnknown);
         }
+        let version_skew = self.version_skew();
         match self.sidebar_source {
             SidebarSource::Connecting => None,
             SidebarSource::Disconnected => Some(self.offline_attention),
             SidebarSource::Daemon
-                if self.session_feed.cityhall_mode()
-                    || self.session_feed.any_pending()
+                if self.session_feed.any_pending()
                     || self.pending_namespace_intent.is_some()
-                    || self.pending_creation.is_some()
+                    || self.pending_creation.is_some() =>
+            {
+                None
+            }
+            SidebarSource::Daemon if version_skew.is_some() => {
+                version_skew.map(|skew| skew.attention)
+            }
+            SidebarSource::Daemon
+                if self.session_feed.cityhall_mode()
                     || self.session_feed.native_interaction_available() =>
             {
                 None
@@ -187,6 +195,20 @@ impl HomeView {
             }
             SidebarSource::Daemon => Some(DaemonAttention::ReadOnly),
         }
+    }
+
+    /// The Daemon's version skew while it is connected and not serving a City Hall client.
+    fn version_skew(&self) -> Option<crate::tui::session_feed::VersionMismatch> {
+        (self.sidebar_source == crate::tui::session_feed::SidebarSource::Daemon
+            && !self.session_feed.cityhall_mode())
+        .then(|| self.session_feed.version_mismatch())
+        .flatten()
+    }
+
+    /// Both versions, for the Connections row.
+    pub(in crate::tui) fn version_skew_detail(&self) -> Option<String> {
+        let skew = self.version_skew()?;
+        (self.daemon_attention() == Some(skew.attention)).then_some(skew.detail)
     }
 
     /// What the footer used to call "Runtime ready": connected, nothing applying, and native
@@ -199,6 +221,11 @@ impl HomeView {
             && !self.session_feed.any_pending()
             && self.pending_namespace_intent.is_none()
             && self.pending_creation.is_none()
+            && self.runtime_outcome_messages.is_empty()
+            && self
+                .info_dialog
+                .as_ref()
+                .is_none_or(|dialog| dialog.title() != "Runtime change")
             && self.session_feed.native_interaction_available()
     }
 
@@ -234,7 +261,7 @@ impl HomeView {
             self.pending_created_attach = None;
             self.cancel_native_attachment();
             self.teardown_live_send();
-            self.structured_preview = None;
+            self.close_structured_preview();
             self.preview_capture_worker = None;
             self.preview_capture_target = None;
         }
@@ -478,22 +505,35 @@ impl HomeView {
                 .find(|row| row.idempotency_key.as_deref() == Some(pending.request_key.as_str()))
                 .map(|row| row.id.as_str())
         });
+        let shown_profiles: Vec<_> = snapshot
+            .contents
+            .profiles
+            .iter()
+            .filter(|profile| {
+                self.active_profile
+                    .as_ref()
+                    .is_none_or(|active| *active == profile.name)
+            })
+            .collect();
         let mut opened_storages = HashMap::new();
-        let mut profile_loads = HashMap::new();
-        for profile in &snapshot.contents.profiles {
-            if self
-                .active_profile
-                .as_ref()
-                .is_some_and(|active| *active != profile.name)
-            {
-                continue;
-            }
-            if !self.storages.contains_key(&profile.name) {
+        for profile in &shown_profiles {
+            // A peer can delete and recreate the profile between snapshots; a
+            // store bound to the replaced directory never reads again.
+            let bound = self
+                .storages
+                .get(&profile.name)
+                .is_some_and(|storage| storage.verify_bound_profile().is_ok());
+            if !bound {
                 opened_storages.insert(
                     profile.name.clone(),
                     Storage::open(&profile.name, self.file_watch.clone())?,
                 );
             }
+        }
+        // A new store has unread rows and unwired watches.
+        let refresh_metadata = refresh_metadata || !opened_storages.is_empty();
+        let mut profile_loads = HashMap::new();
+        for profile in &shown_profiles {
             let needs_metadata = refresh_metadata
                 || snapshot.contents.sessions.iter().any(|row| {
                     row.profile == profile.name
@@ -504,10 +544,9 @@ impl HomeView {
                             .is_none_or(|local| local.source_profile != row.profile)
                 });
             if needs_metadata {
-                let storage = self
-                    .storages
+                let storage = opened_storages
                     .get(&profile.name)
-                    .or_else(|| opened_storages.get(&profile.name))
+                    .or_else(|| self.storages.get(&profile.name))
                     .expect("profile store staged");
                 profile_loads.insert(profile.name.clone(), storage.load_complete_with_groups()?.0);
             }
@@ -520,6 +559,7 @@ impl HomeView {
             let stores: Vec<(&str, &Storage)> = self
                 .storages
                 .iter()
+                .filter(|(name, _)| !opened_storages.contains_key(*name))
                 .chain(opened_storages.iter())
                 .map(|(name, storage)| (name.as_str(), storage))
                 .collect();
@@ -622,7 +662,6 @@ impl HomeView {
             for (raw, current) in [
                 (row.trashed_at.as_deref(), &mut instance.trashed_at),
                 (row.archived_at.as_deref(), &mut instance.archived_at),
-                (row.favorited_at.as_deref(), &mut instance.favorited_at),
                 (row.snoozed_until.as_deref(), &mut instance.snoozed_until),
                 (row.pinned_at.as_deref(), &mut instance.pinned_at),
                 (
@@ -864,7 +903,7 @@ impl HomeView {
                                 self.canonical_metadata_lag = None;
                                 self.reload_failure_state.record_canonical(&Ok(()));
                                 self.observed_workspace_ordering = persisted_ordering;
-                                self.adopt_sidebar_view(snapshot.contents.sidebar_view);
+                                self.adopt_sidebar_view(snapshot.contents.sidebar_view.clone());
                                 metadata_changed |=
                                     self.session_feed.mark_snapshot_applied(snapshot);
                                 snapshot_applied = true;

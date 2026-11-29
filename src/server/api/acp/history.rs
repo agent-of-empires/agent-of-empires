@@ -947,6 +947,7 @@ done
             prompt_id: None,
             synthesized: false,
             origin_plugin: None,
+            origin_session: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         };
         // More invisible events between the messages than a fixed lookback
@@ -1051,6 +1052,7 @@ done
             prompt_id: None,
             synthesized: false,
             origin_plugin: None,
+            origin_session: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         };
         let diff_prompt = Event::UserDiffCommentsPrompt {
@@ -1118,6 +1120,7 @@ done
             prompt_id: None,
             synthesized: false,
             origin_plugin: None,
+            origin_session: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         };
         for (session, head) in [("s-chunk", &chunk), ("s-prompt", &prompt)] {
@@ -1153,6 +1156,7 @@ done
                 prompt_id: None,
                 synthesized: false,
                 origin_plugin: None,
+                origin_session: None,
                 origin: crate::daemon::PromptOrigin::Unknown,
             },
             Event::AgentMessageChunk {

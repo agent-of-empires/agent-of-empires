@@ -719,7 +719,11 @@ impl Session {
 
     /// Readiness is sampled after caller waits, then checked again by tmux in
     /// each input effect, including the Enter following a delayed paste.
-    pub(crate) fn admit_agent_input(&mut self, expects_shell: bool) -> Result<()> {
+    pub(crate) fn admit_agent_input(
+        &mut self,
+        expects_shell: bool,
+        require_first: bool,
+    ) -> Result<()> {
         let physical = self
             .physical
             .as_ref()
@@ -727,6 +731,7 @@ impl Session {
         let observation = super::utils::probe_owned_pane_readiness(
             physical,
             &crate::tmux::TmuxCommandDeadline::new(),
+            require_first,
         )
         .context(crate::session::NativeInputError::Ownership)?;
         let Some((super::utils::PaneProbe::Alive, shell, command)) = observation else {
@@ -1438,7 +1443,11 @@ impl Session {
     /// Wait for any known marker, or for two stable captures when no marker exists.
     /// The polling budget bounds readiness checks, not each native subprocess.
     /// Returns false when the budget ran out first.
-    pub fn wait_until_ready(&self, max_wait: std::time::Duration, ready_markers: &[&str]) -> bool {
+    pub fn wait_until_ready(
+        &self,
+        max_wait: std::time::Duration,
+        ready_markers: &[impl AsRef<str>],
+    ) -> bool {
         self.wait_until_ready_unless(max_wait, ready_markers, |_| None::<()>)
             .unwrap_or(false)
     }
@@ -1448,7 +1457,7 @@ impl Session {
     pub fn wait_until_ready_unless<B>(
         &self,
         max_wait: std::time::Duration,
-        ready_markers: &[&str],
+        ready_markers: &[impl AsRef<str>],
         blocked: impl Fn(&str) -> Option<B>,
     ) -> Result<bool, B> {
         Self::poll_until_ready(max_wait, ready_markers, blocked, || {
@@ -1462,7 +1471,7 @@ impl Session {
         &self,
         pane: &str,
         max_wait: std::time::Duration,
-        ready_markers: &[&str],
+        ready_markers: &[impl AsRef<str>],
     ) -> Result<bool> {
         Self::poll_until_ready(
             max_wait,
@@ -1503,13 +1512,16 @@ impl Session {
 
     fn poll_until_ready<B>(
         max_wait: std::time::Duration,
-        ready_markers: &[&str],
+        ready_markers: &[impl AsRef<str>],
         blocked: impl Fn(&str) -> Option<B>,
         capture: impl Fn() -> Result<Option<String>, B>,
     ) -> Result<bool, B> {
         let poll_interval = std::time::Duration::from_millis(200);
         let deadline = std::time::Instant::now() + max_wait;
-        let ready_markers: Vec<String> = ready_markers.iter().map(|m| m.to_lowercase()).collect();
+        let ready_markers: Vec<String> = ready_markers
+            .iter()
+            .map(|marker| marker.as_ref().to_lowercase())
+            .collect();
         let mut last: Option<String> = None;
         while std::time::Instant::now() < deadline {
             std::thread::sleep(poll_interval);
@@ -2220,34 +2232,31 @@ impl Session {
     /// treating them as newlines instead of submit. The delay lets the
     /// suppression window expire before Enter is sent.
     pub fn send_keys_with_delay(&self, text: &str, enter_delay_ms: u64) -> Result<()> {
-        self.send_keys_with_delay_inner(text, enter_delay_ms, None)
+        if self.physical.is_none() && !self.exists() {
+            bail!("Session does not exist: {}", self.name);
+        }
+        let target =
+            self.live_pane_target_with_deadline(&crate::tmux::TmuxCommandDeadline::new())?;
+        self.send_keys_to(&target, text, enter_delay_ms, false, None)
     }
 
-    fn settle_acknowledged_input<T>(
+    /// Settle daemon custody after the final input ACK (or input failure) and
+    /// before waiting for any send/paste command clients. Their user hooks may
+    /// re-enter the daemon, including during the text phase before Enter.
+    pub(crate) fn send_keys_with_ack<T>(
+        &self,
+        pane: &str,
+        text: &str,
+        enter_delay_ms: u64,
         settle: impl FnOnce(Result<()>) -> Result<T>,
-        send: impl FnOnce(&mut Vec<AcknowledgedInput>) -> Result<()>,
     ) -> Result<T> {
         let mut pending = Vec::new();
-        let result = settle(send(&mut pending));
+        let result = self.send_keys_to(pane, text, enter_delay_ms, true, Some(&mut pending));
+        let result = settle(result);
         for client in pending {
             client.finish();
         }
         result
-    }
-
-    fn send_keys_with_delay_inner(
-        &self,
-        text: &str,
-        enter_delay_ms: u64,
-        pending: Option<&mut Vec<AcknowledgedInput>>,
-    ) -> Result<()> {
-        if self.physical.is_none() && !self.exists() {
-            bail!("Session does not exist: {}", self.name);
-        }
-
-        let target =
-            self.live_pane_target_with_deadline(&crate::tmux::TmuxCommandDeadline::new())?;
-        self.send_keys_to(&target, text, enter_delay_ms, None, pending)
     }
 
     /// [`Self::send_keys_with_delay`] to exactly `pane`, a `#{pane_id}`: text and Enter
@@ -2255,41 +2264,7 @@ impl Session {
     /// out after its text was typed keeps the text unsubmitted, rather than submitting it to
     /// another session's agent.
     pub fn send_keys_to_pane(&self, pane: &str, text: &str, enter_delay_ms: u64) -> Result<()> {
-        self.send_keys_to_checked_pane(pane, text, enter_delay_ms, None)
-    }
-
-    /// Like [`Self::send_keys_to_pane`], settling custody before waiting on hooks.
-    pub(crate) fn send_keys_to_pane_with_ack<T>(
-        &self,
-        pane: &str,
-        text: &str,
-        enter_delay_ms: u64,
-        settle: impl FnOnce(Result<()>) -> Result<T>,
-    ) -> Result<T> {
-        Self::settle_acknowledged_input(settle, |pending| {
-            self.send_keys_to_checked_pane(pane, text, enter_delay_ms, Some(pending))
-        })
-    }
-
-    fn send_keys_to_checked_pane(
-        &self,
-        pane: &str,
-        text: &str,
-        enter_delay_ms: u64,
-        pending: Option<&mut Vec<AcknowledgedInput>>,
-    ) -> Result<()> {
-        if let Some(physical) = &self.physical {
-            anyhow::ensure!(
-                pane == physical.identity.pane_id,
-                crate::session::NativeInputError::Ownership
-            );
-            // Each acknowledged effect checks physical membership atomically.
-            return self.send_keys_to(pane, text, enter_delay_ms, None, pending);
-        }
-        if !self.holds_pane(pane) {
-            bail!("tmux pane '{pane}' is no longer in session {}", self.name);
-        }
-        self.send_keys_to(pane, text, enter_delay_ms, Some(self), pending)
+        self.send_keys_to(pane, text, enter_delay_ms, true, None)
     }
 
     fn holds_pane(&self, pane: &str) -> bool {
@@ -2301,15 +2276,28 @@ impl Session {
         )
     }
 
-    /// `checked`, when set, is the session `target` must still be in for Enter.
+    /// Unowned explicit targets need membership checks before text and Enter.
+    /// Physical targets are checked atomically by each input effect.
     fn send_keys_to(
         &self,
         target: &str,
         text: &str,
         enter_delay_ms: u64,
-        checked: Option<&Self>,
+        check_membership: bool,
         mut pending: Option<&mut Vec<AcknowledgedInput>>,
     ) -> Result<()> {
+        let check_membership = if let Some(physical) = &self.physical {
+            anyhow::ensure!(
+                target == physical.identity.pane_id,
+                crate::session::NativeInputError::Ownership
+            );
+            false
+        } else {
+            check_membership
+        };
+        if check_membership && !self.holds_pane(target) {
+            bail!("tmux pane '{target}' is no longer in session {}", self.name);
+        }
         let delivery = submit_text(text);
         tracing::debug!(target: "tmux.command",
             "send_keys_with_delay: bytes={} lines={} paste={} target={}",
@@ -2349,14 +2337,12 @@ impl Session {
         }
         #[cfg(test)]
         crate::tmux::test_helpers::after_text_typed(target);
-        if let Some(session) = checked {
-            if !session.holds_pane(target) {
-                bail!(
-                    "typed into tmux pane '{target}' but did not submit it: the pane is no longer \
-                     in session {}",
-                    session.name
-                );
-            }
+        if check_membership && !self.holds_pane(target) {
+            bail!(
+                "typed into tmux pane '{target}' but did not submit it: the pane is no longer \
+                 in session {}",
+                self.name
+            );
         }
 
         // Enter to submit
