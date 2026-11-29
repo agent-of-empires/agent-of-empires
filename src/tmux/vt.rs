@@ -3661,6 +3661,11 @@ impl Osc52Channel {
         self.alive.load(Ordering::Relaxed)
     }
 
+    /// The pane this observer's pipe is armed on.
+    pub(crate) fn target(&self) -> &str {
+        &self.target
+    }
+
     /// A per-viewer receiver that changes on every pane write and when the
     /// observer dies (then [`Self::is_alive`] is false).
     pub(crate) fn subscribe_output(&self) -> tokio::sync::watch::Receiver<u64> {

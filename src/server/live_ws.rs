@@ -1164,7 +1164,7 @@ async fn handle_live_ws_inner(
     let capture_tmux = tmux_name.clone();
     let capture_owner = owner_id.clone();
     #[cfg(unix)]
-    let capture_osc52 = osc52;
+    let mut capture_osc52 = osc52;
     #[cfg(unix)]
     let mut capture_vt = vt.clone();
     #[cfg(unix)]
@@ -1378,15 +1378,51 @@ async fn handle_live_ws_inner(
             let mut grid_incomplete = false;
             #[cfg(unix)]
             {
-                if (live_grid.is_some() || vt_pipe_owned || output_rx.is_some())
+                if (live_grid.is_some() || vt_pipe_owned || output_rx.is_some() || pane0.is_some())
                     && pane_count.1.elapsed() >= PANE_COUNT_PROBE_INTERVAL
                 {
                     let name = capture_tmux.clone();
                     // Advance the probe clock even on failure, or a tmux that cannot answer
                     // would be re-forked on every capture cycle instead of once a second.
-                    let probed =
-                        tokio::task::spawn_blocking(move || window_pane_count(&name)).await;
-                    pane_count = (probed.ok().flatten().or(pane_count.0), Instant::now());
+                    let probed = tokio::task::spawn_blocking(move || window_pane_probe(&name))
+                        .await
+                        .ok()
+                        .flatten();
+                    pane_count = (
+                        probed.as_ref().map(|p| p.count).or(pane_count.0),
+                        Instant::now(),
+                    );
+                    // A moved pane keeps its id and stays capturable, so the cached
+                    // target and the observer are rebound when pane 0 changes.
+                    if let Some(probe) = probed {
+                        if pane0.as_deref().is_some_and(|p| p != probe.pane0) {
+                            pane0 = None;
+                            dirty = true;
+                        }
+                        if capture_osc52
+                            .as_ref()
+                            .is_some_and(|ch| ch.target() != probe.pane0)
+                        {
+                            let old = capture_osc52.take();
+                            let name = capture_tmux.clone();
+                            capture_osc52 = tokio::task::spawn_blocking(move || {
+                                if let Some(old) = old {
+                                    old.shutdown_with_deadline(
+                                        &crate::tmux::TmuxCommandDeadline::new(),
+                                    );
+                                }
+                                crate::tmux::vt::Osc52Channel::acquire(&name)
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                            osc52_seen = capture_osc52
+                                .as_ref()
+                                .map_or(0, |ch| ch.clipboard_sequence());
+                            output_rx = capture_osc52.as_ref().map(|ch| ch.subscribe_output());
+                            dirty = true;
+                        }
+                    }
                 }
                 let captured = idle_frame.is_none();
                 idle_cycle = !captured;
@@ -2250,23 +2286,46 @@ struct LiveStats {
 /// Number of panes in the session's first window, or `None` if tmux could
 /// not answer.
 #[cfg(unix)]
-fn window_pane_count(tmux_name: &str) -> Option<u16> {
+fn window_pane_probe(tmux_name: &str) -> Option<PaneProbe> {
     let target = format!("={tmux_name}:^");
     let mut command = crate::tmux::tmux_command();
     command.args([
-        "display-message",
-        "-p",
+        "list-panes",
         "-t",
         &target,
         "-F",
-        "#{window_panes}",
+        "#{pane_index} #{pane_id}",
     ]);
     let deadline = crate::tmux::TmuxCommandDeadline::new();
     let out = deadline.run(&mut command).ok()?;
     if !out.status.success() {
         return None;
     }
-    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+    parse_pane_probe(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// The session's first window: its pane count and the id of its lowest pane.
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+struct PaneProbe {
+    count: u16,
+    pane0: String,
+}
+
+#[cfg(unix)]
+fn parse_pane_probe(stdout: &str) -> Option<PaneProbe> {
+    let panes: Vec<(u32, &str)> = stdout
+        .lines()
+        .filter_map(|line| {
+            let (index, id) = line.split_once(' ')?;
+            id.starts_with('%').then_some((index.parse().ok()?, id))
+        })
+        .collect();
+    let (_, pane0) = panes.iter().min_by_key(|(index, _)| *index)?;
+    Some(PaneProbe {
+        count: u16::try_from(panes.len()).ok()?,
+        pane0: (*pane0).to_string(),
+    })
 }
 
 /// Why an idle wait ended.
@@ -2942,6 +3001,83 @@ mod tests {
             settings.resize_settle_until_ms.load(Ordering::Relaxed),
             settle_until
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parse_pane_probe_picks_the_lowest_pane_index() {
+        assert_eq!(
+            parse_pane_probe("2 %9\n0 %4\n1 %7\n"),
+            Some(PaneProbe {
+                count: 3,
+                pane0: "%4".into()
+            })
+        );
+        assert_eq!(parse_pane_probe(""), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn probe_reports_a_new_pane0_when_the_first_pane_moves_but_stays_capturable() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        if crate::tmux::tmux_command().arg("-V").output().is_err() {
+            eprintln!("Skipping test: tmux unavailable");
+            return;
+        }
+        let session = crate::tmux::test_helpers::TmuxTestSession::new("aoe_test_ws_moved");
+        let name = session.name().to_string();
+        let mut args: Vec<String> = [
+            "new-session",
+            "-d",
+            "-s",
+            &name,
+            "-x",
+            "80",
+            "-y",
+            "24",
+            "exec sleep 30",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        crate::tmux::utils::append_pane_base_index_args(&mut args, &name);
+        assert!(crate::tmux::tmux_command()
+            .args(&args)
+            .output()
+            .expect("new-session")
+            .status
+            .success());
+        let run = |args: &[&str]| {
+            let out = crate::tmux::tmux_command().args(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let first = window_pane_probe(&name).expect("probe").pane0;
+        run(&["split-window", "-d", "-t", &first, "exec sleep 30"]);
+        let other = run(&[
+            "new-window",
+            "-d",
+            "-t",
+            &format!("={name}:"),
+            "-P",
+            "-F",
+            "#{pane_id}",
+            "exec sleep 30",
+        ]);
+        assert_eq!(window_pane_probe(&name).expect("probe").count, 2);
+
+        run(&["join-pane", "-d", "-s", &first, "-t", &other]);
+
+        let probe = window_pane_probe(&name).expect("probe after move");
+        assert_ne!(probe.pane0, first);
+        assert_eq!(probe.count, 1);
+        // The old pane still answers, which is why the cache alone cannot notice.
+        run(&["capture-pane", "-p", "-t", &first]);
     }
 
     #[cfg(unix)]
