@@ -3989,10 +3989,10 @@ async fn by_id_field_updates_persist_and_return_a_runtime_receipt() -> anyhow::R
     );
     let cases: [Case; 3] = [
         (
-            "favorite",
-            serde_json::to_value(crate::daemon::UpdateFavoriteBody::Unscoped { favorited: true })?,
-            Instance::is_favorited,
-            |row| row.favorited,
+            "pin",
+            serde_json::to_value(crate::daemon::UpdatePinBody::Unscoped { pinned: true })?,
+            Instance::is_pinned,
+            |row| row.pinned_at.is_some(),
         ),
         (
             "unread",

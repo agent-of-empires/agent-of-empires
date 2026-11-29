@@ -3078,8 +3078,8 @@ mod tests {
                 }))
             },
             || {
-                SessionRequest::Mutation(SessionMutation::Favorite(
-                    crate::daemon::UpdateFavoriteBody::Unscoped { favorited: true },
+                SessionRequest::Mutation(SessionMutation::Pin(
+                    crate::daemon::UpdatePinBody::Unscoped { pinned: true },
                 ))
             },
         ];
