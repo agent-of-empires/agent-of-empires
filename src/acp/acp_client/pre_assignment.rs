@@ -14,6 +14,8 @@ enum State {
 
 pub(super) struct PreAssignment {
     state: Mutex<State>,
+    /// Tokens a force stop dropped; this client's loop skips them.
+    discarded: Mutex<Vec<u64>>,
     next_token: AtomicU64,
 }
 
@@ -26,6 +28,7 @@ impl PreAssignment {
             } else {
                 State::Unassigned(Vec::new())
             }),
+            discarded: Mutex::new(Vec::new()),
             next_token: AtomicU64::new(1),
         }
     }
@@ -67,17 +70,25 @@ impl PreAssignment {
         prompts
     }
 
-    /// Drops the unassigned prompts without handing them off; a later prompt
-    /// is tracked again.
+    /// Drops the unassigned prompts without handing them off, and makes this
+    /// client skip them; a later prompt is tracked again.
     pub(super) fn discard_unassigned(&self) {
         if let State::Unassigned(prompts) = &mut *self.state.lock().expect("pre-assignment mutex") {
-            prompts.clear();
+            self.discarded
+                .lock()
+                .expect("pre-assignment mutex")
+                .extend(prompts.drain(..).map(|prompt| prompt.token));
         }
     }
 
-    /// True for a prompt a replacement worker now owns.
+    /// True for a prompt this client must skip: a replacement worker owns it,
+    /// or a force stop dropped it.
     pub(super) fn is_handed_off(&self, token: u64) -> bool {
-        matches!(&*self.state.lock().expect("pre-assignment mutex"), State::HandedOff(tokens) if tokens.contains(&token))
+        self.discarded
+            .lock()
+            .expect("pre-assignment mutex")
+            .contains(&token)
+            || matches!(&*self.state.lock().expect("pre-assignment mutex"), State::HandedOff(tokens) if tokens.contains(&token))
     }
 }
 
@@ -197,16 +208,15 @@ mod tests {
     #[test]
     fn discarded_prompts_are_not_handed_off_and_later_ones_are_tracked() {
         let tracker = PreAssignment::new(false);
-        tracker.register(input("one"));
-        tracker.discard_unassigned();
-        assert!(tracker.take_for_handoff().is_empty());
-
         let tracker = PreAssignment::new(false);
-        tracker.register(input("one"));
+        let one = tracker.register(input("one"));
         tracker.discard_unassigned();
-        tracker.register(input("two"));
-        let taken = tracker.take_for_handoff();
-        assert_eq!(taken.iter().map(text).collect::<Vec<_>>(), ["two"]);
+        assert!(tracker.is_handed_off(one.token));
+        let two = tracker.register(input("two"));
+        assert!(!tracker.is_handed_off(two.token));
+        tracker.mark_assigned();
+        assert!(tracker.is_handed_off(one.token));
+        assert!(tracker.take_for_handoff().is_empty());
     }
 
     #[test]
