@@ -5326,9 +5326,23 @@ mod tests {
                 .collect();
             times.sort();
             println!(
-                "render rows={n} p50={:?} p99={:?}",
+                "render cache-hit rows={n} p50={:?} p99={:?}",
                 times[FRAMES / 2],
                 times[FRAMES * 99 / 100]
+            );
+            let mut miss_times: Vec<_> = (0..FRAMES)
+                .map(|_| {
+                    *state.transcript_cache.borrow_mut() = None;
+                    let start = Instant::now();
+                    draw();
+                    start.elapsed()
+                })
+                .collect();
+            miss_times.sort();
+            println!(
+                "render cache-miss rows={n} p50={:?} p99={:?}",
+                miss_times[FRAMES / 2],
+                miss_times[FRAMES * 99 / 100]
             );
         }
 
