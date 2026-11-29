@@ -725,7 +725,7 @@ impl HttpClient {
             path_segment(session_id)?
         );
         let timeout =
-            crate::session::smart_rename::RENAME_DEADLINE + std::time::Duration::from_secs(15);
+            crate::daemon::deadlines::RENAME_DEADLINE + std::time::Duration::from_secs(15);
         let res = self.execute(self.http.post(&url).timeout(timeout)).await?;
         check_status(res, session_id)?;
         Ok(())
@@ -937,8 +937,8 @@ impl HttpClient {
         force_session: bool,
     ) -> Result<crate::daemon::DaemonClient, HttpError> {
         let base_url = &self.endpoint.base_url;
-        if let Some(path) = self.endpoint.unix_path() {
-            return Ok(crate::daemon::DaemonClient::new_unix(path)?);
+        if let Some(unix) = self.endpoint.unix_transport() {
+            return Ok(crate::daemon::DaemonClient::new_unix(unix.clone())?);
         }
         match self.credential(force_session) {
             Credential::Bearer => Ok(crate::daemon::DaemonClient::new(
@@ -1207,10 +1207,10 @@ impl HttpClient {
         force_session: bool,
     ) -> Result<reqwest::Response, HttpError> {
         self.attach_credential(&mut request, force_session).await?;
-        Ok(
-            crate::daemon::transport::execute(&self.http, self.endpoint.unix_path(), request)
-                .await?,
-        )
+        if let Some(unix) = self.endpoint.unix_transport() {
+            return Ok(unix.execute(request, None).await?);
+        }
+        Ok(crate::daemon::transport::execute(&self.http, request).await?)
     }
 
     fn credential(&self, force_session: bool) -> Credential {
@@ -2326,7 +2326,7 @@ mod tests {
                     let (stream, _) = listener.accept().await.unwrap();
                     serve_stalled_replay(stream, r#"{"frames":["#).await;
                 });
-                (DaemonEndpoint::local_unix(path, None), server)
+                (crate::daemon::local_unix_endpoint(path, None), server)
             } else {
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let address = listener.local_addr().unwrap();
@@ -2802,7 +2802,7 @@ mod tests {
         let token = "b".repeat(64);
         let _phrase =
             crate::session::test_support::EnvGuard::set(&[("AOE_DAEMON_PASSPHRASE", phrase)]);
-        let mut row = crate::session::Instance::new("Original", "/tmp/isolated-favorite");
+        let mut row = crate::session::Instance::new("Original", "/tmp/isolated-pin");
         row.source_profile = "main".into();
         let storage = crate::session::Storage::new_unwatched("main").unwrap();
         storage
@@ -2852,29 +2852,29 @@ mod tests {
             "one login, then the cached session"
         );
         client.passphrase_session.invalidate(&client.endpoint);
-        use crate::daemon::{DaemonClientError, SessionLookupError, UpdateFavoriteBody};
+        use crate::daemon::{DaemonClientError, SessionLookupError, UpdatePinBody};
         let (daemon, _, before) = client.runtime_mutation_client().await.unwrap();
-        let selection = |selector: &str, select_favorited| UpdateFavoriteBody::Scoped {
+        let selection = |selector: &str, select_pinned| UpdatePinBody::Scoped {
             profile: "main".into(),
             selector: selector.into(),
-            select_favorited,
+            select_pinned,
         };
         assert!(matches!(
             daemon
-                .set_favorite_by_selector(&selection("Original", true), &before)
+                .set_pin_by_selector(&selection("Original", true), &before)
                 .await,
-            Err(DaemonClientError::FavoriteSelection(
+            Err(DaemonClientError::PinSelection(
                 SessionLookupError::NotFound
             ))
         ));
-        for favorited in [true, false, false] {
+        for pinned in [true, false, false] {
             let (_, before) = daemon.runtime_info_with_cursor().await.unwrap();
             let outcome = daemon
-                .set_favorite_by_selector(&selection("Renamed on disk", favorited), &before)
+                .set_pin_by_selector(&selection("Renamed on disk", pinned), &before)
                 .await
                 .unwrap();
             assert_eq!(outcome.title, "Renamed on disk");
-            assert_eq!(storage.load().unwrap()[0].is_favorited(), favorited);
+            assert_eq!(storage.load().unwrap()[0].is_pinned(), pinned);
         }
         state.shutdown.cancel();
         server.await.unwrap();

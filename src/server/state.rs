@@ -145,6 +145,10 @@ pub struct AppState {
     pub(crate) profile_namespace: Arc<RwLock<()>>,
     pub(crate) publication: Arc<RwLock<()>>,
     pub(crate) reload_lane: tokio::sync::Mutex<()>,
+    /// Orders sidebar view commits without holding `publication` across the storage write.
+    pub(crate) sidebar_view_lane: Arc<tokio::sync::Mutex<()>>,
+    /// The web plugin sort marker, kept out of `state.toml` so a Daemon restart drops it.
+    pub(crate) web_plugin_sort: std::sync::Mutex<Option<String>>,
     pub(crate) canonical_metadata: RwLock<super::reload::CanonicalMetadata>,
     pub(crate) canonical_health: RwLock<crate::daemon::RuntimeHealth>,
     pub(crate) canonical_diagnostics: std::sync::RwLock<Vec<crate::daemon::OwnerLoadDiagnostic>>,
@@ -267,9 +271,8 @@ pub struct AppState {
     pub cleanup_defaults_cache: RwLock<CleanupDefaultsCache>,
     /// Cached (owner, host-scoped key) per repo path. Remote owners don't
     /// change, so entries live for the lifetime of the process. The key
-    /// ("owner@host") lets the web org axis bucket by host-scoped identity
-    /// without merging same-named owners on different hosts; `remote_owner`
-    /// stays the plain owner for display.
+    /// ("owner@host") keeps same-named owners on different hosts apart;
+    /// `remote_owner` stays the plain owner for display.
     pub remote_owner_cache: RwLock<std::collections::HashMap<String, Option<(String, String)>>>,
     /// Short-TTL cache of `compute_changed_files` keyed by `(repo_path,
     /// diff base)`, shared by the file-list and per-file diff endpoints so a

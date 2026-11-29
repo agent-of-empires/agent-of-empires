@@ -36,7 +36,6 @@ pub mod rename_transaction;
 pub mod restart;
 pub(crate) mod sandbox_login;
 pub mod sandbox_store_reclaim;
-pub mod scope;
 pub mod scratch;
 pub(crate) mod serde_helpers;
 pub mod skills_model;
@@ -64,9 +63,6 @@ pub use config::{
 pub(crate) use environment::user_shell;
 pub use environment::{validate_env_entries, validate_env_entry};
 pub use fork::{ForkDenied, ForkParentRef, ForkSeed};
-/// Shared by the sorter and the row renderer so a row is decorated as a
-/// favorite exactly when it is pinned as one.
-pub(crate) use groups::is_live_favorite;
 pub use groups::{
     append_archived_section, append_archived_section_by_project, append_trash_section,
     archived_project_sub_path, flatten_tree, flatten_tree_all_profiles, is_archived_section_path,
@@ -75,11 +71,15 @@ pub use groups::{
     ARCHIVED_SECTION_NAME, ARCHIVED_SECTION_PATH, SCRATCH_GROUP_NAME, SCRATCH_GROUP_PATH,
     TRASH_SECTION_NAME, TRASH_SECTION_PATH,
 };
+/// Shared by the sorter and the row renderer so a row shows the pin mark exactly
+/// when the list lifts it.
+pub(crate) use groups::{is_live_pin, pinned_workspaces};
 #[cfg(test)]
 pub(crate) use instance::before_start_slot_waiters;
 pub(crate) use instance::generate_id;
 #[cfg(test)]
 pub(crate) use instance::install_aliases;
+pub(crate) use instance::lifecycle_busy_reason;
 pub(crate) use instance::resume_profile_config;
 #[cfg(test)]
 pub(crate) use instance::test_helpers::publish_host_pi_transcript;
@@ -156,22 +156,6 @@ pub fn set_unread_enabled(on: bool) {
     UNREAD_ENABLED.store(on, Ordering::Relaxed);
 }
 
-/// Process-wide cache of the `session.favorites_first` toggle (default on).
-/// Refreshed alongside [`set_unread_enabled`] whenever config is applied.
-/// Read on every sort pass, so it is an atomic load rather than a parameter
-/// threaded through the sort helpers.
-static FAVORITES_FIRST: AtomicBool = AtomicBool::new(true);
-
-/// Whether favorited rows pin to the top of their sibling scope under the Name and Newest first sorts.
-pub fn favorites_first() -> bool {
-    FAVORITES_FIRST.load(Ordering::Relaxed)
-}
-
-/// Update the cached favorites-first flag from resolved config.
-pub fn set_favorites_first(on: bool) {
-    FAVORITES_FIRST.store(on, Ordering::Relaxed);
-}
-
 pub(crate) use anchored_fs::ResolvedDataFile;
 /// Process-wide cache of `session.preview_link_prefixes`, read where OSC 8
 /// targets are extracted, off the TUI thread.
@@ -191,6 +175,7 @@ pub fn set_preview_link_prefixes(prefixes: &[String]) {
         .write()
         .unwrap_or_else(|e| e.into_inner()) = prefixes.to_vec();
 }
+pub use aoe_daemon_client::SessionScope;
 pub use config::profile_config::{
     load_profile_config, merge_configs, resolve_config, resolve_config_or_warn,
     save_profile_config, update_profile_config, validate_capability_format,
@@ -206,7 +191,6 @@ pub use config::repo_config::{
 };
 pub use projects::{Project, ProjectOverrides, ProjectScope};
 pub use recovery::HookTimeoutScope;
-pub use scope::SessionScope;
 #[cfg(test)]
 pub(crate) use storage::migration_backups;
 pub(crate) use storage::{

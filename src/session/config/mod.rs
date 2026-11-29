@@ -798,64 +798,7 @@ fn default_replay_events() -> u32 {
     0
 }
 
-/// Session list sort order. No order reacts to session state, so rows hold still.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SortOrder {
-    /// The order the user arranged. Rows never moved sit on top, newest first.
-    #[default]
-    Custom,
-    /// Creation time, newest on top.
-    Newest,
-    Name,
-}
-
-impl SortOrder {
-    pub fn label(self) -> &'static str {
-        match self {
-            SortOrder::Custom => "Custom",
-            SortOrder::Newest => "Newest first",
-            SortOrder::Name => "Name",
-        }
-    }
-
-    /// Letter that selects this order in the sort picker.
-    pub fn mnemonic(self) -> char {
-        match self {
-            SortOrder::Custom => 'c',
-            SortOrder::Newest => 'n',
-            SortOrder::Name => 'a',
-        }
-    }
-}
-
-/// Session list grouping mode
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GroupByMode {
-    /// Repository headers, with the user's Groups nested inside each.
-    #[default]
-    Project,
-    /// The user's own Groups, across repositories.
-    Group,
-}
-
-impl GroupByMode {
-    pub fn label(self) -> &'static str {
-        match self {
-            GroupByMode::Project => "Repository",
-            GroupByMode::Group => "Groups",
-        }
-    }
-
-    /// Letter that selects this mode in the group-by picker.
-    pub fn mnemonic(self) -> char {
-        match self {
-            GroupByMode::Project => 'p',
-            GroupByMode::Group => 'g',
-        }
-    }
-}
+pub use aoe_daemon_client::{ClientKind, GroupByMode, SidebarView, SortOrder};
 
 /// Decodes an optional value, reading one this build cannot decode (such as a removed enum
 /// variant) as `None`.
@@ -866,6 +809,17 @@ where
 {
     let value = Option::<toml::Value>::deserialize(deserializer)?;
     Ok(value.and_then(|value| value.try_into().ok()))
+}
+
+impl AppStateConfig {
+    pub fn sidebar_view(&self) -> SidebarView {
+        SidebarView {
+            group_by: self.group_by.unwrap_or_default(),
+            sort: self.sort_order.unwrap_or_default(),
+            changed_by: self.sidebar_view_changed_by,
+            web_plugin_sort: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -968,6 +922,13 @@ pub struct AppStateConfig {
         skip_serializing_if = "Option::is_none"
     )]
     pub group_by: Option<GroupByMode>,
+
+    #[serde(
+        default,
+        deserialize_with = "unknown_as_none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub sidebar_view_changed_by: Option<ClientKind>,
 
     /// Last directory the user navigated to in the new-session dir picker.
     /// Restored on subsequent opens so users don't re-navigate every time.
@@ -1898,27 +1859,6 @@ pub struct SessionConfig {
     )]
     pub unread_indicator: bool,
 
-    /// Pin favorited sessions to the top of their sibling scope under the Name
-    /// and Newest first sorts of the TUI session list; Custom keeps the order the user arranged. A
-    /// group holding a favorited session is pinned the same way. When off, the
-    /// favorite key is inert.
-    ///
-    /// Governs the TUI list only. The web dashboard has its own pin control.
-    ///
-    /// `global_only`: read through a single process-wide flag
-    /// (`crate::session::favorites_first`) on the sort hot path, so a
-    /// per-profile override could not be honored. Same reasoning as
-    /// `unread_indicator`.
-    #[serde(default = "default_true")]
-    #[setting(
-        label = "Favorites first",
-        widget = "toggle",
-        category = "Interaction",
-        global_only,
-        summary = "Favorited Sessions sort to the top of their Group. The Web dashboard uses Pin instead."
-    )]
-    pub favorites_first: bool,
-
     /// Show occasional discovery tips: the `💡` badge in the footer, the
     /// browsable tips overlay, and the one-time earned pop. Turn this off to
     /// hide the badge and stop tips from popping; seen/earned state still lives
@@ -2337,7 +2277,6 @@ impl Default for SessionConfig {
             click_action: ClickAction::default(),
             confirm_before_quit: true,
             unread_indicator: true,
-            favorites_first: true,
             show_tips: true,
             show_shortcut_bar: true,
             preview_link_prefixes: Vec::new(),

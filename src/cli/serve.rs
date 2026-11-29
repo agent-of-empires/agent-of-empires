@@ -739,6 +739,10 @@ pub struct ServeLaunch {
     pub allowed_host: Vec<String>,
     #[serde(default)]
     pub allowed_origin: Vec<String>,
+    /// The daemon's kernel birth, recorded at spawn. It identifies the daemon
+    /// where the OS hides its environment; absent in earlier records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub birth: Option<crate::process::ProcessBirthIdentity>,
     /// Preserve unknown options when a catalogue mutation only changes the profile.
     #[serde(flatten)]
     pub additional_fields: serde_json::Map<String, serde_json::Value>,
@@ -832,12 +836,8 @@ fn managed_launch(pid: u32) -> Result<ServeLaunch> {
         launch.schema == SERVE_LAUNCH_SCHEMA,
         "Unsupported daemon launch schema"
     );
-    let instance_is_live = launch
-        .instance_id
-        .as_deref()
-        .is_some_and(|instance| live_daemon_instance_matches(pid, instance));
     anyhow::ensure!(
-        launch_authorizes(&launch, pid, instance_is_live),
+        launch_authorizes(&launch, pid, instance_is_live(&launch, pid)),
         "Refusing stale daemon launch state"
     );
     Ok(launch)
@@ -985,10 +985,9 @@ pub(crate) fn serve_launch_matches(pid: u32) -> bool {
 }
 
 fn instance_is_live(launch: &ServeLaunch, pid: u32) -> bool {
-    launch
-        .instance_id
-        .as_deref()
-        .is_some_and(|instance_id| live_daemon_instance_matches(pid, instance_id))
+    launch.instance_id.as_deref().is_some_and(|instance_id| {
+        live_daemon_instance_matches(pid, instance_id, launch.birth.as_ref())
+    })
 }
 
 /// `true` when `serve.launch` claims this PID as our daemon but the live
@@ -1005,37 +1004,16 @@ fn serve_launch_contradicts(pid: u32) -> bool {
         .is_ok_and(|launch| launch_contradicts(&launch, pid, instance_is_live(&launch, pid)))
 }
 
-fn environment_has_daemon_instance(environment: &[u8], instance_id: &str) -> bool {
-    let expected = format!("{SERVE_INSTANCE_ENV}={instance_id}");
-    if environment.contains(&0) {
-        environment
-            .split(|byte| *byte == 0)
-            .any(|entry| entry == expected.as_bytes())
-    } else {
-        environment
-            .split(|byte| byte.is_ascii_whitespace())
-            .any(|entry| entry == expected.as_bytes())
-    }
-}
-
-fn live_daemon_instance_matches(pid: u32, instance_id: &str) -> bool {
-    let proc_path = format!("/proc/{pid}/environ");
-    if std::path::Path::new(&proc_path).exists() {
-        return std::fs::read(proc_path)
-            .ok()
-            .is_some_and(|environment| environment_has_daemon_instance(&environment, instance_id));
-    }
-
-    crate::process::run_with_timeout_process_group(
-        std::process::Command::new("ps")
-            .args(["-ww", "-E", "-o", "command=", "-p", &pid.to_string()])
-            .stdin(std::process::Stdio::null()),
-        std::time::Duration::from_secs(3),
+fn live_daemon_instance_matches(
+    pid: u32,
+    instance_id: &str,
+    birth: Option<&crate::process::ProcessBirthIdentity>,
+) -> bool {
+    crate::process::launched_process_matches(
+        pid,
+        &format!("{SERVE_INSTANCE_ENV}={instance_id}"),
+        birth,
     )
-    .ok()
-    .flatten()
-    .filter(|output| output.status.success())
-    .is_some_and(|output| environment_has_daemon_instance(&output.stdout, instance_id))
 }
 
 fn recall_serve_passphrase(launch: &ServeLaunch) -> Result<Option<String>> {
@@ -1798,7 +1776,7 @@ async fn fetch_cityhall_bundle(url: &str, token: &str) -> Result<String> {
         request = request.header(reqwest::header::AUTHORIZATION, authorization);
     }
     let request = request.build().map_err(|_| DaemonClientError::Transport)?;
-    let response = daemon::transport::execute(&client, None, request).await?;
+    let response = daemon::transport::execute(&client, request).await?;
     let status = response.status();
     if !status.is_success() {
         return Err(DaemonClientError::Status {
@@ -1871,12 +1849,11 @@ pub(crate) async fn ensure_local_daemon(
         None
     };
     let endpoint = crate::acp::client::discovery::local_unix_endpoint(
-        crate::daemon::transport::local_socket_path()?,
+        crate::daemon::host_transport::local_socket_path()?,
     );
     let client = endpoint.daemon_client()?;
     if let Some(profile) = native_profile {
-        client
-            .local_runtime_ready((!profile.is_empty()).then_some(profile))
+        crate::daemon::local_runtime_ready(&client, (!profile.is_empty()).then_some(profile))
             .await
             .map_err(|error| pin_protocol_skew(error, existing))?;
     } else {
@@ -1884,7 +1861,7 @@ pub(crate) async fn ensure_local_daemon(
             .or(started)
             .context("Local daemon has no verified owner after startup")?;
         anyhow::ensure!(
-            client.local_daemon_ready(pid).await?,
+            crate::daemon::local_daemon_ready(&client, pid).await?,
             "Local daemon runtime identity or protocol is incompatible"
         );
     }
@@ -1974,7 +1951,7 @@ async fn connect_owned_dashboard(
             .and_then(|(_, _, owner)| owner.as_deref())
             .context("Successor instance proof is missing")?;
         let endpoint = crate::acp::client::discovery::local_unix_endpoint(
-            crate::daemon::transport::local_socket_path()?,
+            crate::daemon::host_transport::local_socket_path()?,
         );
         let connection = crate::daemon::RuntimeConnection::connect(
             &endpoint,
@@ -2197,6 +2174,7 @@ async fn start_daemon(
         funnel_port: args.funnel_port,
         allowed_host: args.allowed_host.clone(),
         allowed_origin: args.allowed_origin.clone(),
+        birth: Some(birth.clone()),
         additional_fields: serde_json::Map::new(),
     };
     if let Err(error) = write_serve_launch(&launch) {
@@ -2206,7 +2184,7 @@ async fn start_daemon(
     }
     drop(_state_lock);
     let endpoint = crate::acp::client::discovery::local_unix_endpoint(
-        crate::daemon::transport::local_socket_path()?,
+        crate::daemon::host_transport::local_socket_path()?,
     );
     let client = endpoint.daemon_client()?;
     // A remote child stops itself at the tunnel deadline with the reason in the log, so wait
@@ -2229,15 +2207,18 @@ async fn start_daemon(
             let owner = std::sync::Arc::clone(&owner);
             let client = &client;
             Box::pin(async move {
-                if !client.local_daemon_ready(pid).await.unwrap_or(false) {
+                if !crate::daemon::local_daemon_ready(client, pid)
+                    .await
+                    .unwrap_or(false)
+                {
                     return Ok(false);
                 }
                 tokio::task::spawn_blocking(move || {
                     let (instance_id, birth) = owner.as_ref();
                     daemon_pid() == Some(pid)
-                        && instance_id
-                            .as_deref()
-                            .is_some_and(|instance| live_daemon_instance_matches(pid, instance))
+                        && instance_id.as_deref().is_some_and(|instance| {
+                            live_daemon_instance_matches(pid, instance, Some(birth))
+                        })
                         && crate::process::process_birth_identity(pid)
                             .is_ok_and(|current| current.as_ref() == Some(birth))
                 })
@@ -3220,24 +3201,6 @@ mod tests {
     }
 
     #[test]
-    fn daemon_instance_requires_an_exact_environment_entry() {
-        let cases: &[(&[u8], &str, bool)] = &[
-            (b"HOME=/tmp\0AOE_SERVE_INSTANCE_ID=abc\0", "abc", true),
-            (b"aoe serve AOE_SERVE_INSTANCE_ID=abc", "abc", true),
-            (b"AOE_SERVE_INSTANCE_ID=other\0", "abc", false),
-            (b"PREFIX_AOE_SERVE_INSTANCE_ID=abc\0", "abc", false),
-            (b"AOE_SERVE_INSTANCE_ID=abc-suffix", "abc", false),
-        ];
-        for (environment, instance_id, expected) in cases {
-            assert_eq!(
-                environment_has_daemon_instance(environment, instance_id),
-                *expected,
-                "{environment:?}"
-            );
-        }
-    }
-
-    #[test]
     fn cloudflared_required_when_named_tunnel_pinned() {
         assert!(cloudflared_required(false, true, true));
     }
@@ -3476,6 +3439,7 @@ mod tests {
             funnel_port: None,
             allowed_host: vec!["aoe.example.com".to_string()],
             allowed_origin: vec!["https://aoe.example.com:8443".to_string()],
+            birth: None,
             additional_fields: serde_json::Map::new(),
         }
     }
@@ -3754,6 +3718,7 @@ mod tests {
         let publish = |child: &mut ChildGuard, instance: &str| {
             let mut launch = sample_launch();
             launch.pid = child.0.id();
+            launch.birth = crate::process::process_birth_identity(launch.pid).unwrap();
             launch.instance_id = Some(instance.to_owned());
             write_serve_launch(&launch).unwrap();
             std::fs::write(
@@ -3766,7 +3731,7 @@ mod tests {
         };
         let mut original = spawn("receipt-owner");
         let (receipt, original_target) = publish(&mut original, "receipt-owner");
-        let socket = crate::daemon::transport::local_socket_path().unwrap();
+        let socket = crate::daemon::host_transport::local_socket_path().unwrap();
         assert!(socket.starts_with(
             crate::session::get_app_dir()
                 .unwrap()
@@ -3872,6 +3837,7 @@ mod tests {
             );
             let mut launch = sample_launch();
             launch.pid = child.0.id();
+            launch.birth = crate::process::process_birth_identity(launch.pid).unwrap();
             launch.instance_id = Some("lease-owner".to_owned());
             launch.remote = remote;
             launch.tunnel_name = None;
@@ -3952,6 +3918,7 @@ mod tests {
             .unwrap();
         let mut launch = sample_launch();
         launch.pid = child.id();
+        launch.birth = crate::process::process_birth_identity(launch.pid).unwrap();
         launch.instance_id = Some("lease-owner".to_owned());
         launch.remote = true;
         launch.tunnel_name = None;
@@ -4684,6 +4651,7 @@ mod tests {
             funnel_port: None,
             allowed_host: Vec::new(),
             allowed_origin: Vec::new(),
+            birth: None,
             additional_fields: serde_json::Map::new(),
         };
         let mut record = serde_json::to_value(launch).unwrap();
