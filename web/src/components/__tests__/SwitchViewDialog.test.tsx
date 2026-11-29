@@ -124,10 +124,23 @@ describe("SwitchViewDialog to terminal", () => {
     });
   });
 
+  it("moves focus to confirm when the check lands, so Enter confirms without user focus movement", async () => {
+    const { confirm, onSwitched, onCancel } = await setupTerminal();
+    await waitFor(() => expect(confirm.disabled).toBe(false));
+    expect(document.activeElement).toBe(confirm);
+    fetchSpy.mockResolvedValueOnce(json({ session_id: "s-1", view: "terminal" }));
+    // A browser turns Enter on the focused button into a click.
+    fireEvent.click(document.activeElement!);
+    expect(onCancel).not.toHaveBeenCalled();
+    await waitFor(() => expect(onSwitched).toHaveBeenCalledTimes(1));
+    expect(disableCall()).toBeDefined();
+  });
+
   it("keeps an explicit focus choice when the check lands", async () => {
     let resolve!: (r: Response) => void;
     const { confirm } = await setupTerminal(new Promise<Response>((r) => (resolve = r)));
     const cancel = screen.getByRole("button", { name: "Cancel" });
+    cancel.blur();
     cancel.focus();
     resolve(json(check()));
     await waitFor(() => expect(confirm.disabled).toBe(false));

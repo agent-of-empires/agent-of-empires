@@ -137,6 +137,7 @@ function ToTerminalDialog({
   const [error, setError] = useState<string | null>(null);
   const confirmButtonRef = useRef<HTMLButtonElement | null>(null);
   const cancelButtonRef = useRef<HTMLButtonElement | null>(null);
+  const userMovedFocus = useRef(false);
   const plan = check.status === "ready" ? check.plan : null;
   const canConfirm = plan !== null && !plan.confirmDisabled;
 
@@ -149,9 +150,8 @@ function ToTerminalDialog({
         : { status: "failed", message: result.message ?? "Couldn't check whether the conversation carries over." };
       // The button stays disabled, and unfocusable, until the check lands.
       flushSync(() => setCheck(next));
-      const active = document.activeElement;
-      const unfocused = !active || active === document.body || active.getAttribute("role") === "dialog";
-      if (unfocused && next.status === "ready" && !next.plan.confirmDisabled) confirmButtonRef.current?.focus();
+      if (!userMovedFocus.current && next.status === "ready" && !next.plan.confirmDisabled)
+        confirmButtonRef.current?.focus();
     });
     return () => controller.abort();
   }, [sessionId]);
@@ -181,6 +181,12 @@ function ToTerminalDialog({
   };
 
   useDialogFocus(cancelButtonRef);
+  // Registered after the automatic Cancel focus, so any later focus change is the user's.
+  useEffect(() => {
+    const onFocusIn = () => (userMovedFocus.current = true);
+    document.addEventListener("focusin", onFocusIn);
+    return () => document.removeEventListener("focusin", onFocusIn);
+  }, []);
   useConfirmKeys(cancel, handleConfirm, switching || !canConfirm);
 
   const body =
