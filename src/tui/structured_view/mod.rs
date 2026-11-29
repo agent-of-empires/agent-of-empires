@@ -463,11 +463,13 @@ pub(crate) fn apply_side_info(state: &mut StructuredViewState, side: ViewSideInf
 /// Apply one WebSocket message to the view state: reduce a frame (with turn-edge
 /// queue draining), rehydrate from /replay on Lagged, or run the bounded-backoff
 /// reconnect. Shared with the embedded variant; callers redraw afterwards.
+/// Returns true when the message ended a turn.
 async fn apply_ws_message(
     state: &mut StructuredViewState,
     toast_deadline: &mut Option<Instant>,
     msg: Result<WsMessage, WsError>,
-) {
+) -> bool {
+    let mut turn_ended = false;
     match msg {
         // Raw frames still stream (they feed `aoe acp tail`); the view renders
         // the two server-folded projections instead.
@@ -495,6 +497,7 @@ async fn apply_ws_message(
                 // Turn ended: release the lock and pull the post-drain queue
                 // snapshot, since the daemon drains server-side at this edge.
                 state.in_flight = false;
+                turn_ended = true;
                 refresh_queue(state).await;
             }
         }
@@ -569,6 +572,7 @@ async fn apply_ws_message(
             }
         }
     }
+    turn_ended
 }
 
 /// Show the next buffered plugin notification as a toast, but only when no toast
@@ -1145,7 +1149,9 @@ fn repaint_due(prev: Option<Instant>, now: Instant) -> bool {
 const WS_COALESCE_MAX: usize = 64;
 
 /// Apply the WS messages already queued, up to [`WS_COALESCE_MAX`], so a burst
-/// costs one redraw. Shared with the embedded variant.
+/// costs one redraw. Stops after a turn end, whose queue refresh awaits the
+/// daemon, so input is serviced before the rest. Shared with the embedded
+/// variant.
 async fn apply_ready_ws_messages(
     state: &mut StructuredViewState,
     toast_deadline: &mut Option<Instant>,
@@ -1155,7 +1161,9 @@ async fn apply_ready_ws_messages(
         let Some(Some(msg)) = ws.recv().now_or_never() else {
             break;
         };
-        apply_ws_message(state, toast_deadline, msg).await;
+        if apply_ws_message(state, toast_deadline, msg).await {
+            break;
+        }
     }
 }
 
@@ -2488,6 +2496,25 @@ mod tests {
 
         apply_ws_message(&mut state, &mut deadline, frame(&acp, 3)).await;
         assert!(state.toast.is_none(), "the same failure is not re-toasted");
+    }
+
+    #[tokio::test]
+    async fn apply_ws_message_reports_only_a_turn_end() {
+        use crate::acp::state::{AcpSessionId, AcpState, AgentName};
+        let acp = AcpState::new(AcpSessionId("s-1".into()), AgentName("claude".into()), None);
+        let frame = |seq| {
+            Ok(WsMessage::ReducedState {
+                seq,
+                state: Box::new(acp.clone()),
+                unchanged: Vec::new(),
+            })
+        };
+        let mut state = test_state();
+        let mut deadline = None;
+        assert!(!apply_ws_message(&mut state, &mut deadline, frame(1)).await);
+        state.transcript.turn_active = true;
+        assert!(apply_ws_message(&mut state, &mut deadline, frame(2)).await);
+        assert!(!apply_ws_message(&mut state, &mut deadline, frame(3)).await);
     }
 
     #[test]
