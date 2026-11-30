@@ -85,6 +85,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ steps.plan.outputs.sha }}
+          WAIT_TIMEOUT_SECONDS: 5400
         run: bash .github/scripts/require-green-workflows.sh "$SHA"
 
   # CI tests debug builds; the shipped binary is a release-profile build, where
