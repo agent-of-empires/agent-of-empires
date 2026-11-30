@@ -1781,7 +1781,7 @@ fn acp_declaration_is_gated_and_round_trips() {
 
 #[test]
 fn acp_declaration_rejects_bad_fields() {
-    let cases: [(&str, &str, &str); 34] = [
+    let cases: [(&str, &str, &str); 36] = [
         ("id = \"example\"", "id = \"Bad Id\"", "acp.id"),
         ("id = \"example\"", "id = \"\"", "acp.id"),
         ("[\"example-cli\"]", "[\"example\"]", "aliases"),
@@ -1803,6 +1803,8 @@ fn acp_declaration_rejects_bad_fields() {
         ("\"@example/acp\"", "\"@example/\"", "upstream_package"),
         ("\"@example/acp\"", "\"@example\"", "upstream_package"),
         ("\"@example/acp\"", "\"@/acp\"", "upstream_package"),
+        ("\"@example/acp\"", "\"@example/acp@2.1.0\"", "upstream_package"),
+        ("\"@example/acp\"", "\"acp@1\"", "upstream_package"),
         ("allowlist = [\"EXAMPLE_API_KEY\"", "allowlist = [\"NODE_OPTIONS\"", "env.allowlist"),
         ("allowlist = [\"EXAMPLE_API_KEY\"", "allowlist = [\"AOE_TOKEN\"", "env.allowlist"),
         ("allowlist = [\"EXAMPLE_API_KEY\"", "allowlist = [\"LD_PRELOAD\"", "env.allowlist"),
