@@ -385,7 +385,7 @@ fn strip_empty_subcommands(markdown: &str) -> String {
     for (i, line) in lines.iter().enumerate() {
         if *line == "###### **Subcommands:**" {
             let next = lines[i + 1..].iter().find(|l| !l.trim().is_empty());
-            if next.is_none_or(|l| l.starts_with('#')) {
+            if !next.is_some_and(|l| l.starts_with("* ")) {
                 continue;
             }
         }
@@ -844,6 +844,10 @@ mod skill_check_tests {
                 format!("## a\n\n\n\n## b\n"),
             ),
             (format!("## a\n\n{h}\n"), "## a\n\n".to_string()),
+            (
+                format!("## a\n\n{h}\n\n<hr/>\n"),
+                "## a\n\n\n<hr/>\n".to_string(),
+            ),
             (
                 format!("## a\n\n{h}\n\n* `x` - y\n"),
                 format!("## a\n\n{h}\n\n* `x` - y\n"),
