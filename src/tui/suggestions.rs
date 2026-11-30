@@ -8,7 +8,7 @@ use std::sync::mpsc::TryRecvError;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
@@ -21,8 +21,13 @@ use crate::daemon::suggestions::{Item, Prepared, Provider, Snapshot, Started};
 use crate::acp::client::locate_daemon;
 #[cfg(not(test))]
 use crate::daemon::DaemonClient;
+use crate::session::Status;
 use crate::tui::components::text::{
     fixed_width, rendered_width, truncate_to_width, wrapped_line_count,
+};
+use crate::tui::home::icons::{
+    ICON_ARCHIVED_SECTION, ICON_ERROR, ICON_IDLE, ICON_RUNNING, ICON_STOPPED, ICON_SUGGESTED,
+    ICON_WAITING,
 };
 use crate::tui::session_feed::MutationBlock;
 use crate::tui::styles::Theme;
@@ -31,6 +36,38 @@ use crate::tui::worker::Worker;
 /// Open and not started: what Start and batch marking act on.
 fn item_startable(item: &Item) -> bool {
     !item.stale && !item.dismissed && item.started_session.is_none()
+}
+
+/// The gutter glyph and colour for an item, in the Session list's vocabulary: the
+/// state of the Session Enter opens, or that a still-open item is ready to start.
+fn status_icon(store: &SuggestionsFeed, item: &Item, theme: &Theme) -> (&'static str, Style) {
+    let style = |color: Color| Style::default().fg(color);
+    if item.dismissed {
+        return (ICON_STOPPED, style(theme.dimmed));
+    }
+    let Some(started) = item.started_session.as_ref() else {
+        return if item.stale {
+            (ICON_ERROR, style(theme.dimmed))
+        } else {
+            (ICON_SUGGESTED, style(theme.accent))
+        };
+    };
+    if started.archived {
+        return (ICON_ARCHIVED_SECTION, style(theme.dimmed));
+    }
+    // A Session that never got its prompt needs the user whatever its status says.
+    if store.blocked_prompt(item).is_some() {
+        return (ICON_ERROR, style(theme.error));
+    }
+    match Status::from_api_str(&started.status) {
+        Some(Status::Running | Status::Starting | Status::Creating) => {
+            (ICON_RUNNING, style(theme.running))
+        }
+        Some(Status::Waiting) => (ICON_WAITING, style(theme.waiting)),
+        Some(Status::Error | Status::Deleting) => (ICON_ERROR, style(theme.error)),
+        Some(Status::Stopped) => (ICON_STOPPED, style(theme.dimmed)),
+        Some(Status::Idle | Status::Unknown) | None => (ICON_IDLE, style(theme.idle)),
+    }
 }
 
 /// `(key, name)` for the item's repository or resolved Project.
@@ -1538,8 +1575,10 @@ impl SuggestionsView {
                 })
                 .unwrap_or_default();
             let ref_width = rendered_width(&source_ref);
-            let title_width = width.saturating_sub(ref_width + usize::from(ref_width > 0));
+            let title_width = width.saturating_sub(2 + ref_width + usize::from(ref_width > 0));
+            let (icon, icon_style) = status_icon(store, item, theme);
             lines.push(Line::from(vec![
+                Span::styled(format!("{icon} "), icon_style),
                 Span::styled(
                     fixed_width(
                         &plain_line(&format!("{marker}{}{state}", item.title)),
@@ -1623,7 +1662,7 @@ impl SuggestionsView {
         if let Some((_, message)) = store.failed.as_ref().filter(|(key, _)| *key == item_key) {
             return Line::from(Span::styled(
                 plain_line(&format!(
-                    "      Couldn't start: {message} · Enter tries again"
+                    "        Couldn't start: {message} · Enter tries again"
                 )),
                 error,
             ));
@@ -1641,7 +1680,7 @@ impl SuggestionsView {
                 _ => "Enter opens it".to_string(),
             };
             return Line::from(Span::styled(
-                format!("      Prompt not typed · {next}"),
+                format!("        Prompt not typed · {next}"),
                 error,
             ));
         }
@@ -1663,7 +1702,7 @@ impl SuggestionsView {
             });
         }
         Line::from(Span::styled(
-            plain_line(&format!("      {}", parts.join(" · "))),
+            plain_line(&format!("        {}", parts.join(" · "))),
             Style::default().fg(theme.dimmed),
         ))
     }
@@ -3039,6 +3078,32 @@ mod tests {
         assert!(poll_until_settled(&mut rig));
         let start = rig.view.take_prepared().expect("the prefill is ready");
         assert!(start.suggestion.is_none());
+    }
+
+    #[test]
+    fn a_row_glyph_shows_the_item_state_in_the_session_lists_vocabulary() {
+        let mut running = item("r", Some("repo"), false);
+        running.started_session = started("s1", "Running");
+        let open = item("o", Some("repo"), false);
+        let mut stale = item("s", Some("repo"), false);
+        stale.stale = true;
+        let mut rig = view_with(
+            vec![running, open, stale, item("d", Some("repo"), true)],
+            idle_worker(),
+        );
+        press(&mut rig, KeyCode::Char('d'), true);
+        let text = render_text(&rig);
+        for (title, glyph) in [
+            ("r", ICON_RUNNING),
+            ("o", ICON_SUGGESTED),
+            ("s", ICON_ERROR),
+            ("d", ICON_STOPPED),
+        ] {
+            assert!(
+                row(&text, &format!("ref-{title}")).starts_with(&format!("{glyph} ")),
+                "{title:?} should start with {glyph:?}: {text}"
+            );
+        }
     }
 
     #[test]
