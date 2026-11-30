@@ -1234,6 +1234,46 @@ describe("Group headers", () => {
     }
   });
 
+  it("under Repository and Name, a drag switches to Custom whatever Groups are named after their repository", async () => {
+    const at = (id: string, repo: string, group_path: string) =>
+      session({ id, title: id, project_path: repo, branch: id, group_path, created_at: "2025-01-01T00:00:00Z" });
+    for (const [name, sessions] of [
+      [
+        "a headerless Group with a shown child",
+        [
+          at("f1", "/r/repo-a", "feature"),
+          at("f2", "/r/repo-a", "feature"),
+          at("own", "/r/repo-a", "repo-a"),
+          at("sub", "/r/repo-a", "repo-a/sub"),
+        ],
+      ],
+      [
+        "a headerless Group in one repository and a header in another",
+        [
+          at("f1", "/r/repo-a", "alpha"),
+          at("f2", "/r/repo-a", "alpha"),
+          at("own", "/r/repo-a", "repo-a"),
+          at("b-alpha", "/r/repo-b", "alpha"),
+          at("b-own", "/r/repo-b", "repo-a"),
+        ],
+      ],
+    ] as const) {
+      writes.length = 0;
+      toasts.info.mockClear();
+      daemon.sessions = [...sessions];
+      daemon.workspace_ordering = daemon.sessions.map(wsId);
+      daemon.repository_order = ["/r/repo-a", "/r/repo-b"];
+      daemon.group_order = {};
+      daemon.sidebar_view = { group_by: "project", sort: "name" };
+      const { result, unmount } = mount();
+      await waitFor(() => expect(rows(result)).toHaveLength(sessions.length));
+      await act(async () => result.current.model.moveWorkspace("/r/repo-a::f2", "/r/repo-a::f1", false));
+      await waitFor(() => expect(result.current.model.sort).toBe("custom"));
+      expect(toasts.info, name).not.toHaveBeenCalled();
+      unmount();
+    }
+  });
+
   it("follow their newest session under Newest first, a parent before its children", async () => {
     const at = { mid: "05", "alpha/inner": "04", zeta: "03", loose: "02", alpha: "01" };
     daemon.sessions = daemon.sessions.map((s) => ({

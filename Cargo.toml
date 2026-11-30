@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "xtask", "aoe-settings-derive", "aoe-plugin-api", "aoe-daemon-client"]
+members = [".", "xtask", "aoe-settings-derive", "aoe-plugin-api", "aoe-daemon-client", "aoe-featured-pins"]
 exclude = ["vendor/crossterm", "vendor/pulldown-cmark", "vendor/unicode-width"]
 
 [package]

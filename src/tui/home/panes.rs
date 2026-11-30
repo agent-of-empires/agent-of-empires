@@ -234,7 +234,8 @@ impl HomeView {
         self.prepare_native_attachment(id, pane, size, PaneIntent::LiveSend(target))
     }
 
-    /// Prepare the pane a message is addressed to and remember the delivery.
+    /// Prepare the pane a message is addressed to and remember the delivery. A refusal is shown
+    /// as a refused send, so the dialog reopens with the text.
     pub(in crate::tui) fn prepare_send_target(
         &mut self,
         id: &str,
@@ -243,7 +244,16 @@ impl HomeView {
         size: Option<(u16, u16)>,
     ) -> anyhow::Result<()> {
         let pane = NativePane::for_live_send(&target);
-        self.prepare_native_attachment(id, pane, size, PaneIntent::Send { message, target })
+        let intent = PaneIntent::Send {
+            message: message.clone(),
+            target: target.clone(),
+        };
+        let Err(error) = self.prepare_native_attachment(id, pane, size, intent) else {
+            return Ok(());
+        };
+        let title = self.send_title(id);
+        self.refuse_send(id, target, &title, &message, &error.to_string());
+        Err(error)
     }
 
     pub(super) fn cancel_native_attachment(&mut self) {
@@ -304,11 +314,15 @@ impl HomeView {
             Err(_) => "Runtime preparation interrupted".into(),
         };
         pending.preparation.lease.cancel_continuation();
-        let title = match &pending.intent {
+        let title = match pending.intent {
             PaneIntent::Preview => "Tool preview failed",
             PaneIntent::Attach => "Attachment failed",
             PaneIntent::LiveSend(_) => "Live send failed",
-            PaneIntent::Send { .. } => "Send Failed",
+            PaneIntent::Send { message, target } => {
+                let title = self.send_title(&pending.id);
+                self.refuse_send(&pending.id, target, &title, &message, &error);
+                return None;
+            }
         };
         self.info_dialog = Some(InfoDialog::sized_to_fit(title, &error));
         None

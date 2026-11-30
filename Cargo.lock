@@ -316,6 +316,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "aoe-featured-pins"
+version = "1.26.0"
+dependencies = [
+ "anyhow",
+ "aoe-plugin-api",
+ "clap",
+ "semver",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml_edit",
+]
+
+[[package]]
 name = "aoe-plugin-api"
 version = "1.26.0"
 dependencies = [
@@ -323,6 +337,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.1",
+ "tempfile",
  "thiserror 2.0.21",
  "toml",
  "unicode-general-category",
@@ -6454,7 +6469,6 @@ name = "xtask"
 version = "1.26.0"
 dependencies = [
  "agent-of-empires",
- "anyhow",
  "aoe-plugin-api",
  "clap",
  "clap-markdown",
@@ -6462,12 +6476,9 @@ dependencies = [
  "nix 0.31.3",
  "notify",
  "regex",
- "semver",
  "serde",
- "serde_json",
  "tempfile",
  "toml",
- "toml_edit",
 ]
 
 [[package]]

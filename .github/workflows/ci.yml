@@ -130,7 +130,7 @@ jobs:
         run: |
           mkdir -p target/ci-web-dist
           printf '<!doctype html><title>aoe clippy placeholder</title>\n' > target/ci-web-dist/index.html
-          AOE_WEB_DIST="$PWD/target/ci-web-dist" cargo clippy -p agent-of-empires -p aoe-daemon-client --all-features --all-targets -- -D warnings
+          AOE_WEB_DIST="$PWD/target/ci-web-dist" cargo clippy -p agent-of-empires -p aoe-daemon-client -p aoe-featured-pins --all-features --all-targets -- -D warnings
       # `serve` is a deprecated alias that only turns on `web` (#3619). A
       # `cfg(feature = "serve")` would therefore compile out under
       # `--features web` while still working under the alias: a silent split.
@@ -252,13 +252,13 @@ jobs:
       - name: Build xtask and workspace member tests
         run: |
           cargo build -p xtask
-          cargo test -p xtask -p aoe-plugin-api -p aoe-daemon-client --no-run
+          cargo test -p xtask -p aoe-plugin-api -p aoe-daemon-client -p aoe-featured-pins --no-run
       - name: Check skill file references valid CLI commands
         run: cargo xtask check-skill
       # The workspace declares no `default-members`, so every other `cargo
       # test` in these workflows is scoped to the root package (#3479).
       - name: Cargo test (non-default workspace members)
-        run: cargo test -p xtask -p aoe-plugin-api -p aoe-daemon-client
+        run: cargo test -p xtask -p aoe-plugin-api -p aoe-daemon-client -p aoe-featured-pins
       - name: Check CLI docs are up-to-date
         run: |
           cargo xtask gen-docs
