@@ -942,13 +942,14 @@ impl Instance {
                 );
                 return Ok(false);
             }
-            // A minting agent's flags never carry the child id, and a retained
-            // pending fork has none, so a throwaway id satisfies the builder.
+            // Every minting strategy ignores `child_id` in `build_fork_flags`, so
+            // the throwaway id never reaches the agent; it only satisfies the
+            // builder for a pending fork with no seed.
             let placeholder;
             let child_id = match self.agent_session_id.as_deref() {
                 Some(id) => id,
                 None if fork_strategy.mints_child() => {
-                    placeholder = uuid::Uuid::new_v4().to_string();
+                    placeholder = crate::session::capture::generate_session_uuid();
                     &placeholder
                 }
                 None => anyhow::bail!("fork child seed is missing"),
