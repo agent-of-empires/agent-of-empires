@@ -1148,34 +1148,59 @@ pub enum NoticeSurface {
 }
 
 /// The sentence shown while the Funnel URL is withdrawn or tailnet-only, worded for `surface`.
+/// `tailnet` is a `--tailnet` route, for which a private route is the normal state.
 pub fn funnel_notice(
     reach: crate::server::tunnel::FunnelReach,
+    tailnet: bool,
     surface: NoticeSurface,
 ) -> Option<&'static str> {
     use crate::server::tunnel::FunnelReach;
-    match (reach, surface) {
-        (FunnelReach::Ours, _) => None,
-        (FunnelReach::Tailnet, _) => Some(
+    match (reach, tailnet, surface) {
+        (FunnelReach::Ours, _, _) | (FunnelReach::Tailnet, true, _) => None,
+        (FunnelReach::Tailnet, false, _) => Some(
             "Reachable from your tailnet only, not the public internet. Tailscale Funnel is off for this link.",
         ),
-        (FunnelReach::Lost, NoticeSurface::Tui) => Some(
+        (FunnelReach::Public, _, _) => Some(
+            "Tailscale Funnel is on for this tailnet link, so this dashboard is reachable from the public internet. aoe has withdrawn the link, but the route keeps serving it until you turn Funnel off with `tailscale funnel --https=443 off`.",
+        ),
+        (FunnelReach::Lost, false, NoticeSurface::Tui) => Some(
             "Tailscale Funnel now routes to another server. This dashboard is reachable from this machine only. Restart Remote Access once the other server stops.",
         ),
-        (FunnelReach::Lost, NoticeSurface::Cli) => Some(
+        (FunnelReach::Lost, false, NoticeSurface::Cli) => Some(
             "Tailscale Funnel now routes to another server. This dashboard is reachable from this machine only. Restart `aoe serve` once the other server stops.",
         ),
-        (FunnelReach::Unknown, _) => Some(
+        (FunnelReach::Lost, true, NoticeSurface::Tui) => Some(
+            "Tailscale Serve no longer routes to this dashboard. It is reachable from this machine only. Restart Remote Access to publish the tailnet link again.",
+        ),
+        (FunnelReach::Lost, true, NoticeSurface::Cli) => Some(
+            "Tailscale Serve no longer routes to this dashboard. It is reachable from this machine only. Restart `aoe serve` to publish the tailnet link again.",
+        ),
+        (FunnelReach::Unknown, false, _) => Some(
             "Tailscale isn't answering, so the Funnel link is hidden until it does. This dashboard is reachable from this machine only for now.",
+        ),
+        (FunnelReach::Unknown, true, _) => Some(
+            "Tailscale isn't answering, so the tailnet link is hidden until it does. This dashboard is reachable from this machine only for now.",
         ),
     }
 }
 
-/// The `Funnel:` line of `aoe serve --status`, only for tailscale mode with a notice.
+/// Whether the running daemon serves a `--tailnet` route, from `serve.mode`.
+pub fn serving_tailnet() -> bool {
+    read_serve_mode_label() == Some("tailnet")
+}
+
+/// The `Funnel:` (`Serve:` for tailnet) line of `aoe serve --status`, only for tailscale and
+/// tailnet mode with a notice.
 fn funnel_status_line(mode: &str, reach: crate::server::tunnel::FunnelReach) -> Option<String> {
-    if !matches!(mode, "tailscale" | "tailnet") {
-        return None;
-    }
-    funnel_notice(reach, NoticeSurface::Cli).map(|notice| format!("Funnel: {notice}"))
+    let tailnet = match mode {
+        "tailscale" => false,
+        "tailnet" => true,
+        _ => return None,
+    };
+    funnel_notice(reach, tailnet, NoticeSurface::Cli).map(|notice| {
+        let prefix = if tailnet { "Serve" } else { "Funnel" };
+        format!("{prefix}: {notice}")
+    })
 }
 
 fn read_serve_mode_label() -> Option<&'static str> {
@@ -3107,6 +3132,41 @@ mod tests {
         );
         assert_eq!(super::funnel_status_line("local", FunnelReach::Lost), None);
         assert_eq!(super::funnel_status_line("tunnel", FunnelReach::Lost), None);
+    }
+
+    #[test]
+    fn tailnet_notices_treat_a_private_route_as_normal() {
+        use super::NoticeSurface::{Cli, Tui};
+        use super::{funnel_notice, funnel_status_line};
+        use crate::server::tunnel::FunnelReach::{self, *};
+        // (reach, tailnet mode, notice present, words it must contain)
+        let cases: [(FunnelReach, bool, bool, &str); 8] = [
+            (Tailnet, true, false, ""),
+            (Tailnet, false, true, "Funnel is off"),
+            (Ours, false, false, ""),
+            (Public, true, true, "public internet"),
+            (Lost, true, true, "Tailscale Serve"),
+            (Lost, false, true, "Tailscale Funnel"),
+            (Unknown, true, true, "tailnet link"),
+            (Unknown, false, true, "Funnel link"),
+        ];
+        for (reach, tailnet, present, words) in cases {
+            for surface in [Tui, Cli] {
+                let notice = funnel_notice(reach, tailnet, surface);
+                assert_eq!(notice.is_some(), present, "{reach:?} tailnet={tailnet}");
+                if let Some(notice) = notice {
+                    assert!(
+                        notice.contains(words),
+                        "{reach:?} tailnet={tailnet}: {notice}"
+                    );
+                }
+            }
+        }
+        assert_eq!(funnel_status_line("tailnet", Tailnet), None);
+        let serve = funnel_status_line("tailnet", Lost).unwrap();
+        assert!(serve.starts_with("Serve: "), "{serve}");
+        let funnel = funnel_status_line("tailscale", Lost).unwrap();
+        assert!(funnel.starts_with("Funnel: "), "{funnel}");
     }
 
     #[tokio::test(start_paused = true)]
