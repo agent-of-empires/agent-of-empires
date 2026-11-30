@@ -644,7 +644,8 @@ export function useAcpSession(
       sessionId,
       queuedPromptsRef.current.map((q) => q.id),
     );
-    void clearServerQueue(sessionId);
+    bumpQueueMutations();
+    trackQueueWrite(sessionId, clearServerQueue(sessionId));
   }, [sessionId, queuedPromptsRef]);
 
   // Never bind this to Escape: an accidental press would abort work the user meant to keep.
