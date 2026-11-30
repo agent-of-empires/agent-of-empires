@@ -633,7 +633,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             return Err(SupervisorError::RestartInProgress(session_id.to_string()));
         }
         if restart.is_cancelled() {
-            return Err(SupervisorError::SpawnCancelled(session_id.to_string()));
+            return Err(SupervisorError::spawn_cancelled(session_id));
         }
         self.shutdown_and_wait_with_policy(session_id, deadline, false, None)
             .await
