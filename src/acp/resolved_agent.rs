@@ -8,7 +8,7 @@ use aoe_plugin_api::agent_integration::{
     AcpAdapter, AcpCompat, AcpDeclaration, AcpEnv, AcpFailurePolicy, AcpMode,
 };
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AcpAgentSource {
@@ -120,7 +120,7 @@ impl ResolvedAcpAgent {
             adapter: acp.adapter.clone(),
             proxy: Some(ProxySpec {
                 plugin_id: plugin_id.to_string(),
-                command: proxy_command.to_string_lossy().into_owned(),
+                command: proxy_command,
                 args: Vec::new(),
                 failure_policy,
                 display_name: acp.display_name.clone(),
@@ -157,8 +157,8 @@ fn adapter_argv(
 }
 
 /// The regular file `rel` under `root`, with symlinks resolved: a link or `..` leaving the root
-/// is refused.
-fn resolve_beneath(root: &Path, rel: &str) -> Result<PathBuf, String> {
+/// is refused, and so is a path that is not valid UTF-8.
+fn resolve_beneath(root: &Path, rel: &str) -> Result<String, String> {
     let root = root
         .canonicalize()
         .map_err(|e| format!("install directory is unreadable ({e})"))?;
@@ -174,7 +174,9 @@ fn resolve_beneath(root: &Path, rel: &str) -> Result<PathBuf, String> {
     if !path.is_file() {
         return Err(format!("proxy command {rel:?} is not a regular file"));
     }
-    Ok(path)
+    path.into_os_string()
+        .into_string()
+        .map_err(|_| format!("proxy command {rel:?} resolves to a path that is not valid UTF-8"))
 }
 
 fn env_key_allowed(key: &str) -> bool {
@@ -269,5 +271,19 @@ mod tests {
         ] {
             assert!(resolve_beneath(&root, rel).is_err(), "{rel}");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proxy_command_must_be_valid_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"plugin-\xff"));
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::write(root.join("bin/proxy"), "").unwrap();
+        let error = resolve_beneath(&root, "bin/proxy").unwrap_err();
+        assert!(error.contains("not valid UTF-8"), "{error}");
     }
 }
