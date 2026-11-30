@@ -565,6 +565,55 @@ async fn a_conditional_stop_cancels_nothing_when_its_turn_ends_during_the_submis
     );
 }
 
+/// A turn the claim accepts but the captured worker does not own is refused at
+/// the capture, and the stop has cancelled no pending restart by then.
+#[tokio::test]
+async fn a_conditional_stop_refused_at_the_worker_capture_cancels_nothing() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-stop-capture".to_string();
+    let state = structured_state(&id, false).await;
+    state.acp_supervisor.test_insert_worker(&id).await;
+    let turns = state.acp_supervisor.test_turns(&id).await;
+    let live = turns.begin_for_test();
+    state
+        .acp_event_store
+        .record_at(
+            &id,
+            1,
+            &Event::TurnStarted {
+                generation: live.generation,
+                ordinal: live.ordinal,
+            },
+            crate::time::Timestamp::now().as_millis(),
+        )
+        .unwrap();
+    let pending_restart = state
+        .acp_supervisor
+        .try_begin_restart_with_reason(&id)
+        .await
+        .expect("claim the restart lane");
+
+    // The claim holds, but the fake worker has no lease, so the capture refuses.
+    let response = shutdown_acp(
+        State(state.clone()),
+        Path(id.clone()),
+        axum::extract::Query(super::TurnCondition {
+            if_turn_seq: Some(1),
+        }),
+    )
+    .await
+    .into_response();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        response.headers()[crate::daemon::ERROR_CODE_HEADER],
+        crate::daemon::ApiErrorCode::StaleTarget.as_str()
+    );
+    assert!(
+        !pending_restart.cancellation().is_cancelled(),
+        "a stop refused at the capture leaves a pending restart alone"
+    );
+}
+
 /// A turn that already ended leaves no token to match.
 #[tokio::test]
 async fn conditional_cancel_after_the_turn_ended_is_stale_with_no_turn_seq() {
