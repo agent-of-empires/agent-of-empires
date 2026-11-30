@@ -535,11 +535,13 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
     // Running workers are stopped only after the submission barrier is held.
     if !was_resuming {
         // The barrier is held, so no prompt joins the list after this read.
-        let carried = state.acp_supervisor.take_unconsumed_prompts(&id).await;
-        let terminal = if carried.is_empty() {
-            crate::acp::runner_lifecycle::StopTerminal::Publish
-        } else {
+        let (carried, assigned) = state.acp_supervisor.take_unconsumed_prompts(&id).await;
+        // An assigned worker may be mid-turn, and that turn's Stopped is its own.
+        let handoff = !carried.is_empty() && !assigned;
+        let terminal = if handoff {
             crate::acp::runner_lifecycle::StopTerminal::Handoff
+        } else {
+            crate::acp::runner_lifecycle::StopTerminal::Publish
         };
         restart.carried().extend(carried);
         if let Err(e) = state
@@ -2969,6 +2971,17 @@ mod tests {
                 force_stop_first: false,
                 replacement: Replacement::Takes,
                 delivered: &[],
+                old_stop_publishes: true,
+                stopped: &[],
+            },
+            Case {
+                name: "second restart of an assigned worker keeps its Stopped",
+                carried: &["b"],
+                prompts: &[],
+                assigned_first: true,
+                force_stop_first: false,
+                replacement: Replacement::Takes,
+                delivered: &["b"],
                 old_stop_publishes: true,
                 stopped: &[],
             },

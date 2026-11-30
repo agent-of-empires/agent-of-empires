@@ -58,16 +58,16 @@ impl PreAssignment {
         }
     }
 
-    /// Moves the unassigned prompts out, in order. Empty once assigned or
-    /// already handed off.
-    pub(super) fn take_for_handoff(&self) -> Vec<PromptInput> {
+    /// Moves the unassigned prompts out, in order, and reports whether the
+    /// session was already assigned. Empty once assigned or already handed off.
+    pub(super) fn take_for_handoff(&self) -> (Vec<PromptInput>, bool) {
         let mut state = self.state.lock().expect("pre-assignment mutex");
         let State::Unassigned(prompts) = &mut *state else {
-            return Vec::new();
+            return (Vec::new(), true);
         };
         let prompts = std::mem::take(prompts);
         *state = State::HandedOff(prompts.iter().map(|prompt| prompt.token).collect());
-        prompts
+        (prompts, false)
     }
 
     /// Drops the unassigned prompts without handing them off, and makes this
@@ -211,12 +211,14 @@ mod tests {
         let dropped = tracker.register(input("dropped"));
         tracker.unregister(dropped.token);
 
-        let taken = tracker.take_for_handoff();
+        let (taken, assigned) = tracker.take_for_handoff();
+        assert!(!assigned);
         assert_eq!(taken.iter().map(text).collect::<Vec<_>>(), ["one", "two"]);
         assert!(tracker.is_handed_off(first.token));
         assert!(tracker.is_handed_off(second.token));
         assert!(!tracker.is_handed_off(dropped.token));
-        assert!(tracker.take_for_handoff().is_empty());
+        let (taken, assigned) = tracker.take_for_handoff();
+        assert!(taken.is_empty() && assigned);
     }
 
     #[test]
@@ -224,11 +226,12 @@ mod tests {
         let tracker = PreAssignment::new(false);
         let prompt = tracker.register(input("one"));
         tracker.mark_assigned();
-        assert!(tracker.take_for_handoff().is_empty());
+        let (taken, assigned) = tracker.take_for_handoff();
+        assert!(taken.is_empty() && assigned);
         assert!(!tracker.is_handed_off(prompt.token));
         // Assigned clients register nothing.
         let later = tracker.register(input("later"));
-        assert!(tracker.take_for_handoff().is_empty());
+        assert!(tracker.take_for_handoff().0.is_empty());
         assert!(!tracker.is_handed_off(later.token));
     }
 
@@ -236,10 +239,10 @@ mod tests {
     fn late_assignment_does_not_revert_a_handoff() {
         let tracker = PreAssignment::new(false);
         let prompt = tracker.register(input("one"));
-        assert_eq!(tracker.take_for_handoff().len(), 1);
+        assert_eq!(tracker.take_for_handoff().0.len(), 1);
         tracker.mark_assigned();
         assert!(tracker.is_handed_off(prompt.token));
-        assert!(tracker.take_for_handoff().is_empty());
+        assert!(tracker.take_for_handoff().0.is_empty());
     }
 
     #[test]
@@ -252,7 +255,7 @@ mod tests {
         assert!(!tracker.is_handed_off(two.token));
         tracker.mark_assigned();
         assert!(tracker.is_handed_off(one.token));
-        assert!(tracker.take_for_handoff().is_empty());
+        assert!(tracker.take_for_handoff().0.is_empty());
     }
 
     #[test]
@@ -268,7 +271,7 @@ mod tests {
     fn resumed_clients_start_assigned() {
         let tracker = PreAssignment::new(true);
         let prompt = tracker.register(input("one"));
-        assert!(tracker.take_for_handoff().is_empty());
+        assert!(tracker.take_for_handoff().0.is_empty());
         assert!(!tracker.is_handed_off(prompt.token));
     }
 }
