@@ -17,9 +17,12 @@ use super::mcp::mcp_overrides::reconcile_cityhall_servers;
 use super::mcp::project_mcp::{ProjectMcpServer, ProjectMcpTransport};
 use super::projects::{self, Project, ProjectScope};
 
-/// Format version. [`apply`] refuses anything else rather than guessing at a
-/// document a future aoe wrote.
-pub const SCHEMA_VERSION: u32 = 1;
+/// Oldest format version. [`export`] writes it, so any aoe can read an export.
+const BASE_SCHEMA_VERSION: u32 = 1;
+
+/// Format version of a bundle with `[[mcp_servers]]`. An older aoe refuses it outright
+/// instead of silently dropping the section.
+const MCP_SCHEMA_VERSION: u32 = 2;
 
 /// Subdirectory of the app dir bundle repos are cloned into.
 const REPOS_DIR: &str = "repos";
@@ -154,13 +157,22 @@ impl CityHallBundle {
 
     pub fn from_toml(raw: &str) -> Result<Self> {
         let bundle: Self = toml::from_str(raw).map_err(|e| parse_error(raw, &e))?;
-        if bundle.schema_version != SCHEMA_VERSION {
+        bundle.check_version()?;
+        Ok(bundle)
+    }
+
+    /// Refuses versions this aoe does not understand and MCP servers an older aoe would ignore.
+    fn check_version(&self) -> Result<()> {
+        if !(BASE_SCHEMA_VERSION..=MCP_SCHEMA_VERSION).contains(&self.schema_version) {
             bail!(
-                "unsupported CityHall bundle schema_version {} (this aoe understands {SCHEMA_VERSION})",
-                bundle.schema_version
+                "unsupported CityHall bundle schema_version {} (this aoe understands {BASE_SCHEMA_VERSION} to {MCP_SCHEMA_VERSION})",
+                self.schema_version
             );
         }
-        Ok(bundle)
+        if self.schema_version < MCP_SCHEMA_VERSION && !self.mcp_servers.is_empty() {
+            bail!("a CityHall bundle with mcp_servers needs schema_version {MCP_SCHEMA_VERSION}");
+        }
+        Ok(())
     }
 }
 
@@ -208,7 +220,7 @@ pub fn export() -> Result<CityHallBundle> {
     }
 
     Ok(CityHallBundle {
-        schema_version: SCHEMA_VERSION,
+        schema_version: BASE_SCHEMA_VERSION,
         meta: Some(Meta {
             generated_by: Some(format!("aoe {}", env!("CARGO_PKG_VERSION"))),
         }),
@@ -222,12 +234,7 @@ pub fn export() -> Result<CityHallBundle> {
 /// Apply a bundle to this install: merge its settings, install its git identity, clone and
 /// register its projects, then reconcile its MCP servers.
 pub fn apply(bundle: &CityHallBundle) -> Result<ApplyReport> {
-    if bundle.schema_version != SCHEMA_VERSION {
-        bail!(
-            "unsupported CityHall bundle schema_version {} (this aoe understands {SCHEMA_VERSION})",
-            bundle.schema_version
-        );
-    }
+    bundle.check_version()?;
 
     let mut report = ApplyReport::default();
     let app_dir = get_app_dir()?;
@@ -604,10 +611,57 @@ mod tests {
     }
 
     #[test]
-    fn a_future_schema_version_is_refused() {
-        let raw = format!("schema_version = {}\n", SCHEMA_VERSION + 1);
-        let err = CityHallBundle::from_toml(&raw).unwrap_err().to_string();
-        assert!(err.contains("schema_version"), "{err}");
+    fn schema_version_gates_mcp_servers() {
+        let mcp = "[[mcp_servers]]\nname = \"a\"\nurl = \"https://e/mcp\"\n";
+        let cases = [
+            (format!("schema_version = 1\n"), None),
+            (format!("schema_version = 2\n{mcp}"), None),
+            (format!("schema_version = 2\n"), None),
+            (
+                format!("schema_version = 1\n{mcp}"),
+                Some("schema_version 2"),
+            ),
+            (format!("schema_version = 3\n"), Some("unsupported")),
+        ];
+        for (raw, refused) in cases {
+            let result = CityHallBundle::from_toml(&raw).map_err(|e| e.to_string());
+            match refused {
+                None => assert!(result.is_ok(), "{raw}: {result:?}"),
+                Some(text) => {
+                    let err = result.unwrap_err();
+                    assert!(err.contains(text), "{raw}: {err}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn apply_refuses_mcp_servers_on_a_v1_bundle_without_touching_anything() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let path = mcp_json();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let original = r#"{"mcpServers":{"mine":{"command":"m"}}}"#;
+        std::fs::write(&path, original).unwrap();
+
+        let mut bundle = mcp_bundle(vec![mcp("docs", "https://e/mcp", &[])]);
+        bundle.schema_version = BASE_SCHEMA_VERSION;
+        bundle.settings = json!({"acp": {"max_concurrent_workers": 7}});
+        let err = apply(&bundle).unwrap_err().to_string();
+        assert!(err.contains("schema_version 2"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        let workers = Config::load().unwrap().acp.max_concurrent_workers;
+        assert_ne!(workers, 7);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn export_stays_at_the_base_version_and_reparses() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let exported = export().unwrap();
+        assert_eq!(exported.schema_version, BASE_SCHEMA_VERSION);
+        let reparsed = CityHallBundle::from_toml(&exported.to_toml().unwrap()).unwrap();
+        assert_eq!(reparsed.schema_version, BASE_SCHEMA_VERSION);
     }
 
     #[test]
@@ -728,9 +782,9 @@ mod tests {
     fn a_parse_error_never_echoes_the_source_line() {
         let cases = [
             // Syntax error on a header line.
-            "schema_version = 1\n[[mcp_servers]]\nname = \"a\"\nurl = \"https://e/mcp\"\n[mcp_servers.headers]\nAuthorization = SECRET\n",
+            "schema_version = 2\n[[mcp_servers]]\nname = \"a\"\nurl = \"https://e/mcp\"\n[mcp_servers.headers]\nAuthorization = SECRET\n",
             // Type error on a header value.
-            "schema_version = 1\n[[mcp_servers]]\nname = \"a\"\nurl = \"https://e/mcp\"\nheaders = \"SECRET\"\n",
+            "schema_version = 2\n[[mcp_servers]]\nname = \"a\"\nurl = \"https://e/mcp\"\nheaders = \"SECRET\"\n",
         ];
         for raw in cases {
             let err = format!("{:#}", CityHallBundle::from_toml(raw).unwrap_err());
@@ -752,7 +806,7 @@ mod tests {
 
     fn mcp_bundle(servers: Vec<BundleMcpServer>) -> CityHallBundle {
         CityHallBundle {
-            schema_version: SCHEMA_VERSION,
+            schema_version: MCP_SCHEMA_VERSION,
             mcp_servers: servers,
             ..Default::default()
         }
@@ -766,7 +820,7 @@ mod tests {
     fn mcp_servers_parse_and_an_older_bundle_without_them_still_does() {
         let bundle = CityHallBundle::from_toml(
             r#"
-schema_version = 1
+schema_version = 2
 
 [[mcp_servers]]
 name = "docs"

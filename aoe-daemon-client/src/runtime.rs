@@ -138,9 +138,6 @@ pub struct RuntimeInfo {
     /// Supports CLI selection intent and deferred terminal creation.
     #[serde(default)]
     pub cli_creation: bool,
-    /// Applies the MCP servers of a CityHall bundle.
-    #[serde(default)]
-    pub cityhall_mcp: bool,
     pub epoch: String,
     pub namespace: String,
     pub tmux_socket: Option<String>,
