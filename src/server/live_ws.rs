@@ -1203,6 +1203,10 @@ async fn handle_live_ws_inner(
         // Pane 0 of the snapshot path, re-resolved after a failed capture.
         #[cfg(unix)]
         let mut pane0: Option<String> = None;
+        // Size of pane 0 at the last answered probe, to catch a resize that
+        // produces no pane output.
+        #[cfg(unix)]
+        let mut pane_size: Option<(u16, u16)> = None;
         // Pane count of the window, re-probed at most once per PANE_COUNT_PROBE_INTERVAL
         // while the grid path or the snapshot observer is in use.
         #[cfg(unix)]
@@ -1395,6 +1399,10 @@ async fn handle_live_ws_inner(
                     // A moved pane keeps its id and stays capturable, so the cached
                     // target and the observer are rebound when pane 0 changes.
                     if let Some(probe) = probed {
+                        if size_changed(pane_size, probe.size) {
+                            dirty = true;
+                        }
+                        pane_size = Some(probe.size);
                         if pane0.as_deref().is_some_and(|p| p != probe.pane0) {
                             pane0 = None;
                             dirty = true;
@@ -2299,7 +2307,7 @@ fn window_pane_probe(tmux_name: &str) -> Option<PaneProbe> {
         "-t",
         &target,
         "-F",
-        "#{pane_index} #{pane_id}",
+        "#{pane_index} #{pane_id} #{pane_width} #{pane_height}",
     ]);
     let deadline = crate::tmux::TmuxCommandDeadline::new();
     let out = deadline.run(&mut command).ok()?;
@@ -2309,27 +2317,39 @@ fn window_pane_probe(tmux_name: &str) -> Option<PaneProbe> {
     parse_pane_probe(&String::from_utf8_lossy(&out.stdout))
 }
 
-/// The session's first window: its pane count and the id of its lowest pane.
+/// The session's first window: its pane count, the id of its lowest pane and
+/// that pane's (width, height).
 #[cfg(unix)]
 #[derive(Debug, PartialEq, Eq)]
 struct PaneProbe {
     count: u16,
     pane0: String,
+    size: (u16, u16),
+}
+
+/// A size differing from a previously probed one means a resize happened.
+#[cfg(unix)]
+fn size_changed(previous: Option<(u16, u16)>, now: (u16, u16)) -> bool {
+    previous.is_some_and(|p| p != now)
 }
 
 #[cfg(unix)]
 fn parse_pane_probe(stdout: &str) -> Option<PaneProbe> {
-    let panes: Vec<(u32, &str)> = stdout
+    let panes: Vec<(u32, &str, (u16, u16))> = stdout
         .lines()
         .filter_map(|line| {
-            let (index, id) = line.split_once(' ')?;
-            id.starts_with('%').then_some((index.parse().ok()?, id))
+            let mut fields = line.split_whitespace();
+            let index = fields.next()?.parse().ok()?;
+            let id = fields.next().filter(|id| id.starts_with('%'))?;
+            let size = (fields.next()?.parse().ok()?, fields.next()?.parse().ok()?);
+            Some((index, id, size))
         })
         .collect();
-    let (_, pane0) = panes.iter().min_by_key(|(index, _)| *index)?;
+    let (_, pane0, size) = panes.iter().min_by_key(|(index, ..)| *index)?;
     Some(PaneProbe {
         count: u16::try_from(panes.len()).ok()?,
         pane0: (*pane0).to_string(),
+        size: *size,
     })
 }
 
@@ -3012,13 +3032,29 @@ mod tests {
     #[test]
     fn parse_pane_probe_picks_the_lowest_pane_index() {
         assert_eq!(
-            parse_pane_probe("2 %9\n0 %4\n1 %7\n"),
+            parse_pane_probe("2 %9 40 12\n0 %4 80 24\n1 %7 40 12\n"),
             Some(PaneProbe {
                 count: 3,
-                pane0: "%4".into()
+                pane0: "%4".into(),
+                size: (80, 24),
             })
         );
         assert_eq!(parse_pane_probe(""), None);
+        // A line without a full geometry is skipped.
+        assert_eq!(parse_pane_probe("0 %4 80\n"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn size_changed_needs_a_previous_probe_and_a_different_size() {
+        for (previous, now, want) in [
+            (None, (80, 24), false),
+            (Some((80, 24)), (80, 24), false),
+            (Some((80, 24)), (100, 24), true),
+            (Some((80, 24)), (80, 30), true),
+        ] {
+            assert_eq!(size_changed(previous, now), want, "{previous:?} {now:?}");
+        }
     }
 
     #[cfg(unix)]
@@ -3062,7 +3098,19 @@ mod tests {
             );
             String::from_utf8_lossy(&out.stdout).trim().to_string()
         };
-        let first = window_pane_probe(&name).expect("probe").pane0;
+        let first_probe = window_pane_probe(&name).expect("probe");
+        let first = first_probe.pane0;
+        assert_eq!(first_probe.size, (80, 24));
+        run(&[
+            "resize-window",
+            "-t",
+            &format!("={name}:^"),
+            "-x",
+            "100",
+            "-y",
+            "30",
+        ]);
+        assert_eq!(window_pane_probe(&name).expect("probe").size, (100, 30));
         run(&["split-window", "-d", "-t", &first, "exec sleep 30"]);
         let other = run(&[
             "new-window",
