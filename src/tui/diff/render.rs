@@ -19,8 +19,12 @@ use super::{BranchPickerMouse, DiffView};
 use crate::git::diff::FileStatus;
 use crate::tui::styles::Theme;
 
-/// Display width as the renderer measures it: per grapheme cluster.
+/// Display width as the renderer measures it: per grapheme cluster, with graphemes
+/// containing control characters dropped.
 fn grapheme_width(g: &str) -> usize {
+    if g.contains(char::is_control) {
+        return 0;
+    }
     g.cell_width() as usize
 }
 
@@ -801,6 +805,9 @@ mod tests {
                 7,
                 "\u{2026}\u{ff77}\u{ff9e}\u{ff78}\u{ff9e}\u{ff79}\u{ff9e}",
             ),
+            // Control characters are dropped by the renderer, so they measure as zero.
+            ("a\tb.rs", 8, "a\tb.rs"),
+            ("dir/long\tname.rs", 8, "\u{2026}name.rs"),
             ("dir/\u{2d4f}\u{2d7f}\u{2d3e}.rs", 5, "\u{2026}\u{2d3e}.rs"),
         ];
         for (input, max, expected) in cases {
