@@ -33,6 +33,11 @@ fn heartbeat_frame() -> String {
     r#"{"kind":"heartbeat"}"#.to_string()
 }
 
+/// First frame on a native socket: the peer's acknowledgement of the protocol it speaks.
+fn protocol_frame() -> String {
+    serde_json::json!({ "kind": "protocol", "version": RUNTIME_PROTOCOL_VERSION }).to_string()
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SnapshotProjection {
@@ -124,6 +129,15 @@ async fn handle(
     // SIGINT/SIGTERM/SIGHUP, instead of holding axum's graceful drain open until the
     // browser tab decides to disconnect.
     let shutdown = state.shutdown.clone();
+
+    if projection != SnapshotProjection::Web
+        && socket
+            .send(Message::Text(protocol_frame().into()))
+            .await
+            .is_err()
+    {
+        return;
+    }
 
     // Subscribe BEFORE the replay snapshot so events published in the window between
     // snapshot and live-loop entry land in `rx`.
@@ -1391,6 +1405,22 @@ mod tests {
         })
         .await
         .expect("expected websocket frame")
+    }
+
+    #[tokio::test]
+    async fn native_socket_opens_with_the_protocol_hello_and_web_does_not() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        for (projection, hello) in [("", true), ("&projection=web", false)] {
+            let state = crate::server::test_support::build_test_app_state(Vec::new());
+            let (mut socket, server) =
+                connect_test_socket_query(state, &format!("since=0{projection}")).await;
+            let first = next_text_frame(&mut socket).await;
+            assert_eq!(first["kind"] == "protocol", hello, "{projection}: {first}");
+            if hello {
+                assert_eq!(first["version"], RUNTIME_PROTOCOL_VERSION);
+            }
+            server.abort();
+        }
     }
 
     #[tokio::test]
