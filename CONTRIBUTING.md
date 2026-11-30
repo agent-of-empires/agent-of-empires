@@ -88,11 +88,11 @@ Web changes have additional checks in [web/AGENTS.md](web/AGENTS.md).
 A skipped macOS check is not coverage. The `macOS gate` job in
 [tests.yml](.github/workflows/tests.yml) runs macOS when a changed file (or
 its old name, for a rename) is on its sensitive-path list, or a changed line
-adds a macOS `cfg`, or a portable `aoe-daemon-client` module stops being
+adds or removes a macOS `cfg`, or a portable `aoe-daemon-client` module stops being
 portable. It also runs macOS when it cannot inspect the diff: 300 or
-more changed files, or a Rust or TOML file with no patch. `Cargo.lock` is
+more changed files, or a Rust or TOML file with no patch, by its new or old name. `Cargo.lock` is
 sensitive only in the merge queue, so a lockfile-only PR skips macOS and the
-queue runs it. When adding macOS-specific code or tests outside its covered
+queue runs it, unless the PR already passed macOS on that head. When adding macOS-specific code or tests outside its covered
 paths, extend the sensitive-file list in
 [macos-gate.cjs](.github/scripts/macos-gate.cjs). To force a run, add
 `ci-macos` and re-run the `macOS gate` job. The first merge-queue entry skips
