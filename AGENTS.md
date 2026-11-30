@@ -99,9 +99,7 @@ causal precondition and retain the relevant observation window.
 Use paused Tokio time only when every clock affecting the assertion is Tokio,
 and still await completion after advancing it.
 
-When a test flakes, follow [debugging CI flakes](docs/development/debugging-ci-flakes.md):
-rerun the job with debug logging, hold a `test_diag` guard in unit tests that touch
-processes, ports or timing, and report before and after `--stress-count` runs.
+When a test flakes, follow [debugging CI flakes](docs/development/debugging-ci-flakes.md).
 
 Choose the cheapest test that can catch the regression. Rust unit tests and
 Vitest are preferred; browser and full-binary tests are for behavior that needs

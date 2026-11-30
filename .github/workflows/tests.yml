@@ -719,6 +719,8 @@ jobs:
         env:
           AOE_COVERAGE: '1'
           AOE_E2E_BINARY: ${{ github.workspace }}/target/debug/aoe
+          # Keeps the live server's log (serve.log) on a debug rerun; the Cargo jobs must not set it.
+          AOE_E2E_DEBUG: ${{ runner.debug == '1' && '1' || '' }}
           # 6 on the 8 vCPU RunsOn runner; GitHub-hosted fallbacks have 4.
           PW_LIVE_WORKERS: ${{ (github.event.pull_request.head.repo.fork || vars.RUNS_ON_DISABLED == 'true') && '3' || '6' }}
         run: npx playwright test --config=playwright.live.config.ts

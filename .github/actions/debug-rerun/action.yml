@@ -2,8 +2,7 @@ name: Debug rerun environment
 description: >
   When a run is re-run with "Enable debug logging", turn on full Rust
   backtraces and immediate failure output, Playwright traces and API logs, and
-  verbose Vitest output, and the live server log for the steps that follow. Does nothing on a normal
-  run.
+  verbose Vitest output. Does nothing on a normal run.
 
 runs:
   using: composite
@@ -16,5 +15,4 @@ runs:
           echo "NEXTEST_FAILURE_OUTPUT=immediate-final"
           echo "AOE_DEBUG_RERUN=1"
           echo "DEBUG=pw:api"
-          echo "AOE_E2E_DEBUG=1"
         } >> "$GITHUB_ENV"
