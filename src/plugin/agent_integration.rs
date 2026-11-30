@@ -576,7 +576,7 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
     if let Some(name) = &integration.display_name {
         lines.push(format!("  display name: {}", display_command(name)));
     }
-    let takes_over = claims_bundled(integration)
+    let takes_over = (claims_bundled(integration) || integration.acp.is_some())
         && aoe_plugin_api::PluginId::new(plugin_id).is_ok_and(|id| id.is_reserved_namespace());
     if let Some(bundled) =
         super::bundled_agents::definition(&integration.tool).filter(|_| takes_over)
@@ -3994,6 +3994,42 @@ command = "acme-omp-shim"
         assert!(consent_lines("acme.x", &named)
             .iter()
             .any(|line| line == "  display name: Z\\u{1b}eta"));
+    }
+
+    #[test]
+    fn consent_names_a_replaced_bundled_agent_for_an_acp_takeover() {
+        use aoe_plugin_api::agent_integration::{AcpProxy, AgentLaunchDeclaration};
+        let acp = |tool: &str, launch: bool| AgentIntegrationContribution {
+            tool: tool.into(),
+            command: launch.then(|| format!("{tool}-next")),
+            launch: launch.then(AgentLaunchDeclaration::default),
+            acp: Some(AcpDeclaration {
+                id: format!("{tool}-acp"),
+                aliases: Vec::new(),
+                display_name: tool.into(),
+                proxy: AcpProxy {
+                    command: "bin/proxy".into(),
+                    protocol_version: 1,
+                    primitive_schema_version: 2,
+                },
+                adapter: None,
+                env: Default::default(),
+                compat: None,
+                profile: Default::default(),
+                failure_policy: AcpFailurePolicy::Refuse,
+            }),
+            ..Default::default()
+        };
+        let count = |id: &str, entry: &AgentIntegrationContribution| {
+            consent_lines(id, entry)
+                .iter()
+                .filter(|line| line.contains("Replaces bundled"))
+                .count()
+        };
+        assert_eq!(count("aoe.x", &acp("claude", false)), 1);
+        assert_eq!(count("aoe.x", &acp("claude", true)), 1);
+        assert_eq!(count("acme.x", &acp("claude", false)), 0);
+        assert_eq!(count("aoe.x", &acp("zeta", false)), 0);
     }
 
     #[test]
