@@ -658,10 +658,35 @@ fn terminal_refusal(reason: TerminalSwitchReason, agent: &str) -> Response {
             "This Session's command picks its own conversation; switch without a choice, or remove the session flag from its command".into()
         }
         CommandSelectorConflict => COMMAND_SELECTOR_CONFLICT.into(),
+        SandboxStartFailed => "This Session's sandbox container did not start".into(),
     };
     crate::server::api::text_error_with_code_header(
         crate::daemon::ApiErrorCode::TerminalSwitchRefused(reason),
         message,
+    )
+}
+
+/// The refusal for a sandbox container that did not come up before a switch to Terminal view
+/// reserved anything. Errors with their own coded response keep it.
+fn sandbox_preflight_refusal(error: &anyhow::Error) -> Response {
+    use crate::session::{
+        BeforeStartHookError, LifecycleReservationError, SandboxLoginRequired,
+        SandboxLoginUnsupported, SessionGone,
+    };
+    if error.is::<SandboxLoginRequired>()
+        || error.is::<SandboxLoginUnsupported>()
+        || error.is::<BeforeStartHookError>()
+        || error.is::<SessionGone>()
+        || error.is::<LifecycleReservationError>()
+    {
+        return launch_error_response("sandbox container for Terminal view", error);
+    }
+    tracing::warn!(target: "acp.switch", %error, "sandbox container did not start before the switch");
+    crate::server::api::text_error_with_code_header(
+        crate::daemon::ApiErrorCode::TerminalSwitchRefused(
+            TerminalSwitchReason::SandboxStartFailed,
+        ),
+        format!("The sandbox container did not start: {error:#}"),
     )
 }
 
@@ -1459,7 +1484,7 @@ async fn terminal_handoff_request(
         }
         Err(error) => return switch_unavailable(&error, SWITCH_UNAVAILABLE),
     };
-    let exclusion = match HandoffExclusion::acquire(&state, &id).await {
+    let mut exclusion = match HandoffExclusion::acquire(&state, &id).await {
         Ok(exclusion) => exclusion,
         Err(error) if error.is::<crate::session::SessionGone>() => return session_not_found(),
         Err(error) => return switch_unavailable(&error, SWITCH_UNAVAILABLE),
@@ -1542,6 +1567,37 @@ async fn terminal_handoff_request(
             Ok(context) => context,
             Err(reason) => return terminal_refusal(reason, &agent),
         };
+        if instance.is_sandboxed() {
+            // Bring the container up while the Session is still in Structured view, so a
+            // failure refuses the switch. The launch exclusion replaces the handoff's.
+            drop(exclusion);
+            let launch =
+                match crate::acp::sandbox::LaunchExclusion::acquire(state.clone(), &id, true).await
+                {
+                    Ok(launch) => launch,
+                    Err(error) if error.is::<crate::session::SessionGone>() => {
+                        return session_not_found()
+                    }
+                    Err(error) => return switch_unavailable(&error, SWITCH_UNAVAILABLE),
+                };
+            let (store, launch) = match launch_store_for(&state, &instance, launch).await {
+                Ok(opened) => opened,
+                Err(response) => return response,
+            };
+            match crate::acp::sandbox::ensure_container_for_session(store, instance.clone(), launch)
+                .await
+            {
+                Ok((_, launch)) => drop(launch),
+                Err(error) => return sandbox_preflight_refusal(&error),
+            }
+            exclusion = match HandoffExclusion::acquire(&state, &id).await {
+                Ok(exclusion) => exclusion,
+                Err(error) if error.is::<crate::session::SessionGone>() => {
+                    return session_not_found()
+                }
+                Err(error) => return switch_unavailable(&error, SWITCH_UNAVAILABLE),
+            };
+        }
         let reserve_state = state.clone();
         let reserve_driver = driver.clone();
         let reserved = tokio::task::spawn_blocking(move || {
@@ -4651,6 +4707,48 @@ mod tests {
                 assert!(body["container"].is_null(), "{}: {body}", row.title);
             }
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_sandbox_that_cannot_start_refuses_the_switch_and_keeps_structured_view(
+    ) -> anyhow::Result<()> {
+        let home = crate::session::test_support::isolate_app_dir();
+        let (_runtime, calls) =
+            crate::session::test_support::failing_container_runtime(home.path());
+        let project = tempfile::tempdir()?;
+        let mut row = structured_claude_row("sandboxed", project.path().to_str().unwrap(), None);
+        crate::session::test_support::sandbox_needing_login(home.path(), &mut row);
+        crate::session::test_support::write_fake_shared_credential(
+            &home.path().join(".claude/sandbox-v2/.credentials.json"),
+        );
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state =
+            crate::server::test_support::build_native_test_app_state(vec![row.clone()]).await;
+
+        let response = acp_disable(
+            State(state.clone()),
+            Path(row.id.clone()),
+            axum::body::Bytes::new(),
+        )
+        .await
+        .into_response();
+        let (status, body) = response_json(response).await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"], "sandbox_start_failed", "{body}");
+        assert!(
+            !std::fs::read_to_string(&calls)?.is_empty(),
+            "the runtime was asked to start the container"
+        );
+        let stored = crate::session::Storage::open_unwatched("default")?
+            .load()?
+            .into_iter()
+            .find(|r| r.id == row.id)
+            .unwrap();
+        assert_eq!(stored.view, View::Structured);
+        assert!(stored.terminal_handoff.is_none());
         Ok(())
     }
 
