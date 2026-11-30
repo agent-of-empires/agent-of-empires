@@ -17,10 +17,11 @@
   </p>
 </p>
 
-**Building blocks for your own software factory.** aoe runs AI coding agents
-on your machine, each in a persistent session on its own branch, optionally in
-a container. Assemble the pieces once, steer from the terminal or a browser,
-and the agents keep building while you are away.
+**An AI coding agent orchestrator with the building blocks for your own
+software factory.** aoe runs and coordinates agents on your machine, each in a
+persistent session on its own branch, optionally in a container. Assemble the
+pieces once, steer from the terminal or a browser, and the agents keep building
+while you are away.
 
 The factory is yours. It runs locally, drives the agent CLIs you already use,
 and needs no account or hosted service: no platform can reprice it or lock you

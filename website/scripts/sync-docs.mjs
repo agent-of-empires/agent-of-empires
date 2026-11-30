@@ -148,7 +148,7 @@ const PAGES = [
     dest: "docs/index.md",
     title: "Agent of Empires",
     description:
-      "Building blocks for your own software factory: AI coding agents in persistent sessions, worktrees and sandboxes, running locally on Linux and macOS.",
+      "An AI coding agent orchestrator with the building blocks for your own software factory: persistent sessions, worktrees and sandboxes, running locally on Linux and macOS.",
   },
   {
     source: "docs/plugins.md",
