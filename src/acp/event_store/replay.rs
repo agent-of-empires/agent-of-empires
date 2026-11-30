@@ -633,6 +633,25 @@ mod tests {
     }
 
     #[test]
+    fn contiguous_pinned_only_window_above_seq_one_is_not_pruned() {
+        let (_tmp, store) = open_store(2);
+        for seq in 100..=120 {
+            store
+                .record(
+                    "s-1",
+                    seq,
+                    &Event::AcpSessionAssigned {
+                        acp_session_id: "a".into(),
+                    },
+                )
+                .unwrap();
+        }
+        let (floor, highest) = bounds(&store, "s-1");
+        assert_eq!(floor, Some(100));
+        assert!(!cursor_outside_retained(119, floor, highest));
+    }
+
+    #[test]
     fn forward_pages_reassemble_the_full_replay() {
         let (_tmp, store) = open_store(1000);
         record_from(&store, "s-1", 1, (1..=10).map(|_| Event::ThinkingStarted));
