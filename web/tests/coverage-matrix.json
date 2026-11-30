@@ -1748,6 +1748,7 @@
         "web/src/components/session-wizard/steps/projectPicker.ts",
         "web/src/components/session-wizard/steps/ProjectSearchList.tsx",
         "web/src/components/session-wizard/WizardRows.tsx",
+        "web/src/components/session-wizard/StructuredViewReason.tsx",
         "web/src/components/session-wizard/steps/SandboxPanel.tsx",
         "web/src/components/session-wizard/steps/LaunchFields.tsx",
         "web/src/components/session-wizard/CreateFailureBox.tsx",
