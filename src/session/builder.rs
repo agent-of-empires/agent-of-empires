@@ -1460,7 +1460,12 @@ pub mod structured {
                     "invalid [session.agent_acp_cmd] for `{agent}`: {e}"
                 ))
             })?
-            .unwrap_or_else(|| unreachable!("tool_acp_capable implies a resolvable spec"));
+            .ok_or_else(|| {
+                StructuredChoiceError::NotCapable(format!(
+                    "tool `{agent}` is not ACP-capable: its agent registry entry changed while \
+                     it was checked. Try again."
+                ))
+            })?;
         let (mut spec, spec_from_registry) = (resolved.spec, resolved.from_registry);
         // The spawn runs the session's command in place of an adapter that is the
         // agent's own CLI, so check what it will launch.
