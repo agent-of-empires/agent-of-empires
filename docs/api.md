@@ -1352,9 +1352,9 @@ Omit `repo` for implicit selection of a single member or a session without a wor
 The Daemon advertises support as `cli_set_base_selection` in its runtime info. The successful
 response carries an epoch and revision plus the committed session ID, title, repo,
 override and target generation. Repo selection refusals return `400 set_base_repo_refused`;
-an identity mismatch, an implicit selection that became ambiguous, or a stale generation
-returns `409 diff_base_superseded`. Both codes include a typed `reason`. The PATCH route
-does not validate Git refs.
+an identity mismatch, a selected session that moved to another profile, an implicit
+selection that became ambiguous, or a stale generation returns `409 diff_base_superseded`.
+Both codes include a typed `reason`. The PATCH route does not validate Git refs.
 The POST rejects unknown fields. Its receipt must advance the selected target's
 generation, even when `expected_generation` is omitted.
 

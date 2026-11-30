@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use anyhow::Context;
 use similar::{ChangeTag, TextDiff};
 
 use super::error::{GitError, Result};
@@ -777,27 +778,42 @@ pub fn get_default_base_ref(repo_path: &Path) -> Result<String> {
     Ok(git_wt.detect_default_branch_info()?.qualified_ref())
 }
 
-/// Validate a diff ref in the persisted checkout. Managed worktrees must
-/// still belong to the recorded main repository.
+/// Validate a ref in the recorded checkout. AoE-owned checkouts must be linked worktrees.
 pub fn validate_ref(
     repo_path: &Path,
     reference: &str,
     main_repo_path: Option<&Path>,
+    managed: bool,
 ) -> anyhow::Result<()> {
     let repo = git2::Repository::open(repo_path)?;
     if let Some(main_repo_path) = main_repo_path {
         let main = git2::Repository::open(main_repo_path)?;
         let common_dir = main.commondir().canonicalize()?;
-        let admin = repo.path().canonicalize()?;
         anyhow::ensure!(
-            repo.is_worktree()
-                && repo_path.symlink_metadata()?.is_dir()
-                && repo.commondir().canonicalize()? == common_dir
-                && repo_path.join(".git").symlink_metadata()?.is_file()
-                && admin.parent() == Some(common_dir.join("worktrees").as_path())
-                && super::worktree::GitWorktree::admin_points_back_to(&admin, repo_path),
-            "Checkout is no longer a worktree of its recorded repository"
+            repo.commondir().canonicalize()? == common_dir,
+            "Checkout does not belong to its recorded repository"
         );
+        if managed || repo.is_worktree() {
+            let admin = repo.path().canonicalize()?;
+            anyhow::ensure!(
+                repo.is_worktree()
+                    && (!managed || repo_path.symlink_metadata()?.is_dir())
+                    && repo_path.join(".git").symlink_metadata()?.is_file()
+                    && admin.parent() == Some(common_dir.join("worktrees").as_path())
+                    && super::worktree::GitWorktree::admin_points_back_to(&admin, repo_path),
+                "Checkout is no longer a worktree of its recorded repository"
+            );
+        } else {
+            let recorded = main
+                .workdir()
+                .context("Recorded repository has no checkout")?;
+            let opened = repo.workdir().context("Repository has no checkout")?;
+            let checkout = repo_path.canonicalize()?;
+            anyhow::ensure!(
+                checkout == recorded.canonicalize()? && checkout == opened.canonicalize()?,
+                "Checkout is not the recorded main worktree"
+            );
+        }
     }
     get_commit_from_ref(&repo, reference)?;
     Ok(())
@@ -1262,14 +1278,26 @@ mod tests {
     fn validate_ref_accepts_only_a_resolvable_ref() {
         let (dir, repo) = setup_test_repo();
         let head = repo.head().unwrap().shorthand().unwrap().to_string();
-        validate_ref(dir.path(), &head, None).expect("the HEAD branch resolves");
-        assert!(validate_ref(dir.path(), "definitely-does-not-exist", None).is_err());
+        validate_ref(dir.path(), &head, None, false).expect("the HEAD branch resolves");
+        assert!(validate_ref(dir.path(), "definitely-does-not-exist", None, false).is_err());
 
         let bare = TempDir::new().unwrap();
         assert!(
-            validate_ref(bare.path(), "main", None).is_err(),
+            validate_ref(bare.path(), "main", None, false).is_err(),
             "a path that is not a repo resolves nothing"
         );
+    }
+
+    #[test]
+    fn validate_ref_accepts_recorded_borrowed_main_and_linked_checkouts() -> anyhow::Result<()> {
+        let (dir, repo) = setup_test_repo();
+        let worktrees = TempDir::new()?;
+        let linked = worktrees.path().join("borrowed");
+        repo.worktree("borrowed", &linked, None)?;
+        validate_ref(dir.path(), "HEAD", Some(dir.path()), false)?;
+        validate_ref(&linked, "HEAD", Some(dir.path()), false)?;
+        assert!(validate_ref(dir.path(), "HEAD", Some(dir.path()), true).is_err());
+        Ok(())
     }
 
     #[test]

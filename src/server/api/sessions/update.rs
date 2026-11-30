@@ -573,14 +573,8 @@ pub async fn set_session_diff_base(
     let lock = state.instance_lock(&id).await;
     let (validated, lifecycle, store) = if let Some(reference) = value.clone() {
         let namespace = state.profile_namespace.clone().read_owned().await;
-        if !state
-            .instances
-            .read()
-            .await
-            .iter()
-            .any(|row| row.id == id && row.source_profile == profile)
-        {
-            return crate::server::api::session_not_found();
+        if let Err(response) = check_set_base_profile(&state, &id, &profile).await {
+            return response;
         }
         let read_state = state.clone();
         let (profile, id, repo) = (profile.clone(), id.clone(), repo.clone());
@@ -603,11 +597,8 @@ pub async fn set_session_diff_base(
             crate::git::diff::validate_ref(
                 std::path::Path::new(&target.validate_path),
                 &reference,
-                target
-                    .main_repo_path
-                    .as_deref()
-                    .filter(|_| target.managed)
-                    .map(std::path::Path::new),
+                target.main_repo_path.as_deref().map(std::path::Path::new),
+                target.managed,
             )
             .map_err(|_| {
                 api_error_with_code_header(
@@ -639,14 +630,8 @@ pub async fn set_session_diff_base(
     } else {
         (state.profile_namespace.read().await, lock.lock().await)
     };
-    if !state
-        .instances
-        .read()
-        .await
-        .iter()
-        .any(|row| row.id == id && row.source_profile == profile)
-    {
-        return crate::server::api::session_not_found();
+    if let Err(response) = check_set_base_profile(&state, &id, &profile).await {
+        return response;
     }
     let committed = commit_profile_update_with_store(
         &state,
@@ -701,6 +686,24 @@ pub async fn set_session_diff_base(
             crate::server::runtime::mutation_response(&snapshot.value.cursor, Json(outcome))
         }
         Err(_) => outcome_unconfirmed_response(),
+    }
+}
+
+async fn check_set_base_profile(
+    state: &AppState,
+    id: &str,
+    profile: &str,
+) -> Result<(), axum::response::Response> {
+    let rows = state.instances.read().await;
+    match rows.iter().find(|row| row.id == id) {
+        Some(row) if !state.cityhall_mode || row.is_structured() => {
+            if row.source_profile == profile {
+                Ok(())
+            } else {
+                Err(strict_diff_base_refusal(SetBaseRefusal::TargetChanged))
+            }
+        }
+        _ => Err(crate::server::api::session_not_found()),
     }
 }
 
@@ -906,6 +909,7 @@ mod set_base_target_tests {
         {
             repo.worktree_path = path.to_str().unwrap().into();
             repo.main_repo_path = dir.path().to_str().unwrap().into();
+            repo.managed_by_aoe = path == &checkout;
         }
         let id = row.id.clone();
         let state = crate::server::test_support::build_test_app_state_with_policy(

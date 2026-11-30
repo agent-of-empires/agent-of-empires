@@ -2913,12 +2913,12 @@ async fn set_base(profile: &str, args: SetBaseArgs) -> Result<()> {
         "Daemon does not support strict set-base; upgrade the Daemon"
     );
     anyhow::ensure!(
-        info.interaction_capabilities.mutations,
-        "Daemon does not allow mutations"
-    );
-    anyhow::ensure!(
         info.protocol_version == RUNTIME_PROTOCOL_VERSION && info.health == RuntimeHealth::Healthy,
         "Daemon runtime is not ready"
+    );
+    anyhow::ensure!(
+        info.interaction_capabilities.mutations,
+        "Daemon does not allow mutations"
     );
     let (cursor, selection) = daemon
         .select_set_base(profile, &args.identifier, args.repo.as_deref(), &baseline)
