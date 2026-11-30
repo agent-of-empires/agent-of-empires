@@ -1049,16 +1049,16 @@ fn agent_display_name_and_icon_are_validated() {
         format!("[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n{fields}")
     };
     let ok = parse(
-        32,
+        33,
         &body("display_name = \"Example CLI\"\nicon = \"bot\"\n"),
     );
     let integration = &ok.agent_integrations[0];
     assert_eq!(integration.display_name.as_deref(), Some("Example CLI"));
     assert_eq!(integration.icon.as_deref(), Some("bot"));
 
-    let gated = invalid(31, &body("display_name = \"Example\"\nicon = \"bot\"\n"));
+    let gated = invalid(32, &body("display_name = \"Example\"\nicon = \"bot\"\n"));
     for field in ["display_name", "icon"] {
-        let want = format!("agent_integrations[0].{field} requires api_version >= 32");
+        let want = format!("agent_integrations[0].{field} requires api_version >= 33");
         assert!(gated.iter().any(|error| error.contains(&want)), "{gated:?}");
     }
 
@@ -1074,7 +1074,7 @@ fn agent_display_name_and_icon_are_validated() {
         ("display_name = \"A\\u202eB\"\n".to_string(), "display_name"),
         ("icon = \"Not An Icon\"\n".to_string(), "icon"),
     ] {
-        let errors = invalid(32, &body(&fields));
+        let errors = invalid(33, &body(&fields));
         assert!(
             errors.iter().any(|error| error.contains(want)),
             "{fields}: {errors:?}"

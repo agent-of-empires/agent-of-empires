@@ -9,10 +9,10 @@ use serde::{Deserialize, Serialize};
 #[serde(deny_unknown_fields)]
 pub struct AgentIntegrationContribution {
     pub tool: String,
-    /// Requires API 32: how pickers, notifications and the API name the agent.
+    /// Requires API 33: how pickers, notifications and the API name the agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
-    /// Requires API 32: a lucide icon name for the agent.
+    /// Requires API 33: a lucide icon name for the agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
     /// Alternative semver requirements for provider-native status reporting.
