@@ -129,6 +129,7 @@ function initialWizardData(prefill: WizardPrefill | undefined, nameOnly: boolean
     // A name-only wizard's path is derived server-side, so it is never seeded.
     path: !nameOnly && lastProject.startsWith("/") ? lastProject : "",
     tool: loadLastUsedTool(),
+    baseTool: loadLastUsedTool(),
     customInstruction: safeGetItem(LAST_USED_INSTRUCTION_KEY) ?? "",
   };
   if (!prefill) return base;
@@ -137,6 +138,9 @@ function initialWizardData(prefill: WizardPrefill | undefined, nameOnly: boolean
     // A prefill without a path (group-only) keeps the remembered project; a tab-only one opens the picker.
     path: prefill.scratch ? "" : prefill.path || (prefill.initialTab ? "" : base.path),
     tool: prefill.tool || base.tool,
+    baseTool: prefill.tool || base.tool,
+    // A prefilled agent is a choice for this session; the project's own must not replace it.
+    toolDirty: !!prefill.tool,
     yoloMode: prefill.yoloMode ?? false,
     sandboxEnabled: prefill.sandboxEnabled ?? false,
     profile: prefill.profile || "",
@@ -322,6 +326,7 @@ export function SessionWizard({
   const issueText = prefill?.source?.text ?? restore?.issueText;
   const [state, dispatch] = useReducer(reducer, {
     data: restore?.data ?? initialWizardData(prefill, nameOnly),
+    servedProfile: servedProfile ?? "",
     isSubmitting: false,
     error: null,
     failure: restore?.failure ?? null,
@@ -496,7 +501,9 @@ export function SessionWizard({
           const stored = storedToolRef.current;
           storedToolRef.current = null;
           const resetTool =
-            stored && dataRef.current.tool === stored && !list.some((a) => a.name === stored) ? "claude" : undefined;
+            stored && dataRef.current.tool === stored && !list.some((a) => a.name === stored)
+              ? (list[0]?.name ?? "claude")
+              : undefined;
           return dispatch({
             type: "SET_AGENTS",
             agents: list,
@@ -558,7 +565,11 @@ export function SessionWizard({
               return;
             }
             const overrides = overridesForPath(projects, initialPath);
-            if (overrides?.worktree_enabled !== undefined || overrides?.sandbox_enabled !== undefined) {
+            if (
+              overrides?.worktree_enabled !== undefined ||
+              overrides?.sandbox_enabled !== undefined ||
+              overrides?.default_tool !== undefined
+            ) {
               dispatch({ type: "SEED_PROJECT_OVERRIDES", overrides, path: initialPath });
             }
             knownResolutionRef.current = normalizeProjectPathKey(initialPath);

@@ -182,7 +182,11 @@ pub struct PreparedProject {
 pub struct Prepared {
     pub title: String,
     pub initial_prompt: String,
+    /// The agent to run, resolved from the saved preset when one applies, else the profile's.
     pub tool: String,
+    /// Whether a saved preset chose `tool`, rather than the profile defaulting it.
+    #[serde(default)]
+    pub customized: bool,
     pub project: Option<PreparedProject>,
     /// The rest of the repo's mapped Projects, for a worktree Session.
     #[serde(default)]

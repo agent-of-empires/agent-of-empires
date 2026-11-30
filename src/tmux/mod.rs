@@ -4424,7 +4424,14 @@ mod tests {
                 "#!/bin/sh\n/bin/sh -c {} &\nchild=$!\ntrap 'kill \"$child\" 2>/dev/null; wait \"$child\" 2>/dev/null; exit 1' TERM\nprintf '%s %s\\n' \"$$\" \"$child\" > {}\nwait \"$child\"\nexit 1\n",
                 shell_words::quote(&wait), shell_words::quote(ready.to_str().unwrap()),
             );
-            std::fs::write(home.path().join("bin").join(executable), script).unwrap();
+            let program = home.path().join("bin").join(executable);
+            std::fs::write(&program, script).unwrap();
+            // The first exec of a fresh script can outlast the shortened probe timeout on a
+            // loaded macOS runner; run it once, already released, so the probe's exec is warm.
+            std::fs::write(&release, "release").unwrap();
+            Command::new(&program).status().unwrap();
+            std::fs::remove_file(&ready).unwrap();
+            std::fs::remove_file(&release).unwrap();
             std::thread::scope(|scope| {
                 let _release = ReleaseProbe(release);
                 let (done_tx, done_rx) = std::sync::mpsc::channel();
