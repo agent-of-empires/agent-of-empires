@@ -6987,6 +6987,11 @@ mod tests {
                     .expect("user pipe-pane");
                 assert!(replaced.status.success());
             }
+            let unset = crate::tmux::tmux_command()
+                .args(["set-option", "-u", "-t", &pane, "@aoe_vt_pipe_pid"])
+                .output()
+                .expect("unset recorded pipe pid");
+            assert!(unset.status.success());
             let channel = Osc52Channel {
                 name: guard.name().to_string(),
                 owner_id: owner,
