@@ -3474,6 +3474,13 @@ finally:
             let stat = String::from_utf8_lossy(&out.stdout);
             stat.trim().is_empty() || stat.trim_start().starts_with('Z')
         };
+        let parent_of = |pid: u32| -> Option<u32> {
+            let out = Command::new("ps")
+                .args(["-o", "ppid=", "-p", &pid.to_string()])
+                .output()
+                .expect("ps");
+            String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+        };
         /// Kills the row's whole session and reaps the process the test spawned.
         struct Spawned(Child);
         impl Drop for Spawned {
@@ -3530,6 +3537,18 @@ finally:
                 while !hook_dir.join("fork").exists() {
                     assert!(Instant::now() < deadline, "the TERM trap forks");
                     std::thread::sleep(Duration::from_millis(5));
+                }
+                // The exiting member's fork must be reparented first, so only the sweep finds it.
+                if leader {
+                    let fork = pid_in(&hook_dir, "fork").expect("the trap's fork");
+                    let member = pid_in(&hook_dir, "member").expect("the member");
+                    while parent_of(fork) == Some(member) {
+                        assert!(
+                            Instant::now() < deadline,
+                            "the trap's fork {fork} is still a child of member {member}"
+                        );
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
                 }
             });
             kill_process_tree(root);
