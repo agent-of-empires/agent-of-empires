@@ -164,9 +164,9 @@ Lists hold at most 32 unique, nonempty, printable strings of at most 128 bytes; 
 
 `display_name` and `icon` on an `[[agent_integrations]]` entry require `api_version >= 33`. `display_name` names the agent in the TUI new-session tool cycler, the no-agents hint, web push titles, the web dashboard's agent names and `/api/agents`; the web new-session picker and the TUI default-tool setting do not use it. `icon` is only reported by `/api/agents`; no TUI or web surface renders it yet. `display_name` is 1 to 40 printable characters without surrounding whitespace and defaults to `tool`. `icon` is a lucide kebab-case icon name. A plugin that takes over a bundled fallback shows "Replaces bundled <name> support" in its approval and update previews.
 
-### ACP agent contribution (API 32)
+### ACP agent contribution (API 33)
 
-An `[[agent_integrations]]` entry may carry an `acp` table that supplies the agent's ACP adapter, launched behind a plugin proxy (see [ACP proxies](#acp-proxies)). It requires `api_version >= 32` and the `acp.agent.provide` capability. The host resolves the table into its ACP agent registry; the plugin supplies data and the proxy executable.
+An `[[agent_integrations]]` entry may carry an `acp` table that supplies the agent's ACP adapter, launched behind a plugin proxy (see [ACP proxies](#acp-proxies)). It requires `api_version >= 33` and the `acp.agent.provide` capability. The host resolves the table into its ACP agent registry; the plugin supplies data and the proxy executable.
 
 ```toml
 [agent_integrations.acp]
@@ -275,7 +275,7 @@ Shell-hook sidecars and native-plugin reports remain distinct transports. Native
 
 ## ACP proxies
 
-A proxy is a per-session process between the runner and an ACP adapter; the wire contract is in [the primitive contract](development/internals/acp-primitive-contract.md). A plugin declares one with the [`acp` table](#acp-agent-contribution-api-32), whose `failure_policy` and `compat` apply to it. What a proxy process must do once launched:
+A proxy is a per-session process between the runner and an ACP adapter; the wire contract is in [the primitive contract](development/internals/acp-primitive-contract.md). A plugin declares one with the [`acp` table](#acp-agent-contribution-api-33), whose `failure_policy` and `compat` apply to it. What a proxy process must do once launched:
 
 - It runs in the agent's process group as the direct child of the runner. Its argv is its declared args followed by the full adapter argv, including the `docker exec` wrapper for a sandboxed session. It must start that adapter argv unchanged as a child process in the same process group (no `setsid`, no daemonizing), relay the adapter's stdin and stdout, and stay running to add the hello and translate frames. It cannot `exec` into the adapter. The runner kills the group, which is how the adapter dies with it. If the runner is killed with SIGKILL, the adapter can be orphaned.
 - `AOE_PROXY_LAUNCH_CONFIG` holds the path of an owner-only JSON file, removed when the session ends: `{"version": 1, "session_id": "...", "container_id": "..." | null, "store_root": "..."}`. It holds no secrets. Strip the variable from the adapter's environment.
@@ -320,7 +320,7 @@ Capabilities gate plugin resource access and host interactions. They are prompte
 | `session.integration` | Provider-native status and user-requested replies for an agent (`api_version >= 19`). Launch-only agent metadata does not require this capability. |
 | `mcp.rewrite` | Serving the `mcp.rewrite` hook. The worker receives each session's resolved MCP server definitions **including secret env and header values**, and returns the set AoE forwards to the agent (`api_version >= 24`). A distinct, high-severity grant, never implied by another. See [Hooks](#hooks). |
 | `mcp.serve` | Serving MCP servers from the plugin's worker (`api_version >= 26`, requires a `[runtime]` worker). Gives the plugin an authenticated per-session MCP endpoint, so it can answer tool calls an agent makes in that session; the worker never sees the credentials. A distinct, high-severity grant, never implied by another. |
-| `acp.agent.provide` | Supplying an agent's ACP adapter and proxy through an `[[agent_integrations]]` `acp` table (`api_version >= 32`). The proxy runs as the user and receives the declared environment variables. See [ACP agent contribution](#acp-agent-contribution-api-32). |
+| `acp.agent.provide` | Supplying an agent's ACP adapter and proxy through an `[[agent_integrations]]` `acp` table (`api_version >= 33`). The proxy runs as the user and receives the declared environment variables. See [ACP agent contribution](#acp-agent-contribution-api-33). |
 
 A capability this host version does not recognize is rejected, not granted.
 
