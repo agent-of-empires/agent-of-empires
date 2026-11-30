@@ -52,7 +52,15 @@ fn run(program: &str, args: &[&str]) -> String {
         return format!("{program} unavailable: not in {TOOL_DIRS:?}");
     };
     match crate::process::run_with_timeout(Command::new(path).args(args), COMMAND_TIMEOUT) {
-        Ok(Some(out)) => String::from_utf8_lossy(&out.stdout).into_owned(),
+        // A tool can exit non-zero with useful output (lsof exits 1 when nothing matches).
+        Ok(Some(out)) if out.status.success() || !out.stdout.is_empty() => {
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        }
+        Ok(Some(out)) => format!(
+            "{program} failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
         Ok(None) => format!("{program} timed out"),
         Err(e) => format!("{program} unavailable: {e}"),
     }
@@ -94,6 +102,12 @@ mod tests {
             .map(|l| l.split_whitespace().last().unwrap().to_owned())
             .collect();
         assert_eq!(rows, ["hog", "mid", "idle"]);
+    }
+
+    #[test]
+    fn a_tool_that_fails_reports_its_status_and_stderr() {
+        let out = run("sh", &["-c", "echo boom >&2; exit 3"]);
+        assert!(out.contains("sh failed") && out.contains("boom"), "{out}");
     }
 
     #[test]
