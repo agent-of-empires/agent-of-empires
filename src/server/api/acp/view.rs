@@ -1158,6 +1158,8 @@ fn reserve_handoff_in(
                 && row.view == View::Structured
                 && row.lifecycle_generation == expected.lifecycle_generation
                 && row.acp_session_id == expected.acp_session_id
+                && row.agent_name == expected.agent_name
+                && row.terminal_rebind_pending == expected.terminal_rebind_pending
                 && expected.conversation_state().matches(row),
             LifecycleReservationError::Superseded
         );
