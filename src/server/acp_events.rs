@@ -1002,7 +1002,10 @@ async fn persist_native_runtime_observation(
                         && physical.owns_record(&record)
                         && record.source_profile.as_deref() == Some(storage.profile())
                         && crate::process::process_birth_identity(physical.pid)?.is_some_and(
-                            |birth| Some(birth.fingerprint()) == physical.birth_fingerprint
+                            |birth| {
+                                Some(crate::process::process_birth_fingerprint(&birth))
+                                    == physical.birth_fingerprint
+                            }
                         ),
                     crate::session::LifecycleReservationError::Superseded
                 );
@@ -1735,7 +1738,10 @@ impl SidebarObservation {
                         || !owner.owns_record(&record)
                         || record.source_profile.as_deref() != Some(storage.profile())
                         || !crate::process::process_birth_identity(owner.pid)?.is_some_and(
-                            |birth| Some(birth.fingerprint()) == owner.birth_fingerprint,
+                            |birth| {
+                                Some(crate::process::process_birth_fingerprint(&birth))
+                                    == owner.birth_fingerprint
+                            },
                         )
                     {
                         return Ok(None);
@@ -2703,7 +2709,7 @@ mod tests {
             Event::BackgroundTaskStarted {
                 task_id: "historical-task".into(),
                 tool_call_id: None,
-                description: "retained task".into(),
+                description: Some("retained task".into()),
                 workflow: None,
                 started_at: None,
             },

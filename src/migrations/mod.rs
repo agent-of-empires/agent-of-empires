@@ -82,7 +82,11 @@ mod v066_retire_agent_update_fields;
 mod v067_retire_restart_wake;
 mod v068_reconcile_acp_lineages;
 mod v068_shared_sidebar_view;
-mod v069_reconcile_acp_and_sidebar;
+mod v069_shared_custom_order;
+mod v070_favorite_to_pin;
+// This bridge ran as v070 on the ACP lineage, before upstream claimed slot 70.
+#[path = "v070_reconcile_acp_and_sidebar.rs"]
+mod v071_reconcile_acp_and_sidebar;
 
 /// Fixtures shared by migrations that rewrite agent hook files.
 #[cfg(test)]
@@ -123,7 +127,7 @@ use anyhow::{Context, Result};
 use std::fs;
 use tracing::{debug, info};
 
-const CURRENT_VERSION: u32 = 69;
+const CURRENT_VERSION: u32 = 71;
 const VERSION_FILE: &str = ".schema_version";
 
 /// Version, log name, and the one-time transformation to run.
@@ -354,10 +358,12 @@ const MIGRATIONS: &[Migration] = &[
     ),
     (67, "retire_restart_wake", v067_retire_restart_wake::run),
     (68, "shared_sidebar_view", v068_shared_sidebar_view::run),
+    (69, "shared_custom_order", v069_shared_custom_order::run),
+    (70, "favorite_to_pin", v070_favorite_to_pin::run),
     (
-        69,
+        71,
         "reconcile_acp_and_sidebar",
-        v069_reconcile_acp_and_sidebar::run,
+        v071_reconcile_acp_and_sidebar::run,
     ),
 ];
 
@@ -557,6 +563,21 @@ fn run_migrations_inner(
                 (44, Some(transaction)) => {
                     v044_reconcile_serve_passphrase_policy::run_with_exclusion(transaction, serve)?
                 }
+                // An earlier ACP build used v068 for a different migration.
+                (69, _) if current == 68 => {
+                    v068_shared_sidebar_view::reconcile()?;
+                    run()?;
+                }
+                // A v070 marker may mean the ACP bridge ran instead of Favorite-to-Pin.
+                // The upstream conversion is idempotent on completed rows. Its pending
+                // file, if present, reserves unfinished profiles for explicit recovery.
+                (71, _) if current == 70 => {
+                    run()?;
+                    let app = crate::session::get_app_dir()?;
+                    if !app.join(".v070_favorites_pending").try_exists()? {
+                        v070_favorite_to_pin::run()?;
+                    }
+                }
                 _ => run()?,
             }
             set_version(*version)?;
@@ -602,7 +623,9 @@ fn run_explicit_recovery(
     crate::cli::serve::with_inactive_serve_state(transaction, Some(serve), |_| {
         recovery::reconcile_repaired_components()?;
         // Not in the helper: registered v046 calls it, and an upgrade must reach v060 in order.
-        v060_terminal_handoff_outcome::run()
+        v060_terminal_handoff_outcome::run()?;
+        v069_shared_custom_order::recover()?;
+        v070_favorite_to_pin::recover()
     })?;
     legacy_scope_recovery::run_under_exclusion(transaction, serve)
 }
@@ -674,6 +697,46 @@ mod tests {
             prev = *version;
         }
         assert_eq!(prev, CURRENT_VERSION);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn both_version_70_histories_keep_their_favorite_semantics() -> Result<()> {
+        const FAVORITE: &str = "2026-01-01T00:00:00Z";
+        let legacy_rows = serde_json::json!([{"id": "favorite", "favorited_at": FAVORITE}]);
+        for upstream_deferred in [false, true] {
+            let temp = tempfile::tempdir()?;
+            let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
+            let app = crate::session::get_app_dir()?;
+            let rows = app.join("profiles/main/sessions.json");
+            fs::create_dir_all(rows.parent().unwrap())?;
+            set_version(70)?;
+            if upstream_deferred {
+                fs::write(app.join(".v070_favorites_pending"), "drop")?;
+            } else {
+                fs::write(
+                    app.join("config.toml"),
+                    "[session]\nfavorites_first = true\n",
+                )?;
+            }
+            fs::write(&rows, legacy_rows.to_string())?;
+
+            run_migrations()?;
+            assert_eq!(get_current_version(), CURRENT_VERSION);
+            let migrated: serde_json::Value = serde_json::from_slice(&fs::read(&rows)?)?;
+            if upstream_deferred {
+                assert_eq!(migrated, legacy_rows);
+                assert_eq!(
+                    fs::read_to_string(app.join(".v070_favorites_pending"))?,
+                    "drop"
+                );
+            } else {
+                assert_eq!(migrated[0]["pinned_at"], FAVORITE);
+                assert!(migrated[0].get("favorited_at").is_none());
+                assert!(!fs::read_to_string(app.join("config.toml"))?.contains("favorites_first"));
+            }
+        }
+        Ok(())
     }
 
     #[test]

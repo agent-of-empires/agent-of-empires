@@ -191,7 +191,7 @@ impl BackgroundResourceCue<'_> {
             } => (
                 task_id.into(),
                 tool_call_id.map(str::to_string),
-                String::new(),
+                Some(String::new()),
                 None,
             ),
             Self::Workflow {
@@ -204,7 +204,7 @@ impl BackgroundResourceCue<'_> {
             } => (
                 task_id.into(),
                 Some(tool_call_id.into()),
-                name.into(),
+                Some(name.into()),
                 Some(WorkflowLaunch {
                     run_id: run_id.into(),
                     name: name.into(),
@@ -366,7 +366,7 @@ mod tests {
             }) => {
                 assert_eq!(task_id, "wfgxmundi");
                 assert_eq!(tool_call_id.as_deref(), Some("toolu_1"));
-                assert_eq!(description, "acp-0991-issue-drafts");
+                assert_eq!(description.as_deref(), Some("acp-0991-issue-drafts"));
                 assert_eq!(
                     workflow,
                     Some(WorkflowLaunch {

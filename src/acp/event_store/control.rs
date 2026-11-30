@@ -806,6 +806,9 @@ impl super::EventStore {
             let recorded = insert(&tx)?;
             if recorded == super::RecordDisposition::Inserted {
                 next.initialize_first_append_budget(seq);
+                if let crate::acp::state::Event::WorkflowRunProgress { run_id, .. } = event {
+                    super::replace_run_progress(&tx, &self.schema, session_id, run_id)?;
+                }
                 let retires_limited_run =
                     matches!(event, crate::acp::state::Event::Stopped { reason } if reason == "rate_limited")
                         && metadata.host_action
@@ -847,6 +850,7 @@ impl super::EventStore {
                         self.max_events_per_session,
                     );
                 }
+                self.bump_revision();
             }
             Ok(recorded)
         })

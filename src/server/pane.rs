@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
 
 use super::AppState;
+use crate::daemon::NativePreparationIdentityExt as _;
 use crate::session::SessionStore;
 
 pub(super) fn legacy_tool_scope(

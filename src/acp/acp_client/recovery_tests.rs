@@ -145,7 +145,10 @@ impl Runner {
         let birth = crate::process::process_birth_identity(owner.pid)
             .unwrap()
             .expect("same original physical runner remains live");
-        assert_eq!(owner.birth_fingerprint, Some(birth.fingerprint()));
+        assert_eq!(
+            owner.birth_fingerprint,
+            Some(crate::process::process_birth_fingerprint(&birth))
+        );
         owner
     }
 

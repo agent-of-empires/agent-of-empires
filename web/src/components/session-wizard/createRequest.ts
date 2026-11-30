@@ -7,7 +7,11 @@ import type { WizardData } from "./wizardReducer";
 export function buildCreateRequest(
   d: WizardData,
   acpCapable: boolean,
-  { skipOnCreate = false, pullLatest = false }: { skipOnCreate?: boolean; pullLatest?: boolean } = {},
+  {
+    skipOnCreate = false,
+    pullLatest = false,
+    issueText,
+  }: { skipOnCreate?: boolean; pullLatest?: boolean; issueText?: string } = {},
 ): CreateSessionRequest {
   const worktree = !d.scratch && d.useWorktree;
   const newBranch = worktree && !d.attachExisting;
@@ -39,6 +43,7 @@ export function buildCreateRequest(
     command_override: d.commandOverride || undefined,
     custom_instruction: d.customInstruction || undefined,
     initial_prompt: d.initialPrompt.trim() ? d.initialPrompt : undefined,
+    issue_text: d.includeIssueText && issueText ? issueText : undefined,
     profile: d.profile || undefined,
     view: structured ? "structured" : "terminal",
     agent_model: structured && d.agentModel ? d.agentModel : undefined,

@@ -45,7 +45,9 @@ pub(crate) use container::{
 };
 mod execution;
 pub(crate) use capture_slot::{Held, Unserved};
-pub(crate) use execution::{ActiveExecution, CaptureContext, ConversationKey, ConversationState};
+pub(crate) use execution::{
+    ActiveExecution, CaptureContext, ConversationKey, ConversationState, SandboxLaunch,
+};
 pub use execution::{
     ConversationBinding, ConversationProvenance, ExecutionBinding, ExecutionLocation,
 };
@@ -86,6 +88,7 @@ mod types;
 
 pub(crate) use accessors::{resolved_agent_for, UNBOUND_STORE_HINT};
 pub use flags::{SandboxLoginRequired, SandboxLoginUnsupported, SessionBucket, StartBlocked};
+pub(crate) use lifecycle::lifecycle_in_progress_reason;
 pub use lifecycle::{LifecycleOperation, LifecycleReservation, LifecycleReservationError};
 
 #[cfg(test)]
@@ -167,10 +170,10 @@ pub(crate) enum TerminalContextResume {
     PreviousFailure,
 }
 pub use types::{
-    AuxiliaryObservation, AuxiliaryTarget, LegacyToolAdoption, LegacyToolIdentity,
-    LegacyToolObservation, PaneObservation, PanePresence, PluginCreateIdempotency, SandboxInfo,
-    SuggestionOrigin, TerminalInfo, TmuxServerIdentity, View, WorkspaceInfo, WorkspaceRepo,
-    WorktreeInfo, MAX_INITIAL_PROMPT_BYTES,
+    compose_initial_prompt, AuxiliaryObservation, AuxiliaryTarget, LegacyToolAdoption,
+    LegacyToolIdentity, LegacyToolObservation, PaneObservation, PanePresence,
+    PluginCreateIdempotency, SandboxInfo, SuggestionOrigin, TerminalInfo, TmuxServerIdentity, View,
+    WorkspaceInfo, WorkspaceRepo, WorktreeInfo, MAX_INITIAL_PROMPT_BYTES,
 };
 pub(crate) use types::{
     PrimeAgentCapturePlan, PriorToolSession, ResumeIntent, SandboxPin, SandboxStoreTransitionPath,
@@ -195,6 +198,17 @@ use status::{
 };
 use tmux_session::tmux_env_session_name_for_instance_id;
 use types::{deserialize_session_id, is_zero_u64, is_zero_u8};
+
+/// The hook file as the last capture saw it. A later poll that finds the same
+/// status and mtime, with no age bound crossed since `read_at`, and the same
+/// detector, has no new hook evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HookStamp {
+    pub status: Status,
+    pub modified: std::time::SystemTime,
+    pub read_at: std::time::SystemTime,
+    pub detector: Option<usize>,
+}
 
 /// Runtime bookkeeping that one pane detection leaves for the next.
 ///
@@ -230,6 +244,8 @@ pub struct DetectionState {
     /// flipped parked sessions between Idle and Running every few seconds.
     pub pending: Option<Status>,
     pub observation_key: Option<tmux::ObservationKey>,
+    /// The hook file at the last capture; `None` when there was none or its mtime was unreadable.
+    pub hook: Option<HookStamp>,
     /// Whether the last verdict was an Error for a pane that ended, so a poll that reuses it can
     /// still reconcile the remedy a refused restart needs.
     pub ended: bool,
@@ -592,7 +608,7 @@ pub struct Instance {
 
     /// Managed-session ignore marker. A session driven by another session may
     /// be ignored without being archived or trashed. Ignore is a sink state:
-    /// pin, favorite, archive and snooze clear it, and direct user engagement
+    /// pin, archive and snooze clear it, and direct user engagement
     /// (`touch_last_accessed`) wakes it. MCP routine access and sends refuse
     /// an ignored managed session instead of quietly clearing the marker.
     /// Additive: absent in older `sessions.json` rows, so no migration is
@@ -600,23 +616,13 @@ pub struct Instance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ignored_at: Option<Timestamp>,
 
-    /// Favorite marker; sibling of archive. When set AND the session is in
-    /// a "needs help" status (Waiting, Error, Idle, Unknown), the session
-    /// pre-empts all non-favorited peers in the same status tier, pinning it
-    /// to the top of the Attention sort. In Running / Stopped / transient
-    /// statuses the flag is visible (⭐ glyph + bold) but does NOT re-rank
-    /// since live work isn't interrupted by a decoration. Opposite of archive.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub favorited_at: Option<Timestamp>,
-
     /// Snooze marker, a "temporary archive." When `snoozed_until` is in the
     /// future, the session sorts to tier 99 alongside archived rows and
     /// renders italic+dim with a `z ` prefix plus a remaining-time readout
     /// in the age column. When the timestamp falls into the past, the
     /// `is_snoozed()` predicate returns false and the row naturally rejoins
-    /// the active attention sort (the stale timestamp stays on disk until
-    /// the next mutation rewrites it, which is harmless). Mutually compatible with
-    /// `favorited_at`: a snoozed favorite keeps its star when it wakes up.
+    /// the active rows (the stale timestamp stays on disk until
+    /// the next mutation rewrites it, which is harmless).
     /// Archive wins over snooze (archiving a snoozed session clears nothing
     /// but renders as archive since is_archived() is checked first).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -646,16 +652,11 @@ pub struct Instance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_dormant_since: Option<Timestamp>,
 
-    /// Web-only pin marker. Distinct from `favorited_at`: favorite is the
-    /// TUI attention-sort within-tier pin, while pin is a hard top-of-sort
-    /// surfacing primitive surfaced through the web sidebar (where the TUI's
-    /// Attention sort does not exist). Mutually exclusive with the sink
-    /// states (`archived_at`, `snoozed_until`) via the `pin()` mutator and
-    /// the inverse clear in `archive()` / `snooze()`. Orthogonal to
-    /// `favorited_at` (both can be set; they drive different surfaces).
-    /// Unlike archive/snooze, `pin` is NOT cleared by `touch_last_accessed`
-    /// because it is an explicit persistent surfacing signal, not a sink
-    /// state that "user is engaging" implicitly contradicts. See #1581.
+    /// Pin marker: every Client lifts a pinned row to the top of its header under
+    /// every sort. Mutually exclusive with the sink states (`archived_at`,
+    /// `ignored_at`, `snoozed_until`) via `pin()` and the inverse clear in
+    /// `archive()`, `ignore()` and `snooze()`. Not cleared by
+    /// `touch_last_accessed`: it is an explicit surfacing signal, not a sink.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned_at: Option<Timestamp>,
 
@@ -669,9 +670,9 @@ pub struct Instance {
     /// (`session.trash_retention_days`) elapses from `trashed_at`.
     ///
     /// Unlike `archive()`, `trash()` does NOT clear the sibling triage
-    /// timestamps (`archived_at`, `favorited_at`, `snoozed_until`,
-    /// `pinned_at`): trash takes precedence in bucketing while those are
-    /// preserved, so a restored favorite comes back a favorite. Additive:
+    /// timestamps (`archived_at`, `snoozed_until`, `pinned_at`): trash takes
+    /// precedence in bucketing while those are preserved, so a restored pin
+    /// comes back pinned. Additive:
     /// absent in older `sessions.json` rows, so no migration is needed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trashed_at: Option<Timestamp>,
@@ -839,6 +840,10 @@ pub struct Instance {
     pub(crate) resume_binding: Option<ConversationBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) active_execution: Option<ActiveExecution>,
+    /// Set in place of `active_execution` by a sandboxed launch that resolved no execution. A row
+    /// without it is unmarked: a restart stops nothing in its container.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) sandbox_launch: Option<SandboxLaunch>,
     /// Poller observations must carry this through the storage CAS to update the sid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) omp_capture_generation: Option<String>,
@@ -927,9 +932,15 @@ pub struct Instance {
     /// `get_commit_from_ref` resolves both forms.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_branch_override: Option<String>,
+    /// Bumped on every accepted write to `base_branch_override`, so a client can
+    /// make the write conditional. Used when the session has no workspace repos.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub diff_base_generation: u64,
 
-    /// Position within its group under `SortOrder::Custom`. `None` sorts first.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Place in the shared Custom order, derived by the Daemon from its workspace's
+    /// position in `workspace-ordering.json` and carried by the runtime snapshot. Never
+    /// stored on the row. `None` sorts first, newest first.
+    #[serde(skip)]
     pub sort_index: Option<u32>,
     /// How this session is rendered: `Structured` (ACP native rendering) or
     /// `Terminal` (raw tmux pane). When `Structured`, aoe spawns an ACP agent

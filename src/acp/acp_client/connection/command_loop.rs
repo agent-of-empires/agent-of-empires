@@ -865,11 +865,22 @@ impl Session {
     }
 
     async fn between_prompt_idle_tick(&self) -> bool {
-        if self.control.is_some() {
-            return false;
-        }
         let shared = &self.shared;
         if shared.connection_state.loss().is_some() {
+            return false;
+        }
+        {
+            let Ok(_gate) = shared.aoe.lifecycle_gate.try_lock() else {
+                return false;
+            };
+            let events = shared.aoe.lapsed_events(now_ms());
+            if !events.is_empty() {
+                shared
+                    .emit_lifecycle(events, shared.ingress.captured_notification_scope())
+                    .await;
+            }
+        }
+        if self.control.is_some() {
             return false;
         }
         shared.expire_silent_subagents(now_ms()).await;

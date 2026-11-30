@@ -229,7 +229,9 @@ pub(super) async fn establish(
             return Ok(None);
         }
     };
-    shared.aoe.begin_connection(proxied);
+    for event in shared.aoe.begin_connection(proxied) {
+        shared.emit(event).await;
+    }
     if let Some(control) = ctx.control.as_ref().filter(|_| proxied) {
         control.mark_proxied();
     }
@@ -896,7 +898,9 @@ mod tests {
             op: LeaseVerb::Acquire,
             ttl_ms: Some(60_000),
         };
-        leases.apply(&acquire, 0).unwrap();
+        leases
+            .apply_all(&[(aoe_meta::lease::LeaseNamespace::Explicit, acquire)], 0)
+            .unwrap();
         for (now, idle, stop) in [
             (31_000, 31_000, false),
             (59_999, 59_999, false),
@@ -924,7 +928,7 @@ mod tests {
             ))
             .unwrap()
         };
-        let wrong_plugin = r#","_meta":{"aoe":{"proxy":{"plugin_id":"q","protocol_version":1,"primitive_schema_version":1}}}"#;
+        let wrong_plugin = r#","_meta":{"aoe":{"proxy":{"plugin_id":"q","protocol_version":1,"primitive_schema_version":2}}}"#;
         let spec = ProxySpec {
             plugin_id: "p".into(),
             command: "proxy".into(),

@@ -38,6 +38,7 @@
 
 # Daemon, session lifecycle, worktrees, process, containers and build
 /src/daemon/                            @agent-of-empires/runtime
+/aoe-daemon-client/                      @agent-of-empires/runtime
 /src/session/                           @agent-of-empires/runtime
 /src/server/session_*                   @agent-of-empires/runtime
 /src/server/api/sessions/               @agent-of-empires/runtime
@@ -50,6 +51,7 @@
 /build.rs                               @agent-of-empires/runtime
 /build_git_watch.rs                     @agent-of-empires/runtime
 /xtask/                                 @agent-of-empires/runtime
+/aoe-featured-pins/                     @agent-of-empires/runtime
 
 # Hooks, agent integrations, OMP and tmux
 /src/hooks/                             @agent-of-empires/integrations

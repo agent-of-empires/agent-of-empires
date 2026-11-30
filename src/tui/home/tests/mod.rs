@@ -216,6 +216,7 @@ mod live_send_mode;
 mod local_write_guard;
 mod permission_response_dialog;
 mod pickers_groups_sort;
+pub(in crate::tui::home) use pickers_groups_sort::receipt_cursor;
 mod post_create_attach_mode;
 mod preview_drag_select;
 mod preview_links;
@@ -271,7 +272,7 @@ pub(super) fn fixture_profiles() -> Vec<crate::daemon::ProfileSnapshot> {
         .collect()
 }
 
-pub(super) fn fixture_snapshot(
+pub(in crate::tui) fn fixture_snapshot(
     sessions: Vec<crate::daemon::SessionResponse>,
     default_profile: &str,
     epoch: &str,
@@ -292,11 +293,18 @@ pub(super) fn fixture_snapshot(
             sessions,
             profiles: fixture_profiles(),
             workspace_ordering: crate::session::load_workspace_ordering().unwrap().order,
+            placed_workspaces: crate::session::load_workspace_ordering().unwrap().order,
+            repository_order: crate::session::load_workspace_ordering()
+                .unwrap()
+                .repositories,
             global_projects: crate::session::projects::load_global()
                 .unwrap()
                 .into_iter()
                 .map(crate::daemon::ProjectResponse::from)
                 .collect(),
+            sidebar_view: crate::session::Config::load()
+                .map(|config| config.app_state.sidebar_view())
+                .unwrap_or_default(),
         },
     }
 }
@@ -794,7 +802,7 @@ fn env_running_then_idle() -> (TestEnv, usize, usize) {
 fn rendered_row_text(view: &HomeView, item: &Item) -> String {
     use crate::tui::styles::Theme;
     let theme = Theme::default();
-    view.render_item_line(item, false, false, &theme, 200, view.favorite_gutter())
+    view.render_item_line(item, false, false, &theme, 200, view.pin_gutter())
         .spans
         .iter()
         .map(|s| s.content.as_ref())
@@ -918,6 +926,7 @@ fn creation_data(project_dir: &std::path::Path, title: &str, group: &str) -> New
         fork_seed: None,
         structured: false,
         initial_prompt: None,
+        issue_text: None,
         suggestion: None,
     }
 }

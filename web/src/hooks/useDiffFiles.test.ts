@@ -72,7 +72,7 @@ describe("useDiffFiles", () => {
     expect(mockReportSeen).not.toHaveBeenCalled();
   });
 
-  it("reports a prefetched diff when the panel opens, without waiting for another fetch", async () => {
+  it("revalidates a prefetched diff on open and reports it once", async () => {
     mockGetFiles.mockResolvedValueOnce(resp());
     const { result, rerender } = renderHook(({ enabled }) => useDiffFiles("s1", enabled), {
       initialProps: { enabled: false },
@@ -80,12 +80,29 @@ describe("useDiffFiles", () => {
     await waitFor(() => expect(result.current.revision).toBe(1));
     expect(mockReportSeen).not.toHaveBeenCalled();
 
+    const revalidation = Promise.withResolvers<RichDiffFilesResponse>();
+    mockGetFiles.mockReturnValueOnce(revalidation.promise);
     rerender({ enabled: true });
-    expect(mockReportSeen.mock.calls).toEqual([["diff_panel"]]);
+    expect(mockReportSeen).not.toHaveBeenCalled();
+    expect(mockGetFiles).toHaveBeenCalledTimes(2);
     rerender({ enabled: false });
     rerender({ enabled: true });
-    expect(mockReportSeen).toHaveBeenCalledTimes(1);
+    expect(mockGetFiles).toHaveBeenCalledTimes(2);
+    await act(async () => revalidation.resolve(resp()));
+    expect(mockReportSeen.mock.calls).toEqual([["diff_panel"]]);
+  });
+
+  it("lets a load already in flight report when the panel opens, instead of superseding it", async () => {
+    const load = Promise.withResolvers<RichDiffFilesResponse>();
+    mockGetFiles.mockReturnValueOnce(load.promise);
+    const { rerender, result } = renderHook(({ on }) => useDiffFiles("s1", on), { initialProps: { on: false } });
+    await waitFor(() => expect(mockGetFiles).toHaveBeenCalledTimes(1));
+
+    rerender({ on: true });
+    await act(async () => load.resolve(resp()));
+    await waitFor(() => expect(result.current.revision).toBe(1));
     expect(mockGetFiles).toHaveBeenCalledTimes(1);
+    expect(mockReportSeen.mock.calls).toEqual([["diff_panel"]]);
   });
 
   it("keeps revision 0 on a null response, but counts an empty list", async () => {

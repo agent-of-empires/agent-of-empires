@@ -21,9 +21,10 @@ pub(super) fn project_group_key(inst: &Instance) -> String {
 
 /// Repository-mode tree path: the repository header, then the session's own Group nested
 /// inside it. Repository labels are basenames, so the first segment is always the repository.
+/// A Group named after its repository would repeat the header, so its rows sit under the header.
 pub(super) fn project_view_path(inst: &Instance) -> String {
     let key = project_group_key(inst);
-    if inst.scratch || inst.group_path.is_empty() {
+    if inst.scratch || inst.group_path.is_empty() || inst.group_path == key {
         key
     } else {
         format!("{key}/{}", inst.group_path)
@@ -38,7 +39,122 @@ pub(super) fn split_project_view_path(path: &str) -> (&str, Option<&str>) {
     }
 }
 
+/// Whether `path` is the header a Group named after its repository would draw inside it. Its
+/// own rows sit under the repository header, so only a descendant Group recreates it.
+fn repeats_its_repository(path: &str) -> bool {
+    matches!(split_project_view_path(path), (label, Some(group)) if group == label)
+}
+
+/// Drops each header `repeats_its_repository` names and lifts its subtree one level, labelling
+/// the lifted Groups by their full path so `api/sub` stays apart from a `sub` Group. Paths are
+/// kept, so collapse and ordering still address the original Groups.
+fn hide_repeated_repository_headers(items: Vec<Item>) -> Vec<Item> {
+    let mut hidden: Option<(String, usize)> = None;
+    let mut out = Vec::with_capacity(items.len());
+    for mut item in items {
+        if hidden.as_ref().is_some_and(|(_, at)| item.depth() <= *at) {
+            hidden = None;
+        }
+        if let Item::Group { path, depth, .. } = &item {
+            if hidden.is_none() && repeats_its_repository(path) {
+                hidden = Some((split_project_view_path(path).0.to_string(), *depth));
+                continue;
+            }
+        }
+        if let Some((label, at)) = &hidden {
+            match &mut item {
+                Item::Group { name, depth, .. } => {
+                    if *depth == at + 1 {
+                        *name = format!("{label}/{name}");
+                    }
+                    *depth -= 1;
+                }
+                Item::Session { depth, .. } => *depth -= 1,
+                Item::Suggested { .. } => {}
+            }
+        }
+        out.push(item);
+    }
+    out
+}
+
+/// Orders each repository header's own rows as the web does: ungrouped sessions, then those
+/// of the Group named after the repository, each bucket keeping its sort.
+fn ungrouped_rows_first(items: &mut [Item], in_repository_group: impl Fn(&str) -> bool) {
+    let mut at = 0;
+    while at < items.len() {
+        let start = at + 1;
+        let mut end = start;
+        if matches!(items[at], Item::Group { depth: 0, .. }) {
+            while matches!(items.get(end), Some(Item::Session { depth: 1, .. })) {
+                end += 1;
+            }
+            items[start..end].sort_by_key(|item| match item {
+                Item::Session { id, .. } => in_repository_group(id),
+                _ => false,
+            });
+        }
+        at = end.max(start);
+    }
+}
+
+/// Header path to profile to the number of its sessions that need you.
+#[derive(Default)]
+pub(super) struct NeedsYouCounts(HashMap<String, HashMap<String, usize>>);
+
+impl NeedsYouCounts {
+    /// Under Groups a profile's header counts only its own profile's sessions.
+    pub(super) fn under(&self, path: &str, profile: Option<&str>, group_by: GroupByMode) -> usize {
+        let Some(by_profile) = self.0.get(path) else {
+            return 0;
+        };
+        match (group_by, profile) {
+            (GroupByMode::Group, Some(profile)) => by_profile.get(profile).copied().unwrap_or(0),
+            _ => by_profile.values().sum(),
+        }
+    }
+}
+
+/// Orders Group paths as the Custom tree does: a Group before its descendants, siblings in
+/// `order`, and siblings it lacks after the listed ones, by name. The web's `groupPathComparator`.
+pub(super) fn compare_group_paths(order: &[String], a: &str, b: &str) -> std::cmp::Ordering {
+    let rank = |path: &str| order.iter().position(|p| p == path).unwrap_or(usize::MAX);
+    let left: Vec<&str> = a.split('/').collect();
+    let right: Vec<&str> = b.split('/').collect();
+    for i in 0..left.len().min(right.len()) {
+        if left[i] == right[i] {
+            continue;
+        }
+        return rank(&left[..=i].join("/"))
+            .cmp(&rank(&right[..=i].join("/")))
+            .then_with(|| left[i].to_lowercase().cmp(&right[i].to_lowercase()))
+            .then_with(|| left[i].cmp(right[i]));
+    }
+    left.len().cmp(&right.len())
+}
+
 impl HomeView {
+    /// The Group order behind headers that may merge profiles: the shown profile's
+    /// `groups.json` order, or every profile's by profile name, each path where first seen.
+    fn merged_group_order(&self) -> Vec<String> {
+        let mut names: Vec<&String> = self
+            .group_trees
+            .keys()
+            .filter(|name| self.active_profile.as_ref().is_none_or(|p| p == *name))
+            .collect();
+        names.sort();
+        let mut order: Vec<String> = Vec::new();
+        for group in names
+            .into_iter()
+            .flat_map(|n| self.group_trees[n].get_all_groups())
+        {
+            if !order.contains(&group.path) {
+                order.push(group.path);
+            }
+        }
+        order
+    }
+
     pub fn instances(&self) -> impl ExactSizeIterator<Item = &Instance> + '_ {
         self.instances.values()
     }
@@ -158,14 +274,14 @@ impl HomeView {
     }
 
     pub(in crate::tui) fn build_flat_items(&self) -> Vec<Item> {
-        self.build_flat_items_hiding(self.hide_stopped_in_groups)
+        self.build_flat_items_hiding(self.hide_stopped_in_groups, self.needs_you_only)
     }
 
     /// Rebuild the rows and, while stopped sessions are hidden, every group header's full count.
     pub(super) fn refresh_flat_items(&mut self) {
         self.flat_items = self.build_flat_items();
         self.group_totals = if self.hide_stopped_in_groups {
-            self.build_flat_items_hiding(false)
+            self.build_flat_items_hiding(false, self.needs_you_only)
                 .into_iter()
                 .filter_map(|item| match item {
                     Item::Group {
@@ -183,6 +299,44 @@ impl HomeView {
         self.end_live_send_if_hidden();
     }
 
+    pub(super) fn toggle_needs_you_only(&mut self) {
+        self.needs_you_only = !self.needs_you_only;
+        self.rebuild_flat_items_keeping_cursor();
+        self.update_selected();
+        self.flash_status(if self.needs_you_only {
+            "Showing only sessions that need you"
+        } else {
+            "Showing every session"
+        });
+    }
+
+    /// Sessions that need you under each header path, by profile, in one pass. Under
+    /// Repository a header holds the rows at or beneath its `repo/group` path; under Groups,
+    /// the rows at or beneath its group path.
+    pub(super) fn needs_you_counts(&self) -> NeedsYouCounts {
+        let active = self.active_profile.as_deref();
+        let mut counts = NeedsYouCounts::default();
+        for inst in self.instances.values() {
+            if !inst.needs_you() || active.is_some_and(|p| inst.source_profile != p) {
+                continue;
+            }
+            let path = match self.group_by {
+                GroupByMode::Project => project_view_path(inst),
+                GroupByMode::Group => inst.group_path.clone(),
+            };
+            let ends = path.match_indices('/').map(|(at, _)| at);
+            for end in ends.chain([path.len()]) {
+                *counts
+                    .0
+                    .entry(path[..end].to_owned())
+                    .or_default()
+                    .entry(inst.source_profile.clone())
+                    .or_default() += 1;
+            }
+        }
+        counts
+    }
+
     pub(super) fn toggle_hide_stopped_in_groups(&mut self) {
         self.hide_stopped_in_groups = !self.hide_stopped_in_groups;
         self.rebuild_flat_items_keeping_cursor();
@@ -197,8 +351,45 @@ impl HomeView {
         });
     }
 
-    /// Whether the `y` filter is keeping `inst` out of the list.
+    /// Whether the `y` filter or the needs-you filter is keeping `inst` out of the list.
     pub(super) fn hidden_by_filter(&self, inst: &Instance) -> bool {
+        (self.needs_you_only && !self.listed_by_needs_you(inst)) || self.hidden_as_stopped(inst)
+    }
+
+    /// Whether the needs-you filter lists `inst`: it needs you, or it is the selection kept.
+    pub(super) fn listed_by_needs_you(&self, inst: &Instance) -> bool {
+        inst.needs_you()
+            || (self.needs_you_kept.as_deref() == Some(inst.id.as_str()) && !inst.is_dismissed())
+    }
+
+    /// Keep the selected session listed under the needs-you filter until the selection leaves
+    /// it, as a mail client keeps a message just read; the row left behind drops out at once.
+    pub(super) fn sync_needs_you_kept(&mut self) {
+        let kept = self
+            .selected_session
+            .clone()
+            .filter(|_| self.needs_you_only)
+            .filter(|id| {
+                self.get_instance(id)
+                    .is_some_and(|inst| self.listed_by_needs_you(inst))
+            });
+        let released = std::mem::replace(&mut self.needs_you_kept, kept);
+        if released.is_some()
+            && released != self.needs_you_kept
+            && self.needs_you_only
+            && released
+                .as_deref()
+                .and_then(|id| self.get_instance(id))
+                .is_some_and(|inst| !inst.needs_you())
+        {
+            self.rebuild_flat_items_keeping_cursor();
+            // The rebuild can drop the header under the cursor, leaving the selection on a row
+            // no longer listed.
+            self.update_selected();
+        }
+    }
+
+    pub(super) fn hidden_as_stopped(&self, inst: &Instance) -> bool {
         self.hide_stopped_in_groups
             && stopped_row_hidden_in_groups(inst, self.hide_snoozed_with_stopped)
             && self.could_hide(inst)
@@ -213,10 +404,11 @@ impl HomeView {
         grouped && !inst.is_archived() && !inst.is_trashed()
     }
 
-    /// The row of the group header session `id` sits under while the `y` filter hides it, so a
+    /// The row of the group header session `id` sits under while a filter hides it, so a
     /// selection that drops out moves to its own group rather than to whichever row now has its
     /// index. Read from the unfiltered rows of the current grouping, where a session follows its
-    /// own group's header.
+    /// own group's header. When the filter drops that header too, the nearest listed header
+    /// before the session, or else after it.
     pub(super) fn header_row_for_hidden_session(&self, id: &str) -> Option<usize> {
         if !self
             .get_instance(id)
@@ -224,16 +416,18 @@ impl HomeView {
         {
             return None;
         }
-        let unfiltered = self.build_flat_items_hiding(false);
+        let unfiltered = self.build_flat_items_hiding(false, false);
         let at = unfiltered
             .iter()
             .position(|item| matches!(item, Item::Session { id: sid, .. } if sid == id))?;
-        let (path, profile) = unfiltered[..at].iter().rev().find_map(|item| match item {
-            Item::Group { path, profile, .. } => Some((path, profile)),
-            Item::Session { .. } | Item::Suggested { .. } => None,
-        })?;
-        self.flat_items.iter().position(|item| {
-            matches!(item, Item::Group { path: p, profile: pr, .. } if p == path && pr == profile)
+        let (before, after) = unfiltered.split_at(at);
+        before.iter().rev().chain(after).find_map(|item| {
+            let Item::Group { path, profile, .. } = item else {
+                return None;
+            };
+            self.flat_items.iter().position(|row| {
+                matches!(row, Item::Group { path: p, profile: pr, .. } if p == path && pr == profile)
+            })
         })
     }
 
@@ -255,23 +449,28 @@ impl HomeView {
             .collect()
     }
 
-    fn build_flat_items_hiding(&self, hide_stopped: bool) -> Vec<Item> {
+    fn build_flat_items_hiding(&self, hide_stopped: bool, needs_you_only: bool) -> Vec<Item> {
         if self.group_by == GroupByMode::Project {
-            return self.build_flat_items_by_project(hide_stopped);
+            return self.build_flat_items_by_project(hide_stopped, needs_you_only);
         }
 
-        let pool = self.shown_in_groups(self.cloned_instances_in_active_view(), hide_stopped);
+        let mut pool = self.shown_in_groups(self.cloned_instances_in_active_view(), hide_stopped);
+        // Headers rank by every member, so the rows the filter hides do not move them.
+        let ranked = needs_you_only.then(|| pool.clone());
+        if needs_you_only {
+            pool.retain(|inst| self.listed_by_needs_you(inst));
+        }
+        let ranked = ranked.as_deref().unwrap_or(&pool);
+        let flatten = |tree| flatten_tree(tree, &pool, ranked, self.sort_order);
         let mut items = if let Some(profile) = &self.active_profile {
-            self.group_trees
-                .get(profile)
-                .map_or_else(Vec::new, |tree| flatten_tree(tree, &pool, self.sort_order))
+            self.group_trees.get(profile).map_or_else(Vec::new, flatten)
         } else if self.storages.len() <= 1 {
             self.group_trees
                 .values()
                 .next()
-                .map_or_else(Vec::new, |tree| flatten_tree(tree, &pool, self.sort_order))
+                .map_or_else(Vec::new, flatten)
         } else {
-            flatten_tree_all_profiles(&pool, &self.group_trees, self.sort_order)
+            flatten_tree_all_profiles(&pool, ranked, &self.group_trees, self.sort_order)
         };
         self.append_suggested(&mut items);
         append_archived_section(&mut items, &pool, self.archived_section_collapsed);
@@ -281,7 +480,7 @@ impl HomeView {
 
     /// Repository mode: one header per repository with the session's Groups nested inside.
     /// Archived rows keep only their repository, which buckets the Archived section.
-    fn build_flat_items_by_project(&self, hide_stopped: bool) -> Vec<Item> {
+    fn build_flat_items_by_project(&self, hide_stopped: bool, needs_you_only: bool) -> Vec<Item> {
         let mut grouped: Vec<Instance> = self
             .cloned_instances_in_active_view()
             .into_iter()
@@ -294,8 +493,22 @@ impl HomeView {
                 inst
             })
             .collect();
-        // Headers never moved by hand sit newest first, like their rows under Custom.
+        // Headers never moved by hand sit newest first, then the shared repository order.
+        let rank = |repo: &str| {
+            let repo = repo.trim_end_matches('/');
+            (self.sort_order == SortOrder::Custom)
+                .then(|| {
+                    self.repository_order
+                        .iter()
+                        .position(|r| r.trim_end_matches('/') == repo)
+                })
+                .flatten()
+        };
         grouped.sort_by_key(|inst| std::cmp::Reverse(inst.created_at));
+        grouped.sort_by_key(|inst| {
+            let rank = rank(inst.repo_path());
+            (rank.is_some(), rank)
+        });
         let live: Vec<&Instance> = grouped
             .iter()
             .filter(|i| !i.is_archived() && !i.is_trashed())
@@ -306,19 +519,71 @@ impl HomeView {
             .collect();
         // An archived-only repository must not seed a header: it would render as an empty,
         // undeletable phantom in the main flow.
-        let mut tree = GroupTree::new_with_group_paths(
-            live.iter()
-                .filter(|i| i.group_path != crate::session::SCRATCH_GROUP_PATH)
-                .map(|i| i.group_path.as_str()),
-            &[],
-        );
-        // Pinned registered projects with no live session render as empty headers.
-        let pinned = crate::session::projects::unpopulated_projects(
-            &populated_labels,
-            &self.registered_projects,
-        )
-        .into_iter()
-        .map(|project| Group::new(&project.label, &project.label));
+        let seeded: Vec<&Instance> = live
+            .iter()
+            .copied()
+            .filter(|i| i.group_path != crate::session::SCRATCH_GROUP_PATH)
+            .collect();
+        // Pinned registered projects with no live session render as empty headers, placed
+        // among the others by the shared repository order.
+        let mut headers: Vec<(Option<usize>, Group)> = Vec::new();
+        for inst in &seeded {
+            let label = split_project_view_path(&inst.group_path).0;
+            if !headers.iter().any(|(_, group)| group.path == label) {
+                headers.push((rank(inst.repo_path()), Group::new(label, label)));
+            }
+        }
+        let unpopulated = if needs_you_only {
+            Vec::new()
+        } else {
+            crate::session::projects::unpopulated_projects(
+                &populated_labels,
+                &self.registered_projects,
+            )
+        };
+        for project in unpopulated {
+            headers.push((
+                rank(&project.path),
+                Group::new(&project.label, &project.label),
+            ));
+        }
+        headers.sort_by_key(|(rank, _)| (rank.is_some(), *rank));
+        let mut headers: Vec<Group> = headers.into_iter().map(|(_, group)| group).collect();
+        // Under Custom, nested Groups follow the Group order, as under Groups.
+        if self.sort_order == SortOrder::Custom {
+            let mut nested: Vec<(usize, String)> = Vec::new();
+            for inst in &seeded {
+                let (label, Some(group)) = split_project_view_path(&inst.group_path) else {
+                    continue;
+                };
+                let Some(at) = headers.iter().position(|h| h.path == label) else {
+                    continue;
+                };
+                let mut path = String::new();
+                for part in group.split('/') {
+                    if !path.is_empty() {
+                        path.push('/');
+                    }
+                    path.push_str(part);
+                    if !nested.iter().any(|(a, p)| *a == at && *p == path) {
+                        nested.push((at, path.clone()));
+                    }
+                }
+            }
+            let order = self.merged_group_order();
+            nested
+                .sort_by(|(a, x), (b, y)| a.cmp(b).then_with(|| compare_group_paths(&order, x, y)));
+            let nested: Vec<Group> = nested
+                .into_iter()
+                .map(|(at, path)| {
+                    let name = path.rsplit('/').next().unwrap_or(&path);
+                    Group::new(name, &format!("{}/{path}", headers[at].path))
+                })
+                .collect();
+            headers.extend(nested);
+        }
+        let mut tree =
+            GroupTree::new_with_group_paths(seeded.iter().map(|i| i.group_path.as_str()), &headers);
         let scratch = populated_labels
             .contains(crate::session::SCRATCH_GROUP_PATH)
             .then(|| {
@@ -327,13 +592,50 @@ impl HomeView {
                     crate::session::SCRATCH_GROUP_PATH,
                 )
             });
-        tree.append_groups(pinned.chain(scratch));
-        for (path, _) in self.project_group_collapsed.iter().filter(|(_, &c)| c) {
+        tree.append_groups(scratch);
+        for (path, _) in self
+            .project_group_collapsed
+            .iter()
+            .filter(|(p, &c)| c && !repeats_its_repository(p))
+        {
             tree.set_collapsed(path, true);
         }
-        // Seeded before hiding, so a header whose sessions are all hidden keeps its place.
+        // Seeded and ranked before filtering, so a header keeps its place while its sessions
+        // are hidden.
+        let ranked = needs_you_only.then(|| self.shown_in_groups(grouped.clone(), hide_stopped));
+        let listed_paths = needs_you_only.then(|| {
+            grouped.retain(|inst| self.listed_by_needs_you(inst));
+            let mut paths = HashSet::new();
+            for inst in grouped
+                .iter()
+                .filter(|i| !i.is_archived() && !i.is_trashed())
+            {
+                let path = inst.group_path.as_str();
+                paths.extend(
+                    path.match_indices('/')
+                        .map(|(at, _)| path[..at].to_string()),
+                );
+                paths.insert(path.to_string());
+            }
+            paths
+        });
         let grouped = self.shown_in_groups(grouped, hide_stopped);
-        let mut items = flatten_tree(&tree, &grouped, self.sort_order);
+        let mut items = hide_repeated_repository_headers(flatten_tree(
+            &tree,
+            &grouped,
+            ranked.as_deref().unwrap_or(&grouped),
+            self.sort_order,
+        ));
+        ungrouped_rows_first(&mut items, |id| {
+            self.get_instance(id)
+                .is_some_and(|inst| !inst.scratch && inst.group_path == project_group_key(inst))
+        });
+        if let Some(paths) = listed_paths {
+            items.retain(|item| match item {
+                Item::Group { path, .. } => paths.contains(path),
+                Item::Session { .. } | Item::Suggested { .. } => true,
+            });
+        }
         self.append_suggested(&mut items);
         append_archived_section_by_project(
             &mut items,
@@ -343,5 +645,31 @@ impl HomeView {
         );
         append_trash_section(&mut items, &grouped, self.trashed_section_collapsed);
         items
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compare_group_paths;
+    use std::cmp::Ordering::{Greater, Less};
+
+    #[test]
+    fn group_paths_follow_the_order_then_names_with_parents_first() {
+        let order: Vec<String> = ["b", "a", "b/y", "b/x"].map(String::from).into();
+        for (a, b, expected) in [
+            ("b", "a", Less),
+            ("a", "b/x", Greater),
+            ("b", "b/y", Less),
+            ("b/y", "b/x", Less),
+            ("b/x", "b/Z", Less),
+            ("c", "a", Greater),
+            ("D", "c", Greater),
+            ("c/x", "d", Less),
+            // Unlisted names tie-break as the web's `groupPathComparator` does.
+            ("1", "_misc", Less),
+            ("Work", "work", Less),
+        ] {
+            assert_eq!(compare_group_paths(&order, a, b), expected, "{a} vs {b}");
+        }
     }
 }

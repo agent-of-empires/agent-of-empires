@@ -158,7 +158,7 @@ impl LiveFreshProposal {
                 && self.owner.owns_record(&record)
                 && record.source_profile.as_deref() == Some(self.attempt.profile.as_str())
                 && crate::process::process_birth_identity(self.owner.pid)?
-                    .map(|birth| birth.fingerprint())
+                    .map(|birth| crate::process::process_birth_fingerprint(&birth))
                     == self.owner.birth_fingerprint,
             EstablishmentRefusal::Superseded
         );
@@ -3526,7 +3526,7 @@ pub(super) mod tests {
                 assert_eq!(supervisor.running_lease(&id), Some(lease.clone()));
                 let birth = crate::process::process_birth_identity(owner.pid).unwrap()
                     .expect("the actual original is live");
-                assert_eq!(Some(birth.fingerprint()), owner.birth_fingerprint);
+                assert_eq!(Some(crate::process::process_birth_fingerprint(&birth)), owner.birth_fingerprint);
                 tokio::time::sleep_until(deadline + Duration::from_millis(10)).await;
                 assert!(tokio::time::Instant::now() > deadline);
                 release.send(()).unwrap();
@@ -3536,7 +3536,7 @@ pub(super) mod tests {
                     }
                 }).await.expect("actual deadline failure retains its original installation");
                 assert_eq!(supervisor.running_lease(&id), Some(lease.clone()));
-                assert_eq!(crate::process::process_birth_identity(owner.pid).unwrap().unwrap().fingerprint(), birth.fingerprint());
+                assert_eq!(crate::process::process_birth_fingerprint(&crate::process::process_birth_identity(owner.pid).unwrap().unwrap()), crate::process::process_birth_fingerprint(&birth));
                 let record = worker_registry::load_strict(&id).unwrap().unwrap();
                 assert!(owner.owns_record(&record));
                 if mode != "resume" {
@@ -3606,7 +3606,7 @@ pub(super) mod tests {
                 tokio::time::timeout(Duration::from_secs(10), supervisor.wait_until_ready(&id)).await.unwrap().unwrap();
                 assert_eq!(supervisor.running_lease(&id), Some(lease.clone()));
                 assert_eq!(original.connected_runner(), Some(owner));
-                assert_eq!(crate::process::process_birth_identity(owner.pid).unwrap().unwrap().fingerprint(), birth.fingerprint());
+                assert_eq!(crate::process::process_birth_fingerprint(&crate::process::process_birth_identity(owner.pid).unwrap().unwrap()), crate::process::process_birth_fingerprint(&birth));
                 assert!(owner.owns_record(&worker_registry::load_strict(&id).unwrap().unwrap()));
                 let flush = supervisor.sink.clone();
                 tokio::task::spawn_blocking(move || flush.flush()).await.unwrap();
@@ -3940,10 +3940,11 @@ pub(super) mod tests {
                             original_record.stored_acp_session_id
                         );
                         assert_eq!(
-                            crate::process::process_birth_identity(identity.pid)
-                                .unwrap()
-                                .unwrap()
-                                .fingerprint(),
+                            crate::process::process_birth_fingerprint(
+                                &crate::process::process_birth_identity(identity.pid)
+                                    .unwrap()
+                                    .unwrap(),
+                            ),
                             identity.birth_fingerprint.unwrap(),
                         );
                         std::fs::remove_file(stop_path).unwrap();
@@ -7106,7 +7107,10 @@ time.sleep(60)
                 let birth = crate::process::process_birth_identity(identity.pid)
                     .unwrap()
                     .expect("original runner is alive before cancellation");
-                assert_eq!(Some(birth.fingerprint()), identity.birth_fingerprint);
+                assert_eq!(
+                    Some(crate::process::process_birth_fingerprint(&birth)),
+                    identity.birth_fingerprint
+                );
                 let original_scope = record.scope.clone();
                 assert_eq!(original_scope, worker_registry::ScopeOwnership::Unscoped);
                 let control = Arc::new(ObservedProcessControl::default());
@@ -7435,7 +7439,7 @@ time.sleep(60)
                 let birth = crate::process::process_birth_identity(identity.pid)
                     .unwrap()
                     .expect("original runner is alive");
-                assert_eq!(Some(birth.fingerprint()), identity.birth_fingerprint);
+                assert_eq!(Some(crate::process::process_birth_fingerprint(&birth)), identity.birth_fingerprint);
                 let runner = crate::process::CapturedProcess::capture(identity.pid, &birth)
                     .unwrap()
                     .expect("capture exact original runner");
@@ -7516,7 +7520,7 @@ time.sleep(60)
                 let prior = store.has_in_flight_turn(&id).expect("durable original ownership");
                 let identity = original.actual().connected_runner().expect("actual original runner");
                 let birth = crate::process::process_birth_identity(identity.pid).unwrap().expect("owned runner is alive");
-                assert_eq!(Some(birth.fingerprint()), identity.birth_fingerprint);
+                assert_eq!(Some(crate::process::process_birth_fingerprint(&birth)), identity.birth_fingerprint);
                 let (gate, release, entered) = scope.gate();
                 let mut attached = scope.adopt_with(original, true, || async {
                 let supervisor = Arc::new(
@@ -7568,7 +7572,7 @@ time.sleep(60)
                 assert!(identity.owns_record(&registry_after));
                 assert_eq!(registry_after.scope, registry_before.scope);
                 assert_eq!(registry_after.stored_acp_session_id, registry_before.stored_acp_session_id);
-                assert_eq!(crate::process::process_birth_identity(identity.pid).unwrap().unwrap().fingerprint(), birth.fingerprint());
+                assert_eq!(crate::process::process_birth_fingerprint(&crate::process::process_birth_identity(identity.pid).unwrap().unwrap()), crate::process::process_birth_fingerprint(&birth));
                 assert_eq!(store.has_in_flight_turn(&id).expect("ownership after failed observer"), prior);
                 assert!(!store.replay_from(&id, 0).unwrap().iter().any(|stored| matches!(stored.event.as_ref(), Event::Stopped { .. } | Event::SessionContextReset { .. })));
                 }).await;

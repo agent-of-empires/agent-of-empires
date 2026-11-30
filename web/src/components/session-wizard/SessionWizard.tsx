@@ -111,6 +111,8 @@ export interface WizardPrefill {
     title: string;
     url: string;
     kindLabel?: string;
+    /** Untrusted provider text; sent as `issue_text` only when the Issue text toggle is on. */
+    text?: string;
     /** The Start that just failed, so the dialog says why. */
     failure?: { reason: string; hint?: string };
   };
@@ -127,6 +129,7 @@ function initialWizardData(prefill: WizardPrefill | undefined, nameOnly: boolean
     // A name-only wizard's path is derived server-side, so it is never seeded.
     path: !nameOnly && lastProject.startsWith("/") ? lastProject : "",
     tool: loadLastUsedTool(),
+    baseTool: loadLastUsedTool(),
     customInstruction: safeGetItem(LAST_USED_INSTRUCTION_KEY) ?? "",
   };
   if (!prefill) return base;
@@ -135,6 +138,9 @@ function initialWizardData(prefill: WizardPrefill | undefined, nameOnly: boolean
     // A prefill without a path (group-only) keeps the remembered project; a tab-only one opens the picker.
     path: prefill.scratch ? "" : prefill.path || (prefill.initialTab ? "" : base.path),
     tool: prefill.tool || base.tool,
+    baseTool: prefill.tool || base.tool,
+    // A prefilled agent is a choice for this session; the project's own must not replace it.
+    toolDirty: !!prefill.tool,
     yoloMode: prefill.yoloMode ?? false,
     sandboxEnabled: prefill.sandboxEnabled ?? false,
     profile: prefill.profile || "",
@@ -249,10 +255,14 @@ export interface WizardRestore {
   /** The create's last progress snapshot, for a failed hook's output tail. */
   progress?: CreateProgress | null;
   suggestion?: WizardPrefill["suggestion"];
+  /** The source text the Issue text switch offers; the reopened wizard has no prefill to read it from. */
+  issueText?: string;
 }
 
 interface Props {
   onClose: () => void;
+  /** The element focused before the wizard opened, when something above a lazy boundary captured it. */
+  opener?: HTMLElement | null;
   /** Opens a Settings tab in the app; the wizard closes first. */
   onOpenSettingsTab: (tab: string) => void;
   onCreated: (session?: SessionResponse) => void;
@@ -299,6 +309,7 @@ function SourceStrip({ source }: { source: NonNullable<WizardPrefill["source"]> 
 
 export function SessionWizard({
   onClose,
+  opener,
   onOpenSettingsTab,
   onCreated,
   onCreatedInBackground,
@@ -312,8 +323,10 @@ export function SessionWizard({
 }: Props) {
   // The form is seeded once, so a later prefill (a slow Start with changes) must not swap its provenance.
   const [prefill] = useState(openedWith);
+  const issueText = prefill?.source?.text ?? restore?.issueText;
   const [state, dispatch] = useReducer(reducer, {
     data: restore?.data ?? initialWizardData(prefill, nameOnly),
+    servedProfile: servedProfile ?? "",
     isSubmitting: false,
     error: null,
     failure: restore?.failure ?? null,
@@ -341,7 +354,7 @@ export function SessionWizard({
   const viewGroupRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
-  useFocusTrap(() => panelRef.current, { restoreFocus: true });
+  useFocusTrap(() => panelRef.current, { restoreFocus: true, opener });
   // A fine pointer's fields focus themselves; a coarse one starts on Close, which opens no keyboard.
   useEffect(() => {
     if (!hasFinePointer() && !panelRef.current?.contains(document.activeElement)) closeRef.current?.focus();
@@ -488,7 +501,9 @@ export function SessionWizard({
           const stored = storedToolRef.current;
           storedToolRef.current = null;
           const resetTool =
-            stored && dataRef.current.tool === stored && !list.some((a) => a.name === stored) ? "claude" : undefined;
+            stored && dataRef.current.tool === stored && !list.some((a) => a.name === stored)
+              ? (list[0]?.name ?? "claude")
+              : undefined;
           return dispatch({
             type: "SET_AGENTS",
             agents: list,
@@ -550,7 +565,11 @@ export function SessionWizard({
               return;
             }
             const overrides = overridesForPath(projects, initialPath);
-            if (overrides?.worktree_enabled !== undefined || overrides?.sandbox_enabled !== undefined) {
+            if (
+              overrides?.worktree_enabled !== undefined ||
+              overrides?.sandbox_enabled !== undefined ||
+              overrides?.default_tool !== undefined
+            ) {
               dispatch({ type: "SEED_PROJECT_OVERRIDES", overrides, path: initialPath });
             }
             knownResolutionRef.current = normalizeProjectPathKey(initialPath);
@@ -823,6 +842,7 @@ export function SessionWizard({
             failure,
             progress: lastProgressRef.current,
             suggestion: body.suggestion,
+            issueText,
           };
           const { title } = failureView(failure, { sandboxEnabled: restored.data.sandboxEnabled, runtimeDown: false });
           const reference = failure.reference ? ` Reference ${failure.reference.slice(0, 8)}… · in debug.log` : "";
@@ -886,7 +906,11 @@ export function SessionWizard({
           agents.find((a) => a.name === d.tool),
           d,
         ),
-        { skipOnCreate, pullLatest: pullLatestChecked(pullOfferRef.current, d.pullLatestImage) },
+        {
+          skipOnCreate,
+          pullLatest: pullLatestChecked(pullOfferRef.current, d.pullLatestImage),
+          issueText,
+        },
       ),
       suggestion: prefill?.suggestion ?? restore?.suggestion,
       idempotency_key: newIdempotencyKey(),
@@ -1091,6 +1115,7 @@ export function SessionWizard({
         return (
           <ProjectStep
             data={d}
+            wizardOpener={opener}
             profile={effectiveProfile}
             onChange={handleChange}
             initialTab={prefill?.initialTab}
@@ -1325,6 +1350,19 @@ export function SessionWizard({
             </p>
           )}
         </FieldRow>
+        {issueText && (
+          <div data-testid="wizard-issue-text-row" className="[&>div]:border-b-0">
+            <SwitchRow
+              label="Issue text"
+              switchLabel="Add the issue text to the prompt"
+              checked={d.includeIssueText}
+              onChange={(v) => handleChange("includeIssueText", v)}
+            />
+            <p className="px-4 pb-2 md:px-3 text-[13px] md:text-xs text-text-dim">
+              Add the GitHub issue to the prompt. Not checked by AoE.
+            </p>
+          </div>
+        )}
       </RowGroup>
       {pullOffer && (
         <div ref={pullLatestRef} className="mt-3 flex flex-col gap-1" data-testid="wizard-pull-latest">

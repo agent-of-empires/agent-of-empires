@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { AgentInfo, ImportableSession, ProjectOverrides } from "../../../lib/types";
 import { DirectoryBrowser } from "../../DirectoryBrowser";
 import { hasFinePointer } from "../../../lib/platform";
+import { useLatestRef } from "../../../hooks/useLatestRef";
 import { ImportSessionPicker } from "./ImportSessionPicker";
 import { CloneRepoForm } from "./CloneRepoForm";
 import { ProjectSearchList } from "./ProjectSearchList";
@@ -23,6 +24,8 @@ interface Props {
   onSelectSavedProject?: (overrides: ProjectOverrides | undefined | null, path: string) => void;
   /** Called after any pick, so the wizard can return to its form. */
   onPicked?: () => void;
+  /** Where the wizard hands focus back to on close; restoring it after a lazy load is not the user moving focus. */
+  wizardOpener?: HTMLElement | null;
 }
 
 /** The wizard's project panel: recent and saved projects, browse, clone, import, or scratch. */
@@ -34,6 +37,7 @@ export function ProjectStep({
   agents = [],
   onSelectSavedProject,
   onPicked,
+  wizardOpener,
 }: Props) {
   // Until a tab is picked, show Recent while loading or when there are picks, else Browse.
   const [manualTab, setManualTab] = useState<Tab | null>(initialTab ?? (data.scratch ? "scratch" : null));
@@ -46,6 +50,7 @@ export function ProjectStep({
   const cloneRef = useRef<HTMLInputElement>(null);
   const importRef = useRef<HTMLSelectElement>(null);
   const opener = useRef(document.activeElement);
+  const wizardOpenerRef = useLatestRef(wizardOpener);
   const tabFocusRequested = useRef(false);
   // The fields mount only once projects load: focus them then, unless the user moved focus since the panel opened.
   // A tab click is explicit intent, so it focuses once regardless.
@@ -54,9 +59,16 @@ export function ProjectStep({
     tabFocusRequested.current = false;
     if (loading || !hasFinePointer()) return;
     const active = document.activeElement;
-    if (!requested && active && active !== document.body && active !== opener.current) return;
+    if (
+      !requested &&
+      active &&
+      active !== document.body &&
+      active !== opener.current &&
+      active !== wizardOpenerRef.current
+    )
+      return;
     (searchRef.current ?? filterRef.current ?? cloneRef.current ?? importRef.current)?.focus();
-  }, [loading, activeTab]);
+  }, [loading, activeTab, wizardOpenerRef]);
 
   const normalizePath = (p: string) => p.replace(/\/+$/, "") || "/";
 

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { getSessionDiffFiles, reportTelemetrySeen } from "../lib/api";
 import type { DiffScope } from "../lib/diffScope";
 import type { RepoBase, RichDiffFile } from "../lib/types";
+import { useLatestRef } from "./useLatestRef";
 
 const POLL_INTERVAL = 10_000;
 const DEFAULT_BASES: RepoBase[] = [{ base_branch: "main", repo_path: "" }];
@@ -30,8 +31,10 @@ export function useDiffFiles(
   const [revision, setRevision] = useState(0);
   const lastFingerprintRef = useRef("");
   const requestIdRef = useRef(0);
+  const pendingRef = useRef(0);
   const currentSessionIdRef = useRef(sessionId);
   const diffPanelSeenForRef = useRef<string | null>(null);
+  const enabledRef = useLatestRef(enabled);
 
   const fetchFiles = useCallback(async () => {
     if (!sessionId) return;
@@ -39,7 +42,13 @@ export function useDiffFiles(
     if (capturedSessionId !== currentSessionIdRef.current) return;
     const reqId = ++requestIdRef.current;
     const shown = requestedScope;
-    const resp = await getSessionDiffFiles(capturedSessionId, shown);
+    pendingRef.current += 1;
+    let resp: Awaited<ReturnType<typeof getSessionDiffFiles>>;
+    try {
+      resp = await getSessionDiffFiles(capturedSessionId, shown);
+    } finally {
+      pendingRef.current -= 1;
+    }
     if (reqId !== requestIdRef.current || capturedSessionId !== currentSessionIdRef.current) return;
     if (resp) {
       // Include bases and warning: a base change can leave the file list identical (#3329).
@@ -57,9 +66,13 @@ export function useDiffFiles(
         setWarning(resp.warning ?? null);
         setRevision((r) => r + 1);
       }
+      if (enabledRef.current && diffPanelSeenForRef.current !== capturedSessionId) {
+        diffPanelSeenForRef.current = capturedSessionId;
+        reportTelemetrySeen("diff_panel");
+      }
     }
     setLoading(false);
-  }, [sessionId, requestedScope]);
+  }, [sessionId, enabledRef, requestedScope]);
 
   const [trackedSessionId, setTrackedSessionId] = useState(sessionId);
   if (sessionId !== trackedSessionId) {
@@ -90,12 +103,16 @@ export function useDiffFiles(
     return () => clearTimeout(timer);
   }, [sessionId, fetchFiles]);
 
+  // Opening the panel fetches at once, so diff_panel reports now rather than on the next poll tick.
+  // A request already in flight reads `enabled` when it lands, so a second one would only supersede it.
+  const wasEnabledRef = useRef(enabled);
   useEffect(() => {
-    // The badge may have loaded the diff before the panel opened. Don't wait for another poll.
-    if (!enabled || !sessionId || lastFingerprintRef.current === "" || diffPanelSeenForRef.current === sessionId) return;
-    diffPanelSeenForRef.current = sessionId;
-    reportTelemetrySeen("diff_panel");
-  }, [enabled, sessionId, revision]);
+    const opened = enabled && !wasEnabledRef.current;
+    wasEnabledRef.current = enabled;
+    // Reacts to the panel opening, which no handler in this hook observes.
+    // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
+    if (opened && sessionId && pendingRef.current === 0) void fetchFiles();
+  }, [enabled, sessionId, fetchFiles]);
 
   useEffect(() => {
     if (!enabled || !sessionId) return;

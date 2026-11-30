@@ -2,6 +2,7 @@
 
 use super::*;
 
+use crate::daemon::NativePreparationIdentityExt as _;
 use crate::server::session_service::SessionService;
 use crate::session::SessionStore;
 
@@ -386,7 +387,7 @@ async fn send_terminal_message_inner(
                 && expected.matches_source(native.storage()),
             crate::session::LifecycleReservationError::Superseded
         );
-        let _ownership = instance.acquire_auxiliary_locks_in(&native)?;
+        let ownership = instance.acquire_auxiliary_locks_in(&native)?;
         anyhow::ensure!(
             expected.matches(&instance),
             crate::session::LifecycleReservationError::Superseded
@@ -397,12 +398,11 @@ async fn send_terminal_message_inner(
             !instance.is_structured(),
             "Session no longer has a terminal agent"
         );
-        let name = target.tmux_session;
-        let has_selected = selected.is_some();
+        let require_first = selected.is_none();
         let physical = selected
             .or(target.physical)
             .ok_or(crate::session::NativeInputError::Ownership)?;
-        drop(_ownership);
+        drop(ownership);
         let fence = crate::session::NativeInputFence::capture(
             &expected.profile,
             &instance.id,
@@ -411,81 +411,81 @@ async fn send_terminal_message_inner(
             true,
             expected.profile_identity,
         )?;
-        let mut session = if has_selected {
-            crate::tmux::Session::from_observation(&name, physical).with_native_input_fence(fence)
-        } else {
-            instance.agent_input_session(&name, physical, true, Some(fence))?
-        };
-        // This session owns a physical pane; draft capture and both input effects use it.
-        let pane =
-            session.live_pane_target_with_deadline(&crate::tmux::TmuxCommandDeadline::new())?;
-        if has_selected {
-            session
-                .wait_until_ready_in(
-                    &pane,
-                    std::time::Duration::from_secs(5),
-                    crate::agents::ready_markers(&instance.tool),
-                )
-                .map_err(|error| {
-                    if error.is::<crate::session::NativeInputError>() {
-                        error
-                    } else {
-                        TerminalNotRunning.into()
-                    }
-                })?;
-            session.admit_checked_agent_input(instance.expects_shell())?;
-        }
+        let pane = physical.identity.pane_id.as_str();
+        let mut session =
+            crate::tmux::Session::from_observation(&target.tmux_session, Arc::clone(&physical))
+                .with_native_input_fence(fence);
+        session
+            .wait_until_ready_in(
+                pane,
+                std::time::Duration::from_secs(5),
+                &instance.ready_markers(),
+            )
+            .map_err(|error| {
+                if error.is::<crate::session::NativeInputError>() {
+                    error
+                } else {
+                    TerminalNotRunning.into()
+                }
+            })?;
+        session.admit_agent_input(instance.expects_shell(), require_first)?;
+        // Readiness, draft detection, text and Enter all address the captured pane.
         anyhow::ensure!(
-            instance.wait_for_input_line(&session, &pane, draft_wait),
+            instance.wait_for_input_line(&session, pane, draft_wait),
             InputLineBusy
         );
-        session.send_keys_with_ack(&message, instance.send_keys_enter_delay(), move |sent| {
-            let _custody = (namespace, submission, guard);
-            sent?;
-            let _lifecycle = native
-                .storage()
-                .acquire_instance_lifecycle_lock(&instance.id)?;
-            let recency = (&native as &dyn SessionStore).update(|rows, _| {
-                let row = rows
-                    .iter_mut()
-                    .find(|row| row.id == instance.id)
-                    .ok_or(crate::session::SessionGone)?;
-                anyhow::ensure!(
-                    row.created_at == instance.created_at
-                        && row.lifecycle_generation == instance.lifecycle_generation,
-                    crate::session::LifecycleReservationError::Superseded
-                );
-                if instance
-                    .pending_initial_turn
-                    .as_ref()
-                    .is_some_and(|pending| {
-                        row.pending_initial_turn
-                            .as_ref()
-                            .is_some_and(|current| current.key() == pending.key())
-                    })
-                {
-                    row.pending_initial_turn = None;
+        session.send_keys_with_ack(
+            pane,
+            &message,
+            instance.send_keys_enter_delay(),
+            move |sent| {
+                let _custody = (namespace, submission, guard);
+                sent?;
+                let _lifecycle = native
+                    .storage()
+                    .acquire_instance_lifecycle_lock(&instance.id)?;
+                let recency = (&native as &dyn SessionStore).update(|rows, _| {
+                    let row = rows
+                        .iter_mut()
+                        .find(|row| row.id == instance.id)
+                        .ok_or(crate::session::SessionGone)?;
+                    anyhow::ensure!(
+                        row.created_at == instance.created_at
+                            && row.lifecycle_generation == instance.lifecycle_generation,
+                        crate::session::LifecycleReservationError::Superseded
+                    );
+                    if instance
+                        .pending_initial_turn
+                        .as_ref()
+                        .is_some_and(|pending| {
+                            row.pending_initial_turn
+                                .as_ref()
+                                .is_some_and(|current| current.key() == pending.key())
+                        })
+                    {
+                        row.pending_initial_turn = None;
+                    }
+                    row.last_accessed_at = Some(crate::time::Timestamp::now());
+                    if !refuse_if_ignored
+                        && row.ignored_at == instance.ignored_at
+                        && row.ensure_startable().is_ok()
+                    {
+                        row.unignore();
+                    }
+                    Ok(())
+                });
+                if let Err(error) = recency {
+                    if error.is::<crate::session::SessionCommitApplied>()
+                        || !(error.is::<crate::session::SessionGone>()
+                            || error.downcast_ref::<crate::session::LifecycleReservationError>()
+                                == Some(&crate::session::LifecycleReservationError::Superseded))
+                    {
+                        return Err(error);
+                    }
                 }
-                row.last_accessed_at = Some(crate::time::Timestamp::now());
-                if !refuse_if_ignored
-                    && row.ignored_at == instance.ignored_at
-                    && row.ensure_startable().is_ok()
-                {
-                    row.unignore();
-                }
-                Ok(())
-            });
-            if let Err(error) = recency {
-                if error.is::<crate::session::SessionCommitApplied>()
-                    || !(error.is::<crate::session::SessionGone>()
-                        || error.downcast_ref::<crate::session::LifecycleReservationError>()
-                            == Some(&crate::session::LifecycleReservationError::Superseded))
-                {
-                    return Err(error);
-                }
-            }
-            Ok(revived)
-        })
+                Ok(revived)
+            },
+        )
     })
     .await
     .map_err(anyhow::Error::from)

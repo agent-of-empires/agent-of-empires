@@ -2794,6 +2794,10 @@ mod tests {
             self.inner.unresolved_background_task_ids(id)
         }
 
+        fn unresolved_workflow_run_ids(&self, id: &str) -> Vec<String> {
+            self.inner.unresolved_workflow_run_ids(id)
+        }
+
         fn unresolved_background_agent_ids(&self, id: &str) -> Vec<String> {
             self.inner.unresolved_background_agent_ids(id)
         }
@@ -2828,7 +2832,7 @@ mod tests {
                 Event::BackgroundTaskStarted {
                     task_id: "original-task".into(),
                     tool_call_id: None,
-                    description: "work".into(),
+                    description: Some("work".into()),
                     workflow: None,
                     started_at: None,
                 },
@@ -3003,7 +3007,7 @@ mod tests {
             crate::acp::event_sender::AcpEventData::from_history(Event::BackgroundTaskStarted {
                 task_id: "original-task".into(),
                 tool_call_id: None,
-                description: "work".into(),
+                description: Some("work".into()),
                 workflow: None,
                 started_at: None,
             });
@@ -3158,7 +3162,7 @@ mod tests {
                     Event::BackgroundTaskStarted {
                         task_id: "replacement-task".into(),
                         tool_call_id: None,
-                        description: "new work".into(),
+                        description: Some("new work".into()),
                         workflow: None,
                         started_at: None,
                     },
@@ -3229,7 +3233,7 @@ mod tests {
         let identity = RunnerIdentity {
             pid,
             generation: lease.epoch(),
-            birth_fingerprint: Some(birth.fingerprint()),
+            birth_fingerprint: Some(crate::process::process_birth_fingerprint(&birth)),
         };
         assert_eq!(
             lock_recover(&sup.lifecycle).install(&lease, Some(identity)),
@@ -3249,7 +3253,10 @@ mod tests {
             let attested = lease.spawned_runner() == Some(identity);
             let reaped = crate::process::process_birth_identity(pid)
                 .unwrap()
-                .is_none_or(|current| current.fingerprint() != birth.fingerprint());
+                .is_none_or(|current| {
+                    crate::process::process_birth_fingerprint(&current)
+                        != crate::process::process_birth_fingerprint(&birth)
+                });
             if attested && reaped {
                 break;
             }
@@ -3641,7 +3648,7 @@ mod tests {
                 &Event::BackgroundTaskStarted {
                     task_id: "task-1".into(),
                     tool_call_id: None,
-                    description: "sleep".into(),
+                    description: Some("sleep".into()),
                     workflow: None,
                     started_at: None,
                 },
@@ -3690,6 +3697,17 @@ mod tests {
                 &crate::acp::event_sender::EventMetadata::history(),
             )
             .unwrap();
+        store
+            .record(
+                session,
+                4,
+                &Event::WorkflowRunStarted {
+                    run_id: "run-1".into(),
+                    started_at: None,
+                },
+                &crate::acp::event_sender::EventMetadata::history(),
+            )
+            .unwrap();
         let (dead_pid, birth) = {
             let mut child = std::process::Command::new("/bin/sh")
                 .args(["-c", "exit 0"])
@@ -3717,6 +3735,7 @@ mod tests {
         sup.shutdown(session).await.expect("unowned shutdown");
 
         assert!(store.unresolved_background_task_ids(session).is_empty());
+        assert!(store.unresolved_workflow_run_ids(session).is_empty());
         assert!(store.unresolved_background_agent_ids(session).is_empty());
         assert!(store.open_subagents(session).is_empty());
         let mut state = crate::acp::state::AcpState::new(
@@ -4146,7 +4165,7 @@ mod tests {
                 &Event::BackgroundTaskStarted {
                     task_id: "task-1".into(),
                     tool_call_id: None,
-                    description: "sleep".into(),
+                    description: Some("sleep".into()),
                     workflow: None,
                     started_at: None,
                 },
@@ -4243,6 +4262,9 @@ mod tests {
         }
         fn unresolved_background_task_ids(&self, session_id: &str) -> Vec<String> {
             self.inner.unresolved_background_task_ids(session_id)
+        }
+        fn unresolved_workflow_run_ids(&self, session_id: &str) -> Vec<String> {
+            self.inner.unresolved_workflow_run_ids(session_id)
         }
         fn unresolved_background_agent_ids(&self, session_id: &str) -> Vec<String> {
             self.inner.unresolved_background_agent_ids(session_id)
@@ -4350,7 +4372,7 @@ mod tests {
                             Event::BackgroundTaskStarted {
                                 task_id: "actual-gated-activity".into(),
                                 tool_call_id: None,
-                                description: "activity".into(),
+                                description: Some("activity".into()),
                                 workflow: None,
                                 started_at: None,
                             },
@@ -4450,7 +4472,7 @@ mod tests {
                     Event::BackgroundTaskStarted {
                         task_id: "inflight".into(),
                         tool_call_id: None,
-                        description: "sleep".into(),
+                        description: Some("sleep".into()),
                         workflow: None,
                         started_at: None,
                     },
@@ -4560,7 +4582,7 @@ mod tests {
                 &Event::BackgroundTaskStarted {
                     task_id: "open".into(),
                     tool_call_id: None,
-                    description: "sleep".into(),
+                    description: Some("sleep".into()),
                     workflow: None,
                     started_at: None,
                 },
@@ -5059,7 +5081,7 @@ mod tests {
         assert_eq!(
             crate::process::process_birth_identity(old_pid)
                 .unwrap()
-                .map(|birth| birth.fingerprint()),
+                .map(|birth| crate::process::process_birth_fingerprint(&birth)),
             identity.birth_fingerprint,
             "the exact registered original is alive before Stop"
         );
@@ -5347,7 +5369,7 @@ mod tests {
         control.alive(4343);
         let gate = Gate::default();
         let birth = attested_test_birth(4343, 1);
-        let fingerprint = birth.fingerprint();
+        let fingerprint = crate::process::process_birth_fingerprint(&birth);
         let (launcher, deleted) =
             recording_gated_launcher(&gate, 4343, "s-wait", "native-keep-id", Some(birth));
         let sup = Arc::new(
@@ -6174,12 +6196,11 @@ mod tests {
             let owner = RunnerIdentity {
                 pid: i32::MAX as u32,
                 generation: 7,
-                birth_fingerprint: Some(
-                    crate::process::process_birth_identity(std::process::id())
+                birth_fingerprint: Some(crate::process::process_birth_fingerprint(
+                    &crate::process::process_birth_identity(std::process::id())
                         .unwrap()
-                        .expect("current test process has an attested birth")
-                        .fingerprint(),
-                ),
+                        .expect("current test process has an attested birth"),
+                )),
             };
             assert!(lease.record_runner(owner));
             lease.record_prime(PrimeOwnership::NotPrime);

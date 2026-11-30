@@ -21,9 +21,9 @@ use crate::tui::dialogs::{
     builtin_commands, CommandPaletteDialog, ConfirmDialog, ContextMenuAction, ContextMenuDialog,
     DeleteDialogConfig, DialogResult, GroupDeleteOptions, GroupDeleteOptionsDialog,
     HooksInstallDialog, InfoDialog, IntroOutcome, NewSessionData, NewSessionDialog, NoAgentsAction,
-    PaletteAction, PaletteCommand, PaletteGroup, ProfilePickerAction, ProjectsDialog, RenameDialog,
-    RenameMode, RepoTrustAction, RestartDialog, SendMessageDialog, TipsDialog, TipsOutcome,
-    UnifiedDeleteDialog, WorktreeNameDialog,
+    PaletteAction, PaletteCommand, PaletteGroup, Pick, ProfilePickerAction, ProjectsDialog,
+    RenameDialog, RenameMode, RepoTrustAction, RestartDialog, SendMessageDialog, TipsDialog,
+    TipsOutcome, UnifiedDeleteDialog, WorktreeNameDialog,
 };
 use crate::tui::dialogs::{DashboardLaunch, ServeAction, ServeView};
 use crate::tui::diff::{DiffAction, DiffView};
@@ -54,6 +54,27 @@ pub(super) fn web_plugin_disabled() -> bool {
     crate::plugin::registry()
         .get("aoe.web")
         .is_some_and(|p| !p.enabled)
+}
+
+/// Whether two list rows name the same session, group or Suggested row.
+fn same_row(a: &Item, b: &Item) -> bool {
+    match (a, b) {
+        (Item::Session { id: a, .. }, Item::Session { id: b, .. }) => a == b,
+        (
+            Item::Group {
+                path: a,
+                profile: a_profile,
+                ..
+            },
+            Item::Group {
+                path: b,
+                profile: b_profile,
+                ..
+            },
+        ) => a == b && a_profile == b_profile,
+        (Item::Suggested { .. }, Item::Suggested { .. }) => true,
+        _ => false,
+    }
 }
 
 /// Persist the first-run intro picks: theme name to `config.theme.name` and attach mode to
@@ -2018,6 +2039,11 @@ impl HomeView {
             self.press_dialog_key(key);
             return true;
         }
+        if let Some(dialog) = &mut self.new_group_dialog {
+            let key = dialog.handle_click(col, row);
+            self.press_dialog_key(key);
+            return true;
+        }
         if let Some(dialog) = &mut self.restart_dialog {
             let _ = dialog.handle_click(col, row);
             return true;
@@ -2040,10 +2066,11 @@ impl HomeView {
         if let Some(dialog) = &mut self.sort_picker_dialog {
             match dialog.handle_click(col, row) {
                 DialogResult::Continue => {}
-                DialogResult::Cancel => {
+                // The sort picker has no action entry.
+                DialogResult::Cancel | DialogResult::Submit(Pick::Action) => {
                     self.sort_picker_dialog = None;
                 }
-                DialogResult::Submit(order) => {
+                DialogResult::Submit(Pick::Option(order)) => {
                     self.sort_picker_dialog = None;
                     self.apply_sort_order(order);
                 }
@@ -2056,11 +2083,15 @@ impl HomeView {
                 DialogResult::Cancel => {
                     self.group_picker_dialog = None;
                 }
-                DialogResult::Submit(mode) => {
+                DialogResult::Submit(Pick::Option(mode)) => {
                     self.group_picker_dialog = None;
                     if mode != self.group_by {
                         self.apply_group_by(mode);
                     }
+                }
+                DialogResult::Submit(Pick::Action) => {
+                    self.group_picker_dialog = None;
+                    self.open_new_group_dialog();
                 }
             }
             return true;
@@ -2618,6 +2649,18 @@ impl HomeView {
             }
         }
 
+        if self.connections_view.is_some()
+            && key.code == KeyCode::Char('r')
+            && key.modifiers == KeyModifiers::NONE
+        {
+            if let Some(crate::tui::dialogs::DaemonAttention::VersionSkew(
+                crate::tui::dialogs::SkewRemedy::Restart(daemon),
+            )) = self.daemon_attention()
+            {
+                self.connections_view = None;
+                return Some(Action::RestartDaemon(daemon));
+            }
+        }
         if let Some(view) = &mut self.connections_view {
             match view.handle_key(key, self.strict_hotkeys, std::time::Instant::now()) {
                 DialogResult::Continue => {}
@@ -2910,6 +2953,21 @@ impl HomeView {
             return None;
         }
 
+        if let Some(dialog) = &mut self.new_group_dialog {
+            match dialog.handle_key(key) {
+                DialogResult::Continue => {}
+                DialogResult::Cancel => self.new_group_dialog = None,
+                DialogResult::Submit(data) => match self.create_group_with_sessions(data) {
+                    Ok(()) => self.new_group_dialog = None,
+                    Err(error) => {
+                        self.info_dialog =
+                            Some(InfoDialog::new("New Group Failed", &error.to_string()))
+                    }
+                },
+            }
+            return None;
+        }
+
         if let Some(dialog) = &mut self.restart_dialog {
             match dialog.handle_key(key) {
                 DialogResult::Continue => {}
@@ -2975,11 +3033,15 @@ impl HomeView {
                 DialogResult::Cancel => {
                     self.group_picker_dialog = None;
                 }
-                DialogResult::Submit(mode) => {
+                DialogResult::Submit(Pick::Option(mode)) => {
                     self.group_picker_dialog = None;
                     if mode != self.group_by {
                         self.apply_group_by(mode);
                     }
+                }
+                DialogResult::Submit(Pick::Action) => {
+                    self.group_picker_dialog = None;
+                    self.open_new_group_dialog();
                 }
             }
             return None;
@@ -3020,10 +3082,11 @@ impl HomeView {
         if let Some(dialog) = &mut self.sort_picker_dialog {
             match dialog.handle_key(key) {
                 DialogResult::Continue => {}
-                DialogResult::Cancel => {
+                // The sort picker has no action entry.
+                DialogResult::Cancel | DialogResult::Submit(Pick::Action) => {
                     self.sort_picker_dialog = None;
                 }
-                DialogResult::Submit(order) => {
+                DialogResult::Submit(Pick::Option(order)) => {
                     self.sort_picker_dialog = None;
                     self.apply_sort_order(order);
                 }
@@ -3519,6 +3582,7 @@ impl HomeView {
                     | ActionId::JumpNextFinished
                     | ActionId::TogglePreviewInfo
                     | ActionId::ToggleHideStopped
+                    | ActionId::ToggleNeedsYou
                     | ActionId::ToggleDiagnostics
                     | ActionId::OpenSystemHealth
                     | ActionId::SortPicker
@@ -3686,10 +3750,9 @@ impl HomeView {
                     self.info_dialog = Some(InfoDialog::new("Order not changed", &e.to_string()));
                 }
             }
-            ActionId::ToggleFavorite => {
-                if let Err(e) = self.toggle_favorite_at_cursor() {
-                    self.info_dialog =
-                        Some(InfoDialog::new("Favorite not changed", &e.to_string()));
+            ActionId::TogglePin => {
+                if let Err(e) = self.toggle_pin_at_cursor() {
+                    self.info_dialog = Some(InfoDialog::new("Pin not changed", &e.to_string()));
                 }
             }
             // Snooze shares non-strict `h` with the vim-style collapse, which a header keeps.
@@ -3712,6 +3775,7 @@ impl HomeView {
             ActionId::TogglePreviewInfo => self.toggle_preview_info(),
             ActionId::ToggleSplitTerminal => self.toggle_split_terminal(),
             ActionId::ToggleHideStopped => self.toggle_hide_stopped_in_groups(),
+            ActionId::ToggleNeedsYou => self.toggle_needs_you_only(),
             ActionId::ToggleDiagnostics => self.toggle_diagnostics(),
             ActionId::OpenSystemHealth => self.open_system_health(),
             ActionId::SortPicker => self.show_sort_picker(),
@@ -3721,6 +3785,11 @@ impl HomeView {
             ActionId::Tips => self.open_tips_dialog(),
             ActionId::Fork => self.open_fork_from_selection(),
             ActionId::EmptyTrash => self.prompt_empty_trash(),
+            ActionId::UndoOrderChange => {
+                if let Err(e) = self.undo_order_change() {
+                    self.info_dialog = Some(InfoDialog::new("Order not restored", &e.to_string()));
+                }
+            }
             ActionId::RestoreTrash => self.restore_selected_from_trash(),
             ActionId::RetryTrash => self.retry_selected_trash(),
             ActionId::AutoName => return self.auto_name_selected(),
@@ -3924,21 +3993,18 @@ impl HomeView {
         let Some(to_structured) = self.session_switch_view_target(&id).map(|s| !s) else {
             return;
         };
-        // Claude keeps context on the way back to the terminal (the switch resumes
-        // `claude --resume`), so the warning must not threaten data loss for it. Mirrors
-        // the backend gate (agents::acp_transcript_cli_resumable), approximated here by
-        // agent_name or the tool. See #2252.
-        let keeps_context = self.get_instance(&id).is_some_and(|inst| {
-            let acp_agent = inst.agent_name.as_deref().unwrap_or(&inst.tool);
-            crate::agents::acp_transcript_cli_resumable(&inst.tool, acp_agent)
-        });
+        // Mirrors the backend gate (agents::acp_transcript_cli_resumable). See #2252.
+        let keeps_context = self
+            .get_instance(&id)
+            .is_some_and(|inst| inst.acp_transcript_cli_resumable(&inst.effective_acp_agent()));
         let (title, body) = if to_structured && keeps_context {
             (
                 "Switch to structured view",
                 "Switch this session to the structured view? The tmux pane and its \
                  scrollback are cleared, but the conversation continues in structured \
-                 view; the agent restarts under the aoe serve daemon (a local one is \
-                 started if none is running).",
+                 view when it has a saved transcript, otherwise it starts fresh; the \
+                 agent restarts under the aoe serve daemon (a local one is started if \
+                 none is running).",
             )
         } else if to_structured {
             (
@@ -3952,8 +4018,8 @@ impl HomeView {
             (
                 "Switch to terminal",
                 "Switch this session back to a tmux terminal? The conversation \
-                 continues in the terminal (the agent resumes it with \
-                 `--resume`); the structured view is closed.",
+                 continues in the terminal when it can be resumed with `--resume`, \
+                 otherwise the agent starts fresh; the structured view is closed.",
             )
         } else {
             (
@@ -4605,7 +4671,7 @@ impl HomeView {
         // Dynamic session/group entries, one per flat_items row, so the user can
         // fuzzy-search and jump to it. In-flight sessions are tagged in the title so it is
         // clear that Stop/Delete will be a no-op for them.
-        for (idx, item) in self.flat_items.iter().enumerate() {
+        for item in &self.flat_items {
             match item {
                 Item::Session { id, .. } => {
                     let Some(inst) = self.get_instance(id) else {
@@ -4635,10 +4701,15 @@ impl HomeView {
                         group: PaletteGroup::Sessions,
                         keywords: vec!["session", "jump", "select"],
                         hotkey: String::new(),
-                        payload: PaletteAction::JumpToCursor(idx),
+                        payload: PaletteAction::JumpToSession(id.clone()),
                     });
                 }
-                Item::Group { name, path, .. } => {
+                Item::Group {
+                    name,
+                    path,
+                    profile,
+                    ..
+                } => {
                     // The synthetic Archived header (and its Project-mode sub-folders)
                     // is not a real group, so skip it: the palette must not surface the
                     // sentinel path or offer Jump-to-group navigation the rest of the
@@ -4663,7 +4734,11 @@ impl HomeView {
                         group: PaletteGroup::Groups,
                         keywords: vec!["group", "jump"],
                         hotkey: String::new(),
-                        payload: PaletteAction::JumpToCursor(idx),
+                        payload: PaletteAction::JumpToGroup {
+                            path: path.clone(),
+                            profile: profile.clone(),
+                            group_by: self.group_by,
+                        },
                     });
                 }
                 Item::Suggested { .. } => {}
@@ -4700,7 +4775,7 @@ impl HomeView {
 
     /// Apply a palette pick: `Key` re-enters the action dispatch with the synthesized
     /// event (bypassing strict normalization, which the palette already accounts for),
-    /// `JumpToCursor` moves the selection.
+    /// `JumpToSession` and `JumpToGroup` move the selection.
     fn dispatch_palette_action(
         &mut self,
         action: PaletteAction,
@@ -4729,9 +4804,22 @@ impl HomeView {
             }
             PaletteAction::Activate => self.activate_selected_session(),
             PaletteAction::LiveSend => self.start_live_send(),
-            PaletteAction::JumpToCursor(idx) => {
-                if !self.flat_items.is_empty() {
-                    self.cursor = idx.min(self.flat_items.len() - 1);
+            PaletteAction::JumpToSession(id) => {
+                self.jump_to_session_id(&id);
+                None
+            }
+            PaletteAction::JumpToGroup {
+                path,
+                profile,
+                group_by,
+            } => {
+                if group_by != self.group_by {
+                    return None;
+                }
+                if let Some(idx) = self.flat_items.iter().position(|item| {
+                    matches!(item, Item::Group { path: p, profile: pr, .. } if *p == path && *pr == profile)
+                }) {
+                    self.cursor = idx;
                     self.update_selected();
                 }
                 None
@@ -4810,9 +4898,9 @@ impl HomeView {
             .collect();
         let current_session = self.selected_session.clone();
 
-        // Pass 1: forward-walk from cursor+1, wrapping, for the next Waiting session or a
-        // freshly-stopped Idle one (within `idle_decay_window`). Both need attention, so
-        // they cycle together and repeated `w` taps walk the actionable backlog.
+        // Pass 1: forward-walk from cursor+1, wrapping, for the next session that needs you
+        // or a freshly-stopped Idle one (within `idle_decay_window`), so repeated `w` taps
+        // walk the actionable backlog.
         let window = self.idle_decay_window;
         let start = (self.cursor + 1) % len;
         for i in 0..len - 1 {
@@ -4822,14 +4910,9 @@ impl HomeView {
                 _ => continue,
             };
             if let Some(inst) = self.get_instance(&id) {
-                // Trashed rows are stopped and only surface under the collapsed Trash
-                // section, so they never need attention even if a stale unread flag
-                // survived (#2489). Snoozed and archived rows are the same explicit
-                // "don't bother me" sink states.
+                // Dismissed rows never need attention, even with a stale unread flag (#2489).
                 let is_actionable = !inst.is_dismissed()
-                    && (inst.status == Status::Waiting
-                        || matches!(inst.idle_age(), Some(age) if age < window)
-                        || (crate::session::unread_enabled() && inst.is_unread()));
+                    && (inst.needs_you() || matches!(inst.idle_age(), Some(age) if age < window));
                 if is_actionable {
                     self.jump_to_session_id(&id);
                     return;
@@ -4848,9 +4931,7 @@ impl HomeView {
                 {
                     return false;
                 }
-                inst.status == Status::Waiting
-                    || matches!(inst.idle_age(), Some(age) if age < window)
-                    || (crate::session::unread_enabled() && inst.is_unread())
+                inst.needs_you() || matches!(inst.idle_age(), Some(age) if age < window)
             })
             .map(|inst| inst.id.clone());
         if let Some(id) = hidden_actionable {
@@ -4884,6 +4965,7 @@ impl HomeView {
                 || current_session.as_deref() == Some(inst.id.as_str())
                 || inst.is_dismissed()
                 || inst.status != Status::Idle
+                || self.hidden_by_filter(inst)
             {
                 continue;
             }
@@ -5103,6 +5185,7 @@ impl HomeView {
                 self.unread_dwell = None;
             }
         }
+        self.sync_needs_you_kept();
         if self.selected_is_trashed() {
             self.exit_live_send_if_active();
         }
@@ -5144,34 +5227,144 @@ impl HomeView {
     pub(super) fn apply_sort_order(&mut self, new_order: SortOrder) {
         if new_order != self.sort_order {
             crate::tui::telemetry::report_feature_use(new_order.into());
-        }
-        self.sort_order = new_order;
-        if self.search_active && !self.search_query.value().is_empty() {
-            self.refresh_flat_items();
-            self.update_search();
         } else {
-            self.rebuild_flat_items();
-            self.reseat_cursor_after_rebuild();
+            self.sort_changes += 1;
         }
-        let sort_order = self.sort_order;
-        if let Err(e) = update_app_state(|state| {
-            state.sort_order = Some(sort_order);
-        }) {
-            tracing::warn!(target: "tui.input", "Failed to save sort order: {}", e);
-        }
+        self.show_sidebar_view(self.group_by, new_order);
+        let _ = self.save_sidebar_view(crate::daemon::SidebarViewPatch {
+            sort: Some(new_order),
+            ..Default::default()
+        });
     }
 
     pub(super) fn apply_group_by(&mut self, new_mode: GroupByMode) {
         crate::tui::telemetry::report_feature_use(new_mode.into());
-        self.group_by = new_mode;
-        self.rebuild_flat_items();
-        self.reseat_cursor_after_rebuild();
-        let group_by = self.group_by;
-        if let Err(e) = update_app_state(|state| {
-            state.group_by = Some(group_by);
-        }) {
-            tracing::warn!(target: "tui.input", "Failed to save group_by mode: {}", e);
+        self.show_sidebar_view(new_mode, self.sort_order);
+        let _ = self.save_sidebar_view(crate::daemon::SidebarViewPatch {
+            group_by: Some(new_mode),
+            ..Default::default()
+        });
+    }
+
+    pub(super) fn show_sidebar_view(&mut self, group_by: GroupByMode, sort_order: SortOrder) {
+        if sort_order != self.sort_order {
+            self.sort_changes += 1;
         }
+        self.group_by = group_by;
+        self.sort_order = sort_order;
+        if self.search_active && !self.search_query.value().is_empty() {
+            self.refresh_flat_items();
+            self.update_search();
+            if self.search_matches.is_empty() {
+                self.reseat_cursor_after_rebuild();
+            }
+        } else {
+            self.rebuild_flat_items();
+            self.reseat_cursor_after_rebuild();
+        }
+    }
+
+    /// The Daemon owns the choice: a connected one that refuses the write at once keeps its
+    /// value, while an offline view keeps the pick.
+    pub(super) fn save_sidebar_view(
+        &mut self,
+        patch: crate::daemon::SidebarViewPatch,
+    ) -> anyhow::Result<()> {
+        let result = self.session_feed.submit_sidebar_view(patch);
+        if let Err(error) = &result {
+            self.flash_status(format!("Grouping and sort not saved: {error}"));
+            if !matches!(
+                self.session_feed.mutation_block(),
+                Some(crate::tui::session_feed::MutationBlock::Offline)
+            ) {
+                self.converge_sidebar_view();
+            }
+        }
+        result
+    }
+
+    /// Show the applied snapshot's grouping and sort once no pick is on its way. With no
+    /// snapshot, forget the baseline so the next one is adopted even when it repeats the value
+    /// seen before. Returns whether the rows changed.
+    pub(super) fn converge_sidebar_view(&mut self) -> bool {
+        if self.session_feed.sidebar_view_pending() {
+            return false;
+        }
+        let Some(view) = self
+            .session_feed
+            .applied_snapshot()
+            .map(|snapshot| snapshot.contents.sidebar_view.clone())
+        else {
+            self.observed_sidebar_view = None;
+            return false;
+        };
+        let seen = self.observed_sidebar_view.replace(view.clone());
+        self.follow_sidebar_view(&view, seen.as_ref())
+    }
+
+    /// Follow the Daemon's grouping and sort when a snapshot changes it, unless this view's
+    /// own change is still on its way there.
+    pub(super) fn adopt_sidebar_view(&mut self, view: crate::session::config::SidebarView) {
+        self.web_plugin_sort = view.web_plugin_sort.is_some();
+        // Pending first: a value seen while this view's write is in flight stays unrecorded,
+        // so the next snapshot still counts as a change.
+        if self.session_feed.sidebar_view_pending()
+            || self.observed_sidebar_view.as_ref() == Some(&view)
+        {
+            return;
+        }
+        let seen = self.observed_sidebar_view.replace(view.clone());
+        self.follow_sidebar_view(&view, seen.as_ref());
+    }
+
+    /// Show the Daemon's grouping and sort, saying which Client changed them when another
+    /// kind of Client did and the list on screen moved. Only a change from `seen`, the value
+    /// last observed, is named, so a refused local pick falling back is not blamed on a peer.
+    /// Returns whether anything changed.
+    pub(super) fn follow_sidebar_view(
+        &mut self,
+        view: &crate::session::config::SidebarView,
+        seen: Option<&crate::session::config::SidebarView>,
+    ) -> bool {
+        use crate::session::config::ClientKind;
+        if (view.group_by, view.sort) == (self.group_by, self.sort_order) {
+            return false;
+        }
+        let before = self.visible_list();
+        let shown = (self.group_by, self.sort_order);
+        self.show_sidebar_view(view.group_by, view.sort);
+        let place = match view.changed_by {
+            Some(ClientKind::Web) => "on the web",
+            Some(ClientKind::Tui) | None => return true,
+        };
+        let Some(seen) = seen else {
+            return true;
+        };
+        // Name only what moved on screen and since `seen`; a local pick already showing a value
+        // is not the peer's change.
+        let grouping = seen.group_by != view.group_by && shown.0 != view.group_by;
+        let sort = seen.sort != view.sort && shown.1 != view.sort;
+        if (grouping || sort) && self.visible_list() != before {
+            let what = match (grouping, sort) {
+                (true, true) => "Grouping and sort",
+                (true, false) => "Grouping",
+                _ => "Sort",
+            };
+            self.flash_status(format!("{what} changed {place}"));
+        }
+        true
+    }
+
+    /// The rows and headers on screen, in order.
+    fn visible_list(&self) -> Vec<(bool, Option<String>, String)> {
+        self.flat_items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Group { path, profile, .. } => Some((true, profile.clone(), path.clone())),
+                Item::Session { id, .. } => Some((false, None, id.clone())),
+                Item::Suggested { .. } => None,
+            })
+            .collect()
     }
 
     /// Info-dialog copy for a rename/delete attempted on a header under the Repository grouping.
@@ -5192,7 +5385,7 @@ impl HomeView {
             && super::rows::split_project_view_path(path).1.is_some();
         Some(if nested_group {
             (
-                "Manage Groups Under My Groups".to_string(),
+                "Switch to Groups to Manage".to_string(),
                 format!("This is one of your Groups. {}", how("rename or delete it")),
             )
         } else {
@@ -5672,11 +5865,23 @@ impl HomeView {
         // `resolve_row_to_index` already short-circuits while any non-live-send overlay is
         // open and inside the diff takeover, so no extra gating here.
         let anchor = (col.saturating_add(1), row.saturating_add(1));
-        if let Some(idx) = self.resolve_row_to_index(col, row) {
-            if self.cursor != idx {
-                self.cursor = idx;
+        if let Some(clicked) = self.resolve_row_to_index(col, row) {
+            if self.cursor != clicked {
+                let target = self.flat_items[clicked].clone();
+                self.cursor = clicked;
                 self.update_selected();
+                // Selecting can drop the row the cursor left and shift the clicked one, or
+                // drop the clicked header itself; then no menu opens.
+                match self
+                    .flat_items
+                    .iter()
+                    .position(|item| same_row(item, &target))
+                {
+                    Some(at) if at == self.cursor => {}
+                    _ => return true,
+                }
             }
+            let idx = self.cursor;
             // Every menu entry would be refused on the creating stub, so say why
             // instead of opening a menu that can only fail.
             if self.is_creating_stub_selected() {
@@ -6537,15 +6742,20 @@ impl HomeView {
         // A click in the list gives it the keys back from the suggestions pane.
         self.suggestions_focused = false;
 
-        let is_double_click = matches!(
-            self.last_click,
-            Some((prev_time, _, prev_row))
-                if prev_row == row
-                    && now.duration_since(prev_time) <= DOUBLE_CLICK_THRESHOLD
-        );
-        self.last_click = Some((now, col, row));
-
         let item = self.flat_items[abs_idx].clone();
+        let target = match &item {
+            Item::Session { id, .. } => Some(id.clone()),
+            Item::Group { .. } | Item::Suggested { .. } => None,
+        };
+        let is_double_click = matches!(
+            &self.last_click,
+            Some((prev_time, _, prev_row, prev_target))
+                if *prev_row == row
+                    && *prev_target == target
+                    && now.duration_since(*prev_time) <= DOUBLE_CLICK_THRESHOLD
+        );
+        self.last_click = Some((now, col, row, target));
+
         if is_double_click {
             // The first click already selected the row and toggled a group, so the second
             // only activates a session; re-toggling would undo the first and flicker.
@@ -6813,6 +7023,9 @@ impl HomeView {
         if let Some(dialog) = &mut self.sandbox_login_dialog {
             overlay_changed |= dialog.handle_hover(col, row);
         }
+        if let Some(dialog) = &mut self.new_group_dialog {
+            overlay_changed |= dialog.handle_hover(col, row);
+        }
         if let Some(dialog) = &mut self.send_message_dialog {
             overlay_changed |= dialog.handle_hover(col, row);
         }
@@ -7024,6 +7237,10 @@ impl HomeView {
             return;
         }
         if let Some(ref mut dialog) = self.sandbox_login_dialog {
+            dialog.handle_paste(text);
+            return;
+        }
+        if let Some(ref mut dialog) = self.new_group_dialog {
             dialog.handle_paste(text);
             return;
         }
@@ -7341,7 +7558,7 @@ impl HomeView {
         }
     }
 
-    /// End live-send when a rebuild has left its target hidden by the `y` filter, whatever
+    /// End live-send when a rebuild has left its target hidden by a filter, whatever
     /// changed (its status, the sort, the grouping, its group): a stopped session's terminal
     /// can outlive its agent, and keys must not reach a pane the list no longer shows. The
     /// selection is left for the caller's rebuild to settle.
@@ -7349,12 +7566,21 @@ impl HomeView {
         let Some(state) = self.live_send.clone() else {
             return;
         };
-        if !self
-            .get_instance(&state.session_id)
-            .is_some_and(|inst| self.hidden_by_filter(inst))
-        {
+        let Some(message) = self.get_instance(&state.session_id).and_then(|inst| {
+            if self.hidden_by_filter(inst) {
+                Some(if self.hidden_as_stopped(inst) {
+                    "Live mode ended: its session is hidden (y to show)"
+                } else {
+                    "Live mode ended: its session is hidden"
+                })
+            } else {
+                self.session_row(&state.session_id)
+                    .is_none()
+                    .then_some("Live mode ended: its session is under a collapsed header")
+            }
+        }) else {
             return;
-        }
+        };
         let selection = (
             self.cursor,
             self.selected_session.clone(),
@@ -7368,7 +7594,7 @@ impl HomeView {
             self.selected_group,
             self.selected_group_profile,
         ) = selection;
-        self.flash_status("Live mode ended: its session is hidden (y to show)");
+        self.flash_status(message);
     }
 
     /// Tear down live-send state and restore the tmux window's automatic sizing:
@@ -7736,8 +7962,13 @@ impl HomeView {
                 return;
             }
         }
-        let Some(response) = crate::agents::get_agent(&tool).and_then(|a| a.permission_response)
-        else {
+        // A declared pane never takes the native keys of the agent it replaced.
+        let definition = if inst.declared_agent().is_some() {
+            crate::agents::get_agent(&tool)
+        } else {
+            crate::agents::execution_definition(&tool, &inst.command)
+        };
+        let Some(response) = definition.and_then(|a| a.permission_response) else {
             self.info_dialog = Some(InfoDialog::new(
                 "Not Supported",
                 &format!("{} doesn't support quick permission responses yet.", tool),
@@ -7848,6 +8079,10 @@ impl HomeView {
             return;
         }
         if let Some(ref mut dialog) = self.sandbox_login_dialog {
+            dialog.handle_paste(&s);
+            return;
+        }
+        if let Some(ref mut dialog) = self.new_group_dialog {
             dialog.handle_paste(&s);
             return;
         }
@@ -8584,6 +8819,7 @@ mod tests {
             fork_seed: None,
             structured: false,
             initial_prompt: None,
+            issue_text: None,
             suggestion: None,
         }
     }

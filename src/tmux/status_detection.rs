@@ -41,11 +41,29 @@ impl<'a> DetectionPlan<'a> {
         })
     }
 
+    /// Configured rules carry no identity or age bound, so a verdict from them cannot be reused.
+    pub fn uses_configured_rules(&self) -> bool {
+        self.detector.is_none()
+    }
+
+    /// Identifies the detector in force; differs when an alias edit swaps it.
+    pub fn detector_id(&self) -> Option<usize> {
+        self.detector
+            .map(|detector| std::ptr::from_ref(detector) as usize)
+    }
+
     pub fn capture_policy(&self) -> CapturePolicy {
         self.detector.map_or_else(
             super::detect::plain_capture_policy,
             Detector::capture_policy,
         )
+    }
+
+    /// Hook ages at which a manifest rule's verdict can change without a hook write.
+    pub fn hook_age_bounds(&self) -> impl Iterator<Item = std::time::Duration> + '_ {
+        self.detector
+            .into_iter()
+            .flat_map(|detector| detector.hook_age_bounds())
     }
 
     pub fn observation_key(&self, observation: &Observation<'_>) -> Option<ObservationKey> {
@@ -169,6 +187,37 @@ mod tests {
             Status::Idle,
             "the same capture without the title is what the CLI used to report"
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn detection_plan_forwards_the_manifest_hook_age_bounds() {
+        const PROFILE: &str = "hook-bounds-test";
+        let secs = std::time::Duration::from_secs;
+        let manifest = super::super::detect::detector("claude").expect("claude has a manifest");
+        let mut expected: Vec<_> = manifest.hook_age_bounds().collect();
+        expected.sort();
+        assert_eq!(expected, [secs(30), secs(900)], "fixture invariant");
+
+        let _registry = super::super::status_rules::ProfileRegistryGuard::take(PROFILE);
+        let plan = DetectionPlan::for_manifest(PROFILE, "claude", "claude").unwrap();
+        let mut bounds: Vec<_> = plan.hook_age_bounds().collect();
+        bounds.sort();
+        assert_eq!(bounds, expected);
+
+        let mut config = crate::session::Config::default();
+        config
+            .agents
+            .entry("claude".to_string())
+            .or_default()
+            .status_rules = vec![crate::session::config::StatusRule {
+            status: crate::agents::HookStatus::Waiting,
+            contains: Some("x".to_string()),
+            regex: None,
+        }];
+        super::super::status_rules::install_from_config(PROFILE, &config);
+        let plan = DetectionPlan::for_manifest(PROFILE, "claude", "claude").unwrap();
+        assert_eq!(plan.hook_age_bounds().count(), 0);
     }
 
     fn claude_rule_matches(rule: &str, content: &str) -> bool {

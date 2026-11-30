@@ -1265,7 +1265,9 @@ pub(super) async fn connect_runner_control(
                 unconfirmed()
             })?
             .ok_or_else(unconfirmed)?;
-        if Some(birth.fingerprint()) != expected_owner.birth_fingerprint {
+        if Some(crate::process::process_birth_fingerprint(&birth))
+            != expected_owner.birth_fingerprint
+        {
             return Err(unconfirmed());
         }
         let peer_process = crate::process::CapturedProcess::capture(expected_owner.pid, &birth)
@@ -3597,7 +3599,7 @@ mod tests {
         crate::acp::runner_lifecycle::RunnerIdentity {
             pid,
             generation: 1,
-            birth_fingerprint: Some(birth.fingerprint()),
+            birth_fingerprint: Some(crate::process::process_birth_fingerprint(&birth)),
         }
     }
 

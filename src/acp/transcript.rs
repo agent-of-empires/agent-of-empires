@@ -45,6 +45,9 @@ pub struct TranscriptRow {
     /// Plugin that sent a `user_prompt` row; absent when the user typed it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_plugin: Option<String>,
+    /// Session that sent a `user_prompt` row over MCP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_session: Option<String>,
     /// Ids of other queued rows folded into a `user_prompt` row, so a client that
     /// only sees this row (snapshot or replay) still settles their optimistic rows.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -431,6 +434,7 @@ impl TranscriptModel {
                 merged_prompt_ids,
                 synthesized,
                 origin_plugin,
+                origin_session,
                 ..
             } => {
                 self.last_message_id = None;
@@ -450,6 +454,7 @@ impl TranscriptModel {
                     let mut row = self.grouped_row(id, TranscriptRowKind::UserPrompt, text.clone());
                     row.attachments = attachments.clone();
                     row.origin_plugin = origin_plugin.clone();
+                    row.origin_session = origin_session.clone();
                     row.merged_prompt_ids = merged_prompt_ids.clone();
                     // A queue drain that failed after publishing retries with the same ids.
                     match self.rows.iter_mut().find(|r| r.id == row.id) {
@@ -1069,6 +1074,7 @@ impl TranscriptRow {
             output: Vec::new(),
             attachments: Vec::new(),
             origin_plugin: None,
+            origin_session: None,
             merged_prompt_ids: Vec::new(),
             diff_comments: None,
             elicitation_answers: Vec::new(),
@@ -1810,6 +1816,7 @@ mod tests {
             prompt_id: None,
             synthesized: false,
             origin_plugin: None,
+            origin_session: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         };
         let mut m = TranscriptModel::new();
@@ -1838,6 +1845,7 @@ mod tests {
                     prompt_id: prompt_id.map(Into::into),
                     synthesized: false,
                     origin_plugin: None,
+                    origin_session: None,
                     origin: crate::daemon::PromptOrigin::Unknown,
                 },
                 &crate::acp::event_sender::EventMetadata::history(),
@@ -1855,6 +1863,7 @@ mod tests {
                 prompt_id: Some("q1".into()),
                 synthesized: false,
                 origin_plugin: None,
+                origin_session: None,
                 origin: crate::daemon::PromptOrigin::Unknown,
             },
             &crate::acp::event_sender::EventMetadata::history(),
@@ -1870,6 +1879,7 @@ mod tests {
             prompt_id: Some("q1".into()),
             synthesized: false,
             origin_plugin: None,
+            origin_session: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         };
         let deltas = m.apply_scoped_event(
@@ -1920,6 +1930,7 @@ mod tests {
             prompt_id: None,
             synthesized: true,
             origin_plugin: None,
+            origin_session: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         };
         let mut m = TranscriptModel::new();
@@ -1936,11 +1947,27 @@ mod tests {
             prompt_id: None,
             synthesized: false,
             origin_plugin: Some("cron".into()),
+            origin_session: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         };
         let mut m = TranscriptModel::new();
         m.apply_scoped_event(1, &ev, &crate::acp::event_sender::EventMetadata::history());
         assert_eq!(m.rows()[0].origin_plugin.as_deref(), Some("cron"));
+
+        // So does a session-sent one.
+        let ev = Event::UserPromptSent {
+            merged_prompt_ids: Vec::new(),
+            text: "child is done".into(),
+            attachments: Vec::new(),
+            prompt_id: None,
+            synthesized: false,
+            origin_plugin: None,
+            origin_session: Some("peer-1".into()),
+            origin: crate::daemon::PromptOrigin::Mcp,
+        };
+        let mut m = TranscriptModel::new();
+        m.apply_scoped_event(1, &ev, &crate::acp::event_sender::EventMetadata::history());
+        assert_eq!(m.rows()[0].origin_session.as_deref(), Some("peer-1"));
     }
 
     #[test]
