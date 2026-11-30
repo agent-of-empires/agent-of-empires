@@ -19,7 +19,7 @@
 
 **An AI coding agent orchestrator with the building blocks for your own
 software factory.** aoe runs and coordinates agents on your machine, each in a
-persistent session on its own branch, optionally in a container. Assemble the
+persistent session, optionally on its own branch and in a container. Assemble the
 pieces once, steer from the terminal or a browser, and the agents keep building
 while you are away.
 

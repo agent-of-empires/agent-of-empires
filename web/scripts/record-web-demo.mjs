@@ -13,8 +13,9 @@
 //     [--project /abs/path/to/repo] [--port 8182] [--out path.gif]
 //
 // Recipe (the script does not stand up the backend):
-//   1. Build with the web dashboard:           cargo build --release --features web
-//   2. Isolated profile with Claude creds. Keep $SB short: the Daemon's Unix
+//   1. Build with the web dashboard, then keep an absolute path to the binary:
+//        cargo build --release --features web && AOE=$PWD/target/release/aoe
+//   2. Isolated home with Claude creds. Keep $SB short: the Daemon's Unix
 //      socket path lives under it and has a length limit.
 //        SB=/tmp/aoe-webdemo
 //        mkdir -p "$SB/home/.claude"
@@ -27,10 +28,14 @@
 //      and must be absolute:
 //        CLEAN="env -i PATH=$PATH HOME=$SB/home XDG_CONFIG_HOME=$SB/home/.config \
 //          AOE_TMUX_SOCKET=$SB/tmux.sock TERM=xterm-256color LANG=C.UTF-8"
-//   3. Register the project so the wizard lists it, then start the server:
-//        $CLEAN target/release/aoe project add "$SB/home/demo-projects/my-app" -p webdemo
-//        $CLEAN target/release/aoe serve --host 127.0.0.1 --port 8182 --no-auth --behind-proxy --allowed-host 127.0.0.1 -p webdemo
-//   4. Run this script per viewport, pointing --project at the repo from step 2.
+//        $CLEAN "$AOE" profile create demo
+//   3. For the mobile recording and the desktop diff step, create the
+//      background agents and send their tasks as in record-tui-demo.mjs step 4.
+//   4. Register the project so the wizard lists it, then start the server:
+//        $CLEAN "$AOE" project add "$SB/home/demo-projects/my-app" -p demo
+//        $CLEAN "$AOE" serve --host 127.0.0.1 --port 8182 --no-auth --behind-proxy --allowed-host 127.0.0.1 -p demo
+//   5. Run this script per viewport; desktop needs --project pointing at the
+//      repo from step 2.
 // The Claude structured view needs a current `claude-agent-acp` adapter
 // (`aoe acp doctor` names the minimum; an older copy earlier on PATH wins):
 //   npm install -g @agentclientprotocol/claude-agent-acp@latest
@@ -133,10 +138,12 @@ if (isMobile) {
   const watched = args.session ?? "Delete endpoint";
   await page.getByText(watched, { exact: true }).first().click();
   // Wait for the turn to finish so the follow-up is sent, not queued.
-  for (let i = 0; i < 30; i++) {
+  let sawIdle = false;
+  for (let i = 0; i < 30 && !sawIdle; i++) {
     await sleep(1000);
-    if (i > 5 && (await statusByTitle(watched)) === "Idle") break;
+    sawIdle = i > 5 && (await statusByTitle(watched)) === "Idle";
   }
+  if (!sawIdle) throw new Error(`"${watched}" never went Idle; refusing to queue the follow-up mid-turn`);
   await sleep(800);
 
   // === Send a follow-up from the compose sheet ===
@@ -145,9 +152,16 @@ if (isMobile) {
   await page.getByRole("textbox", { name: "Message" }).pressSequentially("Now add a test for it.", { delay: 45 });
   await sleep(600);
   await page.getByRole("button", { name: "Send", exact: true }).first().click();
-  for (let i = 0; i < 8; i++) {
+  let started = false;
+  for (let i = 0; i < 12 && !started; i++) {
+    await sleep(500);
+    started = (await statusByTitle(watched)) === "Running";
+  }
+  if (!started) throw new Error(`"${watched}" never started the follow-up turn`);
+  // Show the follow-up's turn under way; it need not finish on camera.
+  for (let i = 0; i < 6; i++) {
     await sleep(1000);
-    if (i > 3 && (await statusByTitle(watched)) === "Idle") break;
+    if (i > 2 && (await statusByTitle(watched)) === "Idle") break;
   }
 
   // === Back to the drawer to check on the others ===
@@ -224,8 +238,10 @@ if (isMobile) {
       .first()
       .click();
     await sleep(1800);
-    // Each changed file is a button labelled "<name> +adds -dels".
-    const files = page.getByRole("button", { name: /^[AMDR] .+ \+\d+ -\d+$/ });
+    // Each changed file is a button labelled "<status letter> <name>", then
+    // only the nonzero "+adds" and "-dels"; untracked files use "?". Folder
+    // rows start with the folder name instead.
+    const files = page.getByRole("button", { name: /^[AMDRCU?] \S/ });
     for (let i = 0; i < Math.min(await files.count(), 2); i++) {
       await files.nth(i).click();
       await sleep(3000);
