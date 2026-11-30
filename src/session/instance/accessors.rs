@@ -409,7 +409,7 @@ impl Instance {
         if self.command.is_empty() {
             return true;
         }
-        if let Some(agent) = crate::agents::get_agent(&self.tool) {
+        if let Some(agent) = crate::agents::execution_definition(&self.tool, &self.command) {
             return self.command == agent.binary;
         }
         self.declared_agent().is_some_and(|agent| {
@@ -1475,6 +1475,29 @@ replies = true
                 conflicts,
                 "{command}"
             );
+        }
+    }
+
+    /// A retained native `claude` row still launches the agent itself during a
+    /// takeover, as does the declared command; a wrapper does not.
+    #[test]
+    #[serial_test::serial]
+    fn a_takeover_keeps_a_retained_native_row_launching_the_agent_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
+        take_over_claude();
+
+        for (command, itself) in [
+            ("", true),
+            ("claude", true),
+            ("claude-next", true),
+            ("claude-wrapper", false),
+            ("env X=1 claude", false),
+        ] {
+            let mut inst = Instance::new("claude", "/tmp");
+            inst.command = command.into();
+            assert_eq!(inst.launches_agent_itself(), itself, "{command:?}");
         }
     }
 
