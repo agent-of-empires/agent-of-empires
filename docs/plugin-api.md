@@ -213,7 +213,7 @@ approval_class = "unattended"
 
 A plugin that claims the same id, alias or tool as another plugin loses both, and a built-in id or alias always wins. The exception is a takeover: an `acp` table on a bundled fallback tool, such as `claude`, replaces that tool's built-in ACP agents, and only a plugin in the reserved `aoe.*` or `agent-of-empires.*` namespace may do it. A takeover's `acp.id` must equal the tool name, because sessions, profiles and pins key on the built-in id; any other id is ignored with a warning. For any other built-in tool name the table is ignored with a warning.
 
-The install and update previews list the id, aliases, proxy, adapter and pin, forwarded and default env (host-only marked), compat, modes and failure policy. A change to the `acp` table needs re-approval, as any other agent declaration does.
+The install and update previews list the id, aliases, proxy, adapter and pin, forwarded and default env (host-only marked; a takeover that declares no `env` shows the bundled adapter's, which it keeps), compat, modes and failure policy. A change to the `acp` table needs re-approval, as any other agent declaration does.
 
 ### Hooks and folder trust (API 28)
 

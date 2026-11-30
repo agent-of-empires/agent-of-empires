@@ -9,7 +9,7 @@ use std::{
 
 use anyhow::{bail, ensure, Context, Result};
 use aoe_plugin_api::agent_integration::{
-    AcpDeclaration, AcpDigestSource, AcpFailurePolicy, AgentIntegrationContribution,
+    AcpDeclaration, AcpDigestSource, AcpEnv, AcpFailurePolicy, AgentIntegrationContribution,
     AgentKeyDeclaration, AgentProfileDeclaration, AgentResumeDeclaration, AgentTrustValue,
     AgentYoloDeclaration,
 };
@@ -806,12 +806,16 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
         ));
     }
     if let Some(acp) = &integration.acp {
-        lines.extend(acp_consent_lines(acp));
+        let inherited = takes_over
+            .then(|| crate::acp::AgentRegistry::builtin_env_for(&integration.tool))
+            .flatten();
+        lines.extend(acp_consent_lines(acp, inherited));
     }
     lines
 }
 
-fn acp_consent_lines(acp: &AcpDeclaration) -> Vec<String> {
+/// `inherited` is the bundled adapter's env a takeover keeps when it declares none.
+fn acp_consent_lines(acp: &AcpDeclaration, inherited: Option<AcpEnv>) -> Vec<String> {
     let mut lines = vec![format!(
         "  Provides ACP agent {} ({}) through proxy {}",
         display_command(&acp.id),
@@ -858,25 +862,33 @@ fn acp_consent_lines(acp: &AcpDeclaration) -> Vec<String> {
             ));
         }
     }
-    if !acp.env.allowlist.is_empty() {
-        let keys = acp.env.allowlist.iter().map(|key| {
+    let kept = (acp.env == AcpEnv::default())
+        .then_some(inherited)
+        .flatten();
+    let env = kept.as_ref().unwrap_or(&acp.env);
+    let origin = if kept.is_some() {
+        " (kept from the bundled adapter)"
+    } else {
+        ""
+    };
+    if !env.allowlist.is_empty() {
+        let keys = env.allowlist.iter().map(|key| {
             let shown = display_command(key);
-            if acp.env.host_only.contains(key) {
+            if env.host_only.contains(key) {
                 format!("{shown} (host only)")
             } else {
                 shown
             }
         });
         lines.push(format!(
-            "    ACP env forwarded: {}",
+            "    ACP env forwarded{origin}: {}",
             keys.collect::<Vec<_>>().join(", ")
         ));
     }
-    if !acp.env.defaults.is_empty() {
+    if !env.defaults.is_empty() {
         lines.push(format!(
-            "    ACP env defaults: {}",
-            acp.env
-                .defaults
+            "    ACP env defaults{origin}: {}",
+            env.defaults
                 .iter()
                 .map(|(key, value)| format!("{}={}", display_command(key), display_command(value)))
                 .collect::<Vec<_>>()
@@ -4068,6 +4080,17 @@ command = "acme-omp-shim"
         assert_eq!(count("aoe.x", &acp("claude", true)), 1);
         assert_eq!(count("acme.x", &acp("claude", false)), 0);
         assert_eq!(count("aoe.x", &acp("zeta", false)), 0);
+
+        // A takeover with no env table keeps the bundled adapter's, and says so.
+        let inherited = |id: &str, tool: &str| {
+            consent_lines(id, &acp(tool, false))
+                .into_iter()
+                .find(|line| line.contains("ACP env forwarded"))
+        };
+        let shown = inherited("aoe.x", "claude").unwrap();
+        assert!(shown.contains("(kept from the bundled adapter)"));
+        assert!(shown.contains("ANTHROPIC_API_KEY"));
+        assert_eq!(inherited("acme.x", "claude"), None);
     }
 
     #[test]
