@@ -1019,6 +1019,7 @@ impl Instance {
         let captured = try_capture_for_status(session, metadata, policy.scope.lines());
         // A failed capture must not stamp the hook, or the next poll skips the retry.
         let hook_stamp = captured.as_ref().and(hook_stamp);
+        let capture_ok = captured.is_some();
         let pane_content = captured.unwrap_or_default();
         let clean = tmux::utils::strip_ansi(&pane_content);
         let detection = plan.detect(&clean, &observation);
@@ -1030,7 +1031,9 @@ impl Instance {
             self.detection.captured_at = Some(captured_at);
             self.detection.rule = Some(detection.rule);
             self.detection.observation_key = observation_key;
-            self.detection.rules_generation = rules_generation;
+            if capture_ok {
+                self.detection.rules_generation = rules_generation;
+            }
             self.detection.hook = hook_stamp;
             return;
         };
@@ -1080,7 +1083,9 @@ impl Instance {
         self.detection.captured_at = Some(captured_at);
         self.detection.rule = Some(detection.rule);
         self.detection.observation_key = observation_key;
-        self.detection.rules_generation = rules_generation;
+        if capture_ok {
+            self.detection.rules_generation = rules_generation;
+        }
         self.detection.hook = hook_stamp;
         tracing::trace!(target: "session.store",
             "status '{}': manifest rule={} candidate={:?} visible={} -> {:?}",
@@ -1502,6 +1507,41 @@ mod tests {
         assert!(poll_forks(&mut inst) > 0, "a rule edit recaptures");
         assert_eq!(inst.status, Status::Error);
         assert_eq!(poll_forks(&mut inst), 0, "and the new verdict is reused");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn failed_capture_under_configured_rules_is_retried_on_the_next_poll() {
+        use crate::agents::HookStatus;
+        const PROFILE: &str = "failed-capture-rules-retry-test";
+        let _registry = install_status_rules(
+            PROFILE,
+            "claude",
+            vec![crate::session::config::StatusRule {
+                status: HookStatus::Running,
+                contains: Some("rules-marker".to_string()),
+                regex: None,
+            }],
+        );
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut inst = Instance::new("aoe_test_6228_failed_capture", "/tmp");
+        inst.tool = "claude".into();
+        inst.source_profile = PROFILE.to_string();
+        inst.view = crate::session::View::Terminal;
+        let name = tmux::Session::generate_name(&inst.id, &inst.title);
+        let cache = crate::tmux::SessionCacheGuard::capture();
+        cache.force_present(&[name.as_str()]);
+        let metadata = agent_pane_metadata("claude", Some(100));
+
+        for poll in ["first", "unchanged"] {
+            let _ = crate::tmux::fork_probe::take();
+            let _probe = crate::tmux::fork_probe::arm();
+            inst.update_status_with_metadata(Some(&metadata), None);
+            assert!(
+                crate::tmux::fork_probe::take() > 0,
+                "{poll} poll recaptures after a failed capture"
+            );
+        }
     }
 
     #[test]
