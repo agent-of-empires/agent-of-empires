@@ -645,7 +645,7 @@ fn terminal_refusal(reason: TerminalSwitchReason, agent: &str) -> Response {
             "This Session's conversation can't be carried into Terminal view: {}",
             crate::session::UNBOUND_STORE_HINT
         ),
-        Sandboxed => "This Session's conversation can't be carried into Terminal view".into(),
+        Sandboxed => "This Session runs in a sandbox, so its conversation can't be carried into Terminal view. If the container is stopped, start it with `aoe acp restart <session>` and switch again".into(),
         HandoffPending => "A view switch is still finishing; retry shortly".into(),
         NoTerminalTool => {
             format!("{agent} has no terminal tool; switch to another agent before terminal view")
