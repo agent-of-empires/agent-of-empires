@@ -199,12 +199,6 @@ impl AgentRegistry {
             })
             .filter_map(|(plugin, entry)| Some((plugin, entry.tool.as_str(), entry.acp.as_ref()?)))
             .collect();
-        let claims = |name: &str| {
-            candidates
-                .iter()
-                .filter(|(_, _, acp)| acp.id == name || acp.aliases.iter().any(|a| a == name))
-                .count()
-        };
         // Every name the built-in rows answer to, taken before a takeover removes any row.
         let reserved: std::collections::HashSet<String> = self
             .agents
@@ -216,6 +210,18 @@ impl AgentRegistry {
                     .cloned()
             })
             .collect();
+        // Only a takeover can hold a reserved name, so a community plugin naming one cannot
+        // make the takeover ambiguous; it collides with the built-in below.
+        let claims = |name: &str| {
+            candidates
+                .iter()
+                .filter(|(_, tool, acp)| {
+                    (acp.id == name || acp.aliases.iter().any(|a| a == name))
+                        && (!reserved.contains(name)
+                            || crate::plugin::bundled_agents::contains(tool))
+                })
+                .count()
+        };
         for (index, (plugin, tool, acp)) in candidates.iter().enumerate() {
             let ambiguous = std::iter::once(&acp.id)
                 .chain(&acp.aliases)
@@ -253,6 +259,14 @@ impl AgentRegistry {
             } else {
                 Vec::new()
             };
+            // Sessions, profiles and pins key on the built-in id, so a takeover keeps it.
+            if !replaced.is_empty() && acp.id != *tool {
+                if first_warning(plugin.id(), &acp.id, "takeover-id") {
+                    tracing::warn!(target: "plugin.agents", plugin = plugin.id(), %tool, agent = %acp.id,
+                        "a takeover of a bundled agent must use the tool name as its acp id; ignoring it");
+                }
+                continue;
+            }
             let bundled = replaced
                 .iter()
                 .filter_map(|id| self.agents.get(id))
@@ -661,7 +675,7 @@ mod tests {
         assert!(registry.resolved("claude").unwrap().proxy.is_none());
 
         // Without a declared adapter: the built-in adapter being taken over, else the tool name.
-        let mut takeover = acp_plugin("aoe.takeover", "claude", "claude-next", &[], &dir);
+        let mut takeover = acp_plugin("aoe.takeover", "claude", "claude", &[], &dir);
         let declared = takeover.manifest.agent_integrations[0]
             .acp
             .as_mut()
@@ -671,19 +685,14 @@ mod tests {
         let plain = acp_plugin("acme.plain", "zzplain", "plain", &[], &dir);
         let registry = registry_of(vec![takeover, plain]);
         assert_eq!(
-            registry.resolved("claude-next").unwrap().spec.command,
+            registry.resolved("claude").unwrap().spec.command,
             "claude-agent-acp"
         );
         // No compat table: the proxy keeps the built-in checks for the adapter command.
-        let proxy = registry
-            .resolved("claude-next")
-            .unwrap()
-            .proxy
-            .as_ref()
-            .unwrap();
+        let proxy = registry.resolved("claude").unwrap().proxy.as_ref().unwrap();
         assert!(proxy.adapter.is_none());
         // No env table: the built-in allowlist and defaults still apply.
-        let env = &registry.resolved("claude-next").unwrap().env;
+        let env = &registry.resolved("claude").unwrap().env;
         assert!(env.allowlist.iter().any(|key| key == "ANTHROPIC_API_KEY"));
         assert!(env.defaults.contains_key("CLAUDE_CODE_THINKING_DISPLAY"));
         assert_eq!(registry.resolved("plain").unwrap().spec.command, "zzplain");
@@ -713,27 +722,40 @@ mod tests {
         let registry = registry_of(vec![acp_plugin(
             "aoe.claude",
             "claude",
-            "claude-next",
+            "claude",
             &["claude-code"],
             &dir,
         )]);
-        assert_eq!(registry.paired_agent("claude").unwrap().id, "claude-next");
-        assert_eq!(registry.resolved("claude-code").unwrap().id, "claude-next");
-        assert!(!registry.agents.contains_key("claude"));
+        let claude = registry.paired_agent("claude").unwrap();
+        assert!(matches!(claude.source, AcpAgentSource::Plugin { .. }));
+        assert_eq!(registry.resolved("claude-code").unwrap().id, "claude");
         assert!(!registry.agents.contains_key("claude-code"));
+
+        // A takeover under another id would rekey the built-in's profile and pins.
+        let registry = registry_of(vec![acp_plugin(
+            "aoe.claude",
+            "claude",
+            "claude-next",
+            &[],
+            &dir,
+        )]);
+        assert!(registry
+            .agents
+            .values()
+            .all(|a| a.source == AcpAgentSource::Builtin));
     }
 
     #[test]
     fn a_community_plugin_cannot_claim_a_name_a_takeover_freed() {
         let temp = tempfile::tempdir().unwrap();
         let dir = plugin_dir(temp.path(), "acme");
-        let takeover = || acp_plugin("aoe.claude", "claude", "claude-next", &[], &dir);
+        let takeover = || acp_plugin("aoe.claude", "claude", "claude", &[], &dir);
         let community = || acp_plugin("acme.helper", "zzhelper", "claude", &[], &dir);
         for plugins in [vec![takeover(), community()], vec![community(), takeover()]] {
             let registry = registry_of(plugins);
-            assert_eq!(registry.resolved("claude").unwrap().id, "claude-next");
+            let claude = registry.resolved("claude").unwrap();
+            assert!(matches!(claude.source, AcpAgentSource::Plugin { .. }));
             assert!(registry.resolved("zzhelper").is_none());
-            assert!(!registry.agents.contains_key("claude"));
         }
     }
 
@@ -897,7 +919,7 @@ mod tests {
             let registry = registry_of(vec![acp_plugin(
                 "aoe.claude",
                 "claude",
-                "claude-next",
+                "claude",
                 aliases,
                 &dir,
             )]);
@@ -913,7 +935,7 @@ mod tests {
                     "claude-agent-acp",
                     "{name}"
                 );
-                assert_eq!(registry.for_tool(name).unwrap().id, "claude-next", "{name}");
+                assert_eq!(registry.for_tool(name).unwrap().id, "claude", "{name}");
                 let got = registry.resolve_spec(name, &session).unwrap().unwrap();
                 assert!(got.from_registry && got.proxy.is_some(), "{name}");
             }
