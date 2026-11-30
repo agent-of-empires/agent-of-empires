@@ -531,6 +531,51 @@ async fn a_named_cancel_of_an_agent_turn_reports_a_failed_runner_write() {
     assert_eq!(state.turns.current(), Some(live));
 }
 
+/// A named cancel of an agent-initiated turn ends only the turn it claimed:
+/// one that begins while the control write is in flight keeps its identity.
+#[tokio::test]
+async fn a_named_idle_cancel_leaves_a_turn_that_began_during_its_write() {
+    let _env = crate::session::test_support::EnvGuard::read_lock();
+    let runner = Runner::new();
+    let first = runner.attach(false).await;
+    runner
+        .send(ControlBody::Notify {
+            method: "session/update".into(),
+            params: serde_json::json!({"sessionId": "native", "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "progress"}
+            }}),
+        })
+        .await;
+    let live = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(live) = first.turns().current() {
+                return live;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the agent-initiated turn must start");
+    let state = Arc::clone(&first.reattach.as_ref().unwrap().state);
+    let gate = state.cancel_send_gate.write().await;
+    let replace = async {
+        timeout(Duration::from_secs(5), async {
+            while !state.turns.is_cancelling(live) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the cancel must claim the turn");
+        let next = state.turns.begin_for_test();
+        drop(gate);
+        next
+    };
+    let (outcome, next) = tokio::join!(first.cancel_prompt(Some(live)), replace);
+    assert_eq!(outcome.unwrap(), CancelOutcome::CancelledIdle);
+    assert_eq!(state.turns.current(), Some(next));
+}
+
 /// A control loss while the first cancel is still being sent keeps its
 /// escalation: the recovered turn ends at the original deadline.
 #[tokio::test]

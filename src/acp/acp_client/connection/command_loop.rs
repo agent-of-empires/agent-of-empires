@@ -264,10 +264,13 @@ impl Session {
                     }
                     // The UI thinks a turn is running but none is owned here;
                     // a spurious Stopped while idle is a reducer no-op (#2237).
-                    self.stand_down_idle_completion();
-                    let owner = self.shared.turns.current();
+                    // The write above awaited: a turn that began meanwhile is not
+                    // the one this cancel claimed, so leave it and its flags alone.
+                    if self.shared.turns.current() == claimed {
+                        self.stand_down_idle_completion();
+                    }
                     self.shared
-                        .publish_terminal(owner, "cancelled".into(), vec![])
+                        .publish_terminal(claimed, "cancelled".into(), vec![])
                         .await;
                     let _ = respond_to.send(CancelOutcome::CancelledIdle);
                 }
