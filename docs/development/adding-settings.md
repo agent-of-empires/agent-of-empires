@@ -38,7 +38,7 @@ Beyond `label`, `desc` (defaults to the doc comment), `widget`, `options`, `min`
 
 - `summary`: one short line for users, served as `summary` from `GET /api/settings/schema` (omitted when unset). The web dashboard shows it under the label as the row's plain line, and a row without one shows only its label and key. The terminal app still shows the `description`. The doc comment stays the `description`, written for developers and the docs site. Write the label in sentence case with glossary terms ("Agent", "Session", "Structured view"), and the summary as what the setting does for the user, not how it is implemented.
 
-- `web_tab`: a web dashboard tab id that overrides the section's tab for this field (for example `web_tab = "panels"`). An unknown id falls back to the section's tab.
+- `web_tab`: a web dashboard tab id that overrides the section's tab for settings search and the command palette (for example `web_tab = "panels"`). The settings view relocates a field's control only for `web` fields targeting `panels`; any other tab still renders its fixed sections. An unknown id falls back to the section's tab.
 
 - `validate`: the server-authoritative check (`range:MIN[:MAX]`, `nonempty`, `memory_limit`, `volume_list`, `env_list`, `port_mapping_list`, `volume_ignore_list`, `capability_list`, `security_opt_list`, `network`, `systemd_slice`). If none fits, add a `ValidationKind` variant and a `validate=` keyword; that one rule drives both the client UX validator and the server gate.
 - `web`: `elevation:<reason>` (passphrase step-up to save from the web) or `local_only:<reason>` (a host-execution surface the server rejects and the dashboard never renders, such as a binary path or command argv). Omit for a plain allow.
