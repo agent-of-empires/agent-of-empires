@@ -119,6 +119,8 @@ pub enum HttpError {
     Transport,
     #[error("structured view session {0} not found on the daemon")]
     SessionNotFound(String),
+    #[error("structured view session {0} not found on the daemon, or the daemon predates cancelling a named turn; check the id or restart it with `aoe serve --restart`")]
+    NamedCancelNotFound(String),
     #[error("approval already resolved")]
     ApprovalGone,
     #[error("daemon is read-only (started with --read-only); request refused")]
@@ -697,6 +699,9 @@ impl HttpClient {
                 turn_seq: body["turn_seq"].as_u64(),
                 highest_seq: body["highest_seq"].as_u64().unwrap_or(0),
             });
+        }
+        if if_turn_seq.is_some() && res.status() == StatusCode::NOT_FOUND {
+            return Err(HttpError::NamedCancelNotFound(session_id.to_owned()));
         }
         let res = check_status(res, session_id)?;
         let body: serde_json::Value = crate::daemon::decode_json(res).await.unwrap_or_default();
@@ -1556,6 +1561,20 @@ mod tests {
             }
         ));
         assert_eq!(*paths.lock().unwrap(), ["plain", "named 4"]);
+
+        // A daemon without the named route answers 404; that is not "no such session".
+        let older = Router::new().route(
+            "/api/sessions/{id}/acp/cancel",
+            post(|| async { StatusCode::ACCEPTED }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let older_server = tokio::spawn(async move { axum::serve(listener, older).await.unwrap() });
+        let client = HttpClient::new(endpoint(&base, Some("cancel-token"))).unwrap();
+        let missing = client.cancel("abc", Some(4)).await.unwrap_err();
+        assert!(matches!(missing, HttpError::NamedCancelNotFound(_)));
+        assert!(missing.to_string().contains("aoe serve --restart"));
+        older_server.abort();
         server.abort();
     }
 
