@@ -563,10 +563,12 @@ async fn drain_replay_into_socket(
     let since = drain.since;
     // Set once a raw frame moves the client cursor past the last loss notice.
     let mut forwarded_since_report = false;
+    let mut loss_reported = false;
     // Folds from seq 0, not from `since`, so state is rebuilt; only `seq > since` is forwarded.
     while let Some(to_forward) = drain.next_page(folds).await {
         // The snapshot is rebuilt from retained rows; tell the client its cursor is stale.
         if let Some((lowest, highest)) = drain.cursor_lost.take() {
+            loss_reported = true;
             forwarded_since_report = false;
             send_cursor_lost(socket, since, lowest, highest).await;
         }
@@ -599,7 +601,12 @@ async fn drain_replay_into_socket(
         }
         return None;
     }
-    let snapshot_seq = folds.last_applied_seq.max(since);
+    // After a reported loss the snapshot carries the replayed head, not the rejected cursor.
+    let snapshot_seq = if loss_reported {
+        folds.last_applied_seq
+    } else {
+        folds.last_applied_seq.max(since)
+    };
     // Connect snapshot.
     let _ = send_reduced_state(
         socket,
@@ -2243,6 +2250,30 @@ mod tests {
             server.abort();
             let _ = server.await;
         }
+    }
+
+    #[tokio::test]
+    async fn snapshots_after_a_cursor_ahead_of_the_head_carry_the_replayed_head_seq() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        for seq in 5..=8 {
+            state
+                .acp_event_store
+                .record("s-1", seq, &Event::ThinkingStarted)
+                .unwrap();
+        }
+        let (mut socket, server) = connect_test_socket_since(state.clone(), 20).await;
+        let lost = receive_kind(&mut socket, "cursor_outside_retained_history").await;
+        assert_eq!(lost["highest_seq"], 8);
+        let reduced = receive_kind(&mut socket, "reduced_state").await;
+        let transcript = receive_kind(&mut socket, "transcript_snapshot").await;
+        assert_eq!(
+            (&reduced["seq"], &transcript["seq"]),
+            (&8.into(), &8.into())
+        );
+        drop(socket);
+        server.abort();
+        let _ = server.await;
     }
 
     #[tokio::test]
