@@ -174,15 +174,14 @@ pub async fn connect_with(
     forward_frames: bool,
 ) -> Result<WsHandle, WsError> {
     let session_id = crate::daemon::transport::path_segment(session_id)?;
-    require_matching_protocol(endpoint).await?;
     let path = format!("/sessions/{session_id}/acp/ws");
     let query = format!(
         "since={since}&frames={}&protocol={RUNTIME_PROTOCOL_VERSION}",
         u8::from(forward_frames)
     );
     match connect_session(endpoint, &path, &query).await {
-        Ok(NativeSocket::Unix(stream)) => Ok(start_reader(*stream)),
-        Ok(NativeSocket::Tcp(stream)) => Ok(start_reader(*stream)),
+        Ok(NativeSocket::Unix(stream)) => start_reader(*stream).await,
+        Ok(NativeSocket::Tcp(stream)) => start_reader(*stream).await,
         Err(WsError::Rejected {
             code: Some(ApiErrorCode::ProtocolMismatch),
             ..
@@ -194,37 +193,66 @@ pub async fn connect_with(
     }
 }
 
-/// Refuse a daemon on another runtime protocol before upgrading, so a
-/// mixed-version client never parses frames it cannot decode.
-async fn require_matching_protocol(endpoint: &DaemonEndpoint) -> Result<(), WsError> {
-    let client = super::HttpClient::new(endpoint.clone()).map_err(WsError::Auth)?;
-    let info = client.runtime_info().await.map_err(|error| match error {
-        super::HttpError::Daemon(error) => WsError::Daemon(error),
-        error => WsError::Auth(error),
-    })?;
-    if info.protocol_version != RUNTIME_PROTOCOL_VERSION {
-        return Err(WsError::ProtocolSkew {
-            expected: RUNTIME_PROTOCOL_VERSION,
-            actual: Some(info.protocol_version),
-        });
+/// How long the upgraded peer has to send its protocol hello.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Read the peer's first text frame and require it to be the protocol hello for
+/// this build, so a mixed-version peer is refused before any state frame is parsed.
+async fn expect_protocol_hello<S>(stream: &mut WebSocketStream<S>) -> Result<(), WsError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    #[derive(serde::Deserialize)]
+    struct Hello {
+        kind: String,
+        version: u16,
     }
-    Ok(())
+    let first = tokio::time::timeout(HELLO_TIMEOUT, async {
+        loop {
+            match stream.next().await {
+                Some(Ok(Message::Text(text))) => return Ok(text),
+                Some(Ok(Message::Ping(payload))) => {
+                    let _ = stream.send(Message::Pong(payload)).await;
+                }
+                Some(Ok(Message::Close(frame))) => {
+                    return Err(WsError::UnexpectedClose(frame.map(|f| f.code)))
+                }
+                Some(Ok(_)) => {}
+                Some(Err(error)) => return Err(WsError::from(error)),
+                None => return Err(WsError::UnexpectedClose(None)),
+            }
+        }
+    })
+    .await
+    .map_err(|_| WsError::UnexpectedClose(None))??;
+    let actual = serde_json::from_str::<Hello>(&first)
+        .ok()
+        .filter(|hello| hello.kind == "protocol")
+        .map(|hello| hello.version);
+    if actual == Some(RUNTIME_PROTOCOL_VERSION) {
+        return Ok(());
+    }
+    Err(WsError::ProtocolSkew {
+        expected: RUNTIME_PROTOCOL_VERSION,
+        actual,
+    })
 }
 
-fn start_reader<S>(stream: WebSocketStream<S>) -> WsHandle
+async fn start_reader<S>(mut stream: WebSocketStream<S>) -> Result<WsHandle, WsError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    expect_protocol_hello(&mut stream).await?;
     let (frame_tx, frame_rx) = mpsc::channel(64);
     let shutdown = tokio_util::sync::CancellationToken::new();
     let _drop_guard = shutdown.clone().drop_guard();
     let task = tokio::spawn(reader_loop(stream, frame_tx, shutdown.clone()));
-    WsHandle {
+    Ok(WsHandle {
         rx: frame_rx,
         task,
         shutdown,
         _drop_guard,
-    }
+    })
 }
 
 /// Open the session stream, retrying once after a fresh passphrase login if a
@@ -442,67 +470,43 @@ mod tests {
         DaemonEndpoint::new(base.to_string(), token.map(str::to_string), Source::Env)
     }
 
-    /// Serves `/api/runtime` at `protocol_version` plus the session upgrade
-    /// route; the counter records upgrades the client attempted.
+    /// Serves the session upgrade route and sends `first_frame` right after
+    /// the upgrade; the counter records upgrades the client attempted. It
+    /// serves no other route, so a refusal can only come from that socket.
     async fn mock_daemon(
-        protocol_version: u16,
+        first_frame: String,
     ) -> (
         String,
         Arc<std::sync::atomic::AtomicUsize>,
         tokio::task::JoinHandle<()>,
     ) {
-        use axum::extract::ws::WebSocketUpgrade;
+        use axum::extract::ws::{Message as ServerMessage, WebSocketUpgrade};
         use axum::http::{HeaderMap, Uri};
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let info = crate::daemon::RuntimeInfo {
-            owner_diagnostics: Vec::new(),
-            owner_instance_id: None,
-            protocol_version,
-            app_version: None,
-            cli_creation: true,
-            epoch: "epoch".into(),
-            namespace: "ns".into(),
-            tmux_socket: None,
-            local_owner: false,
-            profiles: Vec::new(),
-            read_only: false,
-            cityhall_mode: false,
-            health: crate::daemon::RuntimeHealth::Healthy,
-            interaction_capabilities: crate::daemon::RuntimeCapabilities {
-                mutations: true,
-                native_interaction: true,
-            },
-        };
         let upgrades = Arc::new(AtomicUsize::new(0));
         let counter = upgrades.clone();
-        let router = axum::Router::new()
-            .route(
-                "/api/runtime",
-                axum::routing::get(move || {
-                    let info = info.clone();
-                    async move { axum::Json(info) }
-                }),
-            )
-            .route(
-                "/sessions/{id}/acp/ws",
-                axum::routing::get(move |uri: Uri, headers: HeaderMap, ws: WebSocketUpgrade| {
-                    counter.fetch_add(1, Ordering::SeqCst);
-                    assert_eq!(uri.path(), "/sessions/s%2F1%3Fx%23%25/acp/ws");
-                    assert_eq!(
-                        uri.query(),
-                        Some(
-                            format!("since=42&frames=0&protocol={RUNTIME_PROTOCOL_VERSION}")
-                                .as_str()
-                        )
-                    );
-                    assert_eq!(
-                        headers.get("authorization").unwrap(),
-                        format!("Bearer {}", "b".repeat(64)).as_str()
-                    );
-                    async move { ws.on_upgrade(|_| async {}) }
-                }),
-            );
+        let router = axum::Router::new().route(
+            "/sessions/{id}/acp/ws",
+            axum::routing::get(move |uri: Uri, headers: HeaderMap, ws: WebSocketUpgrade| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(uri.path(), "/sessions/s%2F1%3Fx%23%25/acp/ws");
+                assert_eq!(
+                    uri.query(),
+                    Some(format!("since=42&frames=0&protocol={RUNTIME_PROTOCOL_VERSION}").as_str())
+                );
+                assert_eq!(
+                    headers.get("authorization").unwrap(),
+                    format!("Bearer {}", "b".repeat(64)).as_str()
+                );
+                async move {
+                    ws.on_upgrade(move |mut socket| async move {
+                        let _ = socket.send(ServerMessage::Text(first_frame.into())).await;
+                        let _ = socket.recv().await;
+                    })
+                }
+            }),
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -510,28 +514,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn connect_requires_matching_protocol_and_never_puts_credentials_in_the_url() {
+    async fn connect_requires_the_protocol_hello_on_the_upgraded_socket() {
         use std::sync::atomic::Ordering;
 
-        for (protocol_version, connects) in [
-            (RUNTIME_PROTOCOL_VERSION, true),
-            (RUNTIME_PROTOCOL_VERSION + 1, false),
-            (RUNTIME_PROTOCOL_VERSION - 1, false),
+        let hello = |version: u16| format!(r#"{{"kind":"protocol","version":{version}}}"#);
+        let v4_first_frame = r#"{"kind":"reduced_state","seq":1,"state":{}}"#.to_string();
+        for (first_frame, refused) in [
+            (hello(RUNTIME_PROTOCOL_VERSION), None),
+            (
+                hello(RUNTIME_PROTOCOL_VERSION + 1),
+                Some(Some(RUNTIME_PROTOCOL_VERSION + 1)),
+            ),
+            (
+                hello(RUNTIME_PROTOCOL_VERSION - 1),
+                Some(Some(RUNTIME_PROTOCOL_VERSION - 1)),
+            ),
+            (v4_first_frame, Some(None)),
         ] {
-            let (base, upgrades, server) = mock_daemon(protocol_version).await;
+            let (base, upgrades, server) = mock_daemon(first_frame).await;
             let endpoint = endpoint(&base, Some(&"b".repeat(64)));
             let result = connect_with(&endpoint, "s/1?x#%", 42, false).await;
-            if connects {
-                result.unwrap().shutdown().await;
-                assert_eq!(upgrades.load(Ordering::SeqCst), 1);
-            } else {
-                assert!(matches!(
+            match refused {
+                None => result.unwrap().shutdown().await,
+                Some(actual) => assert!(matches!(
                     result,
-                    Err(WsError::ProtocolSkew { expected, actual })
-                        if expected == RUNTIME_PROTOCOL_VERSION && actual == Some(protocol_version)
-                ));
-                assert_eq!(upgrades.load(Ordering::SeqCst), 0);
+                    Err(WsError::ProtocolSkew { expected, actual: got })
+                        if expected == RUNTIME_PROTOCOL_VERSION && got == actual
+                )),
             }
+            assert_eq!(upgrades.load(Ordering::SeqCst), 1);
             server.abort();
         }
     }
