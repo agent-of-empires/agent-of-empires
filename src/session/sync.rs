@@ -1085,6 +1085,57 @@ mod tests {
         assert!(row.resume_binding.is_none());
     }
 
+    #[test]
+    #[serial]
+    fn drain_clears_a_live_minting_forks_intent_on_its_child_only() {
+        const PARENT: &str = "019342ab-1234-7def-8901-abcdef000001";
+        const CHILD: &str = "019342ab-1234-7def-8901-abcdef012345";
+        let temp = tempdir().unwrap();
+        let _home = storage_home_guard(&temp);
+        let profile = "sync-fork-drain";
+        let mut inst = Instance::new("fork", "/tmp/x");
+        inst.tool = "codex".into();
+        inst.source_profile = profile.into();
+        inst.agent_session_id = None;
+        inst.resume_intent = ResumeIntent::Fork {
+            from: PARENT.into(),
+        };
+        inst.resume_binding = Some(crate::session::ConversationBinding {
+            session_id: PARENT.into(),
+            execution: None,
+            provenance: crate::session::ConversationProvenance::Observed,
+            transcript_path: None,
+        });
+        seed_instance_on_disk(profile, &inst);
+
+        let file_watch = FileWatchService::noop();
+        let mut drain = |sid: &str| {
+            attach_poller_with_update(&mut inst, sid);
+            let mut instances = vec![inst.clone()];
+            drain_and_persist_session_ids(&mut instances, &file_watch);
+            instances.remove(0)
+        };
+
+        let after_parent = drain(PARENT);
+        assert!(matches!(
+            after_parent.resume_intent,
+            ResumeIntent::Fork { .. }
+        ));
+
+        let after_child = drain(CHILD);
+        assert_eq!(after_child.agent_session_id.as_deref(), Some(CHILD));
+        assert_eq!(after_child.resume_intent, ResumeIntent::Default);
+        assert!(after_child.resume_binding.is_none());
+        let row = Storage::new_unwatched(profile)
+            .unwrap()
+            .load()
+            .unwrap()
+            .remove(0);
+        assert_eq!(row.agent_session_id.as_deref(), Some(CHILD));
+        assert_eq!(row.resume_intent, ResumeIntent::Default);
+        assert!(row.resume_binding.is_none());
+    }
+
     fn seed_instances_on_disk(profile: &str, insts: &[&Instance]) {
         let storage = Storage::new_unwatched(profile).unwrap();
         let owned: Vec<Instance> = insts.iter().map(|i| (*i).clone()).collect();
