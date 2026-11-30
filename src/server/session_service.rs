@@ -1535,14 +1535,15 @@ impl SessionService {
         journaled: bool,
         eligible: bool,
     ) -> String {
+        if self.persist_unpersisted_claim(id).await {
+            return text.to_string();
+        }
         let (profile, project_path) = {
             let instances = self.instances.read().await;
             let Some(inst) = instances.iter().find(|i| i.id == id) else {
                 return text.to_string();
             };
             if inst.default_instructions_sent {
-                drop(instances);
-                self.persist_unpersisted_claim(id).await;
                 return text.to_string();
             }
             (
@@ -1586,8 +1587,9 @@ impl SessionService {
         }
     }
 
-    /// Rewrites the session row until the consumed flag reaches disk.
-    async fn persist_unpersisted_claim(self: &Arc<Self>, id: &str) {
+    /// Whether `id` has a claim write pending; if so, re-sets the consumed flag
+    /// (a reload may have restored the old one) and retries the write.
+    async fn persist_unpersisted_claim(self: &Arc<Self>, id: &str) -> bool {
         let pending = self
             .unpersisted_instruction_claims
             .lock()
@@ -1595,8 +1597,11 @@ impl SessionService {
             .contains(id);
         if pending
             && matches!(
-                self.mutate_instance_persisted_with(id, false, |_| ((), None))
-                    .await,
+                self.mutate_instance_persisted_with(id, false, |inst| {
+                    inst.default_instructions_sent = true;
+                    ((), None)
+                })
+                .await,
                 Some(((), true))
             )
         {
@@ -1605,6 +1610,7 @@ impl SessionService {
                 .expect("unpersisted_instruction_claims mutex poisoned")
                 .remove(id);
         }
+        pending
     }
 
     fn claim_pending_drain(self: &Arc<Self>, id: &str) -> Option<PendingDrainGuard> {
@@ -3979,6 +3985,7 @@ mod tests {
         store: Arc<crate::acp::event_store::EventStore>,
         service: Arc<SessionService>,
         prompts: Arc<std::sync::Mutex<Vec<String>>>,
+        state: Arc<crate::server::state::AppState>,
     }
 
     async fn instructions_fixture(id: &str, sent_at_creation: bool) -> InstructionsFixture {
@@ -3996,7 +4003,7 @@ mod tests {
             })
             .unwrap();
         let store = Arc::new(crate::acp::event_store::EventStore::temporary_for_test(3).unwrap());
-        let service = crate::server::test_support::build_test_app_state_impl_with_event_store(
+        let state = crate::server::test_support::build_test_app_state_impl_with_event_store(
             vec![row],
             Vec::new(),
             Vec::new(),
@@ -4004,9 +4011,8 @@ mod tests {
             Some(Arc::clone(&store)),
             |_| {},
             |supervisor| supervisor,
-        )
-        .session_service
-        .clone();
+        );
+        let service = state.session_service.clone();
         let prompts = service
             .acp_supervisor
             .test_insert_worker_prompt_recording(id)
@@ -4019,6 +4025,7 @@ mod tests {
             store,
             service,
             prompts,
+            state,
         }
     }
 
@@ -4059,6 +4066,7 @@ mod tests {
             store,
             service,
             prompts,
+            ..
         } = instructions_fixture(id, sent_at_creation).await;
         let send = |text: &'static str| {
             let service = Arc::clone(&service);
@@ -4158,6 +4166,47 @@ mod tests {
             .test_flush_worker_commands(id)
             .await;
         assert_eq!(*fx.prompts.lock().unwrap(), ["one", "two", "three"]);
+        crate::process::worker_registry::delete(id).ok();
+    }
+
+    /// An ordinary disk reload after a failed claim write restores the old
+    /// flag in memory; the pending claim still keeps the next prompt raw.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn default_instructions_stay_consumed_across_a_reload_after_a_failed_write() {
+        let id = "claim-reload";
+        let fx = instructions_fixture(id, false).await;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = fx.storage.sessions_path().parent().unwrap().to_path_buf();
+        let original = std::fs::metadata(&dir).unwrap().permissions();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        send_text(&fx.service, id, "one").await;
+        std::fs::set_permissions(&dir, original).unwrap();
+
+        let disk = fx.storage.load().unwrap();
+        assert!(!disk[0].default_instructions_sent);
+        let metadata = fx.state.canonical_metadata.read().await.clone();
+        crate::server::reload::reload_state_instances_from_disk(
+            &fx.state,
+            disk.into(),
+            Vec::new(),
+            crate::server::state::StatusSource::DiskOnly,
+            fx.state
+                .mutation_epoch
+                .load(std::sync::atomic::Ordering::SeqCst),
+            Ok(metadata),
+            Default::default(),
+        )
+        .await;
+        assert!(!fx.service.instances.read().await[0].default_instructions_sent);
+
+        send_text(&fx.service, id, "two").await;
+        fx.service
+            .acp_supervisor
+            .test_flush_worker_commands(id)
+            .await;
+        assert_eq!(*fx.prompts.lock().unwrap(), ["one", "two"]);
+        assert!(fx.storage.load().unwrap()[0].default_instructions_sent);
         crate::process::worker_registry::delete(id).ok();
     }
 
