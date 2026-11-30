@@ -670,14 +670,15 @@ fn terminal_refusal(reason: TerminalSwitchReason, agent: &str) -> Response {
 /// reserved anything. Errors with their own coded response keep it.
 fn sandbox_preflight_refusal(error: &anyhow::Error) -> Response {
     use crate::session::{
-        BeforeStartHookError, LifecycleReservationError, SandboxLoginRequired,
-        SandboxLoginUnsupported, SessionGone,
+        BeforeStartHookError, LifecycleReservationError, NativeStoreUnavailable,
+        SandboxLoginRequired, SandboxLoginUnsupported, SessionGone,
     };
     if error.is::<SandboxLoginRequired>()
         || error.is::<SandboxLoginUnsupported>()
         || error.is::<BeforeStartHookError>()
         || error.is::<SessionGone>()
         || error.is::<LifecycleReservationError>()
+        || error.is::<NativeStoreUnavailable>()
     {
         return launch_error_response("sandbox container for Terminal view", error);
     }
