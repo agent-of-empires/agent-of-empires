@@ -124,7 +124,9 @@ A PR is ready when all of these hold:
     context green. Read the contexts once with
     `gh api repos/$REPO/rules/branches/<baseRefName> --jq '.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[].context'`,
     and require each one in the `gh pr checks --required` report with a green
-    `bucket`. A required context missing from the report is not green.
+    `bucket`. A required context missing from the report is not green. An
+    empty list, or a failed lookup, is no evidence the base's checks are
+    green: treat the PR as not ready.
 
   Any other state (`BLOCKED`, `BEHIND`, `DIRTY`) is not ready;
 - `mergeable` is `MERGEABLE`;
