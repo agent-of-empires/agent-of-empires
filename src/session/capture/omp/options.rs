@@ -111,46 +111,49 @@ pub(crate) fn strip_startup_messages(command: &[String], extra_args: &str) -> Op
     let mut pending: Option<&str> = None;
     let mut index = 0;
     while index < boundary + argv.len() {
-        let arg = boundary_word(command, extra_args, &words, index);
+        let (word, raw) = boundary_word(command, extra_args, &argv, &words, index);
         if let Some(flag) = pending {
             pending = None;
-            if omp_flag_takes_value(flag, Some(arg)) {
+            if omp_flag_takes_value(flag, Some(word)) {
                 if index >= boundary {
-                    kept.push(arg);
+                    kept.push(raw);
                 }
                 index += 1;
                 continue;
             }
         }
-        if arg == "--" {
+        if word == "--" {
             break;
         }
-        if !arg.starts_with('-') || arg == "-" {
+        if !word.starts_with('-') || word == "-" {
             index += 1;
             continue;
         }
         if index >= boundary {
-            kept.push(arg);
+            kept.push(raw);
         }
-        pending = Some(arg);
+        pending = Some(word);
         index += 1;
     }
     Some(kept.join(" "))
 }
 
-/// The word at `index` of the launch command followed by the extra arguments.
-/// Extra words keep their original quoting.
+/// The word at `index` of the launch command followed by the extra arguments,
+/// as its decoded token and as the text to write back: extra words keep their
+/// original quoting, so a quoted `"--model"` is still recognized as an option.
 fn boundary_word<'a>(
     command: &'a [String],
     extra_args: &'a str,
+    argv: &'a [String],
     words: &[ShellWordInspection],
     index: usize,
-) -> &'a str {
+) -> (&'a str, &'a str) {
     match command.get(index) {
-        Some(word) => word.as_str(),
+        Some(word) => (word.as_str(), word.as_str()),
         None => {
-            let inspected = &words[index - command.len()];
-            &extra_args[inspected.start..inspected.end]
+            let offset = index - command.len();
+            let inspected = &words[offset];
+            (&argv[offset], &extra_args[inspected.start..inspected.end])
         }
     }
 }
@@ -440,6 +443,10 @@ mod tests {
             ("--cwd --model 'reply ok'", "--cwd --model"),
             // An optional value keeps a following required value intact.
             ("--plan --model haiku 'reply ok'", "--plan --model haiku"),
+            // A quoted option word is classified by its decoded token and keeps
+            // its quoting in the relaunch.
+            ("\"--model\" haiku 'reply ok'", "\"--model\" haiku"),
+            ("\"--\" 'reply ok'", ""),
         ] {
             assert_eq!(strip_alone(args).as_deref(), Some(expected), "{args}");
         }
