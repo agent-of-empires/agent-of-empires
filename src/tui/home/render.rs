@@ -4636,7 +4636,9 @@ impl HomeView {
             // On a session row Enter and Tab are complements: `default_attach_mode` routes
             // Enter to live-send or tmux attach and Tab does the other, so both labels resolve
             // here and can never advertise the same action. Acp rows ignore the setting and
-            // keep the plain "Attach" label. Mirrors `HelpOverlay`'s wording.
+            // keep the plain "Attach" label. The Suggested row takes both keys into its pane,
+            // so it advertises only Enter and the hints never repeat a label. Mirrors
+            // `HelpOverlay`'s wording.
             let on_suggested = self.on_suggested_row();
             let (enter_action_text, tab_action_text) = match self.flat_items.get(self.cursor) {
                 Some(Item::Group {
@@ -4660,7 +4662,7 @@ impl HomeView {
                         (Some("Attach"), Some("Live"))
                     }
                 }
-                Some(Item::Suggested { .. }) => (Some("Browse"), Some("Browse")),
+                Some(Item::Suggested { .. }) => (Some("Browse"), None),
                 None => (None, None),
             };
             // After another window took live control: its status, then the key that takes

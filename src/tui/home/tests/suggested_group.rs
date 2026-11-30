@@ -197,10 +197,13 @@ fn selecting_the_row_shows_the_list_in_the_preview_pane() {
         "do it",
         "↵ browse",
         "↵ Browse",
-        "⇥  Browse",
     ] {
         assert!(text.contains(expected), "{expected:?}: {text}");
     }
+    assert!(
+        !text.contains("⇥  Browse"),
+        "Tab is not advertised twice: {text}"
+    );
     let row = env.view.cursor;
     env.view.handle_key(key(KeyCode::Char('k')), None);
     assert_ne!(env.view.cursor, row, "Home's list keeps the keys");
