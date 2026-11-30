@@ -1665,7 +1665,9 @@ fn a_refused_send_keeps_its_text() {
                 }
                 _ => unreachable!(),
             }
-            assert_reopens_with_hello(&mut env, &id, case, refusal);
+            // Dropping the driver drops the queued preparation unanswered, so its outcome is unknown.
+            let unknown = matches!(refused, Refused::NativeWhilePreparing);
+            assert_reopens_with_hello(&mut env, &id, case, refusal, unknown);
             continue;
         }
         // The Daemon's refusal needs a stored row its snapshot can carry.
@@ -1745,13 +1747,20 @@ fn a_refused_send_keeps_its_text() {
                 .view
                 .finish_send(&id, "unused", LiveSendTarget::Agent, "hello", &lease),
         }
-        assert_reopens_with_hello(&mut env, &id, case, refusal);
+        assert_reopens_with_hello(&mut env, &id, case, refusal, false);
     }
 }
 
 /// The refusal shows over a waiting send dialog, and dismissing it reopens the dialog with
-/// "hello" for `id`, which Enter sends again.
-fn assert_reopens_with_hello(env: &mut TestEnv, id: &str, case: &str, refusal: &str) {
+/// "hello" for `id`, which Enter sends again. With `unknown`, the send's preparation has an
+/// unknown outcome, whose confirmation takes the first Enter; unlocking it leaves the dialog.
+fn assert_reopens_with_hello(
+    env: &mut TestEnv,
+    id: &str,
+    case: &str,
+    refusal: &str,
+    unknown: bool,
+) {
     assert_eq!(
         env.view.info_dialog.as_ref().map(|dialog| dialog.message()),
         Some(refusal),
@@ -1767,6 +1776,40 @@ fn assert_reopens_with_hello(env: &mut TestEnv, id: &str, case: &str, refusal: &
         env.view.send_message_dialog.is_some(),
         "{case}: the send dialog reopens"
     );
+    let confirm = |env: &TestEnv| {
+        env.view
+            .confirm_dialog
+            .as_ref()
+            .map(|dialog| dialog.action().to_owned())
+    };
+    if unknown {
+        assert_eq!(
+            confirm(env).as_deref(),
+            Some("resolve_indeterminate"),
+            "{case}: the preparation's unknown outcome asks to be resolved"
+        );
+        assert_eq!(
+            env.view.pending_indeterminate_resolution.as_deref(),
+            Some(id),
+            "{case}"
+        );
+        assert!(
+            env.view.handle_key(key(KeyCode::Enter), None).is_none(),
+            "{case}: Unlock"
+        );
+        assert!(
+            env.view.pending_indeterminate_resolution.is_none(),
+            "{case}: unlocked"
+        );
+        assert!(
+            env.view
+                .send_message_dialog
+                .as_ref()
+                .is_some_and(|dialog| !dialog.is_empty()),
+            "{case}: the send dialog keeps its text"
+        );
+    }
+    assert_eq!(confirm(env), None, "{case}");
     let resent = env.view.handle_key(key(KeyCode::Enter), None);
     assert!(
         matches!(&resent, Some(Action::SendMessage(session, message)) if session == id && message == "hello"),
@@ -1904,7 +1947,7 @@ fn a_send_draft_belongs_to_its_session_until_sent() {
         "row-trashed",
         "row-purged",
     ] {
-        let (mut env, _native, ids) = a_pending_send(2, "hello");
+        let (mut env, mut native, ids) = a_pending_send(2, "hello");
         let (id, other) = (ids[0].clone(), ids[1].clone());
         env.view.select_session_by_id(&other);
         env.view.reconcile_native_attachment();
@@ -1926,6 +1969,31 @@ fn a_send_draft_belongs_to_its_session_until_sent() {
                 let Some(Action::SendMessage(_, message)) = sent else {
                     panic!("{case}: {sent:?}");
                 };
+                // The superseded preparation stays pending until the runtime answers it and a
+                // snapshot at that cursor applies; a resend before then is refused, text kept.
+                let SessionFeedResult::Snapshot(snapshot) =
+                    super::session_feed_tests::daemon_snapshot(&env.view, &id, "Idle")
+                else {
+                    unreachable!()
+                };
+                let target = crate::daemon::TerminalTarget {
+                    tmux_session: "unused".into(),
+                    status: crate::daemon::TerminalTargetStatus::Alive,
+                    lifecycle_generation: 0,
+                    profile: "test".into(),
+                };
+                assert!(
+                    native(Ok(snapshot.cursor.clone()), Some(target)).is_some(),
+                    "{case}: the first preparation was pending"
+                );
+                env.view
+                    .session_feed
+                    .publish_for_test(SessionFeedResult::Snapshot(snapshot));
+                env.view.apply_session_feed();
+                assert!(
+                    !env.view.session_feed.any_pending(),
+                    "{case}: answered and settled"
+                );
                 env.view.select_session_by_id(&id);
                 env.view
                     .prepare_send_target(&id, LiveSendTarget::Agent, message, None)
