@@ -211,7 +211,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             "/api/sessions/{id}/unread",
             patch(api::update_session_unread).layer(read_only.clone()),
         )
-        .route("/api/sessions/{id}/stop", post(api::stop_session))
+        .route(
+            "/api/sessions/{id}/stop",
+            post(api::stop_session).layer(read_only.clone()),
+        )
         .route(
             "/api/sessions/{id}/smart-rename",
             post(api::force_smart_rename),
@@ -688,7 +691,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             "/api/sessions/{id}/acp/prompt/diff-comments",
             post(api::acp_prompt_diff_comments).layer(read_only.clone()),
         )
-        .route("/api/sessions/{id}/acp/cancel", post(api::acp_cancel))
+        .route(
+            "/api/sessions/{id}/acp/cancel",
+            post(api::acp_cancel).layer(read_only.clone()),
+        )
         .route(
             "/api/sessions/{id}/acp/cancel/{if_turn_seq}",
             post(api::acp_cancel_turn),
