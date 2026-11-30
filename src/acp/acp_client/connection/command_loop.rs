@@ -392,7 +392,9 @@ impl Session {
             return;
         }
         {
-            let _gate = shared.aoe.lifecycle_gate.lock().await;
+            let Ok(_gate) = shared.aoe.lifecycle_gate.try_lock() else {
+                return;
+            };
             for event in shared.aoe.lapsed_events(now_ms()) {
                 shared.emit(event).await;
             }

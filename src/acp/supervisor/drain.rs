@@ -569,21 +569,6 @@ impl<S: BroadcastSink> Drain<S> {
                     established = true;
                     end.startup_rate_limited = false;
                     self.recovery = None;
-                    // A new connection retires the degraded notice, so a degraded worker re-asserts it.
-                    let degraded = worker_registry::load(&self.session_id)
-                        .ok()
-                        .flatten()
-                        .and_then(|record| record.degraded);
-                    if let Some(name) = degraded {
-                        let mut notice = proxy_degraded_notice(&name);
-                        if matches!(
-                            self.publish_owned(lease, &mut notice, None).await,
-                            OwnedPublication::Superseded
-                        ) {
-                            end.superseded = true;
-                            return end;
-                        }
-                    }
                 }
                 _ => {}
             }

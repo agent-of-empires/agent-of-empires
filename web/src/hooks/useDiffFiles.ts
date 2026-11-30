@@ -110,7 +110,8 @@ export function useDiffFiles(
 
   useEffect(() => {
     // The badge may have loaded the diff before the panel opened. Don't wait for another poll.
-    if (!enabled || !sessionId || lastFingerprintRef.current === "" || diffPanelSeenForRef.current === sessionId) return;
+    if (!enabled || !sessionId || lastFingerprintRef.current === "" || diffPanelSeenForRef.current === sessionId)
+      return;
     diffPanelSeenForRef.current = sessionId;
     reportTelemetrySeen("diff_panel");
   }, [enabled, sessionId, revision]);
