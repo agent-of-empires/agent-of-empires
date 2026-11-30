@@ -26,7 +26,7 @@ pub struct Elicitation {
     /// Tool call this elicitation belongs to, when the agent scoped it to
     /// one.
     pub tool_call_id: Option<String>,
-    #[serde(flatten)]
+    #[serde(flatten, deserialize_with = "kind_or_form")]
     pub kind: ElicitationKind,
     pub requested_at: Timestamp,
     pub resolved: Option<ResolvedElicitation>,
@@ -44,6 +44,16 @@ pub enum ElicitationKind {
         url: String,
         elicitation_id: String,
     },
+}
+
+/// Older peers omit `mode`; read those as forms.
+fn kind_or_form<'de, D: serde::Deserializer<'de>>(d: D) -> Result<ElicitationKind, D::Error> {
+    use serde::de::Error;
+    let mut fields = serde_json::Map::deserialize(d)?;
+    fields
+        .entry("mode")
+        .or_insert_with(|| serde_json::Value::String("form".into()));
+    ElicitationKind::deserialize(serde_json::Value::Object(fields)).map_err(D::Error::custom)
 }
 
 /// One field of the elicitation form.
@@ -1292,5 +1302,13 @@ mod tests {
         assert_eq!(f["mode"], "form");
         assert!(f["questions"].is_array());
         assert_eq!(serde_json::from_value::<Elicitation>(v).unwrap(), e);
+    }
+
+    #[test]
+    fn missing_mode_reads_as_form() {
+        let form = sample_form();
+        let mut v = serde_json::to_value(&form).unwrap();
+        v.as_object_mut().unwrap().remove("mode");
+        assert_eq!(serde_json::from_value::<Elicitation>(v).unwrap(), form);
     }
 }
