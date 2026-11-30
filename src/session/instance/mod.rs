@@ -60,6 +60,8 @@ mod identity_sidecar;
 mod kill;
 mod last_error;
 mod launch_command;
+#[cfg(test)]
+pub(crate) mod persisted_sample;
 mod prime_capture;
 
 /// Identity extension shared by supported agents. AoE writes it to the app

@@ -2,6 +2,8 @@
 //! container, and settings-schema layers that derive from it.
 
 pub(crate) mod container_config;
+#[cfg(test)]
+pub(crate) mod persisted_sample;
 pub mod profile_config;
 pub mod repo_config;
 pub mod settings_schema;

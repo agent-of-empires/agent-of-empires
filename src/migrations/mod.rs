@@ -3,6 +3,8 @@
 
 mod config_file;
 mod legacy_scope_recovery;
+#[cfg(test)]
+mod persisted_shapes;
 pub mod progress;
 pub(crate) mod recovery;
 mod sessions_file;
