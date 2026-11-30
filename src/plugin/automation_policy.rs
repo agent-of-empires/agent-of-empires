@@ -69,6 +69,14 @@ fn classify_mode_with(
     let reviewed = crate::acp::agent_profiles::is_reviewed(agent_key);
 
     let Some(mode_id) = mode_id else {
+        // The adapter starts in a mode of its own choosing, so a plugin's omission is as risky
+        // as the riskiest mode it declares.
+        let riskiest = [ApprovalClass::Unattended, ApprovalClass::Guarded]
+            .into_iter()
+            .find(|class| declared.iter().any(|mode| mode.approval_class == *class));
+        if let Some(class) = riskiest {
+            return ModeDecision::Class(class);
+        }
         return ModeDecision::Class(if reviewed {
             ApprovalClass::Interactive
         } else {
@@ -458,6 +466,11 @@ mod tests {
         assert_eq!(class("claude-code", "default"), Class(Unattended));
         assert_eq!(class("claude", "yolo"), Class(Unattended));
         assert_eq!(class("claude", "plan"), Class(Guarded));
+        // Omitting the mode starts the adapter in a mode the takeover declares unattended.
+        assert_eq!(
+            classify_mode("claude", None, None, &registry, &session),
+            Class(Unattended)
+        );
     }
 
     #[test]
