@@ -1867,144 +1867,105 @@ mod tests {
         }
     }
 
-    /// Stop A claims and writes the Stopped; stop B, arriving mid-write,
-    /// finds the claim and publishes nothing.
+    /// A second stop arriving while the first's `Stopped` write is paused
+    /// finds the claim, and a failed write is retried once from the orphans.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[serial_test::serial]
-    async fn a_second_stop_during_the_inline_write_publishes_nothing() {
+    async fn a_second_stop_during_a_paused_stopped_write_leaves_one_stopped() {
+        enum Pause {
+            /// The inline `Stopped` write itself.
+            Write,
+            /// A failed write, before its claim is reopened.
+            ClaimReopen,
+        }
+        struct Case {
+            name: &'static str,
+            fail_write: bool,
+            pause: Pause,
+            /// A teardown pass runs while the write is paused.
+            retry_mid_write: bool,
+            retries_after: usize,
+        }
+        let cases = [
+            Case {
+                name: "second stop mid-write publishes nothing",
+                fail_write: false,
+                pause: Pause::Write,
+                retry_mid_write: true,
+                retries_after: 1,
+            },
+            Case {
+                name: "failed write after retirement is retried from the orphans",
+                fail_write: true,
+                pause: Pause::Write,
+                retry_mid_write: false,
+                retries_after: 1,
+            },
+            Case {
+                name: "lease retiring before the claim reopens",
+                fail_write: true,
+                pause: Pause::ClaimReopen,
+                retry_mid_write: false,
+                retries_after: 2,
+            },
+        ];
         let _home = isolate_home();
-        let (inner, store, _rx, _store_tmp) = channel_sink();
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        let sink = Arc::new(StoppedHook {
-            inner,
-            hook: std::sync::Mutex::new(Some(Box::new(move || {
+        for case in cases {
+            let (inner, store, _rx, _store_tmp) = channel_sink();
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let paused: Box<dyn FnOnce() + Send> = Box::new(move || {
                 entered_tx.send(()).unwrap();
                 release_rx.recv().unwrap();
-            }))),
-            fail_hooked_write: false,
-        });
-        let sup = Arc::new(Supervisor::new(sink));
-        let id = "claimed-stopped";
-        let (client, _client_tx) =
-            crate::acp::acp_client::AcpClient::fake_for_test(AcpSessionId(id.into()));
-        let lease = sup
-            .test_install_handle(id, client, WorkerKind::Attached, None)
-            .await;
-        lease.set_carried_prompts(crate::acp::acp_client::CarriedPrompts::for_test(&["a"]));
-        let first = {
-            let sup = Arc::clone(&sup);
-            tokio::spawn(async move { sup.shutdown(id).await })
-        };
-        tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
-            .await
-            .unwrap();
-        // A is paused in its write with the claim recorded.
-        sup.shutdown(id).await.unwrap();
-        sup.retry_pending_teardowns().await;
-        release_tx.send(()).unwrap();
-        // B already tore the worker down, so A has nothing left to stop.
-        let _ = first.await.unwrap();
-        sup.retry_pending_teardowns().await;
-        let stopped: Vec<_> = store
-            .replay_from(id, 0)
-            .into_iter()
-            .filter_map(|(_, event)| match event {
-                Event::Stopped { reason } => Some(reason),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(stopped, ["user_stopped"]);
-    }
-
-    /// A failed inline write after a concurrent stop retired the lease is
-    /// retried from the orphan set.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[serial_test::serial]
-    async fn a_failed_inline_write_after_retirement_is_retried_from_the_orphans() {
-        let _home = isolate_home();
-        let (inner, store, _rx, _store_tmp) = channel_sink();
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        let sink = Arc::new(StoppedHook {
-            inner,
-            hook: std::sync::Mutex::new(Some(Box::new(move || {
-                entered_tx.send(()).unwrap();
-                release_rx.recv().unwrap();
-            }))),
-            fail_hooked_write: true,
-        });
-        let sup = Arc::new(Supervisor::new(sink));
-        let id = "failed-after-retirement";
-        let (client, _client_tx) =
-            crate::acp::acp_client::AcpClient::fake_for_test(AcpSessionId(id.into()));
-        let lease = sup
-            .test_install_handle(id, client, WorkerKind::Attached, None)
-            .await;
-        lease.set_carried_prompts(crate::acp::acp_client::CarriedPrompts::for_test(&["a"]));
-        let first = {
-            let sup = Arc::clone(&sup);
-            tokio::spawn(async move { sup.shutdown(id).await })
-        };
-        tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
-            .await
-            .unwrap();
-        sup.shutdown(id).await.unwrap();
-        release_tx.send(()).unwrap();
-        let _ = first.await.unwrap();
-        sup.retry_pending_teardowns().await;
-        let stopped = store
-            .replay_from(id, 0)
-            .into_iter()
-            .filter(|(_, event)| matches!(event, Event::Stopped { .. }))
-            .count();
-        assert_eq!(stopped, 1);
-    }
-
-    /// A lease retiring between a failed inline write and the claim reopen
-    /// leaves the Stopped to the orphan retry, once.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[serial_test::serial]
-    async fn a_lease_retiring_before_the_claim_reopens_still_publishes_one_stopped() {
-        let _home = isolate_home();
-        let (inner, store, _rx, _store_tmp) = channel_sink();
-        let sink = Arc::new(StoppedHook {
-            inner,
-            hook: std::sync::Mutex::new(Some(Box::new(|| {}))),
-            fail_hooked_write: true,
-        });
-        let sup = Arc::new(Supervisor::new(sink));
-        let id = "retired-before-reopen";
-        let (client, _client_tx) =
-            crate::acp::acp_client::AcpClient::fake_for_test(AcpSessionId(id.into()));
-        let lease = sup
-            .test_install_handle(id, client, WorkerKind::Attached, None)
-            .await;
-        lease.set_carried_prompts(crate::acp::acp_client::CarriedPrompts::for_test(&["a"]));
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        *sup.claim_reopen_hook.lock().unwrap() = Some(Box::new(move || {
-            entered_tx.send(()).unwrap();
-            release_rx.recv().unwrap();
-        }));
-        let first = {
-            let sup = Arc::clone(&sup);
-            tokio::spawn(async move { sup.shutdown(id).await })
-        };
-        tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
-            .await
-            .unwrap();
-        sup.shutdown(id).await.unwrap();
-        release_tx.send(()).unwrap();
-        let _ = first.await.unwrap();
-        sup.retry_pending_teardowns().await;
-        sup.retry_pending_teardowns().await;
-        let stopped = store
-            .replay_from(id, 0)
-            .into_iter()
-            .filter(|(_, event)| matches!(event, Event::Stopped { .. }))
-            .count();
-        assert_eq!(stopped, 1);
+            });
+            let (write_hook, reopen_hook): (Box<dyn FnOnce() + Send>, _) = match case.pause {
+                Pause::Write => (paused, None),
+                Pause::ClaimReopen => (Box::new(|| {}), Some(paused)),
+            };
+            let sink = Arc::new(StoppedHook {
+                inner,
+                hook: std::sync::Mutex::new(Some(write_hook)),
+                fail_hooked_write: case.fail_write,
+            });
+            let sup = Arc::new(Supervisor::new(sink));
+            let id = "paused-stopped-write";
+            let (client, _client_tx) =
+                crate::acp::acp_client::AcpClient::fake_for_test(AcpSessionId(id.into()));
+            let lease = sup
+                .test_install_handle(id, client, WorkerKind::Attached, None)
+                .await;
+            lease.set_carried_prompts(crate::acp::acp_client::CarriedPrompts::for_test(&["a"]));
+            if let Some(hook) = reopen_hook {
+                *sup.claim_reopen_hook.lock().unwrap() = Some(hook);
+            }
+            let first = {
+                let sup = Arc::clone(&sup);
+                tokio::spawn(async move { sup.shutdown(id).await })
+            };
+            tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+                .await
+                .unwrap();
+            // The first stop is paused with its claim recorded.
+            sup.shutdown(id).await.unwrap();
+            if case.retry_mid_write {
+                sup.retry_pending_teardowns().await;
+            }
+            release_tx.send(()).unwrap();
+            // The second stop already tore the worker down.
+            let _ = first.await.unwrap();
+            for _ in 0..case.retries_after {
+                sup.retry_pending_teardowns().await;
+            }
+            let stopped: Vec<_> = store
+                .replay_from(id, 0)
+                .into_iter()
+                .filter_map(|(_, event)| match event {
+                    Event::Stopped { reason } => Some(reason),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(stopped, ["user_stopped"], "{}", case.name);
+        }
     }
 
     /// A stop racing the abandon, mid-write, finds nothing left to own.
@@ -2014,27 +1975,29 @@ mod tests {
         let _home = isolate_home();
         let (inner, store, _rx, _store_tmp) = channel_sink();
         let carried = crate::acp::acp_client::CarriedPrompts::for_test(&["a"]);
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
         let (raced_tx, raced_rx) = std::sync::mpsc::channel();
         let racer = carried.clone();
         let sink = Arc::new(StoppedHook {
             inner,
             hook: std::sync::Mutex::new(Some(Box::new(move || {
-                let (done_tx, done_rx) = std::sync::mpsc::channel();
                 std::thread::spawn(move || {
-                    let _ = done_tx.send(racer.close_and_clear());
+                    started_tx.send(()).unwrap();
+                    let _ = raced_tx.send(racer.close_and_clear());
                 });
-                // Unblocked at once without the lock; otherwise it waits for it.
-                let _ = raced_tx.send(
-                    done_rx
-                        .recv_timeout(std::time::Duration::from_millis(300))
-                        .ok(),
-                );
+                // The racer is running; it can finish only after the write.
+                started_rx
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("the racing stop starts");
             }))),
             fail_hooked_write: false,
         });
         let sup = Supervisor::new(sink);
         sup.abandon_carried_prompts("racing-stop", &carried);
-        assert_ne!(raced_rx.recv().unwrap(), Some(true), "a second owner");
+        let owned = raced_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the racing stop finishes once the write does");
+        assert!(!owned, "a second owner");
         let stopped = store
             .replay_from("racing-stop", 0)
             .into_iter()
@@ -2113,71 +2076,48 @@ mod tests {
         }
     }
 
-    /// With no lease, a failed abandon append is retried by the periodic pass.
+    /// A failed abandon append is retried once: by the periodic pass with no
+    /// lease, or through the lease's stop debt.
     #[tokio::test]
     #[serial_test::serial]
-    async fn a_failed_abandon_append_without_a_lease_is_retried_by_the_teardown_pass() {
+    async fn a_failed_abandon_append_is_retried_once() {
         let _home = isolate_home();
-        let (inner, store, _rx, _store_tmp) = channel_sink();
-        let sink = Arc::new(CompletionAppendFailure {
-            inner,
-            fail_stopped: true,
-            failed: std::sync::atomic::AtomicBool::new(false),
-        });
-        let sup = Supervisor::new(sink);
-        let id = "abandoned-carried";
-        let carried = crate::acp::acp_client::CarriedPrompts::for_test(&["a"]);
-        sup.abandon_carried_prompts(id, &carried);
-        sup.retry_pending_teardowns().await;
-        let stopped = store
-            .replay_from(id, 0)
-            .into_iter()
-            .filter(|(_, event)| matches!(event, Event::Stopped { .. }))
-            .count();
-        assert_eq!(stopped, 1);
-        assert!(carried.is_empty());
-        sup.retry_pending_teardowns().await;
-        assert_eq!(
-            store
-                .replay_from(id, 0)
-                .into_iter()
-                .filter(|(_, event)| matches!(event, Event::Stopped { .. }))
-                .count(),
-            1
-        );
-    }
-
-    /// A failed abandon append with a lease is owed to its stop debt.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_failed_abandon_append_with_a_lease_is_retried_once() {
-        let _home = isolate_home();
-        let (inner, store, _rx, _store_tmp) = channel_sink();
-        let sink = Arc::new(CompletionAppendFailure {
-            inner,
-            fail_stopped: true,
-            failed: std::sync::atomic::AtomicBool::new(false),
-        });
-        let sup = Supervisor::new(sink);
-        let id = "abandoned-with-lease";
-        let carried = crate::acp::acp_client::CarriedPrompts::for_test(&["a"]);
-        let (client, _client_tx) =
-            crate::acp::acp_client::AcpClient::fake_for_test(AcpSessionId(id.into()));
-        let lease = sup
-            .test_install_handle(id, client, WorkerKind::Attached, None)
-            .await;
-        sup.abandon_carried_prompts(id, &carried);
-        let debt = lease.pending_stop_completion().expect("Stopped is owed");
-        assert_eq!(debt.terminal, StopTerminal::Publish);
-        sup.shutdown(id).await.unwrap();
-        sup.retry_pending_teardowns().await;
-        let stopped = store
-            .replay_from(id, 0)
-            .into_iter()
-            .filter(|(_, event)| matches!(event, Event::Stopped { .. }))
-            .count();
-        assert_eq!(stopped, 1);
-        assert!(carried.is_empty());
+        for with_lease in [false, true] {
+            let (inner, store, _rx, _store_tmp) = channel_sink();
+            let sink = Arc::new(CompletionAppendFailure {
+                inner,
+                fail_stopped: true,
+                failed: std::sync::atomic::AtomicBool::new(false),
+            });
+            let sup = Supervisor::new(sink);
+            let id = "abandoned-carried";
+            let carried = crate::acp::acp_client::CarriedPrompts::for_test(&["a"]);
+            if with_lease {
+                let (client, _client_tx) =
+                    crate::acp::acp_client::AcpClient::fake_for_test(AcpSessionId(id.into()));
+                let lease = sup
+                    .test_install_handle(id, client, WorkerKind::Attached, None)
+                    .await;
+                sup.abandon_carried_prompts(id, &carried);
+                let debt = lease.pending_stop_completion().expect("Stopped is owed");
+                assert_eq!(debt.terminal, StopTerminal::Publish);
+                sup.shutdown(id).await.unwrap();
+            } else {
+                sup.abandon_carried_prompts(id, &carried);
+            }
+            sup.retry_pending_teardowns().await;
+            let stopped = || {
+                store
+                    .replay_from(id, 0)
+                    .into_iter()
+                    .filter(|(_, event)| matches!(event, Event::Stopped { .. }))
+                    .count()
+            };
+            assert_eq!(stopped(), 1, "with_lease: {with_lease}");
+            assert!(carried.is_empty());
+            sup.retry_pending_teardowns().await;
+            assert_eq!(stopped(), 1, "with_lease: {with_lease}");
+        }
     }
 
     /// A lease retiring during a failed abandon write hands its Stopped debt
@@ -2227,32 +2167,6 @@ mod tests {
         assert_eq!(stopped, ["user_stopped"]);
     }
 
-    /// A stop that took an orphaned `Stopped` and failed its inline write
-    /// with no lease parks it again for the periodic pass.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_failed_inline_write_without_a_lease_is_retried_by_the_teardown_pass() {
-        let _home = isolate_home();
-        let (inner, store, _rx, _store_tmp) = channel_sink();
-        let sink = Arc::new(CompletionAppendFailure {
-            inner,
-            fail_stopped: true,
-            failed: std::sync::atomic::AtomicBool::new(false),
-        });
-        let sup = Supervisor::new(sink.clone());
-        let id = "orphan-inline-failure";
-        lock_recover(&sup.orphan_stops).insert(id.into(), false);
-        let _ = sup.shutdown(id).await;
-        assert!(sink.failed.load(std::sync::atomic::Ordering::SeqCst));
-        sup.retry_pending_teardowns().await;
-        let stopped = store
-            .replay_from(id, 0)
-            .into_iter()
-            .filter(|(_, event)| matches!(event, Event::Stopped { .. }))
-            .count();
-        assert_eq!(stopped, 1);
-    }
-
     /// Deleting a session drops its owed `Stopped`.
     #[tokio::test]
     #[serial_test::serial]
@@ -2266,31 +2180,43 @@ mod tests {
         assert!(lock_recover(&sup.orphan_stops).is_empty());
     }
 
-    /// A failed append stays owed for the next pass, which publishes it once.
+    /// A failed append of an orphaned `Stopped`, from a stop's inline write
+    /// or the periodic drain, stays owed for the next pass, which publishes
+    /// it once.
     #[tokio::test]
     #[serial_test::serial]
-    async fn a_failed_orphan_drain_keeps_the_stopped_owed() {
+    async fn a_failed_orphan_append_keeps_the_stopped_owed() {
         let _home = isolate_home();
-        let (inner, store, _rx, _store_tmp) = channel_sink();
-        let sink = Arc::new(CompletionAppendFailure {
-            inner,
-            fail_stopped: true,
-            failed: std::sync::atomic::AtomicBool::new(false),
-        });
-        let sup = Supervisor::new(sink);
-        let id = "orphan-drain-failure";
-        lock_recover(&sup.orphan_stops).insert(id.into(), false);
-        sup.retry_pending_teardowns().await;
-        assert!(lock_recover(&sup.orphan_stops).contains_key(id));
-        assert!(store.replay_from(id, 0).is_empty());
-        sup.retry_pending_teardowns().await;
-        assert!(lock_recover(&sup.orphan_stops).is_empty());
-        let stopped = store
-            .replay_from(id, 0)
-            .into_iter()
-            .filter(|(_, event)| matches!(event, Event::Stopped { .. }))
-            .count();
-        assert_eq!(stopped, 1);
+        for via_stop in [true, false] {
+            let (inner, store, _rx, _store_tmp) = channel_sink();
+            let sink = Arc::new(CompletionAppendFailure {
+                inner,
+                fail_stopped: true,
+                failed: std::sync::atomic::AtomicBool::new(false),
+            });
+            let sup = Supervisor::new(sink.clone());
+            let id = "orphan-append-failure";
+            lock_recover(&sup.orphan_stops).insert(id.into(), false);
+            if via_stop {
+                let _ = sup.shutdown(id).await;
+            } else {
+                sup.retry_pending_teardowns().await;
+            }
+            assert!(
+                sink.failed.load(std::sync::atomic::Ordering::SeqCst),
+                "via_stop: {via_stop}"
+            );
+            assert!(lock_recover(&sup.orphan_stops).contains_key(id));
+            assert!(store.replay_from(id, 0).is_empty());
+            sup.retry_pending_teardowns().await;
+            assert!(lock_recover(&sup.orphan_stops).is_empty());
+            let stopped = store
+                .replay_from(id, 0)
+                .into_iter()
+                .filter(|(_, event)| matches!(event, Event::Stopped { .. }))
+                .count();
+            assert_eq!(stopped, 1, "via_stop: {via_stop}");
+        }
     }
 
     /// One consumer owns an orphan at a time, and a forget mid-settle sticks.
@@ -2363,6 +2289,7 @@ mod tests {
             .any(|(_, event)| matches!(event, Event::Stopped { .. })));
     }
 
+    /// The winner's claim is reopened for the retry when its write fails.
     #[tokio::test]
     #[serial_test::serial]
     async fn a_failed_stopped_write_for_carried_prompts_is_retried() {
@@ -2417,37 +2344,6 @@ mod tests {
             assert!(finish_stop_completion(&*inner, &seqs, &racer_lease));
         }));
         sup.shutdown(id).await.unwrap();
-        sup.retry_pending_teardowns().await;
-        let stopped = store
-            .replay_from(id, 0)
-            .into_iter()
-            .filter(
-                |(_, event)| matches!(event, Event::Stopped { reason } if reason == "user_stopped"),
-            )
-            .count();
-        assert_eq!(stopped, 1);
-    }
-
-    /// The winner's claim is reopened for the retry when its write fails.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_failed_inline_write_reopens_the_claim_for_the_retry() {
-        let _home = isolate_home();
-        let (inner, store, _rx, _store_tmp) = channel_sink();
-        let sink = Arc::new(CompletionAppendFailure {
-            inner,
-            fail_stopped: true,
-            failed: std::sync::atomic::AtomicBool::new(false),
-        });
-        let sup = Supervisor::new(sink.clone());
-        let id = "reopened-claim";
-        let (client, _client_tx) =
-            crate::acp::acp_client::AcpClient::fake_for_test(AcpSessionId(id.into()));
-        sup.test_install_handle(id, client, WorkerKind::Attached, None)
-            .await
-            .set_carried_prompts(crate::acp::acp_client::CarriedPrompts::for_test(&["a"]));
-        sup.shutdown(id).await.unwrap();
-        assert!(sink.failed.load(std::sync::atomic::Ordering::SeqCst));
         sup.retry_pending_teardowns().await;
         let stopped = store
             .replay_from(id, 0)
