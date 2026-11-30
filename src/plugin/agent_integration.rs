@@ -101,6 +101,22 @@ static REPORT_FAILURES_WARNED: std::sync::LazyLock<
 /// daemon bounds it while a live session at worst repeats one warning.
 const REPORT_FAILURES_WARNED_MAX: usize = 1024;
 
+/// True when `key` is new. A full set is cleared only for a new key, so
+/// revisiting known keys never logs again.
+fn first_sighting<K: Eq + std::hash::Hash>(
+    seen: &mut std::collections::HashSet<K>,
+    key: K,
+    max: usize,
+) -> bool {
+    if seen.contains(&key) {
+        return false;
+    }
+    if seen.len() >= max {
+        seen.clear();
+    }
+    seen.insert(key)
+}
+
 /// An unusable report is an owned `Unknown` whichever kind it is, so the only
 /// thing that distinguishes them is what the operator should do next. Keyed per
 /// session: a later session failing the same way is a separate event and still
@@ -109,10 +125,11 @@ fn warn_unusable_report(instance_id: &str, tool: &str, failure: &ReportFailure) 
     let mut warned = REPORT_FAILURES_WARNED
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    if warned.len() >= REPORT_FAILURES_WARNED_MAX {
-        warned.clear();
-    }
-    if !warned.insert((instance_id.to_owned(), tool.to_owned(), failure.kind)) {
+    if !first_sighting(
+        &mut warned,
+        (instance_id.to_owned(), tool.to_owned(), failure.kind),
+        REPORT_FAILURES_WARNED_MAX,
+    ) {
         return;
     }
     tracing::warn!(
@@ -1493,6 +1510,18 @@ pub fn respond(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn known_keys_stay_deduplicated_at_capacity() {
+        let mut seen = std::collections::HashSet::new();
+        assert!(first_sighting(&mut seen, "a", 2));
+        assert!(first_sighting(&mut seen, "b", 2));
+        assert!(!first_sighting(&mut seen, "a", 2));
+        assert!(!first_sighting(&mut seen, "b", 2));
+        assert_eq!(seen.len(), 2);
+        assert!(first_sighting(&mut seen, "c", 2));
+        assert_eq!(seen.len(), 1);
+    }
+
     use super::*;
     use std::time::SystemTime;
 
