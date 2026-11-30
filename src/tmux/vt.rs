@@ -534,6 +534,12 @@ fn read_raw(fd: std::os::fd::RawFd, buf: &mut [u8]) -> std::io::Result<usize> {
 }
 
 pub(crate) fn run_pipe(socket: &str) -> std::io::Result<()> {
+    run_pipe_from(libc::STDIN_FILENO, socket)
+}
+
+/// Returns as soon as the reader closes the socket, even with the pane idle;
+/// tmux then clears the pipe because this process exits.
+fn run_pipe_from(stdin_fd: std::os::fd::RawFd, socket: &str) -> std::io::Result<()> {
     use std::io::Write;
     let sock_r = UnixStream::connect(socket)?;
     let sock_w = sock_r.try_clone()?;
@@ -545,8 +551,8 @@ pub(crate) fn run_pipe(socket: &str) -> std::io::Result<()> {
         .and_then(|p| UnixStream::connect(p).ok());
 
     // stdin (pane output) -> socket
-    let pump_out = std::thread::spawn(move || {
-        pump_pane_output(libc::STDIN_FILENO, &sock_w, ctl.as_ref());
+    std::thread::spawn(move || {
+        pump_pane_output(stdin_fd, &sock_w, ctl.as_ref());
         let _ = sock_w.shutdown(std::net::Shutdown::Write);
     });
 
@@ -566,7 +572,6 @@ pub(crate) fn run_pipe(socket: &str) -> std::io::Result<()> {
             Err(_) => break,
         }
     }
-    let _ = pump_out.join();
     Ok(())
 }
 
@@ -3472,6 +3477,9 @@ impl VtChannel {
         if let Some(reader) = self.reader.lock().unwrap().take() {
             let _ = reader.join();
         }
+        // The reader's end is closed; drop ours so the forwarder sees EOF.
+        *self.stream.lock().unwrap() = None;
+        self.drain.lock().unwrap().stream = None;
         let _ = std::fs::remove_dir_all(&self.sock_dir);
     }
 }
@@ -6806,50 +6814,11 @@ mod tests {
 
         // `replace`: a user pipe-pane lands before shutdown. `alive` is the
         // reader flag, which shutdown must not depend on. `unset_pid` drops
-        // the recorded pid, as for a pane armed by an older binary. Without
-        // `pane_pipe_pid` ownership cannot be verified, so the observer
-        // arm must refuse and leave no pipe behind.
-        let pid_supported = crate::tmux::test_helpers::pane_pipe_pid_supported(&pane);
-        if !pid_supported {
-            let owner = "osc-pid-less";
-            assert_eq!(
-                session.claim_vt_owner_with_deadline(
-                    owner,
-                    crate::tmux::session::VT_OWNER_TTL,
-                    &deadline
-                ),
-                OwnerClaim::Claimed
-            );
-            assert!(!session.arm_vt_pipe_if_owner_with_deadline(
-                owner,
-                &pane,
-                "-O",
-                "cat >/dev/null",
-                true,
-                &deadline,
-            ));
-            assert_eq!(show("#{pane_pipe}"), "0", "pid-less arm leaves no pipe");
-            for opt in ["@aoe_vt_owner", "@aoe_vt_pipe_owner", "@aoe_vt_pipe_pid"] {
-                assert_eq!(show(&format!("#{{{opt}}}")), "", "{opt} pid-less");
-            }
-            // The main channel replaces any pipe and still arms.
-            assert_eq!(
-                session.claim_vt_owner_with_deadline(
-                    owner,
-                    crate::tmux::session::VT_OWNER_TTL,
-                    &deadline
-                ),
-                OwnerClaim::Claimed
-            );
-            assert!(session.arm_vt_pipe_if_owner_with_deadline(
-                owner,
-                &pane,
-                "-O",
-                "cat >/dev/null",
-                false,
-                &deadline,
-            ));
-            session.release_vt_pipe_owner_with_deadline(owner, &pane, &deadline);
+        // the recorded pid, as for a pane armed by an older binary. Release
+        // closes a pipe only with `pane_pipe_pid`; the pid-less contract is
+        // covered by `osc52_shutdown_without_pipe_pid_leaves_a_replacement_open`.
+        if !crate::tmux::test_helpers::pane_pipe_pid_supported(&pane) {
+            eprintln!("Skipping test: tmux lacks pane_pipe_pid");
             return;
         }
         let rows = [
@@ -6914,6 +6883,141 @@ mod tests {
             }
             for opt in ["@aoe_vt_owner", "@aoe_vt_pipe_owner", "@aoe_vt_pipe_pid"] {
                 assert_eq!(show(&format!("#{{{opt}}}")), "", "{opt} {name}");
+            }
+            let _ = crate::tmux::tmux_command()
+                .args(["pipe-pane", "-t", &pane])
+                .output();
+        }
+    }
+
+    #[test]
+    fn forwarder_exits_when_the_reader_closes_an_idle_pane_socket() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock = dir.path().join("s.sock");
+        let listener = UnixListener::bind(&sock).expect("bind");
+        let mut fds = [0; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // Keeping the write end open models a pane with no output.
+        let _idle_pane =
+            unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fds[1]) };
+        let stdin_fd = fds[0];
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let path = sock.to_string_lossy().into_owned();
+        std::thread::spawn(move || {
+            let _ = run_pipe_from(stdin_fd, &path);
+            let _ = done_tx.send(());
+        });
+        let (conn, _) = listener.accept().expect("accept");
+        drop(conn);
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("forwarder lingered after the reader closed the socket");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn osc52_shutdown_without_pipe_pid_leaves_a_replacement_open() {
+        if !crate::tmux::test_helpers::tmux_available() || which::which("perl").is_err() {
+            eprintln!("Skipping test: tmux or perl not available");
+            return;
+        }
+        let guard = crate::tmux::test_helpers::TmuxTestSession::new("aoe_test_osc52_eof");
+        let mut args: Vec<String> = ["new-session", "-d", "-s", guard.name(), "cat"]
+            .iter()
+            .map(|arg| arg.to_string())
+            .collect();
+        crate::tmux::utils::append_pane_base_index_args(&mut args, guard.name());
+        let created = crate::tmux::tmux_command()
+            .args(&args)
+            .output()
+            .expect("tmux new-session");
+        assert!(created.status.success());
+        let pane = crate::tmux::test_helpers::only_pane_id(guard.name());
+        let session = crate::tmux::Session::from_name(guard.name());
+        let deadline = crate::tmux::TmuxCommandDeadline::new();
+
+        for (name, replace) in [("ours", false), ("replaced", true)] {
+            let owner = format!("osc-eof-{name}");
+            assert_eq!(
+                session.claim_vt_owner_with_deadline(
+                    &owner,
+                    crate::tmux::session::VT_OWNER_TTL,
+                    &deadline
+                ),
+                OwnerClaim::Claimed
+            );
+            let dir = tempfile::tempdir().expect("tempdir");
+            let sock_path = dir.path().join("s.sock");
+            let listener = UnixListener::bind(&sock_path).expect("bind");
+            let stop = Arc::new(AtomicBool::new(false));
+            let alive = Arc::new(AtomicBool::new(false));
+            let reader = {
+                let stop = stop.clone();
+                let alive = alive.clone();
+                std::thread::spawn(move || {
+                    run_osc52_reader(
+                        listener,
+                        stop,
+                        alive,
+                        Arc::new(Mutex::new(None)),
+                        Arc::new(AtomicU64::new(0)),
+                        Arc::new(tokio::sync::watch::channel(0u64).0),
+                    )
+                })
+            };
+            let forwarder = format!(
+                "perl -MIO::Socket::UNIX -e '$s = IO::Socket::UNIX->new(Peer => $ARGV[0]) or die; 1 while sysread($s, $b, 4096)' '{}'",
+                sock_path.display()
+            );
+            assert!(session.arm_vt_pipe_if_owner_with_deadline(
+                &owner, &pane, "-O", &forwarder, true, &deadline,
+            ));
+            let connect_by = Instant::now() + Duration::from_secs(5);
+            while !alive.load(Ordering::Relaxed) {
+                assert!(
+                    Instant::now() < connect_by,
+                    "{name}: forwarder never connected"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            if replace {
+                let replaced = crate::tmux::tmux_command()
+                    .args(["pipe-pane", "-O", "-t", &pane, "cat >/dev/null"])
+                    .output()
+                    .expect("user pipe-pane");
+                assert!(replaced.status.success());
+            }
+            let channel = Osc52Channel {
+                name: guard.name().to_string(),
+                owner_id: owner,
+                target: pane.clone(),
+                clipboard: Arc::new(Mutex::new(None)),
+                clipboard_seq: Arc::new(AtomicU64::new(0)),
+                alive,
+                output: Arc::new(tokio::sync::watch::channel(0u64).0),
+                stop,
+                reader: Mutex::new(Some(reader)),
+                sock_dir: dir.path().to_path_buf(),
+                sock_path,
+                last_owner_hb: Mutex::new(Instant::now()),
+            };
+            channel.shutdown_with_deadline(&deadline);
+            let piped = || crate::tmux::test_helpers::pane_field(&pane, "#{pane_pipe}");
+            if replace {
+                assert_eq!(piped(), "1", "the user's pipe survives shutdown");
+            } else {
+                let closed_by = Instant::now() + Duration::from_secs(5);
+                // tmux notices a dead pipe only when it next writes pane output.
+                while piped() != "0" {
+                    assert!(
+                        Instant::now() < closed_by,
+                        "forwarder EOF never closed the pipe"
+                    );
+                    let _ = crate::tmux::tmux_command()
+                        .args(["send-keys", "-t", &pane, "x"])
+                        .output();
+                    std::thread::sleep(Duration::from_millis(10));
+                }
             }
             let _ = crate::tmux::tmux_command()
                 .args(["pipe-pane", "-t", &pane])
