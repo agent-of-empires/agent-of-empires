@@ -27,7 +27,7 @@ use crate::tui::components::text::{
 };
 use crate::tui::home::icons::{
     ICON_ARCHIVED_SECTION, ICON_ERROR, ICON_IDLE, ICON_RUNNING, ICON_STOPPED, ICON_SUGGESTED,
-    ICON_WAITING,
+    ICON_UNKNOWN, ICON_WAITING,
 };
 use crate::tui::session_feed::MutationBlock;
 use crate::tui::styles::Theme;
@@ -66,7 +66,8 @@ fn status_icon(store: &SuggestionsFeed, item: &Item, theme: &Theme) -> (&'static
         Some(Status::Waiting) => (ICON_WAITING, style(theme.waiting)),
         Some(Status::Error | Status::Deleting) => (ICON_ERROR, style(theme.error)),
         Some(Status::Stopped) => (ICON_STOPPED, style(theme.dimmed)),
-        Some(Status::Idle | Status::Unknown) | None => (ICON_IDLE, style(theme.idle)),
+        Some(Status::Unknown) => (ICON_UNKNOWN, style(theme.idle)),
+        Some(Status::Idle) | None => (ICON_IDLE, style(theme.idle)),
     }
 }
 
