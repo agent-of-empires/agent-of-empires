@@ -696,6 +696,18 @@ async fn validate_restart_agent(
     Ok(())
 }
 
+async fn begin_stop_effects(
+    state: &AppState,
+    id: &str,
+) -> crate::acp::supervisor::StopRequestGuard {
+    let request = state
+        .acp_supervisor
+        .begin_stop_request(id, "user_stopped", None, false)
+        .await;
+    state.acp_supervisor.cancel_restart_request(id).await;
+    request
+}
+
 /// Stop the structured worker. `?if_turn_seq=n` stops only while the turn that
 /// began at event `n` is still running; otherwise it is a 409 `stale_target`.
 pub async fn shutdown_acp(
@@ -734,18 +746,20 @@ pub async fn shutdown_acp(
             if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
-            // Claim before any lifecycle effect, so a stale target is refused with
-            // nothing cancelled. The claim is rechecked where the worker is captured.
             let stop_claim = match claim_turn_for_stop(&state, &id, condition.if_turn_seq).await {
                 Ok(claim) => claim,
                 Err(resp) => return resp,
             };
-            let stop_request = state
-                .acp_supervisor
-                .begin_stop_request(&id, "user_stopped", None, false)
-                .await;
-            let cancelled_target = stop_request.cancelled_target();
-            state.acp_supervisor.cancel_restart_request(&id).await;
+            // Cancelling pending launches and restarts cannot be undone, so a
+            // conditional stop applies it only after the lock wait confirms its turn.
+            let conditional = condition.if_turn_seq.is_some();
+            let mut stop_request = None;
+            let mut cancelled_target = false;
+            if !conditional {
+                let request = begin_stop_effects(&state, &id).await;
+                cancelled_target = request.cancelled_target();
+                stop_request = Some(request);
+            }
             let Some(_submission) = state
                 .session_service
                 .prompt_submission_for_session(&id)
@@ -773,6 +787,12 @@ pub async fn shutdown_acp(
             if !stop_claim.holds() {
                 return stale_target_response(&state, &id).await;
             }
+            if conditional {
+                let request = begin_stop_effects(&state, &id).await;
+                cancelled_target = request.cancelled_target();
+                stop_request = Some(request);
+            }
+            let _stop_request = stop_request;
             match crate::server::api::sessions::stop_structured_with_commit(
                 &state,
                 instance.source_profile,
