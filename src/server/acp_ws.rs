@@ -539,6 +539,16 @@ impl ReplayDrain {
     }
 }
 
+async fn send_cursor_lost(socket: &mut WebSocket, since: u64, lowest: Option<u64>, highest: u64) {
+    let frame = serde_json::json!({
+        "kind": "cursor_outside_retained_history",
+        "since": since,
+        "lowest_seq": lowest,
+        "highest_seq": highest,
+    });
+    let _ = socket.send(Message::Text(frame.to_string().into())).await;
+}
+
 /// Replay the retained history page by page, fold it into both projections, and (unless the
 /// client opted out with `frames=0`) forward events with `seq > since` as `AcpBroadcastFrame`s.
 async fn drain_replay_into_socket(
@@ -551,17 +561,13 @@ async fn drain_replay_into_socket(
     let session_id = drain.session_id.clone();
     let session_id = session_id.as_str();
     let since = drain.since;
+    let mut reported = false;
     // Folds from seq 0, not from `since`, so state is rebuilt; only `seq > since` is forwarded.
     while let Some(to_forward) = drain.next_page(folds).await {
         // The snapshot is rebuilt from retained rows; tell the client its cursor is stale.
         if let Some((lowest, highest)) = drain.cursor_lost.take() {
-            let frame = serde_json::json!({
-                "kind": "cursor_outside_retained_history",
-                "since": since,
-                "lowest_seq": lowest,
-                "highest_seq": highest,
-            });
-            let _ = socket.send(Message::Text(frame.to_string().into())).await;
+            reported = true;
+            send_cursor_lost(socket, since, lowest, highest).await;
         }
         for (seq, event) in to_forward {
             let frame = AcpBroadcastFrame {
@@ -585,6 +591,10 @@ async fn drain_replay_into_socket(
         }
     }
     if drain.incomplete {
+        // The client's cursor already follows the frames forwarded before the failure.
+        if !reported && drain.forwarded_through > 0 {
+            send_cursor_lost(socket, since, None, drain.forwarded_through).await;
+        }
         return None;
     }
     let snapshot_seq = folds.last_applied_seq.max(since);
@@ -2228,6 +2238,103 @@ mod tests {
                 "since {since}"
             );
             drop(socket);
+            server.abort();
+            let _ = server.await;
+        }
+    }
+
+    #[tokio::test]
+    async fn incomplete_replay_after_forwarded_frames_resets_the_cursor_once_before_close() {
+        use futures_util::StreamExt;
+        let store = Arc::new(crate::acp::event_store::EventStore::temporary_for_test(10).unwrap());
+        for seq in 1..=4 {
+            store.record("s-1", seq, &Event::ThinkingStarted).unwrap();
+        }
+        // A frames=0 client forwarded nothing, so its cursor is intact.
+        for (forward_frames, expected_reset) in [(true, 1), (false, 0)] {
+            let store = Arc::clone(&store);
+            if !forward_frames {
+                store.test_set_unavailable(false);
+            }
+            let router = axum::Router::new().route(
+                "/",
+                axum::routing::get(move |ws: WebSocketUpgrade| async move {
+                    ws.on_upgrade(move |mut socket| async move {
+                        let seed = (AgentName(String::new()), None);
+                        let mut drain = ReplayDrain::new(
+                            Arc::clone(&store),
+                            "s-1",
+                            0,
+                            forward_frames,
+                            seed.clone(),
+                        );
+                        drain.page_rows = 2;
+                        let breaker = Arc::clone(&store);
+                        drain.between_reads = Some(Arc::new(move |after| {
+                            if after == 0 {
+                                breaker.test_set_unavailable(true);
+                            }
+                        }));
+                        let mut reduced = AcpState::new(AcpSessionId("s-1".into()), seed.0, seed.1);
+                        let mut transcript = TranscriptModel::new();
+                        let mut cold = ColdFieldCache::default();
+                        let mut folds = ConnectionFolds {
+                            reduced: &mut reduced,
+                            transcript: &mut transcript,
+                            cold: &mut cold,
+                            last_applied_seq: 0,
+                        };
+                        let done = drain_replay_into_socket(
+                            &mut socket,
+                            drain,
+                            SnapshotProjection::default(),
+                            &mut folds,
+                        )
+                        .await;
+                        assert!(done.is_none());
+                        let _ = socket
+                            .send(Message::Close(Some(replay_incomplete_close())))
+                            .await;
+                    })
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                axum::serve(listener, router).await.unwrap();
+            });
+            let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/"))
+                .await
+                .unwrap();
+            let mut kinds = Vec::new();
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while let Some(message) = socket.next().await {
+                    match message.unwrap() {
+                        tokio_tungstenite::tungstenite::Message::Text(text) => {
+                            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                            kinds.push(value["kind"].as_str().unwrap_or("event").to_string());
+                        }
+                        tokio_tungstenite::tungstenite::Message::Close(_) => break,
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("socket closes");
+            let resets = kinds
+                .iter()
+                .filter(|kind| *kind == "cursor_outside_retained_history")
+                .count();
+            assert_eq!(resets, expected_reset, "frames {forward_frames}: {kinds:?}");
+            if expected_reset == 1 {
+                assert_eq!(kinds.last().unwrap(), "cursor_outside_retained_history");
+            }
+            assert!(
+                !kinds
+                    .iter()
+                    .any(|k| k == "reduced_state" || k == "transcript_snapshot"),
+                "{kinds:?}"
+            );
             server.abort();
             let _ = server.await;
         }
