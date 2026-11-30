@@ -169,6 +169,10 @@ const GRID_REARM_WINDOW: Duration = Duration::from_secs(crate::tmux::VT_OWNER_TT
 /// Gap between those arming attempts.
 #[cfg(unix)]
 const GRID_REARM_RETRY: Duration = Duration::from_millis(250);
+/// Gap between snapshot observer arming retries. Each attempt costs one guarded
+/// `if-shell`, so this interval bounds the tmux load.
+#[cfg(unix)]
+const OBSERVER_RETRY: Duration = Duration::from_secs(2);
 
 /// One re-arm attempt: the lock is re-checked before and after acquiring so a
 /// socket that lost it never adopts the channel.
@@ -1141,7 +1145,9 @@ async fn handle_live_ws_inner(
     // Snapshot surfaces arm a raw observer that builds no grid. It carries OSC 52
     // and wakes the capture loop on pane output, so an idle pane is not polled.
     #[cfg(unix)]
-    let osc52 = if (transport == LiveTransport::Snapshot || clipboard_forward) && vt.is_none() {
+    let observer_wanted = transport == LiveTransport::Snapshot || clipboard_forward;
+    #[cfg(unix)]
+    let osc52 = if observer_wanted && vt.is_none() {
         let name = tmux_name.clone();
         tokio::task::spawn_blocking(move || crate::tmux::vt::Osc52Channel::acquire(&name))
             .await
@@ -1192,6 +1198,8 @@ async fn handle_live_ws_inner(
         let mut rearmed_vt = false;
         #[cfg(unix)]
         let mut last_grid_rearm = Instant::now() - GRID_REARM_RETRY;
+        #[cfg(unix)]
+        let mut last_observer_try = Instant::now();
         // Output of the snapshot observer; `None` polls. While it is live, a cycle
         // that is not `dirty` skips the capture and only runs maintenance.
         #[cfg(unix)]
@@ -1339,6 +1347,26 @@ async fn handle_live_ws_inner(
             #[cfg(unix)]
             if capture_osc52.as_ref().is_some_and(|ch| !ch.is_alive()) {
                 output_rx = None;
+            }
+            // A leftover pipe refuses the guarded arm until the pane next writes.
+            #[cfg(unix)]
+            if observer_retry_due(
+                observer_wanted && capture_vt.is_none() && capture_osc52.is_none(),
+                last_observer_try.elapsed(),
+            ) {
+                last_observer_try = Instant::now();
+                let name = capture_tmux.clone();
+                capture_osc52 = tokio::task::spawn_blocking(move || {
+                    crate::tmux::vt::Osc52Channel::acquire(&name)
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(ch) = capture_osc52.as_ref() {
+                    osc52_seen = ch.clipboard_sequence();
+                    output_rx = Some(ch.subscribe_output());
+                    dirty = true;
+                }
             }
             #[cfg(unix)]
             let idle_frame = {
@@ -2369,6 +2397,12 @@ fn capture_due(observed: bool, dirty: bool, wake: Wake) -> bool {
     !observed || dirty || wake != Wake::Timeout
 }
 
+/// Whether a missing snapshot observer is due another arming attempt.
+#[cfg(unix)]
+fn observer_retry_due(missing: bool, since_last: Duration) -> bool {
+    missing && since_last >= OBSERVER_RETRY
+}
+
 /// The observer pipes pane 0 only, so only a single-pane window is skippable.
 #[cfg(unix)]
 fn pane_observed(has_observer: bool, pane_count: Option<u16>) -> bool {
@@ -2587,6 +2621,23 @@ mod tests {
                 capture_due(observed, dirty, wake),
                 due,
                 "{observed} {dirty} {wake:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn observer_retry_waits_out_its_interval_and_stops_once_armed() {
+        let cases = [
+            (true, OBSERVER_RETRY, true),
+            (true, OBSERVER_RETRY - Duration::from_millis(1), false),
+            (false, OBSERVER_RETRY * 2, false),
+        ];
+        for (missing, since_last, due) in cases {
+            assert_eq!(
+                observer_retry_due(missing, since_last),
+                due,
+                "{missing} {since_last:?}"
             );
         }
     }
