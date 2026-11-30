@@ -2282,20 +2282,62 @@ impl Storage {
         })
     }
 
-    /// Preserve the current corrupt set without growing it on every recovery read.
+    /// Merge the current corrupt set into the sidecar by exact line, so earlier
+    /// quarantined rows survive and repeated recovery reads do not grow it.
     fn write_corrupt_rows_quarantine(
         path: &Path,
         rows: &[serde_json::Value],
         row_kind: &str,
         directory: Option<&super::anchored_fs::AnchoredDir>,
     ) {
-        let mut buf = String::new();
+        let mut lines: Vec<Vec<u8>> = Vec::new();
+        let mut known = std::collections::HashSet::new();
+        let mut keep = |line: &[u8]| {
+            let added = !line.is_empty() && known.insert(line.to_vec());
+            if added {
+                lines.push(line.to_vec());
+            }
+            added
+        };
+
+        let target = match directory {
+            Some(directory) => match path
+                .file_name()
+                .context("quarantine needs a leaf")
+                .and_then(|leaf| directory.resolve_file(leaf))
+            {
+                Ok(target) => Some(target),
+                Err(e) => {
+                    tracing::warn!(error = %e, path = %path.display(), row_kind = %row_kind, "failed to resolve quarantine file");
+                    return;
+                }
+            },
+            None => None,
+        };
+        let existing = match &target {
+            Some(target) => target.read_recovery_bytes(),
+            None => match fs::read(path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                other => other.map(Some).map_err(anyhow::Error::from),
+            },
+        };
+        match existing {
+            Ok(bytes) => bytes
+                .iter()
+                .flat_map(|bytes| bytes.split(|b| *b == b'\n'))
+                .for_each(|line| {
+                    keep(line);
+                }),
+            Err(e) => {
+                // Writing now would drop the rows already preserved.
+                tracing::warn!(error = %e, path = %path.display(), row_kind = %row_kind, "failed to read quarantine file");
+                return;
+            }
+        }
+        let mut grew = false;
         for row in rows {
             match serde_json::to_string(row) {
-                Ok(line) => {
-                    buf.push_str(&line);
-                    buf.push('\n');
-                }
+                Ok(line) => grew |= keep(line.as_bytes()),
                 Err(e) => tracing::warn!(
                     error = %e,
                     row_kind = %row_kind,
@@ -2303,18 +2345,19 @@ impl Storage {
                 ),
             }
         }
-        if buf.is_empty() {
+        if !grew {
             return;
         }
 
+        let mut buf = Vec::new();
+        for line in &lines {
+            buf.extend_from_slice(line);
+            buf.push(b'\n');
+        }
         // Keep the recovery copy atomic.
-        let written = match directory {
-            Some(directory) => path
-                .file_name()
-                .context("quarantine needs a leaf")
-                .and_then(|leaf| directory.resolve_file(leaf))
-                .and_then(|target| target.replace_preserving_permissions(buf.as_bytes())),
-            None => atomic_write(path, buf.as_bytes()),
+        let written = match target {
+            Some(target) => target.replace_preserving_permissions(&buf),
+            None => atomic_write(path, &buf),
         };
         if let Err(e) = written {
             tracing::warn!(
@@ -5541,7 +5584,7 @@ mod tests {
 
     #[test]
     #[serial]
-    fn test_load_with_groups_repeated_read_overwrites_quarantine() -> Result<()> {
+    fn test_load_with_groups_repeated_read_does_not_duplicate_quarantine() -> Result<()> {
         let temp = tempdir()?;
         let _guard = setup_test_home(temp.path());
 
@@ -5569,6 +5612,57 @@ mod tests {
             1,
             "repeated load must not duplicate"
         );
+
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
+    fn test_update_merges_quarantine_across_recoveries() -> Result<()> {
+        let temp = tempdir()?;
+        let _guard = setup_test_home(temp.path());
+        let storage = Storage::new_unwatched("test-quarantine-merge")?;
+        let healthy = [
+            Instance::new("alpha", "/tmp/alpha"),
+            Instance::new("beta", "/tmp/beta"),
+        ];
+        seed_storage_rows(&storage, &healthy)?;
+        let quarantine = storage
+            .sessions_path
+            .with_file_name("sessions.corrupt.jsonl");
+
+        let inject = |corrupt: serde_json::Value| -> Result<()> {
+            let mut rows: Vec<serde_json::Value> =
+                serde_json::from_str(&fs::read_to_string(&storage.sessions_path)?)?;
+            rows.push(corrupt);
+            fs::write(&storage.sessions_path, serde_json::to_vec_pretty(&rows)?)?;
+            Ok(())
+        };
+        let row_a = serde_json::json!({ "title": "corrupt-a" });
+        let row_b = serde_json::json!({ "title": "corrupt-b" });
+        let line = |row: &serde_json::Value| row.to_string();
+
+        inject(row_a.clone())?;
+        storage.update(|_, _| Ok(()))?;
+        assert_eq!(
+            fs::read_to_string(&quarantine)?,
+            format!("{}\n", line(&row_a))
+        );
+        assert_eq!(storage.load()?.len(), healthy.len());
+
+        inject(row_b.clone())?;
+        storage.update(|_, _| Ok(()))?;
+        let merged = fs::read_to_string(&quarantine)?;
+        assert_eq!(
+            merged.lines().collect::<Vec<_>>(),
+            [line(&row_a), line(&row_b)],
+            "earlier quarantined rows must survive a later recovery"
+        );
+
+        inject(row_b.clone())?;
+        storage.update(|_, _| Ok(()))?;
+        assert_eq!(fs::read_to_string(&quarantine)?, merged, "no duplicates");
+        assert_eq!(storage.load()?.len(), healthy.len());
 
         Ok(())
     }
