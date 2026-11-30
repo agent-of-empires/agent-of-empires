@@ -1344,6 +1344,48 @@ async fn diff_comments_refuse_to_open_a_turn_another_submission_started() {
     )));
 }
 
+/// A first diff-comments message takes the default instructions and consumes
+/// the flag; the transcript keeps the raw markdown.
+#[tokio::test]
+#[serial_test::serial]
+async fn diff_comments_take_the_default_instructions_once() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    crate::session::config::update_config(|c| {
+        c.session.default_instructions = Some("Be terse.".into());
+    })
+    .unwrap();
+    let id = "sess-diff-instructions".to_string();
+    let state = structured_state(&id, true).await;
+    let prompts = state
+        .acp_supervisor
+        .test_insert_worker_prompt_recording(&id)
+        .await;
+
+    let response = acp_prompt_diff_comments(
+        State(Arc::clone(&state)),
+        Path(id.clone()),
+        diff_req("review this"),
+    )
+    .await
+    .into_response();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    // The review opened a turn, so the next prompt would queue; ask the service directly.
+    assert_eq!(
+        state
+            .session_service
+            .with_default_instructions(&id, "two", true, true)
+            .await,
+        "two"
+    );
+
+    state.acp_supervisor.test_flush_worker_commands(&id).await;
+    assert_eq!(*prompts.lock().unwrap(), ["Be terse.\n\nreview this"]);
+    assert!(published(&state, &id, |e| matches!(
+        e,
+        Event::UserDiffCommentsPrompt { assembled_markdown, .. } if assembled_markdown == "review this"
+    )));
+}
+
 /// Seed the rate-limit state a resume acts on: prompt A interrupted by a limit
 /// whose park window has already elapsed, the state the install reads.
 /// Backdated an hour, under the redelivery cap. `busy` adds a running turn,

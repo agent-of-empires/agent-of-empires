@@ -774,11 +774,16 @@ pub async fn acp_prompt_diff_comments(
             req.assembled_markdown.clone(),
         )
         .await;
-    match state
-        .acp_supervisor
-        .send_prompt(&id, &req.assembled_markdown, &[])
-        .await
-    {
+    let eligible = crate::server::session_service::takes_default_instructions(
+        &req.assembled_markdown,
+        false,
+        crate::daemon::PromptOrigin::Dashboard,
+    );
+    let text = state
+        .session_service
+        .with_default_instructions(&id, &req.assembled_markdown, true, eligible)
+        .await;
+    match state.acp_supervisor.send_prompt(&id, &text, &[]).await {
         Ok(()) => StatusCode::ACCEPTED.into_response(),
         Err(SupervisorError::UnknownSession(_)) if needs_resume => worker_not_ready(),
         Err(e) => supervisor_error_response("prompt failed", &e),

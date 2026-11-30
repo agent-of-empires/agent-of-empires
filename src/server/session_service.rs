@@ -1528,7 +1528,7 @@ impl SessionService {
     /// it and retries the write on later prompts until it lands, so a restart
     /// cannot see the session as fresh. Migration v071 sets the flag on
     /// sessions that predate it.
-    async fn with_default_instructions(
+    pub(crate) async fn with_default_instructions(
         self: &Arc<Self>,
         id: &str,
         text: &str,
@@ -3900,7 +3900,7 @@ pub(crate) fn apply_prompt_persist_to_disk(disk: &mut crate::session::Instance, 
 }
 
 /// Slash commands and daemon-generated turns never carry the default instructions.
-fn takes_default_instructions(
+pub(crate) fn takes_default_instructions(
     text: &str,
     synthesized: bool,
     origin: crate::daemon::PromptOrigin,
