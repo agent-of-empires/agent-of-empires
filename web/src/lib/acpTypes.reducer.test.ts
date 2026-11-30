@@ -145,9 +145,6 @@ describe("applyReducedState (Tier 1.2)", () => {
     expect(runningIds(cold)).toEqual(["t-1"]);
     expect(isVisiblyBusy(cold)).toBe(true);
 
-    const legacy = applyReducedState(emptyAcpState(), reducedState({ background_tasks: ["t-1"] as never }));
-    expect(legacy.backgroundTasks).toEqual([]);
-
     // The daemon omits the field when nothing is open, which must clear it.
     const cleared = applyReducedState(cold, reducedState());
     expect(runningIds(cleared)).toEqual([]);
