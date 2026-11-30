@@ -1054,8 +1054,8 @@ function AppContent({
     scope: diffScope,
   } = useDiffFiles(activeSessionId, diffPanelActive, requestedDiffScope);
   const openFileRevision = useMemo(
-    () => selectedFileRevision(revision, selectedFile, diffFiles),
-    [revision, selectedFile, diffFiles],
+    () => selectedFileRevision(revision, selectedFile, diffFiles, perRepoBases[0]?.repo_name),
+    [revision, selectedFile, diffFiles, perRepoBases],
   );
   const diffScopeState = useMemo<DiffScopeState>(
     () => ({ scope: diffScope, onChange: pickDiffScope }),

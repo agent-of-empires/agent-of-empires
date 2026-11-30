@@ -47,9 +47,25 @@ it("selectedFileRevision stays stable while no entry matches", () => {
   expect(selectedFileRevision(4, sel, [])).not.toBe("3");
   expect(selectedFileRevision(3, sel, [a])).not.toBe("3");
 
-  // A workspace default-repo citation has no repoName, so it never matches an entry that carries one.
+  // Without a default repo, a repo-less selection never matches an entry that carries one.
   const withRepo = [{ ...a, repo_name: "api" }];
   expect(selectedFileRevision(3, sel, withRepo)).toBe("3");
   expect(selectedFileRevision(3, sel, [...withRepo, { ...file("z.ts"), additions: 5 }])).toBe("3");
   expect(selectedFileRevision(3, null, [a])).toBe("3");
+});
+
+it("selectedFileRevision resolves a repo-less selection to the first workspace member", () => {
+  const sel = { path: "a.ts" };
+  const api = { ...file("a.ts", "api"), content_token: "5-1" };
+  const web = { ...file("a.ts", "web"), content_token: "9-1" };
+  const base = selectedFileRevision(3, sel, [api, web], "api");
+  expect(base).not.toBe("3");
+  expect(selectedFileRevision(3, sel, [{ ...api, content_token: "5-2" }, web], "api")).not.toBe(base);
+  expect(selectedFileRevision(3, sel, [api, { ...web, content_token: "9-2" }], "api")).toBe(base);
+  expect(selectedFileRevision(3, { ...sel, repoName: "web" }, [api, web], "api")).not.toBe(base);
+  expect(selectedFileRevision(3, { ...sel, repoName: "web" }, [api], "api")).toBe("3");
+
+  // Single-repo sessions have no repo_name anywhere.
+  const single = { ...file("a.ts"), content_token: "5-1" };
+  expect(selectedFileRevision(3, sel, [single], undefined)).not.toBe("3");
 });
