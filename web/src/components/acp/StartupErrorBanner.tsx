@@ -159,6 +159,7 @@ export function StartupErrorBanner({
   message,
   acpWorkerState,
   retriedError = null,
+  restartFailed = false,
   restartEpoch = 0,
   onRetryStarted,
   onRetryFailed,
@@ -172,6 +173,8 @@ export function StartupErrorBanner({
   acpWorkerState: AcpWorkerState;
   /** The error a Retry was for, when this error ended that Retry. */
   retriedError?: string | null;
+  /** A restart's replacement failed to start, which stops the messages the restart carried. */
+  restartFailed?: boolean;
   restartEpoch?: number;
   /** Hands the Retry to the startup line, which replaces this banner until the Agent starts or fails again. */
   onRetryStarted?: (epoch: number, message: string) => void;
@@ -316,6 +319,11 @@ export function StartupErrorBanner({
         secondary={[...(canInstall || loginRequired ? [retryAction] : []), ...switchAction]}
         install={install}
       />
+      {restartFailed && (
+        <div data-testid="startup-error-banner-sent-stopped" className="mt-2 text-xs text-text-subtle">
+          Any message you sent was stopped. Send it again once {name} is ready.
+        </div>
+      )}
       {loginOpen && (
         <SandboxLoginDialog
           tool={tool ?? undefined}

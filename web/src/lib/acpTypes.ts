@@ -654,6 +654,9 @@ export interface AcpState {
   restartEpoch: number;
   /** Why a restart failed after its stop, which unmounts the startup line; the stopped banner shows it. Not persisted. */
   restartFailure: string | null;
+  /** A startup line restart's replacement failed, which ends the prompts it carried as stopped. Cleared by a
+   *  new prompt or restart. Not persisted. */
+  restartFailedStart: boolean;
   /** The startup error a Retry is retrying, kept while it runs and on the error that ends it, so its banner
    *  can say whether the cause changed. Not persisted. */
   retriedError: string | null;
@@ -1106,6 +1109,7 @@ export function emptyAcpState(): AcpState {
     restartInFlight: false,
     restartEpoch: 0,
     restartFailure: null,
+    restartFailedStart: false,
     retriedError: null,
     oldestSeq: 0,
     lagged: false,
@@ -1396,6 +1400,7 @@ export function applyEvent(state: AcpState, frame: AcpFrame): AcpState {
     const retried = state.restartInFlight && !next.startupCause ? state.retriedError : null;
     endRestart(next);
     next.retriedError = retried;
+    next.restartFailedStart = state.restartInFlight && state.retriedError === null;
     next.agentUnresponsive = false;
     closeTurn(next);
     return next;
@@ -1416,6 +1421,7 @@ export function applyEvent(state: AcpState, frame: AcpFrame): AcpState {
     return next;
   }
   if ("UserPromptSent" in event) {
+    next.restartFailedStart = false;
     // Opening the turn here keeps `turnActive` from flickering between settling the id and the `reduced_state` frame.
     const pid = event.UserPromptSent.prompt_id;
     const wasInflight = pid != null && pid.length > 0 && next.inflightPromptIds.includes(pid);
