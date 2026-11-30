@@ -114,8 +114,9 @@ once with `gh pr view <n> -R $REPO --json mergeable`. If it is still
 A PR is ready when all of these hold:
 
 - `reviewDecision` is `APPROVED`;
-- `headRefOid` is unchanged when read again with
-  `gh pr view <n> -R $REPO --json mergeStateStatus,headRefOid`, and
+- `headRefOid` and `baseRefName` are unchanged when read again with
+  `gh pr view <n> -R $REPO --json mergeStateStatus,headRefOid,baseRefName`
+  (skip the PR this run if either changed), and
   `mergeStateStatus` is either:
   - `CLEAN`; or
   - `UNSTABLE` (an advisory check is failing or pending) with every required
