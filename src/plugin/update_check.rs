@@ -134,7 +134,10 @@ async fn github_available(
         repo: repo.clone(),
         reference: Some(target_ref),
     };
-    let fetched = super::fetch::fetch(&candidate, None)
+    // Staging is shared with installs, so a check holds the operation lease it
+    // stages under, as preview and update do.
+    let operation = super::install::begin_operation().map_err(|e| format!("{e:#}"))?;
+    let fetched = super::fetch::fetch(&candidate, Some(operation))
         .await
         .map_err(|e| format!("{e:#}"))?;
     // The ref may have moved since the probe, so report the commit the reviewed
