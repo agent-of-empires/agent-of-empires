@@ -512,6 +512,10 @@ case "$1" in
             esac
         fi
         ;;
+    start)
+        find_resource "$2" || exit 1
+        printf '%s' true > "$resource/running"
+        ;;
     rm)
         for target do :; done
         find_resource "$target" || exit 1
@@ -629,6 +633,42 @@ esac
                 "{invalid:?}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
+    async fn a_stopped_container_whose_root_changed_is_recreated() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_config(|config| {
+            config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+        })
+        .unwrap();
+        let (runtime, _path) = construction_runtime();
+        let project = runtime.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let mut instance = construction_instance(&project);
+        let _hooks = ConstructionHookCleanup(instance.id.clone());
+        let name = instance
+            .sandbox_info
+            .as_ref()
+            .unwrap()
+            .container_name
+            .clone();
+        seed_running_resource(runtime.path(), "stale-root", &name);
+        let resource = runtime.path().join("resources/stale-root");
+        std::fs::write(resource.join("running"), "false").unwrap();
+        std::fs::write(resource.join("root"), "7:42").unwrap();
+        instance.sandbox_info.as_mut().unwrap().container_id = Some("stale-root".into());
+        let (_state, store) = native(&instance).await;
+        let (built, _container, created) = construct_for_test(store, instance).await;
+        assert!(created, "a changed root recreates the stopped container");
+        assert_eq!(
+            built.sandbox_info.unwrap().container_id.as_deref(),
+            Some("built-original")
+        );
+        assert!(!resource.exists());
     }
 
     #[cfg(unix)]
