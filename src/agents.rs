@@ -638,7 +638,7 @@ const fn agent(
     }
 }
 
-pub const AGENTS: &[AgentDef<'static>] = &[
+pub static AGENTS: &[AgentDef<'static>] = &[
     AgentDef {
         oneshot_flag: Some("run"),
         aliases: &["open-code"],
