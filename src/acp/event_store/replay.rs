@@ -514,12 +514,14 @@ mod tests {
             assert!(!page.has_more);
         }
     }
+    type ConnHook = Box<dyn FnOnce(&rusqlite::Connection)>;
+
     thread_local! {
         /// Runs once before a page's bounds queries.
-        pub(super) static BEFORE_BOUNDS: std::cell::Cell<Option<Box<dyn FnOnce(&rusqlite::Connection)>>> =
+        pub(super) static BEFORE_BOUNDS: std::cell::Cell<Option<ConnHook>> =
             const { std::cell::Cell::new(None) };
         /// Runs once between a page's bounds queries and its row scan.
-        pub(super) static AFTER_BOUNDS: std::cell::Cell<Option<Box<dyn FnOnce(&rusqlite::Connection)>>> =
+        pub(super) static AFTER_BOUNDS: std::cell::Cell<Option<ConnHook>> =
             const { std::cell::Cell::new(None) };
         pub(super) static BOUNDED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
