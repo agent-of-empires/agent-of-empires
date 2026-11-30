@@ -149,8 +149,9 @@ template, and [MAINTAINERS.md](MAINTAINERS.md) for review and merge rules.
 
 Codecov gates web changes at 75% patch coverage and prevents a project drop
 beyond its threshold. Do not add tautological tests merely to move coverage.
-Codecov reports only when all three web uploads land, which the change gate
-controls; see [CONTRIBUTING.md](CONTRIBUTING.md#pull-requests). Nothing is carried forward.
+Codecov reports only after the number of uploads set by `notify.after_n_builds`
+in [codecov.yml](codecov.yml) lands. The change gate decides which jobs upload;
+see [CONTRIBUTING.md](CONTRIBUTING.md#pull-requests). Nothing is carried forward.
 
 Do not change git configuration without explicit approval. Adding a contributor
 fork remote for review is the only exception.
