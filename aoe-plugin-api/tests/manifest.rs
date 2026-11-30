@@ -1282,6 +1282,22 @@ fn agent_profile_is_validated() {
             Some("Rust-only escapes"),
         ),
         (
+            PROFILE.replace("\"(^|/)", "\"\\\\sa"),
+            Some("Rust-only escapes"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"\\\\Sa"),
+            Some("Rust-only escapes"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"[]a]"),
+            Some("Rust-only escapes"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"[^]a]"),
+            Some("Rust-only escapes"),
+        ),
+        (
             PROFILE.replace("\"(^|/)", "\"^a*a*a*b$"),
             Some("memory_path_regex"),
         ),
@@ -1337,6 +1353,9 @@ fn agent_profile_is_validated() {
         (with_regex(r"a{1,3}b{2}d\\."), None),
         (with_regex(r"a*?b+?"), None),
         (with_regex(r"[a&b~c-]x"), None),
+        (with_regex(r"[\\]a]x"), None),
+        (with_regex(r"[ \\t]x"), None),
+        (with_regex(r"[a]]"), None),
         (with_regex(r"(?:a)b+c?"), None),
         (
             PROFILE.replace("command = \"example\"\n", ""),

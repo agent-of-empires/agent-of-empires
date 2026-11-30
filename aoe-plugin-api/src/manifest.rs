@@ -1036,8 +1036,9 @@ fn quantifier_count(pattern: &str) -> usize {
 /// True when the pattern uses syntax the Rust `regex` crate accepts but a browser's
 /// `RegExp` rejects or reads differently: every `(?` group but `(?:`, and the escapes `\A`,
 /// `\z`, `\Z`, `\p`, `\P`, `\U`, `\a`, `\<`, `\>`, `\x{`, `\u{` and `\b{`, the Unicode-aware
-/// `\d`, `\D`, `\w`, `\W`, `\b` and `\B` (browsers match ASCII only), and inside a
-/// bracket class a nested `[` (POSIX classes) or the set operators `&&`, `--` and `~~`.
+/// `\d`, `\D`, `\s`, `\S`, `\w`, `\W`, `\b` and `\B` (browsers match ASCII only or a
+/// narrower set), and inside a bracket class a nested `[` (POSIX classes), the set operators
+/// `&&`, `--` and `~~`, or a leading `]` (a literal in Rust, an empty class in a browser).
 fn has_rust_only_regex_syntax(pattern: &str) -> bool {
     let chars: Vec<char> = pattern.chars().collect();
     let mut in_class = false;
@@ -1060,6 +1061,8 @@ fn has_rust_only_regex_syntax(pattern: &str) -> bool {
                             | '>'
                             | 'd'
                             | 'D'
+                            | 's'
+                            | 'S'
                             | 'w'
                             | 'W'
                             | 'b'
@@ -1078,7 +1081,13 @@ fn has_rust_only_regex_syntax(pattern: &str) -> bool {
                 }
                 in_class = c != ']';
             }
-            '[' => in_class = true,
+            '[' => {
+                in_class = true;
+                let first = i + 1 + usize::from(chars.get(i + 1) == Some(&'^'));
+                if chars.get(first) == Some(&']') {
+                    return true;
+                }
+            }
             '(' if chars.get(i + 1) == Some(&'?') && chars.get(i + 2) != Some(&':') => {
                 return true;
             }
@@ -1161,7 +1170,7 @@ fn validate_agent_profile(
                 format!(
                     "agent_integrations[{i}].profile.memory_path_regex must not use `(?` groups other \
                      than `(?:`, or Rust-only escapes (`\\A`, `\\z`, `\\Z`, `\\p`, `\\P`, `\\x{{`, \
-                     `\\u{{`) or the Unicode-aware `\\d`, `\\w` and `\\b`, which browsers do not read the same"
+                     `\\u{{`), the Unicode-aware `\\d`, `\\s`, `\\w` and `\\b`, or a `]` first in a bracket class, which browsers do not read the same"
                 ),
             );
         }
