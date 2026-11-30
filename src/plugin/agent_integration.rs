@@ -4148,23 +4148,6 @@ command = "acme-omp-shim"
     }
 
     #[test]
-    fn a_custom_agent_named_like_a_plugin_tool_gets_no_plugin_profile() {
-        use crate::acp::agent_profiles::client_profile;
-        let registry = test_registry(&[(
-            profile_manifest("acme.new", "fresh", "subagent_tool_names = [\"Reset\"]\n"),
-            true,
-        )]);
-        let mut session = crate::session::config::SessionConfig::default();
-        let plugin = client_profile(registry.clone(), "fresh", &session);
-        assert_eq!(plugin.subagent_tool_names, ["Reset"]);
-        session
-            .custom_agents
-            .insert("fresh".into(), "my-fresh".into());
-        let custom = client_profile(registry, "fresh", &session);
-        assert!(custom.subagent_tool_names.is_empty());
-    }
-
-    #[test]
     fn a_plugin_cannot_declare_how_prompts_execute() {
         use crate::acp::agent_profiles::resolve_with_config;
         // Reset and YOLO fields stay with the core profile until #5319.
@@ -4188,42 +4171,30 @@ command = "acme-omp-shim"
     }
 
     #[test]
-    fn a_plugin_profile_never_changes_approval_classification() {
-        use crate::acp::agent_profiles::{resolve, resolve_for, to_wire};
+    fn approval_classification_reads_the_core_profile_only() {
+        use crate::acp::agent_profiles::resolve;
         use crate::plugin::automation_policy::{classify_mode, ModeDecision};
         use aoe_plugin_api::acp::ApprovalClass::{Interactive, Unattended};
-        // (plugin id, tool, mode, wire subagent tool name, classification)
+        // Admission and the mode lists classify with `resolve(tool)`, so a plugin profile
+        // declared for the same tool id does not enter the decision.
         let cases = [
-            // An unfeatured aoe.* dev plugin with a new tool id: presented, never reviewed.
-            ("aoe.fresh", "fresh", None, "Reset", Unattended),
-            ("aoe.fresh", "fresh", Some("default"), "Reset", Unattended),
-            // An aoe.* plugin for claude: its profile is presented, core still classifies.
-            ("aoe.claude", "claude", None, "Wipe", Interactive),
-            ("aoe.claude", "claude", Some("default"), "Wipe", Interactive),
+            ("fresh", None, Unattended),
+            ("fresh", Some("default"), Unattended),
+            ("claude", None, Interactive),
+            ("claude", Some("default"), Interactive),
         ];
-        for (id, tool, mode, name, expected) in cases {
-            let registry = test_registry(&[(
-                profile_manifest(id, tool, &format!("subagent_tool_names = [\"{name}\"]\n")),
-                true,
-            )]);
-            let resolved = resolve_for(registry, tool, std::iter::empty());
-            assert_eq!(
-                to_wire(&resolved.profile, false).subagent_tool_names,
-                [name]
-            );
-            // The profile admission and the mode lists classify with ignores plugins, custom
-            // agents and `agent_acp_cmd` overrides.
+        for (tool, mode, expected) in cases {
             assert_eq!(
                 classify_mode(resolve(tool), mode, None),
                 ModeDecision::Class(expected),
-                "{id} {tool} {mode:?}"
+                "{tool} {mode:?}"
             );
         }
     }
 
     #[test]
-    fn a_shadowing_custom_agent_gets_no_plugin_profile() {
-        use crate::acp::agent_profiles::{resolve_for, ProfileSource};
+    fn a_custom_agent_named_like_a_plugin_tool_gets_no_plugin_profile() {
+        use crate::acp::agent_profiles::{client_profile, resolve_for, ProfileSource};
         let registry = test_registry(&[(
             profile_manifest("aoe.fresh", "fresh", "subagent_tool_names = [\"Reset\"]\n"),
             true,
@@ -4232,9 +4203,21 @@ command = "acme-omp-shim"
         assert_eq!(plugin.source, ProfileSource::Plugin);
         assert_eq!(plugin.profile.subagent_tool_names, ["Reset"]);
 
-        let custom = resolve_for(registry, "fresh", ["fresh"]);
+        let custom = resolve_for(registry.clone(), "fresh", ["fresh"]);
         assert_eq!(custom.source, ProfileSource::Default);
         assert!(custom.profile.subagent_tool_names.is_empty());
+
+        let mut session = crate::session::config::SessionConfig::default();
+        assert_eq!(
+            client_profile(registry.clone(), "fresh", &session).subagent_tool_names,
+            ["Reset"]
+        );
+        session
+            .custom_agents
+            .insert("fresh".into(), "my-fresh".into());
+        assert!(client_profile(registry, "fresh", &session)
+            .subagent_tool_names
+            .is_empty());
     }
 
     #[test]

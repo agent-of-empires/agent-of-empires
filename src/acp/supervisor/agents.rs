@@ -183,7 +183,7 @@ impl SessionAgent {
         Classified { agent, profile }
     }
 
-    /// [`Self::profile_with`], naming the agent, for a session whose configuration resolves
+    /// [`Self::classify_with`] for a session whose configuration resolves
     /// from `profile` and `project_path`. A built-in worker skips the configuration read.
     pub(crate) async fn classify(self, profile: &str, project_path: &Path) -> Classified {
         use crate::acp::agent_profiles::{is_builtin, resolve};
