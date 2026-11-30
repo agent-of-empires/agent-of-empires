@@ -1456,7 +1456,7 @@ impl SessionService {
                 published.disposition,
                 crate::acp::supervisor::PromptDisposition::Forward
             ) && takes_default_instructions(text, synthesized, origin);
-            self.with_default_instructions(id, text, published.seq, eligible)
+            self.with_default_instructions(id, text, published.seq.is_some(), eligible)
                 .await
         } else {
             text.to_string()
@@ -1515,24 +1515,21 @@ impl SessionService {
     }
 
     /// `text` with the configured default instructions prepended when it is the
-    /// session's first prompt and `eligible`; `text` unchanged otherwise.
+    /// session's first prompt, `eligible` and `journaled`; `text` unchanged
+    /// otherwise.
     ///
     /// The first prompt of any kind consumes `default_instructions_sent`, set or
-    /// not, so a later setting or retention pruning never reaches a running
-    /// session, and only the claim's winner prepends. A failed claim write keeps
-    /// the flag consumed in memory rather than undoing it, so the next prompt
-    /// cannot look first. Migration v071 sets the flag on sessions that predate it.
+    /// not, so a later setting, retention pruning or a failed journal append
+    /// never reaches a running session, and only the claim's winner prepends. A
+    /// failed claim write keeps the flag consumed in memory rather than undoing
+    /// it. Migration v071 sets the flag on sessions that predate it.
     async fn with_default_instructions(
         self: &Arc<Self>,
         id: &str,
         text: &str,
-        seq: Option<u64>,
+        journaled: bool,
         eligible: bool,
     ) -> String {
-        if seq.is_none() {
-            tracing::warn!(target: "server.session_service", session = %id, "default instructions skipped: prompt not persisted");
-            return text.to_string();
-        }
         let (profile, project_path) = {
             let instances = self.instances.read().await;
             let Some(inst) = instances.iter().find(|i| i.id == id) else {
@@ -1555,6 +1552,10 @@ impl SessionService {
             })
             .await;
         if !(eligible && matches!(claim, Some((true, true)))) {
+            return text.to_string();
+        }
+        if !journaled {
+            tracing::warn!(target: "server.session_service", session = %id, "default instructions skipped: prompt not persisted");
             return text.to_string();
         }
         let loaded = tokio::task::spawn_blocking(move || {
@@ -3937,12 +3938,16 @@ mod tests {
         }
     }
 
-    async fn default_instructions_once_after_retention(
-        first: &'static str,
-        id: &'static str,
-        sent_at_creation: bool,
-        expected: &[&str],
-    ) {
+    struct InstructionsFixture {
+        _home: crate::session::test_support::AppDirGuard,
+        _live: Option<std::os::unix::net::UnixListener>,
+        storage: crate::session::Storage,
+        store: Arc<crate::acp::event_store::EventStore>,
+        service: Arc<SessionService>,
+        prompts: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    async fn instructions_fixture(id: &str, sent_at_creation: bool) -> InstructionsFixture {
         let home = crate::session::test_support::isolate_app_dir();
         let config = crate::session::get_app_dir().unwrap().join("config.toml");
         std::fs::create_dir_all(config.parent().unwrap()).unwrap();
@@ -3972,31 +3977,60 @@ mod tests {
             .acp_supervisor
             .test_insert_worker_prompt_recording(id)
             .await;
-        let _live = save_agent_record(id, "claude", true);
+        let live = save_agent_record(id, "claude", true);
+        InstructionsFixture {
+            _home: home,
+            _live: live,
+            storage,
+            store,
+            service,
+            prompts,
+        }
+    }
+
+    /// Delivers `text`; the prompt's journal seq, `None` when the append failed.
+    async fn send_text(service: &Arc<SessionService>, id: &str, text: &str) -> Option<u64> {
+        service
+            .send_classified_turn(
+                &SessionCaller::User,
+                id,
+                SendTurnRequest {
+                    resume_authority: crate::process::worker_registry::ResumeAuthority::Automatic,
+                    text,
+                    attachments: &[],
+                    woke_idle_dormant: false,
+                    prompt_ids: Vec::new(),
+                    synthesized: false,
+                    no_revive: false,
+                    origin: crate::daemon::PromptOrigin::Unknown,
+                    origin_session: None,
+                },
+                None,
+            )
+            .await
+            .ok()
+            .expect("the turn is delivered")
+    }
+
+    async fn default_instructions_once_after_retention(
+        first: &'static str,
+        id: &'static str,
+        sent_at_creation: bool,
+        expected: &[&str],
+    ) {
+        let InstructionsFixture {
+            _home,
+            _live,
+            storage,
+            store,
+            service,
+            prompts,
+        } = instructions_fixture(id, sent_at_creation).await;
         let send = |text: &'static str| {
             let service = Arc::clone(&service);
             async move {
-                service
-                    .send_classified_turn(
-                        &SessionCaller::User,
-                        id,
-                        SendTurnRequest {
-                            resume_authority:
-                                crate::process::worker_registry::ResumeAuthority::Automatic,
-                            text,
-                            attachments: &[],
-                            woke_idle_dormant: false,
-                            prompt_ids: Vec::new(),
-                            synthesized: false,
-                            no_revive: false,
-                            origin: crate::daemon::PromptOrigin::Unknown,
-                            origin_session: None,
-                        },
-                        None,
-                    )
+                send_text(&service, id, text)
                     .await
-                    .ok()
-                    .expect("the turn is delivered")
                     .expect("the prompt is persisted")
             }
         };
@@ -4027,7 +4061,42 @@ mod tests {
             .iter()
             .any(|i| i.id == id && i.default_instructions_sent));
         crate::process::worker_registry::delete(id).ok();
-        drop(home);
+    }
+
+    /// A prompt whose journal append fails still reaches the worker raw and
+    /// consumes the flag, so the next journaled prompt is not prefixed.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn default_instructions_consumed_when_the_journal_append_fails() {
+        let id = "unjournaled";
+        let fx = instructions_fixture(id, false).await;
+        fx.store
+            .hold_writer()
+            .execute_batch(
+                "CREATE TRIGGER refuse_prompts BEFORE INSERT ON acp_events
+                 BEGIN SELECT RAISE(ABORT, 'journal down'); END",
+            )
+            .unwrap();
+        assert_eq!(send_text(&fx.service, id, "one").await, None);
+        assert!(fx
+            .service
+            .instances
+            .read()
+            .await
+            .iter()
+            .any(|i| i.id == id && i.default_instructions_sent));
+
+        fx.store
+            .hold_writer()
+            .execute_batch("DROP TRIGGER refuse_prompts")
+            .unwrap();
+        assert!(send_text(&fx.service, id, "two").await.is_some());
+        fx.service
+            .acp_supervisor
+            .test_flush_worker_commands(id)
+            .await;
+        assert_eq!(*fx.prompts.lock().unwrap(), ["one", "two"]);
+        crate::process::worker_registry::delete(id).ok();
     }
 
     fn plugin_instance(plugin_id: &str, key: &str, payload_hash: &str) -> Instance {
