@@ -1,5 +1,8 @@
 import type { RichDiffFile } from "./types";
 
+/** Re-fetch key for a viewer: the numeric list revision, or the composite key from `selectedFileRevision`. */
+export type FileRevision = number | string;
+
 /** A plain diff-list pick whose path and repo left the diff files. Selections opened from transcript links are exempt. */
 export function diffSelectionStale(
   selectedFile: { path: string; repoName?: string; cited?: boolean } | null,

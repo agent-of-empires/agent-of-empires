@@ -4,6 +4,7 @@ import { processFile } from "@pierre/diffs";
 import type { DiffLineAnnotation, FileContents, FileDiffOptions, SelectedLineRange } from "@pierre/diffs";
 import { useFileContents } from "../../hooks/useFileContents";
 import { useDiffScopeContext } from "../../lib/diffScope";
+import type { FileRevision } from "../../lib/diffSelection";
 import { useWebSettings } from "../../hooks/useWebSettings";
 import { useShikiTheme } from "../../hooks/useShikiTheme";
 import type { UseDiffCommentsResult } from "../../hooks/useDiffComments";
@@ -32,7 +33,7 @@ interface Props {
   /** 1-based new-side line to scroll to and highlight, from a transcript `path:line` link. */
   targetLine?: number;
   /** Triggers a re-fetch when the file list changes. */
-  revision?: number | string;
+  revision?: FileRevision;
   onClose?: () => void;
   /** Enables line selection comments; requires `commentsStore`. */
   commentsEnabled?: boolean;
