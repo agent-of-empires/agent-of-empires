@@ -284,13 +284,15 @@ impl<S: BroadcastSink> Supervisor<S> {
     pub(crate) fn abandon_carried_prompts(&self, session_id: &str, carried: &CarriedPrompts) {
         let lease = lock_recover(&self.lifecycle).current_lease(session_id);
         let mut orphaned = false;
+        let mut owed_to = None;
         carried.end_turns(|| {
             let persisted = self.publish_user_stopped(session_id);
             if !persisted {
                 warn!(target: "acp.supervisor", session = %session_id, "abandoned carried prompts: Stopped write failed");
                 match &lease {
                     Some(lease) => {
-                        lease.owe_stop_completion_with(Some("user_stopped"), StopTerminal::Publish)
+                        lease.owe_stop_completion_with(Some("user_stopped"), StopTerminal::Publish);
+                        owed_to = Some(lease);
                     }
                     None => orphaned = true,
                 }
@@ -299,6 +301,25 @@ impl<S: BroadcastSink> Supervisor<S> {
         // Inserted after the carrier lock drops: the set never nests inside it.
         // A stop in between finds nothing to own, and the drain still settles once.
         if orphaned {
+            lock_recover(&self.orphan_stops)
+                .entry(session_id.to_string())
+                .or_insert(false);
+        }
+        if let Some(lease) = owed_to {
+            self.park_if_retired(session_id, lease);
+        }
+    }
+
+    /// A retired lease has no retry: whoever wins its debt parks the Stopped
+    /// for the orphan pass. A live lease keeps the debt.
+    pub(super) fn park_if_retired(&self, session_id: &str, lease: &Lease) {
+        if lock_recover(&self.lifecycle).is_live(lease) {
+            return;
+        }
+        if lease
+            .pending_stop_completion()
+            .is_some_and(|debt| lease.stop_completion_done_if(&debt))
+        {
             lock_recover(&self.orphan_stops)
                 .entry(session_id.to_string())
                 .or_insert(false);

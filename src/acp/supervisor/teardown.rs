@@ -886,20 +886,13 @@ impl<S: BroadcastSink> Supervisor<S> {
                 if let Some(lease) = &lease {
                     lease.reopen_published_claim();
                 }
-                let live = lease
-                    .as_ref()
-                    .is_some_and(|lease| lock_recover(&self.lifecycle).is_live(lease));
-                let owned = match &lease {
-                    _ if live => false,
-                    Some(lease) => lease
-                        .pending_stop_completion()
-                        .is_some_and(|debt| lease.stop_completion_done_if(&debt)),
-                    None => true,
-                };
-                if owned {
-                    lock_recover(&self.orphan_stops)
-                        .entry(session_id.to_string())
-                        .or_insert(false);
+                match &lease {
+                    Some(lease) => self.park_if_retired(session_id, lease),
+                    None => {
+                        lock_recover(&self.orphan_stops)
+                            .entry(session_id.to_string())
+                            .or_insert(false);
+                    }
                 }
                 terminal
             }
@@ -2170,6 +2163,53 @@ mod tests {
             .count();
         assert_eq!(stopped, 1);
         assert!(carried.is_empty());
+    }
+
+    /// A lease retiring during a failed abandon write hands its Stopped debt
+    /// to the orphan retry, once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn a_lease_retiring_during_a_failed_abandon_write_is_retried_once() {
+        let _home = isolate_home();
+        let (inner, store, _rx, _store_tmp) = channel_sink();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let sink = Arc::new(StoppedHook {
+            inner,
+            hook: std::sync::Mutex::new(Some(Box::new(move || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            }))),
+            fail_hooked_write: true,
+        });
+        let sup = Arc::new(Supervisor::new(sink));
+        let id = "abandon-retired";
+        let carried = crate::acp::acp_client::CarriedPrompts::for_test(&["a"]);
+        let (client, _client_tx) =
+            crate::acp::acp_client::AcpClient::fake_for_test(AcpSessionId(id.into()));
+        sup.test_install_handle(id, client, WorkerKind::Attached, None)
+            .await;
+        let abandon = {
+            let (sup, carried) = (Arc::clone(&sup), carried.clone());
+            tokio::task::spawn_blocking(move || sup.abandon_carried_prompts(id, &carried))
+        };
+        tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+            .await
+            .unwrap();
+        sup.test_remove_worker(id).await;
+        release_tx.send(()).unwrap();
+        abandon.await.unwrap();
+        sup.retry_pending_teardowns().await;
+        sup.retry_pending_teardowns().await;
+        let stopped = store
+            .replay_from(id, 0)
+            .into_iter()
+            .filter_map(|(_, event)| match event {
+                Event::Stopped { reason } => Some(reason),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(stopped, ["user_stopped"]);
     }
 
     /// A stop that took an orphaned `Stopped` and failed its inline write
