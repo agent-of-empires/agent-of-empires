@@ -423,6 +423,20 @@ impl Instance {
         Ok(())
     }
 
+    /// A recovered fork child skips the policy, as the pending fork did.
+    fn capture_then_apply_resume_policy(
+        &mut self,
+        storage: &dyn crate::session::SessionStore,
+        resume_policy: ResumeAttemptPolicy,
+    ) -> Option<String> {
+        let was_fork = matches!(self.resume_intent, ResumeIntent::Fork { .. });
+        self.capture_resume_launch_target_in(CaptureStorage::Scoped(storage));
+        let recovered_fork = was_fork && self.resume_intent.is_default();
+        (!recovered_fork)
+            .then(|| self.apply_resume_policy(resume_policy))
+            .flatten()
+    }
+
     pub(crate) fn finish_reserved_launch(
         &mut self,
         storage: &dyn crate::session::SessionStore,
@@ -440,8 +454,8 @@ impl Instance {
         } = options;
         // Capture may refresh memory, but publication must compare against durable prior state.
         let prior = self.conversation_state();
-        self.capture_resume_launch_target_in(CaptureStorage::Scoped(storage));
-        let skipped_failed_resume_sid = self.apply_resume_policy(resume_policy);
+        let skipped_failed_resume_sid =
+            self.capture_then_apply_resume_policy(storage, resume_policy);
         if let Err(error) = self.preflight_resume_launch() {
             self.adopt_conversation_state(prior);
             self.fail_reserved_launch(storage, generation, &error, false);
@@ -2188,5 +2202,40 @@ mod tests {
                 "{published}"
             );
         }
+    }
+
+    #[test]
+    #[serial]
+    fn recovered_fork_child_skips_the_resume_policy() {
+        use crate::session::instance::test_helpers::{write_sidecar, SIDECAR_TEST_FRESH_UUID};
+        let temp = tempdir().unwrap();
+        let _home_guard = crate::session::test_support::isolate_home(temp.path());
+        let profile = "recovered-fork-policy";
+        let config =
+            crate::session::config::profile_config::get_profile_config_path(profile).unwrap();
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(config, "[session]\nauto_resume_on_restart = false\n").unwrap();
+        let mut inst = Instance::new("fork", "/tmp/x");
+        inst.tool = "claude".to_string();
+        inst.source_profile = profile.to_string();
+        inst.resume_intent = ResumeIntent::Fork {
+            from: "018f47a6-7b80-7cc3-98a2-37b5f486b2a1".to_string(),
+        };
+        let storage = crate::session::storage::Storage::new_unwatched(profile).unwrap();
+        let dir = write_sidecar(&inst.id, SIDECAR_TEST_FRESH_UUID);
+
+        let skipped = inst.capture_then_apply_resume_policy(
+            &storage,
+            ResumeAttemptPolicy::HonorAutoResumeSetting,
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(skipped, None);
+        assert!(inst.resume_intent.is_default());
+        assert!(!inst.force_fresh_next_launch);
+        assert_eq!(
+            inst.agent_session_id.as_deref(),
+            Some(SIDECAR_TEST_FRESH_UUID)
+        );
     }
 }
