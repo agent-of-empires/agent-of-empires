@@ -268,6 +268,7 @@ describe("SwitchToolDialog", () => {
           sessionTitle="work"
           currentTool="claude"
           isSandboxed={isSandboxed}
+          hasWorktree={false}
           profile="work-profile"
           onClose={vi.fn()}
         />,
@@ -276,5 +277,27 @@ describe("SwitchToolDialog", () => {
       expect(!!screen.queryByTestId("switch-tool-option-settl")).toBe(listed);
       cleanup();
     }
+  });
+
+  it("hides host-only agents for a worktree session", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(async () =>
+        jsonResponse([agent("claude", true), agent("codex", true), { ...agent("settl", true), host_only: true }]),
+      ),
+    );
+    render(
+      <SwitchToolDialog
+        sessionId="s1"
+        sessionTitle="work"
+        currentTool="claude"
+        isSandboxed={false}
+        hasWorktree
+        profile="work-profile"
+        onClose={vi.fn()}
+      />,
+    );
+    expect(await screen.findByTestId("switch-tool-option-codex")).toBeTruthy();
+    expect(screen.queryByTestId("switch-tool-option-settl")).toBeNull();
   });
 });

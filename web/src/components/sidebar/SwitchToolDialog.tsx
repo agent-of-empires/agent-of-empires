@@ -15,6 +15,7 @@ export function SwitchToolDialog({
   sessionTitle,
   currentTool,
   isSandboxed,
+  hasWorktree,
   profile,
   onClose,
   returnFocusTo,
@@ -23,6 +24,7 @@ export function SwitchToolDialog({
   sessionTitle: string;
   currentTool: string;
   isSandboxed: boolean;
+  hasWorktree: boolean;
   profile: string;
   onClose: () => void;
   /** Restores focus here on close; the menu item that opened the dialog is already gone. */
@@ -50,13 +52,13 @@ export function SwitchToolDialog({
     let live = true;
     void fetchAgents(profile).then((list) => {
       if (!live) return;
-      setAgents(list?.filter((a) => a.installed && !(isSandboxed && a.host_only)) ?? null);
+      setAgents(list?.filter((a) => a.installed && !((isSandboxed || hasWorktree) && a.host_only)) ?? null);
       setLoaded(true);
     });
     return () => {
       live = false;
     };
-  }, [profile, isSandboxed]);
+  }, [profile, isSandboxed, hasWorktree]);
 
   const confirm = async () => {
     if (!picked || sendingRef.current) return;

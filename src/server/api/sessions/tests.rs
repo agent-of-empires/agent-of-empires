@@ -18095,8 +18095,58 @@ async fn a_sandboxed_restart_onto_a_host_only_agent_is_refused_before_anything_c
         tool: Some("settl".into()),
         ..Default::default()
     };
-    assert!(lifecycle::host_only_sandbox_refusal(&row, &body).is_some());
-    assert!(lifecycle::host_only_sandbox_refusal(&unsandboxed, &body).is_none());
+    assert!(lifecycle::host_only_refusal(&row, &body).is_some());
+    assert!(lifecycle::host_only_refusal(&unsandboxed, &body).is_none());
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn a_worktree_restart_onto_a_host_only_agent_is_refused_before_anything_changes() {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let project = tempfile::tempdir().unwrap();
+    let marker = project.path().join("hook-ran");
+    crate::session::config::update_config(|c| {
+        c.host_hooks.before_start = vec![format!("touch '{}'", marker.display())];
+    })
+    .unwrap();
+    let mut row = Instance::new("host-only-worktree", project.path().to_str().unwrap());
+    row.source_profile = "default".into();
+    row.tool = "claude".into();
+    row.status = Status::Stopped;
+    row.worktree_info = Some(crate::session::WorktreeInfo {
+        branch: "feature".into(),
+        main_repo_path: project.path().to_string_lossy().into_owned(),
+        managed_by_aoe: true,
+        created_at: crate::time::Timestamp::now(),
+        base_branch: None,
+    });
+    crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+    let response = lifecycle::prepare_agent_session(
+        state.clone(),
+        row.id.clone(),
+        Ok(None),
+        lifecycle::AgentPreparation::Restart,
+        Some(Arc::new(crate::daemon::RestartSessionBody {
+            tool: Some("settl".into()),
+            ..Default::default()
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["error"], "host_only_agent_in_sandbox");
+    assert!(body["message"].as_str().unwrap().contains("worktree"));
+    assert!(
+        !marker.exists(),
+        "the before_start hook ran before the refusal"
+    );
+    assert_eq!(state.instances.read().await[0].tool, "claude");
 }
 
 #[cfg(unix)]

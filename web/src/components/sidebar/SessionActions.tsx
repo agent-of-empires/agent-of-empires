@@ -189,6 +189,7 @@ export function SessionActionsMenu({
             sessionTitle={switchingTool.title}
             currentTool={switchingTool.tool}
             isSandboxed={switchingTool.is_sandboxed}
+            hasWorktree={switchingTool.has_managed_worktree || !!switchingTool.has_cleanable_worktree}
             profile={switchingTool.profile}
             onClose={() => setSwitchingTool(null)}
             returnFocusTo={returnFocusTo}

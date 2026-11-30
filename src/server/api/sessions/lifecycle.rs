@@ -2394,21 +2394,24 @@ fn account_swap_precondition<'a>(
     Ok(Some(tool))
 }
 
-/// Why a sandboxed session cannot restart onto a host-only `body.tool`, decided on `row`
-/// alone so it runs before anything mutates, stops or discards.
-pub(super) fn host_only_sandbox_refusal(
+/// Why a sandboxed or worktree-backed session cannot restart onto a host-only `body.tool`,
+/// decided on `row` alone so it runs before anything mutates, stops or discards.
+pub(super) fn host_only_refusal(
     row: &Instance,
     body: &crate::daemon::RestartSessionBody,
 ) -> Option<String> {
     let tool = body.tool.as_deref().filter(|tool| *tool != row.tool)?;
-    if !row.is_sandboxed()
+    let sandboxed = row.is_sandboxed();
+    if !(sandboxed || row.worktree_info.is_some() || row.workspace_info.is_some())
         || !tool_is_host_only(tool, body.profile.as_deref().unwrap_or(&row.source_profile))
     {
         return None;
     }
-    Some(format!(
-        "'{tool}' can only run on the host, not in a sandbox. Nothing changed."
-    ))
+    Some(if sandboxed {
+        format!("'{tool}' can only run on the host, not in a sandbox. Nothing changed.")
+    } else {
+        format!("'{tool}' does not support worktree mode. Nothing changed.")
+    })
 }
 
 /// Mirrors the host-only resolution of a new session: the registry entry, or a plugin or
@@ -2712,7 +2715,7 @@ fn reserve_structured_restart(
     {
         target_row.source_profile = target.into();
     }
-    if let Some(message) = host_only_sandbox_refusal(&target_row, body) {
+    if let Some(message) = host_only_refusal(&target_row, body) {
         return Err(LifecycleTargetError::HostOnlyRefused(message).into());
     }
     let account_swap = keeps_account(
@@ -3362,10 +3365,7 @@ async fn prepare_agent_session_inner(
             .find(|row| row.id == id)
             .cloned();
         // Before the sandbox login admission, which can run the `before_start` hook.
-        if let Some(message) = row
-            .as_ref()
-            .and_then(|row| host_only_sandbox_refusal(row, body))
-        {
+        if let Some(message) = row.as_ref().and_then(|row| host_only_refusal(row, body)) {
             return crate::server::api::api_error_with_code_header(
                 crate::daemon::ApiErrorCode::HostOnlyAgentInSandbox,
                 message,
@@ -3684,7 +3684,7 @@ async fn prepare_agent_session_inner(
             }
             // The early check ran on an unlocked row and a profile that may have changed since.
             if explicit_restart {
-                if let Some(message) = host_only_sandbox_refusal(&probe, body) {
+                if let Some(message) = host_only_refusal(&probe, body) {
                     return Err(LifecycleTargetError::HostOnlyRefused(message).into());
                 }
             }
