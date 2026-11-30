@@ -6806,21 +6806,52 @@ mod tests {
 
         // `replace`: a user pipe-pane lands before shutdown. `alive` is the
         // reader flag, which shutdown must not depend on. `unset_pid` drops
-        // the recorded pid, as for a pane armed by an older binary.
-        // Older tmux lacks `pane_pipe_pid`; ownership then cannot be told
-        // apart, so only the untouched-pipe row applies.
-        let pid_supported = {
-            let probe = crate::tmux::tmux_command()
-                .args(["pipe-pane", "-O", "-t", &pane, "cat >/dev/null"])
-                .output()
-                .expect("probe pipe-pane");
-            assert!(probe.status.success());
-            let supported = !show("#{pane_pipe_pid}").is_empty();
-            let _ = crate::tmux::tmux_command()
-                .args(["pipe-pane", "-t", &pane])
-                .output();
-            supported
-        };
+        // the recorded pid, as for a pane armed by an older binary. Without
+        // `pane_pipe_pid` ownership cannot be verified, so the observer
+        // arm must refuse and leave no pipe behind.
+        let pid_supported = crate::tmux::test_helpers::pane_pipe_pid_supported(&pane);
+        if !pid_supported {
+            let owner = "osc-pid-less";
+            assert_eq!(
+                session.claim_vt_owner_with_deadline(
+                    owner,
+                    crate::tmux::session::VT_OWNER_TTL,
+                    &deadline
+                ),
+                OwnerClaim::Claimed
+            );
+            assert!(!session.arm_vt_pipe_if_owner_with_deadline(
+                owner,
+                &pane,
+                "-O",
+                "cat >/dev/null",
+                true,
+                &deadline,
+            ));
+            assert_eq!(show("#{pane_pipe}"), "0", "pid-less arm leaves no pipe");
+            for opt in ["@aoe_vt_owner", "@aoe_vt_pipe_owner", "@aoe_vt_pipe_pid"] {
+                assert_eq!(show(&format!("#{{{opt}}}")), "", "{opt} pid-less");
+            }
+            // The main channel replaces any pipe and still arms.
+            assert_eq!(
+                session.claim_vt_owner_with_deadline(
+                    owner,
+                    crate::tmux::session::VT_OWNER_TTL,
+                    &deadline
+                ),
+                OwnerClaim::Claimed
+            );
+            assert!(session.arm_vt_pipe_if_owner_with_deadline(
+                owner,
+                &pane,
+                "-O",
+                "cat >/dev/null",
+                false,
+                &deadline,
+            ));
+            session.release_vt_pipe_owner_with_deadline(owner, &pane, &deadline);
+            return;
+        }
         let rows = [
             ("live", false, true, false, "0"),
             ("replaced_alive", true, true, false, "1"),
@@ -6828,9 +6859,6 @@ mod tests {
             ("pid_unset", false, true, true, "1"),
         ];
         for (name, replace, alive, unset_pid, pane_pipe) in rows {
-            if !pid_supported && pane_pipe == "1" {
-                continue;
-            }
             let owner = format!("osc-{name}");
             assert_eq!(
                 session.claim_vt_owner_with_deadline(
@@ -6848,9 +6876,7 @@ mod tests {
                 true,
                 &deadline,
             ));
-            if pid_supported {
-                assert_ne!(show("#{@aoe_vt_pipe_pid}"), "", "{name}: pid recorded");
-            }
+            assert_ne!(show("#{@aoe_vt_pipe_pid}"), "", "{name}: pid recorded");
             if replace {
                 let replaced = crate::tmux::tmux_command()
                     .args(["pipe-pane", "-O", "-t", &pane, "cat >/dev/null"])

@@ -106,6 +106,21 @@ pub(crate) fn only_pane_id(session_name: &str) -> String {
     id
 }
 
+/// Whether this tmux exposes `#{pane_pipe_pid}`; probes by piping the pane
+/// briefly, then closing the pipe.
+pub(crate) fn pane_pipe_pid_supported(pane: &str) -> bool {
+    let probe = crate::tmux::tmux_command()
+        .args(["pipe-pane", "-O", "-t", pane, "cat >/dev/null"])
+        .output()
+        .expect("probe pipe-pane");
+    assert!(probe.status.success());
+    let supported = !pane_field(pane, "#{pane_pipe_pid}").is_empty();
+    let _ = crate::tmux::tmux_command()
+        .args(["pipe-pane", "-t", pane])
+        .output();
+    supported
+}
+
 pub(crate) fn wait_for_pane_command(pane_id: &str, expected: &str) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
