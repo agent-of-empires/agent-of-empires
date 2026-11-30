@@ -137,14 +137,17 @@ async fn github_available(
     let fetched = super::fetch::fetch(&candidate, None)
         .await
         .map_err(|e| format!("{e:#}"))?;
+    // The ref may have moved since the probe, so report the commit the reviewed
+    // candidate actually resolved to.
+    let reported_commit = fetched.resolved_commit.clone().unwrap_or(remote);
     let version = candidate_version(target, &fetched);
     fetched.cleanup().await.map_err(|e| format!("{e:#}"))?;
     let Some(version) = version.map_err(|e| format!("{e:#}"))? else {
         return Ok(None);
     };
     match reference {
-        // A moving ref keeps reporting the commit it resolved.
-        Some(_) => Ok(Some(short(&remote))),
+        Some(_) => Ok((!reported_commit.eq_ignore_ascii_case(&current_commit))
+            .then(|| short(&reported_commit))),
         None => Ok(is_newer_version(&version, &locked.version).then_some(version)),
     }
 }
