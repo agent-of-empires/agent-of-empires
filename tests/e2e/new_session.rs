@@ -508,7 +508,7 @@ fn test_new_from_selection_starts_on_the_selected_sessions_agent() {
     h.spawn_tui();
     h.wait_for("codex-source");
 
-    let new_from_selection_shows = |row: &str, tool: &str| {
+    let new_from_selection_shows = |row: &str, label: &str| {
         h.send_keys("N");
         h.wait_for(" New Session ");
         let screen = h.capture_screen();
@@ -516,12 +516,14 @@ fn test_new_from_selection_starts_on_the_selected_sessions_agent() {
             let rest = &line[line.find("Tool: [")? + "Tool: [".len()..];
             let (digit, rest) = rest.split_once("] ")?;
             digit.parse::<u8>().ok()?;
-            Some(rest.split_whitespace().next()?.to_string())
+            Some(rest.to_lowercase())
         });
-        assert_eq!(
-            tool_row.as_deref(),
-            Some(tool),
-            "N on the {row} row should show {tool} on the numbered tool row\nscreen:\n{screen}"
+        // The row shows the agent display name, then dialog chrome.
+        assert!(
+            tool_row
+                .as_deref()
+                .is_some_and(|row| row.starts_with(label)),
+            "N on the {row} row should show {label} on the numbered tool row\nscreen:\n{screen}"
         );
         assert!(
             screen.contains("Group: work"),
@@ -531,7 +533,7 @@ fn test_new_from_selection_starts_on_the_selected_sessions_agent() {
         h.wait_for_absent(" New Session ", Duration::from_secs(5));
     };
 
-    new_from_selection_shows("group", "fake-agent");
+    new_from_selection_shows("group", "fake agent");
     h.send_keys("j");
     new_from_selection_shows("session", "codex");
 }

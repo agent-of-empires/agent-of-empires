@@ -24,6 +24,19 @@ pub struct TerminalRepairProbe {
     pub substantive_at_ms: i64,
 }
 
+/// A turn that ended cleanly. See [`EventStore::last_completed_turn`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletedTurn {
+    /// Seq of the closing `Stopped`; unique per turn and increasing.
+    pub end_seq: u64,
+    /// `created_at` of the closing `Stopped`, in ms since epoch.
+    pub end_at_ms: i64,
+    /// Agent messages of the turn, separated by a blank line.
+    pub text: String,
+    /// Text was left out, or retention may have pruned the start of the turn.
+    pub truncated: bool,
+}
+
 /// One unresolved `BackgroundAgentLaunched` row. See
 /// [`EventStore::unresolved_background_agent_launches`].
 #[derive(Debug, Clone)]
@@ -279,6 +292,122 @@ impl EventStore {
             agent.truncate(end);
         }
         Some((first_prompt, agent))
+    }
+
+    /// The newest turn that ended with `Stopped { prompt_complete }`: the agent prose after
+    /// the previous turn end (`Stopped` or `AgentStartupError`) up to that one, keeping at
+    /// most about `max_bytes` from its end. `truncated` is set when text was left out or the
+    /// start of the turn may have been pruned. `Some(None)` when no turn completed cleanly, `None` when a
+    /// query or a row decode failed.
+    pub fn last_completed_turn(
+        &self,
+        session_id: &str,
+        max_bytes: usize,
+    ) -> Option<Option<CompletedTurn>> {
+        let what = "last_completed_turn";
+        let conn = self.conn();
+        let end: Option<(i64, i64)> = logged(
+            conn.query_row(
+                "SELECT seq, created_at FROM acp_events
+                 WHERE session_id = ?1
+                   AND discriminant = 'Stopped'
+                   AND json_extract(event_json, '$.Stopped.reason') = 'prompt_complete'
+                 ORDER BY seq DESC
+                 LIMIT 1",
+                params![session_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional(),
+            what,
+            session_id,
+        )?;
+        let Some((end_seq, end_at_ms)) = end else {
+            return Some(None);
+        };
+        let boundary: Option<i64> = logged(
+            conn.query_row(
+                "SELECT MAX(seq) FROM acp_events
+                 WHERE session_id = ?1
+                   AND discriminant IN ('Stopped', 'AgentStartupError')
+                   AND seq < ?2",
+                params![session_id, end_seq],
+                |row| row.get::<_, Option<i64>>(0),
+            ),
+            what,
+            session_id,
+        )?;
+        let start_seq = boundary.unwrap_or(0);
+        // Seqs are contiguous, so a hole means retention removed rows (pinned events survive).
+        let kept: i64 = logged(
+            conn.query_row(
+                "SELECT COUNT(*) FROM acp_events
+                 WHERE session_id = ?1 AND seq > ?2 AND seq < ?3",
+                params![session_id, start_seq, end_seq],
+                |row| row.get(0),
+            ),
+            what,
+            session_id,
+        )?;
+        let mut truncated = kept < end_seq - start_seq - 1;
+        let mut stmt = logged(
+            conn.prepare(
+                "SELECT seq, event_json FROM acp_events
+                 WHERE session_id = ?1
+                   AND discriminant = 'AgentMessageChunk'
+                   AND seq > ?2 AND seq < ?3
+                 ORDER BY seq DESC",
+            ),
+            what,
+            session_id,
+        )?;
+        let rows = logged(
+            stmt.query_map(params![session_id, start_seq, end_seq], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            }),
+            what,
+            session_id,
+        )?;
+        // Newest first, stopping once the cap is covered.
+        let mut window: Vec<(i64, String, Option<String>)> = Vec::new();
+        let mut bytes = 0usize;
+        for row in rows {
+            if bytes > max_bytes {
+                truncated = true;
+                break;
+            }
+            let (seq, json) = logged(row, what, session_id)?;
+            let Event::AgentMessageChunk { text, message_id } =
+                decode_logged(&json, session_id, what)?
+            else {
+                continue;
+            };
+            bytes += text.len();
+            window.push((seq, text, message_id));
+        }
+        window.reverse();
+        // As the transcript does: any other event or a changed id starts a new message,
+        // and a chunk without an id joins the open one.
+        let mut text = String::new();
+        let mut prev_seq: Option<i64> = None;
+        let mut last_message_id: Option<String> = None;
+        for (seq, chunk, message_id) in window {
+            let id_changed =
+                message_id.is_some() && last_message_id.is_some() && last_message_id != message_id;
+            if !text.is_empty() && (id_changed || prev_seq.is_some_and(|p| seq != p + 1)) {
+                text.push_str("\n\n");
+            }
+            if message_id.is_some() {
+                last_message_id = message_id;
+            }
+            prev_seq = Some(seq);
+            text.push_str(&chunk);
+        }
+        Some(Some(CompletedTurn {
+            end_seq: end_seq as u64,
+            end_at_ms,
+            text,
+            truncated,
+        }))
     }
 
     /// Nonces of `ApprovalRequested` events with no later `ApprovalResolved`.
@@ -1990,6 +2119,174 @@ mod tests {
             .record("s-1", 102, &stopped("prompt_complete"))
             .unwrap();
         assert_eq!(store.try_in_flight_turn("s-1"), Some(true));
+    }
+
+    #[test]
+    fn last_completed_turn_reads_the_newest_clean_turn() {
+        let (_tmp, store) = open_store(1000);
+        let msg = |text: &str, id: &str| Event::AgentMessageChunk {
+            text: text.into(),
+            message_id: Some(id.into()),
+        };
+        assert_eq!(store.last_completed_turn("none", 1024), Some(None));
+
+        record_from(
+            &store,
+            "s-1",
+            1,
+            [
+                user_prompt("p1"),
+                agent_chunk("first turn"),
+                stopped("prompt_complete"),
+                user_prompt("p2"),
+                msg("Checking. ", "m1"),
+                msg("Still checking.", "m1"),
+                msg("Want me to push?", "m2"),
+                stopped("prompt_complete"),
+                // An open turn after the last clean one is not part of it.
+                user_prompt("p3"),
+                agent_chunk("partial"),
+            ],
+        );
+        let turn = store
+            .last_completed_turn("s-1", 1024)
+            .flatten()
+            .expect("completed turn");
+        assert_eq!(turn.end_seq, 8);
+        assert_eq!(turn.text, "Checking. Still checking.\n\nWant me to push?");
+        assert!(turn.end_at_ms > 0);
+
+        // An interrupted turn does not count, and its prose stays out of the next one.
+        record_from(
+            &store,
+            "s-2",
+            1,
+            [
+                user_prompt("p"),
+                agent_chunk("cut off"),
+                stopped("user_stopped"),
+                user_prompt("again"),
+                agent_chunk("answer"),
+                stopped("prompt_complete"),
+            ],
+        );
+        let turn = store
+            .last_completed_turn("s-2", 1024)
+            .flatten()
+            .expect("completed turn");
+        assert_eq!((turn.end_seq, turn.text.as_str()), (6, "answer"));
+
+        record_from(
+            &store,
+            "s-3",
+            1,
+            [user_prompt("p"), agent_chunk("x"), stopped("user_stopped")],
+        );
+        assert_eq!(store.last_completed_turn("s-3", 1024), Some(None));
+        record_from(
+            &store,
+            "s-4",
+            1,
+            [user_prompt("p"), stopped("prompt_complete")],
+        );
+        assert_eq!(
+            store
+                .last_completed_turn("s-4", 1024)
+                .flatten()
+                .map(|t| t.text),
+            Some(String::new())
+        );
+
+        // A failed prompt's prose and a tool call between ID-less messages.
+        record_from(
+            &store,
+            "s-5",
+            1,
+            [
+                user_prompt("p"),
+                agent_chunk("from the failed prompt"),
+                Event::startup_error("boom"),
+                user_prompt("again"),
+                agent_chunk("Checking."),
+                Event::AgentThoughtChunk {
+                    text: "hm".into(),
+                    message_id: None,
+                },
+                agent_chunk("Done."),
+                stopped("prompt_complete"),
+            ],
+        );
+        let turn = store
+            .last_completed_turn("s-5", 1024)
+            .flatten()
+            .expect("completed turn");
+        assert_eq!(
+            (turn.text.as_str(), turn.truncated),
+            ("Checking.\n\nDone.", false)
+        );
+
+        // The cap keeps the end and says so; a start cut by retention says so too.
+        record_from(
+            &store,
+            "s-6",
+            1,
+            [
+                user_prompt("p"),
+                agent_chunk("aaaa"),
+                Event::AgentThoughtChunk {
+                    text: "hm".into(),
+                    message_id: None,
+                },
+                agent_chunk("bbbb"),
+                Event::AgentThoughtChunk {
+                    text: "hm".into(),
+                    message_id: None,
+                },
+                agent_chunk("cccc"),
+                stopped("prompt_complete"),
+            ],
+        );
+        let turn = store
+            .last_completed_turn("s-6", 4)
+            .flatten()
+            .expect("completed turn");
+        assert!(turn.truncated);
+        assert!(turn.text.ends_with("cccc") && !turn.text.contains("aaaa"));
+        record_from(
+            &store,
+            "s-7",
+            50,
+            [
+                agent_chunk("tail of a pruned turn"),
+                stopped("prompt_complete"),
+            ],
+        );
+        // A pinned early event can survive retention while the turn's first chunks do not.
+        record_from(
+            &store,
+            "s-8",
+            1,
+            [Event::AgentThoughtChunk {
+                text: "pinned".into(),
+                message_id: None,
+            }],
+        );
+        record_from(
+            &store,
+            "s-8",
+            5,
+            [agent_chunk("tail"), stopped("prompt_complete")],
+        );
+        let turn = store
+            .last_completed_turn("s-8", 1024)
+            .flatten()
+            .expect("completed turn");
+        assert!(turn.truncated);
+        let turn = store
+            .last_completed_turn("s-7", 1024)
+            .flatten()
+            .expect("completed turn");
+        assert!(turn.truncated);
     }
 
     fn bg_launched(agent_id: &str, output_file: &str) -> Event {

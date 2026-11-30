@@ -141,8 +141,9 @@ jobs:
       - name: Pin featured plugin releases
         id: pins
         if: steps.release_pr.outputs.branch != ''
-        # Read-only: this step compiles xtask and its dependency tree, so the
-        # write PAT must not be here. Public release lists need no write scope.
+        # Read-only: this step compiles a dependency tree, so the write PAT must
+        # not be here. Public release lists need no write scope. The pin tool
+        # stays off the agent-of-empires crate, whose build exhausts this runner.
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -150,7 +151,7 @@ jobs:
           # One unpinnable upstream release must not hold back the others' pins.
           # The summary names the source tree behind each pin, which is what the
           # release PR reviewer reads: docs/development/releases.md
-          cargo xtask bump-featured-pins --summary "$RUNNER_TEMP/pins.md" \
+          cargo run --locked -p aoe-featured-pins -- --summary "$RUNNER_TEMP/pins.md" \
             || echo "::warning title=Featured pins::Some plugin releases could not be pinned; see this step's log."
           if git diff --quiet -- plugins/featured.toml; then
             echo "changed=false" >> "$GITHUB_OUTPUT"

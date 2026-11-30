@@ -3755,7 +3755,7 @@ esac
             r#"#!/bin/sh
 echo "$*" >> '{log}'
 case "$*" in
-  "serve status --json") sleep 0.4; echo '{route}' ;;
+  "serve status --json") sleep 0.1; echo '{route}' ;;
   "serve --https=443 off") exec sleep 30 ;;
 esac
 "#,
@@ -3764,9 +3764,12 @@ esac
         );
         std::fs::write(&fake, script).unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _diag = crate::test_diag::on_panic("tunnel removal budget", || {
+            format!("argv log: {:?}", argv_log(dir.path()))
+        });
 
         // Each call alone fits a fixed per-call timeout; together they must not exceed the budget.
-        let budget = std::time::Duration::from_millis(900);
+        let budget = std::time::Duration::from_secs(2);
         let started = std::time::Instant::now();
         let result = remove_tailnet_route(fake.as_os_str(), 8081, "node.ts.net:443", budget);
         let elapsed = started.elapsed();

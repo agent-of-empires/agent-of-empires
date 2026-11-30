@@ -97,6 +97,7 @@ jobs:
         working-directory: web
         run: npm ci --dry-run --ignore-scripts --no-audit --no-fund
       - uses: $/.github/actions/rust-toolchain
+      - uses: $/.github/actions/debug-rerun
       - uses: $/.github/actions/kache
         with:
           manifest-key: test-${{ matrix.leg }}
@@ -158,7 +159,28 @@ jobs:
         env:
           AOE_REQUIRE_LOCAL_NETWORK_TESTS: '1'
           E2E_THREADS: ${{ (github.event.pull_request.head.repo.fork || vars.RUNS_ON_DISABLED == 'true') && '3' || '6' }}
-        run: cargo test --features web,e2e-tests --test e2e -- --test-threads="$E2E_THREADS"
+        run: |
+          cargo test --features web,e2e-tests --test e2e -- \
+            --test-threads="$E2E_THREADS" --skip live_vt_revocation_e2e::stale_pending_vt_arm_is_fenced_after_disconnect
+      - name: Install tmux 3.8 for VT revocation
+        if: matrix.leg == 'web-e2e'
+        run: |
+          sudo apt-get install -y build-essential bison libevent-dev libncurses-dev pkg-config
+          cd "$RUNNER_TEMP"
+          curl -fsSLO https://github.com/tmux/tmux/releases/download/3.8/tmux-3.8.tar.gz
+          echo 'e79c699c7e949dccd0a4a125e17b8d1261e311b16979dbc8eb34542f3966d82e  tmux-3.8.tar.gz' | sha256sum -c -
+          tar -xzf tmux-3.8.tar.gz
+          cd tmux-3.8
+          ./configure --prefix="$RUNNER_TEMP/tmux-vt"
+          make -j2
+          make install
+      - name: Test VT revocation with tmux 3.8
+        if: matrix.leg == 'web-e2e'
+        run: |
+          export PATH="$RUNNER_TEMP/tmux-vt/bin:$PATH"
+          test "$(tmux -V)" = 'tmux 3.8'
+          cargo test --features web,e2e-tests --test e2e -- \
+            live_vt_revocation_e2e::stale_pending_vt_arm_is_fenced_after_disconnect --exact
       # Run Web-only regressions omitted by core-rest. Keep e2e-tests to reuse
       # this leg's artifacts, and filter library tests instead of rerunning
       # the full suite.
@@ -402,6 +424,7 @@ jobs:
           # release.yml.
           persist-credentials: false
       - uses: $/.github/actions/rust-toolchain
+      - uses: $/.github/actions/debug-rerun
       # checkout cleans the workspace, so a persistent target dir lives outside it,
       # one per runner. It replaces kache, whose S3 role needs RunsOn.
       - name: Use persistent target dir
@@ -456,6 +479,7 @@ jobs:
           # (zizmor artipacked). Matches the hardened convention in ci.yml and
           # release.yml.
           persist-credentials: false
+      - uses: $/.github/actions/debug-rerun
       - uses: actions/setup-node@v7.1.0
         with:
           node-version: '22'
@@ -466,7 +490,11 @@ jobs:
         run: npm ci
       - name: Run Vitest with coverage
         working-directory: web
-        run: npm run test:unit -- --coverage --reporter=default --reporter=junit --outputFile.junit=test-report.junit.xml
+        run: |
+          # The CLI reporters replace the config's, so pick verbose here on a debug rerun.
+          reporter=default
+          if [ -n "${AOE_DEBUG_RERUN:-}" ]; then reporter=verbose; fi
+          npm run test:unit -- --coverage --reporter="$reporter" --reporter=junit --outputFile.junit=test-report.junit.xml
       # The bundled aoe-agent ACP adapter is a separate npm package with its
       # own node:test suite (transcript round-tripping, tool-kind mapping).
       # Nothing ran it before, so both of its test files could rot unnoticed;
@@ -574,6 +602,7 @@ jobs:
           # (zizmor artipacked). Matches the hardened convention in ci.yml and
           # release.yml.
           persist-credentials: false
+      - uses: $/.github/actions/debug-rerun
       - uses: actions/setup-node@v7.1.0
         with:
           node-version: '22'
@@ -678,6 +707,7 @@ jobs:
           node-version: '22'
           cache: npm
           cache-dependency-path: web/package-lock.json
+      - uses: $/.github/actions/debug-rerun
       - uses: $/.github/actions/rust-toolchain
       - uses: $/.github/actions/kache
         with:
@@ -719,6 +749,8 @@ jobs:
         env:
           AOE_COVERAGE: '1'
           AOE_E2E_BINARY: ${{ github.workspace }}/target/debug/aoe
+          # Keeps the live server's log (serve.log) on a debug rerun; the Cargo jobs must not set it.
+          AOE_E2E_DEBUG: ${{ runner.debug == '1' && '1' || '' }}
           # 6 on the 8 vCPU RunsOn runner; GitHub-hosted fallbacks have 4.
           PW_LIVE_WORKERS: ${{ (github.event.pull_request.head.repo.fork || vars.RUNS_ON_DISABLED == 'true') && '3' || '6' }}
         run: npx playwright test --config=playwright.live.config.ts
