@@ -97,6 +97,7 @@ jobs:
         working-directory: web
         run: npm ci --dry-run --ignore-scripts --no-audit --no-fund
       - uses: $/.github/actions/rust-toolchain
+      - uses: $/.github/actions/debug-rerun
       - uses: $/.github/actions/kache
         with:
           manifest-key: test-${{ matrix.leg }}
@@ -397,6 +398,7 @@ jobs:
           # release.yml.
           persist-credentials: false
       - uses: $/.github/actions/rust-toolchain
+      - uses: $/.github/actions/debug-rerun
       # checkout cleans the workspace, so a persistent target dir lives outside it,
       # one per runner. It replaces kache, whose S3 role needs RunsOn.
       - name: Use persistent target dir

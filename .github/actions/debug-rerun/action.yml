@@ -1,0 +1,17 @@
+name: Debug rerun environment
+description: >
+  When a run is re-run with "Enable debug logging", turn on full backtraces,
+  debug logs and immediate failure output for the steps that follow. Does
+  nothing on a normal run.
+
+runs:
+  using: composite
+  steps:
+    - if: runner.debug == '1'
+      shell: bash
+      run: |
+        {
+          echo "RUST_BACKTRACE=full"
+          echo "RUST_LOG=debug"
+          echo "NEXTEST_FAILURE_OUTPUT=immediate-final"
+        } >> "$GITHUB_ENV"
