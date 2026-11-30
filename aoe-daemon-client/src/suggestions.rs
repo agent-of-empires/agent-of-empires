@@ -125,6 +125,9 @@ pub struct Item {
     pub source_url: String,
     pub source_ref: String,
     pub preview: String,
+    /// The provider's login for the item's author; untrusted provider text.
+    #[serde(default)]
+    pub author: Option<String>,
     #[serde(default)]
     pub project: Option<String>,
     #[serde(default)]
