@@ -117,8 +117,15 @@ only still-open tools once. Turn endings discard orphaned output; metadata
 alone does not reopen completed or elicited tools. After broadcast lag, both
 projections rebuild from retained history before processing queued frames.
 
-A non-zero `since` outside the retained window makes the daemon send one `cursor_outside_retained_history` frame (`since`, `lowest_seq`, `highest_seq`) before `reduced_state`; the snapshot is rebuilt from retained rows.
-The web client ignores that frame's `highest_seq`: it drops its cursor, reloads the tail once and resumes from the head the tail reload returns.
+A non-zero `since` outside the retained window makes the daemon send one
+`cursor_outside_retained_history` frame (`since`, `lowest_seq`,
+`highest_seq`) before `reduced_state`; the snapshot is rebuilt from retained
+rows.
+The web client ignores that frame's `highest_seq`: it drops its cursor,
+reloads the tail once and resumes from the head the tail reload returns.
+When a replay ends incomplete, the frame has `lowest_seq: null` and
+`highest_seq` is the last forwarded seq, which can be below the session
+head. Clients treat both shapes the same: reset and resync from the tail.
 
 Trash inspection orders unfinished snapshots by their first content event rather
 than tool start order. Replacement snapshots keep that order. Turn endings move
