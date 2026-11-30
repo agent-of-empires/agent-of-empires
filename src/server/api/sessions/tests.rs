@@ -12980,8 +12980,20 @@ async fn a_dropped_suggestion_create_frees_its_link() {
         })
     };
     assert_eq!(linked(), 1, "claimed while provisioning");
+    let rows = host.with_suggestions_db(|conn, _| {
+        conn.prepare("SELECT holder, pending FROM suggestion_links")
+            .unwrap()
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    });
     let (status, starting) = post_create(&state, linked_body("second", None)).await;
-    assert_eq!(status, axum::http::StatusCode::CONFLICT, "{starting}");
+    assert_eq!(
+        status,
+        axum::http::StatusCode::CONFLICT,
+        "link rows before the second start: {rows:?}; response: {starting}"
+    );
     assert_eq!(starting["error"], "already_started");
     assert!(
         starting["session_id"]

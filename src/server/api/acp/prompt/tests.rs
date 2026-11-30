@@ -709,7 +709,7 @@ async fn stop_cancelling_the_launch_after_admission_refuses_the_prompt() {
 #[serial_test::serial]
 async fn stop_cancelling_an_unfenced_foreground_launch_refuses_the_prompt() {
     let _app_dir = crate::session::test_support::isolate_app_dir();
-    let id = "sess-stop-unfenced-cancelled-launch";
+    let id = "stop-fg";
     let (state, response) =
         prompt_with_stop_landing_during_launch(id, false, dashboard_headers()).await;
 
@@ -770,7 +770,7 @@ async fn prompt_entering_while_stop_is_in_flight_refuses_the_prompt() {
 #[serial_test::serial]
 async fn stop_cancelling_a_non_foreground_launch_stays_worker_not_ready() {
     let _app_dir = crate::session::test_support::isolate_app_dir();
-    let id = "sess-stop-unfenced-automated-launch";
+    let id = "stop-auto";
     let (_state, response) =
         prompt_with_stop_landing_during_launch(id, false, axum::http::HeaderMap::new()).await;
 

@@ -1560,7 +1560,7 @@ fn start_for_test(path: &str) -> crate::tui::suggestions::Start {
         extra_paths: Vec::new(),
         title: "Review PR 7".to_string(),
         initial_prompt: "Inspect the diff".to_string(),
-        tool: "claude".to_string(),
+        tool: Some("claude".to_string()),
         preset: Default::default(),
         suggestion: None,
     }
