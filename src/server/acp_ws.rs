@@ -391,6 +391,8 @@ struct ReplayDrain {
     cursor_lost: Option<(Option<u64>, u64)>,
     /// Highest seq forwarded to the client; a restart must not forward it again.
     forwarded_through: u64,
+    /// Cursor the transcript fold treats as prior history; 0 once the cursor is reported lost.
+    fold_since: u64,
     /// Runs before the first snapshot of each pass.
     #[cfg(test)]
     before_baseline: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
@@ -423,6 +425,7 @@ impl ReplayDrain {
             report_cursor: false,
             cursor_lost: None,
             forwarded_through: 0,
+            fold_since: since,
             #[cfg(test)]
             before_baseline: None,
             #[cfg(test)]
@@ -513,6 +516,7 @@ impl ReplayDrain {
             {
                 self.report_cursor = false;
                 self.cursor_lost = Some((started_at, highest));
+                self.fold_since = 0;
             }
             let through = *self.through.get_or_insert(highest);
             let mut events = page.events;
@@ -526,7 +530,7 @@ impl ReplayDrain {
             let forward_after = self.since.max(self.forwarded_through);
             let to_forward = fold_connect_history(
                 events,
-                self.since,
+                self.fold_since,
                 forward_after,
                 folds,
                 self.forward_frames,
@@ -2322,12 +2326,25 @@ mod tests {
 
     #[tokio::test]
     async fn snapshots_after_a_cursor_ahead_of_the_head_carry_the_replayed_head_seq() {
+        use crate::acp::state::ToolCall;
         let _home = crate::session::test_support::isolate_app_dir();
         let state = crate::server::test_support::build_test_app_state(Vec::new());
-        for seq in 5..=8 {
+        let at = crate::time::Timestamp::now();
+        for (seq, id) in [(5, "a"), (6, "b"), (7, "c"), (8, "d")] {
+            let tool_call = ToolCall {
+                prompt: None,
+                id: id.into(),
+                name: id.into(),
+                kind: "read".into(),
+                args_preview: String::new(),
+                started_at: at,
+                parent_tool_call_id: None,
+                memory_recall: None,
+                diffs: Vec::new(),
+            };
             state
                 .acp_event_store
-                .record("s-1", seq, &Event::ThinkingStarted)
+                .record("s-1", seq, &Event::ToolCallStarted { tool_call })
                 .unwrap();
         }
         let (mut socket, server) = connect_test_socket_since(state.clone(), 20).await;
@@ -2339,6 +2356,8 @@ mod tests {
             (&reduced["seq"], &transcript["seq"]),
             (&8.into(), &8.into())
         );
+        // The reset client gets the retained rows, not an empty transcript.
+        assert_eq!(transcript["rows"].as_array().unwrap().len(), 4);
         drop(socket);
         server.abort();
         let _ = server.await;
