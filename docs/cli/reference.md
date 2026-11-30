@@ -732,7 +732,7 @@ Snooze a session for a duration (temporary archive, auto wakes)
 
 ###### **Options:**
 
-* `--minutes <MINUTES>` — Snooze duration in minutes; if omitted, uses `session.snooze_duration_minutes` from the active config (default 30)
+* `--minutes <MINUTES>` — Snooze duration in minutes; if omitted, the Daemon uses `session.snooze_duration_minutes` from the session's profile config (default 30)
 
 
 
@@ -1864,7 +1864,7 @@ Start the aoe daemon: REST/WebSocket API, plus the web dashboard in builds that 
 
    `--status` is read-only and incompatible with every flag that would change daemon state (`--stop`, `--daemon`, `--remote`, `--tailnet`) or the bind config of a fresh daemon (`--no-auth`, `--auth`, `--behind-proxy`, `--read-only`, `--passphrase`, `--port`, `--tunnel-name`, `--no-tailscale`, `--tunnel-url`, `--funnel-port`, `--open`, `--allowed-host`, `--allowed-origin`). Clap reports the misuse instead of silently ignoring the extras.
 * `--passphrase <PASSPHRASE>` — Require a passphrase for login (second-factor auth). Can also be set via AOE_SERVE_PASSPHRASE environment variable
-* `--open` — Open the dashboard URL in the default browser once the server is ready. Ignored in a build with no dashboard bundle, under --daemon or --remote, and whenever no browser the user could see is reachable (see `tui::open_url`): over SSH without a forwarded display, or on Linux/BSD with no display server. `BROWSER` overrides the check on platforms whose launcher reads it, which excludes macOS
+* `--open` — Open the dashboard URL in the default browser during Daemon startup. Ignored in a build with no dashboard bundle, under --daemon or --remote, and whenever no browser the user could see is reachable: over SSH without a forwarded display, or on Linux/BSD with no display server. `BROWSER` overrides the check on platforms whose launcher reads it, which excludes macOS
 * `--restart` — Restart the running managed daemon with its recorded policy. Missing credentials are rejected before stopping it
 * `--rollback` — Restore the retained managed launch, including a core replaced by the dashboard
 
@@ -2283,6 +2283,11 @@ Update aoe to the latest release
 * `-y`, `--yes` — Skip confirmation prompt
 * `--check` — Print update status and exit (no install)
 * `--dry-run` — Detect install method and print what would happen, no download
+* `--channel <CHANNEL>` — Switch to the newest release of a channel (tarball installs only)
+
+  Possible values: `stable`, `nightly`
+
+* `--version <TAG>` — Install one exact release, e.g. v1.25.0 or nightly-20261125 (tarball installs only)
 
 
 

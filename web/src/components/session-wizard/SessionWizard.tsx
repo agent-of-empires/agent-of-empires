@@ -129,6 +129,7 @@ function initialWizardData(prefill: WizardPrefill | undefined, nameOnly: boolean
     // A name-only wizard's path is derived server-side, so it is never seeded.
     path: !nameOnly && lastProject.startsWith("/") ? lastProject : "",
     tool: loadLastUsedTool(),
+    baseTool: loadLastUsedTool(),
     customInstruction: safeGetItem(LAST_USED_INSTRUCTION_KEY) ?? "",
   };
   if (!prefill) return base;
@@ -137,6 +138,9 @@ function initialWizardData(prefill: WizardPrefill | undefined, nameOnly: boolean
     // A prefill without a path (group-only) keeps the remembered project; a tab-only one opens the picker.
     path: prefill.scratch ? "" : prefill.path || (prefill.initialTab ? "" : base.path),
     tool: prefill.tool || base.tool,
+    baseTool: prefill.tool || base.tool,
+    // A prefilled agent is a choice for this session; the project's own must not replace it.
+    toolDirty: !!prefill.tool,
     yoloMode: prefill.yoloMode ?? false,
     sandboxEnabled: prefill.sandboxEnabled ?? false,
     profile: prefill.profile || "",
@@ -257,6 +261,8 @@ export interface WizardRestore {
 
 interface Props {
   onClose: () => void;
+  /** The element focused before the wizard opened, when something above a lazy boundary captured it. */
+  opener?: HTMLElement | null;
   /** Opens a Settings tab in the app; the wizard closes first. */
   onOpenSettingsTab: (tab: string) => void;
   onCreated: (session?: SessionResponse) => void;
@@ -303,6 +309,7 @@ function SourceStrip({ source }: { source: NonNullable<WizardPrefill["source"]> 
 
 export function SessionWizard({
   onClose,
+  opener,
   onOpenSettingsTab,
   onCreated,
   onCreatedInBackground,
@@ -319,6 +326,7 @@ export function SessionWizard({
   const issueText = prefill?.source?.text ?? restore?.issueText;
   const [state, dispatch] = useReducer(reducer, {
     data: restore?.data ?? initialWizardData(prefill, nameOnly),
+    servedProfile: servedProfile ?? "",
     isSubmitting: false,
     error: null,
     failure: restore?.failure ?? null,
@@ -346,7 +354,7 @@ export function SessionWizard({
   const viewGroupRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
-  useFocusTrap(() => panelRef.current, { restoreFocus: true });
+  useFocusTrap(() => panelRef.current, { restoreFocus: true, opener });
   // A fine pointer's fields focus themselves; a coarse one starts on Close, which opens no keyboard.
   useEffect(() => {
     if (!hasFinePointer() && !panelRef.current?.contains(document.activeElement)) closeRef.current?.focus();
@@ -493,7 +501,9 @@ export function SessionWizard({
           const stored = storedToolRef.current;
           storedToolRef.current = null;
           const resetTool =
-            stored && dataRef.current.tool === stored && !list.some((a) => a.name === stored) ? "claude" : undefined;
+            stored && dataRef.current.tool === stored && !list.some((a) => a.name === stored)
+              ? (list[0]?.name ?? "claude")
+              : undefined;
           return dispatch({
             type: "SET_AGENTS",
             agents: list,
@@ -555,7 +565,11 @@ export function SessionWizard({
               return;
             }
             const overrides = overridesForPath(projects, initialPath);
-            if (overrides?.worktree_enabled !== undefined || overrides?.sandbox_enabled !== undefined) {
+            if (
+              overrides?.worktree_enabled !== undefined ||
+              overrides?.sandbox_enabled !== undefined ||
+              overrides?.default_tool !== undefined
+            ) {
               dispatch({ type: "SEED_PROJECT_OVERRIDES", overrides, path: initialPath });
             }
             knownResolutionRef.current = normalizeProjectPathKey(initialPath);
@@ -1101,6 +1115,7 @@ export function SessionWizard({
         return (
           <ProjectStep
             data={d}
+            wizardOpener={opener}
             profile={effectiveProfile}
             onChange={handleChange}
             initialTab={prefill?.initialTab}

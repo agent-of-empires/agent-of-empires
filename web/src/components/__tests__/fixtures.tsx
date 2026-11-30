@@ -147,7 +147,6 @@ function Row({
       <SessionRow
         rowKey={ws.id}
         workspace={canonical.workspace}
-        observedById={canonical.observedById}
         runtimeEpoch="boot"
         onSessionMutation={onSessionMutation}
         isActive={isActive}
@@ -211,7 +210,6 @@ type SidebarProps = React.ComponentProps<typeof WorkspaceSidebar>;
 export function sidebarProps(workspaces: Workspace[], over: Partial<SidebarProps> = {}): SidebarProps {
   const noop = () => {};
   return {
-    observedById: {},
     runtimeEpoch: "boot",
     onSessionMutation: noop,
     groupBy: "group",

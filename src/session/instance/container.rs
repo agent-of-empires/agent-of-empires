@@ -4767,7 +4767,7 @@ claude-personal = "~/.claude-global"
 id = "acme.sidecar"
 name = "Sidecar"
 version = "1.0.0"
-api_version = 32
+api_version = 34
 [[agent_integrations]]
 tool = "sidecario"
 command = "sidecario"

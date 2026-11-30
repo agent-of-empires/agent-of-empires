@@ -56,9 +56,9 @@ pub use kiro::{
 };
 pub use settl::{install_settl_hooks_with_events, uninstall_settl_hooks};
 pub use status_file::{
-    cleanup_hook_status_dir, hook_status_dir, read_hook_session_id, read_hook_session_id_any_age,
-    read_hook_session_path, read_hook_status, read_hook_status_age, read_hook_urgent,
-    session_id_sidecar_exists,
+    cleanup_hook_status_dir, hook_status_dir, read_hook_observation, read_hook_session_id,
+    read_hook_session_id_any_age, read_hook_session_path, read_hook_status, read_hook_status_age,
+    read_hook_urgent, session_id_sidecar_exists,
 };
 #[cfg(test)]
 pub(crate) use targets::iter_all_hook_targets_in;

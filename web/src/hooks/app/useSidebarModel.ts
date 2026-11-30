@@ -467,11 +467,12 @@ export function useSidebarModel({
     }),
     [displayGroups, workspaceOrdering, groupBy, repo.groups, repositoryOrder],
   );
-  /** Each profile's Group paths in the order on screen, a parent before its first descendant. */
+  /** Each profile's Group header paths in the order on screen, a parent before its first descendant. A headerless
+   *  Group has no place of its own, so only a shown descendant places it. */
   const onScreenGroupPaths = useCallback(() => {
     const shown = new Map<string, string[]>();
     for (const g of displayGroups) {
-      if (!g.groupPath) continue;
+      if (!g.groupPath || g.headerless) continue;
       const parts = g.groupPath.split("/");
       const lineage = parts.map((_, i) => parts.slice(0, i + 1).join("/"));
       for (const s of g.workspaces.flatMap((v) => v.workspace.sessions)) {
@@ -488,7 +489,7 @@ export function useSidebarModel({
       const compare = groupPathComparator(mergeGroupOrder(after));
       const lists = groupBy === "project" ? nested.groups.map((n) => n.subgroups) : [session.groups];
       return lists.every((list) => {
-        const paths = list.flatMap((g) => (g.groupPath ? [g.groupPath] : []));
+        const paths = list.flatMap((g) => (g.groupPath && !g.headerless ? [g.groupPath] : []));
         return paths.every((p, i) => i === 0 || compare(paths[i - 1]!, p) < 0);
       });
     },

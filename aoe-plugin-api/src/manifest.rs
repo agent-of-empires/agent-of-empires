@@ -1675,8 +1675,35 @@ impl PluginManifest {
                 self.api_version >= 22 || integration.session_id.is_none(),
                 format!("agent_integrations[{i}].session_id requires api_version >= 22"),
             );
+            if let Some(name) = &integration.display_name {
+                check(
+                    !name.is_empty()
+                        && name.chars().count() <= crate::agent_integration::AGENT_DISPLAY_NAME_MAX
+                        && name.trim() == name
+                        && name.chars().all(declaration_character_ok),
+                    format!(
+                        "agent_integrations[{i}].display_name must be 1..={} printable characters without surrounding whitespace",
+                        crate::agent_integration::AGENT_DISPLAY_NAME_MAX
+                    ),
+                );
+            }
+            if let Some(icon) = &integration.icon {
+                check(
+                    lucide_icon_name_ok(icon),
+                    format!("agent_integrations[{i}].icon must be a lucide kebab-case icon name"),
+                );
+            }
+            for (field, declared) in [
+                ("display_name", integration.display_name.is_some()),
+                ("icon", integration.icon.is_some()),
+            ] {
+                check(
+                    self.api_version >= 33 || !declared,
+                    format!("agent_integrations[{i}].{field} requires api_version >= 33"),
+                );
+            }
             check(
-                self.api_version >= 32
+                self.api_version >= 34
                     || integration
                         .launch
                         .as_ref()
@@ -1686,7 +1713,7 @@ impl PluginManifest {
                                 != crate::agent_integration::AgentCaptureBackend::ExtensionSidecar
                         }),
                 format!(
-                    "agent_integrations[{i}].launch.capture.backend = \"extension_sidecar\" requires api_version >= 32"
+                    "agent_integrations[{i}].launch.capture.backend = \"extension_sidecar\" requires api_version >= 34"
                 ),
             );
             for (table, declared) in [
@@ -1952,6 +1979,15 @@ impl PluginManifest {
                 "the session.integration capability requires api_version >= 19".into(),
             );
         }
+        if self.api_version < 32 {
+            check(
+                !self
+                    .capabilities
+                    .iter()
+                    .any(|c| c.as_str() == "session.transcript.read"),
+                "the session.transcript.read capability requires api_version >= 32".into(),
+            );
+        }
         if self.api_version < 20 {
             check(
                 self.ui.iter().all(|u| !u.deep_link),
@@ -2172,7 +2208,7 @@ mod tests {
     const HEAD: &str = "id = \"a.b\"\nname = \"B\"\nversion = \"1.0.0\"\napi_version = ";
 
     #[test]
-    fn extension_sidecar_capture_requires_api_32() {
+    fn extension_sidecar_capture_requires_api_34() {
         let manifest = |api_version: u32| {
             format!(
                 "id = \"acme.sidecar\"\nname = \"Sidecar\"\nversion = \"1.0.0\"\napi_version = {api_version}\n\
@@ -2181,15 +2217,16 @@ mod tests {
                  [agent_integrations.launch.capture]\nbackend = \"extension_sidecar\"\nhost = \"pane_scoped\"\nsandbox = \"pane_scoped\"\n"
             )
         };
-        // Hooks and trust took 28, lazy panes 29, provider calls 30 and ready
-        // markers 31 in their own PR, so this backend moves past all of them.
-        for version in [26, 27, 28, 29, 30, 31] {
+        // Hooks and trust took 28, lazy panes 29, provider calls 30, ready
+        // markers 31, the transcript capability 32 and agent display names 33
+        // in their own PRs, so this backend moves past all of them.
+        for version in [26, 27, 28, 29, 30, 31, 32, 33] {
             let error = PluginManifest::from_toml_str(&manifest(version))
                 .unwrap_err()
                 .to_string();
-            assert!(error.contains("requires api_version >= 32"), "{error}");
+            assert!(error.contains("requires api_version >= 34"), "{error}");
         }
-        assert!(PluginManifest::from_toml_str(&manifest(32)).is_ok());
+        assert!(PluginManifest::from_toml_str(&manifest(34)).is_ok());
     }
 
     fn object_list_toml(api_version: u32) -> String {
@@ -2548,6 +2585,21 @@ mod tests {
             ),
         ]);
         PluginManifest::from_toml_str(&toml(26, true)).expect("v26 mcp.serve parses");
+    }
+
+    #[test]
+    fn session_transcript_read_capability_is_gated_on_v32() {
+        let toml = |v: u32| {
+            format!(
+                "id = \"acme.thing\"\nname = \"Thing\"\nversion = \"1.0.0\"\napi_version = {v}\ncapabilities = [\"runtime.worker\", \"session.transcript.read\"]\n"
+            )
+        };
+        rejects(&[(
+            "session.transcript.read below v32",
+            toml(31),
+            "api_version >= 32",
+        )]);
+        PluginManifest::from_toml_str(&toml(32)).expect("v32 parses");
     }
 
     #[test]

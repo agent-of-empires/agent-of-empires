@@ -9,6 +9,11 @@ import type { AgentInfo, ImportableSession, ProjectInfo } from "../../../lib/typ
 import type { RecentProjectEntry } from "../../../lib/api";
 import { agent, mockSession } from "./fixtures";
 
+vi.mock("../../../lib/platform", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../../lib/platform")>()),
+  hasFinePointer: () => true,
+}));
+
 vi.mock("../../../lib/api", () => ({
   fetchSessions: vi.fn(),
   fetchRecentProjects: vi.fn(),
@@ -47,7 +52,7 @@ afterEach(() => {
 
 function renderStep(
   data: Partial<WizardData> = {},
-  props: { initialTab?: "import"; agents?: AgentInfo[]; profile?: string } = {},
+  props: { initialTab?: "import"; agents?: AgentInfo[]; profile?: string; wizardOpener?: HTMLElement | null } = {},
 ) {
   const onChange = vi.fn();
   const onPicked = vi.fn();
@@ -87,6 +92,39 @@ const recentEntries = (entries: Partial<RecentProjectEntry>[]) =>
   });
 // The Recent tab button also reads "Recent"; section headers are <p>.
 const header = (text: string) => screen.queryByText(text, { selector: "p" });
+
+describe("initial focus", () => {
+  const openerButton = () => {
+    const button = document.createElement("button");
+    document.body.append(button);
+    return button;
+  };
+
+  it("focuses the search field once projects load when focus sits on the wizard's opener", async () => {
+    savedProjects("/repo/one");
+    const opener = openerButton();
+    const loadingClose = openerButton();
+    loadingClose.focus(); // the loading modal's Close held focus when the panel opened
+    renderStep({}, { wizardOpener: opener });
+    opener.focus(); // the swap restored focus to the opener
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByLabelText("Search projects")));
+    opener.remove();
+    loadingClose.remove();
+  });
+
+  it("leaves focus the user placed elsewhere alone", async () => {
+    savedProjects("/repo/one");
+    const opener = openerButton();
+    const elsewhere = openerButton();
+    opener.focus();
+    renderStep({}, { wizardOpener: opener });
+    elsewhere.focus(); // the user moves on before the projects arrive
+    await screen.findByLabelText("Search projects");
+    expect(document.activeElement).toBe(elsewhere);
+    opener.remove();
+    elsewhere.remove();
+  });
+});
 
 describe("scratch tab", () => {
   it("sets scratch and reports the pick", async () => {
