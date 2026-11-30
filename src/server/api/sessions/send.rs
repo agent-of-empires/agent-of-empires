@@ -261,13 +261,16 @@ async fn send_terminal_message_inner(
             // is drawn rather than that it takes input, so the plugin's declared blockers are
             // checked on that same read: a dialog can appear while the wait runs.
             let blocked = instance.blocked_markers();
-            let waited =
-                instance.wait_for_input_line_unless(&session, &pane, target.draft_wait, |screen| {
-                    crate::server::session_service::TerminalPromptBlocker::declared(
-                        &blocked, screen,
-                    )
+            let declarations = (!blocked.is_empty()).then_some(|screen: &str| {
+                crate::server::session_service::TerminalPromptBlocker::declared(&blocked, screen)
                     .is_some()
-                });
+            });
+            let waited = instance.wait_for_input_line_unless(
+                &session,
+                &pane,
+                target.draft_wait,
+                declarations,
+            );
             match waited {
                 crate::tmux::InputLineWait::Cleared => {}
                 crate::tmux::InputLineWait::Busy => return Err(anyhow::Error::new(InputLineBusy)),

@@ -3318,9 +3318,9 @@ fn wait_for_terminal_agent(instance: &Instance, budget: std::time::Duration) -> 
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         // The wait reads the pane until the box clears, so a declared dialog that appears
         // during it is refused on that same read instead of after the box is already clear.
-        match instance.wait_for_input_line_unless(&tmux, &pane, remaining, |screen| {
-            TerminalPromptBlocker::declared(&blocked, screen).is_some()
-        }) {
+        let declarations = (!blocked.is_empty())
+            .then_some(|screen: &str| TerminalPromptBlocker::declared(&blocked, screen).is_some());
+        match instance.wait_for_input_line_unless(&tmux, &pane, remaining, declarations) {
             crate::tmux::InputLineWait::Cleared => {}
             crate::tmux::InputLineWait::Busy => {
                 return Err(TerminalPromptBlocker::InputLineBusy.into())
@@ -5960,11 +5960,12 @@ mod tests {
             }
             // A first read loads the detection manifest; the budget measures only the wait.
             let _ = inst.input_line_in(&session, &pane_id);
+            let no_blockers: Option<fn(&str) -> bool> = None;
             let got = inst.wait_for_input_line_unless(
                 &session,
                 &pane_id,
                 std::time::Duration::from_millis(budget_ms),
-                |_| false,
+                no_blockers,
             );
             assert_eq!(got == crate::tmux::InputLineWait::Cleared, want, "{name}");
             let waited = drafts.try_recv().is_ok();
@@ -6800,10 +6801,10 @@ blocked_markers = ["reached the concurrent session limit"]
             &tmux,
             &pane_id,
             std::time::Duration::from_secs(10),
-            |_| {
+            Some(|_: &str| {
                 reads += 1;
                 reads > 1
-            },
+            }),
         );
         assert_eq!(waited, crate::tmux::InputLineWait::Blocked);
     }

@@ -710,13 +710,14 @@ impl Instance {
     /// proves nothing. `blocked` decides on the plain screen each read came from: a match ends
     /// the wait as [`tmux::InputLineWait::Blocked`] before the box's own state, so the read that
     /// would let keys through is also the read that refuses them. Checking a separate capture
-    /// instead would leave the window the wait itself opens.
+    /// instead would leave the window the wait itself opens. `None` is a caller with nothing to
+    /// match, and then no screen is read for it.
     pub(crate) fn wait_for_input_line_unless(
         &self,
         session: &tmux::Session,
         pane: &str,
         budget: std::time::Duration,
-        mut blocked: impl FnMut(&str) -> bool,
+        mut blocked: Option<impl FnMut(&str) -> bool>,
     ) -> tmux::InputLineWait {
         let deadline = std::time::Instant::now() + budget;
         #[cfg(test)]
@@ -724,18 +725,20 @@ impl Instance {
         let mut drafted = false;
         loop {
             let (line, screen) = self.input_line_and_screen_in(session, pane);
-            // An agent with no input-line rule is `Unknown` without a capture, but the
-            // caller's blockers still need the screen, so only this read pays for one.
-            let screen = match screen {
-                Some(screen) => Some(screen),
-                None if !tmux::detect::has_input_line(&self.input_line_tool()) => {
-                    session.try_capture_pane_in(pane, 0).ok()
-                }
-                None => None,
-            };
-            if let Some(screen) = screen {
-                if blocked(&tmux::utils::strip_ansi(&screen)) {
-                    return tmux::InputLineWait::Blocked;
+            // An agent with no input-line rule is `Unknown` without a capture, but a caller's
+            // blockers still need the screen, so only such a caller pays for one.
+            if let Some(blocked) = blocked.as_mut() {
+                let screen = match screen {
+                    Some(screen) => Some(screen),
+                    None if !tmux::detect::has_input_line(&self.input_line_tool()) => {
+                        session.try_capture_pane_in(pane, 0).ok()
+                    }
+                    None => None,
+                };
+                if let Some(screen) = screen {
+                    if blocked(&tmux::utils::strip_ansi(&screen)) {
+                        return tmux::InputLineWait::Blocked;
+                    }
                 }
             }
             match line {
