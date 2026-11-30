@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
 import { fetchAgents, restartSession } from "../../lib/api";
 import type { AgentInfo } from "../../lib/types";
+import { CHOICE, CHOICE_SELECTED } from "../../lib/surfaces";
 import { reportError, reportInfo } from "../../lib/toastBus";
 import { CancelButton, ConfirmButton, Dialog } from "../Dialog";
 import { useFocusTrap } from "../../hooks/useFocusTrap";
@@ -133,8 +134,8 @@ export function SwitchToolDialog({
             return (
               <label
                 key={a.name}
-                className={`flex items-center gap-2 rounded-md px-2 py-1.5 text-[13px] ${
-                  current ? "text-text-subtle" : "cursor-pointer text-text-primary hover:bg-surface-700/30"
+                className={`${picked === a.name ? CHOICE_SELECTED : CHOICE} flex items-center gap-2 ${
+                  current ? "cursor-not-allowed opacity-60" : "cursor-pointer"
                 }`}
               >
                 <input
