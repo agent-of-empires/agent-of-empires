@@ -399,10 +399,17 @@ mod tests {
                 .await;
             server.abort();
             let _ = server.await;
+            let response = response.unwrap();
+            let (status, peer, headers) = (
+                response.status(),
+                response.remote_addr(),
+                response.headers().clone(),
+            );
+            let body = response.text().await.unwrap_or_default();
             assert_eq!(
-                response.unwrap().status(),
+                status,
                 StatusCode::NO_CONTENT,
-                "{address}"
+                "{address} on port {port}: answered by {peer:?} with {headers:?} {body:?}"
             );
         }
     }

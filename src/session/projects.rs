@@ -138,6 +138,14 @@ impl Project {
     }
 }
 
+/// A blank tool name means "inherit", as a blank base branch does.
+pub fn normalize_default_tool(tool: Option<String>) -> Option<String> {
+    tool.and_then(|tool| {
+        let tool = tool.trim();
+        (!tool.is_empty()).then(|| tool.to_string())
+    })
+}
+
 fn normalize_base_branch(base: Option<String>) -> Option<String> {
     base.and_then(|mut base| {
         base.truncate(base.trim_end().len());
@@ -588,6 +596,9 @@ pub fn update(
             if let Some(enabled) = patch.sandbox_enabled {
                 existing[idx].overrides.sandbox_enabled = enabled;
             }
+            if let Some(tool) = patch.default_tool {
+                existing[idx].overrides.default_tool = normalize_default_tool(tool);
+            }
             for (plugin, settings) in patch.plugin_settings {
                 for (key, value) in settings {
                     existing[idx]
@@ -889,6 +900,15 @@ pub fn find_by_canonical_path_strict(profile: &str, path: &Path) -> Result<Optio
         .find(|p| canonical_key(&p.path) == target))
 }
 
+/// The agent new sessions started in `repo_path` default to: the registered
+/// project's `default_tool`, if it sets one, else `None` for the caller's
+/// profile default. An unreadable registry is an error, so a broken file never
+/// silently drops a project's agent.
+pub fn default_tool_override(profile: &str, repo_path: &Path) -> Result<Option<String>> {
+    Ok(find_by_canonical_path_strict(profile, repo_path)?
+        .and_then(|project| project.overrides.default_tool))
+}
+
 /// Resolve the effective `smart_rename` override for a session: `session_cfg`'s resolved
 /// `scratch_smart_rename` for scratch sessions (which have no stable path to key a registry entry
 /// on, so the setting lives on `Config` instead), otherwise the registered project's override at
@@ -1176,6 +1196,78 @@ mod tests {
             assert_eq!(fs::read_to_string(&path).unwrap(), "invalid registry");
             fs::write(path, "[]").unwrap();
         }
+    }
+
+    #[test]
+    #[serial]
+    fn a_project_default_tool_saves_normalizes_clears_and_persists() -> Result<()> {
+        let _guard = crate::session::test_support::isolate_app_dir();
+        let repo = tempdir().unwrap();
+        let path = repo.path().to_string_lossy().to_string();
+        add(
+            "default",
+            ProjectScope::Global,
+            Project::new("owner", &path, ProjectScope::Global),
+            false,
+        )
+        .unwrap();
+        let patch = |tool: Option<Option<&str>>| ProjectPatch {
+            default_tool: tool.map(|tool| tool.map(String::from)),
+            ..Default::default()
+        };
+        let commit = update(
+            "default",
+            ProjectScope::Global,
+            "owner",
+            patch(Some(Some("codex"))),
+        )?;
+        assert_eq!(
+            commit.projects[commit.result]
+                .overrides
+                .default_tool
+                .as_deref(),
+            Some("codex")
+        );
+        assert_eq!(
+            load_global()?[0].overrides.default_tool.as_deref(),
+            Some("codex")
+        );
+        // A blank value restores inheritance instead of naming a tool.
+        update(
+            "default",
+            ProjectScope::Global,
+            "owner",
+            patch(Some(Some("  "))),
+        )?;
+        let reloaded = load_global()?;
+        assert_eq!(reloaded[0].overrides, ProjectOverrides::default());
+        assert!(
+            !fs::read_to_string(global_path()?)
+                .unwrap()
+                .contains("overrides"),
+            "an entry with no override writes no overrides block"
+        );
+        // An unset patch field neither sets nor clears the stored tool.
+        update(
+            "default",
+            ProjectScope::Global,
+            "owner",
+            patch(Some(Some("opencode"))),
+        )?;
+        let kept = update(
+            "default",
+            ProjectScope::Global,
+            "owner",
+            ProjectPatch {
+                pinned: Some(true),
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(
+            kept.projects[kept.result].overrides.default_tool.as_deref(),
+            Some("opencode")
+        );
+        Ok(())
     }
 
     #[test]
