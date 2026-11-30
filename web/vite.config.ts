@@ -66,6 +66,8 @@ export default defineConfig(({ mode, command }) => {
         tsconfig: "./tsconfig.vitest.json",
       },
       setupFiles: ["./src/test-setup.ts"],
+      reporters: env.AOE_DEBUG_RERUN ? ["verbose"] : ["default"],
+      printConsoleTrace: Boolean(env.AOE_DEBUG_RERUN),
       coverage: {
         provider: "v8",
         reporter: ["text", "json", "html", "lcov"],

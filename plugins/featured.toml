@@ -24,7 +24,7 @@
 # release-binary plugins cannot be featured yet). To pin a new release by hand,
 # run `aoe plugin hash` against the new tag and add a `"<version>" = "sha256:..."`
 # entry inside the `versions` map alongside the existing ones; the release PR
-# runs `cargo xtask bump-featured-pins` to do this for every release above the
+# runs `cargo run -p aoe-featured-pins` to do this for every release above the
 # newest pinned one (docs/development/releases.md).
 #
 # Schema (one or more vetted releases per plugin id):
