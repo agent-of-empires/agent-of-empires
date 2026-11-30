@@ -460,7 +460,11 @@ jobs:
         run: npm ci
       - name: Run Vitest with coverage
         working-directory: web
-        run: npm run test:unit -- --coverage --reporter=default --reporter=junit --outputFile.junit=test-report.junit.xml
+        run: |
+          # The CLI reporters replace the config's, so pick verbose here on a debug rerun.
+          reporter=default
+          if [ -n "${AOE_DEBUG_RERUN:-}" ]; then reporter=verbose; fi
+          npm run test:unit -- --coverage --reporter="$reporter" --reporter=junit --outputFile.junit=test-report.junit.xml
       # The bundled aoe-agent ACP adapter is a separate npm package with its
       # own node:test suite (transcript round-tripping, tool-kind mapping).
       # Nothing ran it before, so both of its test files could rot unnoticed;
