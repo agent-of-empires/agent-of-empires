@@ -1,14 +1,17 @@
-//! Deterministic content hash over a plugin's source tree.
+//! Deterministic content hash over a plugin's source tree. Featured-index pins
+//! and installs both verify against it.
 
+use std::io::{Error, ErrorKind, Result};
 use std::path::Path;
 
-use anyhow::{anyhow, bail, Context, Result};
 use sha2::{Digest, Sha256};
 
 const HASH_PREFIX: &[u8] = b"aoe-plugin-tree-hash-v1\0";
 
 pub const BUILD_OUTPUT_DIR: &str = ".aoe-build";
 
+/// Hashes every file under `dir` except `.git` and the top-level build output.
+/// A symlink is an error, so the hash covers only bytes the tree ships.
 pub fn tree_hash(dir: &Path) -> Result<String> {
     let mut files = Vec::new();
     collect(dir, dir, &mut files)?;
@@ -27,21 +30,27 @@ pub fn tree_hash(dir: &Path) -> Result<String> {
 }
 
 fn collect(root: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) -> Result<()> {
-    for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
-        let entry = entry?;
+    let reading = |error: Error, path: &Path| {
+        Error::new(error.kind(), format!("reading {}: {error}", path.display()))
+    };
+    for entry in std::fs::read_dir(dir).map_err(|e| reading(e, dir))? {
+        let entry = entry.map_err(|e| reading(e, dir))?;
         if entry.file_name() == ".git" {
             continue;
         }
         if dir == root && entry.file_name() == BUILD_OUTPUT_DIR {
             continue;
         }
-        let file_type = entry.file_type()?;
         let path = entry.path();
+        let file_type = entry.file_type().map_err(|e| reading(e, &path))?;
         if file_type.is_symlink() {
-            bail!(
-                "plugin tree contains a symlink ({}); symlinks are not allowed in a hashed tree",
-                path.display()
-            );
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                format!(
+                    "plugin tree contains a symlink ({}); symlinks are not allowed in a hashed tree",
+                    path.display()
+                ),
+            ));
         }
         if file_type.is_dir() {
             collect(root, &path, out)?;
@@ -50,10 +59,14 @@ fn collect(root: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) -> Result<
                 .strip_prefix(root)
                 .expect("entry path is under root")
                 .to_str()
-                .ok_or_else(|| anyhow!("non-UTF-8 path in plugin tree: {}", path.display()))?
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorKind::InvalidData,
+                        format!("non-UTF-8 path in plugin tree: {}", path.display()),
+                    )
+                })?
                 .replace('\\', "/");
-            let contents =
-                std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+            let contents = std::fs::read(&path).map_err(|e| reading(e, &path))?;
             out.push((rel, contents));
         }
     }

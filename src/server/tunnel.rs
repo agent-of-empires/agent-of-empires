@@ -3761,6 +3761,9 @@ esac
         );
         std::fs::write(&fake, script).unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _diag = crate::test_diag::on_panic("tunnel removal budget", || {
+            format!("argv log: {:?}", argv_log(dir.path()))
+        });
 
         // Each call alone fits a fixed per-call timeout; together they must not exceed the budget.
         let budget = std::time::Duration::from_secs(2);
