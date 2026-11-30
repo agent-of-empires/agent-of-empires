@@ -1694,6 +1694,15 @@ impl LifecycleTable {
             .is_some_and(|entry| !matches!(entry.phase, Phase::RetirementComplete))
     }
 
+    /// Whether `lease` still owns a live entry, so its debts have a retry owner.
+    pub(crate) fn is_live(&self, lease: &Lease) -> bool {
+        self.entries.get(lease.session_id()).is_some_and(|entry| {
+            entry.epoch == lease.epoch()
+                && Arc::ptr_eq(&entry.construction, &lease.construction)
+                && !matches!(entry.phase, Phase::RetirementComplete)
+        })
+    }
+
     pub(crate) fn construction_is_pending(&self, lease: &Lease) -> bool {
         self.entries.get(lease.session_id()).is_some_and(|entry| {
             entry.epoch == lease.epoch()
