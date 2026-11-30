@@ -578,6 +578,8 @@ impl Instance {
             return;
         }
 
+        // Read before the identities below, so an install landing mid-poll forces the next capture.
+        let rules_generation = tmux::status_rules::generation();
         // Two detection identities: hooks are installed for (and must be interpreted by) the
         // `agent_detect_as` alias when one is set, so hook reconciliation keeps the alias identity.
         let hook_alias = tmux::status_rules::effective_detect_as(
@@ -611,10 +613,10 @@ impl Instance {
             self.update_status_from_manifest(
                 &session,
                 metadata,
-                &agent,
-                &rules_tool,
+                (&agent, &rules_tool),
                 hook,
                 is_dead,
+                rules_generation,
             );
             return;
         }
@@ -951,10 +953,10 @@ impl Instance {
         &mut self,
         session: &tmux::Session,
         metadata: Option<&tmux::PaneMetadata>,
-        agent: &str,
-        rules_tool: &str,
+        (agent, rules_tool): (&str, &str),
         hook: Option<HookRead>,
         is_dead: bool,
+        rules_generation: u64,
     ) {
         // An edited command can make a named remedy stale, or due again, without moving the
         // screen, so this runs before the returns below that reuse or keep the last verdict.
@@ -966,8 +968,6 @@ impl Instance {
             }
         }
         let activity = metadata.and_then(|m| m.window_activity);
-        // Read before the plan and the capture, so an install landing mid-poll forces the next one.
-        let rules_generation = tmux::status_rules::generation();
         let plan = tmux::DetectionPlan::for_manifest(&self.source_profile, rules_tool, agent)
             .expect("manifest was resolved before polling");
         let policy = plan.capture_policy();
