@@ -83,7 +83,7 @@ gh pr checks <n> -R $REPO --required --json name,bucket
 
 `gh pr checks --required` reports the current head's required checks only.
 Advisory checks (such as Tessl Reviewer) and runs superseded by a newer
-attempt never appear, so they never block a PR. If it reports no required
+attempt never appear in it. If it reports no required
 checks, treat the PR as having none. Check states, by `bucket`:
 
 - **green**: `pass` or `skipping`.

@@ -88,7 +88,8 @@ Web changes have additional checks in [web/AGENTS.md](web/AGENTS.md).
 A skipped macOS check is not coverage. The `macOS gate` job in
 [tests.yml](.github/workflows/tests.yml) runs macOS when a changed file (or
 its old name, for a rename) is on its sensitive-path list, or a changed line
-adds a macOS `cfg`. It also runs macOS when it cannot inspect the diff: 300 or
+adds a macOS `cfg`, or a portable `aoe-daemon-client` module stops being
+portable. It also runs macOS when it cannot inspect the diff: 300 or
 more changed files, or a Rust or TOML file with no patch. `Cargo.lock` is
 sensitive only in the merge queue, so a lockfile-only PR skips macOS and the
 queue runs it. When adding macOS-specific code or tests outside its covered
@@ -99,8 +100,9 @@ macOS when its PR already passed it on the same head, label or not.
 
 On pull requests the `Change gate` job in tests.yml skips jobs a change cannot
 affect ([change-gate.cjs](.github/scripts/change-gate.cjs)). Markdown, `docs/`
-and `website/` files are docs, except Markdown under `.github/`, `acp-worker/`,
-`web/src/` and `web/tests/helpers/`, which counts as code. Docs-only PRs skip
+and `website/` files are docs, except Markdown under `.github/`, `web/src/`
+and `web/tests/helpers/`, which counts as code, and under `acp-worker/`, which
+counts as a web change. Docs-only PRs skip
 every web job and Rust test leg. PRs with no non-docs change under `web/`,
 `acp-worker/` or `.github/` skip Vitest, Bundle Analysis and mocked Playwright.
 PRs that change only `web/` files outside `web/src/` and `web/tests/helpers/`
