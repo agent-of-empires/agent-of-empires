@@ -6644,12 +6644,8 @@ ready_markers = ["ask anything"]
         );
     }
 
-    /// A ready marker says the input box is drawn, not that the box is what
-    /// takes input. A declaration's blocked marker wins over the ready marker on
-    /// the same screen, so a session whose agent drew its own dialog over the
-    /// box is refused with `agent_blocked` instead of receiving a prompt it
-    /// cannot act on.
-    /// Installs the plugin whose agent declares a ready marker and the caption of the\n    /// limit dialog it can draw over that input box.
+    /// A plugin agent with a ready marker and a limit dialog it can draw over
+    /// that input box.
     fn install_blocked_marker_plugin() -> crate::plugin::TestRegistryGuard {
         let manifest: aoe_plugin_api::PluginManifest = toml::from_str(
             r#"
@@ -6679,6 +6675,9 @@ blocked_markers = ["reached the concurrent session limit"]
         }])
     }
 
+    /// A ready marker says the input box is drawn, not that the box takes
+    /// input: a blocked marker on the same screen refuses the prompt with
+    /// `agent_blocked` instead.
     #[test]
     #[serial_test::serial]
     fn a_declared_blocked_marker_refuses_automatic_input() {
@@ -6810,6 +6809,41 @@ blocked_markers = ["reached the concurrent session limit"]
             }),
         );
         assert_eq!(waited, crate::tmux::InputLineWait::Blocked);
+    }
+
+    /// A pane nobody can read proves nothing about a dialog, so a caller
+    /// looking for one is told the screen was unseen; a caller with nothing to
+    /// match reads the box as clear.
+    #[test]
+    #[serial_test::serial]
+    fn an_unreadable_pane_is_unseen_only_for_a_dialog_caller() {
+        if !crate::tmux::is_tmux_available() {
+            return;
+        }
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let mut inst = terminal_turn_instance("sess-wait-gone", "term-wait-gone", "unused");
+        inst.tool = "claude".into();
+        let tmux = crate::tmux::Session::from_name("sess-wait-gone");
+        let gone = "%999999";
+        assert_eq!(
+            inst.wait_for_input_line_unless(
+                &tmux,
+                gone,
+                std::time::Duration::from_secs(1),
+                Some(|_: &str| false),
+            ),
+            crate::tmux::InputLineWait::Unreadable
+        );
+        let nothing_to_match: Option<fn(&str) -> bool> = None;
+        assert_eq!(
+            inst.wait_for_input_line_unless(
+                &tmux,
+                gone,
+                std::time::Duration::from_secs(1),
+                nothing_to_match,
+            ),
+            crate::tmux::InputLineWait::Cleared
+        );
     }
 
     /// A stored command for the agent's own binary, as a plugin launch writes
