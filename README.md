@@ -48,22 +48,6 @@ in.
   </tr>
 </table>
 
-## Special thanks
-
-<p align="center">
-  <a href="https://aws.amazon.com/"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/thanks/aws-white.svg"><img src="assets/thanks/aws.svg" alt="AWS" height="32"></picture></a>
-  &nbsp;&nbsp;&nbsp;
-  <a href="https://tessl.io/"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/thanks/tessl-white.svg"><img src="assets/thanks/tessl.svg" alt="Tessl" height="32"></picture></a>
-  &nbsp;&nbsp;&nbsp;
-  <a href="https://runs-on.com/"><img src="assets/thanks/runs-on.png" alt="RunsOn" height="40"></a>
-  &nbsp;&nbsp;&nbsp;
-  <a href="https://www.mozilla.ai/"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/thanks/mozilla-ai-white.svg"><img src="assets/thanks/mozilla-ai.svg" alt="Mozilla.ai" height="22"></picture></a>
-</p>
-
-[AWS](https://aws.amazon.com/) and [Tessl](https://tessl.io/) for usage
-credits, [RunsOn](https://runs-on.com/) for the CI runners, and
-[Mozilla.ai](https://www.mozilla.ai/) for hosting our Discord community.
-
 ## Install
 
 Requires [tmux](https://github.com/tmux/tmux/wiki) on Linux or macOS.
@@ -116,6 +100,22 @@ in [MAINTAINERS.md](MAINTAINERS.md); local builds are in
 [agent-deck](https://github.com/asheshgoplani/agent-deck). Office hours run
 Tuesdays at 9:00am ET on Discord:
 [RSVP to the next one](https://discord.com/events/1089876418936180786/1541803604036419725).
+
+## Special thanks
+
+<p align="center">
+  <a href="https://aws.amazon.com/"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/thanks/aws-white.svg"><img src="assets/thanks/aws.svg" alt="AWS" height="32"></picture></a>
+  &nbsp;&nbsp;&nbsp;
+  <a href="https://tessl.io/"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/thanks/tessl-white.svg"><img src="assets/thanks/tessl.svg" alt="Tessl" height="32"></picture></a>
+  &nbsp;&nbsp;&nbsp;
+  <a href="https://runs-on.com/"><img src="assets/thanks/runs-on.png" alt="RunsOn" height="40"></a>
+  &nbsp;&nbsp;&nbsp;
+  <a href="https://www.mozilla.ai/"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/thanks/mozilla-ai-white.svg"><img src="assets/thanks/mozilla-ai.svg" alt="Mozilla.ai" height="22"></picture></a>
+</p>
+
+[AWS](https://aws.amazon.com/) and [Tessl](https://tessl.io/) for usage
+credits, [RunsOn](https://runs-on.com/) for the CI runners, and
+[Mozilla.ai](https://www.mozilla.ai/) for hosting our Discord community.
 
 ## License
 
