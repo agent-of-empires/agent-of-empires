@@ -4,6 +4,8 @@ import { CloseButton, Dialog } from "./Dialog";
 
 interface Props {
   onClose: () => void;
+  /** Passed by the lazy loader; the overlay takes no focus, so the opener keeps it. */
+  opener?: HTMLElement | null;
 }
 
 const TERMINAL_SHORTCUTS = [
@@ -11,6 +13,11 @@ const TERMINAL_SHORTCUTS = [
   { key: "Ctrl+C", desc: "Send interrupt to agent" },
   { key: "Ctrl+D", desc: "Send EOF to agent" },
   { key: "Up/Down", desc: "Scroll terminal history" },
+];
+
+const SESSION_LIST_SHORTCUTS = [
+  { key: "↑/↓ or j/k", desc: "Move through the focused session list" },
+  { key: "Enter", desc: "Open the focused session" },
 ];
 
 const MOBILE_GESTURES = [
@@ -44,6 +51,7 @@ export function HelpOverlay({ onClose }: Props) {
       }
     >
       <ShortcutGroup title="Dashboard" rows={shortcuts} keyClassName="text-brand-500 min-w-[32px]" />
+      <ShortcutGroup title="Session list" rows={SESSION_LIST_SHORTCUTS} keyClassName="text-brand-500 min-w-[32px]" />
       <ShortcutGroup title="Terminal" rows={TERMINAL_SHORTCUTS} keyClassName="text-accent-600 min-w-[32px]" />
       <ShortcutGroup title="Mobile gestures" rows={MOBILE_GESTURES} keyClassName="text-accent-600 whitespace-nowrap" />
     </Dialog>

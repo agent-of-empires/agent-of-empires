@@ -91,9 +91,19 @@ export function SendCommentsDialog({
         },
       );
       if (!res.ok) {
-        const text = (await res.text().catch(() => "")).slice(0, 500);
+        const text = await res.text().catch(() => "");
+        let message: unknown;
+        try {
+          message = JSON.parse(text)?.message;
+        } catch {
+          // Plain-text body: fall through to the status line.
+        }
         if (mountedRef.current) {
-          setError(`Failed to send (${res.status}). ${text}`.trim());
+          setError(
+            typeof message === "string" && message
+              ? message
+              : `Failed to send (${res.status}). ${text.slice(0, 500)}`.trim(),
+          );
         }
         return;
       }

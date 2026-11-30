@@ -19,7 +19,7 @@ use crate::acp::agent_profiles::{resolve, AgentProfile};
 use crate::agents;
 use crate::session::civilizations::is_default_civ_name;
 use crate::session::config::SessionConfig;
-use serde::{Deserialize, Serialize};
+use aoe_daemon_client::deadlines::{RENAME_DEADLINE, RENAME_ONESHOT_TIMEOUT as ONESHOT_TIMEOUT};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, PoisonError};
@@ -29,20 +29,7 @@ use std::sync::{LazyLock, Mutex, PoisonError};
 /// sessions each hold a slot for up to `ONESHOT_TIMEOUT`. See #2348.
 pub const MAX_CONCURRENT: usize = 2;
 
-/// Per-session smart-rename state surfaced to the dashboard so the sidebar can show that a session
-/// will be (or is being) auto-named.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
-)]
-#[serde(rename_all = "lowercase")]
-pub enum SmartRenameState {
-    #[default]
-    Inactive,
-    /// Eligible and still default-named: will auto-name on the next prompt.
-    Pending,
-    /// A one-shot title call is in flight for this session right now.
-    Running,
-}
+pub use aoe_daemon_client::SmartRenameState;
 
 /// Why a session is not eligible for smart rename, for logging and to gate the
 /// `Pending` indicator. The same predicate drives both the runtime gate and the
@@ -570,15 +557,6 @@ pub(crate) fn truncate_bytes(s: &str, max: usize) -> &str {
     }
     &s[..end]
 }
-
-// The ACP one-shot is deferred to the first `prompt_complete` `Event::Stopped`, so it never races
-// the live worker for the same provider API.
-pub(crate) const ONESHOT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
-
-/// Budget for a structured rename's one-shot plus its wait for a [`MAX_CONCURRENT`] slot. The title
-/// write after it is never cut short.
-pub(crate) const RENAME_DEADLINE: std::time::Duration =
-    std::time::Duration::from_secs(ONESHOT_TIMEOUT.as_secs() + 15);
 
 /// Run the agent one-shot in the session's working directory, capturing stdout. The error is a
 /// user-facing reason: the agent's last error line on a non-zero exit, or the spawn/timeout cause.
@@ -1404,7 +1382,7 @@ mod serve {
     use super::*;
     use crate::server::AppState;
     use std::collections::HashSet;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     /// Should this ACP broadcast event trigger a smart-rename one-shot for its
     /// session? Cheap sync predicate: reason-allowlists `prompt_complete` (all
@@ -1441,26 +1419,32 @@ mod serve {
     /// rapid first prompts cannot spawn concurrent title generators. Removed on
     /// drop, so every exit path (including early returns) releases it.
     struct InflightGuard<'a> {
-        set: &'a Mutex<HashSet<String>>,
+        state: &'a AppState,
         id: String,
     }
 
     impl<'a> InflightGuard<'a> {
-        fn acquire(set: &'a Mutex<HashSet<String>>, id: &str) -> Option<Self> {
-            let mut guard = set.lock().expect("smart_rename_inflight poisoned");
+        fn acquire(state: &'a AppState, id: &str) -> Option<Self> {
+            let mut guard = state
+                .smart_rename_inflight
+                .lock()
+                .expect("smart_rename_inflight poisoned");
             let id = id.to_string();
             if !guard.insert(id.clone()) {
                 return None;
             }
-            Some(Self { set, id })
+            drop(guard);
+            state.runtime.bump_projection();
+            Some(Self { state, id })
         }
     }
 
     impl Drop for InflightGuard<'_> {
         fn drop(&mut self) {
-            if let Ok(mut guard) = self.set.lock() {
+            if let Ok(mut guard) = self.state.smart_rename_inflight.lock() {
                 guard.remove(&self.id);
             }
+            self.state.runtime.bump_projection();
         }
     }
 
@@ -1583,7 +1567,7 @@ mod serve {
             }
         };
 
-        let Some(_guard) = InflightGuard::acquire(&state.smart_rename_inflight, &session_id) else {
+        let Some(_guard) = InflightGuard::acquire(&state, &session_id) else {
             return Err(skipped("Auto-name is already running for this session"));
         };
 
@@ -1645,6 +1629,7 @@ mod serve {
                 return Err(skipped("This session was already auto-named"));
             }
         }
+        state.runtime.bump_projection();
         let Some(new_title) = sanitize_title(&raw, &input.first_user_prompt) else {
             tracing::debug!(target: "smart_rename", session = %session_id, "skip: agent output not a usable title");
             return Err(SmartRenameError::Failed(
@@ -2232,6 +2217,7 @@ mod serve {
                 attachments: vec![],
                 synthesized: false,
                 origin_plugin: None,
+                origin_session: None,
                 origin: crate::daemon::PromptOrigin::Unknown,
             };
             assert!(!should_trigger_smart_rename(&non_stop, id, &empty, &empty));
@@ -2555,10 +2541,7 @@ mod tests {
             build_oneshot_argv(claude(), "name this", OneshotModel::CliDefault).unwrap(),
             vec!["claude", "-p", "name this"]
         );
-        for agent in agents::AGENTS
-            .iter()
-            .filter(|agent| agent.oneshot_flag.is_some())
-        {
+        for agent in agents::native_agents().filter(|agent| agent.oneshot_flag.is_some()) {
             let default_args = resolve_title_model_args(agent, &HashMap::new());
             let model_arg_count = default_args.len();
             let title = build_oneshot_argv(agent, "name this", OneshotModel::Title(default_args))

@@ -2213,6 +2213,7 @@ mod metadata_tests {
             prompt_id: None,
             synthesized: false,
             origin_plugin: None,
+            origin_session: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         };
         let mut metadata = EventMetadata::host(&prompt);

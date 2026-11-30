@@ -26,10 +26,13 @@ mod status_hooks;
 pub mod task_util;
 pub mod telemetry;
 pub mod terminal;
+/// Machine-state dump a test prints when it panics.
+#[cfg(test)]
+pub(crate) mod test_diag;
 /// Shared exclusion for the participating server/session environment guards.
 #[cfg(any(test, debug_assertions))]
 pub(crate) mod test_env_lock;
-pub mod time;
+pub use aoe_daemon_client::time;
 pub mod tips;
 pub mod tmux;
 pub mod tui;

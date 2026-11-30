@@ -236,6 +236,7 @@ describe("DashboardSuggestions", () => {
         source_ref: "ex/1",
         project: { name: "aoe", path: "/p" },
         tool: "claude",
+        customized: true,
         yolo: false,
         sandbox: false,
         worktree: true,

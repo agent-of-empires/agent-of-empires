@@ -8,7 +8,7 @@ import { PanelMessage } from "../panelParts";
 import { BUTTON_SECONDARY } from "../../lib/surfaces";
 import { validateCron } from "./cronValidation";
 import { ListField, NumberField, SelectField, TextField, ToggleField } from "./FormFields";
-import type { RowLabel } from "./rowLabel";
+import { rowGroupProps, type RowLabel } from "./rowLabel";
 
 type Option = { value: string; label: string };
 type Item = Record<string, unknown>;
@@ -301,7 +301,7 @@ export function ObjectListField({
   ];
 
   return (
-    <div role="group" aria-labelledby={row.labelId} className="space-y-2">
+    <div {...rowGroupProps(row)} className="space-y-2">
       {working.map((item, index) => (
         <div key={String(item[idField] ?? index)} className={`${INSET} p-3 space-y-2`}>
           <div className="flex items-center justify-between">

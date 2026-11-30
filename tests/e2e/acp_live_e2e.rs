@@ -259,7 +259,8 @@ fn acp_refuses_input_after_unresolved_first_handshake() {
         });
         assert!(
             !status.is_success(),
-            "unresolved establishment accepted input"
+            "unresolved establishment accepted input: {status}: {body}\nsession log:\n{}",
+            String::from_utf8_lossy(&h.run_cli(&["acp", "logs", "--session", &session_id]).stdout)
         );
         if status == reqwest::StatusCode::SERVICE_UNAVAILABLE
             && body.contains("Conversation establishment is unresolved")
@@ -916,7 +917,6 @@ fn wizard_created_structured_session_opens_structured_view() {
     require_tmux!();
     require_node!();
     let mut h = structured_tui_harness("structured_wizard");
-    h.append_config("[session]\ndefault_tool = \"claude\"");
     h.start_daemon();
     let project = h.project_path();
 

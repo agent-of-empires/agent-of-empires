@@ -570,7 +570,7 @@ profile's registry is a symlink outside the application directory.
 Recovered absent-row purges confirm that same directory barrier before accepting
 the retained owner as cleanup authority; another sync failure keeps the owner.
 
-Purge journals retain exact captured scope ownership, so a reaped leader cannot authorize checkout cleanup while escaped cgroup members remain. Legacy unknown scope evidence stays unresolved until complete authoritative inventory proves its unknown component absent; captured units and all process-birth and filesystem authority remain unchanged. Native child birth, scope capture and immediate PID/generation recording share durable launch-admission exclusion. Cancellation and birth publication fencing prevent a dropped constructor waiter from publishing after ownership release. See [Ownership recovery](../../installation.md#ownership-recovery) for strict recovery prerequisites and original-journal restoration.
+Purge journals retain exact captured scope ownership, so a reaped leader cannot authorize checkout cleanup while escaped cgroup members remain. Legacy unknown scope evidence stays unresolved until complete authoritative inventory proves its unknown component absent; captured units and all process-birth and filesystem authority remain unchanged. Native child birth, scope capture and immediate PID/generation recording share durable launch-admission exclusion. Cancellation and birth publication fencing prevent a dropped constructor waiter from publishing after ownership release. See [Ownership recovery](../../upgrading.md#ownership-recovery) for strict recovery prerequisites and original-journal restoration.
 
 Terminal scope ownership is recorded in each instance row before
 physical pane birth, under the existing launch generation and instance lifecycle
@@ -639,7 +639,7 @@ Partial output and its recorded uncertainty survive reload without a fabricated
 tool result or terminal state.
 The daemon folds the event stream once per WebSocket connection into two projections, so clients do not re-derive them:
 
-- **Control state**: turn flags, pending approvals and elicitations, usage, plan, modes, slash commands, shipped as `reduced_state` on connect and after every event. `unchanged` names the cold fields the socket already holds, which the daemon omits rather than re-serializing. The connect frame is folded over the whole session even with a `since` cursor, because clients adopt it verbatim.
+- **Control state**: turn flags, pending approvals and elicitations, usage, plan, modes, slash commands, shipped as `reduced_state` on connect, on lag snapshots, and after events that can change a serialized control field (see `projects_control_state` in `src/acp/state.rs`). Other events, such as message chunks, send only `transcript_delta`. The reconnect cursor (`last_seq`, TUI `since`) also advances from `transcript_delta.seq`, so clients must not rely on `reduced_state` to advance a streaming cursor. `unchanged` names the cold fields the socket already holds, which the daemon omits rather than re-serializing. The connect frame is folded over the whole session even with a `since` cursor, because clients adopt it verbatim.
 - **Transcript rows**: a `transcript_snapshot` on connect plus a `transcript_delta` (`Append` / `Patch` / `Remove`, reconciled by row id) per event, with `GET /api/sessions/{id}/acp/replay?view=rows` for history. Presentation (markdown, tool cards, diffs) stays client-side.
 
 With a `since` cursor, retained prefix events advance the projection watermark

@@ -5,8 +5,9 @@
 //! into `group_by` and `sort_order`, a value picked on the web winning, and the removed
 //! choices map to the nearest kept one. A TUI user who never picked a grouping keeps
 //! Groups, the TUI's old default; everyone else gets the new Repository default. The
-//! org and status collapse lists go with their groupings. The web keys stay, since the
-//! dashboard still reads them.
+//! org and status collapse lists go with their groupings. The web keys are left in
+//! `web_ui_state`, unread. The sort in effect before the fold is kept in
+//! `legacy_sort_order` so v069 can seed the Custom order that matches it; v069 removes it.
 
 use anyhow::{Context, Result};
 use std::fs;
@@ -15,7 +16,8 @@ use std::path::Path;
 use tracing::info;
 
 const WEB_AXIS_KEY: &str = "aoe-sidebar-axis";
-const WEB_SORT_KEY: &str = "aoe-sidebar-sort-mode";
+pub(super) const WEB_SORT_KEY: &str = "aoe-sidebar-sort-mode";
+pub(super) const LEGACY_SORT_KEY: &str = "legacy_sort_order";
 
 pub fn run() -> Result<()> {
     run_in(&crate::session::get_app_dir()?, false)
@@ -33,7 +35,7 @@ fn run_in(app_dir: &Path, reconcile: bool) -> Result<()> {
         Err(error) => return Err(error.into()),
     };
     let mut state: toml::Table = content.parse().with_context(|| {
-        let version = if reconcile { "v069" } else { "v068" };
+        let version = if reconcile { "v070" } else { "v068" };
         format!(
             "Failed to parse {} during {version} migration",
             path.display()
@@ -64,6 +66,8 @@ fn migrate(state: &mut toml::Table, reconcile: bool) -> bool {
         web.and_then(|table| table.get(key))
             .and_then(toml::Value::as_str)
     };
+    // A sort the web never wrote is not a pick, so it leaves the TUI's sort in place.
+    let web_sort = web_pref(WEB_SORT_KEY).filter(|mode| is_web_sort(mode));
     let group = tui_group
         .filter(|_| preserve_shared)
         .map(tui_group_by)
@@ -80,18 +84,19 @@ fn migrate(state: &mut toml::Table, reconcile: bool) -> bool {
     let sort = tui_sort
         .filter(|_| preserve_shared)
         .map(tui_sort_order)
-        .or_else(|| {
-            web_pref(WEB_SORT_KEY)
-                .filter(|mode| matches!(*mode, "manual" | "lastActivity" | "attention"))
-                .map(|_| "custom")
-        })
+        .or_else(|| web_sort.map(|_| "custom"))
         .or_else(|| tui_sort.map(tui_sort_order));
+    let legacy = match web_sort {
+        Some(web) => web_effective_sort(web),
+        None => tui_effective_sort(tui_sort.unwrap_or("newest")),
+    };
 
     if group == tui_group
         && sort == tui_sort
         && !(group.is_none() && state.contains_key("group_by"))
         && !(sort.is_none() && state.contains_key("sort_order"))
         && !removed_collapse
+        && (preserve_shared || state.contains_key(LEGACY_SORT_KEY))
     {
         return false;
     }
@@ -103,6 +108,9 @@ fn migrate(state: &mut toml::Table, reconcile: bool) -> bool {
         Some(sort) => state.insert("sort_order".into(), sort.into()),
         None => state.remove("sort_order"),
     };
+    state
+        .entry(LEGACY_SORT_KEY)
+        .or_insert_with(|| legacy.into());
     state.remove("org_group_collapsed");
     state.remove("status_group_collapsed");
 
@@ -123,6 +131,32 @@ fn tui_group_by(mode: &str) -> &'static str {
     match mode {
         "manual" | "group" => "group",
         _ => "project",
+    }
+}
+
+/// The sort a TUI user saw, for v069. Only `custom` means its `sort_index` was the order
+/// on screen. Attention ranked rows by live status, which no stored order can follow, so
+/// it becomes last activity, the stable order closest to it.
+fn tui_effective_sort(sort: &str) -> &'static str {
+    match sort {
+        "custom" => "custom",
+        "oldest" => "oldest",
+        "last_activity" | "attention" => "last_activity",
+        "a_z" | "az" | "z_a" | "za" | "name" => "name",
+        _ => "newest",
+    }
+}
+
+/// Whether `mode` is a sort the dashboard offered.
+pub(super) fn is_web_sort(mode: &str) -> bool {
+    matches!(mode, "manual" | "lastActivity" | "attention")
+}
+
+/// The sort a web pick showed, for v069. Manual's drag order is already in the shared store.
+pub(super) fn web_effective_sort(sort: &str) -> &'static str {
+    match sort {
+        "lastActivity" | "attention" => "last_activity",
+        _ => "manual",
     }
 }
 
@@ -193,6 +227,39 @@ mod tests {
         for (input, group, sort) in cases {
             let (g, s, _) = view(&run_on(input));
             assert_eq!((g, s), (group, sort), "{input}");
+        }
+    }
+
+    #[test]
+    fn keeps_the_effective_sort_for_v069() {
+        let web = |sort: &str| format!("[web_ui_state]\n\"aoe-sidebar-sort-mode\" = \"{sort}\"\n");
+        for (input, legacy) in [
+            ("sort_order = \"oldest\"\n".to_string(), Some("oldest")),
+            (
+                "sort_order = \"last_activity\"\n".into(),
+                Some("last_activity"),
+            ),
+            ("sort_order = \"attention\"\n".into(), Some("last_activity")),
+            ("sort_order = \"newest\"\n".into(), Some("newest")),
+            ("has_seen_welcome = true\n".into(), Some("newest")),
+            ("sort_order = \"custom\"\n".into(), Some("custom")),
+            ("sort_order = \"a_z\"\n".into(), Some("name")),
+            (web("lastActivity"), Some("last_activity")),
+            (web("attention"), Some("last_activity")),
+            // The web's pick wins over the TUI's.
+            (
+                format!("sort_order = \"custom\"\n{}", web("manual")),
+                Some("manual"),
+            ),
+        ] {
+            let out = run_on(&input);
+            let table: toml::Table = out.parse().unwrap();
+            assert_eq!(
+                table.get(LEGACY_SORT_KEY).and_then(toml::Value::as_str),
+                legacy,
+                "{input}"
+            );
+            assert_eq!(run_on(&out), out, "a second run changes nothing: {input}");
         }
     }
 

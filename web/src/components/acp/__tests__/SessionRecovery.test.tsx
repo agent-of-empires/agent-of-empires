@@ -22,6 +22,7 @@ const recovery = (over: Partial<SessionRecovery> = {}): SessionRecovery => ({
   guidance: "Repair the provider configuration in the Agent before composing a new operation.",
   actions: { attach: true, retry_operation: true, restart_same: false, stop: true, fresh: false },
   expected: 'opaque/selection:{"namespace":"original","generation":7}',
+  observe_expected: null,
   ...over,
 });
 const fetchSpy = vi.fn<typeof fetch>();

@@ -2973,7 +2973,7 @@ mod tests {
                 let identity = fixture.client.actual().connected_runner().expect("actual original runner");
                 let birth = crate::process::process_birth_identity(identity.pid).unwrap()
                     .expect("original runner remains alive before channel-close test");
-                assert_eq!(Some(birth.fingerprint()), identity.birth_fingerprint);
+                assert_eq!(Some(crate::process::process_birth_fingerprint(&birth)), identity.birth_fingerprint);
                 let runner = crate::process::CapturedProcess::capture(identity.pid, &birth).unwrap()
                     .expect("capture only the original runner incarnation");
                 let (deferred_tx, deferred_rx) = tokio::sync::oneshot::channel();

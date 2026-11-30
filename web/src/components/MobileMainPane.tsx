@@ -4,7 +4,7 @@ import { PairedShellPane, ShellModeToggle, type ShellMode } from "./PairedTermin
 import { shellLabel } from "../lib/pairedShells";
 import type { AgentFocus } from "./acp/BackgroundAgentsPanel";
 import { hasStartedBefore } from "./acp/startupWait";
-import { recreateContainerBlock, recreateContainerTitle } from "./sidebar/sessionActionTargets";
+import { recreateContainer } from "./sidebar/sessionActionTargets";
 import type { NewSessionLike } from "./acp/ContainerGoneBanner";
 import { FilesPane } from "./FilesPane";
 import { DiffFileList } from "./diff/DiffFileList";
@@ -37,6 +37,7 @@ const StructuredView = lazyView(() => import("./acp/StructuredView").then((m) =>
 interface Props {
   /** Start a Session, for a queued row's "Start and send". */
   onStartSession?: (sessionId: string) => void;
+  onRestoreTrashed?: (sessionId: string) => Promise<boolean> | void;
   readOnly: boolean;
   recoveryCurrentIds?: readonly string[];
   view: RightPanelView;
@@ -101,6 +102,7 @@ function layerClass(active: boolean): string {
  *  surface owns keyboard input. */
 export function MobileMainPane({
   onStartSession,
+  onRestoreTrashed,
   readOnly,
   recoveryCurrentIds,
   view,
@@ -205,8 +207,7 @@ export function MobileMainPane({
                   onOpenAgentsPane={onOpenAgentsPane}
                   serverReadOnly={readOnly}
                   isSandboxed={session.is_sandboxed}
-                  recreateContainerTitle={recreateContainerTitle(session)}
-                  recreateContainerBlock={recreateContainerBlock(session, !!session.archived_at)}
+                  recreateContainer={recreateContainer(session)}
                   onSwitchToTerminal={onSwitchToTerminal ? () => onSwitchToTerminal(session.id) : undefined}
                   onOpenTerminal={onOpenTerminal ? (mode) => onOpenTerminal(session.id, mode) : undefined}
                   canRestartAgent={canRestartAgent}
@@ -225,6 +226,7 @@ export function MobileMainPane({
                 sessions={sessions.filter((session) => session.view !== "structured")}
                 persistent={webSettings.persistentTerminals}
                 maxPersistentTerminals={webSettings.maxPersistentTerminals}
+                onRestoreTrashed={onRestoreTrashed}
               />
             </div>
           )}
@@ -243,6 +245,7 @@ export function MobileMainPane({
               readOnly={readOnly}
               active={view === "paired"}
               mode={shellMode}
+              onRestoreTrashed={onRestoreTrashed}
             />
           </div>
         )}

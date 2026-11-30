@@ -13,7 +13,7 @@ import type { RecoveryActions, RuntimeEvidence, SessionRecovery } from "../../li
 import { recoverSession, stopSession } from "../../lib/api";
 import { RecoveryActionRow, type RecoveryAction } from "./RecoveryActionRow";
 import { RATTLES } from "../../lib/rattles";
-import type { RecreateContainerBlock } from "../sidebar/sessionActionTargets";
+import type { RecreateContainer } from "../sidebar/sessionActionTargets";
 import { IntegrationLostBanner } from "./IntegrationLostBanner";
 import { ContainerGoneBanner, type NewSessionLike } from "./ContainerGoneBanner";
 import { BUTTON_SECONDARY_SM, BUTTON_WARNING_SM } from "../../lib/surfaces";
@@ -43,8 +43,7 @@ export function SessionBanners({
   onAttach,
   onRetryOperation,
   onRestarted,
-  recreateContainerTitle,
-  recreateContainerBlock,
+  recreateContainer,
   newSession,
 }: {
   sessionId: string;
@@ -57,10 +56,7 @@ export function SessionBanners({
   canRestart?: boolean;
   onStartupRestarted?: (epoch: number, stoppedSent: boolean, retriedError?: string) => void;
   onRestartFailed?: (epoch: number, message: string, stoppedSent: boolean) => void;
-  /** The Session's title when the dashboard may recreate its container. */
-  recreateContainerTitle?: string;
-  /** Why Recreate container isn't offered, or null when it is. */
-  recreateContainerBlock: RecreateContainerBlock | null;
+  recreateContainer: RecreateContainer;
   /** Opens the wizard for a Session like this one; omitted on a read-only server. */
   newSession?: NewSessionLike;
   acpWorkerState: "absent" | "resuming" | "running" | "stopping";
@@ -108,8 +104,7 @@ export function SessionBanners({
           sessionId={sessionId}
           message={state.startupError}
           canRestart={canRestart}
-          recreateContainerTitle={recreateContainerTitle}
-          recreateBlock={recreateContainerBlock}
+          recreateContainer={recreateContainer}
           newSession={newSession}
           onRestore={onRestore}
           // As a Retry does, so the startup line replaces the banner until the Agent starts or fails again.
@@ -896,9 +891,12 @@ function WorkerStoppedBanner({
 export function TrashedWorkerStoppedBanner({
   sessionId,
   onRestore,
+  terminal = false,
 }: {
   sessionId: string;
   onRestore?: () => Promise<boolean> | void;
+  /** A terminal Session has no retained view yet, so the body says it must be restored to open. */
+  terminal?: boolean;
 }) {
   // On success the banner unmounts, so pending only resets on failure.
   const [restoring, setRestoring] = useState(false);
@@ -924,9 +922,9 @@ export function TrashedWorkerStoppedBanner({
         )
       }
     >
-      This session is in the trash. Its transcript and workspace are kept and shown here read-only, but the worker is
-      stopped and will not respawn. Restore it to resume, or delete it permanently from the Trash section in the
-      sidebar.
+      {terminal
+        ? "This session is in the trash and its terminal is not opened. Restore it to open the terminal, or delete it permanently from the Trash section in the sidebar."
+        : "This session is in the trash. Its transcript and workspace are kept and shown here read-only, but the worker is stopped and will not respawn. Restore it to resume, or delete it permanently from the Trash section in the sidebar."}
     </StoppedPanel>
   );
 }

@@ -56,7 +56,7 @@ struct StructuredSeed {
 /// Otherwise a CLI-resumable terminal transcript in `agent_session_id` is
 /// carried into a seeded `session/load` (#2252), if the transcript is present.
 fn resolve_structured_seed(
-    tool: &str,
+    execution_agent: &str,
     acp_agent: &str,
     acp_session_id: Option<&str>,
     agent_session_id: Option<&str>,
@@ -70,7 +70,8 @@ fn resolve_structured_seed(
             import_terminal: false,
         };
     }
-    if crate::agents::acp_transcript_cli_resumable(tool, acp_agent) && transcript_present {
+    if crate::agents::acp_transcript_cli_resumable(execution_agent, acp_agent) && transcript_present
+    {
         if let Some(id) = agent_session_id.filter(|s| !s.trim().is_empty()) {
             return StructuredSeed {
                 stored_acp_session_id: Some(id.to_string()),
@@ -122,7 +123,7 @@ fn structured_seed_for(
             })
             .unwrap_or(false);
     let seed = resolve_structured_seed(
-        &instance.tool,
+        &instance.execution_identity_name(agent_name),
         agent_name,
         selected_acp_session_id,
         resume_sid,
@@ -964,7 +965,7 @@ async fn agent_terminal_plan(
             },
         );
     }
-    if !crate::agents::acp_transcript_cli_resumable(&instance.tool, agent) {
+    if !instance.acp_transcript_cli_resumable(agent) {
         return Ok(TerminalPlan::StartsFresh(AgentNotResumable));
     }
     let Some(sid) = instance.acp_session_id.as_deref() else {
@@ -2850,7 +2851,7 @@ mod tests {
         let pid = child.id().unwrap();
         let original_birth = crate::process::process_birth_identity(pid)?
             .expect("owned child has a live process birth identity");
-        let fingerprint = original_birth.fingerprint();
+        let fingerprint = crate::process::process_birth_fingerprint(&original_birth);
         let control = Arc::new(FakeProcessControl::default());
         control.immortal(pid);
         let project = tempfile::tempdir()?;
@@ -3141,7 +3142,7 @@ mod tests {
         let pid = child.id().expect("owned original runner");
         let birth =
             crate::process::process_birth_identity(pid)?.expect("owned original runner birth");
-        let fingerprint = birth.fingerprint();
+        let fingerprint = crate::process::process_birth_fingerprint(&birth);
         let mut control_child = tokio::process::Command::new("sleep")
             .arg("60")
             .process_group(0)
@@ -3533,7 +3534,7 @@ mod tests {
             let pane = crate::tmux::test_helpers::only_pane_id(&pane_name);
             let terminal_pid = crate::tmux::test_helpers::pane_field(&pane, "#{pane_pid}").parse::<u32>().unwrap();
             let terminal_birth = crate::process::process_birth_identity(terminal_pid).unwrap().unwrap();
-            assert_ne!(Some(terminal_birth.fingerprint()), original.birth_fingerprint);
+            assert_ne!(Some(crate::process::process_birth_fingerprint(&terminal_birth)), original.birth_fingerprint);
             assert_eq!(native.requests().iter().filter(|method| *method == "session/new").count(), 2,
                 "only initial creation and the explicit reset may issue Native New");
             assert!(!native.requests().iter().any(|method| method == "session/load"));
@@ -3559,7 +3560,7 @@ mod tests {
             .spawn()?;
         let pid = child.id().expect("owned original producer");
         let birth = crate::process::process_birth_identity(pid)?.expect("original producer birth");
-        let fingerprint = birth.fingerprint();
+        let fingerprint = crate::process::process_birth_fingerprint(&birth);
         let control = Arc::new(FakeProcessControl::default());
         control.immortal(pid);
         let (state, gate, spawner, lease, deleted) = pending_handoff_with_event_store(
@@ -4612,7 +4613,7 @@ mod tests {
             crate::process::process_birth_identity(pid)?.expect("owned original runner birth");
         let control = Arc::new(FakeProcessControl::default());
         control.immortal(pid);
-        let fingerprint = birth.fingerprint();
+        let fingerprint = crate::process::process_birth_fingerprint(&birth);
         let (state, gate, spawner, lease, _) =
             pending_handoff(&row, pid, control.clone(), Some(birth)).await;
         let original = lease
@@ -5325,6 +5326,17 @@ mod tests {
                 false,
             ),
             ("claude", "claude", None, None, false, true, None, false),
+            // `claude-code` pairs with the claude identity like `claude` does.
+            (
+                "claude",
+                "claude-code",
+                None,
+                Some("agent-1"),
+                false,
+                true,
+                Some("agent-1"),
+                true,
+            ),
         ];
         for (tool, agent, acp, agent_sid, import, present, expected, replay) in cases {
             let s = resolve_structured_seed(tool, agent, acp, agent_sid, import, present);

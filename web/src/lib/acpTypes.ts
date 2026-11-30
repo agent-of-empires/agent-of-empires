@@ -537,12 +537,15 @@ export type AcpEvent =
       BackgroundTaskStarted: {
         task_id: string;
         tool_call_id?: string;
-        description: string;
+        description?: string | null;
         workflow?: { run_id: string; name: string; summary?: string | null } | null;
         started_at?: string | null;
       };
     }
   | { BackgroundTaskFinished: { task_id: string; ended_at?: string | null } }
+  | { WorkflowRunStarted: { run_id: string; started_at?: string | null } }
+  | { WorkflowRunProgress: { run_id: string; progress: WorkflowProgress } }
+  | { WorkflowRunFinished: { run_id: string } }
   | { AgentSwitched: { from: string; to: string; reason: string } }
   | { AcpConnectionUnavailable: AcpConnectionUnavailability }
   | { AcpSessionAssigned: { acp_session_id: string; connection_ready?: boolean | null } }
@@ -665,6 +668,8 @@ export interface ReducedState {
     ended_at?: string | null;
     finished?: boolean;
   }[];
+  /** Open `_meta.aoe` workflow runs; omitted when there are none. */
+  lifecycle_runs?: { run_id: string; progress?: WorkflowProgress | null }[];
   /** The session's workflow runs; omitted when there are none. */
   /** The subagent roster; the Web projection keeps it for children older than the replay tail. */
   subagents?: SubagentRecord[];
@@ -849,10 +854,25 @@ export interface AcpState {
   workflowRuns: Record<string, WorkflowRun>;
   /** Runs explicitly covered by the latest current daemon snapshot. */
   workflowSnapshotKeys?: string[];
+  /** Open workflow runs reported through `_meta.aoe`, oldest first. */
+  lifecycleRuns: LifecycleRun[];
   /** Agent-pushed advisories for the current turn, oldest first. */
   sessionNotices: SessionNotice[];
   /** Ids dismissed in this tab. Local, so it never clears another client. */
   dismissedNoticeIds: string[];
+}
+
+/** Progress an agent reports for a `_meta.aoe` workflow run. */
+export interface WorkflowProgress {
+  label?: string | null;
+  completed?: number | null;
+  total?: number | null;
+}
+
+/** An open workflow run reported through `_meta.aoe`, with its latest progress. */
+export interface LifecycleRun {
+  runId: string;
+  progress: WorkflowProgress | null;
 }
 
 /** Wire mirror of the Rust `SessionNotice` (src/acp/state.rs). */
@@ -1017,6 +1037,8 @@ export interface ActivityRow {
   attachments?: AcpAttachment[];
   /** Plugin that sent a `user_prompt` row; unset when the user typed it. */
   originPlugin?: string;
+  /** Session that sent a `user_prompt` row over MCP; unset when the user typed it. */
+  originSession?: string;
   /** Other queued rows folded into this `user_prompt` row; their optimistic rows are retired with it. */
   mergedPromptIds?: string[];
   output?: ToolOutputBlock[];
@@ -1043,6 +1065,7 @@ export interface TranscriptRow {
   output?: ToolOutputBlock[];
   attachments?: PromptAttachmentRefWire[];
   origin_plugin?: string;
+  origin_session?: string;
   merged_prompt_ids?: string[];
   diff_comments?: {
     intro: string;
@@ -1102,6 +1125,7 @@ export function transcriptRowToActivity(row: TranscriptRow, sessionId: string): 
     ...(row.output && row.output.length > 0 ? { output: row.output } : {}),
     ...(attachments ? { attachments } : {}),
     ...(row.origin_plugin ? { originPlugin: row.origin_plugin } : {}),
+    ...(row.origin_session ? { originSession: row.origin_session } : {}),
     ...(row.merged_prompt_ids && row.merged_prompt_ids.length > 0 ? { mergedPromptIds: row.merged_prompt_ids } : {}),
     ...(row.diff_comments
       ? {
@@ -1228,6 +1252,7 @@ export function emptyAcpState(): AcpState {
     backgroundAgents: [],
     backgroundTasks: [],
     workflowRuns: {},
+    lifecycleRuns: [],
     modeSwitchFailed: null,
     lastAgentSwitch: null,
     configOptions: [],
@@ -1438,6 +1463,7 @@ export function applyEvent(state: AcpState, frame: AcpFrame): AcpState {
   next.compacting = state.compacting;
   next.sessionNotices = state.sessionNotices;
   next.backgroundTasks = state.backgroundTasks;
+  next.lifecycleRuns = state.lifecycleRuns;
   // A stale stop cannot settle a newer local POST. Only its own unique echo can.
   const event = frame.event;
   const acknowledgedId = typeof event === "object" && "UserPromptSent" in event ? event.UserPromptSent.prompt_id : null;
@@ -1498,6 +1524,7 @@ function applyRawEvent(state: AcpState, frame: AcpFrame, rawTurnActive: boolean,
       next.lastError = null;
       next.lastErrorEvidence = null;
       next.interactionError = null;
+      next.lifecycleRuns = [];
     }
     return next;
   }
@@ -1760,6 +1787,7 @@ function applyRawEvent(state: AcpState, frame: AcpFrame, rawTurnActive: boolean,
   if ("SessionContextReset" in event) {
     next.hostPromptIntent = null;
     next.establishmentRevision = null;
+    next.lifecycleRuns = [];
     next.sessionUsage = null;
     next.usageBaseline = null;
     // A session/load failure before any prompt is expected; no primer to offer.
@@ -1924,7 +1952,7 @@ function applyRawEvent(state: AcpState, frame: AcpFrame, rawTurnActive: boolean,
     if (!workflow) {
       next.backgroundShells = [
         ...next.backgroundShells,
-        { taskId: id, command: description, startedAt: started_at ?? null, endedAt: null, finished: false },
+        { taskId: id, command: description ?? "", startedAt: started_at ?? null, endedAt: null, finished: false },
       ];
     }
     next.workflowRuns = closeWorkflowRun(next.workflowRuns, id, null);
@@ -1947,6 +1975,25 @@ function applyRawEvent(state: AcpState, frame: AcpFrame, rawTurnActive: boolean,
       next.backgroundShells.map((s) => (s.taskId === id ? { ...s, finished: true, endedAt: endedAt ?? null } : s)),
     );
     next.workflowRuns = closeWorkflowRun(next.workflowRuns, id, endedAt ?? null);
+    return next;
+  }
+  if ("WorkflowRunStarted" in event) {
+    const { run_id: runId } = event.WorkflowRunStarted;
+    if (!next.lifecycleRuns.some((r) => r.runId === runId)) {
+      next.lifecycleRuns = [...next.lifecycleRuns, { runId, progress: null }];
+    }
+    return next;
+  }
+  if ("WorkflowRunProgress" in event) {
+    const { run_id: runId, progress } = event.WorkflowRunProgress;
+    next.lifecycleRuns = next.lifecycleRuns.some((r) => r.runId === runId)
+      ? next.lifecycleRuns.map((r) => (r.runId === runId ? { ...r, progress } : r))
+      : [...next.lifecycleRuns, { runId, progress }];
+    return next;
+  }
+  if ("WorkflowRunFinished" in event) {
+    const { run_id: runId } = event.WorkflowRunFinished;
+    next.lifecycleRuns = next.lifecycleRuns.filter((r) => r.runId !== runId);
     return next;
   }
   // Remaining events carry no client control state.
@@ -2109,6 +2156,7 @@ export function applyReducedState(
     backgroundShells: restoreBackgroundShells(state.backgroundShells, reduced.background_shells ?? []),
     workflowRuns: restoreWorkflowRuns(state.workflowRuns, reduced.workflow_runs ?? []),
     workflowSnapshotKeys: reduced.workflow_runs?.map((run) => run.tool_call_id) ?? [],
+    lifecycleRuns: (reduced.lifecycle_runs ?? []).map((r) => ({ runId: r.run_id, progress: r.progress ?? null })),
     backgroundAgents,
     subagents: mergeSubagents(
       state.subagents,
@@ -2285,10 +2333,11 @@ export function deriveTurnActive(
  *  Agents are keyed on `endedAt` rather than status, since a stalled agent's own
  *  terminal completion counts as done. */
 export function hasActiveBackgroundAgent(
-  state: Pick<AcpState, "backgroundAgents" | "backgroundTasks" | "subagents">,
+  state: Pick<AcpState, "backgroundAgents" | "backgroundTasks" | "lifecycleRuns" | "subagents">,
 ): boolean {
   return (
     state.backgroundTasks.length > 0 ||
+    state.lifecycleRuns.length > 0 ||
     state.backgroundAgents.some((a) => a.endedAt === null) ||
     state.subagents.some((s) => s.state === "running" || s.state === "requires_action")
   );
@@ -2297,7 +2346,7 @@ export function hasActiveBackgroundAgent(
 /** Display-only busy signal for the runtime spinner. Distinct from `turnActive`,
  *  which tracks only the main turn because send-vs-queue composer gating reads it. */
 export function isVisiblyBusy(
-  state: Pick<AcpState, "turnActive" | "backgroundAgents" | "backgroundTasks" | "subagents">,
+  state: Pick<AcpState, "turnActive" | "backgroundAgents" | "backgroundTasks" | "lifecycleRuns" | "subagents">,
 ): boolean {
   return state.turnActive || hasActiveBackgroundAgent(state);
 }

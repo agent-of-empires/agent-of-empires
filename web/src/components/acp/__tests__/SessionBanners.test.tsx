@@ -70,6 +70,8 @@ describe("operation and interaction error banners", () => {
       trashedAt: null,
       archivedAt: null,
       snoozedUntil: null,
+      startingAgent: null,
+      recreateContainer: { block: "not_sandboxed" as const, title: "" },
       dismissError: vi.fn(),
     };
     const { rerender } = render(<SessionBanners {...props} state={state} />);
@@ -128,6 +130,7 @@ describe("interaction card retries through the session hook", () => {
                   trashedAt={null}
                   archivedAt={null}
                   snoozedUntil={null}
+                  recreateContainer={{ block: "not_sandboxed", title: "" }}
                   dismissError={acp.dismissError}
                 />
                 {acp.state.pendingApprovals.map((approval) => (
@@ -372,6 +375,8 @@ describe("SessionBanners login-required startup error", () => {
         trashedAt={null}
         archivedAt={null}
         snoozedUntil={null}
+        startingAgent={null}
+        recreateContainer={{ block: "not_sandboxed", title: "" }}
         dismissError={() => {}}
       />,
     );
@@ -408,6 +413,8 @@ describe("SessionBanners login-required startup error command and profile", () =
         trashedAt={null}
         archivedAt={null}
         snoozedUntil={null}
+        startingAgent={null}
+        recreateContainer={{ block: "not_sandboxed", title: "" }}
         dismissError={() => {}}
       />,
     );
@@ -717,6 +724,7 @@ describe("StartupWaitLine", () => {
           trashedAt={null}
           archivedAt={null}
           snoozedUntil={null}
+          recreateContainer={{ block: "not_sandboxed", title: "" }}
           dismissError={vi.fn()}
         />
       );
@@ -879,6 +887,7 @@ describe("SessionBanners Retry", () => {
           trashedAt={null}
           archivedAt={null}
           snoozedUntil={null}
+          recreateContainer={{ block: "not_sandboxed", title: "" }}
           dismissError={vi.fn()}
         />
       );
@@ -962,6 +971,7 @@ describe("SessionBanners startup line", () => {
         trashedAt={null}
         archivedAt={null}
         snoozedUntil={null}
+        recreateContainer={{ block: "not_sandboxed", title: "" }}
         dismissError={vi.fn()}
       />,
     );
@@ -992,6 +1002,7 @@ describe("SessionBanners startup line", () => {
       guidance: "Repair the provider configuration before composing a new operation.",
       actions: { attach: true, retry_operation: true, restart_same: false, stop: false, fresh: false },
       expected: "original-selection",
+      observe_expected: null,
     };
     render(
       <SessionBanners
@@ -1004,6 +1015,7 @@ describe("SessionBanners startup line", () => {
         trashedAt={null}
         archivedAt={null}
         snoozedUntil={null}
+        recreateContainer={{ block: "not_sandboxed", title: "" }}
         dismissError={vi.fn()}
       />,
     );
@@ -1025,6 +1037,7 @@ describe("accepted integration-loss snapshot diagnostics", () => {
       trashedAt={null}
       archivedAt={null}
       snoozedUntil={null}
+      recreateContainer={{ block: "not_sandboxed", title: "" }}
       dismissError={vi.fn()}
     />
   );

@@ -331,6 +331,7 @@ test("a Structured view save offers a note that appends to the draft without sub
   let target = "";
   const title = "file-structured";
   const serve = await spawnServe({ acp: true });
+  // Create the Structured session under the live daemon, not the fixture's temporary core daemon.
   seedSessionViaAoeAdd({
     title,
     structuredView: true,

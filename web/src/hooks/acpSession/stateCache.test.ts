@@ -121,6 +121,7 @@ describe("loadPersistedState", () => {
       guidance: "Inspect the retained conversation.",
       actions: { attach: true, retry_operation: true, restart_same: true, stop: true, fresh: true },
       expected: "ephemeral-selection",
+      observe_expected: null,
     };
     const live = { ...emptyAcpState(), recovery, recoveryNotice: recovery, recoverySnapshotSeq: 4 };
     persistState("recovery", live);

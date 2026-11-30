@@ -39,8 +39,8 @@ use crate::acp::acp_client::tool_context::{
 };
 use crate::acp::acp_client::transcript_filter::{is_transcript_event, transcript_event_kind};
 use crate::acp::acp_client::update_events::{
-    map_update_to_events, qualify_compaction_id, restored_wake_tool_event, AgentMessageDedup,
-    CompactionFold, CompactionTracker,
+    lifecycle_events, map_update_to_events, qualify_compaction_id, restored_wake_tool_event,
+    AgentMessageDedup, CompactionFold, CompactionTracker,
 };
 use crate::acp::acp_client::watchdog::classify_watchdog_notification_signals;
 use crate::acp::acp_client::SessionState;
@@ -343,6 +343,33 @@ impl Shared {
         }
     }
 
+    pub(super) async fn emit_lifecycle(
+        &self,
+        events: impl IntoIterator<Item = Event>,
+        scope: Option<Arc<crate::acp::establishment::NativeRequestContext>>,
+    ) {
+        let (sender, task_sender) = if self.control.is_some() {
+            let current = self.event_tx.with_context(scope);
+            // Lease primitives do not own Claude's tracked resources, even
+            // when their task ids match. The history reducer checks resource custody.
+            let task = current.historical();
+            (current, task)
+        } else {
+            (self.event_tx.clone(), self.event_tx.clone())
+        };
+        for event in events {
+            let sender = if matches!(
+                event,
+                Event::BackgroundTaskStarted { .. } | Event::BackgroundTaskFinished { .. }
+            ) {
+                &task_sender
+            } else {
+                &sender
+            };
+            let _ = sender.send(event).await;
+        }
+    }
+
     pub(super) async fn activate_session(
         &self,
         id: SessionId,
@@ -356,9 +383,18 @@ impl Shared {
             .current()
             .as_ref()
             .is_some_and(|current| current != &id);
+        let old_scope = if changed {
+            self.ingress.captured_notification_scope()
+        } else {
+            None
+        };
         let replay = self.ingress.finish(Some(id))?;
         if changed {
-            self.aoe.session_reset();
+            {
+                let _gate = self.aoe.lifecycle_gate.lock().await;
+                let events = self.aoe.session_reset();
+                self.emit_lifecycle(events, old_scope).await;
+            }
             self.settle_discarded().await;
         }
         self.apply_replay(replay).await;
@@ -1097,6 +1133,7 @@ impl Shared {
         // still proves the agent is alive.
         self.last_event_at.store(now_ms(), Ordering::Relaxed);
         self.settle_discarded().await;
+        let _gate = self.aoe.lifecycle_gate.lock().await;
         let epoch = self.prompt_epoch.load(Ordering::Relaxed);
         let ingested = self
             .aoe
@@ -1110,18 +1147,31 @@ impl Shared {
     pub(super) async fn settle_discarded(&self) {
         let skipped = self.ingress.take_discarded_adapter_frames();
         if skipped > 0 {
+            let _gate = self.aoe.lifecycle_gate.lock().await;
             let ingested = self.aoe.skip_frames(skipped, now_ms());
             self.handle_ingested(ingested).await;
         }
     }
 
+    /// The caller holds `lifecycle_gate` from before `ingest` admitted the
+    /// leases until the last event is emitted.
     async fn handle_ingested(&self, ingested: Ingested) {
         let (frames, lost) = match ingested {
             Ingested::Deliver(frames) => (frames, None),
-            Ingested::Lost(reason) => (Vec::new(), Some(reason)),
-            Ingested::DeliverThenLost(frames, reason) => (frames, Some(reason)),
+            Ingested::Lost(reason, finished) => (Vec::new(), Some((reason, finished))),
+            Ingested::DeliverThenLost(frames, reason, finished) => {
+                (frames, Some((reason, finished)))
+            }
         };
         for frame in frames {
+            // Primitive lifecycle has no Claude tailer or tool result to intercept.
+            if let Some(lifecycle) = frame.lifecycle.as_ref() {
+                let events = lifecycle_events(lifecycle);
+                if !events.is_empty() {
+                    self.emit_lifecycle(events, frame.notification.current_scope.clone())
+                        .await;
+                }
+            }
             if self.control.is_some() {
                 self.handle_native_notification(frame.notification).await;
             } else {
@@ -1133,14 +1183,20 @@ impl Shared {
                 .await;
             }
         }
-        if let Some(reason) = lost {
+        if let Some((reason, finished)) = lost {
             tracing::warn!(
                 target: "acp.protocol",
                 session = %self.session_label,
                 ?reason,
                 "agent integration lost; ignoring further frames"
             );
-            self.emit(Event::IntegrationLost { reason }).await;
+            self.emit_lifecycle(
+                finished
+                    .into_iter()
+                    .chain([Event::IntegrationLost { reason }]),
+                self.ingress.captured_notification_scope(),
+            )
+            .await;
         }
     }
 
@@ -1363,7 +1419,7 @@ impl Shared {
             } = &mut event
             {
                 if let Some(command) = shell_command(&self.tool_context_cache, call) {
-                    *description = command;
+                    *description = Some(command);
                 }
             }
             // Only `TaskStop` ends a task here; the tailer publishes the end.

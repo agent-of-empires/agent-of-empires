@@ -4,6 +4,23 @@
 use super::*;
 
 impl HomeView {
+    /// Drop the mounted structured preview, keeping its composer text as the
+    /// row's draft so a refused or unsent prompt outlives the preview.
+    /// Returns whether a preview was mounted.
+    pub(in crate::tui) fn close_structured_preview(&mut self) -> bool {
+        let Some(mut view) = self.structured_preview.take() else {
+            return false;
+        };
+        let held = view.take_held_text();
+        if !held.trim().is_empty() {
+            self.pending_paste_for_structured_view
+                .entry(view.session_id().to_owned())
+                .or_default()
+                .push_str(&held);
+        }
+        true
+    }
+
     pub fn new(
         active_profile: Option<String>,
         available_tools: AvailableTools,
@@ -36,7 +53,6 @@ impl HomeView {
         let idle_decay_window =
             crate::tui::styles::idle_decay_window(resolved.theme.idle_decay_minutes);
         crate::session::set_unread_enabled(resolved.session.unread_indicator);
-        crate::session::set_favorites_first(resolved.session.favorites_first);
         crate::session::set_preview_link_prefixes(&resolved.session.preview_link_prefixes);
         let keybind_warnings = super::config_refresh::install_keybinds(&resolved);
         let live_send_chords = live_send::LiveSendChords::from_config(&resolved);
@@ -76,6 +92,13 @@ impl HomeView {
             storages,
             active_profile,
             instances: Self::build_instances_map(all_instances),
+            observed_sidebar_view: None,
+            web_plugin_sort: false,
+            pending_order_change: None,
+            order_undo: None,
+            sort_restore: None,
+            sort_changes: 0,
+            repository_order: Vec::new(),
             observed_workspace_ordering: crate::session::load_workspace_ordering()
                 .map(|ordering| ordering.order)
                 .unwrap_or_default(),
@@ -132,6 +155,7 @@ impl HomeView {
             rename_dialog: None,
             session_dialog_target: None,
             worktree_name_dialog: None,
+            new_group_dialog: None,
             restart_dialog: None,
             context_menu: None,
             group_rename_context: None,
@@ -358,6 +382,8 @@ impl HomeView {
             start_after_trash: None,
             suggestions_feed: crate::tui::suggestions::SuggestionsFeed::new(),
             hide_stopped_in_groups: false,
+            needs_you_only: false,
+            needs_you_kept: None,
             group_totals: HashMap::new(),
             opener_exits: Vec::new(),
             restart_cooldown_at: std::collections::HashMap::new(),

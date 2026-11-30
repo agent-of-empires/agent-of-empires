@@ -704,7 +704,7 @@ export function LiveTerminalView({
           clearCtrl={clearCtrl}
           inputRef={inputRef}
           onInputFocusChange={setInputFocused}
-          bottomAlign={surface === "agent"}
+          chatStyle={surface === "agent"}
           keyboardOpen={keyboardOpen}
         />
         {!terminalReadOnly && coarse && live.state.connected && (

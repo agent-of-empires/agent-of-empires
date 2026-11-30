@@ -7,72 +7,10 @@ use crate::time::Timestamp;
 
 use super::{Instance, SessionBucket, Status, WorkspaceRepo, WorktreeInfo};
 
-/// Explicit user intent. The selection token is not Native authority.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum SessionRecoveryAction {
-    Same,
-    Fresh,
-}
-
-#[derive(
-    Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
-)]
-#[serde(deny_unknown_fields)]
-pub struct SessionRecoveryRequest {
-    pub action: SessionRecoveryAction,
-    pub expected: String,
-}
-
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum SessionRecoveryReason {
-    OperationFailed,
-    ChannelUnavailable,
-    ProbeFailed,
-    IdentityUnattested,
-    RuntimeExited,
-    ObservationUnknown,
-}
-
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    Default,
-    PartialEq,
-    Eq,
-    serde::Serialize,
-    serde::Deserialize,
-    schemars::JsonSchema,
-)]
-pub struct RecoveryActions {
-    pub attach: bool,
-    pub retry_operation: bool,
-    pub restart_same: bool,
-    pub stop: bool,
-    pub fresh: bool,
-}
-
-#[derive(
-    Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
-)]
-pub struct SessionRecovery {
-    pub reason: SessionRecoveryReason,
-    pub diagnostic: String,
-    pub evidence: Option<super::OperationErrorEvidence>,
-    pub runtime: super::RuntimeEvidence,
-    pub work_in_progress: bool,
-    pub uncertainty: Option<String>,
-    pub guidance: std::borrow::Cow<'static, str>,
-    pub actions: RecoveryActions,
-    pub expected: String,
-    pub observe_expected: Option<String>,
-}
+pub use aoe_daemon_client::{
+    RecoveryActions, SessionRecovery, SessionRecoveryAction, SessionRecoveryReason,
+    SessionRecoveryRequest,
+};
 
 /// Inputs are observations, never worker presence or historical Ready events.
 pub(crate) struct RecoveryObservation<'a> {
@@ -90,110 +28,106 @@ pub(crate) struct RecoveryObservation<'a> {
     pub channel_unavailable: bool,
 }
 
-impl SessionRecovery {
-    pub(crate) fn project(
-        row: &Instance,
-        observation: RecoveryObservation<'_>,
-        expected: String,
-        mutations: bool,
-    ) -> Option<Self> {
-        use super::{ErrorBlockingScope, RuntimeEvidence};
-        use SessionRecoveryReason::*;
-        let diagnostic = observation
-            .diagnostic
-            .or(row.last_error.as_deref())
-            .or_else(|| {
-                observation
-                    .managed_resume_cause
-                    .and_then(|cause| cause.message().lines().next())
-            });
-        let evidence = observation.evidence.or(row.last_error_evidence);
-        let exited = matches!(observation.runtime, RuntimeEvidence::PaneExited { .. });
-        let failed_probe = row.resume_probe_failed_sid.is_some()
-            && row.resume_probe_failed_sid == row.agent_session_id;
-        let reason = if diagnostic.is_some()
-            && (observation.operation_failed
-                || evidence.is_some_and(|error| {
-                    error.blocking_scope == Some(ErrorBlockingScope::Operation)
-                })) {
-            OperationFailed
-        } else if observation.channel_unavailable {
-            ChannelUnavailable
-        } else if failed_probe {
-            ProbeFailed
-        } else if exited {
-            RuntimeExited
-        } else if (diagnostic.is_some() || row.status == Status::Error)
-            && !observation.same_qualified
-        {
-            IdentityUnattested
-        } else if diagnostic.is_some() || row.status == Status::Unknown {
-            ObservationUnknown
-        } else {
-            return None;
-        };
-        let mutable = mutations
-            && row.ensure_startable().is_ok()
-            && row.terminal_handoff.is_none()
-            && row.launch_is_finalized()
-            && !row.has_fresh_lifecycle_reservation(Timestamp::now())
-            && !matches!(
-                row.status,
-                Status::Creating | Status::Deleting | Status::Starting
-            );
-        let idle = !observation.work_in_progress;
-        let actions = RecoveryActions {
-            attach: !matches!(row.status, Status::Creating | Status::Deleting),
-            retry_operation: mutable
-                && idle
-                && observation.owned_input
-                && !observation.output_uncertain
-                && evidence.is_some_and(|error| {
-                    error.retryable == Some(true)
-                        && error.blocking_scope == Some(ErrorBlockingScope::Operation)
-                }),
-            restart_same: mutable
-                && idle
-                && observation.same_qualified
-                && observation.replacement_qualified,
-            stop: mutable && observation.owned_runtime,
-            fresh: mutable && idle && observation.replacement_qualified,
-        };
-        Some(Self {
-            reason,
-            diagnostic: diagnostic
-                .map(crate::acp::acp_client::public_diagnostic)
-                .unwrap_or_else(|| match reason {
-                    RuntimeExited => "The observed runtime exited.".to_owned(),
-                    ChannelUnavailable => "The agent channel is unavailable.".to_owned(),
-                    ProbeFailed => "The selected conversation did not pass its resume probe.".to_owned(),
-                    _ => "Current runtime or conversation authority is not established.".to_owned(),
-                }),
-            evidence,
-            runtime: observation.runtime,
-            work_in_progress: observation.work_in_progress,
-            uncertainty: observation.output_uncertain.then(|| {
-                "The previous input may have been accepted; its output could not be attributed. Do not resend it automatically.".to_owned()
+pub(crate) fn project_recovery(
+    row: &Instance,
+    observation: RecoveryObservation<'_>,
+    expected: String,
+    mutations: bool,
+) -> Option<SessionRecovery> {
+    use super::{ErrorBlockingScope, RuntimeEvidence};
+    use SessionRecoveryReason::*;
+    let diagnostic = observation
+        .diagnostic
+        .or(row.last_error.as_deref())
+        .or_else(|| {
+            observation
+                .managed_resume_cause
+                .and_then(|cause| cause.message().lines().next())
+        });
+    let evidence = observation.evidence.or(row.last_error_evidence);
+    let exited = matches!(observation.runtime, RuntimeEvidence::PaneExited { .. });
+    let failed_probe = row.resume_probe_failed_sid.is_some()
+        && row.resume_probe_failed_sid == row.agent_session_id;
+    let reason = if diagnostic.is_some()
+        && (observation.operation_failed
+            || evidence
+                .is_some_and(|error| error.blocking_scope == Some(ErrorBlockingScope::Operation)))
+    {
+        OperationFailed
+    } else if observation.channel_unavailable {
+        ChannelUnavailable
+    } else if failed_probe {
+        ProbeFailed
+    } else if exited {
+        RuntimeExited
+    } else if (diagnostic.is_some() || row.status == Status::Error) && !observation.same_qualified {
+        IdentityUnattested
+    } else if diagnostic.is_some() || row.status == Status::Unknown {
+        ObservationUnknown
+    } else {
+        return None;
+    };
+    let mutable = mutations
+        && row.ensure_startable().is_ok()
+        && row.terminal_handoff.is_none()
+        && row.launch_is_finalized()
+        && !row.has_fresh_lifecycle_reservation(Timestamp::now())
+        && !matches!(
+            row.status,
+            Status::Creating | Status::Deleting | Status::Starting
+        );
+    let idle = !observation.work_in_progress;
+    let actions = RecoveryActions {
+        attach: !matches!(row.status, Status::Creating | Status::Deleting),
+        retry_operation: mutable
+            && idle
+            && observation.owned_input
+            && !observation.output_uncertain
+            && evidence.is_some_and(|error| {
+                error.retryable == Some(true)
+                    && error.blocking_scope == Some(ErrorBlockingScope::Operation)
             }),
-            guidance: if observation.work_in_progress {
-                "Agent work is still in progress. Observe it or explicitly stop it; no concurrent recovery operation is offered.".into()
-            } else if let Some(cause) = observation.managed_resume_cause {
-                cause.message().into()
-            } else if !observation.same_qualified {
-                "Observe the existing transcript and repair authentication or provider settings in the agent. Unknown identity grants no retry or Same shortcut. Fresh abandons pending AoE input and omits AoE restore flags; an undeclared wrapper may still restore its own history. Native and transcript history are retained.".into()
-            } else {
-                "Repair authentication or provider settings in the agent. Same preserves the qualified selection and sends no previous input. Fresh explicitly abandons pending AoE input, never replays prior input, and retains native and transcript history. Omitting AoE restore flags does not prevent an undeclared wrapper from restoring its own history.".into()
-            },
-            observe_expected: row
-                .agent_pane
-                .physical
-                .as_deref()
-                .filter(|_| !row.is_structured())
-                .and_then(|physical| recovery_observation_selection(&expected, physical).ok()),
-            actions,
-            expected,
-        })
-    }
+        restart_same: mutable
+            && idle
+            && observation.same_qualified
+            && observation.replacement_qualified,
+        stop: mutable && observation.owned_runtime,
+        fresh: mutable && idle && observation.replacement_qualified,
+    };
+    Some(SessionRecovery {
+        reason,
+        diagnostic: diagnostic
+            .map(crate::acp::acp_client::public_diagnostic)
+            .unwrap_or_else(|| match reason {
+                RuntimeExited => "The observed runtime exited.".to_owned(),
+                ChannelUnavailable => "The agent channel is unavailable.".to_owned(),
+                ProbeFailed => "The selected conversation did not pass its resume probe.".to_owned(),
+                _ => "Current runtime or conversation authority is not established.".to_owned(),
+            }),
+        evidence,
+        runtime: observation.runtime,
+        work_in_progress: observation.work_in_progress,
+        uncertainty: observation.output_uncertain.then(|| {
+            "The previous input may have been accepted; its output could not be attributed. Do not resend it automatically.".to_owned()
+        }),
+        guidance: if observation.work_in_progress {
+            "Agent work is still in progress. Observe it or explicitly stop it; no concurrent recovery operation is offered.".into()
+        } else if let Some(cause) = observation.managed_resume_cause {
+            cause.message().into()
+        } else if !observation.same_qualified {
+            "Observe the existing transcript and repair authentication or provider settings in the agent. Unknown identity grants no retry or Same shortcut. Fresh abandons pending AoE input and omits AoE restore flags; an undeclared wrapper may still restore its own history. Native and transcript history are retained.".into()
+        } else {
+            "Repair authentication or provider settings in the agent. Same preserves the qualified selection and sends no previous input. Fresh explicitly abandons pending AoE input, never replays prior input, and retains native and transcript history. Omitting AoE restore flags does not prevent an undeclared wrapper from restoring its own history.".into()
+        },
+        observe_expected: row
+            .agent_pane
+            .physical
+            .as_deref()
+            .filter(|_| !row.is_structured())
+            .and_then(|physical| recovery_observation_selection(&expected, physical).ok()),
+        actions,
+        expected,
+    })
 }
 
 /// Equality witness only. Never decode this as authority or expose private launch material.
@@ -339,7 +273,7 @@ pub(crate) fn current_recovery(
     use crate::acp::establishment::AcpEstablishment;
     let expected = recovery_selection(row, storage)?;
     if !row.is_structured() {
-        return Ok(SessionRecovery::project(
+        return Ok(project_recovery(
             row,
             terminal_recovery_observation(row),
             expected,
@@ -395,12 +329,7 @@ pub(crate) fn current_recovery(
         replacement_qualified: available && !pending,
         channel_unavailable: available && native.unavailable.is_some(),
     };
-    Ok(SessionRecovery::project(
-        row,
-        observation,
-        expected,
-        mutations,
-    ))
+    Ok(project_recovery(row, observation, expected, mutations))
 }
 
 pub(crate) struct SessionProjection<'a> {
@@ -429,6 +358,8 @@ pub(crate) struct SessionProjection<'a> {
     pub agent_session_id: Option<&'a str>,
     pub parent_session_id: Option<&'a str>,
     pub worktree: Option<&'a WorktreeInfo>,
+    pub base_branch_override: Option<&'a str>,
+    pub diff_base_generation: u64,
     pub workspace_repos: &'a [WorkspaceRepo],
 }
 
@@ -449,7 +380,7 @@ impl<'a> SessionProjection<'a> {
             idle_entered_at: inst.idle_entered_at,
             last_error: inst.last_error.as_deref(),
             last_error_evidence: inst.last_error_evidence,
-            recovery: SessionRecovery::project(
+            recovery: project_recovery(
                 inst,
                 RecoveryObservation {
                     managed_resume_cause: None,
@@ -478,6 +409,8 @@ impl<'a> SessionProjection<'a> {
             agent_session_id: inst.agent_session_id.as_deref(),
             parent_session_id: inst.parent_session_id.as_deref(),
             worktree: inst.worktree_info.as_ref(),
+            base_branch_override: inst.base_branch_override.as_deref(),
+            diff_base_generation: inst.diff_base_generation,
             workspace_repos: inst.all_repos(),
             ignored_at: inst.ignored_at,
         }
@@ -506,7 +439,7 @@ mod recovery_tests {
         row.command = "work-claude".into();
         row.status = Status::Error;
         row.agent_session_id = Some("retained-native-id".into());
-        let wrapper = SessionRecovery::project(
+        let wrapper = project_recovery(
             &row,
             terminal_recovery_observation(&row),
             "opaque".into(),
@@ -521,7 +454,7 @@ mod recovery_tests {
         assert!(!wrapper.actions.restart_same && !wrapper.actions.retry_operation);
 
         row.status = Status::Running;
-        assert!(SessionRecovery::project(
+        assert!(project_recovery(
             &row,
             terminal_recovery_observation(&row),
             "opaque".into(),
@@ -530,7 +463,7 @@ mod recovery_tests {
         .is_none());
         row.status = Status::Error;
         row.command = "claude".into();
-        let unqualified = SessionRecovery::project(
+        let unqualified = project_recovery(
             &row,
             terminal_recovery_observation(&row),
             "opaque".into(),
@@ -558,7 +491,7 @@ mod recovery_tests {
         evidence.blocking_scope = Some(ErrorBlockingScope::Operation);
         evidence.retryable = Some(true);
         row.last_error_evidence = Some(evidence);
-        let projected = SessionRecovery::project(
+        let projected = project_recovery(
             &row,
             terminal_recovery_observation(&row),
             "opaque".into(),
@@ -585,10 +518,10 @@ mod recovery_tests {
         let absent = terminal_recovery_observation(&row);
         assert_eq!(absent.runtime, RuntimeEvidence::Unknown);
         assert!(!absent.owned_input && !absent.owned_runtime);
-        assert!(SessionRecovery::project(&row, absent, "opaque".into(), true).is_none());
+        assert!(project_recovery(&row, absent, "opaque".into(), true).is_none());
         row.agent_pane.state = PanePresence::Dead;
         row.agent_session_id = Some("unqualified-history".into());
-        let recovery = SessionRecovery::project(
+        let recovery = project_recovery(
             &row,
             terminal_recovery_observation(&row),
             "opaque".into(),
@@ -603,7 +536,7 @@ mod recovery_tests {
         assert!(recovery.actions.attach && recovery.actions.fresh);
         assert!(!recovery.actions.restart_same && !recovery.actions.retry_operation);
         assert!(!recovery.actions.stop);
-        let readonly = SessionRecovery::project(
+        let readonly = project_recovery(
             &row,
             terminal_recovery_observation(&row),
             "opaque".into(),

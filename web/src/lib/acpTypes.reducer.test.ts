@@ -786,6 +786,8 @@ describe("transcriptRowToActivity (Tier 4 wire mapping)", () => {
     const base = { id: "u-1", group_id: "g-1", kind: "user_prompt" as const, at: "2026-01-01T00:00:00Z", text: "hi" };
     expect(transcriptRowToActivity({ ...base, origin_plugin: "cron" }, "s-1").originPlugin).toBe("cron");
     expect("originPlugin" in transcriptRowToActivity(base, "s-1")).toBe(false);
+    expect(transcriptRowToActivity({ ...base, origin_session: "s-2" }, "s-1").originSession).toBe("s-2");
+    expect("originSession" in transcriptRowToActivity(base, "s-1")).toBe(false);
   });
 
   it("builds the replay-GET url for attachments and seeds raw_name from name", () => {
@@ -1247,6 +1249,7 @@ describe("current shared recovery projection", () => {
     guidance: "Observe the same retained conversation.",
     actions: { attach: true, retry_operation: false, restart_same: false, stop: true, fresh: false },
     expected: "opaque-selection",
+    observe_expected: null,
   };
   const snapshot = (state: AcpState, seq: number, projection: Partial<ReducedState>) =>
     applyReducedState(state, reducedState({ connection_ready: true, ...projection }), [], seq);
@@ -1286,6 +1289,42 @@ describe("current shared recovery projection", () => {
     expect(current.originalDecisionNonces).toEqual(["original-exact-nonce"]);
     expect(nativeInputAvailable(current)).toBe(false);
     expect(current.recovery?.actions.stop).toBe(true);
+  });
+
+  it("preserves current channel-loss evidence across a covered clear and retains it after disconnect", () => {
+    const loss = { source: "native", cause: "stdout_eof", phase: "established" } as const;
+    const lost: SessionRecovery = {
+      ...recovery,
+      reason: "channel_unavailable",
+      runtime: "acp_transport_closed",
+      evidence: {
+        source: "runner_completion",
+        operation: "prompt",
+        runtime: "acp_transport_closed",
+        origin: "acp_transport",
+        blocking_scope: "runtime",
+        observed_at_ms: 10,
+      },
+    };
+    let state = snapshot(emptyAcpState(), 10, {
+      connection_unavailable: loss,
+      operation_error: lost.evidence,
+      recovery: lost,
+      lifecycle_runs: [{ run_id: "current-workflow" }],
+    });
+    state = ev(state, 9, "SessionCleared");
+    expect(state.connectionUnavailable).toEqual(loss);
+    expect(state.lastErrorEvidence).toEqual(lost.evidence);
+    expect(state.recovery).toEqual(lost);
+    expect(state.lifecycleRuns.map((run) => run.runId)).toEqual(["current-workflow"]);
+    expect(nativeInputAvailable(state)).toBe(false);
+    expect(state.workerStopped).toBe(false);
+
+    state = revokeNativeAuthority(state);
+    expect(state.connectionUnavailable).toBeNull();
+    expect(state.connectionUnavailableNotice).toEqual(loss);
+    expect(state.recovery).toBeNull();
+    expect(state.recoveryNotice).toEqual(lost);
   });
 
   it("retires the failure only when a current superseding projection arrives, never from stale replay", () => {

@@ -30,10 +30,11 @@ particular, a marker of 67 can mean either main's wake cleanup or ACP's
 reconciliation, not necessarily both.
 
 A marker of 68 can mean main's shared sidebar migration or ACP's reconciliation.
-The registry keeps main's v068. v069 reconciles ACP and folds any remaining
-legacy sidebar preferences, preserving shared choices over stale web mirrors
-when the stored preferences could already be shared. The runner stamps each
-migration only after it succeeds; a retry can safely repeat completed steps.
+The registry keeps main's v068 and v069 (shared Custom order). Before v069,
+an ambiguous v068 upgrade folds remaining legacy sidebar picks without replacing
+shared choices with stale web mirrors. v070 reconciles ACP and migrates
+remaining Custom-order inputs from builds that used v069 for ACP and sidebar
+reconciliation. The runner stamps each migration only after it succeeds.
 
 Qualification reconciliation also validates recorded private child source and
 ancestry metadata. It does not synthesize that proof from reported parent/child
@@ -44,10 +45,10 @@ Adding an optional field whose missing and null forms mean the same thing does n
 
 Scope and process authority must remain exact. Missing legacy proof stays unresolved until complete authoritative inventory proves absence. Preserve captured units, process births, native runtime and producer identity. An unfinished constructor prevents discharge of unknown scope debt. Never overwrite readable malformed proof or infer launch or retirement authority from a missing field. Inventory selectors never authorize retirement, except units in the pre-custody naming format, which earlier releases stopped by the same glob.
 
-Ordinary startup performs metadata migrations, not explicit scope-authority recovery. Unreadable components retain their bytes for repair; a current schema marker does not prove physical completion. After repair, explicit `aoe migrate` retries supported metadata reconciliation and separately requires a complete, consistent session, worker and purge-journal inventory before scope-authority writes. Malformed or ambiguous inventory, live unknown units and incomplete manager or kernel proof refuse that recovery. Follow [Ownership recovery](../installation.md#ownership-recovery) rather than clearing evidence.
+Ordinary startup performs metadata migrations, not explicit scope-authority recovery. Unreadable components retain their bytes for repair; a current schema marker does not prove physical completion. After repair, explicit `aoe migrate` retries supported metadata reconciliation and separately requires a complete, consistent session, worker and purge-journal inventory before scope-authority writes. Malformed or ambiguous inventory, live unknown units and incomplete manager or kernel proof refuse that recovery. Follow [Ownership recovery](../upgrading.md#ownership-recovery) rather than clearing evidence.
 
-Runtime stop, launch and cleanup require their migrated ownership journals. A missing journal must not be recreated empty, and a historical receipt must not acquire manufactured process-birth or tmux-incarnation proof. Restore only complete original authority using the [operator workflow](../installation.md#ownership-recovery).
+Runtime stop, launch and cleanup require their migrated ownership journals. A missing journal must not be recreated empty, and a historical receipt must not acquire manufactured process-birth or tmux-incarnation proof. Restore only complete original authority using the [operator workflow](../upgrading.md#ownership-recovery).
 
 Managed restart, rollback and dashboard promotion reconcile supported historical launch policy under their existing lifecycle transaction. The schema compatibility guard runs before stopping the verified predecessor; future or unsupported data remains untouched. Full parent migrations then run under `serve.lock`, and the replacement child only asserts the current schema. Torn inactive historical launch records may be quarantined only under serve, lifetime and state exclusion after proving daemon absence. Preserve peer launch records and credentials.
 
-A migration that retypes a persisted field must call `crate::session::backup_before_migration` before rewriting, so the build that predates the new shape still has bytes it can read. What that build does with a row it cannot decode, and what the migration backup is worth to a user who forces a downgrade, is covered under [Downgrading](../installation.md#downgrading).
+A migration that retypes a persisted field must call `crate::session::backup_before_migration` before rewriting, so the build that predates the new shape still has bytes it can read. What that build does with a row it cannot decode, and what the migration backup is worth to a user who forces a downgrade, is covered under [Downgrading](../upgrading.md#downgrading).

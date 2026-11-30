@@ -700,7 +700,7 @@ impl NativeRequestScope {
                 && owner.owns_record(&record)
                 && record.source_profile.as_deref() == Some(receipt.attempt.profile.as_str())
                 && crate::process::process_birth_identity(owner.pid)?
-                    .map(|birth| birth.fingerprint())
+                    .map(|birth| crate::process::process_birth_fingerprint(&birth))
                     == owner.birth_fingerprint,
             EstablishmentRefusal::Superseded
         );
@@ -773,7 +773,7 @@ impl NativeCallbackOriginal {
                 && self.owner.owns_record(&record)
                 && record.source_profile.as_deref() == Some(self.attempt.profile.as_str())
                 && crate::process::process_birth_identity(self.owner.pid)?
-                    .map(|birth| birth.fingerprint())
+                    .map(|birth| crate::process::process_birth_fingerprint(&birth))
                     == self.owner.birth_fingerprint,
             EstablishmentRefusal::Superseded
         );
@@ -1726,7 +1726,7 @@ impl NativeResourceAuthority {
                 && owner.owns_record(&record)
                 && record.source_profile.as_deref() == Some(witness.profile.as_str())
                 && crate::process::process_birth_identity(owner.pid)?
-                    .map(|birth| birth.fingerprint())
+                    .map(|birth| crate::process::process_birth_fingerprint(&birth))
                     == owner.birth_fingerprint,
             EstablishmentRefusal::Superseded
         );
@@ -2028,7 +2028,7 @@ impl NativeSessionPermission {
                 && owner.owns_record(&record)
                 && record.source_profile.as_deref() == Some(receipt.attempt.profile.as_str())
                 && crate::process::process_birth_identity(owner.pid)?
-                    .map(|birth| birth.fingerprint())
+                    .map(|birth| crate::process::process_birth_fingerprint(&birth))
                     == owner.birth_fingerprint,
             EstablishmentRefusal::Superseded
         );
@@ -2146,7 +2146,7 @@ impl NativeSessionPermission {
                 && self.owner.owns_record(&record)
                 && record.source_profile.as_deref() == Some(receipt.attempt.profile.as_str())
                 && crate::process::process_birth_identity(self.owner.pid)?
-                    .map(|birth| birth.fingerprint())
+                    .map(|birth| crate::process::process_birth_fingerprint(&birth))
                     == self.owner.birth_fingerprint,
             EstablishmentRefusal::Superseded
         );

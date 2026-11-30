@@ -811,7 +811,11 @@ describe("integration lost", () => {
   const lost = (seq: number) => frame(seq, { IntegrationLost: { reason: { kind: "proxy_exited" } } });
   it.each<[string, Action[], boolean]>([
     ["the event sets it without a startup error", [lost(1)], true],
-    ["historical assignment keeps it", [lost(1), frame(2, { AcpSessionAssigned: { acp_session_id: "a" } })], true],
+    [
+      "historical assignment keeps it",
+      [lost(1), frame(2, { AcpSessionAssigned: { acp_session_id: "a" } })],
+      true,
+    ],
     [
       "Agent switch clears it",
       [lost(1), frame(2, { AgentSwitched: { from: "claude", to: "codex", reason: "manual" } })],
@@ -883,5 +887,19 @@ describe("integration lost", () => {
     const ready = currentControlSnapshot({ ...state, sessionNotices: [] }, { ready: true }, 3);
     expect(run(state, ready).sessionNotices).toEqual([]);
     expect(run(state, ready, degraded(4)).sessionNotices.map((n) => n.title)).toEqual(["Fake features unavailable"]);
+  });
+});
+
+describe("reconnect cursor", () => {
+  const chunk = (seq: number): AcpFrame => ({
+    session_id: "s-1",
+    seq,
+    ts: "2026-01-01T00:00:00Z",
+    event: { AgentMessageChunk: { text: "x" } },
+  });
+
+  it("advances from raw frames, so chunks without a reduced_state keep it current", () => {
+    const next = run(empty(), { kind: "frame", frame: chunk(5) }, { kind: "frame", frame: chunk(6) });
+    expect(next.lastSeq).toBe(6);
   });
 });

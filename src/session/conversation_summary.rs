@@ -125,13 +125,18 @@ pub(crate) fn render_transcript_delta<'a>(
                 text,
                 synthesized: false,
                 origin_plugin,
+                origin_session,
                 ..
             } => {
                 agent_open = false;
                 new_turns += 1;
-                match origin_plugin {
-                    Some(plugin) => out.push_str(&format!("\n[Plugin {plugin}]\n")),
-                    None => out.push_str("\n[User]\n"),
+                match (origin_plugin, origin_session) {
+                    (Some(plugin), _) => out.push_str(&format!("\n[Plugin {plugin}]\n")),
+                    (None, Some(session)) => {
+                        let short: String = session.chars().take(8).collect();
+                        out.push_str(&format!("\n[Session {short}]\n"));
+                    }
+                    (None, None) => out.push_str("\n[User]\n"),
                 }
                 out.push_str(text.trim());
                 out.push('\n');
@@ -393,6 +398,7 @@ mod tests {
             attachments: vec![],
             synthesized: false,
             origin_plugin: None,
+            origin_session: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         }
     }
@@ -404,6 +410,7 @@ mod tests {
             attachments: vec![],
             synthesized: true,
             origin_plugin: None,
+            origin_session: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         }
     }
@@ -459,6 +466,7 @@ mod tests {
             attachments: vec![],
             synthesized: false,
             origin_plugin: Some("cron".into()),
+            origin_session: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         };
         let events = [(1, user("typed")), (2, plugin)];
@@ -467,6 +475,20 @@ mod tests {
         assert!(text.contains("[Plugin cron]\nPR #7 was merged"), "{text}");
         assert_eq!(text.matches("[User]").count(), 1);
         assert_eq!(turns, 2);
+
+        let session = Event::UserPromptSent {
+            merged_prompt_ids: Vec::new(),
+            prompt_id: None,
+            text: "please review".into(),
+            attachments: vec![],
+            synthesized: false,
+            origin_plugin: None,
+            origin_session: Some("0123456789abcdef".into()),
+            origin: crate::daemon::PromptOrigin::Unknown,
+        };
+        let (text, _, _) = extract_transcript_delta([(1, &session)], 0);
+        assert!(text.contains("[Session 01234567]\nplease review"), "{text}");
+        assert!(!text.contains("[User]"));
     }
 
     #[test]

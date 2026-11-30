@@ -3,12 +3,14 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, expect, bootDashboard, type ServeHandle } from "../helpers/liveTest";
-import { appDirFor, listSessions, resolveAoeBinary, waitForView } from "../helpers/aoeServe";
+import { appDirFor, listSessions, resolveAoeBinary, seedSessionViaAoeAdd, waitForView } from "../helpers/aoeServe";
 import {
+  enableStructuredViewAndWait,
   postAcp,
   postPrompt,
   replayFrames,
   startAcpSession,
+  sessionIdByTitle,
   waitForAcpReady,
   waitForReplayContains,
 } from "../helpers/acp";
@@ -232,9 +234,13 @@ test("view switch preserves the claude conversation in both directions", async (
     title: "kc",
     import_acp_session_id: sid,
   });
-  expect(createRes.ok, `create failed: ${createRes.status}`).toBe(true);
+  expect(
+    createRes.ok,
+    `create failed: ${createRes.status} ${createRes.headers.get("aoe-error-code") ?? ""} ${createRes.ok ? "" : await createRes.text()}`,
+  ).toBe(true);
   const sessionId: string = (await createRes.json()).id;
   await expectReplay(sessionId);
+  // Replay can be visible before session/load is certified as the current conversation.
   await waitForAcpReady(serve.baseUrl, sessionId, 30_000, serve.home);
   await expect
     .poll(async () => (await listSessions(serve.baseUrl)).find((s) => s.id === sessionId)?.acp_session_id, {
@@ -242,7 +248,7 @@ test("view switch preserves the claude conversation in both directions", async (
     })
     .toBe(sid);
 
-  // ACP readiness alone does not prove the native store needed for Terminal view.
+  // A ready ACP connection alone does not prove the native store can be handed to Terminal view.
   await expect
     .poll(
       async () => {
@@ -252,17 +258,22 @@ test("view switch preserves the claude conversation in both directions", async (
       { timeout: 10_000 },
     )
     .toMatchObject({ context: "continues" });
+
   const disable = await postAcp(serve.baseUrl, sessionId, "/disable");
-  expect(disable.ok, await disable.text()).toBe(true);
+  expect(
+    disable.ok,
+    `disable failed: ${disable.status} ${disable.headers.get("aoe-error-code") ?? ""} ${disable.ok ? "" : await disable.text()}`,
+  ).toBe(true);
   await waitForView(serve.baseUrl, sessionId, "terminal");
+
   const fakeLog = join(serve.home, "fake-acp.log");
-  await expect.poll(() => readFileSync(fakeLog, "utf8"), { timeout: 15_000 }).toContain(`"--resume","${sid}"`);
+  await expect
+    .poll(() => readFileSync(fakeLog, "utf8"), { timeout: 15_000, intervals: [100, 200, 400] })
+    .toContain(`"--resume","${sid}"`);
 
   // The carried agent_session_id drives a seeded session/load.
-  const enable = await postAcp(serve.baseUrl, sessionId, "/enable");
-  expect(enable.ok, await enable.text()).toBe(true);
-  await waitForAcpReady(serve.baseUrl, sessionId, 30_000, serve.home);
-  // A replay match alone could come from the first load's retained events.
+  await enableStructuredViewAndWait(serve.baseUrl, sessionId, 30_000, serve.home);
+  // The first load's retained replay could still match, so require a second load.
   await expect
     .poll(() => readFileSync(fakeLog, "utf8").match(/handleRequest method=session\/load /g)?.length ?? 0, {
       timeout: 15_000,
@@ -274,7 +285,7 @@ test("view switch preserves the claude conversation in both directions", async (
       timeout: 10_000,
       intervals: [100, 200, 400],
     })
-    .toMatchObject({ acp_session_id: sid });
+    .toMatchObject({ view: "structured", acp_session_id: sid });
 });
 
 test("switch to terminal resumes the claude conversation (keep context)", async ({ spawnServe }) => {
@@ -320,27 +331,33 @@ test("switch to terminal is refused when the command's session flag conflicts wi
   const sid = "11111111-2222-4333-8444-555555555555";
   const serve = await spawnServe({
     acp: true,
-    seedFn: ({ home }) => {
-      const path = join(home, "project");
-      mkdirSync(path, { recursive: true });
-      const cwd = realpathSync(path);
-      seedTranscript(home, cwd.replace(/[^a-zA-Z0-9-]/g, "-"), sid, cwd, "retained conversation");
+    seedFn: (seed) => {
+      seedSessionViaAoeAdd({
+        title,
+        tool: "claude",
+        prepare: (path) => {
+          const cwd = realpathSync(path);
+          seedTranscript(seed.home, cwd.replace(/[^a-zA-Z0-9-]/g, "-"), sid, cwd, "retained conversation");
+        },
+      })(seed);
+      const profilesDir = join(appDirFor(seed.home, seed.env.XDG_CONFIG_HOME!, resolveAoeBinary()), "profiles");
+      let seeded = false;
+      for (const profile of readdirSync(profilesDir)) {
+        const path = join(profilesDir, profile, "sessions.json");
+        if (!existsSync(path)) continue;
+        const rows = JSON.parse(readFileSync(path, "utf8")) as { title: string; [field: string]: unknown }[];
+        const row = rows.find((r) => r.title === title);
+        if (!row) continue;
+        row.command = "claude --resume old-id";
+        row.agent_session_id = sid;
+        writeFileSync(path, JSON.stringify(rows));
+        seeded = true;
+      }
+      expect(seeded, "the conflicting row must be persisted before boot").toBe(true);
     },
   });
-  const create = await importSession(serve, {
-    path: realpathSync(join(serve.home, "project")),
-    title,
-    import_acp_session_id: sid,
-    extra_args: "--resume old-id",
-  });
-  expect(create.ok, create.ok ? undefined : await create.text()).toBe(true);
-  const sessionId: string = (await create.json()).id;
-  await waitForAcpReady(serve.baseUrl, sessionId, 30_000, serve.home);
-  await expect
-    .poll(async () => (await listSessions(serve.baseUrl)).find((s) => s.id === sessionId)?.acp_session_id, {
-      timeout: 10_000,
-    })
-    .toBe(sid);
+  const sessionId = await sessionIdByTitle(serve.baseUrl, title);
+  await enableStructuredViewAndWait(serve.baseUrl, sessionId, 30_000, serve.home);
   const check = await fetch(`${serve.baseUrl}/api/sessions/${sessionId}/acp/terminal-check`);
   expect(await check.json()).toMatchObject({ context: "blocked", reason: "command_selector_conflict" });
 

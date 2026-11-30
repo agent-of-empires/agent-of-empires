@@ -3,6 +3,7 @@
 //! Tool handlers call the same in-process code as the HTTP handlers. Auth, host
 //! and origin checks come from the router's middleware, not from `rmcp`.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use rmcp::{
@@ -11,7 +12,7 @@ use rmcp::{
         wrapper::{Json, Parameters},
     },
     model::{
-        CallToolResult, Implementation, ListToolsResult, PaginatedRequestParams,
+        CallToolResult, Implementation, ListToolsResult, PaginatedRequestParams, ProtocolVersion,
         ServerCapabilities, ServerConfig,
     },
     service::{RequestContext, RoleServer},
@@ -134,6 +135,12 @@ impl ServerHandler for McpServer {
         }
         Ok(ListToolsResult::with_all_items(tools))
     }
+
+    /// Per-request metadata is required, so no version that negotiates through `initialize` can
+    /// be advertised: its ordinary calls would be refused.
+    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+        Cow::Borrowed(&[ProtocolVersion::LATEST])
+    }
 }
 
 /// The session that made this request with its session credential, if any.
@@ -166,7 +173,7 @@ pub(super) fn service(
     StreamableHttpService::new(
         move || Ok(McpServer::new(state.clone())),
         Arc::default(),
-        stateless_config(),
+        stateless_config().with_stateless_protocol_metadata_required(true),
     )
 }
 

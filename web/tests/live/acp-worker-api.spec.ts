@@ -74,6 +74,7 @@ test("view switch round-trips between tmux and structured view", async ({ spawnS
       await expect
         .poll(async () => (await listSessions(serve.baseUrl)).find((s) => s.id === sessionId)?.acp_session_id, {
           timeout: 10_000,
+          intervals: [100, 200, 400],
         })
         .toBe(nativeSessionId);
     }

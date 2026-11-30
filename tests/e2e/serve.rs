@@ -353,8 +353,8 @@ fn tui_disconnect_hides_sessions_and_explicit_reconnect_restores_them() {
 async fn daemon_group_move_preserves_live_terminal_and_restarts_in_target_profile() {
     use agent_of_empires::{
         daemon::{
-            CreateProfileBody, DaemonClient, GroupLocation, MoveGroupBody, ProfileMutation,
-            RuntimeSnapshot, SessionMutation, StartSessionBody,
+            CreateProfileBody, GroupLocation, MoveGroupBody, ProfileMutation, RuntimeSnapshot,
+            SessionMutation, StartSessionBody,
         },
         session::{Group, Instance, Status},
     };
@@ -405,7 +405,7 @@ async fn daemon_group_move_preserves_live_terminal_and_restarts_in_target_profil
         "{}",
         String::from_utf8_lossy(&started.stderr)
     );
-    let sdk = DaemonClient::new_unix(app.join("daemon/api.sock")).unwrap();
+    let sdk = agent_of_empires::daemon::local_unix_client(app.join("daemon/api.sock")).unwrap();
     let epoch = sdk.runtime_info().await.unwrap().epoch;
     sdk.mutate_profile(
         &ProfileMutation::Create(CreateProfileBody {
@@ -449,9 +449,12 @@ async fn daemon_group_move_preserves_live_terminal_and_restarts_in_target_profil
         .build()
         .unwrap();
     sdk.create_group(
-        &GroupLocation {
-            profile: "default".into(),
-            path: "empty".into(),
+        &agent_of_empires::daemon::CreateGroupBody {
+            group: GroupLocation {
+                profile: "default".into(),
+                path: "empty".into(),
+            },
+            sessions: None,
         },
         &epoch,
     )
@@ -650,8 +653,8 @@ async fn daemon_group_move_preserves_live_terminal_and_restarts_in_target_profil
 #[parallel]
 async fn native_creation_hooks_preserve_borrowed_scratch_resources() {
     use agent_of_empires::daemon::{
-        ApiErrorCode, CreateSessionBody, CreationTrustRequest, DaemonClient, DaemonClientError,
-        PromptOrigin, RUNTIME_EPOCH_HEADER,
+        ApiErrorCode, CreateSessionBody, CreationTrustRequest, DaemonClientError, PromptOrigin,
+        RUNTIME_EPOCH_HEADER,
     };
     require_tmux!();
     if std::process::Command::new("curl")
@@ -721,7 +724,7 @@ async fn native_creation_hooks_preserve_borrowed_scratch_resources() {
             String::from_utf8_lossy(&daemon.stderr)
         );
         let socket = app.join("daemon/api.sock");
-        let sdk = DaemonClient::new_unix(&socket).unwrap();
+        let sdk = agent_of_empires::daemon::local_unix_client(&socket).unwrap();
         let epoch = sdk.runtime_info().await.unwrap().epoch;
         let owner_body: CreateSessionBody = serde_json::from_value(serde_json::json!({
             "title":"scratch owner", "path":"", "tool":"creation-agent", "scratch":true,
@@ -930,8 +933,7 @@ if grep -Fq 'hooks_hash = "{hash}"' {trust:?}; then printf approved > {trust_see
 #[parallel]
 async fn cancelled_creation_is_gone_from_the_first_read_after_the_failure() {
     use agent_of_empires::daemon::{
-        ApiErrorCode, CreateSessionBody, DaemonClient, DaemonClientError, PromptOrigin,
-        RuntimeSnapshot,
+        ApiErrorCode, CreateSessionBody, DaemonClientError, PromptOrigin, RuntimeSnapshot,
     };
     require_tmux!();
     let mut h = TuiTestHarness::new_in_tmp("cancelled_creation_publish");
@@ -959,7 +961,7 @@ async fn cancelled_creation_is_gone_from_the_first_read_after_the_failure() {
         String::from_utf8_lossy(&daemon.stderr)
     );
     let socket = app.join("daemon/api.sock");
-    let sdk = DaemonClient::new_unix(&socket).unwrap();
+    let sdk = agent_of_empires::daemon::local_unix_client(&socket).unwrap();
     let epoch = sdk.runtime_info().await.unwrap().epoch;
     let http = reqwest::Client::builder()
         .unix_socket(socket.clone())
@@ -1064,8 +1066,8 @@ async fn cancelled_creation_is_gone_from_the_first_read_after_the_failure() {
 #[parallel]
 async fn native_creation_progress_reports_phases_to_the_local_stream() {
     use agent_of_empires::daemon::{
-        ApiErrorCode, CreateSessionBody, CreationPhase, CreationProgress, DaemonClient,
-        DaemonEndpoint, RuntimeConnection, RuntimeEvent, RUNTIME_EPOCH_HEADER,
+        ApiErrorCode, CreateSessionBody, CreationPhase, CreationProgress, RuntimeConnection,
+        RuntimeEvent, RUNTIME_EPOCH_HEADER,
     };
     const PHASE_TIMEOUT: Duration = Duration::from_secs(20);
     require_tmux!();
@@ -1118,7 +1120,7 @@ async fn native_creation_progress_reports_phases_to_the_local_stream() {
         String::from_utf8_lossy(&daemon.stderr)
     );
     let socket = app.join("daemon/api.sock");
-    let sdk = DaemonClient::new_unix(&socket).unwrap();
+    let sdk = agent_of_empires::daemon::local_unix_client(&socket).unwrap();
     let epoch = sdk.runtime_info().await.unwrap().epoch;
     let http = reqwest::Client::builder()
         .unix_socket(socket.clone())
@@ -1126,7 +1128,7 @@ async fn native_creation_progress_reports_phases_to_the_local_stream() {
         .timeout(PHASE_TIMEOUT * 5)
         .build()
         .unwrap();
-    let endpoint = DaemonEndpoint::local_unix(socket, None);
+    let endpoint = agent_of_empires::daemon::local_unix_endpoint(socket, None);
     let mut connection = RuntimeConnection::connect(&endpoint, None).await.unwrap();
     assert!(
         connection.creation_progress().is_empty(),
@@ -1261,13 +1263,84 @@ async fn native_creation_progress_reports_phases_to_the_local_stream() {
 }
 
 #[cfg(unix)]
+#[test]
+#[parallel]
+fn native_agent_ensure_uses_reused_daemon_launch_environment() {
+    require_tmux!();
+    let mut h = TuiTestHarness::new_in_tmp("daemon_pane_env");
+    h.stop_daemon_on_drop();
+    h.set_env("AOE_NO_AUTOSTART", "1");
+    h.set_env("AOE_TEST_PANE_SOURCE", "later-tui-marker");
+    h.append_config(r#"environment = ["AOE_TEST_PANE_VALUE=global-marker"]"#);
+
+    let profile = app_dir_in(h.home_path()).join("profiles/launch-env");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(
+        profile.join("config.toml"),
+        r#"environment = ["AOE_TEST_PANE_VALUE=$AOE_TEST_PANE_SOURCE"]"#,
+    )
+    .unwrap();
+
+    let record = h.home_path().join("pane-environment");
+    let bin = h.install_path_command("fake-agent");
+    std::fs::write(
+        bin.join("fake-agent"),
+        format!(
+            r#"#!/bin/sh
+set -eu
+record={}
+printf '%s\n' "${{AOE_TEST_PANE_VALUE-unset}}" > "$record.tmp"
+mv "$record.tmp" "$record"
+exec cat
+"#,
+            shell_words::quote(record.to_str().unwrap()),
+        ),
+    )
+    .unwrap();
+
+    // Seed tmux with the later TUI's marker. Only the Daemon gets a different value.
+    h.tmux_new_detached("client-environment", "exec cat");
+    let daemon = h
+        .cli_command(&["serve", "--core-only", "--daemon"])
+        .env("AOE_TEST_PANE_SOURCE", "daemon-marker")
+        .output()
+        .expect("start core daemon");
+    assert!(
+        daemon.status.success(),
+        "{}",
+        String::from_utf8_lossy(&daemon.stderr)
+    );
+    let owner = daemon_pid(&h).expect("core daemon PID");
+
+    let project = h.project_path();
+    h.run_cli_ok(&[
+        "-p",
+        "launch-env",
+        "add",
+        project.to_str().unwrap(),
+        "-t",
+        "Environment probe",
+    ]);
+    h.spawn(&["-p", "launch-env"]);
+    h.wait_for_runtime_ready();
+    h.wait_for("Environment probe");
+    assert!(!record.exists(), "agent ran before the ensure gesture");
+
+    h.send_keys("Tab");
+    let observed = wait_until(Duration::from_secs(10), Duration::from_millis(50), || {
+        std::fs::read_to_string(&record).map_err(|error| format!("waiting for agent: {error}"))
+    });
+    assert_eq!(observed, "daemon-marker\n");
+    assert_eq!(daemon_pid(&h), Some(owner), "TUI replaced the daemon");
+}
+
+#[cfg(unix)]
 #[tokio::test]
 #[parallel]
 async fn native_agent_hooks_can_reenter_without_releasing_launch_ownership() {
     use agent_of_empires::{
         daemon::{
-            DaemonClient, RuntimeSnapshot, StartSessionBody, RUNTIME_EPOCH_HEADER,
-            RUNTIME_REVISION_HEADER,
+            RuntimeSnapshot, StartSessionBody, RUNTIME_EPOCH_HEADER, RUNTIME_REVISION_HEADER,
         },
         session::{Instance, Status},
     };
@@ -1320,7 +1393,7 @@ async fn native_agent_hooks_can_reenter_without_releasing_launch_ownership() {
             String::from_utf8_lossy(&daemon.stderr)
         );
         let socket = app.join("daemon/api.sock");
-        let sdk = DaemonClient::new_unix(&socket).unwrap();
+        let sdk = agent_of_empires::daemon::local_unix_client(&socket).unwrap();
         let epoch = sdk.runtime_info().await.unwrap().epoch;
         let http = reqwest::Client::builder()
             .unix_socket(socket.as_path())
@@ -1681,8 +1754,7 @@ async fn daemon_trash_restore_purge_preserves_collisions_and_allows_retry() {
         .build()
         .unwrap();
     let base = format!("http://localhost/api/sessions/{id}");
-    let sdk =
-        agent_of_empires::daemon::DaemonClient::new_unix(app.join("daemon/api.sock")).unwrap();
+    let sdk = agent_of_empires::daemon::local_unix_client(app.join("daemon/api.sock")).unwrap();
     let initial: RuntimeSnapshot = client
         .get("http://localhost/api/runtime/snapshot")
         .send()
@@ -2145,8 +2217,7 @@ async fn daemon_terminal_commands_apply_dimensions_archive_and_abandon_policy() 
         }
     }
 
-    let sdk =
-        agent_of_empires::daemon::DaemonClient::new_unix(app.join("daemon/api.sock")).unwrap();
+    let sdk = agent_of_empires::daemon::local_unix_client(app.join("daemon/api.sock")).unwrap();
     let initial: agent_of_empires::daemon::RuntimeSnapshot = client
         .get("http://localhost/api/runtime/snapshot")
         .send()
@@ -3573,7 +3644,7 @@ fn cli_serve_passphrase_keeps_unix_owner_access_without_tcp_bypass() {
             }
         }
         let socket = crate::harness::app_dir_in(h.home_path()).join("daemon/api.sock");
-        let native = agent_of_empires::daemon::DaemonClient::new_unix(socket)
+        let native = agent_of_empires::daemon::local_unix_client(socket)
             .map_err(|error| error.to_string())?;
         let info = native
             .runtime_info()
@@ -3915,7 +3986,7 @@ fn cli_acp_prompt_authenticates_against_behind_proxy_passphrase_daemon() {
         "-t",
         "passphrase-prompt",
         "-c",
-        "claude",
+        "fake-agent",
         "--structured-view",
     ]);
     assert!(
@@ -4115,7 +4186,7 @@ fn cli_acp_tail_connects_to_behind_proxy_passphrase_daemon() {
         "-t",
         "passphrase-tail",
         "-c",
-        "claude",
+        "fake-agent",
         "--structured-view",
     ]);
     assert!(
@@ -4173,8 +4244,8 @@ fn cli_acp_tail_connects_to_behind_proxy_passphrase_daemon() {
 ///   2. `GET /api/about` reports `work`.
 ///   3. `GET /api/settings` with no query resolves over `work`'s overrides:
 ///      `work` pins `session.default_tool = "codex"` and the machine pins
-///      `"claude"`, so the served-profile read must report `codex` while
-///      `?layer=machine` reports `claude`. The pair proves the read is
+///      `"fake-agent"`, so the served-profile read must report `codex` while
+///      `?layer=machine` reports `fake-agent`. The pair proves the read is
 ///      addressed to `work` specifically, not merely that `about` names it.
 #[test]
 #[parallel]
@@ -4187,7 +4258,7 @@ fn cli_serve_daemon_profile_reaches_the_served_layer() {
     // Pin the machine default to `default` so the daemon's `--profile work`
     // is unambiguously the operator's choice and not the machine's.
     let machine_config = format!(
-        "default_profile = \"default\"\n\n[updates]\nupdate_check_mode = \"off\"\n\n[session]\ndefault_tool = \"claude\"\n\n[app_state]\nhas_seen_welcome = true\nhas_responded_to_telemetry = true\nhas_acknowledged_agent_hooks = true\nlast_seen_version = \"{version}\"\n"
+        "default_profile = \"default\"\n\n[updates]\nupdate_check_mode = \"off\"\n\n[session]\ndefault_tool = \"fake-agent\"\n\n[app_state]\nhas_seen_welcome = true\nhas_responded_to_telemetry = true\nhas_acknowledged_agent_hooks = true\nlast_seen_version = \"{version}\"\n"
     );
     std::fs::write(app.join("config.toml"), machine_config).expect("write machine config.toml");
     std::fs::create_dir_all(app.join("profiles").join("default")).expect("default profile dir");
@@ -4272,9 +4343,9 @@ fn cli_serve_daemon_profile_reaches_the_served_layer() {
             .json()
             .await
             .map_err(|e| format!("decode machine settings: {e}"))?;
-        if machine["session"]["default_tool"] != "claude" {
+        if machine["session"]["default_tool"] != "fake-agent" {
             return Err(format!(
-                "the machine layer must keep its own default_tool=claude, got {}",
+                "the machine layer must keep its own default_tool=fake-agent, got {}",
                 machine["session"]["default_tool"]
             ));
         }

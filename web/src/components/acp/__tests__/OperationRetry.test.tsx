@@ -56,6 +56,7 @@ const recovery: SessionRecovery = {
   guidance: "Compose explicit input for the existing Agent.",
   actions: { attach: true, retry_operation: true, restart_same: false, stop: true, fresh: false },
   expected: "original-selection",
+  observe_expected: null,
 };
 const stored = { kind: "image" as const, mimeType: "image/png", dataB64: "b2xk", name: "stored.png" };
 let calls: Call[];

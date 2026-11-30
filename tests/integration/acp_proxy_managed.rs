@@ -49,7 +49,7 @@ fn emit(file: &Path, sid: &str, frames: &[(&str, Option<u64>)]) {
             });
             if let Some(after) = after {
                 update["_meta"] = serde_json::json!({
-                    "aoe": {"v": 1, "key": text, "after_adapter_sequence": after},
+                    "aoe": {"v": 2, "key": text, "after_adapter_sequence": after},
                 });
             }
             let frame = serde_json::json!({

@@ -1089,7 +1089,7 @@ impl ManagedScope {
         assert_eq!(
             crate::process::process_birth_identity(runner.pid)
                 .unwrap()
-                .map(|birth| birth.fingerprint()),
+                .map(|birth| crate::process::process_birth_fingerprint(&birth)),
             runner.birth_fingerprint,
         );
         self.native_births.push(NativeSpawnProof {
@@ -1531,7 +1531,7 @@ socket.on('error', error => { console.error(error); process.exit(1); });
             }
         }
         for proof in &self.native_births {
-            let fingerprint = proof.birth.fingerprint();
+            let fingerprint = crate::process::process_birth_fingerprint(&proof.birth);
             if self
                 .native
                 .iter()
@@ -1907,7 +1907,10 @@ socket.on('error', error => { console.error(error); process.exit(1); });
             let birth = crate::process::process_birth_identity(owner.pid)
                 .unwrap()
                 .expect("original physical runner is still live");
-            assert_eq!(Some(birth.fingerprint()), owner.birth_fingerprint);
+            assert_eq!(
+                Some(crate::process::process_birth_fingerprint(&birth)),
+                owner.birth_fingerprint
+            );
         };
         verify_owner().await;
         let before: IssuedOriginal =
@@ -2375,7 +2378,7 @@ socket.on('error', error => { console.error(error); process.exit(1); });
         for proof in &self.native_births {
             if std::panic::AssertUnwindSafe(super::wait_original_reaped(
                 proof.pid,
-                proof.birth.fingerprint(),
+                crate::process::process_birth_fingerprint(&proof.birth),
             ))
             .catch_unwind()
             .await
