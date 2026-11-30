@@ -647,6 +647,63 @@ describe("recent-first cold open + loadOlder (#2236)", () => {
     expect(lastSocket().url).toContain("/acp/ws?since=50&");
   });
 
+  it("drops an older page still in flight when the cursor reset reloads the tail", async () => {
+    let releaseOlder: (res: Response) => void = () => {};
+    let olderStarted = false;
+    let lost = false;
+    installAcpFakes(({ url }) => {
+      if (!url.includes("/acp/replay")) return undefined;
+      const params = new URL(url, "http://x").searchParams;
+      if (params.get("view") !== "rows")
+        return json({
+          frames: [],
+          rows: null,
+          lost: false,
+          highest_seq: 10,
+          next_cursor: lost ? 40 : 6,
+          has_more: true,
+        });
+      if (params.get("before") === "6") {
+        olderStarted = true;
+        return new Promise<Response>((resolve) => (releaseOlder = resolve));
+      }
+      if (!lost) return page([6, 7, 8, 9, 10], 6, true);
+      return json({
+        frames: [],
+        rows: [{ id: "new-tail", kind: "user_prompt", at: "t", text: "new" }],
+        lost: false,
+        highest_seq: 50,
+        next_cursor: 40,
+        has_more: true,
+      });
+    });
+    const { result } = await openSession("sess-rf");
+    expect(result.current.state.oldestSeq).toBe(6);
+
+    let older: Promise<void> = Promise.resolve();
+    act(() => {
+      older = result.current.loadOlder();
+    });
+    await vi.waitFor(() => expect(olderStarted).toBe(true));
+    expect(result.current.loadingOlder).toBe(true);
+
+    lost = true;
+    lastSocket().message({
+      kind: "cursor_outside_retained_history",
+      since: 900,
+    });
+    await vi.waitFor(() => expect(result.current.state.activity.map((r) => r.id)).toEqual(["new-tail"]));
+    expect(result.current.loadingOlder).toBe(false);
+
+    await act(async () => {
+      releaseOlder(page([2, 3, 4, 5], 2, false));
+      await older;
+    });
+    expect(result.current.state.activity.map((r) => r.id)).toEqual(["new-tail"]);
+    expect(result.current.state.oldestSeq).toBe(40);
+    expect(result.current.hasMoreOlder).toBe(true);
+  });
+
   it("resets older-paging state when the session changes", async () => {
     installAcpFakes(replay);
     const { result, rerender } = renderHook(({ id }: { id: string }) => useAcpSession(id), {

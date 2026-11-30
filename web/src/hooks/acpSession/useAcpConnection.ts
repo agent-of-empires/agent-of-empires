@@ -94,6 +94,7 @@ export function useAcpConnection(
   const oldestSeqRef = useLatestRef(state.oldestSeq);
   const hasMoreOlderRef = useLatestRef(hasMoreOlder);
   const loadingOlderRef = useRef(false);
+  const olderAbortRef = useRef<AbortController | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const retryCountRef = useRef(0);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -112,6 +113,7 @@ export function useAcpConnection(
     setRetryCount,
     setHasEverOpened,
     setReplayedWhileDown,
+    setLoadingOlder,
   });
 
   const clearRetryTimers = useCallback(() => {
@@ -185,14 +187,19 @@ export function useAcpConnection(
     if (!sid || before <= 0 || loadingOlderRef.current || !hasMoreOlderRef.current) return;
     loadingOlderRef.current = true;
     setLoadingOlder(true);
+    const controller = new AbortController();
+    olderAbortRef.current = controller;
     try {
-      const more = await fetchOlderPage(sid, before, dispatch);
-      if (more !== null) setHasMoreOlder(more);
+      const more = await fetchOlderPage(sid, before, dispatch, controller.signal);
+      if (more !== null && !controller.signal.aborted) setHasMoreOlder(more);
     } catch {
       // Keep hasMoreOlder; the next scroll-up retries.
     } finally {
-      loadingOlderRef.current = false;
-      setLoadingOlder(false);
+      // A reset aborts this load and already cleared the loading state for the new history.
+      if (!controller.signal.aborted) {
+        loadingOlderRef.current = false;
+        setLoadingOlder(false);
+      }
     }
   }, [dispatch, sessionIdRef, oldestSeqRef, hasMoreOlderRef]);
 
@@ -211,13 +218,15 @@ export function useAcpConnection(
   useEffect(() => {
     const cached = sessionId ? cacheGet(sessionId) : undefined;
     loadingOlderRef.current = false;
+    olderAbortRef.current?.abort();
     lastSeqRef.current = cached?.lastSeq ?? 0;
     oldestSeqRef.current = cached?.oldestSeq ?? 0;
     if (!sessionId) return;
     dispatch({ kind: "hydrate", state: cached ?? emptyAcpState() });
     retryCountRef.current = 0;
     let cancelled = false;
-    const { setStatus, setReconnecting, setRetryCount, setHasEverOpened, setReplayedWhileDown } = settersRef.current;
+    const { setStatus, setReconnecting, setLoadingOlder, setRetryCount, setHasEverOpened, setReplayedWhileDown } =
+      settersRef.current;
 
     const scheduleReconnect = () => {
       if (cancelled) return;
@@ -231,6 +240,16 @@ export function useAcpConnection(
       setRetryCount(attempt);
       clearRetryTimers();
       retryTimerRef.current = setTimeout(() => connectRef.current?.(), acpRetryDelayMs(attempt));
+    };
+
+    // A reset starts a new history: an older page read from the old one must not land on it.
+    const resetAware: Dispatch<Action> = (action) => {
+      if (action.kind === "reset") {
+        olderAbortRef.current?.abort();
+        loadingOlderRef.current = false;
+        setLoadingOlder(false);
+      }
+      dispatch(action);
     };
 
     const startReplay = (): {
@@ -247,7 +266,7 @@ export function useAcpConnection(
       let delivered = false;
       const track: Dispatch<Action> = (action) => {
         if (action.kind === "frames" && action.frames.some((frame) => frame.seq > startSeq)) delivered = true;
-        dispatch(action);
+        resetAware(action);
       };
       return {
         done: fetchReplay(sessionId, lastSeqRef, oldestSeqRef.current, track, setHasMoreOlder, controller.signal),
@@ -272,7 +291,7 @@ export function useAcpConnection(
           replayAbortRef.current?.abort();
           const controller = new AbortController();
           replayAbortRef.current = controller;
-          void recoverFromLostCursor(sessionId, lastSeqRef, dispatch, setHasMoreOlder, controller.signal);
+          void recoverFromLostCursor(sessionId, lastSeqRef, resetAware, setHasMoreOlder, controller.signal);
           return;
         }
         case "reduced_state": {

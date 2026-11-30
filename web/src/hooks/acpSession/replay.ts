@@ -218,10 +218,16 @@ async function fetchForward(
 }
 
 /** Fetch the page below `before`. Returns whether more older history remains, or null on failure. */
-export async function fetchOlderPage(sid: string, before: number, dispatch: Dispatch): Promise<boolean | null> {
-  const res = await getReplay(sid, `before=${before}&limit=${REPLAY_PAGE_SIZE}&view=rows`);
+export async function fetchOlderPage(
+  sid: string,
+  before: number,
+  dispatch: Dispatch,
+  signal: AbortSignal,
+): Promise<boolean | null> {
+  const res = await getReplay(sid, `before=${before}&limit=${REPLAY_PAGE_SIZE}&view=rows`, signal);
   if (!res.ok) return null;
   const data = (await res.json()) as ReplayPageResponse;
+  signal.throwIfAborted();
   const rows = toActivityRows(data.rows ?? [], sid);
   if (rows.length > 0) dispatch({ kind: "prepend", rows, oldestSeq: data.next_cursor ?? before });
   return data.has_more ?? false;
