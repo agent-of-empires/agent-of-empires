@@ -6921,7 +6921,14 @@ ready_markers = ["ask anything"]
         assert!(inst.launches_agent_itself());
         assert_eq!(inst.ready_markers(), ["ask anything"]);
 
-        let _pane = start_terminal_pane(&inst, "echo 'ask anything'; exec sh", false);
+        let pane = start_terminal_pane(&inst, "echo 'ask anything'; exec sh", false);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !pane_text(&pane).contains("ask anything")
+            || !crate::tmux::utils::is_pane_running_shell(pane.name())
+        {
+            assert!(std::time::Instant::now() < deadline, "shell did not settle");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         assert!(
             crate::server::api::sessions::ready_agent_session_for_automatic_input(&inst)
                 .unwrap()
