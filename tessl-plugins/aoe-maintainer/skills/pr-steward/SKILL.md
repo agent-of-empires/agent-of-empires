@@ -61,7 +61,7 @@ write.
 
 ```sh
 gh pr list -R $REPO --state open --limit 300 \
-  --json number,isDraft,author,headRefName,headRefOid,isCrossRepository,createdAt,updatedAt,labels,reviewDecision,mergeable,mergeStateStatus,baseRefName \
+  --json number,isDraft,author,headRefName,headRefOid,isCrossRepository,createdAt,updatedAt,labels,reviewDecision,mergeable,baseRefName \
   > prs.json
 ```
 
@@ -80,10 +80,10 @@ For each PR left, read its activity and its required checks once:
 ```sh
 gh pr view <n> -R $REPO --json commits,comments,reviews
 gh pr checks <n> -R $REPO --required --json name,bucket
-gh pr checks <n> -R $REPO --json name,bucket > all-checks.json
+gh pr checks <n> -R $REPO --json name,bucket > checks-<n>.json
 ```
 
-The second read lists every check on the current head, advisory ones
+The third read, `checks-<n>.json`, lists every check on the current head, advisory ones
 included. Steps 4 and 5 use it: a "red check" there is any check whose
 `bucket` is `fail` or `cancel`, required or not.
 
