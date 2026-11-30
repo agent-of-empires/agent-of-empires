@@ -49,7 +49,15 @@ const FIELD: SettingsFieldDescriptor = {
   advanced: false,
 };
 
-const KEYS: SetupStepKey[] = ["theme_telemetry", "agents", "project", "worktrees", "sandbox", "notifications"];
+const KEYS: SetupStepKey[] = [
+  "theme_telemetry",
+  "agents",
+  "project",
+  "worktrees",
+  "sandbox",
+  "notifications",
+  "first_session",
+];
 const status = (configured: SetupStepKey[] = []): SetupStatus => ({
   finished: false,
   deferred: false,
@@ -57,6 +65,7 @@ const status = (configured: SetupStepKey[] = []): SetupStatus => ({
   tmux: true,
   git: true,
   access: { serve_mode: "local" },
+  agent_hooks_acknowledged: true,
   steps: KEYS.map((key) => ({
     key,
     required: key === "agents",
@@ -75,12 +84,12 @@ async function enabled(name: string) {
 
 function renderPage(current: SetupStatus, entry = "/setup") {
   const onLeave = vi.fn();
-  render(
+  const { unmount } = render(
     <MemoryRouter initialEntries={[entry]}>
       <SetupWizardPage status={current} about={null} profile="" refresh={async () => current} onLeave={onLeave} />
     </MemoryRouter>,
   );
-  return { onLeave };
+  return { onLeave, unmount };
 }
 
 it("opens on the first open step and never offers Skip on the required Agents step", () => {
@@ -98,20 +107,53 @@ it("Skip records the step and moves on", async () => {
   expect(await screen.findByRole("heading", { name: "Notifications and access" })).toBeTruthy();
 });
 
-it("Finish sends the user back to the open required step instead of finishing", async () => {
-  const { onLeave } = renderPage(status(), "/setup?step=notifications");
-  fireEvent.click(await enabled("Finish setup"));
+it("Start session sends the user back to the open required step instead of finishing", async () => {
+  const { onLeave } = renderPage(status(), "/setup?step=first_session");
+  fireEvent.click(await enabled("Start session"));
   expect(await screen.findByRole("alert")).toBeTruthy();
   expect(screen.getByRole("heading", { name: "Agents" })).toBeTruthy();
   expect(patches).not.toContainEqual({ finished: true });
   expect(onLeave).not.toHaveBeenCalled();
 });
 
-it("Finish keeps the last step's defaults and marks setup finished once Agents is configured", async () => {
-  const { onLeave } = renderPage(status(["agents"]), "/setup?step=notifications");
-  fireEvent.click(await enabled("Finish setup"));
+it("Start session saves the goal, finishes setup and opens the new-session form with it", async () => {
+  const current = { ...status(["agents"]), goal: "Fix the login test", project_path: "/src/app" };
+  const { onLeave } = renderPage(current, "/setup?step=first_session");
+  const box = screen.getByRole("textbox", { name: "What do you want to get done first?" }) as HTMLTextAreaElement;
+  expect(box.value).toBe("Fix the login test");
+  expect(screen.getByText("/src/app")).toBeTruthy();
+  fireEvent.change(box, { target: { value: "  Fix the signup test " } });
+  fireEvent.click(await enabled("Start session"));
   await waitFor(() => expect(onLeave).toHaveBeenCalled());
-  expect(patches).toEqual([{ confirm_step: "notifications" }, { finished: true }]);
+  expect(patches).toEqual([{ goal: "  Fix the signup test " }, { finished: true }]);
+  expect(onLeave).toHaveBeenCalledWith({ path: "/src/app", initialPrompt: "Fix the signup test" });
+});
+
+it("the first-session step points to the host for hook approval instead of granting it", async () => {
+  const { onLeave } = renderPage(
+    { ...status(["agents"]), agent_hooks_acknowledged: false },
+    "/setup?step=first_session",
+  );
+  expect(screen.getByRole("note").textContent).toContain("aoe hooks approve");
+  expect(screen.queryByRole("checkbox")).toBeNull();
+  fireEvent.click(await enabled("Start session"));
+  await waitFor(() => expect(onLeave).toHaveBeenCalled());
+  expect(patches).toEqual([{ goal: "" }, { finished: true }]);
+});
+
+it("Skip on the first-session step finishes setup without opening the form", async () => {
+  const { onLeave } = renderPage(status(["agents"]), "/setup?step=first_session");
+  fireEvent.click(screen.getByRole("button", { name: "Skip for now" }));
+  await waitFor(() => expect(onLeave).toHaveBeenCalled());
+  expect(patches).toEqual([{ skip_step: "first_session" }, { finished: true }]);
+  expect(onLeave).toHaveBeenCalledWith(undefined);
+});
+
+it("Next on the last configuration step keeps its defaults and moves to the first session", async () => {
+  renderPage(status(["agents"]), "/setup?step=notifications");
+  fireEvent.click(await enabled("Next"));
+  expect(await screen.findByRole("heading", { name: "First session" })).toBeTruthy();
+  expect(patches).toEqual([{ confirm_step: "notifications" }]);
 });
 
 it("Go to dashboard defers setup so / stops redirecting", async () => {
