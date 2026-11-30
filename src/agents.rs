@@ -1841,24 +1841,6 @@ pub fn install_hint(name: &str) -> Option<&'static str> {
     get_agent(name).map(|a| a.install_hint)
 }
 
-pub fn settings_index_from_name(name: Option<&str>) -> usize {
-    match name {
-        Some(n) => listed_agents()
-            .position(|a| a.name == n)
-            .map(|i| i + 1)
-            .unwrap_or(0),
-        None => 0,
-    }
-}
-
-pub fn name_from_settings_index(index: usize) -> Option<&'static str> {
-    if index == 0 {
-        None
-    } else {
-        listed_agents().nth(index - 1).map(|a| a.name)
-    }
-}
-
 pub fn oneshot_capable_names() -> Vec<&'static str> {
     listed_agents()
         .filter(|a| a.oneshot_flag.is_some())
@@ -2755,21 +2737,6 @@ if [ "$PROBE_MODE" = legacy ]; then printf '%s\n' 'FLAGS --fork fork session'; e
             AGENTS.iter().map(|agent| agent.name).collect::<Vec<_>>(),
             names[1..names.len() - 1]
         );
-        assert_eq!(settings_index_from_name(Some("claude")), 1);
-        assert_eq!(name_from_settings_index(1), Some("claude"));
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn test_settings_index_roundtrip() {
-        assert_eq!(settings_index_from_name(None), 0);
-        assert_eq!(settings_index_from_name(Some("unknown")), 0);
-        assert_eq!(name_from_settings_index(0), None);
-        assert_eq!(name_from_settings_index(agent_names().len() + 1), None);
-        for (i, agent) in listed_agents().enumerate() {
-            assert_eq!(settings_index_from_name(Some(agent.name)), i + 1);
-            assert_eq!(name_from_settings_index(i + 1), Some(agent.name));
-        }
     }
 
     #[test]
