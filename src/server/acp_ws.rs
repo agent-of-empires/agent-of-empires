@@ -2041,6 +2041,74 @@ mod tests {
         assert_eq!(reports, vec![(Some(5), 6)]);
     }
 
+    /// Cursor-loss reports and restart count of a 2-row-page drain from `since`.
+    async fn cursor_reports(
+        store: Arc<crate::acp::event_store::EventStore>,
+        since: u64,
+        between: impl Fn(u64) + Send + Sync + 'static,
+    ) -> (Vec<(Option<u64>, u64)>, u8) {
+        let seed = (AgentName(String::new()), None);
+        let mut drain = ReplayDrain::new(store, "s-1", since, true, seed.clone());
+        drain.page_rows = 2;
+        drain.report_cursor = true;
+        drain.between_reads = Some(Arc::new(between));
+        let mut reduced = AcpState::new(AcpSessionId("s-1".into()), seed.0, seed.1);
+        let mut transcript = TranscriptModel::new();
+        let mut cold = ColdFieldCache::default();
+        let mut folds = ConnectionFolds {
+            reduced: &mut reduced,
+            transcript: &mut transcript,
+            cold: &mut cold,
+            last_applied_seq: 0,
+        };
+        let mut reports = Vec::new();
+        while drain.next_page(&mut folds).await.is_some() {
+            reports.extend(drain.cursor_lost.take());
+        }
+        (reports, drain.restarts)
+    }
+
+    #[tokio::test]
+    async fn fresh_connect_against_a_pruned_store_reports_no_cursor_loss() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        for seq in 5..=8 {
+            state
+                .acp_event_store
+                .record("s-1", seq, &Event::ThinkingStarted)
+                .unwrap();
+        }
+        let (mut socket, server) = connect_test_socket_since(state.clone(), 0).await;
+        let kinds = kinds_through_snapshot(&mut socket).await;
+        assert!(
+            !kinds.contains(&"cursor_outside_retained_history".to_string()),
+            "{kinds:?}"
+        );
+        assert!(kinds.contains(&"reduced_state".to_string()), "{kinds:?}");
+        drop(socket);
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn drain_reports_loss_when_a_restart_lands_below_the_cursor() {
+        let store = Arc::new(crate::acp::event_store::EventStore::temporary_for_test(4).unwrap());
+        for seq in 1..=4 {
+            store.record("s-1", seq, &Event::ThinkingStarted).unwrap();
+        }
+        // Cursor 2 is valid on the first pass; rows 5..8 then prune it before the restart.
+        let writer = Arc::clone(&store);
+        let (reports, restarts) = cursor_reports(store, 2, move |after| {
+            if after == 0 {
+                for seq in 5..=8 {
+                    writer.record("s-1", seq, &Event::ThinkingStarted).unwrap();
+                }
+            }
+        })
+        .await;
+        assert_eq!((reports, restarts), (vec![(Some(5), 8)], 1));
+    }
+
     #[tokio::test]
     async fn paged_drain_is_incomplete_when_a_page_read_fails() {
         let store = Arc::new(crate::acp::event_store::EventStore::temporary_for_test(10).unwrap());

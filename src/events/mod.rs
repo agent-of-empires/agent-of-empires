@@ -368,6 +368,7 @@ pub fn scan(
     })
 }
 
+/// A row-level error fails the page: a partial page would break the caller's cursor arithmetic.
 pub fn try_scan(
     conn: &Connection,
     schema: &Schema,
