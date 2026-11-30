@@ -70,10 +70,21 @@ fn classify_mode_with(
 
     let Some(mode_id) = mode_id else {
         // The adapter starts in a mode of its own choosing, so a plugin's omission is as risky
-        // as the riskiest mode it declares.
+        // as the riskiest mode it declares, after the static unattended floors.
+        let effective = |mode: &aoe_plugin_api::agent_integration::AcpMode| {
+            let floored = profile.yolo_mode_id == Some(mode.id.as_str())
+                || TRUSTED_MODE_TABLE
+                    .iter()
+                    .any(|(id, class)| *id == mode.id && *class == ApprovalClass::Unattended);
+            if floored {
+                ApprovalClass::Unattended
+            } else {
+                mode.approval_class
+            }
+        };
         let riskiest = [ApprovalClass::Unattended, ApprovalClass::Guarded]
             .into_iter()
-            .find(|class| declared.iter().any(|mode| mode.approval_class == *class));
+            .find(|class| declared.iter().any(|mode| effective(mode) == *class));
         if let Some(class) = riskiest {
             return ModeDecision::Class(class);
         }
@@ -420,6 +431,22 @@ mod tests {
             classify_mode_with(&[], "acme-agent", Some("default"), None),
             Class(Unattended)
         );
+        // Omission takes the riskiest declared class after the static floors, so a listed
+        // `yolo` is unattended however it was labelled.
+        let only = |id: &str, class| [mode(id, class)];
+        for (declared, agent, expected) in [
+            (only("yolo", Interactive), "claude", Unattended),
+            (only("bypassPermissions", Guarded), "claude", Unattended),
+            (only("review", Interactive), "claude", Interactive),
+            // Unreviewed and interactive-only: still fails closed.
+            (only("review", Interactive), "acme-agent", Unattended),
+        ] {
+            assert_eq!(
+                classify_mode_with(&declared, agent, None, None),
+                Class(expected),
+                "{declared:?} {agent}"
+            );
+        }
     }
 
     #[test]
