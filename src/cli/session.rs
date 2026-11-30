@@ -2999,7 +2999,9 @@ fn set_base_error(error: DaemonClientError, body: &crate::daemon::SetBaseBody) -
             set_base_refusal_error(refusal, body.repo.as_deref())
         }
         DaemonClientError::Status { status, code, .. }
-            if (status.is_server_error() || status == reqwest::StatusCode::REQUEST_TIMEOUT)
+            if (status.is_redirection()
+                || status.is_server_error()
+                || status == reqwest::StatusCode::REQUEST_TIMEOUT)
                 && code != Some(ApiErrorCode::OutcomeUnconfirmed) =>
         {
             unknown_set_base_outcome(anyhow::anyhow!("Daemon returned HTTP {status}"))
@@ -3781,7 +3783,7 @@ mod daemon_route_tests {
             repo: None,
             expected_generation: None,
         };
-        for id in ["408", "502", "504"] {
+        for id in ["303", "408", "502", "504"] {
             let result = client
                 .set_base(
                     id,

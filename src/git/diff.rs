@@ -833,24 +833,25 @@ pub(crate) fn validate_ref(
             CheckoutProof::observe(repo.path().join("gitdir"))?,
         ],
     };
+    if managed || repo.is_worktree() {
+        let admin = repo.path().canonicalize()?;
+        let common_dir = repo.commondir().canonicalize()?;
+        anyhow::ensure!(
+            repo.is_worktree()
+                && (!managed || repo_path.symlink_metadata()?.is_dir())
+                && repo_path.join(".git").symlink_metadata()?.is_file()
+                && admin.parent() == Some(common_dir.join("worktrees").as_path())
+                && super::worktree::GitWorktree::admin_points_back_to(&admin, repo_path),
+            "Checkout is no longer a worktree of its repository"
+        );
+    }
     if let Some(main_repo_path) = main_repo_path {
         let main = git2::Repository::open(main_repo_path)?;
-        let common_dir = main.commondir().canonicalize()?;
         anyhow::ensure!(
-            repo.commondir().canonicalize()? == common_dir,
+            repo.commondir().canonicalize()? == main.commondir().canonicalize()?,
             "Checkout does not belong to its recorded repository"
         );
-        if managed || repo.is_worktree() {
-            let admin = repo.path().canonicalize()?;
-            anyhow::ensure!(
-                repo.is_worktree()
-                    && (!managed || repo_path.symlink_metadata()?.is_dir())
-                    && repo_path.join(".git").symlink_metadata()?.is_file()
-                    && admin.parent() == Some(common_dir.join("worktrees").as_path())
-                    && super::worktree::GitWorktree::admin_points_back_to(&admin, repo_path),
-                "Checkout is no longer a worktree of its recorded repository"
-            );
-        } else {
+        if !repo.is_worktree() {
             let recorded = main
                 .workdir()
                 .context("Recorded repository has no checkout")?;
@@ -864,6 +865,11 @@ pub(crate) fn validate_ref(
     }
     get_commit_from_ref(&repo, reference)?;
     Ok(proof)
+}
+
+pub(crate) fn ref_resolves(repo_path: &Path, reference: &str) -> bool {
+    git2::Repository::open(repo_path)
+        .is_ok_and(|repo| get_commit_from_ref(&repo, reference).is_ok())
 }
 
 #[cfg(test)]
@@ -1343,6 +1349,11 @@ mod tests {
         repo.worktree("borrowed", &linked, None)?;
         validate_ref(dir.path(), "HEAD", Some(dir.path()), false)?;
         validate_ref(&linked, "HEAD", Some(dir.path()), false)?;
+        validate_ref(&linked, "HEAD", None, false)?;
+        let misplaced = worktrees.path().join("misplaced");
+        fs::create_dir(&misplaced)?;
+        fs::copy(linked.join(".git"), misplaced.join(".git"))?;
+        assert!(validate_ref(&misplaced, "HEAD", None, false).is_err());
         assert!(validate_ref(dir.path(), "HEAD", Some(dir.path()), true).is_err());
         Ok(())
     }

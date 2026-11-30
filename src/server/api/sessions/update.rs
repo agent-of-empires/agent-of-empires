@@ -600,13 +600,8 @@ pub async fn set_session_diff_base(
                 target.main_repo_path.as_deref().map(std::path::Path::new),
                 target.managed,
             )
-            .map_err(|_| {
-                api_error_with_code_header(
-                    ApiErrorCode::BranchNotFound,
-                    "Branch does not resolve in the selected checkout",
-                )
-            })?;
-            Ok((target, proof, store))
+            .map_err(|_| set_base_branch_not_found())?;
+            Ok((target, proof, reference, store))
         })
         .await;
         match checked {
@@ -632,21 +627,29 @@ pub async fn set_session_diff_base(
     if let Err(response) = check_set_base_profile(&state, &id, &profile).await {
         return response;
     }
-    let (validated, store, checkout_guards) = if let Some((target, proof, store)) = prepared {
-        let id = id.clone();
-        match tokio::task::spawn_blocking(move || {
-            let guards = lock_set_base_checkout(store.storage(), &id, &proof)?;
-            Ok((target, store, guards))
-        })
-        .await
-        {
-            Ok(Ok((target, store, guards))) => (Some(target), Some(store), Some(guards)),
-            Ok(Err(response)) => return response,
-            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-        }
-    } else {
-        (None, None, None)
-    };
+    let (validated, store, checkout_guards) =
+        if let Some((target, proof, reference, store)) = prepared {
+            let id = id.clone();
+            match tokio::task::spawn_blocking(move || {
+                let guards = lock_set_base_checkout(store.storage(), &id, &proof)?;
+                Ok((target, store, guards))
+            })
+            .await
+            {
+                Ok(Ok((target, store, guards))) => {
+                    if let Err(response) =
+                        recheck_set_base_ref(target.validate_path.clone(), reference).await
+                    {
+                        return response;
+                    }
+                    (Some(target), Some(store), Some(guards))
+                }
+                Ok(Err(response)) => return response,
+                Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            }
+        } else {
+            (None, None, None)
+        };
     let committed = commit_profile_update_with_store(
         &state,
         profile,
@@ -738,6 +741,37 @@ fn lock_set_base_checkout(
         return Err(strict_diff_base_refusal(SetBaseRefusal::TargetChanged));
     }
     Ok((lifecycle, identity))
+}
+
+fn set_base_branch_not_found() -> axum::response::Response {
+    api_error_with_code_header(
+        crate::daemon::ApiErrorCode::BranchNotFound,
+        "Branch does not resolve in the selected checkout",
+    )
+}
+
+async fn recheck_set_base_ref(
+    path: String,
+    reference: String,
+) -> Result<(), axum::response::Response> {
+    use std::time::Duration;
+
+    // The caller owns the fences. A stalled worker cannot hold them past the deadline
+    // or accumulate with later probes.
+    static FINAL_PROBE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let permit = FINAL_PROBE
+        .try_acquire()
+        .map_err(|_| set_base_lifecycle_busy())?;
+    let probe = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        crate::git::diff::ref_resolves(std::path::Path::new(&path), &reference)
+    });
+    match tokio::time::timeout(Duration::from_secs(1), probe).await {
+        Ok(Ok(true)) => Ok(()),
+        Ok(Ok(false)) => Err(set_base_branch_not_found()),
+        Ok(Err(_)) => Err(StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        Err(_) => Err(StatusCode::SERVICE_UNAVAILABLE.into_response()),
+    }
 }
 
 fn try_set_base_lifecycle_lock(
@@ -1128,6 +1162,29 @@ mod set_base_target_tests {
         );
         let proof = crate::git::diff::validate_ref(&checkout, "HEAD", Some(dir.path()), false)?;
         let before = std::fs::read(storage.sessions_path())?;
+        let mut disappearing =
+            git.branch("vanishing-base", &git.head()?.peel_to_commit()?, false)?;
+        let ref_proof =
+            crate::git::diff::validate_ref(&checkout, "vanishing-base", Some(dir.path()), false)?;
+        {
+            let _owner_edit = crate::session::acquire_session_identity_lock()?;
+            disappearing.rename("renamed-base", false)?;
+        }
+        let guards =
+            super::lock_set_base_checkout(&storage, &id, &ref_proof).map_err(|response| {
+                anyhow::anyhow!("unexpected checkout refusal: {}", response.status())
+            })?;
+        let missing =
+            super::recheck_set_base_ref(checkout.to_str().unwrap().into(), "vanishing-base".into())
+                .await
+                .expect_err("the base ref was renamed in the common repo");
+        assert_eq!(
+            missing.headers()[crate::daemon::ERROR_CODE_HEADER],
+            ApiErrorCode::BranchNotFound.as_str()
+        );
+        drop(guards);
+        assert_eq!(std::fs::read(storage.sessions_path())?, before);
+        drop(disappearing);
         let owner_edit = crate::session::acquire_session_identity_lock()?;
         std::fs::rename(&checkout, checkouts.path().join("moved"))?;
         drop(owner_edit);
