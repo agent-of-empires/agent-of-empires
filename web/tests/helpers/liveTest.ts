@@ -90,10 +90,13 @@ export async function bootDashboard(page: Page, handle: ServeHandle, path = "/")
   }
 }
 
-/** Attach the tail of the server's stdout and stderr; call before the server's HOME is deleted. */
-async function attachServeLog(testInfo: TestInfo, home: string): Promise<void> {
+/** The tail of the server's stdout and stderr; read before the server's HOME is deleted. */
+function readServeLog(home: string): string {
   const log = join(home, "serve.log");
-  const body = existsSync(log) ? readFileSync(log, "utf8").slice(-64_000) : `no serve.log under ${home}`;
+  return existsSync(log) ? readFileSync(log, "utf8").slice(-64_000) : `no serve.log under ${home}`;
+}
+
+async function attachServeLog(testInfo: TestInfo, body: string): Promise<void> {
   await testInfo.attach("serve.log", { body, contentType: "text/plain" });
 }
 
@@ -112,12 +115,19 @@ export const test = base.extend<LiveFixtures>({
     if (testInfo.status !== testInfo.expectedStatus) {
       for (const { handle, acp } of handles) {
         if (acp) await attachServeDiagnostics(testInfo, handle).catch(() => {});
-        await attachServeLog(testInfo, handle.home).catch(() => {});
+        await attachServeLog(testInfo, readServeLog(handle.home)).catch(() => {});
       }
     }
+    // Read before stop() deletes HOME, so a teardown failure on a passing test can still attach it.
+    const logs = handles.map(({ handle }) => readServeLog(handle.home));
     const results = await Promise.allSettled(handles.map(({ handle }) => handle.stop()));
     const errors = results.flatMap((r) => (r.status === "rejected" ? [r.reason] : []));
-    if (errors.length) throw new AggregateError(errors, "live server teardown failed");
+    if (errors.length) {
+      if (testInfo.status === testInfo.expectedStatus) {
+        for (const log of logs) await attachServeLog(testInfo, log).catch(() => {});
+      }
+      throw new AggregateError(errors, "live server teardown failed");
+    }
   },
   serve: async ({ spawnServe }, use) => use(await spawnServe()),
   servePassphrase: async ({ spawnServe }, use) => use(await spawnServe({ authMode: "passphrase" })),
