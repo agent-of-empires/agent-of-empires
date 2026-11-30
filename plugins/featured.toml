@@ -121,3 +121,25 @@ versions = {"0.5.0" = "sha256:a2d718a00808b815ae6f3dcd7b05f6a81fdb6fedf642cb8883
 [plugins."agent-of-empires.opencode"]
 source = "gh:agent-of-empires/plugin-opencode"
 versions = {"0.1.0" = "sha256:78526b6fae6810aaa8396b524af2209c23a5a390de6ac18412f045f24aaa274d", "0.1.1" = "sha256:1b3a12924f0835cc0f08d715206cabd51f726b90d1535f3047cddd59092821c2"}
+
+# Released and pinned at `v0.1.1`, so an install with no `@ref` resolves that
+# tag instead of a moving default branch.
+#
+# 0.1.1 declares `api_version = 23` with a `[suggestions]` block and an
+# `aoe_version` floor of `>=1.24.0`. A host older than that rejects the manifest
+# in `PluginManifest::from_toml_str` with `UnsupportedApiVersion` and records a
+# load error, so the plugin stays inactive there rather than failing startup.
+# The pin is what lets its reserved-namespace id install at all.
+#
+# `suggestions = true` is set because that manifest declares `[suggestions]`.
+# The worker reads Reminders through `remindctl`, which exists only on macOS, so
+# off macOS the plugin installs, starts, and reports a failing setup check rather
+# than publishing items. Its build step runs on macOS and Linux, which is what
+# makes that possible: a launcher built nowhere would leave no worker to explain
+# itself.
+#
+# plugin-reminders v0.1.1 @ https://github.com/agent-of-empires/plugin-reminders/tree/v0.1.1
+[plugins."agent-of-empires.reminders"]
+source = "gh:agent-of-empires/plugin-reminders"
+versions = {"0.1.1" = "sha256:ee58d2cd8b24b5fd3aa8ac7e3c385f3112ef7787f992e37050244ad53cf8b5c4"}
+suggestions = true
