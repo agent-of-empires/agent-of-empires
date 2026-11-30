@@ -103,8 +103,8 @@ affect ([change-gate.cjs](.github/scripts/change-gate.cjs)). Markdown, `docs/`
 and `website/` files are docs, except Markdown under `.github/`, `web/src/`
 and `web/tests/helpers/`, which counts as code, and under `acp-worker/`, which
 counts as a web change. Docs-only PRs skip
-every web job and Rust test leg. PRs with no non-docs change under `web/`,
-`acp-worker/` or `.github/` skip Vitest, Bundle Analysis and mocked Playwright.
+every web job and Rust test leg. PRs with no change to a non-Markdown file under `web/` and none under
+`acp-worker/` or `.github/` (Markdown included) skip Vitest, Bundle Analysis and mocked Playwright.
 PRs that change only `web/` files outside `web/src/` and `web/tests/helpers/`
 skip the core-rest and bare-core legs. The merge queue runs every job.
 

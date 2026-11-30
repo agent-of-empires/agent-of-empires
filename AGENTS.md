@@ -150,7 +150,8 @@ template, and [MAINTAINERS.md](MAINTAINERS.md) for review and merge rules.
 Codecov gates web changes at 75% patch coverage and prevents a project drop
 beyond its threshold. Do not add tautological tests merely to move coverage.
 Codecov reports only when the vitest and both Playwright uploads land, which
-the change gate allows when a PR changes `web/`, `acp-worker/` or `.github/`;
+the change gate allows when a PR changes a non-Markdown file under `web/`, or any file under
+`acp-worker/` or `.github/`;
 nothing is carried forward.
 
 Do not change git configuration without explicit approval. Adding a contributor
