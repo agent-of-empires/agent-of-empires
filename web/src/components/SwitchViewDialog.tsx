@@ -166,7 +166,10 @@ function ToTerminalDialog({
     if (result.code === "plan_changed") {
       const fresh = await acpTerminalCheck(sessionId);
       setSwitching(false);
-      if (fresh.ok) return setCheck({ status: "ready", data: fresh.data, plan: terminalSwitchPlan(fresh.data) });
+      if (fresh.ok) {
+        setError(result.message ?? "What this switch does changed since you checked; review it and confirm again");
+        return setCheck({ status: "ready", data: fresh.data, plan: terminalSwitchPlan(fresh.data) });
+      }
       return setCheck({
         status: "failed",
         message: fresh.message ?? "Couldn't check whether the conversation carries over.",

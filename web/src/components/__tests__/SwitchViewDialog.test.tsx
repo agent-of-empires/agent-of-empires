@@ -212,13 +212,14 @@ describe("SwitchViewDialog to terminal", () => {
       conversation: "fresh",
       expected: { context: "starts_fresh", reason: "no_conversation_yet" },
     });
-    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByRole("alert").textContent).toBe("What this switch does changed");
     expect(onSwitched).not.toHaveBeenCalled();
     expect(confirm.disabled).toBe(false);
 
     fetchSpy.mockResolvedValueOnce(json({ session_id: "s-1", view: "terminal" }));
     fireEvent.click(confirm);
     await waitFor(() => expect(onSwitched).toHaveBeenCalledTimes(1));
+    expect(screen.queryByRole("alert")).toBeNull();
     const disables = fetchSpy.mock.calls.filter(([url]) => String(url).endsWith("/acp/disable"));
     expect(JSON.parse(disables[1]![1].body)).toEqual({
       conversation: "continue",
@@ -241,7 +242,7 @@ describe("SwitchViewDialog to terminal", () => {
       expected: { context: "command_decides", reason: "command_selects_conversation" },
     });
     expect(fetchSpy.mock.calls.filter(([url]) => String(url).endsWith("/acp/disable"))).toHaveLength(1);
-    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByRole("alert").textContent).toBe("What this switch does changed");
     expect(onSwitched).not.toHaveBeenCalled();
   });
 
@@ -252,6 +253,7 @@ describe("SwitchViewDialog to terminal", () => {
     fetchSpy.mockResolvedValueOnce(new Response("Session is gone", { status: 409 }));
     fireEvent.click(confirm);
     expect((await screen.findByRole("alert")).textContent).toContain("Session is gone");
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
     expect(confirm.disabled).toBe(true);
     expect(onSwitched).not.toHaveBeenCalled();
   });
