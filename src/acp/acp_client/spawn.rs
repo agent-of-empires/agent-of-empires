@@ -32,9 +32,9 @@ pub struct ProxySpec {
     pub display_name: String,
     pub compat: ProxyCompat,
     /// Holds the adapter behind the proxy to its plugin's declared compat in place of the
-    /// `ExpectedAgent` policy.
+    /// `ExpectedAgent` policy; `None` keeps that policy.
     #[serde(default)]
-    pub adapter: DeclaredCompat,
+    pub adapter: Option<DeclaredCompat>,
 }
 
 #[derive(Debug, Clone)]

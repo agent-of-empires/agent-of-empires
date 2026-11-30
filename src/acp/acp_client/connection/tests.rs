@@ -438,7 +438,7 @@ async fn spawn_fake_connection_inner(
         ready_tx,
         profile: &crate::acp::agent_profiles::GEMINI,
         expected_agent: ExpectedAgent::Gemini,
-        adapter_compat: proxy.as_ref().map(|proxy| proxy.adapter.clone()),
+        adapter_compat: proxy.as_ref().and_then(|proxy| proxy.adapter.clone()),
         proxy,
         source_profile: None,
         default_effort: None,

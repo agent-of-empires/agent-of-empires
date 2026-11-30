@@ -907,10 +907,10 @@ mod tests {
             failure_policy: ProxyFailurePolicy::Refuse,
             display_name: "P".into(),
             compat: Default::default(),
-            adapter: crate::acp::agent_compat::DeclaredCompat {
+            adapter: Some(crate::acp::agent_compat::DeclaredCompat {
                 min_version: min.map(|v| v.parse().unwrap()),
                 ..Default::default()
-            },
+            }),
         };
         // The Claude command policy would refuse this name and version; the declaration rules.
         let vet = |min| {
@@ -918,7 +918,7 @@ mod tests {
             vet_initialize(
                 ExpectedAgent::ClaudeAgentAcp,
                 Some(&spec),
-                Some(&spec.adapter),
+                spec.adapter.as_ref(),
                 &init,
                 "s",
             )
@@ -926,6 +926,35 @@ mod tests {
         assert!(vet(None).is_ok());
         assert!(matches!(
             vet(Some("1.0.0")).unwrap_err().detail,
+            StartupErrorDetail::IncompatibleAgentVersion { .. }
+        ));
+    }
+
+    #[test]
+    fn a_proxied_adapter_without_declared_compat_keeps_the_command_policy() {
+        let init: InitializeResponse = serde_json::from_str(
+            r#"{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"@agentclientprotocol/claude-agent-acp","version":"0.1.0"},"_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":1,"primitive_schema_version":2}}}}"#,
+        )
+        .unwrap();
+        let spec = ProxySpec {
+            plugin_id: "p".into(),
+            command: "proxy".into(),
+            args: vec![],
+            failure_policy: ProxyFailurePolicy::Refuse,
+            display_name: "P".into(),
+            compat: Default::default(),
+            adapter: None,
+        };
+        let err = vet_initialize(
+            ExpectedAgent::ClaudeAgentAcp,
+            Some(&spec),
+            spec.adapter.as_ref(),
+            &init,
+            "s",
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err.detail,
             StartupErrorDetail::IncompatibleAgentVersion { .. }
         ));
     }
@@ -973,7 +1002,7 @@ mod tests {
         let both = vet_initialize(
             ExpectedAgent::Gemini,
             Some(&spec),
-            Some(&spec.adapter),
+            spec.adapter.as_ref(),
             &init(wrong_plugin, 0),
             "s",
         )

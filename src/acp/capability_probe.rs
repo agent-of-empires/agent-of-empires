@@ -69,7 +69,7 @@ pub async fn probe_agent(agent: &str) -> anyhow::Result<bool> {
         artifact_dir: None,
         proxy: None,
         degraded: None,
-        adapter_compat: row.proxy.as_ref().map(|proxy| proxy.adapter.clone()),
+        adapter_compat: row.proxy.as_ref().and_then(|proxy| proxy.adapter.clone()),
         claude_store_pin: None,
         provider_routing: Vec::new(),
         mcp_credentials: Default::default(),
