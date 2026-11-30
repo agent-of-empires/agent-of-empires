@@ -134,7 +134,8 @@ impl ExpectedAgent {
 pub struct ProxyCompat {
     /// Accepted `agent_info.name` values.
     pub agent_names: Vec<String>,
-    pub version_req: Option<semver::VersionReq>,
+    /// Lowest accepted version, compared by semver precedence.
+    pub min_version: Option<semver::Version>,
 }
 
 impl ProxyCompat {
@@ -143,18 +144,20 @@ impl ProxyCompat {
         &self,
         info: Option<&agent_client_protocol::v1::schema::Implementation>,
     ) -> Result<(), String> {
-        if self.agent_names.is_empty() && self.version_req.is_none() {
+        if self.agent_names.is_empty() && self.min_version.is_none() {
             return Ok(());
         }
         let info = info.ok_or("the adapter reported no agent_info")?;
         if !self.agent_names.is_empty() && !self.agent_names.contains(&info.name) {
             return Err(format!("adapter `{}` is not supported", info.name));
         }
-        if let Some(req) = &self.version_req {
+        if let Some(min) = &self.min_version {
             let version = parse_adapter_version(&info.version)
                 .map_err(|_| format!("adapter version `{}` is not valid semver", info.version))?;
-            if !req.matches(&version) {
-                return Err(format!("adapter version {version} does not satisfy {req}"));
+            if version < *min {
+                return Err(format!(
+                    "adapter version {version} does not satisfy >={min}"
+                ));
             }
         }
         Ok(())
@@ -204,10 +207,7 @@ impl DeclaredCompat {
     pub fn proxy_compat(&self) -> ProxyCompat {
         ProxyCompat {
             agent_names: self.expected_agent_name.iter().cloned().collect(),
-            version_req: self.min_version.as_ref().map(|min| {
-                semver::VersionReq::parse(&format!(">={min}"))
-                    .expect("a semver version renders as a valid requirement")
-            }),
+            min_version: self.min_version.clone(),
         }
     }
 }
@@ -679,10 +679,34 @@ mod tests {
     }
 
     #[test]
+    fn proxy_floor_compares_by_semver_precedence() {
+        use agent_client_protocol::v1::schema::Implementation;
+        let compat = |min: &str| ProxyCompat {
+            agent_names: Vec::new(),
+            min_version: Some(min.parse().unwrap()),
+        };
+        // (floor, adapter version, accepted)
+        for (floor, version, ok) in [
+            ("2.0.0", "2.1.0-rc.1", true),
+            ("2.0.0-alpha.1", "2.1.0-beta.1", true),
+            ("2.0.0", "2.0.0", true),
+            ("2.0.0", "1.9.9", false),
+            ("2.0.0", "2.0.0-rc.1", false),
+        ] {
+            let info = Implementation::new("a", version);
+            assert_eq!(
+                compat(floor).check(Some(&info)).is_ok(),
+                ok,
+                "{floor} {version}"
+            );
+        }
+    }
+
+    #[test]
     fn declared_compat_feeds_the_proxy_hello_check() {
         let compat = declared(Some("acme-adapter"), Some("2.0.0"), None).proxy_compat();
         assert_eq!(compat.agent_names, ["acme-adapter"]);
-        assert_eq!(compat.version_req.unwrap().to_string(), ">=2.0.0");
+        assert_eq!(compat.min_version.unwrap().to_string(), "2.0.0");
         assert_eq!(
             DeclaredCompat::default().proxy_compat(),
             ProxyCompat::default()

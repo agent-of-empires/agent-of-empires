@@ -1369,7 +1369,7 @@ async fn launched_proxy_hello_is_held_to_its_spec() {
     let other_plugin = r#","_meta":{"aoe":{"proxy":{"plugin_id":"q","protocol_version":1,"primitive_schema_version":2}}}"#;
     let compat = |names: &[&str], req: Option<&str>| ProxyCompat {
         agent_names: names.iter().map(|n| n.to_string()).collect(),
-        version_req: req.map(|r| r.parse().unwrap()),
+        min_version: req.map(|r| r.parse().unwrap()),
     };
     let cases: [(&str, &str, Option<ProxySpec>, Option<&str>); 8] = [
         (
@@ -1393,7 +1393,7 @@ async fn launched_proxy_hello_is_held_to_its_spec() {
         (
             "compat met",
             HELLO_WITH_INFO,
-            Some(proxy_spec(compat(&["claude-x"], Some(">=1.2")))),
+            Some(proxy_spec(compat(&["claude-x"], Some("1.2.0")))),
             None,
         ),
         (
@@ -1405,7 +1405,7 @@ async fn launched_proxy_hello_is_held_to_its_spec() {
         (
             "version too old",
             HELLO_WITH_INFO,
-            Some(proxy_spec(compat(&[], Some(">=2")))),
+            Some(proxy_spec(compat(&[], Some("2.0.0")))),
             Some("does not satisfy"),
         ),
         (
