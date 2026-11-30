@@ -1402,6 +1402,18 @@ fn url_picker(nonce: String, message: &str, url: &str) -> ChoicePicker {
     }
 }
 
+/// The URL picker's Open row is selected while its link is cut off on screen.
+fn open_withheld(state: &StructuredViewState) -> bool {
+    state.link_clipped.get()
+        && state.choice.as_ref().is_some_and(|picker| {
+            matches!(picker.purpose, ChoicePurpose::ElicitationUrl { .. })
+                && picker
+                    .options
+                    .get(picker.selected)
+                    .is_some_and(|(value, _)| value == URL_OPEN)
+        })
+}
+
 /// `url_resolution`, unless the elicitation was answered while the picker was open.
 fn pending_url_resolution(
     state: &mut StructuredViewState,
@@ -1570,6 +1582,15 @@ fn approval_option_picker(pending: &reducer::PendingApproval) -> ChoicePicker {
 async fn accept_choice(state: &mut StructuredViewState, toast_deadline: &mut Option<Instant>) {
     use crate::acp::elicitations::AnswerValue;
 
+    if open_withheld(state) {
+        set_toast(
+            state,
+            toast_deadline,
+            render::LINK_CLIPPED_HINT.into(),
+            ToastKind::Info,
+        );
+        return;
+    }
     let Some(picker) = state.choice.take() else {
         return;
     };
