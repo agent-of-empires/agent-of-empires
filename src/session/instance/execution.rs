@@ -4247,10 +4247,11 @@ mod tests {
     }
 
     /// An extension-sidecar declaration for `tool`, as `plugin-omp` will publish.
+    /// A bundled fallback is only replaced from the reserved namespace.
     fn declared_sidecar_fixture(tool: &str) -> crate::plugin::agent_integration::DeclaredAgent {
         let manifest: aoe_plugin_api::PluginManifest = toml::from_str(&format!(
             r#"
-id = "acme.sidecar"
+id = "aoe.sidecar"
 name = "Sidecar"
 version = "1.0.0"
 api_version = 34
@@ -4434,11 +4435,12 @@ sandbox = "unsupported"
             .unwrap();
     }
 
-    /// Installs a sidecar-backed declaration for `tool`.
-    fn install_declared_sidecar_plugin(tool: &str) {
-        let manifest = &format!(
+    /// Installs a sidecar-backed declaration for `tool`. A bundled fallback such
+    /// as `omp` is only replaced by a reserved-namespace id.
+    fn install_declared_sidecar_plugin(id: &str, tool: &str) {
+        let manifest = format!(
             r#"
-id = "acme.sidecar"
+id = "{id}"
 name = "Sidecar"
 version = "1.0.0"
 api_version = 34
@@ -4454,13 +4456,18 @@ host = "pane_scoped"
 sandbox = "pane_scoped"
 "#
         );
-        let dir = crate::plugin::plugins_dir().unwrap().join("acme.sidecar");
+        let dir = crate::plugin::plugins_dir().unwrap().join(id);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("aoe-plugin.toml"), manifest).unwrap();
+        std::fs::write(dir.join("aoe-plugin.toml"), &manifest).unwrap();
+        let reserved = aoe_plugin_api::PluginId::new(id.to_owned())
+            .unwrap()
+            .is_reserved_namespace();
         crate::session::update_config(|config| {
             config.plugins.insert(
-                "acme.sidecar".into(),
+                id.into(),
                 crate::session::PluginConfig {
+                    dev: reserved,
+                    source: reserved.then(|| "local".to_owned()),
                     grant: Some(crate::session::CapabilityGrant {
                         manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(
                             manifest.as_bytes(),
@@ -4494,7 +4501,7 @@ sandbox = "pane_scoped"
             "example-helper",
             "#!/bin/sh\nexit 0\n",
         );
-        install_declared_sidecar_plugin("example-helper");
+        install_declared_sidecar_plugin("acme.sidecar", "example-helper");
 
         let project = temp.path().join("project");
         std::fs::create_dir_all(&project).unwrap();
@@ -4543,7 +4550,7 @@ sandbox = "pane_scoped"
             "omp",
             "#!/bin/sh\nexit 0\n",
         );
-        install_declared_sidecar_plugin("omp");
+        install_declared_sidecar_plugin("aoe.sidecar", "omp");
 
         let project = temp.path().join("project");
         std::fs::create_dir_all(&project).unwrap();
@@ -4582,7 +4589,7 @@ sandbox = "pane_scoped"
             "omp",
             "#!/bin/sh\nexit 0\n",
         );
-        install_declared_sidecar_plugin("omp");
+        install_declared_sidecar_plugin("aoe.sidecar", "omp");
 
         let project = temp.path().join("project");
         std::fs::create_dir_all(&project).unwrap();
