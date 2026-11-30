@@ -547,7 +547,7 @@ pub struct Instance {
     /// as its own session name and clears this.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub first_launch_names_agent: bool,
-    /// The session's first eligible prompt has decided whether it gets
+    /// The session's first prompt of any kind has decided whether it gets
     /// `session.default_instructions`; never reset, so event retention cannot
     /// make a later prompt look first.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

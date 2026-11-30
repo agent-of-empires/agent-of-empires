@@ -1525,8 +1525,9 @@ impl SessionService {
     /// not, so a later setting, retention pruning or a failed journal append
     /// never reaches a running session, and only the claim's winner prepends. A
     /// failed claim write keeps the flag consumed in memory rather than undoing
-    /// it and retries the write on later prompts until it lands, so a restart
-    /// cannot see the session as fresh. Migration v071 sets the flag on
+    /// it and retries the write on later prompts until it lands. A daemon restart
+    /// after a failed write and before a retry lands loses the claim, so the
+    /// next prompt can take the instructions once. Migration v071 sets the flag on
     /// sessions that predate it.
     pub(crate) async fn with_default_instructions(
         self: &Arc<Self>,
@@ -4141,8 +4142,8 @@ mod tests {
         crate::process::worker_registry::delete(id).ok();
     }
 
-    /// A failed claim write is retried by a later prompt, so a restart after it
-    /// does not see the session as fresh.
+    /// A failed claim write is retried by a later prompt, so a restart after
+    /// the retry lands does not see the session as fresh.
     #[tokio::test]
     #[serial_test::serial]
     async fn default_instructions_claim_persists_after_a_failed_write() {
