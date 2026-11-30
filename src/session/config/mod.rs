@@ -5235,6 +5235,19 @@ mod tests {
         );
     }
 
+    #[test]
+    #[serial_test::serial]
+    fn update_config_leaves_a_wrong_typed_file_untouched() {
+        let _guard = crate::session::test_support::isolate_app_dir();
+        let path = config_path().unwrap();
+        let original = "# keep me\n\ndefault_profile   =   5\n[sound]\n  enabled=true # trailing\n";
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, original).unwrap();
+
+        assert!(update_config(|c| c.default_profile = "new".to_string()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original.as_bytes());
+    }
+
     /// Regression: earlier schemas had `check_enabled`, `auto_update`,
     /// `check_interval_hours`, `notify_in_cli`, and
     /// `web_poll_interval_minutes` on UpdatesConfig. All are gone now;
