@@ -2395,7 +2395,7 @@ fn account_swap_precondition<'a>(
 }
 
 /// Why a sandboxed or worktree-backed session cannot restart onto a host-only `body.tool`,
-/// decided on `row` alone so it runs before anything mutates, stops or discards.
+/// decided on `row` alone. Callers that run before any effect append "Nothing changed."
 pub(super) fn host_only_refusal(
     row: &Instance,
     body: &crate::daemon::RestartSessionBody,
@@ -2408,9 +2408,9 @@ pub(super) fn host_only_refusal(
         return None;
     }
     Some(if sandboxed {
-        format!("'{tool}' can only run on the host, not in a sandbox. Nothing changed.")
+        format!("'{tool}' can only run on the host, not in a sandbox.")
     } else {
-        format!("'{tool}' does not support worktree mode. Nothing changed.")
+        format!("'{tool}' does not support worktree mode.")
     })
 }
 
@@ -2716,7 +2716,9 @@ fn reserve_structured_restart(
         target_row.source_profile = target.into();
     }
     if let Some(message) = host_only_refusal(&target_row, body) {
-        return Err(LifecycleTargetError::HostOnlyRefused(message).into());
+        return Err(
+            LifecycleTargetError::HostOnlyRefused(format!("{message} Nothing changed.")).into(),
+        );
     }
     let account_swap = keeps_account(
         &probe,
@@ -3368,7 +3370,7 @@ async fn prepare_agent_session_inner(
         if let Some(message) = row.as_ref().and_then(|row| host_only_refusal(row, body)) {
             return crate::server::api::api_error_with_code_header(
                 crate::daemon::ApiErrorCode::HostOnlyAgentInSandbox,
-                message,
+                format!("{message} Nothing changed."),
             );
         }
         if let Some(response) = admit_restart_sandbox_login(&state, &id, body).await {
@@ -3565,6 +3567,8 @@ async fn prepare_agent_session_inner(
             return StatusCode::CONFLICT.into_response();
         }
     }
+    #[cfg(test)]
+    launch_hook_gate::pause(&id, launch_hook_gate::Stage::AfterTeardown).await;
     let size = restart
         .as_ref()
         .and_then(|body| body.size.as_ref())
@@ -3685,7 +3689,16 @@ async fn prepare_agent_session_inner(
             // The early check ran on an unlocked row and a profile that may have changed since.
             if explicit_restart {
                 if let Some(message) = host_only_refusal(&probe, body) {
-                    return Err(LifecycleTargetError::HostOnlyRefused(message).into());
+                    // A structured worker was stopped before this check.
+                    let effect = if instance.is_structured() {
+                        "The session's agent worker was stopped; restart the session to resume it."
+                    } else {
+                        "Nothing changed."
+                    };
+                    return Err(LifecycleTargetError::HostOnlyRefused(format!(
+                        "{message} {effect}"
+                    ))
+                    .into());
                 }
             }
             admit_restart(&mut probe, body, account_swap)?;
@@ -4176,6 +4189,8 @@ pub(super) mod launch_hook_gate {
         BeforeLocks,
         /// After the locks are released, before the pre-launch hooks run.
         BeforeHooks,
+        /// After a structured restart stopped its worker, before the worker thread rechecks.
+        AfterTeardown,
     }
 
     type Gate = (
