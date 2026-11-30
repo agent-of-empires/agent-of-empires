@@ -1023,7 +1023,12 @@ export interface PluginAcpDeclaration {
   aliases?: string[];
   display_name: string;
   proxy: { command: string };
-  adapter?: { upstream_package: string; upstream_pin: string };
+  adapter?: {
+    upstream_package: string;
+    upstream_pin: string;
+    package_dir: string;
+    binary?: { assets: Record<string, string>; digests: "sha256_asset" | "release_api" };
+  };
   env?: { allowlist?: string[]; host_only?: string[]; defaults?: Record<string, string> };
   compat?: { expected_agent_name?: string; min_version?: string; capability_min_versions?: Record<string, string> };
   profile?: { modes?: { id: string; approval_class: string }[] };

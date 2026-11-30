@@ -9,9 +9,9 @@ use std::{
 
 use anyhow::{bail, ensure, Context, Result};
 use aoe_plugin_api::agent_integration::{
-    AcpDeclaration, AcpFailurePolicy, AgentIntegrationContribution, AgentKeyDeclaration,
-    AgentProfileDeclaration,
-    AgentResumeDeclaration, AgentTrustValue, AgentYoloDeclaration,
+    AcpDeclaration, AcpDigestSource, AcpFailurePolicy, AgentIntegrationContribution,
+    AgentKeyDeclaration, AgentProfileDeclaration, AgentResumeDeclaration, AgentTrustValue,
+    AgentYoloDeclaration,
 };
 use aoe_plugin_api::agent_integration::{
     AgentIntegrationPrompt, AgentIntegrationReply, AgentIntegrationResponse,
@@ -845,6 +845,29 @@ fn acp_consent_lines(acp: &AcpDeclaration) -> Vec<String> {
             display_command(&adapter.upstream_package),
             display_command(&adapter.upstream_pin)
         ));
+        lines.push(format!(
+            "    ACP adapter directory: {}",
+            display_command(&adapter.package_dir)
+        ));
+        if let Some(binary) = &adapter.binary {
+            lines.push(format!(
+                "    ACP adapter binaries: {}; digests from {}",
+                binary
+                    .assets
+                    .iter()
+                    .map(|(target, asset)| format!(
+                        "{} = {}",
+                        display_command(target),
+                        display_command(asset)
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                match binary.digests {
+                    AcpDigestSource::Sha256Asset => "sha256 asset",
+                    AcpDigestSource::ReleaseApi => "release API",
+                }
+            ));
+        }
     }
     if !acp.env.allowlist.is_empty() {
         let keys = acp.env.allowlist.iter().map(|key| {
@@ -3994,6 +4017,55 @@ command = "acme-omp-shim"
         assert!(consent_lines("acme.x", &named)
             .iter()
             .any(|line| line == "  display name: Z\\u{1b}eta"));
+    }
+
+    #[test]
+    fn consent_text_changes_with_adapter_directory_and_binary_metadata() {
+        use aoe_plugin_api::agent_integration::{AcpAdapter, AcpAdapterBinary, AcpProxy};
+        let build = |dir: &str, asset: &str, digests: AcpDigestSource| {
+            let integration = AgentIntegrationContribution {
+                tool: "helper".into(),
+                acp: Some(AcpDeclaration {
+                    id: "helper-acp".into(),
+                    aliases: Vec::new(),
+                    display_name: "Helper".into(),
+                    proxy: AcpProxy {
+                        command: "bin/proxy".into(),
+                        protocol_version: 1,
+                        primitive_schema_version: 2,
+                    },
+                    adapter: Some(AcpAdapter {
+                        upstream_package: "@acme/helper-acp".into(),
+                        upstream_pin: "2.1.0".into(),
+                        package_dir: dir.into(),
+                        binary: Some(AcpAdapterBinary {
+                            assets: [("aarch64-apple-darwin".to_string(), asset.to_string())]
+                                .into(),
+                            digests,
+                        }),
+                    }),
+                    env: Default::default(),
+                    compat: None,
+                    profile: Default::default(),
+                    failure_policy: AcpFailurePolicy::Refuse,
+                }),
+                ..Default::default()
+            };
+            consent_lines("acme.helper", &integration)
+        };
+        let base = build("adapter", "helper-darwin", AcpDigestSource::Sha256Asset);
+        assert!(base.contains(&"    ACP adapter directory: adapter".to_string()));
+        assert!(base.contains(
+            &"    ACP adapter binaries: aarch64-apple-darwin = helper-darwin; digests from sha256 asset"
+                .to_string()
+        ));
+        for changed in [
+            build("other", "helper-darwin", AcpDigestSource::Sha256Asset),
+            build("adapter", "helper-mac", AcpDigestSource::Sha256Asset),
+            build("adapter", "helper-darwin", AcpDigestSource::ReleaseApi),
+        ] {
+            assert_ne!(base, changed);
+        }
     }
 
     #[test]

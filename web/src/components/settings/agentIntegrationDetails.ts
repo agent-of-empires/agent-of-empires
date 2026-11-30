@@ -110,7 +110,16 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
   if (acp) {
     details.push(`Provides ACP agent ${acp.id} (${acp.display_name}) through proxy ${acp.proxy.command}`);
     if (acp.aliases?.length) details.push(`ACP aliases: ${acp.aliases.join(", ")}`);
-    if (acp.adapter) details.push(`ACP adapter: ${acp.adapter.upstream_package}@${acp.adapter.upstream_pin}`);
+    if (acp.adapter) {
+      details.push(`ACP adapter: ${acp.adapter.upstream_package}@${acp.adapter.upstream_pin}`);
+      details.push(`ACP adapter directory: ${acp.adapter.package_dir}`);
+      const binary = acp.adapter.binary;
+      if (binary) {
+        const assets = Object.entries(binary.assets).map(([target, asset]) => `${target} = ${asset}`);
+        const digests = binary.digests === "sha256_asset" ? "sha256 asset" : "release API";
+        details.push(`ACP adapter binaries: ${assets.join(", ")}; digests from ${digests}`);
+      }
+    }
     const hostOnly = acp.env?.host_only ?? [];
     if (acp.env?.allowlist?.length) {
       const keys = acp.env.allowlist.map((key) => (hostOnly.includes(key) ? `${key} (host only)` : key));
