@@ -877,16 +877,29 @@ impl<S: BroadcastSink> Supervisor<S> {
             if persisted {
                 StopTerminal::Published
             } else {
-                // A retired lease has nothing left to retry its debt.
-                let retired =
-                    lock_recover(&self.lifecycle).phase(session_id) == WorkerPhase::Absent;
-                match &lease {
-                    Some(lease) if !retired => lease.reopen_published_claim(),
-                    _ => {
-                        lock_recover(&self.orphan_stops)
-                            .entry(session_id.to_string())
-                            .or_insert(false);
-                    }
+                #[cfg(test)]
+                if let Some(hook) = self.claim_reopen_hook.lock().unwrap().take() {
+                    hook();
+                }
+                // Reopen first, then see whether the lease retired: a retired
+                // lease has no retry, so whoever wins its debt owns the Stopped.
+                if let Some(lease) = &lease {
+                    lease.reopen_published_claim();
+                }
+                let live = lease
+                    .as_ref()
+                    .is_some_and(|lease| lock_recover(&self.lifecycle).is_live(lease));
+                let owned = match &lease {
+                    _ if live => false,
+                    Some(lease) => lease
+                        .pending_stop_completion()
+                        .is_some_and(|debt| lease.stop_completion_done_if(&debt)),
+                    None => true,
+                };
+                if owned {
+                    lock_recover(&self.orphan_stops)
+                        .entry(session_id.to_string())
+                        .or_insert(false);
                 }
                 terminal
             }
@@ -1931,6 +1944,52 @@ mod tests {
         sup.shutdown(id).await.unwrap();
         release_tx.send(()).unwrap();
         let _ = first.await.unwrap();
+        sup.retry_pending_teardowns().await;
+        let stopped = store
+            .replay_from(id, 0)
+            .into_iter()
+            .filter(|(_, event)| matches!(event, Event::Stopped { .. }))
+            .count();
+        assert_eq!(stopped, 1);
+    }
+
+    /// A lease retiring between a failed inline write and the claim reopen
+    /// leaves the Stopped to the orphan retry, once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn a_lease_retiring_before_the_claim_reopens_still_publishes_one_stopped() {
+        let _home = isolate_home();
+        let (inner, store, _rx, _store_tmp) = channel_sink();
+        let sink = Arc::new(StoppedHook {
+            inner,
+            hook: std::sync::Mutex::new(Some(Box::new(|| {}))),
+            fail_hooked_write: true,
+        });
+        let sup = Arc::new(Supervisor::new(sink));
+        let id = "retired-before-reopen";
+        let (client, _client_tx) =
+            crate::acp::acp_client::AcpClient::fake_for_test(AcpSessionId(id.into()));
+        let lease = sup
+            .test_install_handle(id, client, WorkerKind::Attached, None)
+            .await;
+        lease.set_carried_prompts(crate::acp::acp_client::CarriedPrompts::for_test(&["a"]));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        *sup.claim_reopen_hook.lock().unwrap() = Some(Box::new(move || {
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        }));
+        let first = {
+            let sup = Arc::clone(&sup);
+            tokio::spawn(async move { sup.shutdown(id).await })
+        };
+        tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+            .await
+            .unwrap();
+        sup.shutdown(id).await.unwrap();
+        release_tx.send(()).unwrap();
+        let _ = first.await.unwrap();
+        sup.retry_pending_teardowns().await;
         sup.retry_pending_teardowns().await;
         let stopped = store
             .replay_from(id, 0)
