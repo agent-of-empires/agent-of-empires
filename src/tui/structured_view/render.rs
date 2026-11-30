@@ -135,6 +135,11 @@ fn render_choice_picker(
     } else {
         CHOICE_CONTEXT_MAX_ROWS.min(free_rows)
     };
+    let is_url = matches!(
+        picker.purpose,
+        super::state::ChoicePurpose::ElicitationUrl { .. }
+    );
+    let mut link_clipped = false;
     let context_rows = picker.context.as_deref().map_or(0, |context| {
         let style = Style::default().fg(theme.hint);
         let mut wrapped = Vec::new();
@@ -145,11 +150,35 @@ fn render_choice_picker(
                 &mut wrapped,
             );
         }
+        link_clipped = is_url && wrapped.len() > context_cap;
         cap_rows(&mut wrapped, context_cap, style);
+        if link_clipped && context_cap > 0 {
+            wrapped.pop();
+            wrapped.push(Line::styled(
+                LINK_CLIPPED_HINT,
+                Style::default().fg(theme.error),
+            ));
+        }
         let count = wrapped.len() as u16;
         lines.splice(0..0, wrapped);
         count
     });
+    state.link_clipped.set(link_clipped);
+    if link_clipped {
+        // Open stays visible but cannot be accepted until the link fits.
+        for (offset, line) in lines.iter_mut().skip(context_rows as usize).enumerate() {
+            if picker
+                .options
+                .get(first + offset)
+                .is_some_and(|(v, _)| v == super::URL_OPEN)
+            {
+                line.style = Style::default().fg(theme.dimmed);
+                line.spans
+                    .iter_mut()
+                    .for_each(|span| span.style = span.style.fg(theme.dimmed));
+            }
+        }
+    }
     // The highlighted option carries its own detail, so the answer being
     // considered reads in full without opening the web form.
     let detail_style = Style::default()
@@ -168,6 +197,9 @@ fn render_choice_picker(
     let drawn = render_popup_above(frame, composer_area, theme, picker.title.clone(), lines);
     record_picker(state, PickerKind::Choice, drawn, first, rows, context_rows);
 }
+
+pub(super) const LINK_CLIPPED_HINT: &str =
+    "Terminal too small to show the full link. Enlarge it to open.";
 
 /// Rows `detail` takes at `width`, counted the way it is painted.
 fn detail_row_count(detail: &str, width: u16) -> usize {
@@ -3955,6 +3987,37 @@ mod tests {
             .filter(|c| *c == 'a')
             .collect();
         assert!(shown.len() >= 281, "link was cut:\n{dump}");
+    }
+
+    #[test]
+    fn open_link_is_withheld_until_the_whole_link_fits() {
+        use super::super::state::{ChoicePicker, ChoicePurpose};
+        let url = format!("https://example.com/{}", "a".repeat(280));
+        let mut state = test_state();
+        state.choice = Some(ChoicePicker {
+            title: " Open this link? ".into(),
+            context: Some(format!("{url}\nSign in")),
+            options: vec![
+                ("open".into(), "Open link".into()),
+                ("decline".into(), "Decline".into()),
+            ],
+            details: Vec::new(),
+            selected: 0,
+            purpose: ChoicePurpose::ElicitationUrl {
+                nonce: "n-1".into(),
+                url,
+            },
+        });
+        let dump = render_dump(&state, 80, 10);
+        assert!(dump.contains("Terminal too small"), "{dump}");
+        assert!(dump.contains("Decline"), "{dump}");
+        assert!(super::super::open_withheld(&state));
+        state.choice.as_mut().unwrap().selected = 1;
+        assert!(!super::super::open_withheld(&state));
+        state.choice.as_mut().unwrap().selected = 0;
+
+        render_dump(&state, 80, 40);
+        assert!(!super::super::open_withheld(&state));
     }
 
     /// The approval shelf has to show the request itself: the tool name and an

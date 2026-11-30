@@ -118,6 +118,8 @@ pub struct StructuredViewState {
     /// Clickable popup rows and buttons painted by the most recent draw.
     /// Interior-mutable because the render borrows the state immutably.
     pub mouse_targets: std::cell::RefCell<MouseTargets>,
+    /// Set by render: the open URL picker could not show its whole link.
+    pub link_clipped: std::cell::Cell<bool>,
     /// The button under the pointer. Visual only; never moves keyboard focus.
     pub hover: HoverState,
     /// Floating single-choice picker: the permission-mode picker (Shift+Tab), or
@@ -482,6 +484,7 @@ impl StructuredViewState {
             last_pane_scroll_max: std::cell::Cell::new(0),
             layout: None,
             mouse_targets: Default::default(),
+            link_clipped: Default::default(),
             hover: HoverState::default(),
             choice: None,
             auto_presented_elicitation: None,
