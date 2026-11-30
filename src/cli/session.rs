@@ -2909,7 +2909,7 @@ async fn set_base(profile: &str, args: SetBaseArgs) -> Result<()> {
     };
     let (daemon, info, _) = HttpClient::new(endpoint)?.runtime_mutation_client().await?;
     anyhow::ensure!(
-        info.cli_set_base,
+        info.cli_set_base_selection,
         "Daemon does not support strict set-base; upgrade the Daemon"
     );
     anyhow::ensure!(
@@ -2923,15 +2923,13 @@ async fn set_base(profile: &str, args: SetBaseArgs) -> Result<()> {
         pick_by_identifier(&args.identifier),
     )
     .await?;
+    let selected_repo = select_set_base_repo(&row, args.repo.as_deref())
+        .map_err(|refusal| set_base_refusal_error(refusal, args.repo.as_deref()))?
+        .map(str::to_owned);
     let body = crate::daemon::SetBaseBody {
         profile: row.profile,
-        selected_repo: args
-            .repo
-            .clone()
-            .or_else(|| match row.workspace_repos.as_slice() {
-                [only] => Some(only.name.clone()),
-                _ => None,
-            }),
+        identifier: args.identifier,
+        selected_repo,
         base_branch: new_value,
         repo: args.repo,
         expected_generation: args.expected_generation,
@@ -2952,7 +2950,49 @@ async fn set_base(profile: &str, args: SetBaseArgs) -> Result<()> {
     Ok(())
 }
 
-fn set_base_error(error: DaemonClientError, body: &crate::daemon::SetBaseBody) -> anyhow::Error {
+fn select_set_base_repo<'a>(
+    row: &'a SessionResponse,
+    requested: Option<&str>,
+) -> std::result::Result<Option<&'a str>, crate::daemon::SetBaseRefusal> {
+    use crate::daemon::SetBaseRefusal;
+    let repos = row.workspace_repos.as_slice();
+    let names = || repos.iter().map(|repo| repo.name.clone()).collect();
+    match (requested, repos) {
+        (Some(_), []) => Err(SetBaseRefusal::RepoNotApplicable),
+        (Some(name), repos) => repos
+            .iter()
+            .find(|repo| repo.name == name)
+            .map(|repo| Some(repo.name.as_str()))
+            .ok_or_else(|| SetBaseRefusal::UnknownRepo { available: names() }),
+        (None, [only]) => Ok(Some(&only.name)),
+        (None, []) if row.workspace_dir.is_none() => Ok(None),
+        (None, _) => Err(SetBaseRefusal::RepoRequired { available: names() }),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn set_base_requires_repo_membership_in_snapshot() {
+    use crate::daemon::SetBaseRefusal;
+    let row: SessionResponse = serde_json::from_value(serde_json::json!({
+        "id": "session",
+        "workspace_dir": "/checkout",
+        "workspace_repos": [{"name": "api", "source_path": "/src/api", "branch": "main"}],
+    }))
+    .unwrap();
+    assert_eq!(
+        select_set_base_repo(&row, Some("web")),
+        Err(SetBaseRefusal::UnknownRepo {
+            available: vec!["api".into()]
+        })
+    );
+    assert_eq!(select_set_base_repo(&row, None), Ok(Some("api")));
+}
+
+fn set_base_refusal_error(
+    refusal: crate::daemon::SetBaseRefusal,
+    repo: Option<&str>,
+) -> anyhow::Error {
     use crate::daemon::SetBaseRefusal;
     let choices = |available: &[String]| {
         available
@@ -2961,27 +3001,33 @@ fn set_base_error(error: DaemonClientError, body: &crate::daemon::SetBaseBody) -
             .collect::<Vec<_>>()
             .join(", ")
     };
+    match refusal {
+        SetBaseRefusal::RepoNotApplicable => anyhow::anyhow!(
+            "This session has no workspace repos. Drop --repo to set its own diff base."
+        ),
+        SetBaseRefusal::UnknownRepo { available } => anyhow::anyhow!(
+            "Unknown repo '{}'. This session has: {}",
+            super::terminal_text(repo.unwrap_or_default()),
+            choices(&available),
+        ),
+        SetBaseRefusal::RepoRequired { available } => anyhow::anyhow!(
+            "Pass --repo <name> to pick a workspace repo. Available: {}",
+            choices(&available),
+        ),
+        SetBaseRefusal::TargetChanged => anyhow::anyhow!(
+            "Diff base target changed; check the session before running the command again"
+        ),
+        SetBaseRefusal::GenerationMismatch { expected, actual } => {
+            anyhow::anyhow!("Diff base changed since generation {expected}, current is {actual}")
+        }
+    }
+}
+
+fn set_base_error(error: DaemonClientError, body: &crate::daemon::SetBaseBody) -> anyhow::Error {
     match error {
-        DaemonClientError::SetBaseRefused(refusal) => match refusal {
-            SetBaseRefusal::RepoNotApplicable => anyhow::anyhow!(
-                "This session has no workspace repos. Drop --repo to set its own diff base."
-            ),
-            SetBaseRefusal::UnknownRepo { available } => anyhow::anyhow!(
-                "Unknown repo '{}'. This session has: {}",
-                super::terminal_text(body.repo.as_deref().unwrap_or_default()),
-                choices(&available),
-            ),
-            SetBaseRefusal::RepoRequired { available } => anyhow::anyhow!(
-                "Pass --repo <name> to pick a workspace repo. Available: {}",
-                choices(&available),
-            ),
-            SetBaseRefusal::TargetChanged => anyhow::anyhow!(
-                "Diff base target changed; check the session before running the command again"
-            ),
-            SetBaseRefusal::GenerationMismatch { expected, actual } => anyhow::anyhow!(
-                "Diff base changed since generation {expected}, current is {actual}"
-            ),
-        },
+        DaemonClientError::SetBaseRefused(refusal) => {
+            set_base_refusal_error(refusal, body.repo.as_deref())
+        }
         DaemonClientError::Status { status, code, .. }
             if (status.is_server_error() || status == reqwest::StatusCode::REQUEST_TIMEOUT)
                 && code != Some(ApiErrorCode::OutcomeUnconfirmed) =>
@@ -3759,6 +3805,7 @@ mod daemon_route_tests {
         let client = crate::daemon::DaemonClient::new(&format!("http://{address}"), None).unwrap();
         let body = SetBaseBody {
             profile: "main".into(),
+            identifier: "id".into(),
             selected_repo: None,
             base_branch: None,
             repo: None,

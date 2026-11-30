@@ -356,6 +356,40 @@ async fn set_base_remote_neither_depends_on_local_schema_nor_login_cache() -> an
     assert!(invalid.stdout.is_empty());
     assert!(String::from_utf8_lossy(&invalid.stderr).contains("AOE_DAEMON_URL must be valid UTF-8"));
 
+    let old = axum::Router::new().route(
+        "/api/runtime",
+        axum::routing::get(|| async {
+            (
+                [
+                    (agent_of_empires::daemon::RUNTIME_EPOCH_HEADER, "old"),
+                    (agent_of_empires::daemon::RUNTIME_REVISION_HEADER, "1"),
+                ],
+                axum::Json(serde_json::json!({
+                    "protocol_version": agent_of_empires::daemon::RUNTIME_PROTOCOL_VERSION,
+                    "cli_set_base": true,
+                    "epoch": "old",
+                    "namespace": "test",
+                    "local_owner": false,
+                    "profiles": ["main"],
+                    "read_only": false,
+                    "cityhall_mode": false,
+                    "health": {"state": "healthy"},
+                    "interaction_capabilities": {"mutations": true, "native_interaction": false},
+                })),
+            )
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let old_address = listener.local_addr()?;
+    let old_server = tokio::spawn(async move { axum::serve(listener, old).await });
+    let incompatible = run(format!("http://{old_address}").into()).await;
+    old_server.abort();
+    let incompatible = incompatible??;
+    assert!(!incompatible.status.success());
+    assert!(incompatible.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&incompatible.stderr)
+        .contains("Daemon does not support strict set-base; upgrade the Daemon"));
+
     let output = run(format!("http://{address}").into()).await??;
     assert!(
         output.status.success(),

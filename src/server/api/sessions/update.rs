@@ -451,21 +451,34 @@ pub async fn set_session_diff_base(
             "Provide a trimmed ref or null to clear",
         );
     }
+    let identifier = body.identifier;
     let repo = body.repo;
     let expected = body.expected_generation;
     let cityhall = state.cityhall_mode;
     let select = move |rows: &[Instance], id: &str, repo: Option<&str>, selected: Option<&str>| {
-        let row = rows
-            .iter()
-            .find(|row| row.id == id)
-            .ok_or_else(crate::server::api::session_not_found)?;
-        if cityhall && !row.is_structured() {
+        let changed = || strict_diff_base_refusal(SetBaseRefusal::TargetChanged);
+        if cityhall && rows.iter().any(|row| row.id == id && !row.is_structured()) {
             return Err(crate::server::api::cityhall_response());
         }
+        let visible = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| !cityhall || row.is_structured());
+        let row = aoe_daemon_client::lookup_session(&identifier, visible)
+            .ok()
+            .map(|(_, row)| row)
+            .filter(|row| row.id == id)
+            .ok_or_else(changed)?;
         if row.is_trashed() {
             return Err(diff_base_refusal(DiffBaseUpdateError::Trashed));
         }
-        let target = resolve_base_target(row, repo).map_err(strict_diff_base_refusal)?;
+        let target = resolve_base_target(row, repo).map_err(|refusal| {
+            if repo.is_none() || (repo == selected && selected.is_some()) {
+                changed()
+            } else {
+                strict_diff_base_refusal(refusal)
+            }
+        })?;
         if target.repo_name.as_deref() != selected {
             return Err(strict_diff_base_refusal(SetBaseRefusal::TargetChanged));
         }
@@ -473,7 +486,8 @@ pub async fn set_session_diff_base(
     };
 
     let selected_repo = body.selected_repo;
-    let validated = if let Some(reference) = value.clone() {
+    let lock = state.instance_lock(&id).await;
+    let (validated, lifecycle) = if let Some(reference) = value.clone() {
         let namespace = state.profile_namespace.clone().read_owned().await;
         if !state
             .instances
@@ -487,11 +501,12 @@ pub async fn set_session_diff_base(
         let read_state = state.clone();
         let (profile, id, repo) = (profile.clone(), id.clone(), repo.clone());
         let selected = selected_repo.clone();
+        let select = select.clone();
         let checked = tokio::task::spawn_blocking(move || {
             let store =
                 crate::server::session_store::NativeSessionStore::open(read_state, &profile, None)
                     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE.into_response())?;
-            let _lifecycle = try_set_base_lifecycle_lock(store.storage(), &id)?;
+            let lifecycle = try_set_base_lifecycle_lock(store.storage(), &id)?;
             let target = select(
                 &store
                     .load()
@@ -516,21 +531,30 @@ pub async fn set_session_diff_base(
                     "Branch does not resolve in the selected checkout",
                 )
             })?;
-            Ok(target)
+            Ok((target, lifecycle))
         })
         .await;
         match checked {
-            Ok(Ok(target)) => Some(target),
+            Ok(Ok((target, lifecycle))) => (Some(target), Some(lifecycle)),
             Ok(Err(response)) => return response,
             Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         }
     } else {
-        None
+        (None, None)
     };
 
-    let namespace = state.profile_namespace.read().await;
-    let lock = state.instance_lock(&id).await;
-    let guard = lock.lock().await;
+    let (namespace, guard) = if lifecycle.is_some() {
+        // Never wait for the outer locks while holding the session flock.
+        let Ok(namespace) = state.profile_namespace.try_read() else {
+            return set_base_lifecycle_busy();
+        };
+        let Ok(guard) = lock.try_lock() else {
+            return set_base_lifecycle_busy();
+        };
+        (namespace, guard)
+    } else {
+        (state.profile_namespace.read().await, lock.lock().await)
+    };
     if !state
         .instances
         .read()
@@ -540,24 +564,6 @@ pub async fn set_session_diff_base(
     {
         return crate::server::api::session_not_found();
     }
-    let lifecycle = if validated.is_some() {
-        let (profile, id, watch) = (profile.clone(), id.clone(), state.file_watch.clone());
-        // Legacy CLI worktree edits change Git before committing the row.
-        // Reacquire after validation in namespace → instance → lifecycle order.
-        match tokio::task::spawn_blocking(move || {
-            let storage = Storage::open(&profile, watch)
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE.into_response())?;
-            try_set_base_lifecycle_lock(&storage, &id)
-        })
-        .await
-        {
-            Ok(Ok(lock)) => Some(lock),
-            Ok(Err(response)) => return response,
-            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        }
-    } else {
-        None
-    };
     let committed = commit_profile_update_with_refusal(
         &state,
         profile,
@@ -620,12 +626,14 @@ fn try_set_base_lifecycle_lock(
     storage
         .try_acquire_instance_lifecycle_lock(id)
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE.into_response())?
-        .ok_or_else(|| {
-            api_error_with_code_header(
-                crate::daemon::ApiErrorCode::LifecycleLocked,
-                "Session is busy with another operation",
-            )
-        })
+        .ok_or_else(set_base_lifecycle_busy)
+}
+
+fn set_base_lifecycle_busy() -> axum::response::Response {
+    api_error_with_code_header(
+        crate::daemon::ApiErrorCode::LifecycleLocked,
+        "Session is busy with another operation",
+    )
 }
 
 fn strict_diff_base_refusal(refusal: SetBaseRefusal) -> axum::response::Response {
@@ -823,6 +831,7 @@ mod set_base_target_tests {
             .cursor
             .epoch
             .clone();
+        let instance_lock = state.instance_lock(&id).await;
         let app = crate::server::test_support::build_router_for_test(state);
         let request = |epoch: Option<&str>, body: serde_json::Value| {
             let mut builder = axum::http::Request::builder()
@@ -846,12 +855,12 @@ mod set_base_target_tests {
         };
         let body = |repo: &str, reference: Option<&str>, generation| {
             serde_json::json!({
-                "profile": "default", "selected_repo": repo, "repo": repo,
+                "profile": "default", "identifier": id, "selected_repo": repo, "repo": repo,
                 "base_branch": reference, "expected_generation": generation,
             })
         };
         let saved = std::fs::read(storage.sessions_path())?;
-        for field in ["base_branch", "selected_repo"] {
+        for field in ["base_branch", "selected_repo", "identifier"] {
             let mut malformed = body("api", None, 0);
             malformed.as_object_mut().unwrap().remove(field);
             assert_eq!(request(Some(&epoch), malformed).await?.status(), 422);
@@ -863,24 +872,34 @@ mod set_base_target_tests {
                 ApiErrorCode::RuntimeEpochMismatch.as_str()
             );
         }
-        let ambiguous = request(
-            Some(&epoch),
-            serde_json::json!({
-                "profile": "default", "selected_repo": null, "base_branch": null,
-            }),
-        )
-        .await?;
-        assert_eq!(ambiguous.status(), 400);
+        let mut ambiguous = body("api", None, 0);
+        ambiguous.as_object_mut().unwrap().remove("repo");
+        let mut renamed = body("api", None, 0);
+        renamed["identifier"] = "previous title".into();
+        for changed in [ambiguous, renamed] {
+            let response = request(Some(&epoch), changed).await?;
+            assert_eq!(response.status(), 409);
+            assert_eq!(
+                response.headers()[crate::daemon::ERROR_CODE_HEADER],
+                ApiErrorCode::DiffBaseSuperseded.as_str()
+            );
+            assert_eq!(
+                route_refusal(response).await?,
+                SetBaseRefusal::TargetChanged
+            );
+        }
+        let wrong = request(Some(&epoch), body("web", Some("HEAD"), 0)).await?;
         assert_eq!(
-            ambiguous.headers()[crate::daemon::ERROR_CODE_HEADER],
-            ApiErrorCode::SetBaseRepoRefused.as_str()
+            wrong.headers()[crate::daemon::ERROR_CODE_HEADER],
+            ApiErrorCode::BranchNotFound.as_str()
         );
-        assert_eq!(
-            route_refusal(ambiguous).await?,
-            SetBaseRefusal::RepoRequired {
-                available: vec!["api".into(), "web".into()]
-            }
-        );
+        let misplaced = checkouts.path().join("misplaced");
+        std::fs::rename(
+            unrelated.join(".git"),
+            checkouts.path().join("unrelated.git"),
+        )?;
+        git.worktree("sibling", &misplaced, None)?;
+        std::fs::copy(misplaced.join(".git"), unrelated.join(".git"))?;
         let wrong = request(Some(&epoch), body("web", Some("HEAD"), 0)).await?;
         assert_eq!(
             wrong.headers()[crate::daemon::ERROR_CODE_HEADER],
@@ -895,6 +914,18 @@ mod set_base_target_tests {
         );
         assert_eq!(std::fs::read(storage.sessions_path())?, saved);
         drop(lifecycle);
+        let outer = instance_lock.lock().await;
+        let busy = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            request(Some(&epoch), body("api", Some("HEAD"), 0)),
+        )
+        .await??;
+        assert_eq!(
+            busy.headers()[crate::daemon::ERROR_CODE_HEADER],
+            ApiErrorCode::LifecycleLocked.as_str()
+        );
+        assert_eq!(std::fs::read(storage.sessions_path())?, saved);
+        drop(outer);
         assert_eq!(
             request(Some(&epoch), body("api", Some("HEAD"), 0))
                 .await?

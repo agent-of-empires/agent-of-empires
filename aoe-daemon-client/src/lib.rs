@@ -4,6 +4,7 @@ mod endpoint;
 mod error;
 mod runtime;
 mod scope;
+mod selector;
 pub mod suggestions;
 pub mod time;
 pub mod transport;
@@ -17,6 +18,7 @@ pub use error::{
 };
 pub use runtime::*;
 pub use scope::SessionScope;
+pub use selector::{lookup_session, SessionRef};
 pub use values::*;
 pub use wire::*;
 

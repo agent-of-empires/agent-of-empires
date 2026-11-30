@@ -130,7 +130,7 @@ async fn update_pin_by_selector(
             {
                 return Err(pin_selection_refused(SessionLookupError::NotFound));
             }
-            let (index, _) = crate::cli::lookup_session(
+            let (index, _) = aoe_daemon_client::lookup_session(
                 &selector,
                 rows.iter()
                     .enumerate()

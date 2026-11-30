@@ -1100,6 +1100,7 @@ pub struct UpdateDiffBaseBody {
 #[derive(Serialize, Deserialize)]
 pub struct SetBaseBody {
     pub profile: String,
+    pub identifier: String,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub selected_repo: Option<String>,
     #[serde(deserialize_with = "Deserialize::deserialize")]

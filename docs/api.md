@@ -1329,24 +1329,26 @@ Set or clear the diff base override of a session or one of its workspace repos. 
 Read the override and its generation as `base_branch_override` and `diff_base_generation` in the session response, and in each `workspace_repos` entry. `aoe session show --json` returns the same fields. The generation belongs to the target: the top-level value for a session without workspace repos, the repo's value for a workspace session. It starts at 0 and increases on every accepted write, including a clear and a repeat of the current value, so a client holding a token cannot overwrite a change that was made and reverted. `aoe session set-base --expected-generation <n>` applies the same rule, and both paths bump the same counter. A session in trash refuses the write with `409 session_trashed`.
 
 `aoe session set-base` uses `POST /api/sessions/{id}/diff-base`. This route requires the
-runtime epoch, the selected `profile`, and explicit `selected_repo` and `base_branch`
-fields. Set `selected_repo` to the resolved repo name, or `null` for the session-level
+runtime epoch, the selected `profile`, the original session `identifier`, and explicit
+`selected_repo` and `base_branch` fields. The identifier must still resolve to `{id}`.
+Set `selected_repo` to the resolved repo name, or `null` for the session-level
 override. A non-null `base_branch` must resolve on the Daemon's target checkout.
 Explicit `null` clears without consulting Git.
 In a multi-repo workspace, `repo` selects the member and `selected_repo` confirms
 the member selected in the snapshot. For example:
 
 ```json
-{"profile":"main","repo":"api","selected_repo":"api","base_branch":"upstream/main","expected_generation":3}
+{"profile":"main","identifier":"My session","repo":"api","selected_repo":"api","base_branch":"upstream/main","expected_generation":3}
 ```
 
 Omit `repo` for implicit selection of a single member or a session without a workspace.
 
-The Daemon advertises support as `cli_set_base` in its runtime info. The successful
+The Daemon advertises support as `cli_set_base_selection` in its runtime info. The successful
 response carries an epoch and revision plus the committed session ID, title, repo,
 override and target generation. Repo selection refusals return `400 set_base_repo_refused`;
-an identity mismatch or stale generation returns `409 diff_base_superseded`. Both include
-a typed `reason`. The PATCH route does not validate Git refs.
+an identity mismatch, an implicit selection that became ambiguous, or a stale generation
+returns `409 diff_base_superseded`. Both codes include a typed `reason`. The PATCH route
+does not validate Git refs.
 
 ## Explicit structured worker stop
 

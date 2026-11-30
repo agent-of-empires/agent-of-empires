@@ -278,6 +278,7 @@ async fn strict_set_base_requires_a_matching_commit_receipt() {
     };
     let body = SetBaseBody {
         profile: "default".into(),
+        identifier: "id".into(),
         selected_repo: Some("api".into()),
         base_branch: None,
         repo: None,
@@ -342,6 +343,7 @@ async fn strict_set_base_preserves_typed_refusals_with_credentials() {
     };
     let body = SetBaseBody {
         profile: "default".into(),
+        identifier: "id".into(),
         selected_repo: None,
         base_branch: None,
         repo: None,
