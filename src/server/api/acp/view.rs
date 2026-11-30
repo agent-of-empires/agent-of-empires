@@ -1570,6 +1570,9 @@ async fn terminal_handoff_request(
             // failure refuses the switch. A row that owes no launch has no container to start.
             // The launch exclusion replaces the handoff's.
             let mut launching = instance.clone();
+            // The Terminal launch runs after retirement, and the login gate counts only what
+            // that launch forwards.
+            launching.view = View::Terminal;
             if launching.terminal_rebind_pending {
                 // Admit the destination tool, which retirement would otherwise set later.
                 if let Err(error) = launching.rebind_for_terminal_launch() {
@@ -4759,6 +4762,42 @@ mod tests {
             !std::fs::read_to_string(&calls)?.is_empty(),
             "the runtime was asked to start the container"
         );
+        let stored = crate::session::Storage::open_unwatched("default")?
+            .load()?
+            .into_iter()
+            .find(|r| r.id == row.id)
+            .unwrap();
+        assert_eq!(stored.view, View::Structured);
+        assert!(stored.terminal_handoff.is_none());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_host_credential_only_the_structured_launch_forwards_does_not_admit_the_switch(
+    ) -> anyhow::Result<()> {
+        let home = crate::session::test_support::isolate_app_dir();
+        let _env = crate::session::test_support::EnvGuard::set(&[("ANTHROPIC_API_KEY", "sk-host")]);
+        let (_runtime, _calls) =
+            crate::session::test_support::failing_container_runtime(home.path());
+        let project = tempfile::tempdir()?;
+        let mut row = structured_claude_row("sandboxed", project.path().to_str().unwrap(), None);
+        crate::session::test_support::sandbox_needing_login(home.path(), &mut row);
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state =
+            crate::server::test_support::build_native_test_app_state(vec![row.clone()]).await;
+
+        let response = acp_disable(
+            State(state.clone()),
+            Path(row.id.clone()),
+            axum::body::Bytes::new(),
+        )
+        .await
+        .into_response();
+        let (status, body) = response_json(response).await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"], "sandbox_login_required", "{body}");
         let stored = crate::session::Storage::open_unwatched("default")?
             .load()?
             .into_iter()
