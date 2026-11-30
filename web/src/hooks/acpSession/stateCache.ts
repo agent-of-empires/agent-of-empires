@@ -6,11 +6,11 @@ import {
   BACKGROUND_TASK_STATUSES,
   emptyAcpState,
   normaliseTurnState,
+  withElicitationMode,
   type AcpState,
   type ActivityRow,
   type BackgroundAgent,
   type BackgroundTask,
-  type Elicitation,
   type QueuedPrompt,
   type SubagentRecord,
   type LifecycleRun,
@@ -267,10 +267,7 @@ export function loadPersistedState(sessionId: string): AcpState | undefined {
         // An older bundle stored task ids rather than records; the daemon's snapshot refills them.
         if (!Array.isArray(base.backgroundTasks) || !base.backgroundTasks.every(isTaskRecord))
           base.backgroundTasks = [];
-        // Entries cached before URL elicitation have no `mode`; they were all forms.
-        base.pendingElicitations = base.pendingElicitations.map((e) =>
-          (e as Partial<Elicitation>).mode ? e : ({ ...e, mode: "form" } as Elicitation),
-        );
+        base.pendingElicitations = base.pendingElicitations.map(withElicitationMode);
       }
     }
     // Unconfirmed rows outlive a missing or evicted transcript.
