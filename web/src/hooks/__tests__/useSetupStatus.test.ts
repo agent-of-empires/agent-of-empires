@@ -23,6 +23,7 @@ const status = (configured: boolean) => ({
   tmux: true,
   git: true,
   access: { serve_mode: "local" },
+  agent_hooks_acknowledged: true,
   steps: [{ key: "sandbox", required: false, configured, confirmed: false, skipped: false }],
 });
 
