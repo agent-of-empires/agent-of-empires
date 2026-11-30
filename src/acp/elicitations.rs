@@ -26,7 +26,11 @@ pub struct Elicitation {
     /// Tool call this elicitation belongs to, when the agent scoped it to
     /// one.
     pub tool_call_id: Option<String>,
-    #[serde(flatten, deserialize_with = "kind_or_form")]
+    #[serde(
+        flatten,
+        serialize_with = "kind_with_questions",
+        deserialize_with = "kind_or_form"
+    )]
     pub kind: ElicitationKind,
     pub requested_at: Timestamp,
     pub resolved: Option<ResolvedElicitation>,
@@ -44,6 +48,21 @@ pub enum ElicitationKind {
         url: String,
         elicitation_id: String,
     },
+}
+
+/// Readers that predate the `mode` tag require `questions`, so a URL row carries an empty list.
+fn kind_with_questions<S: serde::Serializer>(
+    kind: &ElicitationKind,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    use serde::ser::Error;
+    let mut value = serde_json::to_value(kind).map_err(S::Error::custom)?;
+    if let Some(fields) = value.as_object_mut() {
+        fields
+            .entry("questions")
+            .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+    }
+    value.serialize(s)
 }
 
 /// Older peers omit `mode`; read those as forms.
@@ -1292,12 +1311,13 @@ mod tests {
 
     #[test]
     fn kind_serializes_as_a_flattened_mode_tag() {
+        // A URL row also writes `questions: []`, which readers predating the tag require.
         let e = parse_url(ElicitationSessionScope::new("s"), "https://example.com").unwrap();
         let v = serde_json::to_value(&e).unwrap();
         assert_eq!(v["mode"], "url");
         assert_eq!(v["url"], "https://example.com");
         assert_eq!(v["elicitation_id"], "el-1");
-        assert_eq!(v.get("questions"), None);
+        assert_eq!(v["questions"], serde_json::json!([]));
         let f = serde_json::to_value(sample_form()).unwrap();
         assert_eq!(f["mode"], "form");
         assert!(f["questions"].is_array());
