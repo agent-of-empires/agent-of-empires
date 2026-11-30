@@ -97,7 +97,17 @@ fn tui_acp_modal_approval_with_live_daemon() {
     h.assert_screen_contains("Approval 1/1 · Edit a file");
 
     h.send_keys("a");
-    h.wait_for_absent("Approval 1/1 · Edit a file", Duration::from_secs(10));
+    let after_input = h.capture_screen();
+    wait_until(Duration::from_secs(10), Duration::from_millis(100), || {
+        let screen = h.capture_screen();
+        if screen.contains("Approval 1/1 · Edit a file") {
+            Err(format!(
+                "Approval still pending.\nAfter input fence:\n{after_input}\nLatest:\n{screen}"
+            ))
+        } else {
+            Ok(())
+        }
+    });
     h.assert_screen_contains("Message the agent");
 }
 
