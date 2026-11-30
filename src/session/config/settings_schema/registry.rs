@@ -330,6 +330,43 @@ mod tests {
     }
 
     #[test]
+    fn web_tab_marks_exactly_the_panel_fields() {
+        assert_eq!(
+            paths_where(|d| d.web_tab.as_deref() == Some("panels")),
+            [
+                "web.auto_open_diff_pane",
+                "web.auto_open_plugin_panes",
+                "web.auto_open_terminal_pane",
+            ]
+        );
+        assert_eq!(paths_where(|d| d.web_tab.is_some()).len(), 3);
+        assert!(served_row("web.mcp_enabled")
+            .as_object()
+            .unwrap()
+            .get("web_tab")
+            .is_none());
+    }
+
+    #[test]
+    fn core_fields_serve_the_default_from_config_default() {
+        let config = serde_json::to_value(crate::session::Config::default()).unwrap();
+        for path in [
+            "web.auto_open_diff_pane",
+            "web.auto_open_terminal_pane",
+            "web.auto_open_plugin_panes",
+            "web.notify_on_wake_fire",
+            "session.sidebar_position",
+        ] {
+            let (section, field) = path.split_once('.').unwrap();
+            assert_eq!(
+                served_row(path)["default"],
+                config[section][field],
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
     fn flags_are_served_only_when_set() {
         let flagged = served_row("logging.output");
         assert_eq!(flagged["restart"], true, "{flagged}");
