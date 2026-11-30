@@ -1039,7 +1039,8 @@ fn quantifier_count(pattern: &str) -> usize {
 
 /// True when the pattern uses syntax the Rust `regex` crate accepts but a browser's
 /// `RegExp` rejects or reads differently: every `(?` group but `(?:`, and the escapes `\A`,
-/// `\z`, `\Z`, `\p`, `\P`, `\U`, `\a`, `\<`, `\>`, `\x{`, `\u{` and `\b{`, and inside a
+/// `\z`, `\Z`, `\p`, `\P`, `\U`, `\a`, `\<`, `\>`, `\x{`, `\u{` and `\b{`, the Unicode-aware
+/// `\d`, `\D`, `\w`, `\W`, `\b` and `\B` (browsers match ASCII only), and inside a
 /// bracket class a nested `[` (POSIX classes) or the set operators `&&`, `--` and `~~`.
 fn has_rust_only_regex_syntax(pattern: &str) -> bool {
     let chars: Vec<char> = pattern.chars().collect();
@@ -1052,7 +1053,22 @@ fn has_rust_only_regex_syntax(pattern: &str) -> bool {
                 let braced = chars.get(i + 2) == Some(&'{');
                 if matches!(
                     next,
-                    Some('A' | 'z' | 'Z' | 'p' | 'P' | 'U' | 'a' | '<' | '>')
+                    Some(
+                        'A' | 'z'
+                            | 'Z'
+                            | 'p'
+                            | 'P'
+                            | 'U'
+                            | 'a'
+                            | '<'
+                            | '>'
+                            | 'd'
+                            | 'D'
+                            | 'w'
+                            | 'W'
+                            | 'b'
+                            | 'B'
+                    )
                 ) || (matches!(next, Some('x' | 'u' | 'b')) && braced)
                 {
                     return true;
@@ -1149,29 +1165,31 @@ fn validate_agent_profile(
                  1..={AGENT_PROFILE_REGEX_MAX} bytes that compiles"
             ),
         );
-        check(
-            !has_nested_quantifier(pattern),
-            format!(
-                "agent_integrations[{i}].profile.memory_path_regex must not repeat a group that \
-                 holds a quantifier or an alternation"
-            ),
-        );
-        check(
-            quantifier_count(pattern) <= AGENT_PROFILE_REGEX_QUANTIFIER_MAX,
-            format!(
-                "agent_integrations[{i}].profile.memory_path_regex must have at most \
-                 {AGENT_PROFILE_REGEX_QUANTIFIER_MAX} quantifiers (`*`, `+`, `?`, `{{n}}`, `{{n,}}`, \
-                 `{{n,m}}`)"
-            ),
-        );
-        check(
-            !has_rust_only_regex_syntax(pattern),
-            format!(
-                "agent_integrations[{i}].profile.memory_path_regex must not use `(?` groups other \
-                 than `(?:`, or Rust-only escapes (`\\A`, `\\z`, `\\Z`, `\\p`, `\\P`, `\\x{{`, \
-                 `\\u{{`), which browsers do not read the same"
-            ),
-        );
+        if pattern.len() <= AGENT_PROFILE_REGEX_MAX {
+            check(
+                !has_nested_quantifier(pattern),
+                format!(
+                    "agent_integrations[{i}].profile.memory_path_regex must not repeat a group that \
+                     holds a quantifier or an alternation"
+                ),
+            );
+            check(
+                quantifier_count(pattern) <= AGENT_PROFILE_REGEX_QUANTIFIER_MAX,
+                format!(
+                    "agent_integrations[{i}].profile.memory_path_regex must have at most \
+                     {AGENT_PROFILE_REGEX_QUANTIFIER_MAX} quantifiers (`*`, `+`, `?`, `{{n}}`, `{{n,}}`, \
+                     `{{n,m}}`)"
+                ),
+            );
+            check(
+                !has_rust_only_regex_syntax(pattern),
+                format!(
+                    "agent_integrations[{i}].profile.memory_path_regex must not use `(?` groups other \
+                     than `(?:`, or Rust-only escapes (`\\A`, `\\z`, `\\Z`, `\\p`, `\\P`, `\\x{{`, \
+                     `\\u{{`) or the Unicode-aware `\\d`, `\\w` and `\\b`, which browsers do not read the same"
+                ),
+            );
+        }
     }
 }
 

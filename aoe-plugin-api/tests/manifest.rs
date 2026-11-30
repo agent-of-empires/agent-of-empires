@@ -1190,30 +1190,18 @@ fn agent_profile_is_validated() {
             PROFILE.replace("\"(^|/)", "\"(unclosed"),
             Some("memory_path_regex"),
         ),
+        (with_regex(r"(a+)+"), Some("must not repeat a group")),
         (
-            PROFILE.replace("\"(^|/)", "\"(a+)+"),
-            Some("memory_path_regex"),
-        ),
-        (
-            PROFILE.replace("\"(^|/)", "\"((a|b*)c){2,}"),
-            Some("memory_path_regex"),
+            with_regex(r"((a|b*)c){2,}"),
+            Some("must not repeat a group"),
         ),
         (
             PROFILE.replace("\"(^|/)", &format!("\"{}", "a".repeat(257))),
             Some("memory_path_regex"),
         ),
-        (
-            PROFILE.replace("\"(^|/)", "\"(a|b)?"),
-            Some("memory_path_regex"),
-        ),
-        (
-            PROFILE.replace("\"(^|/)", "\"(a|b){2}"),
-            Some("memory_path_regex"),
-        ),
-        (
-            PROFILE.replace("\"(^|/)", "\"(?:a+){3}"),
-            Some("memory_path_regex"),
-        ),
+        (with_regex(r"(a|b)?"), Some("must not repeat a group")),
+        (with_regex(r"(a|b){2}"), Some("must not repeat a group")),
+        (with_regex(r"(?:a+){3}"), Some("must not repeat a group")),
         (
             PROFILE.replace("\"(^|/)", "\"(?i)a"),
             Some("memory_path_regex"),
@@ -1283,6 +1271,30 @@ fn agent_profile_is_validated() {
             Some("memory_path_regex"),
         ),
         (
+            PROFILE.replace("\"(^|/)", "\"a\\\\d"),
+            Some("Rust-only escapes"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"\\\\w+"),
+            Some("Rust-only escapes"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"\\\\Wa"),
+            Some("Rust-only escapes"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"[\\\\d]"),
+            Some("Rust-only escapes"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"a\\\\b"),
+            Some("Rust-only escapes"),
+        ),
+        (
+            PROFILE.replace("\"(^|/)", "\"\\\\Ba"),
+            Some("Rust-only escapes"),
+        ),
+        (
             PROFILE.replace("\"(^|/)", "\"^a*a*a*b$"),
             Some("memory_path_regex"),
         ),
@@ -1335,7 +1347,7 @@ fn agent_profile_is_validated() {
             with_regex(r"/\\.claude/projects/[^/]+/memory/.*\\.md$"),
             None,
         ),
-        (with_regex(r"a{1,3}b{2}d\\b"), None),
+        (with_regex(r"a{1,3}b{2}d\\."), None),
         (with_regex(r"a*?b+?"), None),
         (with_regex(r"[a&b~c-]x"), None),
         (with_regex(r"(?:a)b+c?"), None),
@@ -1363,6 +1375,22 @@ fn agent_profile_is_validated() {
             }
         }
     }
+}
+
+#[test]
+fn oversized_profile_regex_reports_only_the_length_error() {
+    let body = PROFILE.replace("\"(^|/)", &format!("\"{}", "(a+)+".repeat(60)));
+    let errors = invalid(35, &body);
+    assert!(
+        errors.iter().any(|e| e.contains("1..=256 bytes")),
+        "{errors:?}"
+    );
+    assert!(
+        !errors
+            .iter()
+            .any(|e| e.contains("must not repeat a group") || e.contains("at most")),
+        "{errors:?}"
+    );
 }
 
 #[test]
