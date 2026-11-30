@@ -14,6 +14,7 @@ export default defineConfig({
     baseURL: `http://localhost:${previewPort}`,
     headless: true,
     screenshot: "only-on-failure",
+    trace: process.env.AOE_DEBUG_RERUN ? "on" : "retain-on-failure",
   },
   webServer: {
     command: `npx vite preview --port ${previewPort}`,

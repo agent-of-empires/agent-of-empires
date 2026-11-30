@@ -449,6 +449,7 @@ jobs:
           # (zizmor artipacked). Matches the hardened convention in ci.yml and
           # release.yml.
           persist-credentials: false
+      - uses: $/.github/actions/debug-rerun
       - uses: actions/setup-node@v7.1.0
         with:
           node-version: '22'
@@ -567,6 +568,7 @@ jobs:
           # (zizmor artipacked). Matches the hardened convention in ci.yml and
           # release.yml.
           persist-credentials: false
+      - uses: $/.github/actions/debug-rerun
       - uses: actions/setup-node@v7.1.0
         with:
           node-version: '22'
@@ -671,6 +673,7 @@ jobs:
           node-version: '22'
           cache: npm
           cache-dependency-path: web/package-lock.json
+      - uses: $/.github/actions/debug-rerun
       - uses: $/.github/actions/rust-toolchain
       - uses: $/.github/actions/kache
         with:

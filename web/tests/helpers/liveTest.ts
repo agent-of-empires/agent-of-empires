@@ -1,7 +1,9 @@
 // Playwright fixtures for live-backend tests. Each fixture spawns an isolated
 // `aoe serve` and stops it at teardown; `spawnServe` takes custom options.
 
-import { test as base, expect, type Page } from "@playwright/test";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { test as base, expect, type Page, type TestInfo } from "@playwright/test";
 import { spawnAoeServe, type ServeHandle, type SpawnOptions } from "./aoeServe";
 import { attachServeDiagnostics } from "./acp";
 import { startCoverage, stopAndWriteCoverage } from "./coverageCapture";
@@ -88,6 +90,13 @@ export async function bootDashboard(page: Page, handle: ServeHandle, path = "/")
   }
 }
 
+/** Attach the tail of the server's stdout and stderr; call before the server's HOME is deleted. */
+async function attachServeLog(testInfo: TestInfo, home: string): Promise<void> {
+  const log = join(home, "serve.log");
+  const body = existsSync(log) ? readFileSync(log, "utf8").slice(-64_000) : `no serve.log under ${home}`;
+  await testInfo.attach("serve.log", { body, contentType: "text/plain" });
+}
+
 export const test = base.extend<LiveFixtures>({
   spawnServe: async ({}, use, testInfo) => {
     const handles: Array<{ handle: ServeHandle; acp?: boolean }> = [];
@@ -101,7 +110,10 @@ export const test = base.extend<LiveFixtures>({
       return handle;
     });
     if (testInfo.status !== testInfo.expectedStatus) {
-      for (const { handle, acp } of handles) if (acp) await attachServeDiagnostics(testInfo, handle).catch(() => {});
+      for (const { handle, acp } of handles) {
+        if (acp) await attachServeDiagnostics(testInfo, handle).catch(() => {});
+        await attachServeLog(testInfo, handle.home).catch(() => {});
+      }
     }
     const results = await Promise.allSettled(handles.map(({ handle }) => handle.stop()));
     const errors = results.flatMap((r) => (r.status === "rejected" ? [r.reason] : []));
