@@ -17,18 +17,28 @@ use super::{BranchPickerMouse, DiffView};
 use crate::git::diff::FileStatus;
 use crate::tui::styles::Theme;
 
-/// Truncate a string from the left, adding an ellipsis prefix if it doesn't fit.
+/// Truncate a string from the left by display width, adding an ellipsis prefix if it
+/// doesn't fit.
 fn truncate_left(s: &str, max_width: usize) -> String {
-    if s.len() <= max_width {
+    if s.width() <= max_width {
         return s.to_string();
     }
     if max_width <= 1 {
         return ".".to_string();
     }
-    // "..." + tail of the string
-    let tail_len = max_width.saturating_sub(1);
-    let start = s.len() - tail_len;
-    format!("\u{2026}{}", &s[start..])
+    let budget = max_width - 1;
+    let mut used = 0;
+    let mut start = s.len();
+    for (idx, c) in s.char_indices().rev() {
+        let w = c.width().unwrap_or(0);
+        if used + w > budget {
+            break;
+        }
+        used += w;
+        start = idx;
+    }
+    let tail = s[start..].trim_start_matches(|c: char| c.width().unwrap_or(0) == 0);
+    format!("\u{2026}{tail}")
 }
 
 impl DiffView {
@@ -741,6 +751,43 @@ mod tests {
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
     use std::path::PathBuf;
+
+    #[test]
+    fn truncate_left_cuts_on_display_width_and_char_boundaries() {
+        // (input, max_width, expected)
+        let cases = [
+            ("src/main.rs", 20, "src/main.rs"),
+            ("src/main.rs", 8, "\u{2026}main.rs"),
+            ("src/main.rs", 1, "."),
+            (
+                "\u{65e5}\u{672c}\u{8a9e}/\u{30d5}\u{30a1}\u{30a4}\u{30eb}.rs",
+                8,
+                "\u{2026}\u{30a4}\u{30eb}.rs",
+            ),
+            (
+                "dir/\u{1f980}\u{1f980}\u{1f980}.rs",
+                6,
+                "\u{2026}\u{1f980}.rs",
+            ),
+            // A combining mark is never left orphaned at the cut.
+            ("abce\u{301}f", 2, "\u{2026}f"),
+            (
+                "abc/e\u{301}e\u{301}e\u{301}",
+                4,
+                "\u{2026}e\u{301}e\u{301}e\u{301}",
+            ),
+            (
+                "abc/e\u{301}e\u{301}e\u{301}",
+                3,
+                "\u{2026}e\u{301}e\u{301}",
+            ),
+        ];
+        for (input, max, expected) in cases {
+            let got = truncate_left(input, max);
+            assert_eq!(got, expected, "{input:?} at {max}");
+            assert!(got.width() <= max.max(1), "{input:?} at {max}: {got:?}");
+        }
+    }
 
     fn render_to_string(view: &mut DiffView, width: u16, height: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
