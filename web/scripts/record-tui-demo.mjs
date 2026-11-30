@@ -13,15 +13,21 @@
 //
 // Recipe (the script does not stand up the backend):
 //   1. Build:  cargo build --release --features web   (or without --features web)
-//   2. Isolated profile with Claude creds + a git repo (see record-web-demo.mjs).
-//   3. Set new sessions to open in live mode in the profile's config.toml:
+//   2. Isolated profile with Claude creds + a git repo, and the clean $CLEAN
+//      environment (see record-web-demo.mjs).
+//   3. In the profile's config.toml, open new sessions in live mode with
+//      Claude Code:
 //        [session]
 //        new_session_mode = "live_send"
+//        default_tool = "claude"
+//      Answer the first-run prompts once before recording: run
+//      `$CLEAN target/release/aoe telemetry disable`, then open the TUI and
+//      skip the walkthrough. Start Claude Code once in the project to trust
+//      the folder.
 //   4. Serve the TUI through ttyd from inside the project dir (so the New
 //      Session dialog's Path defaults to it), using the DOM renderer:
 //        cd $SB/home/demo-projects/my-app
-//        HOME=$SB/home XDG_CONFIG_HOME=$SB/home/.config TERM=xterm-256color \
-//          ttyd --port 7683 --interface 127.0.0.1 -t rendererType=dom \
+//        $CLEAN ttyd --port 7683 --interface 127.0.0.1 -t rendererType=dom \
 //          -t fontSize=15 --writable target/release/aoe -p demo
 //   5. Run this script.
 // Status detection in live mode relies on the agent status hooks; accept the
@@ -76,9 +82,8 @@ if (/Welcome to Agent of Empires/i.test(await text())) {
 // === Create a Claude Code session (lands in live mode) ===
 await page.keyboard.press("n");
 await sleep(1300);
-// New Session dialog focus order: Profile -> Path -> Title. Leave Path at its
-// default (the project cwd); Tab twice to Title, name it, keep tool = claude.
-await page.keyboard.press("Tab");
+// New Session dialog focus order: Path -> Title. Leave Path at its default
+// (the project cwd); Tab to Title, name it, keep tool = claude.
 await page.keyboard.press("Tab");
 await page.keyboard.type("Claude Code", { delay: 45 });
 await sleep(700);
@@ -94,7 +99,7 @@ if (/Agent Status Hooks/i.test(await text())) {
 // Type as soon as Claude Code's prompt is ready so there is little dead time.
 for (let i = 0; i < 20; i++) {
   await sleep(500);
-  if (/for shortcuts|Welcome back/i.test(await text())) break;
+  if (/for shortcuts|Welcome back|mode on/i.test(await text())) break;
 }
 await sleep(600);
 

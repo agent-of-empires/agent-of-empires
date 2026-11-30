@@ -10,18 +10,25 @@
 //
 // Recipe (the script does not stand up the backend):
 //   1. Build with the web dashboard:           cargo build --release --features web
-//   2. Isolated profile with Claude creds:
+//   2. Isolated profile with Claude creds. Keep $SB short: the Daemon's Unix
+//      socket path lives under it and has a length limit.
 //        SB=/tmp/aoe-webdemo
 //        mkdir -p "$SB/home/.claude"
 //        cp ~/.claude/.credentials.json "$SB/home/.claude/.credentials.json"
 //        printf '{"hasCompletedOnboarding":true,"theme":"dark"}' > "$SB/home/.claude.json"
 //        git init "$SB/home/demo-projects/my-app" && (cd "$_" && git commit --allow-empty -m init)
-//   3. Open the project once so it lands in the wizard's "Recent" list
-//      (e.g. create + delete a session), then start the server:
-//        HOME=$SB/home XDG_CONFIG_HOME=$SB/home/.config \
-//          target/release/aoe serve --host 127.0.0.1 --port 8182 --no-auth --behind-proxy --allowed-host 127.0.0.1 -p webdemo
+//      Run every aoe command below through a clean environment, so variables
+//      from an outer aoe or Claude Code session (CLAUDE_CONFIG_DIR, AOE_*)
+//      cannot point the agent at your real account. AOE_TMUX_SOCKET is a path
+//      and must be absolute:
+//        CLEAN="env -i PATH=$PATH HOME=$SB/home XDG_CONFIG_HOME=$SB/home/.config \
+//          AOE_TMUX_SOCKET=$SB/tmux.sock TERM=xterm-256color LANG=C.UTF-8"
+//   3. Register the project so the wizard lists it, then start the server:
+//        $CLEAN target/release/aoe project add "$SB/home/demo-projects/my-app" -p webdemo
+//        $CLEAN target/release/aoe serve --host 127.0.0.1 --port 8182 --no-auth --behind-proxy --allowed-host 127.0.0.1 -p webdemo
 //   4. Run this script per viewport, pointing --project at the repo from step 2.
-// The Claude structured view needs the `claude-agent-acp` adapter (>=0.49):
+// The Claude structured view needs a current `claude-agent-acp` adapter
+// (`aoe acp doctor` names the minimum; an older copy earlier on PATH wins):
 //   npm install -g @agentclientprotocol/claude-agent-acp@latest
 // Between runs, delete the session (the wizard creates a worktree branch named
 // after the title) and prune the branch so re-creates don't collide.
@@ -87,6 +94,14 @@ if (await notNow.count())
     .first()
     .click()
     .catch(() => {});
+// The phone layout shows an install-for-notifications banner; close it so it
+// does not cover the top of every frame.
+const hideBanner = page.getByRole("button", { name: "Hide notification steps" });
+if (await hideBanner.count())
+  await hideBanner
+    .first()
+    .click()
+    .catch(() => {});
 // Hold on the dashboard a moment so the starting point reads before the wizard.
 await sleep(1500);
 
@@ -96,13 +111,18 @@ await page
   .first()
   .click();
 await sleep(900);
-await page.getByText(project, { exact: true }).first().click(); // pick it from "Recent"
+// Pick it inside the wizard: the sidebar lists the same path behind the overlay.
+await page.getByRole("dialog").getByText(project, { exact: true }).first().click();
 await sleep(700);
 const title = page.getByPlaceholder(/Auto-generated/i);
 if (await title.count()) await title.first().fill("Claude Code");
 await sleep(500);
-await page.getByRole("button", { name: "claude", exact: true }).first().click();
-await sleep(700);
+// The Agent row defaults to the profile's default tool; pick claude only if offered as a button.
+const claudeButton = page.getByRole("button", { name: "claude", exact: true });
+if (await claudeButton.count()) {
+  await claudeButton.first().click();
+  await sleep(700);
+}
 const idsBefore = new Set((await listSessions()).map((s) => s.id));
 await page
   .getByRole("button", { name: /Launch session/i })
@@ -137,7 +157,7 @@ await sleep(1800); // status flips to Running
 
 if (isMobile) {
   // Reveal the sidebar so the session's Running status is visible.
-  const toggle = page.getByRole("button", { name: "Toggle sidebar" });
+  const toggle = page.getByRole("button", { name: "Show sessions" });
   if (await toggle.count()) {
     await toggle
       .first()
