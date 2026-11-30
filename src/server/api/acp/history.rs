@@ -498,8 +498,7 @@ pub async fn acp_replay(
             .collect();
         (frames, None)
     };
-    let lost =
-        !backward && crate::acp::event_store::cursor_outside_retained(q.since, floor, highest_seq);
+    let lost = !backward && crate::acp::event_store::cursor_evicted(q.since, floor);
     Json(ReplayResponse {
         frames,
         lost,
@@ -1240,7 +1239,7 @@ done
     }
 
     #[tokio::test]
-    async fn acp_replay_reports_lost_for_a_cursor_outside_the_window() {
+    async fn acp_replay_reports_lost_only_for_an_evicted_cursor() {
         let _home = crate::session::test_support::isolate_app_dir();
         let state = crate::server::test_support::build_test_app_state(Vec::new());
         for seq in 5..=8 {
@@ -1249,8 +1248,14 @@ done
                 .record("s-1", seq, &Event::ThinkingStarted)
                 .unwrap();
         }
-        // (since, lost): below lowest-1, at the edges, and ahead of the head.
-        for (since, lost) in [(3, true), (4, false), (8, false), (9, true)] {
+        // (since, lost): below lowest-1, at the edges; a cursor past the head is not lost.
+        for (since, lost) in [
+            (3, true),
+            (4, false),
+            (8, false),
+            (9, false),
+            (u64::MAX, false),
+        ] {
             let q = ReplayQuery {
                 since,
                 limit: None,

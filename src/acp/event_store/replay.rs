@@ -20,12 +20,17 @@ pub struct ReplayPage {
     pub lowest_seq: Option<u64>,
 }
 
-/// True when a forward cursor cannot resume from the retained rows: it is older
-/// than the replay floor, or past the head. An empty store only accepts 0.
+/// True when the cursor predates the replay floor: events it missed were evicted.
+pub fn cursor_evicted(since: u64, floor: Option<u64>) -> bool {
+    floor.is_some_and(|lo| since < lo.saturating_sub(1))
+}
+
+/// True when a forward cursor cannot resume from the retained rows: it is evicted or
+/// past the head. An empty store only accepts 0.
 pub fn cursor_outside_retained(since: u64, floor: Option<u64>, highest_seq: u64) -> bool {
     match floor {
         None => since != 0,
-        Some(lo) => since < lo.saturating_sub(1) || since > highest_seq,
+        Some(_) => cursor_evicted(since, floor) || since > highest_seq,
     }
 }
 
@@ -558,13 +563,15 @@ mod tests {
         let (lowest, highest) = bounds(&store, "s-1");
         assert_eq!((lowest, highest), (Some(5), 8));
         // (since, outside) at and around each edge of the window.
-        for (since, outside) in [
-            (3, true),
-            (4, false),
-            (8, false),
-            (9, true),
-            (u64::MAX, true),
+        // (since, evicted, outside): `evicted` ignores a cursor past the head.
+        for (since, evicted, outside) in [
+            (3, true, true),
+            (4, false, false),
+            (8, false, false),
+            (9, false, true),
+            (u64::MAX, false, true),
         ] {
+            assert_eq!(cursor_evicted(since, lowest), evicted, "since {since}");
             assert_eq!(
                 cursor_outside_retained(since, lowest, highest),
                 outside,
@@ -572,6 +579,7 @@ mod tests {
             );
         }
         for (since, outside) in [(0, false), (1, true)] {
+            assert!(!cursor_evicted(since, None), "empty {since}");
             assert_eq!(
                 cursor_outside_retained(since, None, 0),
                 outside,
