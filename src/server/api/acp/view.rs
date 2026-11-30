@@ -1568,7 +1568,11 @@ async fn terminal_handoff_request(
             Ok(context) => context,
             Err(reason) => return terminal_refusal(reason, &agent),
         };
-        if instance.is_sandboxed() && instance.ensure_startable().is_ok() {
+        // A pending agent rebind sets the launch tool only at retirement, so it is admitted there.
+        if instance.is_sandboxed()
+            && instance.ensure_startable().is_ok()
+            && !instance.terminal_rebind_pending
+        {
             // Bring the container up while the Session is still in Structured view, so a
             // failure refuses the switch. A row that owes no launch has no container to start.
             // The launch exclusion replaces the handoff's.
