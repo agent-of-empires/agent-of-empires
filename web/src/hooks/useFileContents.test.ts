@@ -20,10 +20,12 @@ const contents = (path: string, body: string): RichFileContentsResponse => ({
 
 let spy: ReturnType<typeof vi.spyOn<typeof api, "getSessionFileContents">>;
 
+type Rerender = { path: string | null; rev: number | undefined; unrelated?: number };
+
 /** Render on `path`, wait for `body`, and return helpers to switch files. */
 async function mount(path: string | null, body?: string, rev?: number) {
   if (body !== undefined && path) spy.mockResolvedValueOnce(contents(path, body));
-  const hook = renderHook(({ path, rev }) => useFileContents("s1", path, undefined, rev), {
+  const hook = renderHook(({ path, rev }: Rerender) => useFileContents("s1", path, undefined, rev), {
     initialProps: { path, rev },
   });
   const shown = () => hook.result.current.contents?.new_content;
@@ -169,7 +171,8 @@ describe("useFileContents", () => {
     await open("a.ts", "state-a-fresh", 1);
     expect(shown()).toBe("state-a-fresh");
     expect(spy).toHaveBeenCalledTimes(3);
-    rerender({ path: "a.ts", rev: 1 });
+    rerender({ path: "a.ts", rev: 1, unrelated: 1 });
+    expect(shown()).toBe("state-a-fresh");
     expect(spy).toHaveBeenCalledTimes(3);
   });
 
@@ -205,11 +208,13 @@ describe("useFileContents", () => {
     let resolveB: (v: RichFileContentsResponse | null) => void = () => {};
     let latest: ReturnType<typeof useFileContents> | null = null;
     const seen: (string | undefined)[] = [];
+    const marks: number[] = [];
     // Resolves the old request during the commit of the switch to the cached file.
     let onCommitA = () => {};
-    function Probe({ path }: { path: string }) {
+    function Probe({ path, mark = 0 }: { path: string; mark?: number }) {
       latest = useFileContents("s1", path, undefined);
       seen.push(latest.contents?.new_content);
+      marks.push(mark);
       useLayoutEffect(() => {
         if (path === "a.ts") onCommitA();
       }, [path]);
@@ -225,9 +230,19 @@ describe("useFileContents", () => {
       root.render(createElement(Probe, { path: "b.ts" }));
       await waitFor(() => expect(spy).toHaveBeenCalledTimes(2));
 
-      onCommitA = () => resolveB(contents("b.ts", "beta-late"));
+      // The hook's `await` is registered before this one, so its continuation has run once this resolves.
+      const lateB = contents("b.ts", "beta-late");
+      let resolved = false;
+      onCommitA = () => {
+        resolved = true;
+        resolveB(lateB);
+      };
       root.render(createElement(Probe, { path: "a.ts" }));
-      await new Promise((r) => setTimeout(r, 20));
+      await waitFor(() => expect(resolved).toBe(true));
+      await lateB;
+      // A render queued after the response commits any state update the stale response made.
+      root.render(createElement(Probe, { path: "a.ts", mark: 1 }));
+      await waitFor(() => expect(marks).toContain(1));
       expect(seen).not.toContain("beta-late");
     } finally {
       root.unmount();
