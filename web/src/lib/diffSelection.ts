@@ -25,5 +25,5 @@ export function selectedFileRevision(
   const repo = selectedFile?.repoName ?? defaultRepo;
   const entry = selectedFile && diffFiles.find((f) => f.path === selectedFile.path && f.repo_name === repo);
   if (!entry) return `${revision}`;
-  return `${revision}:${entry.old_path ?? ""}:${entry.status}:${entry.additions}:${entry.deletions}:${entry.content_token ?? ""}:${entry.base_token ?? ""}`;
+  return `${revision}:${entry.old_path ?? ""}:${entry.status}:${entry.content_token ?? ""}:${entry.base_token ?? ""}`;
 }
