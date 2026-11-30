@@ -140,7 +140,7 @@ For reply-enabled integrations, the provider report's `reply_keys` must contain 
 
 ### Display name and icon (API 33)
 
-`display_name` and `icon` on an `[[agent_integrations]]` entry name the agent in pickers, `/api/agents`, the no-agents hint and web push titles; both require `api_version >= 33`. `display_name` is 1 to 40 printable characters without surrounding whitespace and defaults to `tool`. `icon` is a lucide kebab-case icon name. A plugin that takes over a bundled fallback shows "Replaces bundled <name> support" in its approval and update previews.
+`display_name` and `icon` on an `[[agent_integrations]]` entry require `api_version >= 33`. `display_name` names the agent in the TUI new-session tool cycler, the no-agents hint, web push titles, the web dashboard's agent names and `/api/agents`; the web new-session picker and the TUI default-tool setting do not use it. `icon` is only reported by `/api/agents`; no TUI or web surface renders it yet. `display_name` is 1 to 40 printable characters without surrounding whitespace and defaults to `tool`. `icon` is a lucide kebab-case icon name. A plugin that takes over a bundled fallback shows "Replaces bundled <name> support" in its approval and update previews.
 
 ### Hooks and folder trust (API 28)
 
