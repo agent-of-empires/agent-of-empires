@@ -2549,14 +2549,22 @@ fn read_children_map() -> Option<(HashMap<u32, Vec<u32>>, bool)> {
 }
 
 /// Pidfds capture may hold: half the free descriptors, so group settlement keeps the rest.
+/// Zero when usage is unknown, so capture never runs without proven headroom.
 pub(super) fn descriptor_budget() -> usize {
     let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
     if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) } != 0 {
         return 0;
     }
     let soft = unsafe { limit.assume_init() }.rlim_cur;
-    let open = fs::read_dir("/proc/self/fd").map_or(0, |entries| entries.count()) as u64;
-    usize::try_from(soft.saturating_sub(open) / 2).unwrap_or(usize::MAX)
+    let open = fs::read_dir("/proc/self/fd")
+        .ok()
+        .map(|entries| entries.count());
+    budget_from(soft, open)
+}
+
+fn budget_from(soft: u64, open: Option<usize>) -> usize {
+    let Some(open) = open else { return 0 };
+    usize::try_from(soft.saturating_sub(open as u64) / 2).unwrap_or(usize::MAX)
 }
 
 pub(super) fn build_children_map() -> HashMap<u32, Vec<u32>> {
@@ -3419,6 +3427,13 @@ impl super::SleepInhibit for SystemdInhibitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unreadable_fd_census_grants_no_capture_budget() {
+        assert_eq!(budget_from(1024, None), 0);
+        assert_eq!(budget_from(1024, Some(24)), 500);
+        assert_eq!(budget_from(10, Some(50)), 0);
+    }
 
     #[test]
     fn mount_points_come_from_the_fifth_mountinfo_field_unescaped() {
