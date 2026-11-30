@@ -236,11 +236,15 @@
     "workspace_repo": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["name", "source_path", "branch"],
+      "required": ["name", "source_path", "branch", "base_branch_override", "diff_base_generation"],
       "properties": {
         "name": { "type": "string" },
         "source_path": { "$ref": "#/$defs/absolute_path" },
-        "branch": { "type": "string" }
+        "branch": { "type": "string" },
+        "base_branch_override": {
+          "oneOf": [{ "type": "string" }, { "type": "null" }]
+        },
+        "diff_base_generation": { "type": "integer", "minimum": 0 }
       }
     },
     "session_read": {
@@ -270,6 +274,8 @@
         "has_worktree_info",
         "has_managed_worktree",
         "worktree",
+        "base_branch_override",
+        "diff_base_generation",
         "workspace_repos"
       ],
       "properties": {
@@ -331,6 +337,10 @@
         "worktree": {
           "oneOf": [{ "$ref": "#/$defs/worktree_read" }, { "type": "null" }]
         },
+        "base_branch_override": {
+          "oneOf": [{ "type": "string" }, { "type": "null" }]
+        },
+        "diff_base_generation": { "type": "integer", "minimum": 0 },
         "workspace_repos": { "type": "array", "items": { "$ref": "#/$defs/workspace_repo" } }
       }
     }

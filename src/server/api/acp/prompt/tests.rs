@@ -538,6 +538,7 @@ async fn stop_newer_than_the_observed_one_refuses_the_prompt_start() {
                 prompt_ids: Vec::new(),
                 synthesized: false,
                 origin: crate::daemon::PromptOrigin::Unknown,
+                origin_session: None,
                 no_revive: false,
             },
             Some(observed),
@@ -597,6 +598,213 @@ async fn stop_fence_unreadable_intent_refuses_the_prompt_start() {
         .is_empty());
 }
 
+/// Sends a prompt whose start is admitted and blocks in the launcher, lands a stop while
+/// it is blocked, then fails the launch. `fenced` starts from a stop fence; otherwise the
+/// session is idle-dormant with no stop in force.
+async fn prompt_with_stop_landing_during_launch(
+    id: &str,
+    fenced: bool,
+    headers: axum::http::HeaderMap,
+) -> (Arc<AppState>, Response) {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let launcher: crate::acp::supervisor::Launcher = {
+        let (entered, release) = (Arc::clone(&entered), Arc::clone(&release));
+        Arc::new(move |_config, _session_id| {
+            let (entered, release) = (Arc::clone(&entered), Arc::clone(&release));
+            Box::pin(async move {
+                entered.notify_one();
+                release.notified().await;
+                Err::<crate::acp::acp_client::AcpClient, _>(AcpError::Spawn(
+                    "launch cancelled by a stop".into(),
+                ))
+            })
+        })
+    };
+    let mut inst = structured_instance(id, false);
+    if !fenced {
+        inst.mark_idle_dormant();
+    }
+    let state =
+        crate::server::test_support::build_test_app_state_with_launcher(vec![inst], launcher);
+    seed_native_row(&state).await;
+    if fenced {
+        settle_stop_fence(id);
+    }
+
+    let prompt = tokio::spawn({
+        let (state, id) = (Arc::clone(&state), id.to_string());
+        async move {
+            acp_prompt(State(state), Path(id), headers, prompt_req("wake up"))
+                .await
+                .into_response()
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(10), entered.notified())
+        .await
+        .expect("the admitted start never reached the launcher");
+    // The launch is released as soon as the stop has begun, without waiting for it to
+    // finish: the prompt must already see the stop.
+    let stop = tokio::spawn({
+        let (state, id) = (Arc::clone(&state), id.to_string());
+        async move {
+            state
+                .acp_supervisor
+                .begin_stop_request(&id, "user_stopped", None, false)
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while state.acp_supervisor.launch_cancelling_stops(id) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the stop request never began");
+    release.notify_one();
+    let response = tokio::time::timeout(Duration::from_secs(10), prompt)
+        .await
+        .expect("the prompt never answered")
+        .unwrap();
+    let stop = stop.await.unwrap();
+    drop(stop);
+    (state, response)
+}
+
+/// A stop that cancels the launch after admission (the start was admitted, the worker
+/// never installs) refuses the prompt with the same 409 as a stop caught at admission,
+/// so a client does not queue it behind a stop the user just asked for.
+#[tokio::test]
+#[serial_test::serial]
+async fn stop_cancelling_the_launch_after_admission_refuses_the_prompt() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-stop-fence-cancelled-launch";
+    let (state, response) =
+        prompt_with_stop_landing_during_launch(id, true, dashboard_headers()).await;
+
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        crate::daemon::ApiErrorCode::from_headers(response.status(), response.headers(), false),
+        Some(crate::daemon::ApiErrorCode::ResumeFailed)
+    );
+    assert!(state
+        .session_service
+        .queued_prompts_snapshot(id)
+        .await
+        .is_empty());
+}
+
+/// The same refusal holds for a foreground prompt that wakes an idle-dormant session with
+/// no stop in force: any stop landing after admission is newer than what it saw.
+#[tokio::test]
+#[serial_test::serial]
+async fn stop_cancelling_an_unfenced_foreground_launch_refuses_the_prompt() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-stop-unfenced-cancelled-launch";
+    let (state, response) =
+        prompt_with_stop_landing_during_launch(id, false, dashboard_headers()).await;
+
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        crate::daemon::ApiErrorCode::from_headers(response.status(), response.headers(), false),
+        Some(crate::daemon::ApiErrorCode::ResumeFailed)
+    );
+    assert!(state
+        .session_service
+        .queued_prompts_snapshot(id)
+        .await
+        .is_empty());
+}
+
+/// A foreground prompt that arrives while a stop is still in flight is refused as
+/// stop-fenced, even though no durable stop exists yet and the stop counted before the
+/// prompt took its baseline.
+#[tokio::test]
+#[serial_test::serial]
+async fn prompt_entering_while_stop_is_in_flight_refuses_the_prompt() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-stop-in-flight-at-entry";
+    let launcher: crate::acp::supervisor::Launcher = Arc::new(|_config, _session_id| {
+        Box::pin(async {
+            Err::<crate::acp::acp_client::AcpClient, _>(AcpError::Spawn("never launched".into()))
+        })
+    });
+    let mut inst = structured_instance(id, false);
+    inst.mark_idle_dormant();
+    let state =
+        crate::server::test_support::build_test_app_state_with_launcher(vec![inst], launcher);
+    seed_native_row(&state).await;
+    let _stop = state
+        .acp_supervisor
+        .begin_stop_request(id, "user_stopped", None, false)
+        .await;
+
+    let response = acp_prompt(
+        State(Arc::clone(&state)),
+        Path(id.to_string()),
+        dashboard_headers(),
+        prompt_req("wake up"),
+    )
+    .await
+    .into_response();
+
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        crate::daemon::ApiErrorCode::from_headers(response.status(), response.headers(), false),
+        Some(crate::daemon::ApiErrorCode::ResumeFailed)
+    );
+}
+
+/// A prompt without a foreground origin keeps the retryable 503 when a stop lands during
+/// its launch.
+#[tokio::test]
+#[serial_test::serial]
+async fn stop_cancelling_a_non_foreground_launch_stays_worker_not_ready() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-stop-unfenced-automated-launch";
+    let (_state, response) =
+        prompt_with_stop_landing_during_launch(id, false, axum::http::HeaderMap::new()).await;
+
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&body).starts_with("worker_not_ready"),
+        "{body:?}"
+    );
+}
+
+/// Without a newer stop, a start that fails after admission is a plain 503
+/// `worker_not_ready`, not a stop refusal.
+#[tokio::test]
+#[serial_test::serial]
+async fn failed_start_without_a_newer_stop_stays_worker_not_ready() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-stop-fence-genuine-failure".to_string();
+    let (state, launches) = failing_start_state(&id, false).await;
+    settle_stop_fence(&id);
+
+    let response = acp_prompt(
+        State(Arc::clone(&state)),
+        Path(id.clone()),
+        dashboard_headers(),
+        prompt_req("wake up"),
+    )
+    .await
+    .into_response();
+
+    assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&body).starts_with("worker_not_ready"),
+        "{body:?}"
+    );
+}
+
 /// A prompt without a foreground origin (MCP, plugin, automated) parks behind the fence.
 #[tokio::test]
 #[serial_test::serial]
@@ -641,6 +849,7 @@ async fn send_now_on_a_stop_fenced_session_stays_behind_the_fence() {
             None,
             crate::server::session_service::QueueSender {
                 plugin: Some("cron".into()),
+                session: None,
                 origin: crate::daemon::PromptOrigin::Unknown,
             },
         )
@@ -1144,6 +1353,7 @@ fn seed_elapsed_rate_limit_park(state: &AppState, id: &str, busy: bool) {
             prompt_id: None,
             synthesized: false,
             origin_plugin: None,
+            origin_session: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         },
         Event::RateLimit {
@@ -1378,6 +1588,7 @@ async fn sending_a_queued_plugin_row_now_keeps_its_stored_sender() {
             None,
             crate::server::session_service::QueueSender {
                 plugin: Some("cron".into()),
+                session: None,
                 origin: crate::daemon::PromptOrigin::Unknown,
             },
         )
@@ -1414,6 +1625,48 @@ async fn sending_a_queued_plugin_row_now_keeps_its_stored_sender() {
     assert_eq!(again.status(), StatusCode::CONFLICT);
 }
 
+/// Send now on a queued row from another session keeps the stored sender, not the invoker's.
+#[tokio::test]
+async fn sending_a_queued_session_row_now_keeps_its_stored_sender() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-send-now-peer";
+    let state = structured_state(id, true).await;
+    let _cmds = state
+        .acp_supervisor
+        .test_insert_worker_cmd_recording(id)
+        .await;
+    state
+        .session_service
+        .enqueue_prompt(
+            id,
+            "q1".into(),
+            "from a peer".into(),
+            vec![],
+            None,
+            crate::server::session_service::QueueSender {
+                plugin: None,
+                session: Some("peer-1".into()),
+                origin: crate::daemon::PromptOrigin::Mcp,
+            },
+        )
+        .await
+        .expect("session exists");
+
+    let response = acp_prompt(
+        State(Arc::clone(&state)),
+        Path(id.to_string()),
+        axum::http::HeaderMap::new(),
+        send_now_req("from a peer", "q1"),
+    )
+    .await
+    .into_response();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert!(published(&state, id, |e| matches!(
+        e,
+        Event::UserPromptSent { origin_plugin: None, origin_session: Some(s), .. } if s == "peer-1"
+    )));
+}
+
 /// A human-edited plugin row keeps its `Plugin` origin but delivers as a user turn, by
 /// queue drain and by send now alike.
 #[tokio::test]
@@ -1437,6 +1690,7 @@ async fn an_edited_plugin_row_delivers_as_a_user_turn() {
                 None,
                 crate::server::session_service::QueueSender {
                     plugin: Some("cron".into()),
+                    session: None,
                     origin: crate::daemon::PromptOrigin::Plugin,
                 },
             )
@@ -1562,6 +1816,7 @@ async fn the_recorded_origin_is_server_derived() {
             None,
             crate::server::session_service::QueueSender {
                 plugin: None,
+                session: None,
                 origin: PromptOrigin::Dashboard,
             },
         )
@@ -1626,6 +1881,7 @@ async fn state_with_queued_plugin_row(id: &str, idle: bool) -> Arc<AppState> {
             None,
             crate::server::session_service::QueueSender {
                 plugin: Some("cron".into()),
+                session: None,
                 origin: crate::daemon::PromptOrigin::Unknown,
             },
         )
@@ -1760,6 +2016,7 @@ async fn a_failed_repost_keeps_the_rows_attachment_bytes() {
                 blobs: &blobs,
                 origin_device: None,
                 origin_plugin: None,
+                origin_session: None,
                 supersede_pending_turn: true,
                 origin: crate::daemon::PromptOrigin::Unknown,
             },
@@ -1973,6 +2230,7 @@ async fn a_prompt_reports_its_dispatch_and_the_seq_it_was_recorded_at() {
         prompt_id: None,
         synthesized: false,
         origin_plugin: None,
+        origin_session: None,
         origin: crate::daemon::PromptOrigin::Unknown,
     };
     // (case, events already on disk, disposition)
@@ -2438,6 +2696,7 @@ async fn buffer_and_enqueue_applies_every_cap_before_buffering() {
                     blobs: &blobs,
                     origin_device: None,
                     origin_plugin: None,
+                    origin_session: None,
                     supersede_pending_turn: false,
                     origin: crate::daemon::PromptOrigin::Unknown,
                 },
@@ -2495,6 +2754,7 @@ async fn buffer_and_enqueue_applies_every_cap_before_buffering() {
             blobs: &[blob(64 * 1024 * 1024 + 1)],
             origin_device: None,
             origin_plugin: None,
+            origin_session: None,
             supersede_pending_turn: false,
             origin: crate::daemon::PromptOrigin::Unknown,
         },

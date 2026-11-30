@@ -66,7 +66,9 @@ pub(super) struct Start {
     pub extra_paths: Vec<String>,
     pub title: String,
     pub initial_prompt: String,
-    pub tool: String,
+    /// The agent to preselect; `None` when no saved preset chose one, so the project's
+    /// `default_tool` still applies to the path the dialog resolves.
+    pub tool: Option<String>,
     pub preset: Preset,
     /// Links the created Session to the suggestion; `None` for "Start another".
     pub suggestion: Option<crate::session::SuggestionOrigin>,
@@ -569,7 +571,7 @@ fn start_for(snapshot: Option<&Snapshot>, key: &ItemKey, prepared: Prepared) -> 
             .collect(),
         title: plain_line(&prepared.title),
         initial_prompt: plain(&prepared.initial_prompt),
-        tool: prepared.tool,
+        tool: prepared.customized.then_some(prepared.tool),
         preset: Preset {
             structured: prepared.view.as_deref().map(|v| v == "structured"),
             worktree: prepared.worktree,
@@ -2230,6 +2232,7 @@ impl SuggestionsFeed {
                         title: "Prepared title".into(),
                         initial_prompt: "Prepared prompt".into(),
                         tool: "claude".into(),
+                        customized: true,
                         project: Some(PreparedProject {
                             path: "/tmp".into(),
                         }),
@@ -2871,6 +2874,7 @@ mod tests {
             title: "t".into(),
             initial_prompt: "final prompt".into(),
             tool: "claude".into(),
+            customized: false,
             project: project.map(|path| PreparedProject { path: path.into() }),
             extra_projects: Vec::new(),
             view: None,
@@ -2919,6 +2923,20 @@ mod tests {
         assert_eq!(
             start.initial_prompt,
             format!("{}\nsecond line", clean("go"))
+        );
+    }
+
+    #[test]
+    fn only_a_saved_presets_agent_is_forwarded_to_the_dialog() {
+        let key = ("p".into(), "a".into());
+        // No preset: the profile's agent must not outrank the project's `default_tool`.
+        let plain = start_for(None, &key, prepared(Some("/repo")));
+        assert_eq!(plain.tool, None);
+        let mut customized = prepared(Some("/repo"));
+        customized.customized = true;
+        assert_eq!(
+            start_for(None, &key, customized).tool.as_deref(),
+            Some("claude")
         );
     }
 

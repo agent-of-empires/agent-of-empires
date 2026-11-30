@@ -57,6 +57,8 @@ pub enum ApiErrorCode {
     InputLineBusy,
     SessionArchived,
     SessionTrashed,
+    /// A conditional diff-base write named a generation that is no longer current.
+    DiffBaseSuperseded,
     AccountSwapUnavailable,
     ModelPinned,
     UnknownAgent,
@@ -74,6 +76,11 @@ pub enum ApiErrorCode {
     ProviderSuperseded,
     ProviderMethodNotFound,
     ProviderRejected,
+    ProviderQueueFull,
+    /// Restore could not recreate the session's worktree.
+    WorktreeRestoreFailed,
+    /// The profile's default snooze duration is out of range.
+    InvalidSnoozeDuration,
     TerminalSwitchRefused(TerminalSwitchReason),
 }
 
@@ -123,6 +130,7 @@ impl ApiErrorCode {
             Self::InputLineBusy => "input_line_busy",
             Self::SessionArchived => "session_archived",
             Self::SessionTrashed => "session_trashed",
+            Self::DiffBaseSuperseded => "diff_base_superseded",
             Self::AccountSwapUnavailable => "account_swap_unavailable",
             Self::ModelPinned => "model_pinned",
             Self::UnknownAgent => "unknown_agent",
@@ -138,6 +146,9 @@ impl ApiErrorCode {
             Self::ProviderSuperseded => "provider_superseded",
             Self::ProviderMethodNotFound => "provider_method_not_found",
             Self::ProviderRejected => "provider_rejected",
+            Self::ProviderQueueFull => "provider_queue_full",
+            Self::WorktreeRestoreFailed => "worktree_restore_failed",
+            Self::InvalidSnoozeDuration => "invalid_snooze_duration",
             Self::TerminalSwitchRefused(reason) => reason.as_str(),
         }
     }
@@ -173,9 +184,11 @@ impl ApiErrorCode {
             | Self::InputLineBusy
             | Self::SessionArchived
             | Self::SessionTrashed
+            | Self::DiffBaseSuperseded
             | Self::AccountSwapUnavailable
             | Self::ModelPinned
-            | Self::PullReplaced => StatusCode::CONFLICT,
+            | Self::PullReplaced
+            | Self::WorktreeRestoreFailed => StatusCode::CONFLICT,
             Self::PendingTargetGone => StatusCode::NOT_FOUND,
             Self::ProviderPluginInactive | Self::ProviderCallUndeclared => StatusCode::NOT_FOUND,
             Self::ProviderRequestTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
@@ -183,7 +196,7 @@ impl ApiErrorCode {
             | Self::ProviderWorkerGone
             | Self::ProviderMethodNotFound
             | Self::ProviderRejected => StatusCode::BAD_GATEWAY,
-            Self::ProviderNoWorker => StatusCode::SERVICE_UNAVAILABLE,
+            Self::ProviderNoWorker | Self::ProviderQueueFull => StatusCode::SERVICE_UNAVAILABLE,
             Self::ProviderTimeout => StatusCode::GATEWAY_TIMEOUT,
             Self::ProviderSuperseded => StatusCode::CONFLICT,
             Self::TlsRequired => StatusCode::UPGRADE_REQUIRED,
@@ -192,7 +205,8 @@ impl ApiErrorCode {
             | Self::BranchNotFound
             | Self::UnknownImage
             | Self::GroupSessionsRequired
-            | Self::UnknownAgent => StatusCode::BAD_REQUEST,
+            | Self::UnknownAgent
+            | Self::InvalidSnoozeDuration => StatusCode::BAD_REQUEST,
             Self::SmartRenameSkipped => StatusCode::CONFLICT,
             Self::SmartRenameFailed | Self::PluginPreviewFailed => StatusCode::BAD_GATEWAY,
             Self::SmartRenameTimeout => StatusCode::GATEWAY_TIMEOUT,
@@ -277,6 +291,7 @@ impl ApiErrorCode {
             b"input_line_busy" => Self::InputLineBusy,
             b"session_archived" => Self::SessionArchived,
             b"session_trashed" => Self::SessionTrashed,
+            b"diff_base_superseded" => Self::DiffBaseSuperseded,
             b"account_swap_unavailable" => Self::AccountSwapUnavailable,
             b"model_pinned" => Self::ModelPinned,
             b"unknown_agent" => Self::UnknownAgent,
@@ -292,6 +307,9 @@ impl ApiErrorCode {
             b"provider_superseded" => Self::ProviderSuperseded,
             b"provider_method_not_found" => Self::ProviderMethodNotFound,
             b"provider_rejected" => Self::ProviderRejected,
+            b"provider_queue_full" => Self::ProviderQueueFull,
+            b"worktree_restore_failed" => Self::WorktreeRestoreFailed,
+            b"invalid_snooze_duration" => Self::InvalidSnoozeDuration,
             other => Self::TerminalSwitchRefused(
                 TerminalSwitchReason::ALL
                     .into_iter()
@@ -581,6 +599,12 @@ mod tests {
                 false,
                 Some(ApiErrorCode::SessionTrashed),
             ),
+            (
+                StatusCode::CONFLICT,
+                "diff_base_superseded",
+                false,
+                Some(ApiErrorCode::DiffBaseSuperseded),
+            ),
             (StatusCode::FORBIDDEN, "session_archived", false, None),
             (
                 StatusCode::CONFLICT,
@@ -651,6 +675,12 @@ mod tests {
             ),
             (
                 StatusCode::CONFLICT,
+                "worktree_restore_failed",
+                false,
+                Some(ApiErrorCode::WorktreeRestoreFailed),
+            ),
+            (
+                StatusCode::CONFLICT,
                 "model_pinned",
                 false,
                 Some(ApiErrorCode::ModelPinned),
@@ -677,6 +707,13 @@ mod tests {
                 Some(ApiErrorCode::UnknownAgent),
             ),
             (StatusCode::CONFLICT, "unknown_agent", false, None),
+            (
+                StatusCode::BAD_REQUEST,
+                "invalid_snooze_duration",
+                false,
+                Some(ApiErrorCode::InvalidSnoozeDuration),
+            ),
+            (StatusCode::CONFLICT, "invalid_snooze_duration", false, None),
         ] {
             let mut headers = HeaderMap::new();
             headers.insert(ERROR_CODE_HEADER, HeaderValue::from_static(value));

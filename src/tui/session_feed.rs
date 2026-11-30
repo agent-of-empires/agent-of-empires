@@ -1569,6 +1569,7 @@ impl SessionFeed {
                 crate::daemon::UpdateDiffBaseBody {
                     base_branch,
                     repo: None,
+                    expected_generation: None,
                 },
             )),
             None,
@@ -3192,6 +3193,7 @@ mod tests {
             || {
                 SessionRequest::Mutation(SessionMutation::Snooze(crate::daemon::UpdateSnoozeBody {
                     minutes: Some(30),
+                    use_default: false,
                 }))
             },
             || {

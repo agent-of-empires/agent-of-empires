@@ -37,10 +37,19 @@ pub async fn get_recent_projects() -> Json<RecentProjectsResponse> {
     Json(RecentProjectsResponse { projects })
 }
 
-pub(crate) async fn project_sessions(state: &Arc<AppState>) -> Vec<SessionResponse> {
+/// `worker_states` is the caller's snapshot, so the projection reads exactly what the caller recorded.
+pub(crate) async fn project_sessions(
+    state: &Arc<AppState>,
+    worker_states: &std::collections::HashMap<
+        String,
+        (
+            crate::daemon::AcpWorkerState,
+            Option<crate::daemon::AcpWorkerStart>,
+        ),
+    >,
+) -> Vec<SessionResponse> {
     let instances = state.instances.read().await;
     let probes = crate::json_probe::Memo::default();
-    let worker_states = state.acp_supervisor.worker_states_snapshot().await;
     // Every positional overlay shares this filtered view.
     let scoped_instances: Vec<&Instance> = instances
         .iter()
@@ -164,8 +173,8 @@ pub(crate) async fn project_sessions(state: &Arc<AppState>) -> Vec<SessionRespon
                     .filter(|name| !name.is_empty())
                     .unwrap_or(&inst.tool);
                 resp.acp_capable = custom_agent_acp_capable(cfg, agent_key);
-                resp.acp_can_fork =
-                    crate::session::fork::custom_structured_fork_capable(agent_key, None, cfg);
+                resp.acp_can_fork = inst.is_structured()
+                    && crate::session::fork::custom_structured_fork_capable(agent_key, None, cfg);
             }
             resp.keeps_context =
                 inst.acp_transcript_cli_resumable_with(&inst.effective_acp_agent_with(|| cfg), cfg);
@@ -1507,6 +1516,7 @@ mod workspace_ordering_tests {
             main_repo_path: None,
             base_branch: None,
             base_branch_override: None,
+            diff_base_generation: 0,
             worktree_created_at: None,
             is_sandboxed: false,
             sandbox_container_name: None,
