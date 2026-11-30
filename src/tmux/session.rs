@@ -70,6 +70,7 @@ pub(crate) enum OwnerClaim {
 const VT_OWNER_OPT: &str = "@aoe_vt_owner";
 const VT_OWNER_HB_OPT: &str = "@aoe_vt_owner_hb";
 const VT_PIPE_OWNER_OPT: &str = "@aoe_vt_pipe_owner";
+const VT_PIPE_PID_OPT: &str = "@aoe_vt_pipe_pid";
 
 /// How long a VT-pipe owner lock survives without a heartbeat before another
 /// process may arm over it. The holder refreshes from its sample loop (every
@@ -2372,7 +2373,7 @@ impl Session {
         let pipe_command = Self::tmux_command_string_literal(pipe_command);
         let owner_command = Self::tmux_command_string_literal(owner_id);
         let arm = format!(
-            "pipe-pane {flags} -t {target} {pipe_command} ; set-option -t {session_target} {VT_PIPE_OWNER_OPT} {owner_command} ; display-message -p aoe-pipe-armed"
+            "pipe-pane {flags} -t {target} {pipe_command} ; set-option -t {session_target} {VT_PIPE_OWNER_OPT} {owner_command} ; set-option -F -t {target} {VT_PIPE_PID_OPT} '#{{pane_pipe_pid}}' ; display-message -p aoe-pipe-armed"
         );
         let mut command = crate::tmux::tmux_command();
         command.args(["if-shell", "-t", &if_target, "-F", &condition, &arm]);
@@ -2396,37 +2397,12 @@ impl Session {
         armed
     }
 
-    /// Release the lease and pipe-owner marker without closing the pane pipe,
-    /// for a channel whose reader already lost its pipe: any pipe now on the
-    /// pane belongs to someone else.
-    pub(crate) fn release_vt_pipe_lease_with_deadline(
-        &self,
-        owner_id: &str,
-        deadline: &crate::tmux::TmuxCommandDeadline,
-    ) {
-        let owner_format = Self::tmux_format_literal(owner_id);
-        let pipe_owned_condition = format!("#{{==:#{{{VT_PIPE_OWNER_OPT}}},{owner_format}}}");
-        let session_target = Self::tmux_command_string_literal(&format!("={}:", self.name));
-        let clear_marker = format!("set-option -u -t {session_target} {VT_PIPE_OWNER_OPT}");
-        let mut command = crate::tmux::tmux_command();
-        command.args([
-            "if-shell",
-            "-t",
-            &format!("={}:", self.name),
-            "-F",
-            &pipe_owned_condition,
-            &clear_marker,
-        ]);
-        if let Err(error) = deadline.run(&mut command) {
-            tracing::debug!(target: "tmux.command", %error, "pipe marker release failed");
-        }
-        self.release_vt_owner_with_deadline(owner_id, deadline);
-    }
-
     /// Release the lease and close the pane pipe iff this exact channel
     /// generation still owns them. The pipe closes only when the pipe-owner
-    /// option matches, so a rejected arm over a user's own pipe-pane, or a
-    /// stale channel sharing the session name, never kills a foreign pipe.
+    /// option matches and the pane's current pipe pid equals the pid recorded
+    /// at arm time (tmux without `pane_pipe_pid` yields two empty values and
+    /// still closes), so a user's replacement pipe-pane, a rejected arm, or a
+    /// stale channel never loses its pipe. Markers are always cleared.
     pub(crate) fn release_vt_pipe_owner_with_deadline(
         &self,
         owner_id: &str,
@@ -2443,12 +2419,15 @@ impl Session {
         let clear_lease = format!(
             "set-option -u -t {session_target} {VT_OWNER_OPT} ; set-option -u -t {session_target} {VT_OWNER_HB_OPT}"
         );
-        let pipe_owned_condition = format!("#{{==:#{{{VT_PIPE_OWNER_OPT}}},{owner_format}}}");
-        let close_pipe = format!(
-            "pipe-pane -t {target} ; set-option -u -t {session_target} {VT_PIPE_OWNER_OPT}"
+        let pipe_owned_condition = format!(
+            "#{{&&:#{{==:#{{{VT_PIPE_OWNER_OPT}}},{owner_format}}},#{{==:#{{pane_pipe_pid}},#{{{VT_PIPE_PID_OPT}}}}}}}"
+        );
+        let marker_owned_condition = format!("#{{==:#{{{VT_PIPE_OWNER_OPT}}},{owner_format}}}");
+        let clear_markers = format!(
+            "set-option -u -t {session_target} {VT_PIPE_OWNER_OPT} ; set-option -u -t {session_target} {VT_PIPE_PID_OPT}"
         );
         let release = format!(
-            "if-shell -t {session_target} -F '{pipe_owned_condition}' '{close_pipe}' ; if-shell -t {session_target} -F '{clear_lease_condition}' '{clear_lease}'"
+            "if-shell -t {target} -F '{pipe_owned_condition}' 'pipe-pane -t {target}' ; if-shell -t {session_target} -F '{marker_owned_condition}' '{clear_markers}' ; if-shell -t {session_target} -F '{clear_lease_condition}' '{clear_lease}'"
         );
         let mut command = crate::tmux::tmux_command();
         command.args([
