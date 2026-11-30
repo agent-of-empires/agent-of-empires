@@ -1597,8 +1597,7 @@ async fn terminal_handoff_request(
                 Ok(opened) => opened,
                 Err(response) => return response,
             };
-            match crate::acp::sandbox::ensure_container_for_session(store, instance.clone(), launch)
-                .await
+            match crate::acp::sandbox::ensure_container_for_session(store, launching, launch).await
             {
                 Ok((_, launch)) => drop(launch),
                 Err(error) => return sandbox_preflight_refusal(&error),
@@ -4806,9 +4805,7 @@ mod tests {
         let project = tempfile::tempdir()?;
         let mut row = structured_claude_row("rebound", project.path().to_str().unwrap(), None);
         crate::session::test_support::sandbox_needing_login(home.path(), &mut row);
-        crate::session::test_support::write_fake_shared_credential(
-            &home.path().join(".claude/sandbox-v2/.credentials.json"),
-        );
+        // The source tool, claude, needs a login that the destination, codex, does not.
         row.agent_name = Some("codex".into());
         row.terminal_rebind_pending = true;
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
@@ -4823,13 +4820,13 @@ mod tests {
         .await
         .into_response();
         let (status, body) = response_json(response).await?;
-        assert_ne!(status, StatusCode::OK, "{body}");
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"], "sandbox_start_failed", "{body}");
         assert!(
             !std::fs::read_to_string(&calls)
                 .unwrap_or_default()
-                .is_empty()
-                || body["error"] == "sandbox_login_required",
-            "the destination tool was admitted before the switch: {body}"
+                .is_empty(),
+            "the destination tool reached the container runtime"
         );
         let stored = crate::session::Storage::open_unwatched("default")?
             .load()?
