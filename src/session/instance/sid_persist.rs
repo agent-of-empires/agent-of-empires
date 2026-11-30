@@ -779,7 +779,7 @@ mod tests {
         const PARENT: &str = "019342ab-1234-7def-8901-abcdef000001";
         let profile = "fork-awaits-child";
         let mut inst = make_inst(profile, "fork");
-        inst.tool = "claude".into();
+        inst.tool = "codex".into();
         let parent = crate::session::ConversationBinding {
             session_id: PARENT.into(),
             execution: None,
