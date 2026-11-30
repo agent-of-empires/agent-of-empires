@@ -21,10 +21,10 @@ use crate::tui::app::Action;
 use crate::tui::dialogs::{
     builtin_commands, CommandPaletteDialog, ConfirmDialog, ContextMenuAction, ContextMenuDialog,
     DeleteDialogConfig, DialogResult, GroupDeleteOptions, GroupDeleteOptionsDialog,
-    HooksInstallDialog, InfoDialog, IntroOutcome, NewSessionData, NewSessionDialog, NoAgentsAction,
+    HooksInstallDialog, InfoDialog, NewSessionData, NewSessionDialog, NoAgentsAction,
     PaletteAction, PaletteCommand, PaletteGroup, Pick, ProfilePickerAction, ProjectsDialog,
-    RenameDialog, RenameMode, RepoTrustAction, RestartDialog, TipsDialog, TipsOutcome,
-    UnifiedDeleteDialog, WorktreeNameDialog,
+    RenameDialog, RenameMode, RepoTrustAction, RestartDialog, Surface, TipsDialog, TipsOutcome,
+    UnifiedDeleteDialog, WelcomeOutcome, WorktreeNameDialog,
 };
 use crate::tui::dialogs::{DashboardLaunch, ServeAction, ServeView};
 use crate::tui::diff::{DiffAction, DiffView};
@@ -88,22 +88,6 @@ impl HomeView {
         self.available_tools
             .with_tool(crate::acp::quickstart::BUNDLED_AGENT)
     }
-
-    /// Hold the wizard's agent as the new-session dialog's default tool, native
-    /// or bundled. The dialog's tool list decides whether it can be honoured, so
-    /// seeding it here cannot offer something the dialog lacks.
-    pub(super) fn remember_first_session_agent(&mut self, agent: Option<&str>) {
-        self.first_session_agent = agent.map(str::to_string);
-    }
-}
-
-/// Open the new-session dialog on the wizard's agent. It is a default, not an
-/// override: the tool the dialog submits is the one the session runs, so a
-/// choice made there wins.
-fn seed_wizard_agent(agent: Option<&str>, dialog: &mut NewSessionDialog) {
-    if let Some(agent) = agent {
-        dialog.set_tool(agent);
-    }
 }
 
 /// Whether two list rows name the same session, group or Suggested row.
@@ -124,149 +108,6 @@ fn same_row(a: &Item, b: &Item) -> bool {
         ) => a == b && a_profile == b_profile,
         (Item::Suggested { .. }, Item::Suggested { .. }) => true,
         _ => false,
-    }
-}
-
-impl HomeView {
-    /// Persist the first-run intro picks. The theme and attach mode are local
-    /// presentation preferences; the ACP default and the telemetry answer go to
-    /// the Daemon, which owns the config it reads (ADR 0004). A local write
-    /// hiccup cannot block startup, so those are only logged; the ACP default is
-    /// the pick a later action depends on, so its failure is reported instead.
-    fn apply_intro_outcome(&mut self, outcome: &IntroOutcome) {
-        if let Some(opt_in) = outcome.telemetry_opt_in {
-            crate::tui::telemetry::set_consent(opt_in);
-        }
-        if let Some(agent) = &outcome.acp_default_agent {
-            self.save_intro_acp_default(agent.clone(), outcome.acp_gateway_credential);
-        }
-        if outcome.final_theme.is_none() && outcome.final_attach_mode.is_none() {
-            return;
-        }
-        let result = update_config(|config| {
-            if let Some(theme) = &outcome.final_theme {
-                config.theme.name = theme.clone();
-            }
-            if let Some(mode) = outcome.final_attach_mode {
-                config.session.default_attach_mode = mode;
-            }
-        });
-        if let Err(e) = result {
-            tracing::warn!(target: "tui.input", "Failed to persist intro outcome: {e}");
-        }
-    }
-
-    /// Save the wizard's Structured-view default where the Daemon reads it. The
-    /// choice is explicit: the page preselects the saved default, so a different
-    /// row is the user asking for that default. The Daemon applies the same
-    /// `[acp] allowed_agents` and model rules `aoe setup` sends it.
-    ///
-    /// The agent is held here rather than seeded into the new-session dialog: a
-    /// creation that raced this write would submit no model override, resolve
-    /// the defaults it replaces, and launch the bundled adapter on its direct
-    /// provider instead of the gateway the wizard configured. New sessions are
-    /// refused until the write lands, and [`Self::take_intro_acp_save`] seeds the
-    /// agent once it does.
-    fn save_intro_acp_default(
-        &mut self,
-        agent: String,
-        gateway_credential: Option<crate::acp::quickstart::GatewayCredential>,
-    ) {
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            // No runtime means no write to wait for, so nothing may seed the
-            // first session either.
-            self.report_intro_acp_failure("the Daemon could not be reached".to_string());
-            return;
-        };
-        let seed = agent.clone();
-        let outcome = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let slot = std::sync::Arc::clone(&outcome);
-        runtime.spawn(async move {
-            let body = serde_json::json!({
-                "agent": agent,
-                "explicit": true,
-                "gateway_credential": gateway_credential,
-            });
-            let saved = async {
-                let endpoint = crate::acp::client::locate_daemon()
-                    .await
-                    .map_err(|e| e.to_string())?;
-                crate::acp::client::HttpClient::new(endpoint)
-                    .map_err(|e| e.to_string())?
-                    .mutate(reqwest::Method::POST, "/api/acp/quickstart", Some(body))
-                    .await
-                    .map(drop)
-                    .map_err(|e| e.to_string())
-            }
-            .await;
-            if let Err(error) = &saved {
-                tracing::warn!(
-                    target: "tui.input",
-                    "Failed to persist the wizard's ACP default: {error}"
-                );
-            }
-            *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(saved);
-        });
-        self.intro_acp_save = Some(super::IntroAcpSave {
-            agent: seed,
-            outcome,
-        });
-    }
-
-    /// Whether the wizard's ACP default is still being written. A creation
-    /// admitted now would submit no model override and resolve the defaults that
-    /// write replaces, so it waits for the answer instead.
-    fn intro_acp_save_pending(&self) -> bool {
-        self.intro_acp_save.is_some()
-    }
-
-    /// Refuse a creation while the wizard's ACP default is unsaved, saying why.
-    /// Returns whether the caller was refused.
-    fn refuse_while_intro_acp_save_pending(&mut self) -> bool {
-        if !self.intro_acp_save_pending() {
-            return false;
-        }
-        self.info_dialog = Some(InfoDialog::new(
-            "Please Wait",
-            "The structured view default the wizard picked is still being saved. \
-             Start a session once it lands.",
-        ));
-        true
-    }
-
-    /// The wizard save's answer, once the Daemon gives it. A saved default is
-    /// what enables the first-session seed; a failed one is shown and the seed
-    /// stays off, so the new-session dialog never claims a default the config
-    /// does not hold. Returns whether anything changed for the renderer.
-    pub(in crate::tui) fn take_intro_acp_save(&mut self) -> bool {
-        let answered = self.intro_acp_save.as_ref().and_then(|save| {
-            save.outcome
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .take()
-        });
-        let Some(answered) = answered else {
-            return false;
-        };
-        let agent = self.intro_acp_save.take().map(|save| save.agent);
-        match answered {
-            Ok(()) => self.remember_first_session_agent(agent.as_deref()),
-            Err(error) => self.report_intro_acp_failure(error),
-        }
-        true
-    }
-
-    /// Report a wizard ACP write that did not land. The wizard page it came from
-    /// is already closed, so the failure has to surface where the user can act.
-    fn report_intro_acp_failure(&mut self, error: String) {
-        self.info_dialog = Some(InfoDialog::sized_to_fit(
-            "Structured View Not Configured",
-            &format!(
-                "The default agent the wizard picked was not saved: {error}\n\n\
-                 Run `aoe setup` to configure it, or pick the agent in the \
-                 new-session dialog."
-            ),
-        ));
     }
 }
 
@@ -871,13 +712,6 @@ impl HomeView {
 
     pub fn hit_preview(&self, col: u16, row: u16) -> bool {
         self.preview_area.contains(Position::from((col, row)))
-    }
-
-    /// Drain a theme name queued by intro-dialog clicks. `App` calls this after
-    /// `handle_dialog_click` and dispatches `Action::SetTheme`, so the live preview
-    /// applies through the same path as the keyboard route.
-    pub fn take_pending_intro_theme(&mut self) -> Option<String> {
-        self.pending_intro_theme.take()
     }
 
     /// The diff pane, or the whole screen while a diff modal is open.
@@ -1869,34 +1703,9 @@ impl HomeView {
         // The confirm dialog floats over settings, so it wins click routing the same way
         // the keyboard path checks `settings_close_confirm` before `settings_view`;
         // otherwise a click on Yes / No goes into settings and never reaches the modal.
-        if let Some(dialog) = &mut self.intro_dialog {
-            let click = dialog.handle_click(col, row);
-            let preview = dialog.take_pending_preview();
-            if let Some(url) = dialog.take_pending_link() {
-                self.open_link(url);
-            }
-            if let Some(result) = click {
-                match result {
-                    DialogResult::Continue => {}
-                    DialogResult::Cancel => {
-                        self.intro_dialog = None;
-                    }
-                    DialogResult::Submit(outcome) => {
-                        self.intro_dialog = None;
-                        // The seed waits for the Daemon to confirm the write.
-                        self.apply_intro_outcome(&outcome);
-                        // No pending_intro_theme: the live preview already applied
-                        // the chosen theme, and re-applying would force a
-                        // `clear_terminal` close-flash. Same as the keyboard Submit.
-                    }
-                }
-                if let Some(name) = preview {
-                    self.pending_intro_theme = Some(name);
-                }
-                return true;
-            }
-            if let Some(name) = preview {
-                self.pending_intro_theme = Some(name);
+        if let Some(dialog) = &mut self.welcome_dialog {
+            if let Some(result) = dialog.handle_click(col, row) {
+                self.pending_dialog_click_action = self.apply_welcome_result(result);
             }
             return true;
         }
@@ -2342,6 +2151,84 @@ impl HomeView {
         false
     }
 
+    /// Act on the first-run welcome. Any answer, even Skip, ends first run on both surfaces
+    /// through the Daemon's setup record; Start opens the new-session form with the goal as
+    /// its prompt, or hands off to the web setup.
+    fn apply_welcome_result(&mut self, result: DialogResult<WelcomeOutcome>) -> Option<Action> {
+        if matches!(result, DialogResult::Continue) {
+            return None;
+        }
+        if let Some(opt_in) = self
+            .welcome_dialog
+            .take()
+            .and_then(|dialog| dialog.telemetry_answer())
+        {
+            crate::tui::telemetry::set_consent(opt_in);
+        }
+        // The gate reads the local state file, so the answer sticks even if the Daemon
+        // misses the setup patches below.
+        if let Err(e) = update_app_state(|state| state.has_seen_welcome = true) {
+            tracing::warn!(target: "tui.input", "Failed to mark the welcome answered: {e}");
+        }
+        let DialogResult::Submit(outcome) = result else {
+            crate::tui::first_run::report(serde_json::json!({ "deferred": true }));
+            return None;
+        };
+        // The same consent the hooks dialog records, given up front so the first session
+        // starts without it.
+        if outcome.allow_hooks {
+            if let Err(e) = crate::session::config::update_app_state(|state| {
+                state.has_acknowledged_agent_hooks = true;
+            }) {
+                tracing::warn!(target: "tui.input", "Failed to save hook consent: {e}");
+            }
+        }
+        if outcome.pre_trust {
+            crate::tui::first_run::enable_pre_trust();
+        }
+        // The welcome no longer asks how to attach; new users get the mode it recommended.
+        if let Err(e) = update_config(|config| {
+            config.session.default_attach_mode = crate::session::AttachMode::LiveSend;
+        }) {
+            tracing::warn!(target: "tui.input", "Failed to save the attach mode: {e}");
+        }
+        let project_path = std::env::current_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        match outcome.surface {
+            Surface::Terminal => {
+                // Separate patches: a refused `finished` (the Daemon sees no agent yet)
+                // must not drop the goal.
+                crate::tui::first_run::report(serde_json::json!({
+                    "goal": outcome.goal,
+                    "project_path": project_path,
+                }));
+                crate::tui::first_run::report(serde_json::json!({ "finished": true }));
+                self.open_new_session_dialog();
+                if let Some(dialog) = &mut self.new_dialog {
+                    if !outcome.goal.is_empty() {
+                        dialog.set_prompt(outcome.goal);
+                    }
+                }
+                None
+            }
+            Surface::Browser => {
+                // `local_only`: the settings API never writes it, so it goes to the local
+                // config, which the dashboard the handoff starts then reads.
+                if outcome.allow_agent_install {
+                    if let Err(e) = update_config(|config| config.acp.allow_agent_install = true) {
+                        tracing::warn!(target: "tui.input", "Failed to allow agent installs: {e}");
+                    }
+                }
+                self.browser_handoff = Some(crate::tui::first_run::BrowserHandoff {
+                    goal: outcome.goal,
+                    project_path,
+                });
+                Some(Action::Quit)
+            }
+        }
+    }
+
     /// Act on a new-session dialog result, from a key or a click.
     fn apply_new_dialog_result(&mut self, result: DialogResult<NewSessionData>) -> Option<Action> {
         match result {
@@ -2748,37 +2635,10 @@ impl HomeView {
             return None;
         }
 
-        // Intro and changelog dialogs take priority. Intro live-previews themes as the
-        // cursor moves, so drain any queued preview and emit it as `Action::SetTheme`,
-        // letting the root App switch without round-tripping through settings.
-        if let Some(dialog) = &mut self.intro_dialog {
+        // The welcome and changelog dialogs take priority.
+        if let Some(dialog) = &mut self.welcome_dialog {
             let result = dialog.handle_key(key);
-            let preview = dialog.take_pending_preview();
-            match result {
-                DialogResult::Continue => {
-                    if let Some(name) = preview {
-                        return Some(Action::SetTheme(name));
-                    }
-                    return None;
-                }
-                DialogResult::Cancel => {
-                    self.intro_dialog = None;
-                    if let Some(name) = preview {
-                        return Some(Action::SetTheme(name));
-                    }
-                    return None;
-                }
-                DialogResult::Submit(outcome) => {
-                    self.intro_dialog = None;
-                    // The seed waits for the Daemon to confirm the write.
-                    self.apply_intro_outcome(&outcome);
-                    // No SetTheme dispatch: the live preview already applied the theme
-                    // on the picker page, and re-dispatching would re-trigger
-                    // `set_theme -> needs_redraw`, forcing the close-flash
-                    // `clear_terminal` on the next loop iteration.
-                    return None;
-                }
-            }
+            return self.apply_welcome_result(result);
         }
 
         if let Some(dialog) = &mut self.changelog_dialog {
@@ -4014,9 +3874,6 @@ impl HomeView {
     }
 
     fn open_new_from_selection(&mut self) {
-        if self.refuse_while_intro_acp_save_pending() {
-            return;
-        }
         if self.creating_stub_id.is_some() {
             self.info_dialog = Some(InfoDialog::new(
                 "Please Wait",
@@ -4082,7 +3939,6 @@ impl HomeView {
                 list_profiles_for_display().unwrap_or_else(|_| vec![current_profile.clone()]);
             let mut dialog =
                 NewSessionDialog::new(tools, existing_groups, &current_profile, profiles);
-            seed_wizard_agent(self.first_session_agent.as_deref(), &mut dialog);
             let has_prefilled_path = prefill_path.is_some();
             if let Some(path) = prefill_path {
                 dialog.set_path(path);
@@ -6359,9 +6215,6 @@ impl HomeView {
     /// The dialog itself, for a toolset already resolved: the gate has to see
     /// the bundled adapter the dialog can offer, not only the native tools.
     pub(super) fn open_new_session_dialog_with(&mut self, tools: crate::tmux::AvailableTools) {
-        if self.refuse_while_intro_acp_save_pending() {
-            return;
-        }
         if self.creating_stub_id.is_some() {
             self.info_dialog = Some(InfoDialog::new(
                 "Please Wait",
@@ -6383,9 +6236,12 @@ impl HomeView {
         let current_profile = self.config_profile();
         let profiles =
             list_profiles_for_display().unwrap_or_else(|_| vec![current_profile.clone()]);
-        let mut dialog = NewSessionDialog::new(tools, existing_groups, &current_profile, profiles);
-        seed_wizard_agent(self.first_session_agent.as_deref(), &mut dialog);
-        self.new_dialog = Some(dialog);
+        self.new_dialog = Some(NewSessionDialog::new(
+            tools,
+            existing_groups,
+            &current_profile,
+            profiles,
+        ));
     }
 
     /// Open the tips overlay from `crate::tips`, shared by the palette, the `?` screen
@@ -7266,7 +7122,7 @@ impl HomeView {
         if let Some(palette) = &mut self.command_palette {
             overlay_changed |= palette.handle_hover(col, row);
         }
-        if let Some(dialog) = &mut self.intro_dialog {
+        if let Some(dialog) = &mut self.welcome_dialog {
             overlay_changed |= dialog.handle_hover(col, row);
         }
         if let Some(dialog) = &mut self.info_dialog {
@@ -7432,6 +7288,10 @@ impl HomeView {
         // focused, a paste falling through would open a message dialog aimed at whatever
         // session was selected before the panel opened, rendering both overlays.
         if let Some(ref mut dialog) = self.skills_manager_dialog {
+            dialog.handle_paste(text);
+            return;
+        }
+        if let Some(dialog) = &mut self.welcome_dialog {
             dialog.handle_paste(text);
             return;
         }

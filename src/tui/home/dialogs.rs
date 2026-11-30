@@ -3,9 +3,53 @@
 use super::*;
 
 impl HomeView {
-    pub fn show_intro(&mut self, current_theme: &str) {
-        tracing::info!(target: "tui.dialog", dialog = "intro", "opening");
-        self.intro_dialog = Some(IntroDialog::new(current_theme, &self.detection));
+    pub fn show_welcome(&mut self) {
+        tracing::info!(target: "tui.dialog", dialog = "welcome", "opening");
+        let cwd = std::env::current_dir().unwrap_or_default();
+        let profile = self.config_profile();
+        let config =
+            crate::session::config::repo_config::resolve_config_with_repo_or_warn(&profile, &cwd);
+        // The agent the new-session form will preselect, project default included.
+        let agent = NewSessionDialog::new(
+            self.available_tools.clone(),
+            Vec::new(),
+            &profile,
+            vec![profile.clone()],
+        )
+        .selected_tool()
+        .to_string();
+        // Asked here so the first session is not stopped by the hooks consent dialog.
+        let acknowledged = crate::session::config::load_config()
+            .ok()
+            .flatten()
+            .is_some_and(|c| c.app_state.has_acknowledged_agent_hooks);
+        let agent_def = crate::session::host_hook_agent(
+            &agent,
+            &config.session.launch_command_for(&agent),
+            &config.session,
+        );
+        // A sandboxed session stages hooks in its own container and is never gated.
+        let hooks_needed = !acknowledged
+            && !config.sandbox.enabled_by_default
+            && agent_def.is_some_and(|def| {
+                crate::agents::hook_install_required(def, config.session.agent_status_hooks)
+            });
+        let trust_prompt = !config.session.pre_trust_agent_folders
+            && agent_def.is_some_and(crate::hooks::has_folder_trust_prompt);
+        self.welcome_dialog = Some(WelcomeDialog::new(crate::tui::dialogs::WelcomeContext {
+            project_label: crate::tui::first_run::project_label(&cwd),
+            agent,
+            browser_available: cfg!(feature = "web"),
+            hooks_needed,
+            trust_prompt,
+            agent_install_off: !config.acp.allow_agent_install,
+            do_not_track: crate::telemetry::do_not_track(),
+        }));
+    }
+
+    /// The browser handoff the welcome asked for, if any; the TUI runs it after it exits.
+    pub fn take_browser_handoff(&mut self) -> Option<crate::tui::first_run::BrowserHandoff> {
+        self.browser_handoff.take()
     }
 
     pub fn show_no_agents(&mut self) {
