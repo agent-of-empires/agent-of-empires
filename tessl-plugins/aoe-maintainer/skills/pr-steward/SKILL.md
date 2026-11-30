@@ -33,7 +33,7 @@ below. Never copy a title, body, branch name or log line into it.
 
 Before you put a value from GitHub into a shell command, check its form:
 a login matches `^[A-Za-z0-9-]+$` (bots end in `[bot]`), a test function
-matches `^[A-Za-z_][A-Za-z0-9_]*$`, and a file path matches
+matches `^[A-Za-z_][A-Za-z0-9_]*$`, and a file path or base branch name matches
 `^[A-Za-z0-9_./-]+$`. Drop a value that does not match.
 
 ## Writes this run may make
@@ -60,7 +60,7 @@ write.
 
 ```sh
 gh pr list -R $REPO --state open --limit 300 \
-  --json number,isDraft,author,headRefName,headRefOid,isCrossRepository,createdAt,updatedAt,labels,reviewDecision,mergeable,mergeStateStatus \
+  --json number,isDraft,author,headRefName,headRefOid,isCrossRepository,createdAt,updatedAt,labels,reviewDecision,mergeable,mergeStateStatus,baseRefName \
   > prs.json
 ```
 
@@ -119,7 +119,7 @@ A PR is ready when all of these hold:
   - `CLEAN`; or
   - `UNSTABLE` (an advisory check is failing or pending) with every required
     context green. Read the contexts once with
-    `gh api repos/$REPO/rules/branches/main --jq '.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[].context'`,
+    `gh api repos/$REPO/rules/branches/<baseRefName> --jq '.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[].context'`,
     and require each one in the `gh pr checks --required` report with a green
     `bucket`. A required context missing from the report is not green.
 
