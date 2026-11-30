@@ -27,13 +27,14 @@ fn migrate_database(path: &Path) -> Result<()> {
     if !has_events {
         return Ok(());
     }
+    // JSON1 is already required: the event store uses json_extract.
     let tagged = conn
         .execute(
             &format!(
                 "UPDATE acp_events
                     SET event_json = json_set(event_json, '{ELICITATION}.mode', 'form')
                   WHERE CASE WHEN json_valid(event_json)
-                             THEN json_extract(event_json, '$.ElicitationRequested') END IS NOT NULL
+                             THEN json_type(event_json, '{ELICITATION}') END = 'object'
                     AND CASE WHEN json_valid(event_json)
                              THEN json_extract(event_json, '{ELICITATION}.mode') END IS NULL"
             ),
@@ -163,6 +164,31 @@ mod tests {
 
         migrate_database(&path).unwrap();
         assert_eq!(stored(&path, 1), malformed);
+        assert!(stored(&path, 2).contains(r#""mode":"form""#));
+    }
+
+    #[test]
+    fn leaves_a_row_without_an_elicitation_object_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("acp_events.db");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE acp_events (session_id TEXT, seq INTEGER, event_json TEXT, ts INTEGER);",
+        )
+        .unwrap();
+        let shapeless = r#"{"ElicitationRequested":{}}"#;
+        let form = r#"{"ElicitationRequested":{"elicitation":{"nonce":"n"}}}"#;
+        for (seq, json) in [(1, shapeless), (2, form)] {
+            conn.execute(
+                "INSERT INTO acp_events VALUES ('s', ?1, ?2, 1)",
+                rusqlite::params![seq, json],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        migrate_database(&path).unwrap();
+        assert_eq!(stored(&path, 1), shapeless);
         assert!(stored(&path, 2).contains(r#""mode":"form""#));
     }
 }
