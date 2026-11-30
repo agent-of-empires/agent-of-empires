@@ -702,8 +702,8 @@ mod tests {
             other => panic!("expected reduced state, got {other:?}"),
         }
 
-        // A pre-record daemon sends task ids; the runtime protocol version
-        // gate keeps such a daemon from reaching this parser.
+        // A pre-record daemon sends task ids; the hello version check
+        // keeps such a daemon from reaching this parser.
         let legacy = frame(serde_json::json!(["t-1"]));
         assert!(matches!(parse_text(&legacy), Err(WsError::Parse)));
     }
