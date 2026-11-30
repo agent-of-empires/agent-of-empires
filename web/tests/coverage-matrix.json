@@ -3078,8 +3078,13 @@
       "id": "sidebar.nested-axis-pure",
       "kind": "vitest",
       "risk": "high",
-      "specs": ["src/lib/__tests__/sidebarGroups.test.ts"],
-      "components": ["web/src/lib/sidebarGroups.ts"]
+      "specs": ["src/lib/__tests__/sidebarGroups.test.ts", "src/components/__tests__/WorkspaceSidebarView.test.tsx"],
+      "components": [
+        "web/src/lib/sidebarGroups.ts",
+        "web/src/components/sidebar/GroupLists.tsx",
+        "web/src/components/sidebar/filterGroups.ts"
+      ],
+      "notes": "Under Repository a Group named after its repository has no header: its rows sit under the repo header after the ungrouped rows, never collapsed, still matched by the repository's name and kept by Needs you; other Groups nest (#5896)."
     },
     {
       "id": "sidebar.nested-axis-live",
@@ -3091,7 +3096,7 @@
         "web/src/hooks/useNestedSidebarGroups.ts",
         "web/src/lib/sidebarGroups.ts"
       ],
-      "notes": "Repository: Groups nest under each repository header and ungrouped rows sit straight under it."
+      "notes": "Repository: Groups nest under each repository header; ungrouped rows, and a Group named after its repository, sit straight under it."
     },
     {
       "id": "session.lifecycle",

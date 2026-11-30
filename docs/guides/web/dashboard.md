@@ -90,7 +90,7 @@ Each project header shows the project icon next to its name, with a count of the
 
 **Group by**:
 
-- **Repository** (default): a header per git repository, with your Groups nested inside it. Sessions in no Group sit directly under the repository header. A session split across Groups appears once per Group.
+- **Repository** (default): a header per git repository, with your Groups nested inside it. Sessions in no Group sit directly under the repository header. A Group named after its repository has no header of its own; its sessions sit under the repository header with the ungrouped ones, in the TUI too. A session split across Groups appears once per Group.
 - **Groups**: a header per user-defined Group, assigned in the TUI rename dialog, with `aoe group move`, or via **Move to another group** below. Ungrouped sessions sit in an **Ungrouped** bucket at the top, as in the TUI.
 
 **+ New group…** ends the Group by list, below a divider, under either grouping. It asks for a name (`/` nests it) and at least one Session of one profile, with the open Session checked, and creates the Group with those Sessions in it, so no Group starts empty.
