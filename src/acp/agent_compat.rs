@@ -154,7 +154,7 @@ impl ProxyCompat {
         if let Some(min) = &self.min_version {
             let version = parse_adapter_version(&info.version)
                 .map_err(|_| format!("adapter version `{}` is not valid semver", info.version))?;
-            if version < *min {
+            if version.cmp_precedence(min).is_lt() {
                 return Err(format!(
                     "adapter version {version} does not satisfy >={min}"
                 ));
@@ -690,6 +690,7 @@ mod tests {
             ("2.0.0", "2.1.0-rc.1", true),
             ("2.0.0-alpha.1", "2.1.0-beta.1", true),
             ("2.0.0", "2.0.0", true),
+            ("2.0.0+b1", "2.0.0", true),
             ("2.0.0", "1.9.9", false),
             ("2.0.0", "2.0.0-rc.1", false),
         ] {
