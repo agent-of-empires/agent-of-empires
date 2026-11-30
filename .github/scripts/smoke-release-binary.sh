@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+# Smoke-run a packaged release binary exactly as a user would get it.
+#
+# Usage: smoke-release-binary.sh <tarball> <binary-name> <expected-version> [command prefix...]
+#   e.g. smoke-release-binary.sh dist/aoe-darwin-amd64.tar.gz aoe-darwin-amd64 1.2.3 arch -x86_64
+#
+# Runs with a throwaway HOME and tmux socket, and a loopback daemon on a free
+# port. Needs python3, curl, tar and tmux on PATH.
+set -euo pipefail
+
+if [ "$#" -lt 3 ]; then
+  echo "usage: $0 <tarball> <binary-name> <expected-version> [command prefix...]" >&2
+  exit 2
+fi
+TARBALL="$1"
+NAME="$2"
+EXPECTED="$3"
+shift 3
+# Optional command prefix, e.g. `arch -x86_64`.
+PREFIX=("$@")
+
+# Short path: the daemon's Unix socket path must fit in 104 bytes on macOS.
+TMP="$(mktemp -d /tmp/aoe-smoke.XXXXXX)"
+export HOME="$TMP/home"
+export AOE_TMUX_SOCKET="$TMP/tmux.sock"
+mkdir -p "$HOME" "$TMP/pkg" "$TMP/bin"
+# The daemon only recognizes its own process when the executable is named `aoe`.
+BIN="$TMP/bin/aoe"
+STARTED=0
+DEADLINE_SECONDS="${SMOKE_DEADLINE_SECONDS:-30}"
+
+# Bounded run of the binary; `timeout` is absent on stock macOS, so use python3.
+run() {
+  python3 -I -c '
+import subprocess, sys
+try:
+    sys.exit(subprocess.run(sys.argv[1:], timeout=60, stdin=subprocess.DEVNULL).returncode)
+except subprocess.TimeoutExpired:
+    print("::error::command timed out: " + " ".join(sys.argv[1:]), file=sys.stderr)
+    sys.exit(124)
+' "$@"
+}
+aoe() { run ${PREFIX[@]+"${PREFIX[@]}"} "$BIN" "$@"; }
+
+cleanup() {
+  status=$?
+  set +e
+  if [ "$status" -ne 0 ]; then
+    tail -n 40 "$HOME"/.agent-of-empires/*.log 2>/dev/null
+  fi
+  if [ "$STARTED" = 1 ]; then
+    aoe serve --stop >/dev/null 2>&1
+  fi
+  tmux -S "$AOE_TMUX_SOCKET" kill-server >/dev/null 2>&1
+  rm -rf "$TMP"
+  exit "$status"
+}
+trap cleanup EXIT
+
+fail() { echo "::error::smoke test: $*" >&2; exit 1; }
+
+echo "== extract $TARBALL"
+tar -xzf "$TARBALL" -C "$TMP/pkg"
+[ -f "$TMP/pkg/$NAME" ] || fail "binary $NAME missing from tarball"
+cp "$TMP/pkg/$NAME" "$BIN"
+chmod +x "$BIN"
+[ -f "$TMP/pkg/LICENSE" ] || fail "LICENSE missing from tarball"
+
+echo "== --version"
+OUT="$(aoe --version)"
+echo "$OUT"
+[ "${OUT##* }" = "$EXPECTED" ] || fail "version '$OUT' does not end with expected '$EXPECTED'"
+
+echo "== completion bash"
+[ -n "$(aoe completion bash)" ] || fail "completion bash printed nothing"
+
+PORT="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
+
+echo "== serve --daemon on 127.0.0.1:$PORT"
+STARTED=1
+aoe serve --daemon --host 127.0.0.1 --port "$PORT"
+
+# `aoe url` succeeds once the daemon wrote its URL file; `--status` exits non-zero until it is up.
+END=$((SECONDS + DEADLINE_SECONDS))
+until aoe serve --status >/dev/null 2>&1; do
+  [ "$SECONDS" -lt "$END" ] || fail "daemon not up after ${DEADLINE_SECONDS}s"
+  sleep 1
+done
+aoe serve --status | sed "s/token=.*/token=<redacted>/"
+
+# Token auth is the default, so the dashboard needs the daemon's own token.
+TOKEN="$(aoe url --token-only)"
+[ -n "$TOKEN" ] || fail "no auth token from 'aoe url --token-only'"
+BASE="http://127.0.0.1:$PORT"
+
+echo "== GET /"
+curl -fsS --max-time 20 -H "Authorization: Bearer $TOKEN" "$BASE/" -o "$TMP/index.html"
+ASSET="$(python3 -I - "$TMP/index.html" <<'PY'
+import re, sys
+html = open(sys.argv[1], encoding="utf-8").read()
+m = re.search(r'(?:src|href)="(/assets/[^"]+\.(?:js|css))"', html)
+print(m.group(1) if m else "")
+PY
+)"
+[ -n "$ASSET" ] || fail "no /assets/ reference in the served index.html"
+
+echo "== GET $ASSET"
+curl -fsS --max-time 20 -H "Authorization: Bearer $TOKEN" "$BASE$ASSET" -o /dev/null
+
+echo "== list --json"
+aoe list --json | python3 -I -c 'import json, sys; json.load(sys.stdin)' || fail "list --json is not valid JSON"
+
+echo "== serve --stop"
+aoe serve --stop
+STARTED=0
+echo "smoke test passed"
