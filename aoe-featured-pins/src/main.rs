@@ -1,16 +1,26 @@
 //! Adds featured-index pins for plugin releases published since the newest pinned one.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{anyhow, bail, Context, Result};
+use clap::Parser;
 use toml_edit::DocumentMut;
 
 const INDEX_PATH: &str = "plugins/featured.toml";
 const MANIFEST_FILE: &str = "aoe-plugin.toml";
 
-pub fn run(summary: Option<&Path>) {
-    match bump(Path::new(INDEX_PATH), summary) {
+/// Pin featured plugin releases newer than the newest pinned version
+#[derive(Parser)]
+struct Args {
+    /// Write one line per added pin naming the source tree it was hashed from
+    #[arg(long)]
+    summary: Option<PathBuf>,
+}
+
+fn main() {
+    let args = Args::parse();
+    match bump(Path::new(INDEX_PATH), args.summary.as_deref()) {
         Ok(0) => println!("Featured pins are current."),
         Ok(added) => println!("Added {added} pin(s) to {INDEX_PATH}."),
         Err(error) => {
@@ -267,8 +277,9 @@ fn tree_hash_at(repository: &str, tag: &str) -> Result<String, Unpinned> {
     let manifest =
         std::fs::read_to_string(tree.join(MANIFEST_FILE)).map_err(manifest_read_error)?;
     featurable(&manifest).map_err(|error| Unpinned::Skipped(format!("{error:#}")))?;
-    agent_of_empires::plugin::integrity::tree_hash(&tree)
-        .map_err(|error| Unpinned::Failed(error.context(format!("hashing {repository} at {tag}"))))
+    aoe_plugin_api::integrity::tree_hash(&tree).map_err(|error| {
+        Unpinned::Failed(anyhow!(error).context(format!("hashing {repository} at {tag}")))
+    })
 }
 
 fn failed(error: impl Into<anyhow::Error>) -> Unpinned {
