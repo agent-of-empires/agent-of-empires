@@ -389,6 +389,8 @@ struct ReplayDrain {
     report_cursor: bool,
     /// Bounds `(floor, highest)` of the baseline that put `since` outside, until taken.
     cursor_lost: Option<(Option<u64>, u64)>,
+    /// Highest seq forwarded to the client; a restart must not forward it again.
+    forwarded_through: u64,
     /// Runs before the first snapshot of each pass.
     #[cfg(test)]
     before_baseline: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
@@ -420,6 +422,7 @@ impl ReplayDrain {
             pass_floor: None,
             report_cursor: false,
             cursor_lost: None,
+            forwarded_through: 0,
             #[cfg(test)]
             before_baseline: None,
             #[cfg(test)]
@@ -520,12 +523,18 @@ impl ReplayDrain {
                 }
                 _ => self.done = true,
             }
-            return Some(fold_connect_history(
+            let forward_after = self.since.max(self.forwarded_through);
+            let to_forward = fold_connect_history(
                 events,
                 self.since,
+                forward_after,
                 folds,
                 self.forward_frames,
-            ));
+            );
+            if let Some((seq, _)) = to_forward.last() {
+                self.forwarded_through = *seq;
+            }
+            return Some(to_forward);
         }
     }
 }
@@ -624,6 +633,7 @@ async fn seed_identity(state: &AppState, session_id: &str) -> (AgentName, Option
 fn fold_connect_history(
     entries: Vec<(u64, Event)>,
     since: u64,
+    forward_after: u64,
     folds: &mut ConnectionFolds<'_>,
     forward_frames: bool,
 ) -> Vec<(u64, Event)> {
@@ -635,7 +645,7 @@ fn fold_connect_history(
         } else {
             folds.transcript.apply_event(seq, &event);
         }
-        if seq > since && forward_frames {
+        if seq > forward_after && forward_frames {
             let _ = folds.reduced.apply_event(seq, event.clone());
             to_forward.push((seq, event));
         } else {
@@ -1141,7 +1151,7 @@ mod tests {
             cold: &mut cold,
             last_applied_seq: 0,
         };
-        let forwarded = fold_connect_history(history.clone(), 4, &mut folds, true);
+        let forwarded = fold_connect_history(history.clone(), 4, 4, &mut folds, true);
 
         assert!(forwarded.is_empty(), "nothing new to forward");
         assert_eq!(folds.last_applied_seq, 4);
@@ -1175,7 +1185,7 @@ mod tests {
             cold: &mut cold_cache,
             last_applied_seq: 0,
         };
-        let forwarded = fold_connect_history(history, 0, &mut cold_folds, true);
+        let forwarded = fold_connect_history(history, 0, 0, &mut cold_folds, true);
         assert_eq!(forwarded.len(), 4);
         assert!(!cold_folds.transcript.rows().is_empty());
         assert_eq!(cold_folds.reduced.available_commands.len(), 1);
@@ -1236,7 +1246,7 @@ mod tests {
             cold: &mut cold,
             last_applied_seq: 0,
         };
-        fold_connect_history(retained, 5, &mut folds, true);
+        fold_connect_history(retained, 5, 5, &mut folds, true);
         assert_eq!(folds.reduced.session_notices[0].id, "notice-5");
     }
 
@@ -1259,7 +1269,7 @@ mod tests {
             cold: &mut cold,
             last_applied_seq: 0,
         };
-        fold_connect_history(history, 1, &mut folds, true);
+        fold_connect_history(history, 1, 1, &mut folds, true);
         let rows = folds.transcript.rows();
         assert_eq!(rows.len(), 1);
         assert!(rows[0].message_start);
@@ -1339,7 +1349,7 @@ mod tests {
             if stored_terminal {
                 history.extend(suffix.clone());
             }
-            let forwarded = fold_connect_history(history, 6, &mut folds, true);
+            let forwarded = fold_connect_history(history, 6, 6, &mut folds, true);
             assert_eq!(
                 forwarded.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
                 if stored_terminal { vec![7, 8] } else { vec![] }
@@ -2096,6 +2106,35 @@ mod tests {
             vec![1, 2, 5, 6, 7, 8],
             "no retained row is skipped"
         );
+    }
+
+    #[tokio::test]
+    async fn paged_drain_forwards_a_pinned_event_once_across_a_restart() {
+        let store = Arc::new(crate::acp::event_store::EventStore::temporary_for_test(4).unwrap());
+        store
+            .record(
+                "s-1",
+                1,
+                &Event::AcpSessionAssigned {
+                    acp_session_id: "a".into(),
+                },
+            )
+            .unwrap();
+        for seq in 2..=4 {
+            store.record("s-1", seq, &Event::ThinkingStarted).unwrap();
+        }
+        // Rows 5..8 prune 2..4 after the first page; the pinned row 1 survives into the second pass.
+        let writer = Arc::clone(&store);
+        let (forwarded, last, restarts, incomplete) = drain_history(store, move |after| {
+            if after == 0 {
+                for seq in 5..=8 {
+                    writer.record("s-1", seq, &Event::ThinkingStarted).unwrap();
+                }
+            }
+        })
+        .await;
+        assert_eq!((restarts, last, incomplete), (1, 8, false));
+        assert_eq!(forwarded, vec![1, 2, 5, 6, 7, 8]);
     }
 
     #[tokio::test]
