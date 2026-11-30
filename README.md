@@ -47,24 +47,6 @@ in.
   </tr>
 </table>
 
-## The building blocks
-
-[Sessions](https://www.agent-of-empires.com/docs/quick-start/) that outlive
-your terminal, [worktrees](https://www.agent-of-empires.com/guides/worktrees/)
-and [sandboxes](https://www.agent-of-empires.com/guides/sandbox/) to run agents
-in parallel and unattended, [profiles](https://www.agent-of-empires.com/docs/guides/configuration/#profiles),
-the [structured view](https://www.agent-of-empires.com/docs/structured-view/)
-with background tasks and workflows,
-[suggested sessions](https://www.agent-of-empires.com/guides/suggested-sessions/),
-[plugins](https://www.agent-of-empires.com/docs/plugins/), and a local daemon
-with a [web dashboard](https://www.agent-of-empires.com/guides/web-dashboard/)
-you can reach from your phone. What each one does is on the
-[docs home](https://www.agent-of-empires.com/docs/#the-building-blocks).
-
-**Solo builders** run one daemon on a machine they own. **Teams** add
-[CityHall](https://github.com/agent-of-empires/cityhall), which brings users,
-SSO and roles, and runs one aoe per person.
-
 ## Special thanks
 
 <p align="center">
