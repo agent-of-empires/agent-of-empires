@@ -1340,7 +1340,9 @@ fn acp_package_name_ok(package: &str) -> bool {
         },
         None => package,
     };
-    !name.is_empty() && !name.contains(['/', '@']) && !package.contains(char::is_whitespace)
+    !matches!(name, "" | "." | "..")
+        && !name.contains(['/', '@'])
+        && !package.contains(char::is_whitespace)
 }
 
 /// A release asset or target name: one nonblank segment of printable characters.
