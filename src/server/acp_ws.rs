@@ -561,12 +561,13 @@ async fn drain_replay_into_socket(
     let session_id = drain.session_id.clone();
     let session_id = session_id.as_str();
     let since = drain.since;
-    let mut reported = false;
+    // Set once a raw frame moves the client cursor past the last loss notice.
+    let mut forwarded_since_report = false;
     // Folds from seq 0, not from `since`, so state is rebuilt; only `seq > since` is forwarded.
     while let Some(to_forward) = drain.next_page(folds).await {
         // The snapshot is rebuilt from retained rows; tell the client its cursor is stale.
         if let Some((lowest, highest)) = drain.cursor_lost.take() {
-            reported = true;
+            forwarded_since_report = false;
             send_cursor_lost(socket, since, lowest, highest).await;
         }
         for (seq, event) in to_forward {
@@ -588,11 +589,12 @@ async fn drain_replay_into_socket(
                 return Some(sent);
             }
             sent += 1;
+            forwarded_since_report = true;
         }
     }
     if drain.incomplete {
-        // The client's cursor already follows the frames forwarded before the failure.
-        if !reported && drain.forwarded_through > 0 {
+        // The client's cursor follows the frames forwarded since the last loss notice.
+        if forwarded_since_report {
             send_cursor_lost(socket, since, None, drain.forwarded_through).await;
         }
         return None;
@@ -2338,6 +2340,112 @@ mod tests {
             server.abort();
             let _ = server.await;
         }
+    }
+
+    /// Run `drain` into a socket as an incomplete-replay connect would; return all text frames
+    /// up to the close.
+    async fn collect_replay_frames(
+        make_drain: impl Fn() -> ReplayDrain + Clone + Send + Sync + 'static,
+    ) -> Vec<serde_json::Value> {
+        use futures_util::StreamExt;
+        let router = axum::Router::new().route(
+            "/",
+            axum::routing::get(move |ws: WebSocketUpgrade| {
+                let make_drain = make_drain.clone();
+                std::future::ready(ws.on_upgrade(move |mut socket| async move {
+                    let drain = make_drain();
+                    let seed = (AgentName(String::new()), None);
+                    let mut reduced = AcpState::new(AcpSessionId("s-1".into()), seed.0, seed.1);
+                    let mut transcript = TranscriptModel::new();
+                    let mut cold = ColdFieldCache::default();
+                    let mut folds = ConnectionFolds {
+                        reduced: &mut reduced,
+                        transcript: &mut transcript,
+                        cold: &mut cold,
+                        last_applied_seq: 0,
+                    };
+                    let done = drain_replay_into_socket(
+                        &mut socket,
+                        drain,
+                        SnapshotProjection::default(),
+                        &mut folds,
+                    )
+                    .await;
+                    if done.is_none() {
+                        let _ = socket
+                            .send(Message::Close(Some(replay_incomplete_close())))
+                            .await;
+                    }
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/"))
+            .await
+            .unwrap();
+        let mut frames = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while let Some(message) = socket.next().await {
+                match message.unwrap() {
+                    tokio_tungstenite::tungstenite::Message::Text(text) => {
+                        frames.push(serde_json::from_str(&text).unwrap());
+                    }
+                    tokio_tungstenite::tungstenite::Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("socket closes");
+        server.abort();
+        let _ = server.await;
+        frames
+    }
+
+    #[tokio::test]
+    async fn incomplete_replay_resets_the_cursor_again_after_frames_following_a_loss_notice() {
+        let store = Arc::new(crate::acp::event_store::EventStore::temporary_for_test(4).unwrap());
+        for seq in 1..=8 {
+            store.record("s-1", seq, &Event::ThinkingStarted).unwrap();
+        }
+        // Retained 5..8; since 2 is outside, so a loss notice precedes frames 5 and 6.
+        let frames = collect_replay_frames(move || {
+            let seed = (AgentName(String::new()), None);
+            let mut drain = ReplayDrain::new(Arc::clone(&store), "s-1", 2, true, seed);
+            drain.page_rows = 2;
+            drain.report_cursor = true;
+            let breaker = Arc::clone(&store);
+            drain.between_reads = Some(Arc::new(move |after| {
+                if after == 0 {
+                    breaker.test_set_unavailable(true);
+                }
+            }));
+            drain
+        })
+        .await;
+        let shapes: Vec<(String, u64)> = frames
+            .iter()
+            .map(|f| {
+                let kind = f["kind"].as_str().unwrap_or("event").to_string();
+                let seq = f["seq"].as_u64().or(f["highest_seq"].as_u64()).unwrap_or(0);
+                (kind, seq)
+            })
+            .collect();
+        let lost = "cursor_outside_retained_history".to_string();
+        assert_eq!(
+            shapes,
+            vec![
+                (lost.clone(), 8),
+                ("event".into(), 5),
+                ("event".into(), 6),
+                (lost, 6)
+            ]
+        );
+        assert!(frames[3]["lowest_seq"].is_null());
     }
 
     #[tokio::test]
