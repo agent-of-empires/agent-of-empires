@@ -614,14 +614,14 @@ mod tests {
     fn schema_version_gates_mcp_servers() {
         let mcp = "[[mcp_servers]]\nname = \"a\"\nurl = \"https://e/mcp\"\n";
         let cases = [
-            (format!("schema_version = 1\n"), None),
+            ("schema_version = 1\n".to_string(), None),
             (format!("schema_version = 2\n{mcp}"), None),
-            (format!("schema_version = 2\n"), None),
+            ("schema_version = 2\n".to_string(), None),
             (
                 format!("schema_version = 1\n{mcp}"),
                 Some("schema_version 2"),
             ),
-            (format!("schema_version = 3\n"), Some("unsupported")),
+            ("schema_version = 3\n".to_string(), Some("unsupported")),
         ];
         for (raw, refused) in cases {
             let result = CityHallBundle::from_toml(&raw).map_err(|e| e.to_string());
