@@ -4,7 +4,7 @@ A flaky test leaves only its failing run as evidence, and a plain rerun usually 
 
 ## Rerun with debug logging
 
-In the GitHub Actions run, use **Re-run jobs, Enable debug logging**. The `Cargo Test` jobs then set `RUST_BACKTRACE=full`, `RUST_LOG=debug` and print each failure immediately (`.github/actions/debug-rerun`). A normal run is unchanged.
+In the GitHub Actions run, use **Re-run jobs, Enable debug logging**. The `Cargo Test` jobs then set `RUST_BACKTRACE=full` and print each failure immediately (`.github/actions/debug-rerun`). A normal run is unchanged.
 
 ## Print state when a test fails
 

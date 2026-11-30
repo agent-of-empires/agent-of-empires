@@ -12,6 +12,5 @@ runs:
       run: |
         {
           echo "RUST_BACKTRACE=full"
-          echo "RUST_LOG=debug"
           echo "NEXTEST_FAILURE_OUTPUT=immediate-final"
         } >> "$GITHUB_ENV"

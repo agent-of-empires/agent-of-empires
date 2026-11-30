@@ -23,7 +23,10 @@ pub(crate) fn on_panic<F: Fn() -> String>(label: &'static str, extra: F) -> Diag
 impl<F: Fn() -> String> Drop for Diag<F> {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            eprintln!("{}", report(self.label, &(self.extra)()));
+            // A panic here would abort and hide the test's own failure.
+            let extra = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.extra)()))
+                .unwrap_or_else(|_| "the state closure panicked".into());
+            eprintln!("{}", report(self.label, &extra));
         }
     }
 }
