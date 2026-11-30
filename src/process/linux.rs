@@ -2533,9 +2533,14 @@ fn read_children_map() -> Option<(HashMap<u32, Vec<u32>>, bool)> {
         // `comm` may hold arbitrary bytes, so read lossily; only a vanished entry is skipped.
         let content = match fs::read(&stat_path) {
             Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => {
-                complete = false;
+            Err(error) if process_disappeared(&error) => continue,
+            Err(error) => {
+                use std::os::unix::fs::MetadataExt as _;
+                let owner = entry.metadata().ok().map(|metadata| metadata.uid());
+                // A foreign entry hidden by hidepid cannot be our descendant.
+                if !foreign_process_permission_error(&error, owner, unsafe { libc::geteuid() }) {
+                    complete = false;
+                }
                 continue;
             }
         };
@@ -3332,7 +3337,7 @@ pub(super) fn process_parent(pid: u32) -> anyhow::Result<Option<u32>> {
     match fs::read(format!("/proc/{pid}/stat")) {
         Ok(stat) => Ok(parse_stat_field(&String::from_utf8_lossy(&stat), 3)
             .and_then(|ppid| u32::try_from(ppid).ok())),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) if process_disappeared(&error) => Ok(None),
         Err(error) => Err(error.into()),
     }
 }
@@ -3427,6 +3432,21 @@ impl super::SleepInhibit for SystemdInhibitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reaped_process_is_gone_not_unreadable() {
+        for (errno, gone) in [
+            (libc::ENOENT, true),
+            (libc::ESRCH, true),
+            (libc::EACCES, false),
+            (libc::EIO, false),
+        ] {
+            assert_eq!(
+                process_disappeared(&std::io::Error::from_raw_os_error(errno)),
+                gone
+            );
+        }
+    }
 
     #[test]
     fn an_unreadable_fd_census_grants_no_capture_budget() {
