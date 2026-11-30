@@ -19,6 +19,19 @@ const SCHEMA = [
   profile_overridable,
   validation: { rule: "none" },
 }));
+// The New Session wizard's "Change in Settings" link targets this advanced, elevation-gated field.
+SCHEMA.push({
+  section: "acp",
+  field: "allowed_agents",
+  label: "allowed_agents",
+  widget: { kind: "list" },
+  advanced: true,
+  category: "acp",
+  description: "",
+  web_write: { policy: "requires_elevation", reason: "restricts which coding agents a session may run" },
+  profile_overridable: false,
+  validation: { rule: "str_list" },
+} as (typeof SCHEMA)[number]);
 
 vi.mock("../../lib/api", () => ({
   fetchSuggestions: vi.fn(() => Promise.resolve(null)),
@@ -27,7 +40,7 @@ vi.mock("../../lib/api", () => ({
   fetchSuggestionMappings: vi.fn(() => Promise.resolve(null)),
   fetchProfiles: vi.fn(() => Promise.resolve([{ name: "main", is_default: true }])),
   getSandboxLoginStatus: vi.fn(() => Promise.resolve(null)),
-  fetchSettings: vi.fn(() => Promise.resolve({ sandbox: {}, updates: {} })),
+  fetchSettings: vi.fn(() => Promise.resolve({ sandbox: {}, updates: {}, acp: {} })),
   getSettingsSchema: vi.fn(() => Promise.resolve(SCHEMA)),
   updateProfileSettings: vi.fn(() => Promise.resolve("committed" as const)),
   updateSettings: vi.fn(() => Promise.resolve("committed" as const)),
@@ -98,12 +111,16 @@ describe("SettingsView navigation", () => {
   describe("?field= deep link", () => {
     const highlighted = () => document.querySelector(".animate-settings-highlight");
 
-    it("highlights and scrolls to the row on the open tab", async () => {
+    it.each([
+      ["sandbox", "sandbox.enabled_by_default"],
+      // Advanced: a closed fold renders no rows, so the highlight proves it opened.
+      ["structured-view", "acp.allowed_agents"],
+    ])("highlights and scrolls to the row on the open tab: %s", async (tab, field) => {
       const scrollIntoView = vi.fn();
       Element.prototype.scrollIntoView = scrollIntoView;
-      renderView("sandbox", "sandbox.enabled_by_default");
+      renderView(tab, field);
       await waitFor(() => expect(scrollIntoView).toHaveBeenCalled());
-      expect(highlighted()?.getAttribute("data-settings-field")).toBe("sandbox.enabled_by_default");
+      expect(highlighted()?.getAttribute("data-settings-field")).toBe(field);
     });
 
     it("refocuses when the same field returns after it was dropped (browser Back)", async () => {
