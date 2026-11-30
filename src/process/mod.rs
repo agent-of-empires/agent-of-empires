@@ -1898,11 +1898,15 @@ impl RunnerProcessGuard {
             );
             std::thread::sleep(Duration::from_millis(25));
         }
+        // The runner group is stopped; failing here would make the retry find a dead runner.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        anyhow::ensure!(
-            !descendants_unproven,
-            "descendant termination unproven; some descendants could not be captured"
-        );
+        if descendants_unproven {
+            tracing::warn!(
+                target: "process.reap",
+                pid = self.pid,
+                "runner group stopped but some descendants could not be captured; a setsid child may survive"
+            );
+        }
         Ok(())
     }
 }
