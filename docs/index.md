@@ -4,7 +4,7 @@
 
 Building blocks for your own software factory. AoE runs AI coding agents on your machine, each in a persistent session on its own branch, optionally in a container. Assemble the pieces once, steer from the terminal or a browser, and the agents keep building while you are away.
 
-The factory is yours. It runs locally on Linux or macOS, drives the agent CLIs you already use, and needs no account or hosted service, so no platform can reprice it or lock you in. Sessions are tmux sessions and files in your own app directory.
+The factory is yours. It runs locally on Linux or macOS, drives the agent CLIs you already use, and needs no account or hosted service, so no platform can reprice it or lock you in. Sessions run in tmux or under persistent workers, and their state is files in your own app directory.
 
 ## See it in action
 

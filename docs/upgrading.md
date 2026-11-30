@@ -92,4 +92,3 @@ If a live unknown unit blocks recovery:
 5. Run `aoe migrate` again for fresh complete manager and kernel proof. Only proven absence resolves unknown scope debt. Captured owned units and all process-birth, native-runtime, producer and filesystem authority remain unchanged.
 
 If complete absence or original ownership cannot be established, recovery remains fenced. Do not remove evidence to make it pass.
-
