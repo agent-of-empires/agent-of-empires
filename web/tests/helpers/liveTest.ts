@@ -1,7 +1,7 @@
 // Playwright fixtures for live-backend tests. Each fixture spawns an isolated
 // `aoe serve` and stops it at teardown; `spawnServe` takes custom options.
 
-import { existsSync, readFileSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readSync } from "node:fs";
 import { join } from "node:path";
 import { test as base, expect, type Page, type TestInfo } from "@playwright/test";
 import { spawnAoeServe, type ServeHandle, type SpawnOptions } from "./aoeServe";
@@ -90,12 +90,23 @@ export async function bootDashboard(page: Page, handle: ServeHandle, path = "/")
   }
 }
 
-/** The tail of the server's stdout and stderr; read before the server's HOME is deleted. */
+const SERVE_LOG_TAIL_BYTES = 64_000;
+
+/** The tail of the server's stdout and stderr; a noisy log is never read whole. */
 function readServeLog(home: string): string {
   const log = join(home, "serve.log");
   if (!existsSync(log)) return `no serve.log under ${home}`;
   try {
-    return readFileSync(log, "utf8").slice(-64_000);
+    const fd = openSync(log, "r");
+    try {
+      const size = fstatSync(fd).size;
+      const length = Math.min(size, SERVE_LOG_TAIL_BYTES);
+      const buffer = Buffer.alloc(length);
+      readSync(fd, buffer, 0, length, size - length);
+      return buffer.toString("utf8");
+    } finally {
+      closeSync(fd);
+    }
   } catch (error) {
     return `could not read ${log}: ${error instanceof Error ? error.message : String(error)}`;
   }
@@ -117,25 +128,23 @@ export const test = base.extend<LiveFixtures>({
       handles.push({ handle, acp: opts.acp });
       return handle;
     });
-    if (testInfo.status !== testInfo.expectedStatus) {
+    const testFailed = testInfo.status !== testInfo.expectedStatus;
+    if (testFailed) {
       for (const { handle, acp } of handles) {
         if (acp) await attachServeDiagnostics(testInfo, handle).catch(() => {});
-        await attachServeLog(testInfo, readServeLog(handle.home)).catch(() => {});
       }
     }
     // A successful stop() deletes HOME, so snapshot first; a failed stop() keeps it, so re-read for its shutdown output.
-    const logs = handles.map(({ handle }) => readServeLog(handle.home));
+    const snapshots = handles.map(({ handle }) => readServeLog(handle.home));
     const results = await Promise.allSettled(handles.map(({ handle }) => handle.stop()));
     const errors = results.flatMap((r) => (r.status === "rejected" ? [r.reason] : []));
-    if (errors.length) {
-      if (testInfo.status === testInfo.expectedStatus) {
-        for (const [i, result] of results.entries()) {
-          const log = result.status === "rejected" ? readServeLog(handles[i].handle.home) : logs[i];
-          await attachServeLog(testInfo, log).catch(() => {});
-        }
+    if (testFailed || errors.length) {
+      for (const [i, result] of results.entries()) {
+        const log = result.status === "rejected" ? readServeLog(handles[i].handle.home) : snapshots[i];
+        await attachServeLog(testInfo, log).catch(() => {});
       }
-      throw new AggregateError(errors, "live server teardown failed");
     }
+    if (errors.length) throw new AggregateError(errors, "live server teardown failed");
   },
   serve: async ({ spawnServe }, use) => use(await spawnServe()),
   servePassphrase: async ({ spawnServe }, use) => use(await spawnServe({ authMode: "passphrase" })),
