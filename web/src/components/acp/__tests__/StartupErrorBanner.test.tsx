@@ -65,6 +65,7 @@ function renderBanner({
   switchable = true,
   acpWorkerState = "absent",
   retriedError = null,
+  restartFailed = false,
   restartEpoch = 0,
   onRetryStarted,
   onRetryFailed,
@@ -74,6 +75,7 @@ function renderBanner({
   switchable?: boolean;
   acpWorkerState?: AcpWorkerState;
   retriedError?: string | null;
+  restartFailed?: boolean;
   restartEpoch?: number;
   onRetryStarted?: (epoch: number, message: string) => void;
   onRetryFailed?: (epoch: number, detail: string) => void;
@@ -84,6 +86,7 @@ function renderBanner({
       message={message}
       acpWorkerState={acpWorkerState}
       retriedError={retriedError}
+      restartFailed={restartFailed}
       restartEpoch={restartEpoch}
       onRetryStarted={onRetryStarted}
       onRetryFailed={onRetryFailed}
@@ -270,6 +273,16 @@ describe("StartupErrorBanner layout", () => {
     const { findByTestId } = renderBanner({ onSwitchToTerminal: onSwitch });
     fireEvent.click(await findByTestId("startup-error-banner-terminal"));
     expect(onSwitch).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    [true, "Any message you sent was stopped. Send it again once Claude is ready."],
+    [false, null],
+  ])("with a failed restart %s, says to send it again", async (restartFailed, caption) => {
+    stubApi({ info: json(claude()) });
+    const { findByText, queryByTestId } = renderBanner({ restartFailed });
+    await findByText("Claude couldn't start in Structured view");
+    expect(queryByTestId("startup-error-banner-sent-stopped")?.textContent ?? null).toBe(caption);
   });
 });
 

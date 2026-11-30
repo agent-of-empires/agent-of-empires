@@ -379,7 +379,22 @@ describe("StartupWaitLine", () => {
     await owner.respond(status, body);
     expect(screen.queryByTestId("startup-wait-line")).toBeNull();
     expect(screen.getByRole("button", { name: "Reconnect" })).toBeTruthy();
-    expect(restartFailure()).toBe(`Restart failed: Server returned ${status}. ${body}`);
+    expect(restartFailure()).toBe(
+      `Restart failed: Server returned ${status}. ${body} Any message you sent was stopped. Send it again once you reconnect.`,
+    );
+  });
+
+  it("tells the startup error banner to send again when the replacement fails before the restart answers", async () => {
+    const owner = renderOwner();
+    owner.dispatch(frame(2, { Stopped: { reason: "user_stopped" } }));
+    owner.dispatch(
+      frame(3, { AgentStartupError: { message: 'Failed to start structured view agent "claude": boom' } }),
+    );
+    await owner.respond(500, "restart spawn failed: boom");
+    expect(screen.getByTestId("startup-error-banner-sent-stopped").textContent).toContain(
+      "Send it again once claude is ready.",
+    );
+    expect(restartFailure()).toBeNull();
   });
 
   it("leaves a refusal before the stop on the line, not on a later stop's banner", async () => {
