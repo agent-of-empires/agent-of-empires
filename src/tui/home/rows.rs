@@ -78,6 +78,26 @@ fn hide_repeated_repository_headers(items: Vec<Item>) -> Vec<Item> {
     out
 }
 
+/// Orders each repository header's own rows as the web does: ungrouped sessions, then those
+/// of the Group named after the repository, each bucket keeping its sort.
+fn ungrouped_rows_first(items: &mut [Item], in_repository_group: impl Fn(&str) -> bool) {
+    let mut at = 0;
+    while at < items.len() {
+        let start = at + 1;
+        let mut end = start;
+        if matches!(items[at], Item::Group { depth: 0, .. }) {
+            while matches!(items.get(end), Some(Item::Session { depth: 1, .. })) {
+                end += 1;
+            }
+            items[start..end].sort_by_key(|item| match item {
+                Item::Session { id, .. } => in_repository_group(id),
+                _ => false,
+            });
+        }
+        at = end.max(start);
+    }
+}
+
 /// Header path to profile to the number of its sessions that need you.
 #[derive(Default)]
 pub(super) struct NeedsYouCounts(HashMap<String, HashMap<String, usize>>);
@@ -606,6 +626,10 @@ impl HomeView {
             ranked.as_deref().unwrap_or(&grouped),
             self.sort_order,
         ));
+        ungrouped_rows_first(&mut items, |id| {
+            self.get_instance(id)
+                .is_some_and(|inst| !inst.scratch && inst.group_path == project_group_key(inst))
+        });
         if let Some(paths) = listed_paths {
             items.retain(|item| match item {
                 Item::Group { path, .. } => paths.contains(path),
