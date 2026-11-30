@@ -144,6 +144,7 @@ export function StartupErrorScreen({
       (containerDownFor === detail && install.errorCode === "container_not_running"));
   // A manual step can't run in a stopped container; Check again respawns the worker, which starts it.
   const manualWaitsOnContainer = !webInstall && info?.install_blocked === "container_not_running";
+  const protocolWaitsOnContainer = side === "adapter_older" && info?.install_blocked === "container_not_running";
   const updating = install.state === "installing";
   const busy = respawnState === "retrying" || updating;
   // A stopped container, even one reported after the failure, has its own screen; every other failed update gets this card.
@@ -261,8 +262,9 @@ export function StartupErrorScreen({
         <>
           {failsAgain && (
             <p data-testid="startup-error-fails-again" className="mt-3 text-sm text-status-error-text">
-              The update finished, but the adapter still fails the check, so the install didn't change the version it
-              reports. Run the command below by hand, then Check again.
+              {adapterNewer
+                ? "The update finished, but the new adapter is newer than this AoE, so AoE needs updating instead. Follow the steps below."
+                : "The update finished, but the adapter still fails the check, so the install didn't change the version it reports. Run the command below by hand, then Check again."}
             </p>
           )}
           {containerDown && (
@@ -301,18 +303,19 @@ export function StartupErrorScreen({
               </>
             ) : side === "adapter_older" && detail.kind === "unsupported_protocol_version" ? (
               <>
+                {protocolWaitsOnContainer && <Step n={1} title="Click Check again to start the container" />}
                 <Step
-                  n={1}
+                  n={protocolWaitsOnContainer ? 2 : 1}
                   title={
                     sandboxed
                       ? "Update the adapter inside this Session's container"
                       : "Update the adapter on the Daemon's machine"
                   }
                 >
-                  Install a version that speaks ACP protocol {protocolLabel(detail.expected)}; this one speaks{" "}
-                  {protocolLabel(detail.received)}.
+                  {protocolWaitsOnContainer ? "Once it's running, install" : "Install"} a version that speaks ACP
+                  protocol {protocolLabel(detail.expected)}; this one speaks {protocolLabel(detail.received)}.
                 </Step>
-                {!observer && <Step n={2} title="Click Check again" />}
+                {!observer && <Step n={protocolWaitsOnContainer ? 3 : 2} title="Click Check again" />}
               </>
             ) : detail.kind === "unsupported_protocol_version" ? (
               <>

@@ -693,7 +693,7 @@ describe("StartupErrorScreen", () => {
     },
   );
 
-  it("a stopped container: Check again starts it before a manual step, and protocol steps stay", async () => {
+  it("a stopped container: Check again starts it before a manual step or an older adapter's update", async () => {
     const stopped = { ...sandbox, install_allowed: false, install_blocked: "container_not_running" } as const;
     const cases: [string, IncompatibleAgentDetail, AgentInstallInfo, string[]][] = [
       [
@@ -704,10 +704,10 @@ describe("StartupErrorScreen", () => {
         ["Click Check again to start the container", "Run this inside this Session's container"],
       ],
       [
-        "protocol",
+        "older adapter",
         ADAPTER_OLDER,
         info(stopped),
-        ["Update the adapter inside this Session's container", "Click Check again"],
+        ["Click Check again to start the container", "Update the adapter inside this Session's container"],
       ],
     ];
     for (const [label, detail, answer, steps] of cases) {
@@ -720,6 +720,9 @@ describe("StartupErrorScreen", () => {
       expectStepsNameRenderedButtons(screen, titles);
       if (label === "manual-only") {
         expect(getByTestId("startup-error-install-command").textContent).toContain(OPENCODE_COMMAND);
+      } else {
+        expect(getByTestId("startup-error-step-2").textContent).toContain("Once it's running, install a version");
+        expect(getByTestId("startup-error-step-3").textContent).toContain("Click Check again");
       }
       cleanup();
     }
@@ -820,6 +823,18 @@ describe("StartupErrorScreen", () => {
       "the install didn't change the version it reports",
     );
     expect(view.getByTestId("startup-error-install-command").textContent).toBe(IN_CONTAINER);
+  });
+
+  it("fails again as a newer adapter: the banner sends the update to AoE", async () => {
+    installAcpAgent.mockResolvedValue(installOk());
+    const view = await renderScreen(incompatible(), info({ ...sandbox, ...allowed }));
+    fireEvent.click(view.getByTestId("startup-error-update-restart"));
+    await waitFor(spawnCall);
+    view.rerender(<StartupErrorScreen detail={ADAPTER_NEWER} sessionId="s1" />);
+    const banner = view.getByTestId("startup-error-fails-again").textContent;
+    expect(banner).toContain("newer than this AoE, so AoE needs updating");
+    expect(banner).not.toContain("Check again");
+    expect(stepTitles(view.getByTestId)[0]).toBe("Update AoE on the Daemon's machine");
   });
 
   it.each([
