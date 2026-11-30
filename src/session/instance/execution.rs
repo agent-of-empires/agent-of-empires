@@ -2906,8 +2906,8 @@ impl Instance {
         anyhow::ensure!(binding.is_known() || binding.is_unattributed() || (!explicit && binding.provenance == ConversationProvenance::Preallocated),
             "conversation has not been observed or explicitly asserted; a preallocated ID is not a forkable conversation");
         // A fork pins the launch to the parent's own transcript directory, so that
-        // one store is derived from the binding rather than compared to it. The
-        // rest of the execution must still describe the same context.
+        // one store is derived from the binding rather than compared to it. Every
+        // other identity check, configuration included, still applies.
         let forking_into_the_parent_store = matches!(
             &self.resume_intent,
             ResumeIntent::Fork { from } if from == sid
@@ -2918,16 +2918,10 @@ impl Instance {
             .is_some_and(|directory| {
                 execution.stores.len() == 1
                     && Self::paths_match(&execution.stores[0], directory, &execution.filesystem)
-                    && binding.execution.as_ref().is_some_and(|bound| {
-                        bound.agent == execution.agent
-                            && bound.filesystem == execution.filesystem
-                            && bound.cwd_filesystem == execution.cwd_filesystem
-                            && Self::paths_match(
-                                &bound.cwd,
-                                &execution.cwd,
-                                &execution.cwd_filesystem,
-                            )
-                    })
+                    && binding
+                        .execution
+                        .as_ref()
+                        .is_some_and(|bound| Self::execution_matches_destination(bound, execution))
             });
         // Default may adopt a known ID after a context move when agent and filesystem agree.
         anyhow::ensure!(
@@ -5522,6 +5516,60 @@ sandbox = "unsupported"
             ),
             Err(crate::session::ForkDenied::UnlaunchedFork)
         );
+    }
+
+    /// A fork derives its one store from the parent transcript's directory, so a
+    /// parent recorded on the config root can fork into its session directory.
+    /// The rest of the identity still has to match: Pi keeps the same transcript
+    /// directory across a configuration change, and the fork must not adopt it.
+    #[test]
+    fn a_fork_into_the_parent_store_still_matches_the_configuration() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("config-a");
+        let store = config.join("sessions/project");
+        std::fs::create_dir_all(&store).unwrap();
+        let sid = "11111111-2222-4333-8444-555555555555";
+        let transcript = store.join(format!("2026-01-01T00-00-00-000Z_{sid}.jsonl"));
+        std::fs::write(
+            &transcript,
+            format!("{}\n", serde_json::json!({"type": "session", "id": sid})),
+        )
+        .unwrap();
+        let location = |path: &std::path::Path| ExecutionLocation {
+            filesystem: "host".into(),
+            path: path.to_path_buf(),
+        };
+        let binding =
+            |configuration: Vec<ExecutionLocation>, stores: Vec<PathBuf>| ExecutionBinding {
+                agent: "pi".into(),
+                stores,
+                configuration,
+                exported_default_store: Some(false),
+                cwd: root.path().to_path_buf(),
+                cwd_filesystem: "host".into(),
+                filesystem: "host".into(),
+            };
+
+        let mut inst = Instance::new("pi-fork", root.path().to_str().unwrap());
+        inst.tool = "pi".into();
+        inst.resume_intent = ResumeIntent::Fork { from: sid.into() };
+        inst.resume_binding = Some(ConversationBinding {
+            session_id: sid.into(),
+            execution: Some(binding(vec![location(&config)], vec![config.clone()])),
+            provenance: ConversationProvenance::Observed,
+            transcript_path: Some(transcript),
+        });
+        let launch = |configuration: &std::path::Path| {
+            binding(vec![location(configuration)], vec![store.clone()])
+        };
+
+        inst.validate_conversation_target(&launch(&config), Some(sid))
+            .expect("the parent's own store and context may fork");
+        let elsewhere = root.path().join("config-b");
+        let error = inst
+            .validate_conversation_target(&launch(&elsewhere), Some(sid))
+            .expect_err("a fork must not adopt a changed configuration directory");
+        assert!(error.to_string().contains("execution identity"), "{error}");
     }
 
     /// The exported `CLAUDE_CONFIG_DIR` and the store recorded on the binding
