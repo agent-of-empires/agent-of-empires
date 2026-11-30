@@ -382,7 +382,8 @@ pub fn validate(expected: ExpectedAgent, init: &InitializeResponse) -> Result<()
 }
 
 /// [`validate`] for a plugin adapter, against the compat its plugin declared. A declared
-/// `min_version` refuses an adapter that reports no `agent_info` or an empty version.
+/// `min_version` refuses an adapter that reports no `agent_info` or an empty version, and a
+/// declared `expected_agent_name` refuses one that reports no `agent_info`.
 pub fn validate_declared(
     compat: &DeclaredCompat,
     init: &InitializeResponse,
@@ -404,12 +405,16 @@ pub fn validate_declared(
         }
     };
     let Some(info) = init.agent_info.as_ref() else {
+        if let Some(expected) = compat.expected_agent_name.as_ref() {
+            return Err(StartupError::MismatchedAgentName {
+                expected: expected.clone(),
+                received: String::new(),
+                install_command,
+                auto_install: false,
+            });
+        }
         return match compat.min_version.as_ref() {
-            Some(min) => Err(unparseable(
-                compat.expected_agent_name.clone().unwrap_or_default(),
-                String::new(),
-                min,
-            )),
+            Some(min) => Err(unparseable(String::new(), String::new(), min)),
             None => Ok(()),
         };
     };
@@ -598,23 +603,33 @@ mod tests {
                 Some(("acme-adapter", "")),
                 Some("unparseable_agent_version"),
             ),
-            (None, Some("unparseable_agent_version")),
+            (None, Some("mismatched_agent_name")),
         ];
         for (info, want) in cases {
             let got = validate_declared(&compat, &init(info)).err();
             assert_eq!(got.as_ref().map(|e| e.kind()), want, "{info:?}");
         }
-        // Without a declared floor, a missing or empty version passes.
+        // Without a declared floor, an empty version passes; a missing identity does not.
         let unfloored = declared(Some("acme-adapter"), None, None);
-        for info in [Some(("acme-adapter", "")), None] {
-            assert!(
-                validate_declared(&unfloored, &init(info)).is_ok(),
-                "{info:?}"
-            );
-        }
+        assert!(validate_declared(&unfloored, &init(Some(("acme-adapter", "")))).is_ok());
+        assert_eq!(
+            validate_declared(&unfloored, &init(None))
+                .unwrap_err()
+                .kind(),
+            "mismatched_agent_name"
+        );
+        // A floor without a name refuses a missing identity as an unparseable version.
+        let floor_only = declared(None, Some("2.0.0"), None);
+        assert_eq!(
+            validate_declared(&floor_only, &init(None))
+                .unwrap_err()
+                .kind(),
+            "unparseable_agent_version"
+        );
         // No declared compat means no name or version requirement, whatever the command.
         let open = DeclaredCompat::from_declared(None).unwrap();
         assert!(validate_declared(&open, &init(Some((CLAUDE, "0.0.0")))).is_ok());
+        assert!(validate_declared(&open, &init(None)).is_ok());
         let mut old_protocol = init(None);
         old_protocol.protocol_version = ProtocolVersion::V0;
         assert_eq!(
