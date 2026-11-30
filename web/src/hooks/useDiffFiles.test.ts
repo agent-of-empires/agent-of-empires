@@ -72,7 +72,7 @@ describe("useDiffFiles", () => {
     expect(mockReportSeen).not.toHaveBeenCalled();
   });
 
-  it("reports a prefetched diff on open without waiting for revalidation", async () => {
+  it("revalidates a prefetched diff on open and reports it once", async () => {
     mockGetFiles.mockResolvedValueOnce(resp());
     const { result, rerender } = renderHook(({ enabled }) => useDiffFiles("s1", enabled), {
       initialProps: { enabled: false },
@@ -83,13 +83,13 @@ describe("useDiffFiles", () => {
     const revalidation = Promise.withResolvers<RichDiffFilesResponse>();
     mockGetFiles.mockReturnValueOnce(revalidation.promise);
     rerender({ enabled: true });
-    expect(mockReportSeen.mock.calls).toEqual([["diff_panel"]]);
+    expect(mockReportSeen).not.toHaveBeenCalled();
     expect(mockGetFiles).toHaveBeenCalledTimes(2);
     rerender({ enabled: false });
     rerender({ enabled: true });
     expect(mockGetFiles).toHaveBeenCalledTimes(2);
     await act(async () => revalidation.resolve(resp()));
-    expect(mockReportSeen).toHaveBeenCalledTimes(1);
+    expect(mockReportSeen.mock.calls).toEqual([["diff_panel"]]);
   });
 
   it("lets a load already in flight report when the panel opens, instead of superseding it", async () => {
