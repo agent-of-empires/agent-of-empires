@@ -902,6 +902,8 @@ pub struct ServeView {
     elapsed_second: Option<u64>,
     /// When Active last re-read the daemon's URLs and Funnel state.
     access_checked_at: Option<Instant>,
+    /// The observed daemon serves a `--tailnet` route, so a private route is its healthy state.
+    tailnet: bool,
 }
 
 impl ServeView {
@@ -1001,6 +1003,7 @@ impl ServeView {
             running_persists: None,
             restart_probe: RestartProbe::default(),
             access_checked_at: None,
+            tailnet: false,
             pending_launch: None,
             launch_in_flight: false,
             stop_requested: false,
@@ -1858,6 +1861,7 @@ impl ServeView {
         }
         let next = shown_reach(*mode, &observation.urls, observation.funnel);
         let mut changed = std::mem::replace(funnel, next) != next;
+        changed |= std::mem::replace(&mut self.tailnet, observation.tailnet) != observation.tailnet;
         if observation.urls != *urls {
             let label = urls.get(*url_index).map(|url| url.label.clone());
             *url_index = label
@@ -1893,6 +1897,7 @@ impl ServeView {
                     }
                 }
                 self.target = Some(snapshot.target);
+                self.tailnet = snapshot.tailnet;
                 self.control_error = None;
                 if let Some(passphrase) = snapshot.passphrase {
                     self.pending_passphrase = passphrase;
@@ -2034,6 +2039,7 @@ impl ServeView {
                             .flatten()
                     });
                     let funnel = shown_reach(*mode, &observation.urls, observation.funnel);
+                    self.tailnet = observation.tailnet;
                     self.state = ServeViewState::Active {
                         mode: *mode,
                         transport: *transport,

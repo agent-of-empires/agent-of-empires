@@ -16,7 +16,7 @@ pub struct TunnelHandle {
     port: u16,
     kind: TunnelKind,
     cancel: CancellationToken,
-    /// Tailscale only: whether `/` on the Funnel port still routes to this daemon.
+    /// Tailscale and Tailnet: whether `/` on the watched port still routes to this daemon.
     funnel: Option<FunnelRoute>,
     /// Tailnet only: removes the route if the handle is dropped without `shutdown`.
     tailnet_route: Option<TailnetRouteGuard>,
@@ -30,15 +30,18 @@ struct FunnelRoute {
     reach: tokio::sync::watch::Sender<FunnelReach>,
 }
 
-/// Whether the Funnel's `/` on its port still routes to this daemon, as the watcher last read it.
+/// Whether the watched route's `/` still routes to this daemon, as the watcher last read it.
+/// A Funnel's healthy state is `Ours`, a `--tailnet` route's is `Tailnet`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FunnelReach {
     Ours,
     /// `/` routes here but the vhost is not on the public Funnel, so only the tailnet reaches it.
     Tailnet,
+    /// A `--tailnet` route that routes here but has Funnel switched on, so the internet reaches it.
+    Public,
     /// `/` routes to another server.
     Lost,
-    /// `tailscale funnel status` was unreadable 3 times in a row.
+    /// The Tailscale status was unreadable 3 times in a row.
     Unknown,
 }
 
@@ -48,6 +51,7 @@ impl FunnelReach {
         match self {
             Self::Ours => None,
             Self::Tailnet => Some("tailnet\n"),
+            Self::Public => Some("public\n"),
             Self::Lost => Some("lost\n"),
             Self::Unknown => Some("unknown\n"),
         }
@@ -59,6 +63,7 @@ impl FunnelReach {
         match contents.map(str::trim) {
             None => Self::Ours,
             Some("tailnet") => Self::Tailnet,
+            Some("public") => Self::Public,
             Some("lost") => Self::Lost,
             Some(_) => Self::Unknown,
         }
@@ -106,7 +111,7 @@ impl TunnelHandle {
         matches!(self.kind, TunnelKind::Tailnet)
     }
 
-    /// Tailscale only: whether `/` on the Funnel port routes to this daemon, so its URL may be advertised.
+    /// Tailscale and Tailnet: whether `/` on the watched port routes to this daemon, so its URL may be advertised.
     pub fn funnel_reach(&self) -> Option<tokio::sync::watch::Receiver<FunnelReach>> {
         self.funnel.as_ref().map(|route| route.reach.subscribe())
     }
@@ -532,7 +537,12 @@ impl TunnelHandle {
             port: local_port,
             kind: TunnelKind::Tailnet,
             cancel: CancellationToken::new(),
-            funnel: None,
+            funnel: Some(FunnelRoute {
+                program: program.to_owned(),
+                host,
+                https_port: TAILNET_HTTPS_PORT,
+                reach: tokio::sync::watch::Sender::new(FunnelReach::Tailnet),
+            }),
             tailnet_route: Some(guard),
         })
     }
@@ -582,15 +592,24 @@ impl TunnelHandle {
     }
 
     /// Spawn a background task that monitors tunnel health and attempts one restart, or for
-    /// Tailscale, watches that `/` on the Funnel port still routes here.
+    /// Tailscale and Tailnet, watches that `/` on the watched port still routes here.
     pub fn spawn_health_monitor(&self) {
         if let Some(route) = &self.funnel {
-            tokio::spawn(watch_funnel(
+            let (host, port, https_port) = (route.host.clone(), self.port, route.https_port);
+            let watch = if self.is_tailnet() {
+                RouteWatch::Serve
+            } else {
+                RouteWatch::Funnel
+            };
+            tokio::spawn(watch_reach(
                 route.program.clone(),
-                route.host.clone(),
-                self.port,
-                route.https_port,
-                FUNNEL_WATCH_INTERVAL,
+                watch,
+                https_port,
+                watch.interval(),
+                move |status| match watch {
+                    RouteWatch::Funnel => root_is_ours(status, &host, port, https_port),
+                    RouteWatch::Serve => tailnet_reach(status, &host, port),
+                },
                 route.reach.clone(),
                 self.cancel.clone(),
             ));
@@ -1436,6 +1455,8 @@ fn counts_as_live<T>(connect: Option<std::io::Result<T>>) -> bool {
 
 /// How often a started daemon re-reads `tailscale funnel status` for a takeover of `/` on the Funnel port.
 const FUNNEL_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+/// How often a started `--tailnet` daemon re-reads `tailscale serve status`.
+const TAILNET_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
 const FUNNEL_STATUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// How `host`'s vhost on `https_port` reaches `port`, or None when the status can't be read.
@@ -1475,6 +1496,19 @@ fn routes_here(proxy: &str, port: u16) -> bool {
     authority.split(['/', '?', '#']).next() == Some(format!("127.0.0.1:{port}").as_str())
 }
 
+/// How `host`'s `:443` route reaches `port` for a `--tailnet` start. A route here is meant to be
+/// private, so Funnel switched on for it is `Public`.
+fn tailnet_reach(
+    status: Option<&std::process::Output>,
+    host: &str,
+    port: u16,
+) -> Option<FunnelReach> {
+    root_is_ours(status, host, port, TAILNET_HTTPS_PORT).map(|reach| match reach {
+        FunnelReach::Ours => FunnelReach::Public,
+        other => other,
+    })
+}
+
 /// Consecutive unreadable `tailscale funnel status` reads after which the Funnel URL is withdrawn.
 const FUNNEL_UNREADABLE_LIMIT: u32 = 3;
 
@@ -1489,25 +1523,92 @@ fn next_reach(unreadable: &mut u32, read: Option<FunnelReach>) -> Option<FunnelR
     Some(read)
 }
 
-/// Re-reads the Funnel until cancelled and publishes whether `/` on its port is still this daemon's.
-/// An unreadable status keeps the last answer until [`FUNNEL_UNREADABLE_LIMIT`] in a row.
-async fn watch_funnel(
+/// Which Tailscale route a watcher reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RouteWatch {
+    /// `tailscale funnel status`, for a public Funnel.
+    Funnel,
+    /// `tailscale serve status`, for a `--tailnet` route.
+    Serve,
+}
+
+impl RouteWatch {
+    fn status_args(self) -> [&'static str; 3] {
+        match self {
+            Self::Funnel => ["funnel", "status", "--json"],
+            Self::Serve => ["serve", "status", "--json"],
+        }
+    }
+
+    fn interval(self) -> std::time::Duration {
+        match self {
+            Self::Funnel => FUNNEL_WATCH_INTERVAL,
+            Self::Serve => TAILNET_WATCH_INTERVAL,
+        }
+    }
+
+    /// Serve reads at once; a Funnel waits one interval.
+    fn reads_first(self) -> bool {
+        self == Self::Serve
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Funnel => "Funnel",
+            Self::Serve => "Serve",
+        }
+    }
+
+    fn log_change(self, next: FunnelReach, https_port: u16) {
+        let name = self.name();
+        let [subcommand, ..] = self.status_args();
+        match (self, next) {
+            (Self::Funnel, FunnelReach::Ours) => {
+                info!(target: "serve.tunnel", https_port, "Tailscale Funnel routes to this daemon again; advertising its URL")
+            }
+            (Self::Funnel, FunnelReach::Tailnet) => {
+                warn!(target: "serve.tunnel", https_port, "Tailscale Funnel is off for this daemon's host; its URL is reachable from the tailnet only")
+            }
+            (Self::Serve, FunnelReach::Tailnet) => {
+                info!(target: "serve.tunnel", https_port, "Tailscale Serve routes to this daemon again; advertising its URL")
+            }
+            (Self::Serve, FunnelReach::Public) => {
+                error!(target: "serve.tunnel", https_port, "Tailscale Funnel was switched on for this --tailnet route; the dashboard is publicly reachable, so its URL is withdrawn. Turn it off with `tailscale funnel --https={https_port} off`")
+            }
+            (_, FunnelReach::Lost) => {
+                warn!(target: "serve.tunnel", https_port, "Tailscale {name} no longer routes to this daemon, so its URL is no longer advertised")
+            }
+            (_, FunnelReach::Unknown) => {
+                warn!(target: "serve.tunnel", https_port, "Tailscale hasn't answered `tailscale {subcommand} status` {FUNNEL_UNREADABLE_LIMIT} times in a row, so the {name} URL is no longer advertised until it does")
+            }
+            // Not produced by this watch's classifier.
+            (Self::Funnel, FunnelReach::Public) | (Self::Serve, FunnelReach::Ours) => {}
+        }
+    }
+}
+
+/// Re-reads the route until cancelled and publishes what `classify` makes of each status. An
+/// unreadable status keeps the last answer until [`FUNNEL_UNREADABLE_LIMIT`] in a row.
+async fn watch_reach(
     program: std::ffi::OsString,
-    host: String,
-    port: u16,
+    watch: RouteWatch,
     https_port: u16,
     every: std::time::Duration,
+    classify: impl Fn(Option<&std::process::Output>) -> Option<FunnelReach>,
     reach: tokio::sync::watch::Sender<FunnelReach>,
     cancel: CancellationToken,
 ) {
     let mut unreadable = 0;
+    let mut first = watch.reads_first();
     loop {
-        tokio::select! {
-            _ = tokio::time::sleep(every) => {}
-            _ = cancel.cancelled() => return,
+        if !std::mem::take(&mut first) {
+            tokio::select! {
+                _ = tokio::time::sleep(every) => {}
+                _ = cancel.cancelled() => return,
+            }
         }
         let status = Command::new(&program)
-            .args(["funnel", "status", "--json"])
+            .args(watch.status_args())
             .stdin(std::process::Stdio::null())
             .kill_on_drop(true)
             .output();
@@ -1515,27 +1616,11 @@ async fn watch_funnel(
             .await
             .ok()
             .and_then(Result::ok);
-        let Some(next) = next_reach(
-            &mut unreadable,
-            root_is_ours(status.as_ref(), &host, port, https_port),
-        ) else {
+        let Some(next) = next_reach(&mut unreadable, classify(status.as_ref())) else {
             continue;
         };
         if reach.send_if_modified(|advertised| std::mem::replace(advertised, next) != next) {
-            match next {
-                FunnelReach::Ours => {
-                    info!(target: "serve.tunnel", https_port, "Tailscale Funnel routes to this daemon again; advertising its URL")
-                }
-                FunnelReach::Tailnet => {
-                    warn!(target: "serve.tunnel", https_port, "Tailscale Funnel is off for this daemon's host; its URL is reachable from the tailnet only")
-                }
-                FunnelReach::Lost => {
-                    warn!(target: "serve.tunnel", https_port, "Tailscale Funnel no longer routes to this daemon, so its URL is no longer advertised")
-                }
-                FunnelReach::Unknown => {
-                    warn!(target: "serve.tunnel", https_port, "Tailscale hasn't answered `tailscale funnel status` {FUNNEL_UNREADABLE_LIMIT} times in a row, so the Funnel URL is no longer advertised until it does")
-                }
-            }
+            watch.log_change(next, https_port);
         }
     }
 }
@@ -2329,7 +2414,7 @@ mod tests {
     }
 
     #[test]
-    fn root_is_ours_reads_whether_the_advertised_host_routes_here_and_is_public() {
+    fn the_route_classifiers_read_whether_the_advertised_host_routes_here_and_is_public() {
         let out = |code: i32, stdout: &str| {
             use std::os::unix::process::ExitStatusExt;
             std::process::Output {
@@ -2352,9 +2437,11 @@ mod tests {
             r#"{"Web":{"svc:aoe:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8081"}}}}}"#;
         let funnel_off = r#"{"Web":{"node.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8081"}}}},"AllowFunnel":{"node.ts.net:443":false}}"#;
         let funnel_elsewhere = r#"{"Web":{"node.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8081"}}}},"AllowFunnel":{"other.ts.net:443":true}}"#;
+        let no_root = r#"{"Web":{"node.ts.net:443":{"Handlers":{"/blog":{"Proxy":"http://127.0.0.1:8081"}}}}}"#;
         let cases = [
             (Some(out(0, ours)), Some(Tailnet)),
             (Some(out(0, funnel_on)), Some(Ours)),
+            (Some(out(0, no_root)), Some(Lost)),
             (Some(out(0, funnel_off)), Some(Tailnet)),
             (Some(out(0, funnel_elsewhere)), Some(Tailnet)),
             (Some(out(0, taken)), Some(Lost)),
@@ -2372,16 +2459,22 @@ mod tests {
                 want,
                 "{status:?}"
             );
+            // A tailnet route is meant to be private, so a public one is a different answer.
+            assert_eq!(
+                tailnet_reach(status.as_ref(), "node.ts.net", 8081),
+                want.map(|reach| if reach == Ours { Public } else { reach }),
+                "{status:?}"
+            );
         }
     }
 
-    /// A fake `tailscale` whose `funnel status --json` prints `state` and counts its calls.
+    /// A fake `tailscale` that prints `state` for any arguments and logs each call's arguments.
     #[cfg(unix)]
     fn status_only_tailscale(dir: &std::path::Path) -> std::path::PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let fake = dir.join("tailscale");
         let script = format!(
-            "#!/bin/sh\necho x >> '{calls}'\ncat '{state}'\n",
+            "#!/bin/sh\necho \"$*\" >> '{calls}'\ncat '{state}'\n",
             calls = dir.join("calls").display(),
             state = dir.join("state").display(),
         );
@@ -2439,12 +2532,12 @@ mod tests {
         set_state("not json");
         let (tx, mut rx) = tokio::sync::watch::channel(FunnelReach::Ours);
         let cancel = CancellationToken::new();
-        let watcher = tokio::spawn(watch_funnel(
+        let watcher = tokio::spawn(watch_reach(
             fake.into_os_string(),
-            "node.ts.net".to_owned(),
-            8081,
+            RouteWatch::Funnel,
             443,
             std::time::Duration::from_millis(10),
+            |status| root_is_ours(status, "node.ts.net", 8081, 443),
             tx,
             cancel.clone(),
         ));
@@ -2488,6 +2581,86 @@ mod tests {
             .expect("a returned route is advertised again")
             .unwrap();
 
+        cancel.cancel();
+        tokio::time::timeout(DEADLINE, watcher)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    /// The Serve watcher reads at once (its interval here is an hour), then follows the route.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_serve_watcher_reads_at_once_and_follows_funnel_and_takeovers() {
+        const DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+        let dir = tempfile::tempdir().unwrap();
+        let fake = status_only_tailscale(dir.path());
+        let route = |port: u16, funnel: bool| {
+            format!(
+                r#"{{"Web":{{"node.ts.net:443":{{"Handlers":{{"/":{{"Proxy":"http://127.0.0.1:{port}"}}}}}}}},"AllowFunnel":{{"node.ts.net:443":{funnel}}}}}"#
+            )
+        };
+        let set_state = |body: &str| std::fs::write(dir.path().join("state"), body).unwrap();
+        set_state(&route(8081, true));
+        let (tx, mut rx) = tokio::sync::watch::channel(FunnelReach::Tailnet);
+        let first = tokio::spawn(watch_reach(
+            fake.clone().into_os_string(),
+            RouteWatch::Serve,
+            443,
+            std::time::Duration::from_secs(3600),
+            |status| tailnet_reach(status, "node.ts.net", 8081),
+            tx,
+            CancellationToken::new(),
+        ));
+        tokio::time::timeout(DEADLINE, rx.wait_for(|reach| *reach == FunnelReach::Public))
+            .await
+            .expect("the first read does not wait an interval")
+            .unwrap();
+        first.abort();
+        let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap();
+        assert_eq!(calls.lines().next(), Some("serve status --json"));
+
+        // The state is still the public route, so the first read leaves Tailnet.
+        let (tx, mut rx) = tokio::sync::watch::channel(FunnelReach::Tailnet);
+        let cancel = CancellationToken::new();
+        let watcher = tokio::spawn(watch_reach(
+            fake.clone().into_os_string(),
+            RouteWatch::Serve,
+            443,
+            std::time::Duration::from_millis(10),
+            |status| tailnet_reach(status, "node.ts.net", 8081),
+            tx,
+            cancel.clone(),
+        ));
+        tokio::time::timeout(DEADLINE, rx.wait_for(|reach| *reach == FunnelReach::Public))
+            .await
+            .expect("a public route is noticed")
+            .unwrap();
+        for (state, want, why) in [
+            (
+                route(8081, false),
+                FunnelReach::Tailnet,
+                "Funnel turned off",
+            ),
+            (
+                route(8081, true),
+                FunnelReach::Public,
+                "Funnel switched on again",
+            ),
+            (route(8080, false), FunnelReach::Lost, "a takeover"),
+            (
+                "not json".to_owned(),
+                FunnelReach::Unknown,
+                "an unreadable status",
+            ),
+            (route(8081, false), FunnelReach::Tailnet, "the route back"),
+        ] {
+            set_state(&state);
+            tokio::time::timeout(DEADLINE, rx.wait_for(|reach| *reach == want))
+                .await
+                .unwrap_or_else(|_| panic!("{why} is not noticed"))
+                .unwrap();
+        }
         cancel.cancel();
         tokio::time::timeout(DEADLINE, watcher)
             .await
@@ -3218,6 +3391,7 @@ esac
             (Some("tailnet\n"), FunnelReach::Tailnet),
             (Some("lost\n"), FunnelReach::Lost),
             (Some("unknown\n"), FunnelReach::Unknown),
+            (Some("public\n"), FunnelReach::Public),
             (Some(""), FunnelReach::Unknown),
             (Some("garbage"), FunnelReach::Unknown),
         ] {
