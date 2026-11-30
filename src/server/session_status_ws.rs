@@ -62,15 +62,18 @@ fn sound_due_frame(id: &str, event: NotificationEvent) -> String {
     json!({ "kind": "sound_due", "id": id, "event": event.as_str() }).to_string()
 }
 
-/// CityHall exposes structured sessions only, so a native session's cue is dropped.
+/// A cue is sent only while its session still holds the status that earned it, and, in CityHall
+/// mode, only for structured sessions. A writer commits a move before it broadcasts, so a move
+/// still queued behind this call is already visible under the lock.
 async fn sound_due_frames(state: &AppState, due: Vec<(String, NotificationEvent)>) -> Vec<String> {
     let instances = state.instances.read().await;
     due.into_iter()
-        .filter(|(id, _)| {
-            !state.cityhall_mode
-                || instances
-                    .iter()
-                    .any(|inst| inst.id == *id && inst.is_structured())
+        .filter(|(id, event)| {
+            instances.iter().any(|inst| {
+                inst.id == *id
+                    && NotificationEvent::for_status(inst.status) == Some(*event)
+                    && (!state.cityhall_mode || inst.is_structured())
+            })
         })
         .map(|(id, event)| sound_due_frame(&id, event))
         .collect()
@@ -273,6 +276,26 @@ mod tests {
                 sound_due_frame(&structured_id, NotificationEvent::Waiting),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_cue_is_dropped_once_its_session_has_moved_on() {
+        let mut row = crate::session::Instance::new("m", "/tmp/aoe-ws-moved");
+        row.status = Status::Waiting;
+        let id = row.id.clone();
+        let state = crate::server::test_support::build_test_app_state(vec![row]);
+        let due = vec![(id.clone(), NotificationEvent::Waiting)];
+        assert_eq!(sound_due_frames(&state, due.clone()).await.len(), 1);
+
+        state
+            .instances
+            .write()
+            .await
+            .iter_mut()
+            .find(|inst| inst.id == id)
+            .unwrap()
+            .status = Status::Running;
+        assert!(sound_due_frames(&state, due).await.is_empty());
     }
 
     #[tokio::test]
