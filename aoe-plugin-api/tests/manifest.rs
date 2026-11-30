@@ -1104,7 +1104,7 @@ skill_names = ["Skill"]
 
 #[test]
 fn agent_profile_round_trips_and_rejects_unknown_fields() {
-    let m = parse(33, PROFILE);
+    let m = parse(34, PROFILE);
     let profile = m.agent_integrations[0].profile.as_ref().unwrap();
     assert_eq!(profile.clear_aliases, ["/clear"]);
     assert_eq!(profile.card_aliases.execute, ["Bash"]);
@@ -1126,12 +1126,12 @@ fn agent_profile_round_trips_and_rejects_unknown_fields() {
 }
 
 #[test]
-fn agent_profile_requires_api_33() {
-    let errors = invalid(32, PROFILE);
+fn agent_profile_requires_api_34() {
+    let errors = invalid(33, PROFILE);
     assert!(
         errors
             .iter()
-            .any(|e| e.contains("agent_integrations[0].profile requires api_version >= 33")),
+            .any(|e| e.contains("agent_integrations[0].profile requires api_version >= 34")),
         "{errors:?}"
     );
 }
@@ -1352,10 +1352,10 @@ fn agent_profile_is_validated() {
         };
         match want {
             None => {
-                parse(33, &body);
+                parse(34, &body);
             }
             Some(want) => {
-                let errors = invalid(33, &body);
+                let errors = invalid(34, &body);
                 assert!(
                     errors.iter().any(|e| e.contains(want)),
                     "{want}: {errors:?}"

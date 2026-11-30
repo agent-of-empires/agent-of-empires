@@ -41,7 +41,7 @@ pub struct AgentIntegrationContribution {
     /// Requires API 28: the folder-trust record the host writes before launch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trust: Option<AgentTrustDeclaration>,
-    /// Requires API 33: how clients render and drive the agent's structured view.
+    /// Requires API 34: how clients render and drive the agent's structured view.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<AgentProfileDeclaration>,
 }
