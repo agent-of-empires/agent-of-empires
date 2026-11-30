@@ -398,7 +398,11 @@ mod tests {
     use agent_client_protocol::v1::schema::Implementation;
 
     fn init(info: Option<(&str, &str)>) -> InitializeResponse {
-        let init = InitializeResponse::new(ProtocolVersion::V1);
+        init_with(ProtocolVersion::V1, info)
+    }
+
+    fn init_with(protocol: ProtocolVersion, info: Option<(&str, &str)>) -> InitializeResponse {
+        let init = InitializeResponse::new(protocol);
         match info {
             Some((name, version)) => init.agent_info(Implementation::new(name, version)),
             None => init,
@@ -442,6 +446,7 @@ mod tests {
                 None,
             ),
             (ClaudeAgentAcp, Some((CLAUDE, "999.0.0")), None),
+            (ClaudeAgentAcp, Some((CLAUDE, "0.103.0+build")), None),
             (ClaudeAgentAcp, None, Some("missing_agent_info")),
             (
                 ClaudeAgentAcp,
@@ -550,6 +555,37 @@ mod tests {
                 expected,
                 "{agent:?} advertised={advertised:?} version={version}"
             );
+        }
+    }
+
+    #[test]
+    fn validate_rejects_non_v1_protocol_for_every_agent() {
+        use ExpectedAgent::*;
+        let future: ProtocolVersion = serde_json::from_value(serde_json::json!(2)).unwrap();
+        assert!(future > ProtocolVersion::V1);
+        for agent in [
+            ClaudeAgentAcp,
+            CodexAcp,
+            OpenCode,
+            AoeAgent,
+            Gemini,
+            PiAcp,
+            Other,
+        ] {
+            for protocol in [ProtocolVersion::V0, future.clone()] {
+                // Valid name and version, so only the protocol can fail.
+                let info = match agent {
+                    ClaudeAgentAcp => Some((CLAUDE, "999.0.0")),
+                    OpenCode => Some(("OpenCode", "999.0.0")),
+                    _ => None,
+                };
+                let err = validate(agent, &init_with(protocol.clone(), info)).unwrap_err();
+                assert_eq!(
+                    err.kind(),
+                    "unsupported_protocol_version",
+                    "{agent:?} {protocol:?}"
+                );
+            }
         }
     }
 
