@@ -82,9 +82,7 @@ export function UrlElicitationCard({ elicitation, onResolve }: Props) {
         <p className="select-text break-all font-mono text-[12px] text-text-secondary">
           {url ? url.href : elicitation.url}
         </p>
-        {url?.protocol === "http:" && (
-          <p className="text-xs text-status-error-text">This link is not encrypted (http).</p>
-        )}
+        {url?.protocol === "http:" && <p className="text-xs text-status-warning">This link is not encrypted (http).</p>}
         {!url && <p className="text-xs text-status-error-text">This link is not a valid http or https URL.</p>}
       </div>
 
