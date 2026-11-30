@@ -74,7 +74,7 @@ export function StartupErrorScreen({ detail, sessionId, isSandboxed = false, rec
   // A refused Update, cleared by the next detail, which arrives once the started container runs the adapter again.
   const [containerDownFor, setContainerDownFor] = useState<IncompatibleAgentDetail | null>(null);
 
-  const hostCommand = "install_command" in detail ? detail.install_command : null;
+  const hostCommand = ("install_command" in detail ? detail.install_command : null) ?? null;
   const manualCommand = sandboxed ? (info?.container_install_command ?? null) : hostCommand;
   // A sandboxed adapter npm can't install has no Daemon-built command; its hint runs in the container.
   const containerHint = sandboxed && !manualCommand ? hostCommand : null;
@@ -214,6 +214,15 @@ export function StartupErrorScreen({ detail, sessionId, isSandboxed = false, rec
                 <Step n={1} title={`Install an adapter that speaks ACP protocol ${detail.expected}`}>
                   This aoe build negotiates protocol {detail.expected}; the adapter speaks {detail.received}. Install an
                   adapter version for protocol {detail.expected}, or update aoe.
+                  {/* The Daemon sends a command only when the adapter is the older side. */}
+                  {detail.install_command && (
+                    <div className="mt-2">
+                      <CommandBlock
+                        {...splitInstallHint((sandboxed && info?.container_install_command) || detail.install_command)}
+                        testId="startup-error-install-command"
+                      />
+                    </div>
+                  )}
                 </Step>
                 {!observer && <Step n={2} title="Click Check again" />}
               </>

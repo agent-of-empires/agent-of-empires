@@ -216,9 +216,16 @@ impl StartupErrorDetail {
             } => format!(
                 "{package_name} reported version `{raw_version}` which is not valid semver. aoe requires >={required}. Run: {install_command}",
             ),
-            Self::UnsupportedProtocolVersion { expected, received } => format!(
-                "Adapter speaks ACP protocol {received}; aoe requires {expected}.",
-            ),
+            Self::UnsupportedProtocolVersion {
+                expected,
+                received,
+                install_command,
+            } => match install_command {
+                Some(install_command) => format!(
+                    "Adapter speaks ACP protocol {received}; aoe requires {expected}. Run: {install_command}",
+                ),
+                None => format!("Adapter speaks ACP protocol {received}; aoe requires {expected}."),
+            },
             Self::InvalidProxyHello { reason } => {
                 format!("The agent proxy's hello was rejected: {reason}")
             }
@@ -238,9 +245,16 @@ pub fn validate(expected: ExpectedAgent, init: &InitializeResponse) -> Result<()
     let policy = expected.policy();
 
     if init.protocol_version != policy.required_protocol {
+        // A newer adapter needs a newer aoe, so only an older one gets the command that updates it.
+        let install_command = if init.protocol_version < policy.required_protocol {
+            install_command_for(expected)
+        } else {
+            None
+        };
         return Err(StartupError::UnsupportedProtocolVersion {
-            expected: format!("{:?}", policy.required_protocol),
-            received: format!("{:?}", init.protocol_version),
+            expected: policy.required_protocol.to_string(),
+            received: init.protocol_version.to_string(),
+            install_command,
         });
     }
 
@@ -551,6 +565,63 @@ mod tests {
                 "{agent:?} advertised={advertised:?} version={version}"
             );
         }
+    }
+
+    #[test]
+    fn a_protocol_mismatch_names_both_versions_and_only_an_older_adapter_gets_a_command() {
+        use ExpectedAgent::*;
+        let claude = install_command_for(ClaudeAgentAcp).expect("Claude has an install hint");
+        for (agent, adapter, command) in [
+            (ClaudeAgentAcp, 0u16, Some(claude.as_str())),
+            (ClaudeAgentAcp, 2, None),
+            (Other, 0, None),
+            (Other, 2, None),
+        ] {
+            let case = format!("{agent:?} speaking {adapter}");
+            let init = InitializeResponse::new(ProtocolVersion::from(adapter));
+            let err = validate(agent, &init).expect_err(&case);
+            let StartupError::UnsupportedProtocolVersion {
+                expected,
+                received,
+                install_command,
+            } = &err
+            else {
+                panic!("{case}: {err:?}");
+            };
+            assert_eq!(
+                (expected.as_str(), received.as_str()),
+                ("1", adapter.to_string().as_str()),
+                "{case}"
+            );
+            assert_eq!(install_command.as_deref(), command, "{case}");
+            let run = command.map(|c| format!(" Run: {c}")).unwrap_or_default();
+            assert_eq!(
+                err.user_message(),
+                format!("Adapter speaks ACP protocol {adapter}; aoe requires 1.{run}"),
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_protocol_mismatch_stored_before_install_command_still_reads() {
+        let stored = serde_json::json!({
+            "kind": "unsupported_protocol_version",
+            "expected": "ProtocolVersion(1)",
+            "received": "ProtocolVersion(2)",
+        });
+        let detail: StartupErrorDetail =
+            serde_json::from_value(stored).expect("an old event reads");
+        assert_eq!(
+            detail,
+            StartupErrorDetail::UnsupportedProtocolVersion {
+                expected: "ProtocolVersion(1)".into(),
+                received: "ProtocolVersion(2)".into(),
+                install_command: None,
+            }
+        );
+        let written = serde_json::to_value(&detail).expect("serializes");
+        assert!(written.get("install_command").is_none(), "{written}");
     }
 
     #[test]

@@ -819,3 +819,20 @@ describe("StartupErrorScreen", () => {
     expect(screen.querySelectorAll(".text-text-subtle").length).toBeGreaterThan(0);
   });
 });
+
+describe("a protocol mismatch's install command", () => {
+  const older = (install_command?: string): IncompatibleAgentDetail => ({
+    kind: "unsupported_protocol_version",
+    expected: "2",
+    received: "1",
+    ...(install_command === undefined ? {} : { install_command }),
+  });
+  it.each<[string, IncompatibleAgentDetail, AgentInstallInfo, string | null]>([
+    ["the Daemon's, for an older adapter", older(CLAUDE_NPM), info(), CLAUDE_NPM],
+    ["the container's, in a sandbox", older(CLAUDE_NPM), info(sandbox), IN_CONTAINER],
+    ["none from a Daemon that sends none", older(), info(sandbox), null],
+  ])("%s", async (_label, detail, answer, command) => {
+    const { queryByTestId } = await renderScreen(detail, answer);
+    expect(queryByTestId("startup-error-install-command")?.textContent ?? null).toBe(command);
+  });
+});
