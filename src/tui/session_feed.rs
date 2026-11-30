@@ -3243,6 +3243,7 @@ mod tests {
             || {
                 SessionRequest::Mutation(SessionMutation::Snooze(crate::daemon::UpdateSnoozeBody {
                     minutes: Some(30),
+                    use_default: false,
                 }))
             },
             || {

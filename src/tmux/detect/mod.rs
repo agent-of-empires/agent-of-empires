@@ -128,6 +128,10 @@ impl Detector {
         self.adapter.capture
     }
 
+    pub(super) fn hook_age_bounds(&self) -> impl Iterator<Item = std::time::Duration> + '_ {
+        self.manifest.hook_age_bounds()
+    }
+
     pub(super) fn observation_key(
         &'static self,
         observation: &Observation<'_>,

@@ -355,7 +355,9 @@
         "src/hooks/useMobileViewportLock.test.ts",
         "src/components/__tests__/LiveTerminalView.recover.test.tsx",
         "src/components/__tests__/LiveTerminalView.restart.test.tsx",
-        "src/components/__tests__/LiveTerminalView.keyboardResume.test.tsx"
+        "src/components/__tests__/LiveTerminalView.keyboardResume.test.tsx",
+        "src/hooks/useMobileKeyboard.test.ts",
+        "src/components/__tests__/MobileLiveTerminal.submitKeyboard.test.tsx"
       ],
       "components": [
         "web/src/App.tsx",
@@ -1729,11 +1731,13 @@
         "src/components/session-wizard/__tests__/CreateFailureBox.test.tsx",
         "src/components/session-wizard/createFailureView.test.ts",
         "src/components/__tests__/Toasts.test.tsx",
-        "src/hooks/__tests__/useWizardReopen.test.tsx"
+        "src/hooks/__tests__/useWizardReopen.test.tsx",
+        "src/components/__tests__/DialogLoading.test.tsx"
       ],
       "components": [
         "web/src/components/DirectoryBrowser.tsx",
         "web/src/components/session-wizard/SessionWizard.tsx",
+        "web/src/components/DialogLoading.tsx",
         "web/src/components/session-wizard/LaunchFooter.tsx",
         "web/src/components/session-wizard/steps/AgentPickerEssentials.tsx",
         "web/src/components/session-wizard/steps/AgentPanel.tsx",
@@ -1913,6 +1917,20 @@
         "web/src/components/ProjectFormModal.tsx",
         "web/src/lib/registeredProjects.ts",
         "web/src/lib/api.ts"
+      ]
+    },
+    {
+      "id": "wizard.project-agent-override",
+      "notes": "A Project's default_tool is the agent the wizard starts on: it outranks the Profile's session.default_tool and a remembered last-used tool, a hand-picked or prefilled agent outranks it, a Project that sets none inherits the Profile's, and leaving for scratch drops it.",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": [
+        "src/components/session-wizard/wizardReducer.test.ts",
+        "src/components/session-wizard/__tests__/SessionWizard.projectWorktreeOverride.test.tsx"
+      ],
+      "components": [
+        "web/src/components/session-wizard/SessionWizard.tsx",
+        "web/src/components/session-wizard/wizardReducer.ts"
       ]
     },
     {
@@ -3060,8 +3078,13 @@
       "id": "sidebar.nested-axis-pure",
       "kind": "vitest",
       "risk": "high",
-      "specs": ["src/lib/__tests__/sidebarGroups.test.ts"],
-      "components": ["web/src/lib/sidebarGroups.ts"]
+      "specs": ["src/lib/__tests__/sidebarGroups.test.ts", "src/components/__tests__/WorkspaceSidebarView.test.tsx"],
+      "components": [
+        "web/src/lib/sidebarGroups.ts",
+        "web/src/components/sidebar/GroupLists.tsx",
+        "web/src/components/sidebar/filterGroups.ts"
+      ],
+      "notes": "Under Repository a Group named after its repository has no header: its rows sit under the repo header after the ungrouped rows, never collapsed, still matched by the repository's name and kept by Needs you; other Groups nest (#5896)."
     },
     {
       "id": "sidebar.nested-axis-live",
@@ -3073,7 +3096,7 @@
         "web/src/hooks/useNestedSidebarGroups.ts",
         "web/src/lib/sidebarGroups.ts"
       ],
-      "notes": "Repository: Groups nest under each repository header and ungrouped rows sit straight under it."
+      "notes": "Repository: Groups nest under each repository header; ungrouped rows, and a Group named after its repository, sit straight under it."
     },
     {
       "id": "session.lifecycle",
