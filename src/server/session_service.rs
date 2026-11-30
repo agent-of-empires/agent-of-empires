@@ -329,6 +329,8 @@ pub struct SessionService {
     /// fast path and the reconciler tick cannot queue duplicate drains.
     /// Sync mutex: critical sections are tiny and never span an `await`.
     pending_drains: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Sessions whose consumed `default_instructions_sent` is not on disk yet.
+    unpersisted_instruction_claims: std::sync::Mutex<std::collections::HashSet<String>>,
     /// `(session id, PendingInitialTurn::key)` of consumed initial turns whose clear never
     /// reached disk; a reload that restores the row must not type them again.
     unpersisted_clears: std::sync::Mutex<std::collections::HashSet<(String, String)>>,
@@ -566,6 +568,7 @@ impl SessionService {
             sandbox_login: Arc::default(),
             create_in_flight: std::sync::Mutex::new(HashMap::new()),
             pending_drains: std::sync::Mutex::new(std::collections::HashSet::new()),
+            unpersisted_instruction_claims: std::sync::Mutex::new(std::collections::HashSet::new()),
             unpersisted_clears: std::sync::Mutex::new(std::collections::HashSet::new()),
             persist_locks: RwLock::new(HashMap::new()),
             reload_gate: Arc::new(RwLock::new(())),
@@ -1522,7 +1525,9 @@ impl SessionService {
     /// not, so a later setting, retention pruning or a failed journal append
     /// never reaches a running session, and only the claim's winner prepends. A
     /// failed claim write keeps the flag consumed in memory rather than undoing
-    /// it. Migration v071 sets the flag on sessions that predate it.
+    /// it and retries the write on later prompts until it lands, so a restart
+    /// cannot see the session as fresh. Migration v071 sets the flag on
+    /// sessions that predate it.
     async fn with_default_instructions(
         self: &Arc<Self>,
         id: &str,
@@ -1536,6 +1541,8 @@ impl SessionService {
                 return text.to_string();
             };
             if inst.default_instructions_sent {
+                drop(instances);
+                self.persist_unpersisted_claim(id).await;
                 return text.to_string();
             }
             (
@@ -1551,6 +1558,12 @@ impl SessionService {
                 )
             })
             .await;
+        if matches!(claim, Some((_, false))) {
+            self.unpersisted_instruction_claims
+                .lock()
+                .expect("unpersisted_instruction_claims mutex poisoned")
+                .insert(id.to_string());
+        }
         if !(eligible && matches!(claim, Some((true, true)))) {
             return text.to_string();
         }
@@ -1570,6 +1583,27 @@ impl SessionService {
                 tracing::warn!(target: "server.session_service", session = %id, error = %e, "default instructions skipped: config load failed");
                 text.to_string()
             }
+        }
+    }
+
+    /// Rewrites the session row until the consumed flag reaches disk.
+    async fn persist_unpersisted_claim(self: &Arc<Self>, id: &str) {
+        let pending = self
+            .unpersisted_instruction_claims
+            .lock()
+            .expect("unpersisted_instruction_claims mutex poisoned")
+            .contains(id);
+        if pending
+            && matches!(
+                self.mutate_instance_persisted_with(id, false, |_| ((), None))
+                    .await,
+                Some(((), true))
+            )
+        {
+            self.unpersisted_instruction_claims
+                .lock()
+                .expect("unpersisted_instruction_claims mutex poisoned")
+                .remove(id);
         }
     }
 
@@ -4096,6 +4130,34 @@ mod tests {
             .test_flush_worker_commands(id)
             .await;
         assert_eq!(*fx.prompts.lock().unwrap(), ["one", "two"]);
+        crate::process::worker_registry::delete(id).ok();
+    }
+
+    /// A failed claim write is retried by a later prompt, so a restart after it
+    /// does not see the session as fresh.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn default_instructions_claim_persists_after_a_failed_write() {
+        let id = "claim-retry";
+        let fx = instructions_fixture(id, false).await;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = fx.storage.sessions_path().parent().unwrap().to_path_buf();
+        let original = std::fs::metadata(&dir).unwrap().permissions();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        send_text(&fx.service, id, "one").await;
+        std::fs::set_permissions(&dir, original).unwrap();
+        assert!(!fx.storage.load().unwrap()[0].default_instructions_sent);
+
+        send_text(&fx.service, id, "two").await;
+        let restarted = fx.storage.load().unwrap();
+        assert!(restarted[0].default_instructions_sent);
+        *fx.service.instances.write().await = restarted;
+        send_text(&fx.service, id, "three").await;
+        fx.service
+            .acp_supervisor
+            .test_flush_worker_commands(id)
+            .await;
+        assert_eq!(*fx.prompts.lock().unwrap(), ["one", "two", "three"]);
         crate::process::worker_registry::delete(id).ok();
     }
 
