@@ -662,11 +662,12 @@ mod tests {
 
         // Without a declared adapter: the built-in adapter being taken over, else the tool name.
         let mut takeover = acp_plugin("aoe.takeover", "claude", "claude-next", &[], &dir);
-        takeover.manifest.agent_integrations[0]
+        let declared = takeover.manifest.agent_integrations[0]
             .acp
             .as_mut()
-            .unwrap()
-            .adapter = None;
+            .unwrap();
+        declared.adapter = None;
+        declared.env = Default::default();
         let plain = acp_plugin("acme.plain", "zzplain", "plain", &[], &dir);
         let registry = registry_of(vec![takeover, plain]);
         assert_eq!(
@@ -681,6 +682,10 @@ mod tests {
             .as_ref()
             .unwrap();
         assert!(proxy.adapter.is_none());
+        // No env table: the built-in allowlist and defaults still apply.
+        let env = &registry.resolved("claude-next").unwrap().env;
+        assert!(env.allowlist.iter().any(|key| key == "ANTHROPIC_API_KEY"));
+        assert!(env.defaults.contains_key("CLAUDE_CODE_THINKING_DISPLAY"));
         assert_eq!(registry.resolved("plain").unwrap().spec.command, "zzplain");
     }
 
