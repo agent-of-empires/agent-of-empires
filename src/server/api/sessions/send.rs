@@ -250,21 +250,31 @@ async fn send_terminal_message_inner(
                     .live_pane_target_with_deadline(&crate::tmux::TmuxCommandDeadline::new())
                     .map_err(|_| TerminalNotRunning)?,
             };
-            session
-                .wait_until_ready_in(
-                    &pane,
-                    std::time::Duration::from_secs(5),
-                    &instance.ready_markers(),
-                )
-                .map_err(|_| TerminalNotRunning)?;
-            // The input-line wait reads the pane until the box clears, and readiness says the box
-            // is drawn rather than that it takes input, so the plugin's declared blockers are
-            // checked on that same read: a dialog can appear while the wait runs.
+            // Readiness says the box is drawn rather than that it takes input, and a declared
+            // dialog can replace the ready caption, so the plugin's blocked markers are checked
+            // during both waits: a refusal must not wait out the readiness budget.
             let blocked = instance.blocked_markers();
-            let declarations = (!blocked.is_empty()).then_some(|screen: &str| {
+            let is_declared = |screen: &str| {
                 crate::server::session_service::TerminalPromptBlocker::declared(&blocked, screen)
                     .is_some()
-            });
+            };
+            match session.wait_until_ready_in_unless(
+                &pane,
+                std::time::Duration::from_secs(5),
+                &instance.ready_markers(),
+                is_declared,
+            ) {
+                crate::tmux::ReadyIn::Blocked => {
+                    return Err(anyhow::Error::new(
+                        crate::server::session_service::TerminalPromptBlocker::DeclaredBlock,
+                    ))
+                }
+                crate::tmux::ReadyIn::PaneGone => {
+                    return Err(anyhow::Error::new(TerminalNotRunning))
+                }
+                crate::tmux::ReadyIn::Ready | crate::tmux::ReadyIn::TimedOut => {}
+            }
+            let declarations = (!blocked.is_empty()).then_some(is_declared);
             let waited = instance.wait_for_input_line_unless(
                 &session,
                 &pane,

@@ -6781,6 +6781,68 @@ blocked_markers = ["reached the concurrent session limit"]
         assert!(!crate::tmux::utils::strip_ansi(&pane_text(&pane)).contains("hello"));
     }
 
+    /// A modal can replace the ready caption a live send waits for. The declaration is
+    /// checked during that wait, so the refusal arrives at once instead of at its budget.
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial]
+    async fn a_declared_blocked_marker_refuses_a_live_send_without_a_ready_caption() {
+        if !crate::tmux::is_tmux_available() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let _app_dir = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let _registry = install_blocked_marker_plugin();
+
+        let mut inst = terminal_turn_instance("sess-blocked-modal", "term-blocked-modal", "unused");
+        inst.project_path = temp.path().to_string_lossy().to_string();
+        inst.tool = "blocked-helper".into();
+        inst.command = "blocked-helper".into();
+        crate::server::test_support::seed_instances_on_disk_for_test(
+            &inst.source_profile,
+            vec![inst.clone()],
+        );
+        // Only the dialog is on screen, so the readiness wait has no caption to stop on and
+        // only the declared marker can end it.
+        let pane = start_terminal_pane(
+            &inst,
+            "echo 'You have reached the concurrent session limit.'; exec cat",
+            false,
+        );
+        wait_for_pane(&pane, |screen| {
+            screen.contains("reached the concurrent session limit")
+        });
+        let state = crate::server::test_support::build_test_app_state(vec![inst]);
+        let service = state.session_service.clone();
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+        let started = std::time::Instant::now();
+        let refused = crate::server::api::sessions::send_terminal_message(
+            &service,
+            "sess-blocked-modal",
+            "hello".to_string(),
+            false,
+            false,
+            crate::server::api::sessions::SendPane::LIVE,
+        )
+        .await
+        .err()
+        .map(|error| error.error);
+        assert!(
+            matches!(
+                refused,
+                Some(crate::server::api::sessions::SendKeysError::AgentBlocked)
+            ),
+            "{}",
+            pane_text(&pane)
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(4),
+            "the declared dialog has to end the readiness wait, not its 5 s budget: {:?}",
+            started.elapsed()
+        );
+        assert!(!crate::tmux::utils::strip_ansi(&pane_text(&pane)).contains("hello"));
+    }
+
     /// A dialog that appears after the draft was first read still refuses: every
     /// read in the wait checks the declarations before it lets the box's state
     /// through, so the wait cannot hand a dialog the keys.
