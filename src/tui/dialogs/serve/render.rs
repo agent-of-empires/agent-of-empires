@@ -1702,6 +1702,7 @@ mod tests {
         let probe =
             |on_funnel, port, same_host: bool, local_passphrase, persists, renews| RestartProbe {
                 on_funnel,
+                tailnet: false,
                 persists,
                 port,
                 local_hosts: vec![
