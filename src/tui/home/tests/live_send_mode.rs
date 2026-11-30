@@ -1514,7 +1514,7 @@ fn send_from_dialog(env: &mut TestEnv, id: &str, typed: &str) -> Option<Action> 
 
 /// A send refused before or at delivery, or dropped by something the person didn't do, keeps
 /// its text: once the refusal is dismissed, the send dialog reopens for the same session with
-/// that text, and Enter sends it again.
+/// that text, and Enter sends it again. A trashed row's refusal is the end instead.
 #[test]
 #[serial]
 fn a_refused_send_keeps_its_text() {
@@ -1667,7 +1667,14 @@ fn a_refused_send_keeps_its_text() {
             }
             // Dropping the driver drops the queued preparation unanswered, so its outcome is unknown.
             let unknown = matches!(refused, Refused::NativeWhilePreparing);
-            assert_reopens_with_hello(&mut env, &id, case, refusal, unknown);
+            if matches!(
+                refused,
+                Refused::TrashedWhilePreparing | Refused::SelectedTrashedWhilePreparing
+            ) {
+                assert_refusal_is_the_end(&mut env, case, refusal);
+            } else {
+                assert_reopens_with_hello(&mut env, &id, case, refusal, unknown);
+            }
             continue;
         }
         // The Daemon's refusal needs a stored row its snapshot can carry.
@@ -1747,8 +1754,28 @@ fn a_refused_send_keeps_its_text() {
                 .view
                 .finish_send(&id, "unused", LiveSendTarget::Agent, "hello", &lease),
         }
-        assert_reopens_with_hello(&mut env, &id, case, refusal, false);
+        if matches!(refused, Refused::Prepare) {
+            assert_refusal_is_the_end(&mut env, case, refusal);
+        } else {
+            assert_reopens_with_hello(&mut env, &id, case, refusal, false);
+        }
     }
+}
+
+/// A trashed row is read-only, so its refusal is the end: dismissing it reopens no send dialog.
+fn assert_refusal_is_the_end(env: &mut TestEnv, case: &str, refusal: &str) {
+    assert_eq!(
+        env.view.info_dialog.as_ref().map(|dialog| dialog.message()),
+        Some(refusal),
+        "{case}: the refusal shows"
+    );
+    let _ = env.view.handle_key(key(KeyCode::Enter), None);
+    assert!(env.view.info_dialog.is_none(), "{case}");
+    assert!(
+        env.view.send_message_dialog.is_none(),
+        "{case}: no send dialog reopens for a read-only row"
+    );
+    assert!(env.view.refused_send.is_none(), "{case}");
 }
 
 /// The refusal shows over a waiting send dialog, and dismissing it reopens the dialog with

@@ -181,10 +181,17 @@ impl HomeView {
         self.send_message_dialog = Some(dialog);
     }
 
-    /// Closes the info dialog, then reopens a send it refused at delivery with the same text.
+    /// Closes the info dialog, then reopens a send it refused at delivery with the same text,
+    /// unless its row is trashed: that row is read-only, so the refusal is the end.
     pub(super) fn dismiss_info_dialog(&mut self) {
         self.info_dialog = None;
         if let Some((session_id, target, title, message)) = self.refused_send.take() {
+            if self
+                .get_instance(&session_id)
+                .is_some_and(|inst| inst.is_trashed())
+            {
+                return;
+            }
             let label = live_send::format_target_label(&title, &target);
             self.pending_send_session = Some(session_id);
             self.pending_send_target = target;
