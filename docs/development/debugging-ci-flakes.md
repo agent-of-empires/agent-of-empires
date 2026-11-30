@@ -1,0 +1,29 @@
+# Debugging CI flakes
+
+A flaky test leaves only its failing run as evidence, and a plain rerun usually passes. Gather more from the failing run itself.
+
+## Rerun with debug logging
+
+In the GitHub Actions run, use **Re-run jobs, Enable debug logging**. The `Cargo Test` jobs then set `RUST_BACKTRACE=full`, `RUST_LOG=debug` and print each failure immediately (`.github/actions/debug-rerun`). A normal run is unchanged.
+
+## Print state when a test fails
+
+A test that touches processes, ports or timing should hold a `test_diag` guard (`src/test_diag.rs`):
+
+```rust
+let _diag = crate::test_diag::on_panic("what this test checks", || {
+    format!("rows: {:?}", read_rows())
+});
+```
+
+If the test panics, the run prints the machine load, the busiest processes and the TCP listeners, followed by whatever the closure returns. It is always on, because a rerun often does not hit the flake again. Declare the guard after the values the closure borrows so it drops first.
+
+## Reproduce locally
+
+Run the test many times under CPU load before and after a fix, and put both counts in the PR:
+
+```sh
+cargo nextest run -E 'test(=path::to::test)' --stress-count 100
+```
+
+The flakes seen so far fail only on the self-hosted macOS runner, so a passing Linux run does not show a test is fixed.
