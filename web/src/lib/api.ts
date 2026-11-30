@@ -93,12 +93,19 @@ async function kindRequest<Ok>(
   return { kind: "error", message };
 }
 
-async function okWithMessage(url: string, init: RequestInit): Promise<{ ok: boolean; message?: string }> {
+async function okWithMessage(
+  url: string,
+  init: RequestInit,
+): Promise<{ ok: boolean; message?: string; code?: string }> {
   try {
     const res = await fetch(url, init);
     if (res.ok) return { ok: true };
     const payload = (await res.json().catch(() => null)) as Payload | null;
-    return { ok: false, message: stringField(payload, "message") };
+    return {
+      ok: false,
+      message: stringField(payload, "message"),
+      code: res.headers.get("AoE-Error-Code") ?? undefined,
+    };
   } catch {
     return { ok: false };
   }
@@ -3063,7 +3070,10 @@ export async function recreateSessionContainer(id: string): Promise<{ ok: boolea
 
 /** Restarts a session's Agent, replacing a running structured worker; the conversation resumes.
  *  With `tool`, the session restarts on that tool instead. */
-export async function restartSession(id: string, opts?: { tool?: string }): Promise<{ ok: boolean; message?: string }> {
+export async function restartSession(
+  id: string,
+  opts?: { tool?: string },
+): Promise<{ ok: boolean; message?: string; code?: string }> {
   try {
     return await okWithMessage(
       `/api/sessions/${encodeURIComponent(id)}/restart`,

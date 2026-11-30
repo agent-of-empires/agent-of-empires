@@ -9,6 +9,9 @@ import { useConfirmKeys, useDialogFocus } from "../dialogHooks";
 // The Daemon persists the tool swap before launch hooks, so a failed restart may still have switched.
 const MAY_HAVE_APPLIED = "The switch may already have applied.";
 
+// Daemon refusals that changed nothing, so the switch cannot have applied.
+const NOTHING_CHANGED = new Set(["host_only_agent_in_sandbox", "lifecycle_locked"]);
+
 /** Restarts a terminal session on another installed tool; it stays open on a refusal. */
 export function SwitchToolDialog({
   sessionId,
@@ -36,6 +39,7 @@ export function SwitchToolDialog({
   const [picked, setPicked] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [mayHaveApplied, setMayHaveApplied] = useState(true);
   // The Daemon may have swapped the tool before a failure, so the original is no longer known to be current.
   const [currentUnknown, setCurrentUnknown] = useState(false);
   // A ref, not state, so an Enter+click double fire sends one request.
@@ -68,15 +72,17 @@ export function SwitchToolDialog({
     const result = await restartSession(sessionId, { tool: picked });
     sendingRef.current = false;
     const message = (result.message ?? "please try again").replace(/[.\s]+$/, "");
+    const applied = !(result.code && NOTHING_CHANGED.has(result.code));
     if (result.ok) reportInfo(`Restarting ${sessionTitle} on ${picked}…`);
     // Closed before the Daemon answered: a toast keeps a refusal visible.
     else if (!mountedRef.current)
-      reportError(`Couldn't switch ${sessionTitle} to ${picked}: ${message}. ${MAY_HAVE_APPLIED}`);
+      reportError(`Couldn't switch ${sessionTitle} to ${picked}: ${message}.${applied ? ` ${MAY_HAVE_APPLIED}` : ""}`);
     if (!mountedRef.current) return;
     setBusy(false);
     if (result.ok) onClose();
     else {
-      setCurrentUnknown(true);
+      if (applied) setCurrentUnknown(true);
+      setMayHaveApplied(applied);
       setError(message);
     }
   };
@@ -154,7 +160,7 @@ export function SwitchToolDialog({
       )}
       {error && (
         <p role="alert" className="mt-3 text-[13px] text-text-primary">
-          Couldn&apos;t switch the agent: {error}. {MAY_HAVE_APPLIED}
+          Couldn&apos;t switch the agent: {error}.{mayHaveApplied && ` ${MAY_HAVE_APPLIED}`}
         </p>
       )}
     </Dialog>
