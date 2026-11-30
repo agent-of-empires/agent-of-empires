@@ -91,7 +91,12 @@ impl ResolvedAcpAgent {
     ) -> Result<ResolvedAcpAgent, String> {
         let dir = plugin_dir.ok_or("plugin has no install directory")?;
         let proxy_command = resolve_beneath(dir, &acp.proxy.command)?;
-        let env = sanitize_env(&acp.env);
+        // A takeover that declares no env keeps the built-in adapter's allowlist and defaults,
+        // like an absent `compat` keeps its checks.
+        let env = match bundled {
+            Some(spec) if acp.env == AcpEnv::default() => builtin_env(spec),
+            _ => sanitize_env(&acp.env),
+        };
         let adapter_compat = acp
             .compat
             .as_ref()
@@ -184,6 +189,18 @@ fn resolve_beneath(root: &Path, rel: &str) -> Result<String, String> {
     path.into_os_string()
         .into_string()
         .map_err(|_| format!("proxy command {rel:?} resolves to a path that is not valid UTF-8"))
+}
+
+fn builtin_env(spec: &AgentSpec) -> AcpEnv {
+    AcpEnv {
+        allowlist: spec.env_allowlist.clone().unwrap_or_default(),
+        host_only: Vec::new(),
+        defaults: crate::acp::agent_compat::ExpectedAgent::from_command(&spec.command)
+            .default_env()
+            .iter()
+            .map(|&(key, value)| (key.to_string(), value.to_string()))
+            .collect(),
+    }
 }
 
 fn env_key_allowed(key: &str) -> bool {
