@@ -1,5 +1,5 @@
-//! Telemetry opt-in for users who finished the first-run walkthrough before
-//! telemetry existed; new users get the prompt as a walkthrough pane. The
+//! Telemetry opt-in for users who finished first run before telemetry existed;
+//! new users answer it on the welcome screen. The
 //! caller marks the prompt answered either way, so it never re-appears.
 
 use crossterm::event::{KeyCode, KeyEvent};

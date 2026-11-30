@@ -1373,7 +1373,7 @@ impl HomeView {
             hooks_install_dialog,
             volume_ignores_glob_dialog,
             repo_trust_dialog,
-            intro_dialog,
+            welcome_dialog,
             no_agents_dialog,
             changelog_dialog,
             telemetry_consent_dialog,
@@ -1908,7 +1908,7 @@ impl HomeView {
             || self.create_hook_failed.is_some()
             || self.hooks_install_dialog.is_some()
             || self.volume_ignores_glob_dialog.is_some()
-            || self.intro_dialog.is_some()
+            || self.welcome_dialog.is_some()
             || self.no_agents_dialog.is_some()
             || self.changelog_dialog.is_some()
             || self.telemetry_consent_dialog.is_some()
