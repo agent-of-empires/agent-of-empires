@@ -126,13 +126,15 @@ fn warn_unusable_report(instance_id: &str, tool: &str, failure: &ReportFailure) 
     );
 }
 
-fn warn_reserved(plugin: &str, tool: &str, builtin: &str) {
+const NAME_COLLISION: &str = "tool name contains a built-in name or alias";
+
+fn warn_reserved(plugin: &str, tool: &str, builtin: &str, reason: &str) {
     let mut warned = RESERVED_WARNED
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     if warned.insert((plugin.to_owned(), tool.to_owned())) {
-        tracing::warn!(target: "plugin.agents", %plugin, %tool, %builtin,
-            "plugin agent tool name contains a built-in name or alias; preserving built-in precedence");
+        tracing::warn!(target: "plugin.agents", %plugin, %tool, %builtin, %reason,
+            "plugin agent declaration dropped to preserve built-in precedence");
     }
 }
 
@@ -164,7 +166,12 @@ fn launch_declaration_applies(
         return false;
     }
     if !plugin.manifest.id.is_reserved_namespace() {
-        warn_reserved(plugin.id(), &entry.tool, &entry.tool);
+        warn_reserved(
+            plugin.id(),
+            &entry.tool,
+            &entry.tool,
+            "only plugin ids in the reserved aoe.* or agent-of-empires.* namespace can replace a bundled fallback",
+        );
         return false;
     }
     true
@@ -198,7 +205,7 @@ fn unique_candidates<'a, 'b, 'c>(
     }
     for candidate in &candidates {
         if let Some(builtin) = reserved_builtin(candidate.tool) {
-            warn_reserved(candidate.plugin, candidate.tool, builtin);
+            warn_reserved(candidate.plugin, candidate.tool, builtin, NAME_COLLISION);
             candidate_counts.remove(candidate.tool);
         }
     }
@@ -390,7 +397,7 @@ pub(crate) fn declared_agent<'a>(
                 .iter()
                 .any(|entry| entry.tool == tool && entry.command.is_some())
         }) {
-            warn_reserved(plugin.id(), tool, builtin);
+            warn_reserved(plugin.id(), tool, builtin, NAME_COLLISION);
         }
         return None;
     }
