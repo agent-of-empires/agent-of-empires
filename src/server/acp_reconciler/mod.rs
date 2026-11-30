@@ -557,11 +557,14 @@ async fn release_logged_in(state: &Arc<AppState>, held: Vec<String>) -> Vec<Stri
         .unwrap_or_default()
 }
 
-/// One launch configuration per distinct profile and project within the pass: the
-/// next pass reads the files again.
+/// One launch configuration and repository `session` settings per distinct profile and
+/// project within the pass: the next pass reads the files again.
 fn logged_in_ids(state: &Arc<AppState>, rows: Vec<(String, Option<Instance>)>) -> Vec<String> {
-    let mut resolved: HashMap<(String, String), anyhow::Result<crate::session::LaunchConfig>> =
-        HashMap::new();
+    type Resolved = anyhow::Result<(
+        crate::session::LaunchConfig,
+        crate::session::config::SessionConfig,
+    )>;
+    let mut resolved: HashMap<(String, String), Resolved> = HashMap::new();
     rows.into_iter()
         .filter(|(_, row)| {
             row.as_ref().is_none_or(|i| {
@@ -576,13 +579,20 @@ fn logged_in_ids(state: &Arc<AppState>, rows: Vec<(String, Option<Instance>)>) -
                         )
                         .and_then(|native| {
                             use crate::session::SessionStore;
-                            (&native as &dyn SessionStore)
-                                .launch_configuration(std::path::Path::new(&i.project_path))
+                            let project = std::path::Path::new(&i.project_path);
+                            let launch = (&native as &dyn SessionStore).launch_configuration(project)?;
+                            let session =
+                                crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+                                    &i.effective_profile(),
+                                    project,
+                                )
+                                .session;
+                            Ok((launch, session))
                         })
                     });
-                config
-                    .as_ref()
-                    .is_ok_and(|config| i.ensure_sandbox_login_with(config).is_ok())
+                config.as_ref().is_ok_and(|(config, session)| {
+                    i.ensure_sandbox_login_with(config, Some(session)).is_ok()
+                })
             })
         })
         .map(|(id, _)| id)
@@ -1565,14 +1575,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn login_pass_shares_one_resolution_per_profile_and_project() {
-        // Rows without a sandbox skip the per-session gate, leaving only the shared resolve.
-        let resolves = |sessions, projects| {
-            let mut pass = login_pass(sessions, projects);
-            for (_, row) in &mut pass.rows {
-                row.as_mut().unwrap().sandbox_info = None;
-            }
-            run_login_pass(&pass).0
-        };
+        let resolves = |sessions, projects| run_login_pass(&login_pass(sessions, projects)).0;
         let single = resolves(1, 1);
         assert!(single > 0);
         assert_eq!(
