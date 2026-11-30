@@ -60,7 +60,13 @@ fn run(program: &str, args: &[&str]) -> String {
 
 /// The `ps` rows with the highest %cpu (fifth column), busiest first.
 fn busiest(ps: &str) -> String {
-    let mut rows: Vec<&str> = ps.lines().skip(1).collect();
+    let mut rows: Vec<&str> = ps.lines().collect();
+    if rows
+        .first()
+        .is_some_and(|row| row.trim_start().starts_with("PID"))
+    {
+        rows.remove(0);
+    }
     let cpu = |row: &&str| {
         row.split_whitespace()
             .nth(4)
@@ -88,6 +94,11 @@ mod tests {
             .map(|l| l.split_whitespace().last().unwrap().to_owned())
             .collect();
         assert_eq!(rows, ["hog", "mid", "idle"]);
+    }
+
+    #[test]
+    fn a_failed_ps_stays_visible() {
+        assert_eq!(busiest("ps unavailable: boom"), "ps unavailable: boom");
     }
 
     #[test]
