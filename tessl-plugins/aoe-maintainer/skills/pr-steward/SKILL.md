@@ -60,7 +60,7 @@ write.
 
 ```sh
 gh pr list -R $REPO --state open --limit 300 \
-  --json number,isDraft,author,headRefName,headRefOid,isCrossRepository,createdAt,updatedAt,labels,reviewDecision,mergeable \
+  --json number,isDraft,author,headRefName,headRefOid,isCrossRepository,createdAt,updatedAt,labels,reviewDecision,mergeable,mergeStateStatus \
   > prs.json
 ```
 
@@ -74,20 +74,28 @@ Skip:
 - factory PRs: head branch starts with `tessl/`, or label `tessl`. The
   shepherd action owns those.
 
-For each PR left, read its checks and activity once:
+For each PR left, read its activity and its required checks once:
 
 ```sh
-gh pr view <n> -R $REPO --json statusCheckRollup,commits,comments,reviews
+gh pr view <n> -R $REPO --json commits,comments,reviews
+gh pr checks <n> -R $REPO --required --json name,bucket
 ```
 
-Check states in `statusCheckRollup`:
+`gh pr checks --required` reports the current head's required checks only.
+Advisory checks (such as Tessl Reviewer) and runs superseded by a newer
+attempt never appear, so they never block a PR. If it reports no required
+checks, treat the PR as having none. Check states, by `bucket`:
 
-- **green**: a `CheckRun` with `status` `COMPLETED` and `conclusion`
-  `SUCCESS` or `SKIPPED`, or a `StatusContext` with `state` `SUCCESS`.
-- **red**: a `CheckRun` with `conclusion` `FAILURE`, `TIMED_OUT`,
-  `CANCELLED` or `STARTUP_FAILURE`, or a `StatusContext` with `state`
-  `FAILURE` or `ERROR`.
-- **pending**: anything else.
+- **green**: `pass` or `skipping`.
+- **red**: `fail` or `cancel`.
+- **pending**: `pending`.
+
+| Situation on the current head | Verdict |
+| --- | --- |
+| Tessl Reviewer `NEUTRAL`, required checks green | not a blocker |
+| Cancelled run from an earlier attempt, required checks green | not a blocker |
+| A required check `pending` | not ready |
+| A required check `fail` | not ready, red |
 
 When `mergeable` is `UNKNOWN`, GitHub has not computed it yet. Read it again
 once with `gh pr view <n> -R $REPO --json mergeable`. If it is still
@@ -98,7 +106,8 @@ once with `gh pr view <n> -R $REPO --json mergeable`. If it is still
 A PR is ready when all of these hold:
 
 - `reviewDecision` is `APPROVED`;
-- `statusCheckRollup` is not empty and every check is green;
+- `mergeStateStatus` is `CLEAN`, which means GitHub's merge requirements
+  and the required checks pass on the current head;
 - `mergeable` is `MERGEABLE`;
 - it is not in the merge queue:
 
