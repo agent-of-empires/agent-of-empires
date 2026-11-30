@@ -8,7 +8,7 @@ Assemble the [building blocks](index.md#the-building-blocks) one at a time: a se
 aoe
 ```
 
-`aoe` starts or reuses the local Daemon, which keeps running when you quit; `aoe serve --stop` stops it. If the Daemon cannot be reached, or one left over from an upgrade shows as **Outdated**, the TUI says why and `r` retries. Startup and recovery are covered in [Starting the server](guides/web-dashboard.md#starting-the-server).
+`aoe` starts or reuses the local Daemon, which keeps running when you quit; `aoe serve --stop` stops it. If no Daemon can be reached or started, `aoe` exits with the error. If the connection drops later, or a Daemon left over from an upgrade shows as **Outdated**, the TUI says why and `r` retries. Startup and recovery are covered in [Starting the server](guides/web-dashboard.md#starting-the-server).
 
 | Key | Action |
 |-----|--------|
@@ -56,7 +56,7 @@ See the [container sandbox guide](guides/sandbox.md), the [structured view](stru
 
 ## Suggested sessions
 
-Ask any agent to "suggest up to three sessions worth starting next", or install a plugin such as GitHub's, and AoE lists the work it proposes. Start one with a single key, or turn on auto start. See [Suggested sessions](guides/suggested-sessions.md).
+Ask any agent to "suggest up to three sessions worth starting next", or install a plugin such as GitHub's, and AoE lists the work it proposes. Start one with a single key, or turn on auto start for a plugin's suggestions. See [Suggested sessions](guides/suggested-sessions.md).
 
 ## The web dashboard
 

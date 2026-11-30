@@ -455,7 +455,7 @@ const llmsSection = (heading, prefix) =>
 const llmsTxt = [
   "# Agent of Empires",
   "",
-  "> A session manager for AI coding agents on Linux and macOS. It runs agents in tmux, isolates them with git worktrees and container sandboxes, and controls them from a TUI, CLI, or web dashboard.",
+  "> An AI coding agent orchestrator with the building blocks for your own software factory, on Linux and macOS. It runs agents in tmux, isolates them with git worktrees and container sandboxes, and controls them from a TUI, CLI, or web dashboard.",
   "",
   llmsSection("Docs", "docs/"),
   "",
