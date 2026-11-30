@@ -4774,6 +4774,8 @@ claude-personal = "~/.claude-global"
              if [ \"$#\" -eq 3 ]; then echo '[{{\"Id\":\"fake\",\"State\":{{\"Running\":false}},\"Mounts\":[]}}]'; exit 0; fi\n\
              case \"$*\" in\n\
              *agent-tool*) ;;\n\
+             *json*) echo null ;;\n\
+             *.Id*) echo fake ;;\n\
              *sandbox-store-generation*) echo 2 ;;\n\
              *State.Running*) echo false ;;\n\
              esac\n\
