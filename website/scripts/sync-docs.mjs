@@ -148,7 +148,7 @@ const PAGES = [
     dest: "docs/index.md",
     title: "Agent of Empires",
     description:
-      "Terminal session manager for AI coding agents on Linux and macOS, built on tmux and written in Rust.",
+      "Building blocks for your own software factory: AI coding agents in persistent sessions, worktrees and sandboxes, running locally on Linux and macOS.",
   },
   {
     source: "docs/plugins.md",
@@ -165,11 +165,18 @@ const PAGES = [
       "Install Agent of Empires on Linux or macOS via the install script, Homebrew, or from source.",
   },
   {
+    source: "docs/upgrading.md",
+    dest: "docs/upgrading.md",
+    title: "Upgrades and Recovery",
+    description:
+      "Schema upgrades and the Daemon, directory permissions, downgrade backups, and ownership recovery for Agent of Empires.",
+  },
+  {
     source: "docs/quick-start.md",
     dest: "docs/quick-start.md",
     title: "Quick Start",
     description:
-      "Get up and running with Agent of Empires in minutes. Create sessions, attach to agents, and use worktrees.",
+      "Assemble Agent of Empires step by step: a first session, worktrees, sandboxes, suggested sessions and the web dashboard.",
   },
   {
     source: "docs/development.md",
