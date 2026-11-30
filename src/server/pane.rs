@@ -1,5 +1,6 @@
 //! Shared live-terminal readiness, rescue and WebSocket close helpers.
 
+use crate::daemon::NativePreparationExt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 

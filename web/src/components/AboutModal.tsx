@@ -15,6 +15,8 @@ interface Props {
   onClose: () => void;
   /** Id of the currently-open session, or null on the dashboard / no session. */
   sessionId: string | null;
+  /** Element to restore focus to on close, captured before this view was lazy-loaded. */
+  opener?: HTMLElement | null;
 }
 
 interface LinkRow {
@@ -65,7 +67,7 @@ function buildFeedbackUrl(version: string | null): string {
   return `https://github.com/agent-of-empires/agent-of-empires/issues/new?${params.toString()}`;
 }
 
-export function AboutModal({ onClose, sessionId }: Props) {
+export function AboutModal({ onClose, sessionId, opener }: Props) {
   const closeRef = useRef<HTMLButtonElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
   const [version, setVersion] = useState<string | null>(null);
@@ -76,7 +78,7 @@ export function AboutModal({ onClose, sessionId }: Props) {
   }, []);
 
   // Tab and Shift+Tab wrap instead of leaving for the dialogs behind.
-  useFocusTrap(() => dialogRef.current);
+  useFocusTrap(() => dialogRef.current, { restoreFocus: true, opener });
 
   return (
     <Dialog

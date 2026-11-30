@@ -194,9 +194,31 @@ export type SessionSettingOutcome =
   | { outcome: "committed"; mutation: SessionMutation }
   | { outcome: Exclude<SaveOutcome, "committed"> };
 
+/** The one grouping and sort every Client shows, owned by the Daemon. */
+export interface SidebarView {
+  group_by: "project" | "group";
+  sort: "custom" | "newest" | "name";
+  /** The Client kind that last changed the grouping or the sort. */
+  changed_by?: "tui" | "web";
+  /** The label of a plugin sort a web dashboard applies in place of `sort`. */
+  web_plugin_sort?: string;
+}
+
+/** A web change of the shared view; `web_plugin_sort: null` clears the marker. */
+export interface SidebarViewPatch {
+  group_by?: SidebarView["group_by"];
+  sort?: SidebarView["sort"];
+  web_plugin_sort?: string | null;
+}
+
 export interface SessionsEnvelope {
   sessions: SessionResponse[];
   workspace_ordering: string[];
+  /** Repository paths in the shared Custom order of the Repository headers. */
+  repository_order?: string[];
+  sidebar_view?: SidebarView;
+  /** Each profile's Group paths in the Custom order of its Group headers. */
+  group_order?: Record<string, string[]>;
   /** Trashed rows in the whole snapshot; the list itself omits them. */
   trashed_count?: number;
   cursor: RuntimeCursor;
@@ -297,11 +319,98 @@ export function fetchRecentProjects(): Promise<RecentProjectsEnvelope | null> {
   return fetchJson<RecentProjectsEnvelope>("/api/recent-projects");
 }
 
-export async function updateWorkspaceOrdering(order: string[]): Promise<boolean> {
+/** An omitted list keeps its value on the Daemon; an empty one clears it. */
+export interface WorkspaceOrderingPatch {
+  order?: string[];
+  repositories?: string[];
+  /** The stored orders this write replaces; the Daemon refuses it with 409 once either changed. */
+  base?: { order: string[]; repositories: string[] };
+  /** With `base`, the sort and each named profile's Group order the write assumes; refused alike once changed. */
+  base_sort?: SidebarView["sort"];
+  base_groups?: Record<string, string[]>;
+}
+
+/** How a shared write ended: its receipt once committed, else `conflict` (refused for a stale `base`), `rejected`
+ *  (refused or not sent), or `uncertain` (no answer, a server error or no receipt, so it may have landed). */
+export type WriteResult =
+  | { receipt: RuntimeCursor; failure?: undefined }
+  | { receipt: null; failure: "conflict" | "rejected" | "uncertain" };
+
+export const NOT_SENT: WriteResult = { receipt: null, failure: "rejected" };
+
+// A write that never answers would hold polls off its value forever; past this it counts as failed.
+const WRITE_RECEIPT_DEADLINE_MS = 15_000;
+
+function writeResult(res: Response): WriteResult {
+  if (res.ok) {
+    const receipt = runtimeCursor(res);
+    return receipt ? { receipt } : { receipt: null, failure: "uncertain" };
+  }
+  if (res.status === 409) return { receipt: null, failure: "conflict" };
+  return { receipt: null, failure: res.status >= 500 ? "uncertain" : "rejected" };
+}
+
+async function writeReceipt(url: string, init: RequestInit): Promise<WriteResult> {
   try {
-    return await fetchOk("/api/workspace-ordering", jsonInit("PUT", { order }));
+    return writeResult(await fetch(url, { ...init, signal: AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS) }));
   } catch {
-    return false;
+    return { receipt: null, failure: "uncertain" };
+  }
+}
+
+export function updateWorkspaceOrdering(patch: WorkspaceOrderingPatch): Promise<WriteResult> {
+  return writeReceipt("/api/workspace-ordering", jsonInit("PUT", patch));
+}
+
+/** Arranges a Group's siblings as `siblings` lists them, then moves it one slot; a Group that did not move, or whose
+ *  profile's Group order no longer has `base`'s sibling order, or whose sort is no longer `baseSort`, is `rejected`. */
+export async function reorderGroup(
+  group: { profile: string; path: string },
+  direction: "up" | "down",
+  siblings: string[],
+  base?: string[],
+  baseSort?: SidebarView["sort"],
+): Promise<WriteResult> {
+  try {
+    const res = await fetch("/api/reorder", {
+      ...jsonInit("POST", { target: "group", group, direction, siblings, base, base_sort: baseSort }),
+      signal: AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS),
+    });
+    const result = writeResult(res);
+    if (!res.ok) return result;
+    const outcome = (await res.json().catch(() => null)) as { status?: string } | null;
+    if (!outcome) return { receipt: null, failure: "uncertain" };
+    return outcome.status === "moved" ? result : NOT_SENT;
+  } catch {
+    return { receipt: null, failure: "uncertain" };
+  }
+}
+
+/** `base_sort` is the sort the write replaces; it is refused with `conflict` once that changed. */
+export function updateSidebarView(patch: SidebarViewPatch & { base_sort?: SidebarView["sort"] }): Promise<WriteResult> {
+  return writeReceipt("/api/sidebar-view", jsonInit("PATCH", { ...patch, client: "web" }));
+}
+
+/** Clears this browser's plugin sort marker as its page goes away; `keepalive` lets the request outlive the page. */
+export function clearWebPluginSortOnUnload(): void {
+  void fetch("/api/sidebar-view", {
+    ...jsonInit("PATCH", { web_plugin_sort: null, client: "web" }),
+    keepalive: true,
+  }).catch(() => {});
+}
+
+export type CreateGroupResult = { ok: true } | { ok: false; status: number; code: string | null };
+
+/** Creates the Group `path` in `profile` with `sessions` moved into it, in one commit. */
+export async function createGroup(profile: string, path: string, sessions: string[]): Promise<CreateGroupResult> {
+  try {
+    const res = await fetch("/api/groups", {
+      ...jsonInit("POST", { profile, path, sessions }),
+      signal: AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS),
+    });
+    return res.ok ? { ok: true } : { ok: false, status: res.status, code: res.headers.get("aoe-error-code") };
+  } catch {
+    return { ok: false, status: 0, code: null };
   }
 }
 
@@ -1127,6 +1236,8 @@ export interface PluginUiEntry {
   slot: PluginUiSlot;
   id: string;
   session_id?: string;
+  /** A pane whose `payload` is a stub; its content is fetched on open. */
+  lazy?: boolean;
   payload: Record<string, unknown>;
 }
 
@@ -1178,6 +1289,19 @@ export function fetchPluginSessions(pluginId: string): Promise<{ sessions: Recor
  *  shape on the server when no plugin host is running. */
 export function fetchPluginUiState(init?: RequestInit): Promise<PluginUiState | null> {
   return fetchJson<PluginUiState>("/api/plugins/ui-state", init);
+}
+
+/** The content of a lazy pane, rendered by its worker on request; null when it cannot be rendered. */
+export function fetchPluginPane(
+  pluginId: string,
+  paneId: string,
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<Record<string, unknown> | null> {
+  const query = new URLSearchParams({ session_id: sessionId });
+  return fetchJson(`/api/plugins/${encodeURIComponent(pluginId)}/panes/${encodeURIComponent(paneId)}?${query}`, {
+    signal,
+  });
 }
 
 /** Lets the next frame load of a page's `url` authenticate when device binding is on; the ticket rides an HttpOnly cookie. */
@@ -3052,9 +3176,7 @@ export async function setSessionDiffBase(
   }
 }
 
-/** Toggle the web-only "pin" marker on a session. Pinned workspaces sink
- *  to the top of the sidebar in all sort modes (manual and lastActivity).
- *  Distinct from the TUI favorite signal. See #1581. */
+/** Pin or unpin a session; every Client lifts a pinned row to the top of its header. */
 export async function setSessionPin(id: string, pinned: boolean): Promise<SessionResponse | null> {
   try {
     return await sessionUpdate(id, "pin", jsonInit("PATCH", { pinned }));

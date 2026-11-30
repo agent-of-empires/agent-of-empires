@@ -450,7 +450,7 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn a_late_config_failure_stays_at_upstream_68_and_retries_acp_reconciliation() {
+    fn a_late_config_failure_stays_at_upstream_69_and_retries_acp_reconciliation() {
         let home = tempfile::tempdir().unwrap();
         let _home = crate::session::test_support::isolate_app_dir_at(home.path());
         let app = crate::session::get_app_dir().unwrap();
@@ -465,7 +465,7 @@ mod tests {
         let valid_config = fs::read(&other).unwrap();
         fs::write(&other, "[acp\n").unwrap();
         assert!(run_migrations().is_err());
-        assert_eq!(get_current_version(), 68);
+        assert_eq!(get_current_version(), 69);
         assert!(has_pending_migrations());
         assert_eq!(identity(&conn).unwrap(), old_identity);
         assert_eq!(
@@ -746,9 +746,8 @@ mod tests {
                 .unwrap();
             }
             set_version(68).unwrap();
-            let marker = fs::read(app.join(VERSION_FILE)).unwrap();
             assert!(run_migrations().is_err());
-            assert_eq!(fs::read(app.join(VERSION_FILE)).unwrap(), marker);
+            assert_eq!(get_current_version(), 69);
             assert_eq!(fs::read(app.join("sessions.json")).unwrap(), SESSION_BYTES);
             assert_eq!(
                 conn.query_row("SELECT event_json FROM acp_events WHERE seq=3", [], |row| {
@@ -779,9 +778,8 @@ mod tests {
         let malformed = br#"[{"id":"5959595959595959","acp_establishment":{"version":999}}]"#;
         fs::write(app.join("sessions.json"), malformed).unwrap();
         set_version(68).unwrap();
-        let marker = fs::read(app.join(VERSION_FILE)).unwrap();
         assert!(run_migrations().is_err());
-        assert_eq!(fs::read(app.join(VERSION_FILE)).unwrap(), marker);
+        assert_eq!(get_current_version(), 69);
         assert_eq!(fs::read(app.join("sessions.json")).unwrap(), malformed);
         assert_eq!(
             conn.query_row("SELECT event_json FROM acp_events WHERE seq=3", [], |row| {

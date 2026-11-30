@@ -2994,7 +2994,7 @@ impl RunnerShared {
                 );
                 let owner = crate::acp::runner_lifecycle::RunnerIdentity::from_record(&record);
                 let birth = crate::process::process_birth_identity(*pid)?
-                    .map(|identity| identity.fingerprint());
+                    .map(|identity| crate::process::process_birth_fingerprint(&identity));
                 anyhow::ensure!(
                     owner.birth_fingerprint.is_some() && owner.birth_fingerprint == birth,
                     "runner establishment birth is unconfirmed"

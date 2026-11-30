@@ -211,7 +211,9 @@ impl RunnerInspection {
                 && proof.runner.pid == child.id()
                 && proof.runner.birth_fingerprint.is_some()
                 && proof.runner.birth_fingerprint
-                    == birth.as_ref().map(|birth| birth.fingerprint()),
+                    == birth
+                        .as_ref()
+                        .map(crate::process::process_birth_fingerprint),
             "native birth proof belongs to a different original child"
         );
         Ok(Some(proof))

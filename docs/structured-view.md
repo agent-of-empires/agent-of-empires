@@ -52,6 +52,8 @@ Each built-in adapter receives only verified provider variables from the Daemon'
 
 The `claude` adapter also gets `CLAUDE_CODE_THINKING_DISPLAY=summarized`, so Opus 5 and Sonnet 5 stream a thinking summary into the transcript. To turn it off, set `CLAUDE_CODE_THINKING_DISPLAY=omitted` in `environment`, `sandbox.environment` or an inherited host value; exporting it only in the Daemon's shell does not override the default.
 
+Claude Code enables its todo tools (`TodoWrite` and the `Task*` tools) by default only on Opus 4.7, Sonnet 4.6, Haiku 4.5 and older models, so on Claude 5 models the plan strip stays empty. AoE does not change this default. To opt in, set `CLAUDE_CODE_ENABLE_TODO_TOOLS=1` in `environment`, `sandbox.environment` or an inherited host value.
+
 ### Prime runtime ownership
 
 Native Prime Agent 0.10.x uses a daemon owned by each structured execution. Ownership follows the resolved ACP backend, including inherited custom agents, rather than the session tool label. The daemon and frontend receive the same effective environment and use the original agent directory for credentials, settings, skills, and history. Sandboxed preparation resolves Prime with the frontend’s executable, environment, working directory, and pinned container ID. AoE does not reuse a daemon launched with another session’s credentials.
@@ -157,7 +159,7 @@ If the agent cannot resume a prior conversation, AoE preserves the conversation 
 
 Non-ACP tools always run in the terminal view.
 
-See the [local Daemon workflow](quick-start.md#launch-the-tui) for startup, shutdown, and recovery. Structured sidebar statuses arrive through the runtime WebSocket. Reconnecting restores live state.
+See the [local Daemon workflow](guides/web-dashboard.md#starting-the-server) for startup, shutdown, and recovery. Structured sidebar statuses arrive through the runtime WebSocket. Reconnecting restores live state.
 
 In the native TUI, wrapping and copying keep Unicode grapheme clusters intact
 across ANSI style changes. A cluster uses its first code point's style.

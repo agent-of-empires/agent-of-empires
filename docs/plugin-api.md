@@ -8,7 +8,7 @@ A manifest carries two independent version axes.
 
 | Key | Meaning |
 |---|---|
-| `api_version` | The manifest *schema* version. The current schema is `28`. The host rejects a manifest whose `api_version` is newer than it supports. |
+| `api_version` | The manifest *schema* version. The current schema is `33`. The host rejects a manifest whose `api_version` is newer than it supports. |
 | `aoe_version` | A semver requirement on the *host app* version, e.g. `">=1.11.0, <2.0.0"`. The host refuses to install, and skips loading, a plugin whose requirement excludes the running version. Optional; requires `api_version >= 4`. |
 
 Each key below notes the `api_version` it needs. Target the newest schema your plugin uses, and set `aoe_version` to the host range you have tested.
@@ -19,7 +19,7 @@ Each key below notes the `api_version` it needs. Target the newest schema your p
 id = "dev.example.my-plugin"
 name = "My Plugin"
 version = "0.1.0"
-api_version = 28
+api_version = 33
 aoe_version = ">=1.11.0, <2.0.0"
 description = "What the plugin does."
 capabilities = ["runtime.worker"]
@@ -30,7 +30,7 @@ capabilities = ["runtime.worker"]
 | `id` | string | yes | Plugin id (see [Plugin id](#plugin-id)). Namespaces config, events, and action names. |
 | `name` | string | yes | Human-readable display name. |
 | `version` | string | yes | Semantic version of the plugin. |
-| `api_version` | integer | yes | Manifest schema version, `1` to `28`. |
+| `api_version` | integer | yes | Manifest schema version, `1` to `33`. |
 | `description` | string | no | Shown in plugin listings. Defaults to empty. |
 | `aoe_version` | string | no | Host-app semver requirement. Requires `api_version >= 4`. |
 | `capabilities` | array of string | no | Runtime grants the worker needs (see [Capabilities](#capabilities)). A manifest with `[runtime]` must declare `runtime.worker`. Static contributions need none; provider-native agent status and replies require `session.integration`. |
@@ -38,7 +38,8 @@ capabilities = ["runtime.worker"]
 | `screenshots` | array | no | Up to 8. Requires `api_version >= 5`. See [Screenshots](#screenshots). |
 | `suggestions` | table | no | Suggested-session sources the worker publishes. Requires `api_version >= 23` and `runtime.worker`. See [Suggested sessions](#suggested-sessions). |
 | `setting_defaults` | table | no | Overrides for core host settings, keyed by canonical path (e.g. `"theme.idle_decay_minutes"`). Resolution is user value, then plugin override, then core default. |
-| `agent_integrations` | array of tables | no | Agent tools may declare provider-native communication or optional launch metadata. Requires `api_version >= 19`; the launch, detection, and reply-fallback extensions require API 21, the session-id capture extension requires API 22, and the `hooks` and `trust` tables require API 28, each with a host implementing them. Provider-native status and replies require `session.integration`. |
+| `agent_integrations` | array of tables | no | Agent tools may declare provider-native communication or optional launch metadata. Requires `api_version >= 19`; the launch, detection, and reply-fallback extensions require API 21, the session-id capture extension requires API 22, and the `hooks` and `trust` tables require API 28, the ready-markers extension requires API 31, and `display_name` and `icon` require API 33, each with a host implementing them. Provider-native status and replies require `session.integration`. |
+| `provider_calls` | array of tables | no | Worker methods the host can call on request. Requires `api_version >= 30`, a `[runtime]` and `runtime.worker`. See [Provider calls](#provider-calls-api_version--30). |
 
 ## Agent integrations
 
@@ -69,15 +70,15 @@ replies = true
 
 Installing a plugin with agent integrations requires explicit approval. The install preview and CLI/TUI/web prompts show each tool, its command, and its agent declarations. Control and format characters are displayed as escapes. Updates require approval when an integration is added or any declaration changes; removals alone do not. AoE runs the declared command as the user only when that agent is launched.
 
-The host matches status integrations to terminal sessions and rejects missing, malformed, or unsupported runtime versions before consuming reports or sending replies. A live provider that keeps reporting while naming a version outside, or unparseable against, `provider_versions` is the only case that steps aside: its report is not consumed and the session keeps pane detection rather than becoming an owned `Unknown`, with a warning naming the tool, the reported version, and the declared ranges. Any other absent, stale, or invalid report is still an owned `Unknown`: the declaration owns status once approved. The runtime extension must also enforce supported versions before activation. These requirements are independent of the plugin's `version`, AoE host `api_version` / `aoe_version`, and report/reply `schema_version`. Launch-only agent declarations do not enable provider-native status or replies.
+The host matches status integrations to terminal sessions and rejects missing, malformed, or unsupported runtime versions before consuming reports or sending replies. A live provider that keeps reporting while naming a version outside, or unparseable against, `provider_versions` is the only case that steps aside: its report is not consumed and the session keeps pane detection rather than becoming an owned `Unknown`, with a warning naming the tool, the reported version, and the declared ranges. Any other absent, stale, or invalid report is still an owned `Unknown`: the declaration owns status once approved. The host logs one warning per session, tool and failure kind (missing, stale, rejected) naming that report's own detail and the fix it needs, so a report that never arrived is distinguishable from one that stopped describing the session. A missing report stays quiet for one report lifetime after the launch, and a symlink or other non-regular entry at the report path is rejected rather than reported as missing. The runtime extension must also enforce supported versions before activation. These requirements are independent of the plugin's `version`, AoE host `api_version` / `aoe_version`, and report/reply `schema_version`. Launch-only agent declarations do not enable provider-native status or replies.
 
 For status, a session's own integration takes precedence; an unowned tool may use the integration selected by its detection alias. Reply ownership remains tied to the session's own tool.
 
 ### Launch, detection, and reply-fallback declarations (API 21)
 
-These declarations require API 21 and a host that implements them. API 20 hosts reject them; API 20 agent integrations remain supported. Built-in agents and aliases retain precedence. An approved, enabled API 21 OMP launch declaration supersedes the bundled OMP launch contract, including for existing sessions with no stored command; provider status and replies still require their capability and valid reports. If that declaration is absent, disabled, or not approved, the bundled OMP launch, pane detection, and capture fallback remain available. A plugin-omp release declaring API 21 behavior is a separate prerequisite for the cutover.
+These declarations require API 21 and a host that implements them. API 20 hosts reject them; API 20 agent integrations remain supported. Built-in agents and aliases retain precedence. Claude and OMP ship as bundled fallbacks. An approved, enabled launch declaration for `claude` or `omp` supersedes the bundled contract, including for existing sessions with no stored command, only when the plugin id is in a reserved namespace (`aoe.*` or `agent-of-empires.*`, which load only when featured or installed as a dev plugin) and the declaration has a `launch` table and a `command`; provider status and replies still require their capability and valid reports. If that declaration is absent, disabled, not approved, or from another namespace, the bundled launch, pane detection, and capture fallback remain available. A plugin-omp release declaring API 21 behavior is a separate prerequisite for the cutover.
 
-Launch flags, instruction templates, environment values, install hints, and literal reply keys reject control and Unicode format characters.
+Launch flags, instruction templates, environment values, install hints, ready markers, and literal reply keys reject control and Unicode format characters.
 
 ```toml
 capabilities = ["session.integration"]
@@ -96,6 +97,7 @@ model_flag = "--model"
 host_only = false
 install_hint = "Install example-agent from its vendor"
 send_keys_enter_delay_ms = 150
+ready_markers = ["ask anything"]
 
 [agent_integrations.launch.container_env]
 EXAMPLE_HOME = "/state"
@@ -125,6 +127,7 @@ The example's `detection` requires `session.integration` in the manifest's capab
 
 - `launch.aliases` are unique lowercase agent ids, distinct from the tool. `oneshot_flag` and `model_flag` are single shell-safe flags. `instruction_flag` has one `{}` placeholder, as a whole argument or after `=`, and otherwise contains shell-safe words.
 - `launch.send_keys_enter_delay_ms` is the pause, in milliseconds, that the host leaves between typing a message into the agent's pane and sending Enter. Some agents read a fast burst as a paste and drop the Enter, which leaves the message as an unsent draft that looks like a running session. It requires `api_version >= 22` and is capped at 2000. An agent that declares nothing falls back to the host's built-in pause for its tool.
+- `launch.ready_markers` is an optional list of at most 16 case-insensitive substrings of the agent's pane, each at most 128 characters; any one of them on screen means the input box is up, so the host may type a prompt into a running session. It requires `api_version >= 31` and has the same semantics as a built-in agent's markers. An agent that declares none keeps the initial-prompt refusal, because stable output cannot tell an input box from a dialog. A `sessions.message.send` still waits on the host's markerless readiness instead: two captures over 20 bytes that match, which a running agent usually reaches.
 - `launch.yolo` is `kind = "flag"` with `flag`, `kind = "always"`, or `kind = "env"` with `key` and `value`. An `always` declaration applies while active without changing the session's saved Yolo preference. `container_env` is applied to sandbox launches. Protected environment names are rejected.
 - `launch.resume` is `kind = "flag"` with `flag`, `kind = "flag_pair"` with `existing` and `new_session`, or `kind = "subcommand"` with `command`. Resume and capture require each other. Capture supports only backend `omp`, with `pane_scoped` in at least one of `host` or `sandbox` and `pane_scoped` or `unsupported` in the other.
 - `detection.mode = "native_only"` requires `session.integration`; the integration owns status rather than falling back to pane parsing when a report is missing or invalid.
@@ -134,6 +137,10 @@ A report is not tied to a launch. The host mints no launch token and the call ca
 - `reply_fallback` contains nonempty `allow` and `deny` arrays, and an optional nonempty `allow_always` array, of literal or named keys. Named keys are `Enter`, `Tab`, `Escape`, `Space`, `Backspace`, `Up`, `Down`, `Left`, `Right`, `Home`, `End`, `PageUp`, `PageDown`, and `F1` through `F12`. Fallback is allowed only with `replies = false` and does not automatically approve a prompt.
 
 For reply-enabled integrations, the provider report's `reply_keys` must contain at most eight distinct function-key names from `F1` through `F12`; the host rejects a report with more than eight keys or any duplicate. AoE sends those keys only after the user submits a response. A status-only report may omit `reply_keys` or send an empty array. Prompts are ignored unless the integration enables replies and the report supplies wake keys. Missing or invalid reports for reply-enabled integrations never fall back to terminal approval keystrokes.
+
+### Display name and icon (API 33)
+
+`display_name` and `icon` on an `[[agent_integrations]]` entry require `api_version >= 33`. `display_name` names the agent in the TUI new-session tool cycler, the no-agents hint, web push titles, the web dashboard's agent names and `/api/agents`; the web new-session picker and the TUI default-tool setting do not use it. `icon` is only reported by `/api/agents`; no TUI or web surface renders it yet. `display_name` is 1 to 40 printable characters without surrounding whitespace and defaults to `tool`. `icon` is a lucide kebab-case icon name. A plugin that takes over a bundled fallback shows "Replaces bundled <name> support" in its approval and update previews.
 
 ### Hooks and folder trust (API 28)
 
@@ -234,6 +241,7 @@ Capabilities gate plugin resource access and host interactions. They are prompte
 | `session.integration` | Provider-native status and user-requested replies for an agent (`api_version >= 19`). Launch-only agent metadata does not require this capability. |
 | `mcp.rewrite` | Serving the `mcp.rewrite` hook. The worker receives each session's resolved MCP server definitions **including secret env and header values**, and returns the set AoE forwards to the agent (`api_version >= 24`). A distinct, high-severity grant, never implied by another. See [Hooks](#hooks). |
 | `mcp.serve` | Serving MCP servers from the plugin's worker (`api_version >= 26`, requires a `[runtime]` worker). Gives the plugin an authenticated per-session MCP endpoint, so it can answer tool calls an agent makes in that session; the worker never sees the credentials. A distinct, high-severity grant, never implied by another. |
+| `session.transcript.read` | Reading agent text from **any** structured session via `sessions.last_turn.get`. Transcript content is sensitive, so this is a separate grant, never implied by `session.read` or `session.message` (`api_version >= 32`). |
 
 A capability this host version does not recognize is rejected, not granted.
 
@@ -440,6 +448,7 @@ With `api_version >= 9` a worker can discover ACP capabilities and create host-o
 | `sessions.create` | `session.create` (+ `session.prompt` for an initial turn, + `session.unattended` for an unattended mode) | Create a structured session, optionally with an initial turn and a plugin-scoped idempotency key. |
 | `sessions.turn.send` | `session.prompt` | Deliver a turn to a session **this plugin created**. |
 | `sessions.message.send` | `session.message` | Deliver a short text message to **any** session, like `aoe send`. See [Messaging any session](#messaging-any-session). `api_version >= 15`. |
+| `sessions.last_turn.get` | `session.transcript.read` | Read the text of a structured session's last completed agent turn. See [Reading the last turn](#reading-the-last-turn). `api_version >= 32`. |
 | `plugin.storage.get` / `set` / `cas` / `remove` | `runtime.worker` | Plugin-private durable key/value storage (see [Plugin storage](#plugin-storage)). |
 | `suggestions.set` / `error` / `sources` / `checks.set` | `runtime.worker` | Publish suggested sessions (see [Suggested sessions](#suggested-sessions)). `api_version >= 23`. |
 | `projects.list` | `session.read` | Registered projects of the host profile, `{ projects: [{ name, path }] }`. `api_version >= 23`. |
@@ -472,7 +481,7 @@ Status notifications follow canonical row adoption. Rejected or stale operations
 
 ## Messaging any session
 
-`sessions.message.send` takes `{ session_id, message }` and delivers `message` to the session. For a structured session the message is marked as sent by the plugin, never as typed by the user: the transcript row and a queued message carry the plugin id, and the web and TUI show it. A terminal session receives the message as plain terminal input, with no attribution. It is for pings such as a PR notification, not for driving a session: it cannot create sessions or read their output, and there is no idempotency key.
+`sessions.message.send` takes `{ session_id, message }` and delivers `message` to the session. For a structured session the message is marked as sent by the plugin, never as typed by the user: the transcript row and a queued message carry the plugin id, and the web and TUI show it. A terminal session receives the message as plain terminal input, with no attribution. It is for pings such as a PR notification, not for driving a session: it cannot create sessions, and there is no idempotency key. To read a session's output, see [Reading the last turn](#reading-the-last-turn).
 
 **Result.** `{ disposition, revived }`. `disposition` is `sent`, `steered` or `queued`. A structured session takes the same path as the web composer: a running agent that accepts steering takes the message mid-turn (`steered`), one that does not has it parked on the session's queue until the turn ends (`queued`), and an idle one starts a turn (`sent`). A busy agent is never refused. A terminal session always reports `sent`. `revived` is `true` when the host had to start something to take the message. For a structured session that is a stopped, dormant or snoozed worker, which is resumed and given the message immediately rather than queued, unless it is a sandbox waiting on its agent's sandbox login (`sandbox_login_required` below). For a terminal session it is a stopped or dead pane that was started or respawned. A snoozed terminal keeps its live pane, so it reports `revived: false`; the message still clears the snooze.
 
@@ -603,6 +612,56 @@ Limits:
 - A session with no route gets none of a plugin's servers, and AoE raises one notification per plugin and launch naming the cause: no endpoint, no socket on this platform, a socket that did not start, a container without this daemon's mount (recreate it), a VM-backed runtime, a container user that cannot open the socket, an image without `node`, a container that could not be checked, or a host session whose URL the plaintext gate would reject. The workers are still asked `mcp.session.servers`, so only plugins that offered servers are told.
 
 Any plugin holding `mcp.rewrite` sees the entries from `mcp.session.servers`, with credential references instead of values and `plugin` set. An agent that does not expand references gets none of the plugin-served entries: they are dropped before any hook runs, so no hook sees them. For other agents a hook can replace them by key like any entry. Entries a hook adds with `serve` get their credential only after the last hook. See [Hooks](#hooksmcp_rewrite-api_version--24). If that hook fails for a sandboxed session, the session gets no MCP servers at all, plugin-served ones included.
+
+## Provider calls (`api_version >= 30`)
+
+A worker can expose methods that the daemon calls on request, for `aoe plugin call <id> <name> [--params <JSON>]` and `POST /api/plugins/{id}/provider-calls/{name}` (the body is the params). Only an enabled, granted plugin is called, and only for a name its manifest declares.
+
+```toml
+[[provider_calls]]
+name = "status"
+timeout_ms = 5000
+max_bytes = 1048576
+```
+
+| Key | Default | Notes |
+|---|---|---|
+| `name` | required | `[a-z0-9_.-]+`, unique in the manifest, not starting with `provider.`. |
+| `timeout_ms` | `5000` | `1` to `60000`. |
+| `max_bytes` | `1048576` | `1` to `16777216`. Bounds both the serialized request params and the serialized reply `result`. |
+
+The host sends a JSON-RPC request with method `provider.<name>`, the params as sent, and a string id like `h-1`; answer with the same id. A worker that does not implement the method replies with JSON-RPC "method not found".
+
+Failures keep their cause and map to distinct statuses and `AoE-Error-Code` values: plugin not active or call not declared (404), params over `max_bytes` (413), reply over `max_bytes` (502), no running worker (503), worker exited, method not found or request rejected (502), timeout (504), worker launched from a different manifest (409).
+
+## Reading the last turn
+
+`sessions.last_turn.get` takes `{ session_id }` and returns the agent's last cleanly completed turn, so a plugin that sees `session.status.changed` to `Idle` can read what the agent said. It needs `session.transcript.read` (`api_version >= 32`). Any structured session can be read, with no ownership check and no profile limit, like `sessions.message.send`: the grant is the gate. Calls are audited by plugin and session, never by content.
+
+**Result.** `{ turn_id, text, truncated, at, mid_turn }`.
+
+| Field | Meaning |
+|---|---|
+| `turn_id` | Opaque string, stable for a turn and different for every later completed turn. Compare it to tell whether you have seen a turn. |
+| `text` | The agent's messages of that turn, separated by a blank line. Tool calls, tool output, thinking and the user's prompt are not included. Empty when the turn produced no text. |
+| `truncated` | `true` when `text` was cut to 32 KiB, or when retention removed part of the turn. The end of the turn is kept, since that is where a question to the user sits. |
+| `at` | RFC 3339 time the turn ended. |
+| `mid_turn` | `true` when the session has open work after this turn: a running turn, a working subagent, or background work whose follow-up turn is pending. A newer turn is likely to follow, and a status of `Idle` may not be final. |
+
+Only a turn that ended cleanly counts. A turn that was cancelled, stopped or parked by a rate limit is skipped, so the result can be older than the latest activity; compare `turn_id` and `mid_turn` rather than assuming it is the newest turn. The text comes from the retained event log. A turn whose start was pruned returns the surviving end with `truncated: true`, and one whose closing event was pruned is not found.
+
+**Terminal sessions** have no turns to read and are refused with `not_structured`. The host does not guess from the pane.
+
+**Errors.** All carry a stable `data.kind`:
+
+| `data.kind` | Meaning |
+|---|---|
+| `session_not_found` | No such session. |
+| `not_structured` | A terminal session. |
+| `no_completed_turn` | The session has no cleanly completed turn yet, for example before its first reply finishes. Retry after the next `Idle`. |
+| `capability_missing` | The manifest lacks, or the user has not approved, `session.transcript.read`. |
+
+A failed read of the event log is an internal error with no `data.kind`, not `no_completed_turn`. Retry it.
 
 ## Plugin storage
 
@@ -748,6 +807,7 @@ id = "my_pane"
 | `icon` | string | no | Page only. A [lucide](https://lucide.dev/icons/) kebab-case icon name. |
 | `entry` | string | page only | Plugin-relative path to the page's `.html` file. Required on a `page`. See [Pages](#pages). |
 | `deep_link` | bool | no | Page only; requires `api_version >= 20`. Opts the page in to receive the `?link=` value of its dashboard URL. See [Deep links](#deep-links). |
+| `lazy` | bool | no | Pane only; requires `api_version >= 29`. The pane's content is rendered by the worker when the pane is opened instead of being pushed. See [Lazy panes](#lazy-panes). |
 
 | Slot | Scope | Renders |
 |---|---|---|
@@ -797,7 +857,7 @@ A request is `{ "aoeBridge": 1, "id", "method", "params"? }`, where `id` is a nu
 | `sessions.list` | none | `session.read` | The sessions, in the rows a worker's [`sessions.list`](#session-listing) returns |
 | `plugins.uiState` | none | `session.read` | The `GET /api/plugins/ui-state` body, including other plugins' entries |
 | `action` | `{ "method", "params"?, "sessionId"? }` | not read-only or CityHall | `{ "baselineRevision" }`; the call goes to this plugin's own worker, as a [pane action](#pane-actions) does |
-| `openSession` | `{ "id" }` | none | `null`; the dashboard navigates to the session, or shows it below the page, with its side panels, when the user turned on split view |
+| `openSession` | `{ "id", "newTab"? }` | none | `null`; the dashboard navigates to the session, or shows it below the page, with its side panels, when the user turned on split view. With `newTab: true` (a boolean; anything else is `invalid_params`) it opens the session's normal page, `/session/<id>`, in a new browser tab instead, split view or not, and leaves the page where it is. The browser may block the new tab unless the call follows a user click in the page, so send it from the click handler; a plugin can't tell if it was blocked. An older host ignores `newTab` |
 | `session.archive` | `{ "id" }` | `session.read` and `session.write`, not read-only or CityHall | `null`; archives the session and stops its pane |
 | `session.trash` | `{ "id" }` | `session.read` and `session.write`, not read-only or CityHall | `null`; moves the session to the trash and stops its pane |
 | `session.contextMenu` | `{ "id", "x", "y", "items"? }` | `session.read` | The picked item's `id`, or `null`. Opens the sidebar's session menu at frame coordinates `x`, `y`, clamped to the frame; every action in it is the user's own and follows the dashboard's modes, and it ignores clicks for 300 ms after opening so a page cannot time one onto an item. `items`, at most 20 `{ "id", "label" }`, are appended to the menu under the page's title. Resolves when the menu closes |
@@ -936,6 +996,16 @@ An `href` renders as a link only when it is an `http(s)` URL or a path starting 
 **`columns`** lays its `children` out in equal fractions, and a single child spans the full width, so eliding one card collapses the row cleanly.
 
 **`action`** forwards `method` to the worker (see [Pane actions](#pane-actions)); with `href` and no `method` it is a link-out button. `disabled` renders it inert and non-navigating, and `variant: "primary"` gives the brand-filled treatment.
+
+#### Lazy panes
+
+Every pushed `pane` entry rides in each `GET /api/plugins/ui-state` poll, whether or not anyone has the pane open. A pane with `lazy = true` (`api_version >= 29`) avoids that: the worker pushes only a small stub per session with `ui.state.set`, such as `{ "title": "PR Watch" }`, and the dashboard asks for the content when the pane is opened.
+
+The host sends the worker the request `ui.pane.render` with `{ "id", "session_id" }` and waits up to 5 seconds for the reply, which is a pane payload held to the same rules and 64 KiB cap as a pushed one. It is served as `GET /api/plugins/{id}/panes/{pane_id}?session_id=` and is never stored in the snapshot.
+
+The dashboard fetches when the pane opens and again whenever the plugin's UI revision for that session moves, so a worker refreshes an open pane by pushing its stub again. A render already in flight is not cancelled by a moved revision: its result is shown and one more render follows. Of the stub only `title`, `icon` and `default_location` carry over, and the rendered payload is laid over them; the stub's `blocks`, `body` and `footer` never mix with the rendered content, whichever form either side uses.
+
+A pane that has not been rendered yet shows an error, and a failed render is retried a few times with growing delays. A failed refresh of a pane that did render keeps the last content on screen and is retried the same way, without showing an error. After the daemon may have been replaced (a failed poll that recovers, or a revision that goes backwards), the last content is dropped and the pane renders again. The TUI reads the snapshot only and shows just the stub.
 
 #### Pane actions
 

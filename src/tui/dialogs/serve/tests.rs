@@ -1327,7 +1327,13 @@ fn an_admitted_reset_finishes_once_after_close_and_reopen() {
         matches!(view.state, ServeViewState::ModePicker { .. })
     });
     assert!(process.exited().unwrap());
-    assert!(descendant.exited().unwrap());
+    // Only the leader is waited for; the group SIGKILL has been sent but the
+    // descendant's exit completes asynchronously.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !descendant.exited().unwrap() {
+        assert!(Instant::now() < deadline, "descendant was never killed");
+        std::thread::yield_now();
+    }
     assert_eq!(
         std::fs::read_to_string(fixture.root.path().join("calls")).unwrap(),
         "off 443\n"
@@ -2904,6 +2910,18 @@ fn running_shows_the_same_funnel_reach_as_a_reread() {
             "http://127.0.0.1:8080/?token=t",
             FunnelReach::Lost,
             FunnelReach::Lost,
+        ),
+        (
+            ServeMode::Tunnel,
+            "http://127.0.0.1:8080/?token=t",
+            FunnelReach::Tailnet,
+            FunnelReach::Unknown,
+        ),
+        (
+            ServeMode::Tunnel,
+            "https://node.ts.net/?token=t",
+            FunnelReach::Tailnet,
+            FunnelReach::Tailnet,
         ),
         (
             ServeMode::Local,

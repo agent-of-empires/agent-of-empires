@@ -697,26 +697,35 @@ fn probe_owned_pane_with<T>(
     session_name: Option<&str>,
     expected: &crate::session::LegacyToolObservation,
     deadline: &crate::tmux::TmuxCommandDeadline,
-    checked_pane: bool,
+    require_first: bool,
     inspect: impl FnOnce(&str, bool) -> T,
 ) -> Result<Option<(PaneProbe, T, bool)>> {
     anyhow::ensure!(
         crate::process::process_birth_is_live(expected.server.pid, &expected.server.birth)?,
         "original tmux server is unavailable"
     );
-    let ids = match session_name.map_or_else(
-        || {
-            pane_ids_for_target_classified(
+    // Lifecycle probes and first-pane input require the original first pane.
+    // An explicitly selected pane can be in any window; its identity is checked below.
+    let inventory = require_first.then(|| {
+        let socket = Some(expected.server.socket.as_str());
+        match session_name {
+            Some(name) => first_window_pane_ids_classified(name, deadline, socket),
+            None => pane_ids_for_target_classified(
                 &format!("{}:", expected.identity.session_id),
                 deadline,
-                Some(&expected.server.socket),
-            )
-        },
-        |name| first_window_pane_ids_classified(name, deadline, Some(&expected.server.socket)),
-    ) {
-        PaneListLookup::Panes(ids) => ids,
-        PaneListLookup::Unknown(error) => return Err(error),
-        PaneListLookup::Missing => {
+                socket,
+            ),
+        }
+    });
+    match inventory {
+        None => {}
+        Some(PaneListLookup::Panes(ids)) => {
+            if ids.first() != Some(&expected.identity.pane_id) {
+                return Ok(None);
+            }
+        }
+        Some(PaneListLookup::Unknown(error)) => return Err(error),
+        Some(PaneListLookup::Missing) => {
             let mut command = crate::tmux::tmux_query_command_for_socket(&expected.server.socket);
             command.args([
                 "list-panes",
@@ -768,9 +777,6 @@ fn probe_owned_pane_with<T>(
             }
             return Ok(Some((PaneProbe::Missing, inspect("", false), true)));
         }
-    };
-    if !checked_pane && ids.first() != Some(&expected.identity.pane_id) {
-        return Ok(None);
     }
     let mut command = crate::tmux::tmux_query_command_for_socket(&expected.server.socket);
     command.args([
@@ -1044,7 +1050,7 @@ pub(crate) fn probe_owned_pane(
         Some(session_name),
         expected,
         deadline,
-        false,
+        true,
         is_pane_running_shell_command,
     )?
     .map(|(state, shell, exclusive)| OwnedPaneProbe {
@@ -1057,27 +1063,13 @@ pub(crate) fn probe_owned_pane(
 pub(crate) fn probe_owned_pane_readiness(
     expected: &crate::session::LegacyToolObservation,
     deadline: &crate::tmux::TmuxCommandDeadline,
-) -> Result<Option<(PaneProbe, bool, String)>> {
-    owned_pane_readiness(expected, deadline, false)
-}
-
-pub(crate) fn probe_checked_pane_readiness(
-    expected: &crate::session::LegacyToolObservation,
-    deadline: &crate::tmux::TmuxCommandDeadline,
-) -> Result<Option<(PaneProbe, bool, String)>> {
-    owned_pane_readiness(expected, deadline, true)
-}
-
-fn owned_pane_readiness(
-    expected: &crate::session::LegacyToolObservation,
-    deadline: &crate::tmux::TmuxCommandDeadline,
-    checked_pane: bool,
+    require_first: bool,
 ) -> Result<Option<(PaneProbe, bool, String)>> {
     Ok(probe_owned_pane_with(
         None,
         expected,
         deadline,
-        checked_pane,
+        require_first,
         |command, protected| {
             (
                 is_pane_running_shell_command(command, protected),

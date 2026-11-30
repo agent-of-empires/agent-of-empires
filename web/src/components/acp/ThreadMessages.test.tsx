@@ -216,21 +216,28 @@ describe("UserMessage file attachment", () => {
 
 describe("UserMessage plugin origin", () => {
   const at = "2026-10-06T00:00:00Z";
-  const prompt = (id: string, originPlugin?: string): ActivityRow => ({
+  const prompt = (id: string, originPlugin?: string, originSession?: string): ActivityRow => ({
     id,
     kind: "user_prompt",
     text: `text ${id}`,
     at,
     ...(originPlugin ? { originPlugin } : {}),
+    ...(originSession ? { originSession } : {}),
   });
 
   it("labels a plugin-sent prompt with its sender and leaves a typed one unlabelled", () => {
     const { container } = render(
-      <Harness messages={activityToThreadMessages([prompt("typed"), prompt("sent", "cron")], false)} />,
+      <Harness
+        messages={activityToThreadMessages(
+          [prompt("typed"), prompt("sent", "cron"), prompt("peer", undefined, "0123456789abcdef")],
+          false,
+        )}
+      />,
     );
     const labels = container.querySelectorAll('[data-testid="user-message-origin"]');
-    expect(labels).toHaveLength(1);
+    expect(labels).toHaveLength(2);
     expect(labels[0]!.textContent).toBe("Sent by plugin cron");
+    expect(labels[1]!.textContent).toBe("Sent by session 01234567");
     expect(container.textContent).toContain("text sent");
     expect(container.textContent).toContain("text typed");
   });

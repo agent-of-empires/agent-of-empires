@@ -475,7 +475,7 @@ pub fn exec_post_login_opencode_yolo() -> anyhow::Result<()> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use platform::unix_peer_uid;
+pub(crate) use platform::{unix_peer_pid, unix_peer_uid};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use unix::detach_daemon_stdin;
 
@@ -1414,13 +1414,7 @@ pub(crate) fn prime_processes(
     }
 }
 
-#[derive(
-    Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
-)]
-pub struct ProcessBirthIdentity {
-    pub boot_id: String,
-    pub start_id: String,
-}
+pub use aoe_daemon_client::ProcessBirthIdentity;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct ProcessBirthFingerprint {
@@ -1428,13 +1422,13 @@ pub struct ProcessBirthFingerprint {
     process: [u8; 32],
 }
 
-impl ProcessBirthIdentity {
-    pub(crate) fn fingerprint(&self) -> ProcessBirthFingerprint {
-        use sha2::{Digest, Sha256};
-        ProcessBirthFingerprint {
-            boot: Sha256::digest(self.boot_id.as_bytes()).into(),
-            process: Sha256::digest(self.start_id.as_bytes()).into(),
-        }
+pub(crate) fn process_birth_fingerprint(
+    identity: &ProcessBirthIdentity,
+) -> ProcessBirthFingerprint {
+    use sha2::{Digest, Sha256};
+    ProcessBirthFingerprint {
+        boot: Sha256::digest(identity.boot_id.as_bytes()).into(),
+        process: Sha256::digest(identity.start_id.as_bytes()).into(),
     }
 }
 
@@ -1613,7 +1607,7 @@ impl RunnerProcessGuard {
         };
         let obsolete = obsolete_boot
             || before.as_ref().is_some_and(|birth| {
-                Some(birth.fingerprint()) != fingerprint && fingerprint.is_some()
+                Some(process_birth_fingerprint(birth)) != fingerprint && fingerprint.is_some()
             });
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
@@ -1665,7 +1659,7 @@ impl RunnerProcessGuard {
         let before = runner_birth_identity(self.pid)?;
         let root_attested = before
             .as_ref()
-            .is_some_and(|birth| Some(birth.fingerprint()) == self.fingerprint);
+            .is_some_and(|birth| Some(process_birth_fingerprint(birth)) == self.fingerprint);
         anyhow::ensure!(
             self.fingerprint.is_some() || before.is_none(),
             "runner birth identity is unattested; confirm external settlement before recovery"
@@ -1826,6 +1820,60 @@ pub(crate) fn process_executing(pid: u32) -> anyhow::Result<bool> {
     {
         let _ = pid;
         anyhow::bail!("process state unsupported on this platform")
+    }
+}
+
+/// Whether `pid` is the process a launch record names: by the `KEY=VALUE`
+/// `entry` in its environment, or where the OS hides that environment, by the
+/// kernel `birth` recorded at spawn. Without a recorded birth there is no proof.
+pub(crate) fn launched_process_matches(
+    pid: u32,
+    entry: &str,
+    birth: Option<&ProcessBirthIdentity>,
+) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        platform::launched_process_matches(pid, entry, birth)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (pid, entry, birth);
+        false
+    }
+}
+
+/// `entry` appears among `environment`'s NUL- or whitespace-separated words.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn environment_has_entry(environment: &[u8], entry: &str) -> bool {
+    let separator: fn(&u8) -> bool = if environment.contains(&0) {
+        |byte| *byte == 0
+    } else {
+        |byte| byte.is_ascii_whitespace()
+    };
+    environment
+        .split(separator)
+        .any(|word| word == entry.as_bytes())
+}
+
+/// Judges `ps -ww -o command=` output taken with (`with`) and without `-E`.
+/// Identical output means the OS withheld the environment, as macOS 15 does
+/// for every other process; then only a live recorded `birth` matches. A
+/// failed probe proves nothing.
+#[cfg(any(target_os = "macos", test))]
+fn identity_from_ps(
+    with: Option<Vec<u8>>,
+    without: impl FnOnce() -> Option<Vec<u8>>,
+    entry: &str,
+    birth: Option<&ProcessBirthIdentity>,
+    birth_is_live: impl FnOnce(&ProcessBirthIdentity) -> bool,
+) -> bool {
+    let Some(with) = with else {
+        return false;
+    };
+    match without() {
+        None => false,
+        Some(without) if without == with => birth.is_some_and(birth_is_live),
+        Some(_) => environment_has_entry(&with, entry),
     }
 }
 
@@ -2180,6 +2228,21 @@ pub(crate) fn foreground_arguments(shell_pid: u32) -> Vec<ProcessArguments> {
     }
 }
 
+/// The structured argv of `pid` on macOS, where `ps` flattens it. Linux callers
+/// read `/proc/<pid>/cmdline` directly.
+pub(crate) fn process_argv(pid: u32) -> Option<Vec<Vec<u8>>> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::process_argv(pid)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 /// The parent pid and `argv[0]` of `pid`, or `None` when it cannot be read.
 pub fn parent_and_argv0(pid: u32) -> Option<(u32, String)> {
     #[cfg(target_os = "linux")]
@@ -2493,6 +2556,90 @@ fn signal_process_tree(pid: u32, signal: Signal) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn environment_entry_must_match_a_whole_word() {
+        let cases: &[(&[u8], bool)] = &[
+            (b"HOME=/tmp\0AOE_SERVE_INSTANCE_ID=abc\0", true),
+            (b"aoe serve AOE_SERVE_INSTANCE_ID=abc", true),
+            (b"AOE_SERVE_INSTANCE_ID=other\0", false),
+            (b"PREFIX_AOE_SERVE_INSTANCE_ID=abc\0", false),
+            (b"AOE_SERVE_INSTANCE_ID=abc-suffix", false),
+        ];
+        for (environment, expected) in cases {
+            assert_eq!(
+                environment_has_entry(environment, "AOE_SERVE_INSTANCE_ID=abc"),
+                *expected,
+                "{environment:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ps_identity_needs_the_entry_or_a_live_recorded_birth() {
+        let command = || Some(b"aoe serve".to_vec());
+        let shown = || Some(b"aoe serve HOME=/tmp AOE_SERVE_INSTANCE_ID=abc".to_vec());
+        let birth = ProcessBirthIdentity {
+            boot_id: "boot".into(),
+            start_id: "start".into(),
+        };
+        // `live` answers the birth check; `None` asserts it is never asked.
+        let judge = |with, without, recorded: Option<&ProcessBirthIdentity>, live: Option<bool>| {
+            identity_from_ps(
+                with,
+                || without,
+                "AOE_SERVE_INSTANCE_ID=abc",
+                recorded,
+                |checked| {
+                    assert_eq!(checked, &birth);
+                    live.expect("birth checked")
+                },
+            )
+        };
+        let other = Some(b"aoe serve AOE_SERVE_INSTANCE_ID=other".to_vec());
+        assert!(judge(shown(), command(), None, None), "shown entry");
+        assert!(
+            !judge(other, command(), Some(&birth), None),
+            "shown other entry"
+        );
+        assert!(
+            judge(command(), command(), Some(&birth), Some(true)),
+            "hidden, live birth"
+        );
+        assert!(
+            !judge(command(), command(), Some(&birth), Some(false)),
+            "hidden, reused PID"
+        );
+        assert!(
+            !judge(command(), command(), None, None),
+            "hidden, no recorded birth"
+        );
+        assert!(
+            !judge(None, command(), Some(&birth), None),
+            "first probe failed"
+        );
+        assert!(
+            !judge(shown(), None, Some(&birth), None),
+            "comparison probe failed"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_launched_process_matches_its_own_entry() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .env("AOE_TEST_INSTANCE", "abc")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let matched = launched_process_matches(pid, "AOE_TEST_INSTANCE=abc", None);
+        let foreign = launched_process_matches(pid, "AOE_TEST_INSTANCE=other", None);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(matched);
+        assert!(!foreign);
+    }
 
     #[test]
     fn tcc_protected_home_dirs_are_macos_only() {

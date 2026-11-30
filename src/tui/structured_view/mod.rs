@@ -3,6 +3,7 @@
 //! Consumes the same daemon HTTP / WebSocket surface as the web frontend; the
 //! per-frame reducer mirrors the activity semantics of `web/src/hooks/useAcp.ts`.
 
+mod dashboard_href;
 pub mod embedded;
 pub mod input;
 pub mod mention;
@@ -24,6 +25,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use tokio::time::Instant;
 
+use self::dashboard_href::resolve_href;
 use self::input::{Focus, InputContext, Intent};
 use self::state::{
     ChoicePicker, ChoicePurpose, FileIndex, MentionSession, PickerKind, StructuredViewState,
@@ -40,6 +42,7 @@ use crate::daemon::{DaemonEndpoint, QueuedPromptEntry, WsError};
 use crate::plugin::ui_state::{Tone, UiSnapshot};
 use crate::session::config::{resolve_theme_name, resolve_theme_palette_mode};
 use crate::tui::styles::Theme;
+use crate::util::open_url::open_url;
 
 /// Per-keystroke redraw interval: fast enough for the blinking caret without
 /// burning CPU.
@@ -503,9 +506,9 @@ async fn apply_ws_message(
             // overlap with the initial replay is idempotent.
             state.transcript.merge_server_rows(rows);
         }
-        Ok(WsMessage::TranscriptDelta(delta)) => {
+        Ok(WsMessage::TranscriptDelta { seq, delta }) => {
             // One incremental row change folded from a live event.
-            state.transcript.apply_transcript_delta(*delta);
+            state.transcript.apply_transcript_delta(seq, *delta);
         }
         Ok(WsMessage::Lagged) => {
             // The daemon evicted events we never saw. It repairs its control
@@ -585,7 +588,7 @@ fn drain_plugin_toast(state: &mut StructuredViewState, toast_deadline: &mut Opti
     // A notification carrying an href is a worker `ui.open_url`; the seq dedupe
     // in `next_plugin_toast` guarantees one open per notification.
     if let Some(href) = &n.href {
-        let url = match crate::tui::open_url::resolve_href(state.endpoint.dashboard_url(), href) {
+        let url = match resolve_href(state.endpoint.dashboard_url(), href) {
             Ok(url) => url,
             Err(error) => {
                 set_toast(
@@ -597,7 +600,7 @@ fn drain_plugin_toast(state: &mut StructuredViewState, toast_deadline: &mut Opti
                 return;
             }
         };
-        if let Err(error) = crate::tui::open_url::open_url(&url) {
+        if let Err(error) = open_url(&url) {
             set_toast(
                 state,
                 toast_deadline,
@@ -1090,20 +1093,19 @@ async fn apply_intent(
         }
         Intent::OpenInBrowser => {
             let href = format!("/sessions/{}/acp", state.session_id);
-            let url =
-                match crate::tui::open_url::resolve_href(state.endpoint.dashboard_url(), &href) {
-                    Ok(url) => url,
-                    Err(error) => {
-                        set_toast(
-                            state,
-                            toast_deadline,
-                            format!("open failed: {error}"),
-                            ToastKind::Error,
-                        );
-                        return Ok(false);
-                    }
-                };
-            if let Err(e) = crate::tui::open_url::open_url(&url) {
+            let url = match resolve_href(state.endpoint.dashboard_url(), &href) {
+                Ok(url) => url,
+                Err(error) => {
+                    set_toast(
+                        state,
+                        toast_deadline,
+                        format!("open failed: {error}"),
+                        ToastKind::Error,
+                    );
+                    return Ok(false);
+                }
+            };
+            if let Err(e) = open_url(&url) {
                 set_toast(
                     state,
                     toast_deadline,
@@ -1598,7 +1600,7 @@ async fn handle_plugin_command(
 /// Open one resolved plugin link in the browser (through the test seam) and
 /// toast the outcome.
 fn open_link(state: &mut StructuredViewState, toast_deadline: &mut Option<Instant>, href: &str) {
-    let url = match crate::tui::open_url::resolve_href(state.endpoint.dashboard_url(), href) {
+    let url = match resolve_href(state.endpoint.dashboard_url(), href) {
         Ok(url) => url,
         Err(error) => {
             set_toast(
@@ -1610,7 +1612,7 @@ fn open_link(state: &mut StructuredViewState, toast_deadline: &mut Option<Instan
             return;
         }
     };
-    if let Err(e) = crate::tui::open_url::open_url(&url) {
+    if let Err(e) = open_url(&url) {
         set_toast(
             state,
             toast_deadline,

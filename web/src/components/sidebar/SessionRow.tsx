@@ -1,7 +1,7 @@
 import { memo, useCallback, useId, useMemo, useRef, useState } from "react";
 import { Pin } from "lucide-react";
 import type { Workspace } from "../../lib/types";
-import { renameSession, type RuntimeCursor, type SessionMutation } from "../../lib/api";
+import { renameSession, type SessionMutation } from "../../lib/api";
 import { isFreshIdle, isSessionActive } from "../../lib/session";
 import { useIdleDecayWindowMs } from "../../lib/idleDecay";
 import { sessionRowChromeClass } from "../../lib/sessionRowChrome";
@@ -30,7 +30,6 @@ export interface SessionRowProps extends SessionActionHandlers {
   /** Identity of this rendered row; a workspace split across buckets has one per bucket. */
   rowKey: string;
   workspace: Workspace;
-  observedById: Record<string, RuntimeCursor>;
   runtimeEpoch: string | null;
   onSessionMutation: (mutation: SessionMutation) => void;
   isActive: boolean;
@@ -252,13 +251,6 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
                     className="shrink-0 inline-flex text-brand-400"
                   >
                     <Pin className="h-3 w-3 -rotate-45" />
-                  </span>
-                </Tooltip>
-              )}
-              {model.isFavorited && (
-                <Tooltip text={meaningText(MARK_MEANING.favorite)}>
-                  <span aria-label="Favorited" data-testid="sidebar-favorite-mark" className="shrink-0 text-favorite">
-                    ✦
                   </span>
                 </Tooltip>
               )}

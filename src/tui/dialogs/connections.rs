@@ -15,6 +15,15 @@ use crate::tui::styles::Theme;
 /// OS key-repeat delays (225 to 660 ms), so a held key's first repeat falls inside it.
 const SEPARATE_PRESS: Duration = Duration::from_millis(700);
 
+/// Who can fix a Daemon that serves this protocol from another aoe version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkewRemedy {
+    Restart(crate::daemon::DaemonIncarnation),
+    Command,
+    Manual,
+    Newer,
+}
+
 /// Why the Daemon row is listed. A healthy Daemon has no row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DaemonAttention {
@@ -31,17 +40,33 @@ pub enum DaemonAttention {
     OutcomeUnknown,
     ReadOnly,
     NativeUnavailable,
+    /// Connected and working, but another aoe version. Not a takeover.
+    VersionSkew(SkewRemedy),
 }
 
 impl DaemonAttention {
+    /// The older Daemon `r` can restart in place.
+    pub fn restartable(self) -> Option<crate::daemon::DaemonIncarnation> {
+        match self {
+            DaemonAttention::Outdated(daemon)
+            | DaemonAttention::VersionSkew(SkewRemedy::Restart(daemon)) => Some(daemon),
+            _ => None,
+        }
+    }
+
     /// The footer's one-state label for the R entry.
     pub fn footer_label(self) -> &'static str {
         match self {
             DaemonAttention::Offline => "Daemon offline",
             DaemonAttention::Outdated(_)
             | DaemonAttention::OutdatedCommand
-            | DaemonAttention::OutdatedManual => "Daemon outdated",
-            DaemonAttention::DaemonNewer => "Daemon newer",
+            | DaemonAttention::OutdatedManual
+            | DaemonAttention::VersionSkew(
+                SkewRemedy::Restart(_) | SkewRemedy::Command | SkewRemedy::Manual,
+            ) => "Daemon outdated",
+            DaemonAttention::DaemonNewer | DaemonAttention::VersionSkew(SkewRemedy::Newer) => {
+                "Daemon newer"
+            }
             DaemonAttention::Restarting => "Daemon restarting",
             DaemonAttention::RestartFailed => "Restart failed",
             DaemonAttention::OutcomeUnknown => "Runtime outcome unknown",
@@ -59,6 +84,7 @@ impl DaemonAttention {
                 | DaemonAttention::OutdatedCommand
                 | DaemonAttention::OutdatedManual
                 | DaemonAttention::DaemonNewer
+                | DaemonAttention::VersionSkew(_)
                 | DaemonAttention::RestartFailed
                 | DaemonAttention::OutcomeUnknown
         )
@@ -71,16 +97,20 @@ impl DaemonAttention {
             DaemonAttention::OutcomeUnknown
                 | DaemonAttention::ReadOnly
                 | DaemonAttention::NativeUnavailable
+                | DaemonAttention::VersionSkew(_)
         )
     }
 
     /// The r key's button and footer hint; `None` while a restart is running.
     fn action(self) -> Option<(&'static str, &'static str)> {
         match self {
-            DaemonAttention::Outdated(_) => Some(("Restart Daemon", " restart  ")),
+            DaemonAttention::Outdated(_) | DaemonAttention::VersionSkew(SkewRemedy::Restart(_)) => {
+                Some(("Restart Daemon", " restart  "))
+            }
             DaemonAttention::OutdatedCommand
             | DaemonAttention::OutdatedManual
-            | DaemonAttention::DaemonNewer => Some(("Check again", " check again  ")),
+            | DaemonAttention::DaemonNewer
+            | DaemonAttention::VersionSkew(_) => Some(("Check again", " check again  ")),
             DaemonAttention::Restarting => None,
             _ => Some(("Reconnect", " reconnect  ")),
         }
@@ -91,8 +121,13 @@ impl DaemonAttention {
             DaemonAttention::Offline => "Not responding",
             DaemonAttention::Outdated(_)
             | DaemonAttention::OutdatedCommand
-            | DaemonAttention::OutdatedManual => "Outdated",
-            DaemonAttention::DaemonNewer => "Newer than this aoe",
+            | DaemonAttention::OutdatedManual
+            | DaemonAttention::VersionSkew(
+                SkewRemedy::Restart(_) | SkewRemedy::Command | SkewRemedy::Manual,
+            ) => "Outdated",
+            DaemonAttention::DaemonNewer | DaemonAttention::VersionSkew(SkewRemedy::Newer) => {
+                "Newer than this aoe"
+            }
             DaemonAttention::Restarting => "Restarting",
             DaemonAttention::RestartFailed => "Restart failed",
             DaemonAttention::OutcomeUnknown => "Outcome unknown",
@@ -106,17 +141,22 @@ impl DaemonAttention {
             DaemonAttention::Offline => {
                 "Your Sessions keep running in tmux, but the list can't update until it's back."
             }
-            DaemonAttention::Outdated(_) => {
+            DaemonAttention::Outdated(_) | DaemonAttention::VersionSkew(SkewRemedy::Restart(_)) => {
                 "It's from before your last aoe upgrade and must restart to match. Your Sessions keep running in tmux."
             }
-            DaemonAttention::OutdatedCommand => {
-                "Run `aoe serve --restart`, then check again."
-            }
+            DaemonAttention::OutdatedCommand => "Run `aoe serve --restart`, then check again.",
+            DaemonAttention::VersionSkew(SkewRemedy::Command) => "Run `aoe serve --restart`.",
             DaemonAttention::OutdatedManual => {
                 "aoe didn't start this Daemon, so restart it from its terminal or service manager, then check again."
             }
+            DaemonAttention::VersionSkew(SkewRemedy::Manual) => {
+                "aoe didn't start this Daemon, so restart it from its terminal or service manager."
+            }
             DaemonAttention::DaemonNewer => {
                 "A newer aoe started this Daemon. Update this aoe, then check again."
+            }
+            DaemonAttention::VersionSkew(SkewRemedy::Newer) => {
+                "A newer aoe started this Daemon. Update this aoe."
             }
             DaemonAttention::Restarting => "Your Sessions keep running in tmux.",
             DaemonAttention::RestartFailed => {
@@ -222,6 +262,11 @@ impl ConnectionsView {
             .unwrap_or(0);
     }
 
+    /// Extra text under the Daemon row while it is open, replacing any earlier text.
+    pub fn set_reason(&mut self, reason: Option<String>) {
+        self.reason = reason;
+    }
+
     /// The Web dashboard row's state, so a refresh can keep a known transport.
     pub fn web(&self) -> &WebState {
         &self.web
@@ -237,6 +282,16 @@ impl ConnectionsView {
 
     fn offline_takeover(&self) -> bool {
         self.daemon.is_some_and(DaemonAttention::is_takeover)
+    }
+
+    fn restartable(&self) -> bool {
+        self.daemon
+            .is_some_and(|daemon| daemon.restartable().is_some())
+    }
+
+    /// The [ r ... ] button: on a takeover, or for an older Daemon that is still serving.
+    fn shows_restart_action(&self) -> bool {
+        self.offline_takeover() || self.restartable()
     }
 
     /// Enter on the Web dashboard row submits; the Daemon row has nothing to open. The Serve
@@ -397,7 +452,7 @@ impl ConnectionsView {
             for detail in details {
                 lines.push(Line::from(Span::styled(format!("{indent}{detail}"), dim)));
             }
-            if row == Row::Daemon && self.offline_takeover() {
+            if row == Row::Daemon && self.shows_restart_action() {
                 lines.push(Line::raw(""));
                 if let Some((button, _)) = self.daemon.and_then(DaemonAttention::action) {
                     lines.push(Line::from(vec![
@@ -425,14 +480,14 @@ impl ConnectionsView {
                 ],
                 Some(hint) => vec![("r", hint), ("q", " quit")],
             }
-        } else if self.rows().len() > 1 {
-            vec![
-                ("\u{2191}\u{2193}", " move  "),
-                ("Enter", " open  "),
-                ("Esc", " close"),
-            ]
         } else {
-            vec![("Enter", " open  "), ("Esc", " close")]
+            let restart = self.restartable().then_some(("r", " restart  "));
+            let moves = (self.rows().len() > 1).then_some(("\u{2191}\u{2193}", " move  "));
+            restart
+                .into_iter()
+                .chain(moves)
+                .chain([("Enter", " open  "), ("Esc", " close")])
+                .collect()
         };
         lines.push(Line::from(
             hints
@@ -497,7 +552,7 @@ mod tests {
         };
         // (view, text shown, text absent)
         let takeover = |attention, reason| ConnectionsView::offline(attention, Some(reason), false);
-        let cases: [(ConnectionsView, &[&str], &[&str]); 14] = [
+        let cases: [(ConnectionsView, &[&str], &[&str]); 16] = [
             // A reachable older Daemon is not "not responding", and the fix is a restart.
             (
                 takeover(
@@ -577,6 +632,22 @@ mod tests {
                 ConnectionsView::new(Some(DaemonAttention::ReadOnly), WebState::Off),
                 &["Read-only", "refuses changes"],
                 &[],
+            ),
+            (
+                ConnectionsView::new(
+                    Some(DaemonAttention::VersionSkew(SkewRemedy::Command)),
+                    WebState::Off,
+                ),
+                &["Outdated", "aoe serve --restart"],
+                &["check again", "Check again"],
+            ),
+            (
+                ConnectionsView::new(
+                    Some(DaemonAttention::VersionSkew(SkewRemedy::Newer)),
+                    WebState::Off,
+                ),
+                &["Newer than this aoe", "Update this aoe"],
+                &["check again", "Check again"],
             ),
             (
                 ConnectionsView::new(None, WebState::Disabled),

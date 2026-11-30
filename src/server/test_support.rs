@@ -285,6 +285,8 @@ pub(crate) fn build_test_app_state_with_event_capacity(
         profile_namespace: Arc::new(RwLock::new(())),
         publication: Arc::new(RwLock::new(())),
         reload_lane: tokio::sync::Mutex::new(()),
+        sidebar_view_lane: Arc::new(tokio::sync::Mutex::new(())),
+        web_plugin_sort: std::sync::Mutex::new(None),
         canonical_metadata: RwLock::new(super::reload::CanonicalMetadata {
             default_profile: "test".into(),
             ..Default::default()
@@ -758,6 +760,7 @@ impl ManagedControlSession {
                     woke_idle_dormant: false,
                     prompt_ids: Vec::new(),
                     synthesized: false,
+                    origin_session: None,
                     origin: crate::daemon::PromptOrigin::Unknown,
                     no_revive: false,
                 },

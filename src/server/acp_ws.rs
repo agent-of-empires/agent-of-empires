@@ -18,7 +18,7 @@ use tracing::{debug, warn};
 const CLOSE_CODE_GOING_AWAY: u16 = 1001;
 
 use super::{AcpBroadcastFrame, AppState};
-use crate::acp::state::{AcpSessionId, AcpState, AgentName};
+use crate::acp::state::{projects_control_state, AcpSessionId, AcpState, AgentName};
 use crate::acp::transcript::TranscriptModel;
 
 /// Cadence at which the server emits an application-level Ping.
@@ -260,7 +260,9 @@ async fn handle(
                                 break;
                             }
                         }
-                        if !send_reduced_state(&state, &mut socket, &session_id, frame.seq, &reduced, projection, &mut cold).await {
+                        if projects_control_state(&frame.event)
+                            && !send_reduced_state(&state, &mut socket, &session_id, frame.seq, &reduced, projection, &mut cold).await
+                        {
                             break;
                         }
                         // Fold the same event into the transcript render model and push
@@ -714,6 +716,21 @@ async fn send_projected_reduced_state(
     cold: &mut ColdFieldCache,
     projection: LiveControlProjection<'_>,
 ) -> bool {
+    match reduced_state_payload(session_id, seq, reduced, cold, projection) {
+        Ok(Some(payload)) => socket.send(Message::Text(payload.into())).await.is_ok(),
+        Ok(None) => true,
+        Err(()) => false,
+    }
+}
+
+/// Build a reduced-state frame, skipping serialization failures and rejecting an invalid decision overlay.
+fn reduced_state_payload(
+    session_id: &str,
+    seq: u64,
+    reduced: &AcpState,
+    cold: &mut ColdFieldCache,
+    projection: LiveControlProjection<'_>,
+) -> Result<Option<String>, ()> {
     let LiveControlProjection {
         native,
         establishment_revision,
@@ -724,7 +741,7 @@ async fn send_projected_reduced_state(
         Ok(v) => v,
         Err(e) => {
             warn!(target: "acp.ws", "serialise reduced_state: {e}");
-            return true;
+            return Ok(None);
         }
     };
     state["connection_ready"] = serde_json::json!(native.ready);
@@ -761,10 +778,10 @@ async fn send_projected_reduced_state(
         ),
     ] {
         let Ok(serde_json::Value::Array(requests)) = requests else {
-            return false;
+            return Err(());
         };
         let Some(pending) = state[field].as_array_mut() else {
-            return false;
+            return Err(());
         };
         for request in requests {
             if !pending
@@ -790,10 +807,10 @@ async fn send_projected_reduced_state(
         "unchanged": unchanged,
     });
     match serde_json::to_string(&frame) {
-        Ok(payload) => socket.send(Message::Text(payload.into())).await.is_ok(),
+        Ok(payload) => Ok(Some(payload)),
         Err(e) => {
             warn!(target: "acp.ws", "serialise reduced_state: {e}");
-            true
+            Ok(None)
         }
     }
 }
@@ -1836,6 +1853,20 @@ mod tests {
         assert_eq!(projected_rate_limit_park(20, 20, Indeterminate), None);
     }
 
+    async fn next_text_frame(socket: &mut TestSocket) -> serde_json::Value {
+        use futures_util::StreamExt;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let message = socket.next().await.expect("socket remains open").unwrap();
+                if let tokio_tungstenite::tungstenite::Message::Text(text) = message {
+                    return serde_json::from_str(&text).unwrap();
+                }
+            }
+        })
+        .await
+        .expect("expected websocket frame")
+    }
+
     #[tokio::test]
     async fn web_projection_survives_reconnect_without_losing_raw_details() {
         use crate::acp::state::{BackgroundAgentStatus, BackgroundAgentTool};
@@ -2004,6 +2035,7 @@ mod tests {
                     text: "new explicit input".into(),
                     prompt_id: None,
                     origin_plugin: None,
+                    origin_session: None,
                     origin: crate::daemon::PromptOrigin::Unknown,
                     attachments: Vec::new(),
                     synthesized: false,
@@ -2955,6 +2987,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn chunks_send_no_reduced_state_but_control_events_do() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let (mut socket, server) = connect_test_socket(state.clone(), "s-1").await;
+        receive_kind(&mut socket, "reduced_state").await;
+        receive_kind(&mut socket, "transcript_snapshot").await;
+        for (seq, event) in [
+            (
+                1,
+                Event::AgentMessageChunk {
+                    text: "hi".into(),
+                    message_id: None,
+                },
+            ),
+            (2, Event::ThinkingStarted),
+        ] {
+            publish(
+                &state,
+                AcpBroadcastFrame::from_qualified(
+                    "s-1".into(),
+                    seq,
+                    Arc::new(event),
+                    &crate::acp::event_sender::EventMetadata::history(),
+                    None,
+                    None,
+                    None,
+                ),
+            );
+            let frame = next_text_frame(&mut socket).await;
+            let expected = if seq == 1 {
+                "transcript_delta"
+            } else {
+                "reduced_state"
+            };
+            assert_eq!(frame["kind"], expected, "frame after seq {seq}");
+            assert_eq!(frame["seq"], seq);
+        }
+        state.shutdown.cancel();
+        drop(socket);
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
     async fn lagged_broadcast_reports_gap_and_rebuilds_control_state() {
         let _home = crate::session::test_support::isolate_app_dir();
         for query in ["frames=0", "frames=0&projection=web"] {
@@ -3232,5 +3308,165 @@ mod tests {
         let snippet = push_body_snippet(&long);
         assert!(snippet.ends_with('…'));
         assert_eq!(snippet.chars().count(), 120 + 1);
+    }
+
+    /// Run: `cargo test --profile dev-release --lib bench_acp_stream -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_acp_stream() {
+        use crate::acp::event_sender::{EventMetadata, EventScope};
+        use crate::acp::state::{
+            AvailableCommand, ConfigOptionCategory, ConfigOptionChoice, ConfigOptionDescriptor,
+            DiffPreview, ModeInfo, ToolCall,
+        };
+        use crate::time::Timestamp;
+
+        let mut state = AcpState::new(AcpSessionId("s-1".into()), AgentName("claude".into()), None);
+        let metadata = EventMetadata {
+            scope: EventScope::SessionCurrent,
+            ..EventMetadata::history()
+        };
+        let mut seq = 0;
+        let mut next = || {
+            seq += 1;
+            seq
+        };
+        let commands = (0..50)
+            .map(|i| AvailableCommand {
+                name: format!("command-{i}"),
+                description: "A slash command with a realistic one-line description".into(),
+                accepts_input: i % 2 == 0,
+                input_hint: Some("[argument]".into()),
+            })
+            .collect();
+        let modes = ["default", "plan", "acceptEdits", "bypassPermissions"]
+            .iter()
+            .map(|id| ModeInfo {
+                id: (*id).into(),
+                name: (*id).into(),
+                description: Some("Mode description".into()),
+            })
+            .collect();
+        let options = (0..4)
+            .map(|i| ConfigOptionDescriptor {
+                id: format!("option-{i}"),
+                name: format!("Option {i}"),
+                description: Some("Selector description".into()),
+                category: ConfigOptionCategory::Model,
+                current_value: "v0".into(),
+                options: (0..6)
+                    .map(|v| ConfigOptionChoice {
+                        value: format!("v{v}"),
+                        name: format!("Choice {v}"),
+                        description: None,
+                    })
+                    .collect(),
+            })
+            .collect();
+        state
+            .apply_scoped_event(
+                next(),
+                &Event::AvailableCommandsUpdated { commands },
+                &metadata,
+            )
+            .unwrap();
+        state
+            .apply_scoped_event(
+                next(),
+                &Event::ModesAvailable {
+                    current_mode_id: "default".into(),
+                    modes,
+                },
+                &metadata,
+            )
+            .unwrap();
+        state
+            .apply_scoped_event(next(), &Event::ConfigOptionsUpdated { options }, &metadata)
+            .unwrap();
+        for i in 0..20 {
+            let diff = DiffPreview {
+                path: format!("src/file_{i}.rs"),
+                old_text: Some("old line\n".repeat(40)),
+                new_text: Some("new line\n".repeat(40)),
+                created_at: Timestamp::now(),
+            };
+            state
+                .apply_scoped_event(next(), &Event::DiffEmitted { diff }, &metadata)
+                .unwrap();
+        }
+
+        let tool_call = |id: usize| ToolCall {
+            prompt: None,
+            id: format!("t-{id}"),
+            name: "Edit".into(),
+            kind: "edit".into(),
+            args_preview: "{\"file_path\":\"src/main.rs\"}".into(),
+            started_at: Timestamp::now(),
+            parent_tool_call_id: None,
+            memory_recall: None,
+            diffs: Vec::new(),
+        };
+        let mut events = Vec::new();
+        for t in 0..20 {
+            for c in 0..100 {
+                events.push(Event::AgentMessageChunk {
+                    text: format!("chunk {c} "),
+                    message_id: Some(format!("m-{t}")),
+                });
+            }
+            events.push(Event::ToolCallStarted {
+                tool_call: tool_call(t),
+            });
+            events.push(Event::ToolCallUpdated {
+                tool_call_id: format!("t-{t}"),
+                title: Some("Edit src/main.rs".into()),
+                args_preview: None,
+                prompt: None,
+                started_at: None,
+                diffs: None,
+            });
+            events.push(Event::ToolCallCompleted {
+                tool_call_id: format!("t-{t}"),
+                is_error: false,
+                content: String::new(),
+                output: Vec::new(),
+                completed_at: Timestamp::now(),
+                async_subagent: false,
+            });
+        }
+
+        let mut cold = ColdFieldCache::default();
+        let original = crate::acp::control_cache::OriginalDecisions::default();
+        let (mut frames, mut bytes) = (0usize, 0usize);
+        let started = std::time::Instant::now();
+        for event in events {
+            let seq = next();
+            let projects = projects_control_state(&event);
+            state.apply_scoped_event(seq, &event, &metadata).unwrap();
+            if !projects {
+                continue;
+            }
+            if let Some(payload) = reduced_state_payload(
+                "s-1",
+                seq,
+                &state,
+                &mut cold,
+                LiveControlProjection {
+                    native: Default::default(),
+                    establishment_revision: None,
+                    rate_limit_park: None,
+                    original: &original,
+                },
+            )
+            .unwrap()
+            {
+                frames += 1;
+                bytes += payload.len();
+            }
+        }
+        println!(
+            "bench_acp_stream frames={frames} bytes={bytes} micros={}",
+            started.elapsed().as_micros()
+        );
     }
 }

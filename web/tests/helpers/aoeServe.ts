@@ -800,6 +800,8 @@ export async function spawnAoeServe(opts: SpawnOptions): Promise<ServeHandle> {
 
     return handle;
   } catch (error) {
+    // The server log goes with HOME, and no handle exists to attach it from.
+    const log = readServeLogTail(home);
     try {
       await cleanup();
     } catch (teardownError) {
@@ -807,6 +809,16 @@ export async function spawnAoeServe(opts: SpawnOptions): Promise<ServeHandle> {
         cause: teardownError,
       });
     }
+    if (log && error instanceof Error) throw new Error(`${error.message}\n--- serve.log ---\n${log}`, { cause: error });
     throw error;
+  }
+}
+
+/** The tail of the server's stdout and stderr, written when AOE_E2E_DEBUG=1; empty otherwise. */
+export function readServeLogTail(home: string): string {
+  try {
+    return readFileSync(join(home, "serve.log"), "utf8").slice(-8_000);
+  } catch {
+    return "";
   }
 }

@@ -941,6 +941,7 @@ mod tests {
             created_at: created_at.into(),
             origin_device: None,
             origin_plugin: None,
+            origin_session: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         };
         let after = crate::time::Timestamp::from_unix_secs(1_700_000_001)
@@ -1363,7 +1364,7 @@ mod tests {
                         .expect("the original runner has a real kernel birth");
                     assert_eq!(
                         original_identity.birth_fingerprint,
-                        Some(original_birth.fingerprint())
+                        Some(crate::process::process_birth_fingerprint(&original_birth))
                     );
                     let original_lease = live.state.acp_supervisor.current_lease(&id).unwrap();
                     let original_actual = live.client.actual();

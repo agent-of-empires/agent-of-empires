@@ -288,7 +288,10 @@ impl HomeView {
             Some(path) => dialog.set_path(path),
             None => dialog.require_path(),
         }
-        dialog.set_tool(&start.tool);
+        // Only a saved preset's agent is the user's pick; otherwise the path's project decides.
+        if let Some(tool) = &start.tool {
+            dialog.set_tool(tool);
+        }
         dialog.set_preset(
             start.preset.structured,
             start.preset.worktree,

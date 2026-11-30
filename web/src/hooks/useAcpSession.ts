@@ -27,6 +27,7 @@ import {
   removeServerQueuedPrompt,
   reportAcpInteraction,
   setSessionSnooze,
+  type ServerQueuedPrompt,
 } from "../lib/api";
 import { classifyResolveResponse, reducer, type Action } from "./acpSession/reducer";
 import { ACP_MAX_RETRIES, useAcpConnection } from "./acpSession/useAcpConnection";
@@ -50,6 +51,7 @@ export {
   useBackgroundShells,
   useBackgroundTasks,
   useSubagents,
+  useLifecycleRuns,
   useWorkflowRuns,
 } from "./acpSession/stateCache";
 
@@ -274,6 +276,30 @@ function markQueuedRemoved(sessionId: string, ids: Iterable<string>): void {
 
 function markQueuedEdited(sessionId: string, id: string, text: string): void {
   queuePosts.get(sessionId)?.edited.set(id, text);
+}
+
+// Counts local queue edits and removals, bumped at issue and again when the server call settles.
+// One monotonic counter, not per session: another session's bump only costs a spare re-list.
+let queueMutations = 0;
+
+function bumpQueueMutations(): void {
+  queueMutations += 1;
+}
+
+// In-flight edit and removal requests per session; a list waits only for its own session's,
+// so it never snapshots uncommitted state and another session's write never delays it.
+const queueWrites = new Map<string, Set<Promise<unknown>>>();
+
+function trackQueueWrite(sessionId: string, write: Promise<unknown>): void {
+  const tracked: Promise<unknown> = write.finally(() => {
+    const writes = queueWrites.get(sessionId);
+    writes?.delete(tracked);
+    if (!writes?.size) queueWrites.delete(sessionId);
+    bumpQueueMutations();
+  });
+  let writes = queueWrites.get(sessionId);
+  if (!writes) queueWrites.set(sessionId, (writes = new Set()));
+  writes.add(tracked);
 }
 
 /** Waits before re-listing after a failed queue list; then the next poll change or turn retries. */
@@ -662,12 +688,20 @@ export function useAcpSession(
     void (async () => {
       const migrationConfirmed = queueMigrationEligible ? await migrated : undefined;
       for (const delay of [...QUEUE_LIST_RETRY_MS, null]) {
-        await queueEdits.get(sessionId);
-        if (cancelled) return;
-        const queueAtRead = queuedPromptsRef.current;
-        const rows = await listServerQueue(sessionId);
-        if (cancelled) return;
-        if (rows !== null && queueAtRead !== queuedPromptsRef.current) continue;
+        let rows: ServerQueuedPrompt[] | null;
+        let queueAtRead: QueuedPrompt[];
+        let mutations: number;
+        do {
+          if (cancelled) return;
+          mutations = queueMutations;
+          queueAtRead = queuedPromptsRef.current;
+          rows = await listServerQueue(sessionId);
+          if (cancelled) return;
+          const pending = queueWrites.get(sessionId);
+          if (pending?.size) await Promise.allSettled([...pending]);
+          if (cancelled) return;
+          // Re-list after an overlapping write or local queue change rather than hydrate stale rows.
+        } while (rows !== null && (queueMutations !== mutations || queueAtRead !== queuedPromptsRef.current));
         if (rows !== null) {
           queueListedRef.current = true;
           dispatch({ kind: "hydrate_server_queue", rows, queueAtRead, migrationConfirmed });
@@ -702,7 +736,8 @@ export function useAcpSession(
       dispatch({ kind: "dequeue_prompt", id });
       if (!sessionId) return;
       markQueuedRemoved(sessionId, [id]);
-      void removeServerQueuedPrompt(sessionId, id);
+      bumpQueueMutations();
+      trackQueueWrite(sessionId, removeServerQueuedPrompt(sessionId, id));
     },
     [sessionId],
   );
@@ -712,6 +747,7 @@ export function useAcpSession(
       dispatch({ kind: "edit_queued_prompt", id, text });
       if (!sessionId) return;
       markQueuedEdited(sessionId, id, text);
+      bumpQueueMutations();
       const previous = queueEdits.get(sessionId);
       const send = () => editServerQueuedPrompt(sessionId, id, text);
       const edit = previous ? previous.then(send, send) : send();
@@ -720,6 +756,7 @@ export function useAcpSession(
         if (queueEdits.get(sessionId) === edit) queueEdits.delete(sessionId);
       };
       edit.then(settle, settle);
+      trackQueueWrite(sessionId, edit);
     },
     [sessionId],
   );

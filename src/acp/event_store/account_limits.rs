@@ -162,6 +162,7 @@ impl EventStore {
             logged(report(), "record_account_limit", account_key);
         }
         prune(&conn, observed_at_ms);
+        self.bump_revision();
     }
 
     /// Record that `account_key` cannot authenticate until `unusable_until_ms`. The later
@@ -189,6 +190,7 @@ impl EventStore {
             account_key,
         );
         prune(&conn, observed_at_ms);
+        self.bump_revision();
     }
 
     /// The stored state of `account_key`, `None` for an account never seen, or the lookup's

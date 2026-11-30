@@ -2,68 +2,13 @@
 //! stop/start/snooze/unread endpoints.
 
 use super::*;
+use crate::daemon::NativePreparationExt;
 
 pub async fn update_session_pin(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    body: Result<Json<UpdatePinBody>, axum::extract::rejection::JsonRejection>,
-) -> impl IntoResponse {
-    if state.read_only {
-        return crate::server::api::read_only_response();
-    }
-    let Json(body) = match body {
-        Ok(b) => b,
-        Err(rej) => return rej.into_response(),
-    };
-
-    let namespace = state.profile_namespace.read().await;
-    let lock = state.instance_lock(&id).await;
-    let _guard = lock.lock().await;
-    if let Some(response) = cityhall_block_non_structured(&state, &id).await {
-        return response;
-    }
-
-    let profile = {
-        let instances = state.instances.read().await;
-        let Some(inst) = instances.iter().find(|i| i.id == id) else {
-            return crate::server::api::session_not_found();
-        };
-        inst.source_profile.clone()
-    };
-
-    let pinned = body.pinned;
-
-    let persist_id = id.clone();
-    let committed = commit_profile_update(
-        &state,
-        profile,
-        "pin update",
-        move |instances| {
-            if let Some(inst) = instances.iter_mut().find(|i| i.id == persist_id) {
-                if pinned {
-                    inst.pin();
-                } else {
-                    inst.unpin();
-                }
-            }
-        },
-        None,
-    )
-    .await;
-    if let Err(response) = committed {
-        return response;
-    }
-    tracing::info!(target: "session.sync", session = %id, field = "pinned", value = pinned, "session updated");
-    drop(_guard);
-    drop(namespace);
-    crate::server::runtime::session_mutation_response(&state, &id, None::<()>).await
-}
-
-pub async fn update_session_favorite(
-    State(state): State<Arc<AppState>>,
-    Path(id): Path<String>,
     headers: axum::http::HeaderMap,
-    body: Result<Json<UpdateFavoriteBody>, axum::extract::rejection::JsonRejection>,
+    body: Result<Json<UpdatePinBody>, axum::extract::rejection::JsonRejection>,
 ) -> impl IntoResponse {
     if state.read_only {
         return crate::server::api::read_only_response();
@@ -72,25 +17,25 @@ pub async fn update_session_favorite(
         Ok(body) => body,
         Err(rejection) => return rejection.into_response(),
     };
-    let favorited = match body {
-        UpdateFavoriteBody::Scoped {
+    let pinned = match body {
+        UpdatePinBody::Scoped {
             profile,
             selector,
-            select_favorited,
+            select_pinned,
         } => {
-            use crate::daemon::{ApiErrorCode, FAVORITE_BY_SELECTOR, RUNTIME_EPOCH_HEADER};
-            if id != FAVORITE_BY_SELECTOR {
+            use crate::daemon::{ApiErrorCode, PIN_BY_SELECTOR, RUNTIME_EPOCH_HEADER};
+            if id != PIN_BY_SELECTOR {
                 return StatusCode::BAD_REQUEST.into_response();
             }
             if !headers.contains_key(RUNTIME_EPOCH_HEADER) {
                 return crate::server::api::api_error_with_code_header(
                     ApiErrorCode::RuntimeEpochMismatch,
-                    "An epoch is required for selector-based favorite updates.",
+                    "An epoch is required for selector-based pin updates.",
                 );
             }
-            return update_favorite_by_selector(&state, profile, selector, select_favorited).await;
+            return update_pin_by_selector(&state, profile, selector, select_pinned).await;
         }
-        UpdateFavoriteBody::Unscoped { favorited } => favorited,
+        UpdatePinBody::Unscoped { pinned } => pinned,
     };
 
     let namespace = state.profile_namespace.read().await;
@@ -112,7 +57,7 @@ pub async fn update_session_favorite(
     let committed = commit_profile_update_with_refusal(
         &state,
         profile,
-        "favorite update",
+        "pin update",
         move |instances| {
             let instance = instances
                 .iter_mut()
@@ -121,7 +66,7 @@ pub async fn update_session_favorite(
             if cityhall_mode && !instance.is_structured() {
                 return Err(crate::server::api::cityhall_response());
             }
-            apply_favorite(instance, favorited);
+            apply_pin(instance, pinned);
             Ok(())
         },
         None,
@@ -130,27 +75,27 @@ pub async fn update_session_favorite(
     if let Err(response) = committed {
         return response;
     }
-    tracing::info!(target: "session.sync", session = %id, field = "favorite", value = favorited, "session updated");
+    tracing::info!(target: "session.sync", session = %id, field = "pinned", value = pinned, "session updated");
     drop(guard);
     drop(namespace);
     crate::server::runtime::session_mutation_response(&state, &id, None::<()>).await
 }
 
-fn apply_favorite(row: &mut Instance, favorited: bool) {
-    if favorited {
-        row.favorite();
+fn apply_pin(row: &mut Instance, pinned: bool) {
+    if pinned {
+        row.pin();
     } else {
-        row.unfavorite();
+        row.unpin();
     }
 }
 
-async fn update_favorite_by_selector(
+async fn update_pin_by_selector(
     state: &Arc<AppState>,
     mut profile: String,
     selector: String,
-    favorited: bool,
+    pinned: bool,
 ) -> axum::response::Response {
-    use crate::daemon::{ApiErrorCode, FavoriteOutcome, SessionLookupError};
+    use crate::daemon::{ApiErrorCode, PinOutcome, SessionLookupError};
     // A purge can hold a namespace lease past the client's request deadline.
     let admission = tokio::time::timeout(
         std::time::Duration::from_secs(1),
@@ -158,8 +103,8 @@ async fn update_favorite_by_selector(
     );
     let Ok(namespace) = admission.await else {
         return crate::server::api::api_error_with_code_header(
-            ApiErrorCode::FavoriteNamespaceBusy,
-            "Profile namespace is busy; no favorite change was made.",
+            ApiErrorCode::PinNamespaceBusy,
+            "Profile namespace is busy; no pin change was made.",
         );
     };
     {
@@ -168,7 +113,7 @@ async fn update_favorite_by_selector(
             profile.clone_from(&metadata.default_profile);
         }
         if !metadata.profiles.iter().any(|entry| entry.name == profile) {
-            return favorite_selection_refused(crate::daemon::SessionLookupError::ProfileNotFound(
+            return pin_selection_refused(crate::daemon::SessionLookupError::ProfileNotFound(
                 profile,
             ));
         }
@@ -177,14 +122,14 @@ async fn update_favorite_by_selector(
     let committed = commit_profile_update_with_refusal(
         state,
         profile,
-        "favorite update",
+        "pin update",
         move |rows| {
             if cityhall_mode
                 && rows
                     .iter()
                     .any(|row| row.id == selector && !row.is_structured())
             {
-                return Err(favorite_selection_refused(SessionLookupError::NotFound));
+                return Err(pin_selection_refused(SessionLookupError::NotFound));
             }
             let (index, _) = crate::cli::lookup_session(
                 &selector,
@@ -192,10 +137,10 @@ async fn update_favorite_by_selector(
                     .enumerate()
                     .filter(|(_, row)| !cityhall_mode || row.is_structured()),
             )
-            .map_err(favorite_selection_refused)?;
+            .map_err(pin_selection_refused)?;
             let row = &mut rows[index];
-            apply_favorite(row, favorited);
-            Ok(FavoriteOutcome {
+            apply_pin(row, pinned);
+            Ok(PinOutcome {
                 title: row.title.clone(),
             })
         },
@@ -212,15 +157,13 @@ async fn update_favorite_by_selector(
             crate::server::runtime::mutation_response(&snapshot.value.cursor, Json(outcome))
         }
         Err(error) => {
-            tracing::debug!(target: "server.runtime", %error, "favorite publication failed");
+            tracing::debug!(target: "server.runtime", %error, "pin publication failed");
             outcome_unconfirmed_response()
         }
     }
 }
 
-fn favorite_selection_refused(
-    mut error: crate::daemon::SessionLookupError,
-) -> axum::response::Response {
+fn pin_selection_refused(mut error: crate::daemon::SessionLookupError) -> axum::response::Response {
     if let crate::daemon::SessionLookupError::Ambiguous { candidates, .. } = &mut error {
         candidates.sort_unstable();
         // Budget for worst-case JSON escaping within the client's error response limit.
@@ -245,7 +188,7 @@ fn favorite_selection_refused(
             name.push('…');
         }
     }
-    let code = crate::daemon::ApiErrorCode::FavoriteSelectionRefused;
+    let code = crate::daemon::ApiErrorCode::PinSelectionRefused;
     (code.status(), code.header(), Json(error)).into_response()
 }
 
@@ -720,12 +663,14 @@ pub async fn update_session_archive(
     let worker_id = id.clone();
     let (archived, kill_pane) = (body.archived, body.kill_pane);
     let result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let started = std::time::Instant::now();
         let native = crate::server::session_store::NativeSessionStore::open(
             worker_state.clone(), &profile, Some(worker_id.clone()),
         )?;
         let store: &dyn crate::session::SessionStore = &native;
         let _title = crate::session::acquire_session_title_lock(&worker_id)?;
         let mut lifecycle = Some(store.storage().acquire_instance_lifecycle_lock(&worker_id)?);
+        tracing::info!(target: "session.lifecycle", session = %worker_id, elapsed = ?started.elapsed(), "archive locks acquired");
         let mut candidate = None;
         let mut binding = None;
         let reserved = store.update(|rows, _| {
@@ -828,6 +773,10 @@ pub async fn update_session_archive(
                     std::time::Duration::from_secs(5),
                 ),
             );
+            match &retirement {
+                Ok(()) => tracing::info!(target: "session.lifecycle", session = %worker_id, elapsed = ?started.elapsed(), "archive worker shut down"),
+                Err(error) => tracing::warn!(target: "acp.supervisor", session = %worker_id, %error, "shutdown during archive failed"),
+            }
             lifecycle = Some(store.storage().acquire_instance_lifecycle_lock(&worker_id)?);
             physical_retired = retirement.is_ok();
             retirement.map_err(anyhow::Error::from).and_then(|_| {
@@ -841,6 +790,7 @@ pub async fn update_session_archive(
                 binding.commit_under_native_lock(store)?;
             }
         }
+        tracing::info!(target: "session.lifecycle", session = %worker_id, elapsed = ?started.elapsed(), "archive teardown done");
         let finalized = store.update(|rows, _| {
             let row = rows.iter_mut().find(|row| row.id == worker_id)
                 .ok_or(LifecycleTargetError::Missing)?;
@@ -1483,9 +1433,8 @@ pub async fn restore_session(
             }
             if let Some(WorktreeFailure(reason)) = error.downcast_ref::<WorktreeFailure>() {
                 tracing::warn!(target: "session.restore", session = %id, %reason, "restore rejected: worktree conflict");
-                return api_error(
-                    StatusCode::CONFLICT,
-                    "worktree_restore_failed",
+                return crate::server::api::api_error_with_code_header(
+                    crate::daemon::ApiErrorCode::WorktreeRestoreFailed,
                     format!("Could not restore the worktree: {reason}"),
                 );
             }
@@ -1621,6 +1570,7 @@ pub async fn force_smart_rename(
             .expect("smart_rename_attempted poisoned");
         attempted.remove(&id);
     }
+    state.runtime.bump_projection();
 
     use crate::session::smart_rename::SmartRenameError;
     let Err(err) = crate::session::smart_rename::try_smart_rename(
@@ -6509,6 +6459,22 @@ mod durable_stop_tests {
     }
 }
 
+fn snooze_reservation_refusal(
+    state: &AppState,
+    inst: &Instance,
+) -> Option<axum::response::Response> {
+    if !inst.has_fresh_lifecycle_reservation(crate::time::Timestamp::now()) {
+        return None;
+    }
+    let error: anyhow::Error = inst
+        .lifecycle_reservation
+        .as_ref()
+        .map_or(LifecycleTargetError::Busy.into(), |reservation| {
+            crate::session::LifecycleReservationError::Busy(reservation.op).into()
+        });
+    lifecycle_rejection(state, &error)
+}
+
 pub async fn update_session_snooze(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -6522,6 +6488,13 @@ pub async fn update_session_snooze(
         Err(rej) => return rej.into_response(),
     };
 
+    if body.use_default && body.minutes.is_some() {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "validation_failed",
+            "use_default and minutes are mutually exclusive".to_string(),
+        );
+    }
     // Share the CLI and TUI duration bounds.
     if let Some(minutes) = body.minutes {
         if let Err(msg) = crate::session::validate_snooze_duration(minutes as u64) {
@@ -6549,25 +6522,54 @@ pub async fn update_session_snooze(
         let Some(inst) = instances.iter().find(|i| i.id == id) else {
             return crate::server::api::session_not_found();
         };
+        if let Some(response) = snooze_reservation_refusal(&state, inst) {
+            return response;
+        }
 
         let structured_view = inst.is_structured();
         (structured_view, inst.source_profile.clone())
     };
 
-    let minutes = body.minutes;
+    let minutes = if body.use_default {
+        let minutes = match crate::session::config::profile_config::resolve_config(&profile) {
+            Ok(config) => config.session.snooze_duration_minutes,
+            Err(e) => {
+                return crate::server::api::api_error_with_code_header(
+                    crate::daemon::ApiErrorCode::InvalidSnoozeDuration,
+                    format!("could not read the config for profile '{profile}': {e:#}"),
+                );
+            }
+        };
+        if let Err(msg) = crate::session::validate_snooze_duration(minutes as u64) {
+            return crate::server::api::api_error_with_code_header(
+                crate::daemon::ApiErrorCode::InvalidSnoozeDuration,
+                msg,
+            );
+        }
+        Some(minutes)
+    } else {
+        body.minutes
+    };
 
     let persist_id = id.clone();
-    let committed = commit_profile_update(
+    let refusal_state = state.clone();
+    let committed = commit_profile_update_with_refusal(
         &state,
         profile,
         "snooze update",
         move |instances| {
-            if let Some(inst) = instances.iter_mut().find(|i| i.id == persist_id) {
-                match minutes {
-                    Some(m) => inst.snooze(m),
-                    None => inst.unsnooze(),
-                }
+            let Some(inst) = instances.iter_mut().find(|i| i.id == persist_id) else {
+                return Err(crate::server::api::session_not_found());
+            };
+            // A reservation written by another process is absent from the in-memory row.
+            if let Some(response) = snooze_reservation_refusal(&refusal_state, inst) {
+                return Err(response);
             }
+            match minutes {
+                Some(m) => inst.snooze(m),
+                None => inst.unsnooze(),
+            }
+            Ok(())
         },
         None,
     )

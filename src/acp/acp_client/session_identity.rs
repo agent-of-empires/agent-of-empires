@@ -1516,6 +1516,19 @@ impl SessionIngress {
         self.observed_scope(evidence.physical_source?, evidence.session_stamp?)
     }
 
+    /// Reuse a frame's proven scope for lease expiry that arrives without a frame.
+    pub(super) fn captured_notification_scope(&self) -> Option<Arc<NativeRequestContext>> {
+        let state = self.state.lock().expect("ingress identity");
+        if state.failed || state.callbacks_revoked {
+            return None;
+        }
+        let cached = state.original.as_ref()?.notification_scope.lock().unwrap();
+        cached.as_ref().and_then(|(_, context)| {
+            let session = context.receipt.as_ref()?.session_id()?;
+            (state.current.as_ref()?.0.as_ref() == session).then(|| Arc::clone(context))
+        })
+    }
+
     fn observed_scope(
         &self,
         physical: crate::acp::state::NativePhysicalSource,
@@ -2249,7 +2262,7 @@ mod tests {
         assert!(ingress.route(notif("old"), None).unwrap().is_none());
         let mut tailer = notif("old");
         let anchored =
-            serde_json::json!({"aoe": {"v": 1, "key": "t", "after_adapter_sequence": 2}});
+            serde_json::json!({"aoe": {"v": 2, "key": "t", "after_adapter_sequence": 2}});
         if let agent_client_protocol::v1::schema::SessionUpdate::AgentMessageChunk(chunk) =
             &mut tailer.notification.update
         {

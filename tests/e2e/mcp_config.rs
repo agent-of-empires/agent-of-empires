@@ -29,14 +29,28 @@ async fn rpc_within(
     body: Value,
     timeout: std::time::Duration,
 ) -> (StatusCode, Value) {
+    let mut body = body;
+    let method = body["method"].as_str().unwrap_or("").to_string();
     let mut req = Client::builder()
         .no_proxy()
         .timeout(timeout)
         .build()
         .unwrap()
         .post(url)
-        .header("accept", "application/json, text/event-stream")
-        .json(&body);
+        .header("accept", "application/json, text/event-stream");
+    if body.get("id").is_some() && method != "initialize" {
+        body["params"]["_meta"] = json!({
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {}
+        });
+        req = req
+            .header("mcp-protocol-version", "2026-07-28")
+            .header("mcp-method", &method);
+        if let Some(name) = body["params"]["name"].as_str() {
+            req = req.header("mcp-name", name);
+        }
+    }
+    req = req.json(&body);
     for (name, value) in headers {
         req = req.header(name, value);
     }
@@ -48,17 +62,8 @@ async fn rpc_within(
     (status, resp.json().await.unwrap_or(Value::Null))
 }
 
-fn initialize() -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": "2025-03-26",
-            "capabilities": {},
-            "clientInfo": { "name": "e2e", "version": "1" }
-        }
-    })
+fn list_tools() -> Value {
+    json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })
 }
 
 #[test]
@@ -89,16 +94,15 @@ fn cli_mcp_config_entry_connects_to_the_daemon() {
         .collect();
 
     block_on(async {
-        let (status, _) = rpc(url, &[], initialize()).await;
+        let (status, _) = rpc(url, &[], list_tools()).await;
         assert_eq!(
             status,
             StatusCode::UNAUTHORIZED,
             "the header is what authorizes"
         );
 
-        let (status, body) = rpc(url, &headers, initialize()).await;
+        let (status, body) = rpc(url, &headers, list_tools()).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["result"]["serverInfo"]["name"], "aoe", "{body}");
 
         let (status, body) = rpc(
             url,
@@ -139,7 +143,7 @@ fn cli_mcp_config_guides_when_no_daemon_or_setting_is_off() {
     // The warning is accurate: with the setting off there is no `/mcp` route, and a `web`
     // build's GET-only dashboard fallback answers the POST with 405 instead of 404.
     let url = format!("http://127.0.0.1:{port}/mcp");
-    let (status, _) = block_on(rpc(&url, &[], initialize()));
+    let (status, _) = block_on(rpc(&url, &[], list_tools()));
     assert!(
         matches!(
             status,
@@ -201,7 +205,7 @@ fn cli_mcp_config_reports_the_live_route_after_the_setting_changes() {
     let printed: Value = serde_json::from_slice(&out.stdout).expect("stdout is JSON");
     let entry = &printed["mcpServers"]["aoe"];
     let url = entry["url"].as_str().expect("url string");
-    let (status, body) = block_on(rpc(url, &headers_of(entry), initialize()));
+    let (status, body) = block_on(rpc(url, &headers_of(entry), list_tools()));
     assert_eq!(
         status,
         StatusCode::OK,
@@ -228,7 +232,7 @@ fn cli_mcp_config_refuses_a_passphrase_daemon_on_loopback() {
     let (status, body) = block_on(rpc(
         &format!("http://127.0.0.1:{port}/mcp"),
         &[],
-        initialize(),
+        list_tools(),
     ));
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
     assert_eq!(body["error"], "login_required", "{body}");
@@ -263,7 +267,7 @@ fn cli_mcp_config_refuses_a_passphrase_daemon_behind_a_proxy() {
     let (status, body) = block_on(rpc(
         &format!("http://127.0.0.1:{port}/mcp"),
         &[("host".into(), "aoe.example.test".into())],
-        initialize(),
+        list_tools(),
     ));
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
     assert_eq!(body["error"], "login_required", "{body}");
@@ -333,7 +337,7 @@ fn configured_services_survive_tui_autostart() {
             let (status, _) = block_on(rpc(
                 entry["url"].as_str().unwrap(),
                 &headers_of(entry),
-                initialize(),
+                list_tools(),
             ));
             assert!(matches!(
                 status,
@@ -355,11 +359,10 @@ fn assert_mcp_connects(h: &TuiTestHarness) {
     let url = entry["url"].as_str().unwrap();
     let headers = headers_of(entry);
     block_on(async {
-        let (status, _) = rpc(url, &[], initialize()).await;
+        let (status, _) = rpc(url, &[], list_tools()).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
-        let (status, body) = rpc(url, &headers, initialize()).await;
+        let (status, body) = rpc(url, &headers, list_tools()).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["result"]["serverInfo"]["name"], "aoe");
         let (status, body) = rpc(
             url,
             &headers,
@@ -562,7 +565,7 @@ fn configured_autostart_keeps_security_policy() {
         let (status, body) = block_on(rpc(
             url.as_str(),
             &[("authorization".into(), format!("Bearer {token}"))],
-            initialize(),
+            list_tools(),
         ));
         if cityhall {
             assert_eq!(status, StatusCode::FORBIDDEN, "{body}");

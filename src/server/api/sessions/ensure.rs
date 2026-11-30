@@ -1,6 +1,7 @@
 //! The ensure-* lifecycle endpoints and terminal attach/kill.
 
 use super::*;
+use crate::daemon::NativePreparationExt;
 use crate::session::SessionStore;
 
 pub async fn stop_auxiliary(

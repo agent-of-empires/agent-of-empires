@@ -10,9 +10,19 @@ In the merge queue, the `Release PR Up To Date` step of CI's `Quick checks` job 
 
 Until #5504 moves it to a GitHub App, `RELEASE_TOKEN` is a personal access token of @njbrake, so the release PR is authored by him and must be approved by another member of `@agent-of-empires/protected`, since it changes `Cargo.toml` and `Cargo.lock`.
 
-Configuration lives in `release-plz.toml`: only `agent-of-empires` is tagged, versions come from `v*` tags, and nothing is published to crates.io. The workspace crates share its version, so a change to `aoe-plugin-api`, `aoe-settings-derive` or `xtask` alone still bumps the release and appears in its changelog. The changelog groups commits by conventional-commit type; `pr-title-check.yml` keeps PR titles, which become squash-commit subjects, within those types.
+Configuration lives in `release-plz.toml`: only `agent-of-empires` is tagged, versions come from `v*` tags, and nothing is published to crates.io. The workspace crates share its version, so a change confined to a workspace member still bumps the release and appears in its changelog. The changelog groups commits by conventional-commit type; `pr-title-check.yml` keeps PR titles, which become squash-commit subjects, within those types.
 
-release-plz force-pushes the release PR on every update, so edits made on its branch are lost. To ship a different version, merge a normal PR that sets the same version in all four workspace `Cargo.toml` files (the root, `aoe-plugin-api`, `aoe-settings-derive` and `xtask`) and in `Cargo.lock`. The version group takes the highest proposed version, so a root-only override loses to child commits. release-plz keeps a version that is already ahead of the last tag.
+A new workspace crate starts at the root's version and gets a `[[package]]` entry in the `aoe` version group, plus `changelog_include` on `agent-of-empires`. Until a `v*` tag contains it, also give it a `git_tag_name` that matches no tag, such as `"<crate>-v{{ version }}"`: every package otherwise looks itself up in the latest `v*` tag, and release-plz fails when it is absent there. Delete that override once the next release is tagged, or the crate's already released commits return to every changelog.
+
+release-plz force-pushes the release PR on every update, so edits made on its branch are lost. To ship a different version, merge a normal PR that sets the same version in all workspace `Cargo.toml` files and in `Cargo.lock`. The version group takes the highest proposed version, so a root-only override loses to child commits. release-plz keeps a version that is already ahead of the last tag.
+
+## Featured plugin pins
+
+The release PR also carries `plugins/featured.toml`. After release-plz updates the PR, the `Update release PR` job runs `cargo run -p aoe-featured-pins` on its own `main` checkout and pushes a `chore(plugins): pin featured plugin releases` commit to the release PR branch, so only the pinned file crosses from trusted code to a PR branch. The command pins every release above each plugin's newest pinned version: it lists the plugin repository's published stable GitHub Releases, clones each missing tag, and hashes the tree with the same `tree_hash` an install verifies against. It needs an authenticated `gh` for the release list. A release this `aoe` cannot pin (a `release-binary` worker, or a manifest it cannot parse) is reported and skipped so it does not block the releases above it; a transient failure such as a clone or hash error stops that plugin there and is retried on the next refresh.
+
+The hash records which tree an install must match; it is not itself the review. The pin commit's body and the job summary list `https://github.com/<plugin repo>/tree/<tag>` for every pin the run added, and those trees are what the reviewer approves: read each one, diffed against that plugin's previously pinned release, before approving. The header of `plugins/featured.toml` states the same contract for a pin added by hand.
+
+release-plz force-pushes the release PR on every refresh, so that commit is dropped and recreated; a plugin release published after the last refresh is pinned by the next one. Run `cargo run -p aoe-featured-pins` locally to see what it would add.
 
 ## Rebuilding an existing tag
 

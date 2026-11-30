@@ -5,6 +5,7 @@ import { useMemo, useState } from "react";
 import { ThreadPrimitive } from "@assistant-ui/react";
 import { ChevronDown } from "lucide-react";
 
+import { useIsCoarsePointer } from "../../hooks/useIsCoarsePointer";
 import { useIsWideViewport } from "../../hooks/useIsWideViewport";
 import { useMobileKeyboard } from "../../hooks/useMobileKeyboard";
 import { useWebSettings } from "../../hooks/useWebSettings";
@@ -37,7 +38,7 @@ import { ModeSwitchFailedNotice, QueuedPromptsStrip, RejectedPromptsStrip, Sessi
 import type { NewSessionLike } from "./ContainerGoneBanner";
 import { SessionBanners } from "./SessionBanners";
 import { composerBlockedReason, containerGoneRemedy } from "./containerGone";
-import type { RecreateContainerBlock } from "../sidebar/sessionActionTargets";
+import type { RecreateContainer } from "../sidebar/sessionActionTargets";
 import { ConfigOptionSwitchFailedNotice } from "./SessionConfigControls";
 import { StartupErrorScreen } from "./StartupErrorScreen";
 import { SystemNotices } from "./SystemNotices";
@@ -91,10 +92,8 @@ interface Props {
   onOpenFileRef?: (ref: FileRef) => void;
   fileRefSession?: FileRefSession | null;
   isSandboxed?: boolean;
-  /** The Session's title when the dashboard may recreate its container. */
-  recreateContainerTitle?: string;
-  /** Why the dashboard can't recreate its container, or null when it can. */
-  recreateContainerBlock: RecreateContainerBlock | null;
+  /** Whether the dashboard may recreate the container, and the title the dialog names. */
+  recreateContainer: RecreateContainer;
   onOpenAgentsPane?: (agentId?: string) => void;
   /** The server is read-only, so the session cannot be interrupted. */
   serverReadOnly?: boolean;
@@ -182,10 +181,11 @@ function structuredViewRootStyle(keyboardHeight: number): React.CSSProperties | 
 export function StructuredViewRoot({ active = true, children }: { active?: boolean; children: React.ReactNode }) {
   const { keyboardHeight } = useMobileKeyboard();
   const { settings } = useWebSettings();
+  const coarse = useIsCoarsePointer();
   return (
     <div
       data-testid="structured-view-root"
-      className="acp-conversation-scope flex h-full flex-col bg-surface-900 text-text-primary max-md:[&:has(>[data-phone-banners]:empty)_[data-phone-transcript]]:pt-[calc(var(--phone-overlay-top,0px)+1.5rem)]"
+      className="group/pane acp-conversation-scope relative flex h-full flex-col bg-surface-900 text-text-primary max-md:[&:has(>[data-phone-banners]:empty)_[data-phone-transcript]]:pt-[calc(var(--phone-overlay-top,0px)+1.5rem)]"
       style={
         {
           ...structuredViewRootStyle(active ? keyboardHeight : 0),
@@ -194,6 +194,14 @@ export function StructuredViewRoot({ active = true, children }: { active?: boole
         } as React.CSSProperties
       }
     >
+      {/* Same frame as the terminal pane: bright while focus is inside, faint otherwise. */}
+      <div
+        aria-hidden="true"
+        data-pane-frame
+        className={`pointer-events-none absolute inset-0 z-10 ring-inset transition-shadow ${
+          coarse ? "" : "ring-1 ring-surface-700/40 group-focus-within/pane:ring-terminal-active"
+        }`}
+      />
       {children}
     </div>
   );
@@ -264,7 +272,7 @@ function AcpChrome({
           detail={state.incompatibleAgent}
           sessionId={sessionId}
           isSandboxed={view.isSandboxed}
-          recreateContainerTitle={view.recreateContainerTitle}
+          recreateContainer={view.recreateContainer}
         />
       </div>
     );
@@ -312,8 +320,7 @@ function AcpChrome({
           canRestart={!!view.canRestartAgent}
           onRestarted={ctx.markRestartStarted}
           onRestartFailed={ctx.markRestartFailed}
-          recreateContainerTitle={view.recreateContainerTitle}
-          recreateContainerBlock={view.recreateContainerBlock}
+          recreateContainer={view.recreateContainer}
           newSession={view.newSessionLike}
         />
       </div>
@@ -491,7 +498,7 @@ function ComposerDock({
   // A send would start the Session, which rebuilds the container without Recreate's warning.
   const blockedReason =
     state.startupError && state.startupCause?.kind === "container_missing"
-      ? composerBlockedReason(containerGoneRemedy(!!view.canRestartAgent, view.recreateContainerBlock))
+      ? composerBlockedReason(containerGoneRemedy(!!view.canRestartAgent, view.recreateContainer.block))
       : null;
   return (
     <>

@@ -6,9 +6,9 @@ Host architecture and security boundaries. Plugin authors want [Writing plugins]
 
 | Area | Source |
 | --- | --- |
-| Public manifest types | `aoe-plugin-api/` |
+| Public manifest types and source tree hash | `aoe-plugin-api/`, `aoe-plugin-api/src/integrity.rs` |
 | Registry and contributions | `src/plugin/registry.rs`, `contributions.rs` |
-| Install and update | `install.rs`, `fetch.rs`, `integrity.rs`, `lockfile.rs` |
+| Install and update | `install.rs`, `fetch.rs`, `lockfile.rs` |
 | Discovery | `discover.rs`, `featured.rs`, `update_check.rs` |
 | Worker launch and supervision | `launch.rs`, `host.rs`, `protocol.rs` |
 | Worker RPCs | `host_api.rs`, `session_api.rs` |
@@ -101,6 +101,7 @@ Workers may create structured-view sessions and send turns, but the host keeps t
 - repository hooks still require repository trust, which a plugin cannot grant;
 - turns may target only sessions the calling plugin created;
 - `session.message` is the one exception: `sessions.message.send` reaches any session, so the capability grant is its only gate. It wakes stopped sessions but never archived or trashed ones, runs the same prompt path as the web composer for structured sessions, and refuses terminal targets in CityHall mode;
+- `session.transcript.read` is a separate read-only grant: `sessions.last_turn.get` returns agent text from any structured session, capped at 32 KiB, so it is never implied by `session.read` or `session.message`;
 - idempotency keys are scoped to the plugin and session lifetime;
 - per-plugin create, active-session, turn, and message limits survive daemon restarts in a private audit ledger;
 - disabling the plugin stops its worker and its automation.

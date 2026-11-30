@@ -77,7 +77,14 @@ impl HomeView {
         )
     }
 
-    /// Shows why a send was refused at delivery, keeping its text for the dialog that reopens.
+    /// The name a reopened send dialog shows: the row's title, or the id once the row is gone.
+    pub(super) fn send_title(&self, session_id: &str) -> String {
+        self.get_instance(session_id)
+            .map_or_else(|| session_id.to_owned(), |inst| inst.title.clone())
+    }
+
+    /// Shows why a send was refused before or at delivery, keeping its text for the dialog that
+    /// reopens.
     pub(super) fn refuse_send(
         &mut self,
         session_id: &str,
@@ -86,7 +93,7 @@ impl HomeView {
         message: &str,
         refusal: &str,
     ) {
-        self.info_dialog = Some(InfoDialog::new("Send Failed", refusal));
+        self.info_dialog = Some(InfoDialog::sized_to_fit("Send Failed", refusal));
         self.refused_send = Some((
             session_id.to_owned(),
             target,
@@ -133,15 +140,20 @@ impl HomeView {
         // reads is the runtime's committed snapshot.
         if matches!(target, live_send::LiveSendTarget::Agent) {
             if let Some(blocked) = self.start_blocked(session_id) {
-                self.info_dialog = Some(InfoDialog::new("Send Failed", &blocked.to_string()));
+                let title = self.send_title(session_id);
+                self.refuse_send(session_id, target, &title, message, &blocked.to_string());
                 return;
             }
         }
         let Some(inst) = self.get_instance(session_id).cloned() else {
-            self.info_dialog = Some(InfoDialog::new(
-                "Send Failed",
+            let title = self.send_title(session_id);
+            self.refuse_send(
+                session_id,
+                target,
+                &title,
+                message,
                 "Session disappeared before the message could be sent.",
-            ));
+            );
             return;
         };
         let agent = matches!(target, live_send::LiveSendTarget::Agent);
@@ -228,9 +240,12 @@ impl HomeView {
         if inst.is_structured() {
             return;
         }
-        let Some(response) =
-            crate::agents::get_agent(&inst.tool).and_then(|a| a.permission_response)
-        else {
+        let definition = if inst.declared_agent().is_some() {
+            crate::agents::get_agent(&inst.tool)
+        } else {
+            crate::agents::execution_definition(&inst.tool, &inst.command)
+        };
+        let Some(response) = definition.and_then(|a| a.permission_response) else {
             return;
         };
         let Some(tokens) = permission_response_tokens(&response, choice) else {
