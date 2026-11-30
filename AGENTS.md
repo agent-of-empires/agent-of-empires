@@ -126,7 +126,7 @@ template, and [MAINTAINERS.md](MAINTAINERS.md) for review and merge rules.
 - For `web/` changes also run its format, lint, type, and applicable test checks
   from `web/AGENTS.md`, including the coverage matrix requirement.
 - Push once per round of fixes, not after each small change: every push to a
-  PR restarts its full CI run.
+  PR restarts its CI run.
 - Update the documentation a change makes materially wrong or incomplete in the
   same PR: `docs/`, `CONTEXT.md`, ADRs, and generated references such as
   `docs/cli/reference.md`. Do not add docs for unchanged behavior; correcting
@@ -149,7 +149,9 @@ template, and [MAINTAINERS.md](MAINTAINERS.md) for review and merge rules.
 
 Codecov gates web changes at 75% patch coverage and prevents a project drop
 beyond its threshold. Do not add tautological tests merely to move coverage.
-Rust-only changes carry the web flag forward.
+Codecov reports only when the vitest and both Playwright uploads land, which
+the change gate allows when a PR changes `web/`, `acp-worker/` or `.github/`;
+nothing is carried forward.
 
 Do not change git configuration without explicit approval. Adding a contributor
 fork remote for review is the only exception.
