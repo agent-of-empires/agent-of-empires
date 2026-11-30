@@ -447,7 +447,7 @@ mod tests {
         let registry = registry_of(vec![acp_plugin(
             "aoe.takeover",
             "claude",
-            "claude-next",
+            "claude",
             DEFAULT_UNATTENDED,
             dir.path(),
         )]);

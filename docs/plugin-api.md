@@ -213,7 +213,7 @@ approval_class = "unattended"
 - `profile.modes` lists adapter mode ids, each unique, with an `approval_class` of `interactive`, `guarded` or `unattended`. `yolo` and `bypassPermissions` stay unattended even when declared `interactive` or `guarded`; any other mode follows its declared class.
 - `failure_policy` is `neutral_boot` (start the session on the neutral bundled boot) or `refuse` (fail the session) for when the proxy or adapter cannot start or fails its hello.
 
-A plugin that claims the same id, alias or tool as another plugin loses both, and a built-in id or alias always wins. The exception is a takeover: an `acp` table on a bundled fallback tool, such as `claude`, replaces that tool's built-in ACP agents, and only a plugin in the reserved `aoe.*` or `agent-of-empires.*` namespace may do it. For any other built-in tool name the table is ignored with a warning.
+A plugin that claims the same id, alias or tool as another plugin loses both, and a built-in id or alias always wins. The exception is a takeover: an `acp` table on a bundled fallback tool, such as `claude`, replaces that tool's built-in ACP agents, and only a plugin in the reserved `aoe.*` or `agent-of-empires.*` namespace may do it. A takeover's `acp.id` must equal the tool name, because sessions, profiles and pins key on the built-in id; any other id is ignored with a warning. For any other built-in tool name the table is ignored with a warning.
 
 The install and update previews list the id, aliases, proxy, adapter and pin, forwarded and default env (host-only marked), compat, modes and failure policy. A change to the `acp` table needs re-approval, as any other agent declaration does.
 
