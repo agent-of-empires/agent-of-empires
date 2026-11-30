@@ -313,3 +313,37 @@ fn frozen_v1_26_0_app_dir_upgrades_to_current_schema() -> Result<()> {
     assert_eq!(files_under(&app)?, files);
     Ok(())
 }
+
+/// Startup replays every migration when the marker is lost, so replaying them over
+/// a current dir must leave its typed loads as they were.
+#[cfg(unix)]
+#[test]
+#[serial]
+fn missing_schema_marker_replays_safely_over_a_current_dir() -> Result<()> {
+    let _temp = setup_temp_home();
+    let app = agent_of_empires::session::get_app_dir()?;
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/app-dirs/v1.26.0");
+    copy_tree(&fixture, &app)?;
+    agent_of_empires::migrations::run_migrations()?;
+    let current = load_app_dir(&app)?;
+
+    fs::remove_file(app.join(".schema_version"))?;
+    agent_of_empires::migrations::run_migrations()?;
+
+    let mut after = load_app_dir(&app)?;
+    // v008 cannot tell a lost marker from a pre-v008 install, so it pins the empty
+    // `default_profile` to `default`. Here both resolve to the same profile.
+    for config in ["config", "work_config"] {
+        assert_eq!(current[config]["default_profile"], "");
+        assert_eq!(after[config]["default_profile"], "default");
+        after[config]["default_profile"] = current[config]["default_profile"].clone();
+    }
+    assert_eq!(after, current);
+    assert_eq!(
+        fs::read_to_string(app.join(".schema_version"))?
+            .trim()
+            .parse::<u32>()?,
+        agent_of_empires::migrations::current_schema_version()
+    );
+    Ok(())
+}
