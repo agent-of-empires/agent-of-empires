@@ -774,7 +774,12 @@ mod tests {
         let profile = "fork-awaits-child";
         let mut inst = make_inst(profile, "fork");
         inst.tool = "claude".into();
-        let parent = inst.asserted_resume_binding(PARENT, None).unwrap();
+        let parent = crate::session::ConversationBinding {
+            session_id: PARENT.into(),
+            execution: None,
+            provenance: crate::session::ConversationProvenance::Observed,
+            transcript_path: None,
+        };
         inst.resume_intent = ResumeIntent::Fork {
             from: PARENT.into(),
         };
