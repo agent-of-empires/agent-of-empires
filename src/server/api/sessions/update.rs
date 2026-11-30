@@ -571,7 +571,7 @@ pub async fn set_session_diff_base(
 
     let selected_repo = body.selected_repo;
     let lock = state.instance_lock(&id).await;
-    let (validated, lifecycle, store) = if let Some(reference) = value.clone() {
+    let prepared = if let Some(reference) = value.clone() {
         let namespace = state.profile_namespace.clone().read_owned().await;
         if let Err(response) = check_set_base_profile(&state, &id, &profile).await {
             return response;
@@ -584,7 +584,7 @@ pub async fn set_session_diff_base(
             let store =
                 crate::server::session_store::NativeSessionStore::open(read_state, &profile, None)
                     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE.into_response())?;
-            let lifecycle = try_set_base_lifecycle_lock(store.storage(), &id)?;
+            let _lifecycle = try_set_base_lifecycle_lock(store.storage(), &id)?;
             let target = select(
                 &store
                     .load()
@@ -594,7 +594,7 @@ pub async fn set_session_diff_base(
                 selected.as_deref(),
             )?;
             drop(namespace);
-            crate::git::diff::validate_ref(
+            let proof = crate::git::diff::validate_ref(
                 std::path::Path::new(&target.validate_path),
                 &reference,
                 target.main_repo_path.as_deref().map(std::path::Path::new),
@@ -606,20 +606,19 @@ pub async fn set_session_diff_base(
                     "Branch does not resolve in the selected checkout",
                 )
             })?;
-            Ok((target, lifecycle, store))
+            Ok((target, proof, store))
         })
         .await;
         match checked {
-            Ok(Ok((target, lifecycle, store))) => (Some(target), Some(lifecycle), Some(store)),
+            Ok(Ok(prepared)) => Some(prepared),
             Ok(Err(response)) => return response,
             Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         }
     } else {
-        (None, None, None)
+        None
     };
 
-    let (namespace, guard) = if lifecycle.is_some() {
-        // Never wait for the outer locks while holding the session flock.
+    let (namespace, guard) = if prepared.is_some() {
         let Ok(namespace) = state.profile_namespace.try_read() else {
             return set_base_lifecycle_busy();
         };
@@ -633,6 +632,21 @@ pub async fn set_session_diff_base(
     if let Err(response) = check_set_base_profile(&state, &id, &profile).await {
         return response;
     }
+    let (validated, store, checkout_guards) = if let Some((target, proof, store)) = prepared {
+        let id = id.clone();
+        match tokio::task::spawn_blocking(move || {
+            let guards = lock_set_base_checkout(store.storage(), &id, &proof)?;
+            Ok((target, store, guards))
+        })
+        .await
+        {
+            Ok(Ok((target, store, guards))) => (Some(target), Some(store), Some(guards)),
+            Ok(Err(response)) => return response,
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        }
+    } else {
+        (None, None, None)
+    };
     let committed = commit_profile_update_with_store(
         &state,
         profile,
@@ -674,7 +688,7 @@ pub async fn set_session_diff_base(
         store,
     )
     .await;
-    drop(lifecycle);
+    drop(checkout_guards);
     drop(guard);
     drop(namespace);
     let outcome = match committed {
@@ -695,16 +709,35 @@ async fn check_set_base_profile(
     profile: &str,
 ) -> Result<(), axum::response::Response> {
     let rows = state.instances.read().await;
-    match rows.iter().find(|row| row.id == id) {
-        Some(row) if !state.cityhall_mode || row.is_structured() => {
-            if row.source_profile == profile {
-                Ok(())
-            } else {
-                Err(strict_diff_base_refusal(SetBaseRefusal::TargetChanged))
-            }
-        }
-        _ => Err(crate::server::api::session_not_found()),
+    let row = rows.iter().find(|row| row.id == id);
+    if state.cityhall_mode && !row.is_some_and(Instance::is_structured) {
+        return Err(crate::server::api::cityhall_response());
     }
+    match row {
+        Some(row) if row.source_profile == profile => Ok(()),
+        Some(_) => Err(strict_diff_base_refusal(SetBaseRefusal::TargetChanged)),
+        None => Err(crate::server::api::session_not_found()),
+    }
+}
+
+fn lock_set_base_checkout(
+    storage: &Storage,
+    id: &str,
+    proof: &crate::git::diff::CheckoutProof,
+) -> Result<(crate::session::StorageFlock, crate::session::StorageFlock), axum::response::Response>
+{
+    use crate::session::try_acquire_session_identity_lock;
+
+    // A shared checkout can move under another session's lifecycle lock.
+    // Fence identity writers only during the proof check and commit, not Git.
+    let identity = try_acquire_session_identity_lock()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE.into_response())?
+        .ok_or_else(set_base_lifecycle_busy)?;
+    let lifecycle = try_set_base_lifecycle_lock(storage, id)?;
+    if !proof.still_current() {
+        return Err(strict_diff_base_refusal(SetBaseRefusal::TargetChanged));
+    }
+    Ok((lifecycle, identity))
 }
 
 fn try_set_base_lifecycle_lock(
@@ -1067,6 +1100,14 @@ mod set_base_target_tests {
         );
         assert_eq!(std::fs::read(storage.sessions_path())?, saved);
         drop(outer);
+        let identity = crate::session::acquire_session_identity_lock()?;
+        let busy = request(Some(&epoch), body("api", Some("HEAD"), 0)).await?;
+        assert_eq!(
+            busy.headers()[crate::daemon::ERROR_CODE_HEADER],
+            ApiErrorCode::LifecycleLocked.as_str()
+        );
+        assert_eq!(std::fs::read(storage.sessions_path())?, saved);
+        drop(identity);
         assert_eq!(
             request(Some(&epoch), body("api", Some("HEAD"), 0))
                 .await?
@@ -1085,6 +1126,17 @@ mod set_base_target_tests {
                 actual: 1
             }
         );
+        let proof = crate::git::diff::validate_ref(&checkout, "HEAD", Some(dir.path()), false)?;
+        let before = std::fs::read(storage.sessions_path())?;
+        let owner_edit = crate::session::acquire_session_identity_lock()?;
+        std::fs::rename(&checkout, checkouts.path().join("moved"))?;
+        drop(owner_edit);
+        let changed = super::lock_set_base_checkout(&storage, &id, &proof)
+            .err()
+            .expect("checkout moved after Git validation");
+        assert_eq!(changed.status(), 409);
+        assert_eq!(route_refusal(changed).await?, SetBaseRefusal::TargetChanged);
+        assert_eq!(std::fs::read(storage.sessions_path())?, before);
         drop(tree);
         drop(git);
         checkouts.close()?;
@@ -1139,6 +1191,71 @@ mod set_base_target_tests {
         .unwrap_err();
         assert_eq!(refused.status(), 503);
         assert_eq!(std::fs::read(replacement.sessions_path())?, saved);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn set_base_matches_cityhall_patch_refusals() -> anyhow::Result<()> {
+        use crate::daemon::{ApiErrorCode, RUNTIME_EPOCH_HEADER};
+        use tower::ServiceExt;
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut hidden = Instance::new("hidden", "/checkout");
+        hidden.source_profile = "default".into();
+        let hidden_id = hidden.id.clone();
+        let state =
+            crate::server::test_support::build_test_app_state_cityhall(vec![hidden.clone()]);
+        let storage = super::Storage::new("default", state.file_watch.clone())?;
+        storage.update(|rows, _| {
+            rows.push(hidden);
+            Ok(())
+        })?;
+        let before = std::fs::read(storage.sessions_path())?;
+        let snapshot = state.runtime.publish(&state).await?;
+        let app = crate::server::test_support::build_router_for_test(state);
+
+        for id in [&hidden_id[..], "missing"] {
+            for (method, body) in [
+                ("PATCH", serde_json::json!({"base_branch": null})),
+                (
+                    "POST",
+                    serde_json::json!({
+                        "profile": "default", "identifier": id, "selected_repo": null, "base_branch": null,
+                    }),
+                ),
+                (
+                    "POST",
+                    serde_json::json!({
+                        "profile": "default", "identifier": id, "selected_repo": null, "base_branch": "HEAD",
+                    }),
+                ),
+            ] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        axum::http::Request::builder()
+                            .method(method)
+                            .uri(format!("/api/sessions/{id}/diff-base"))
+                            .header("host", "127.0.0.1")
+                            .header("content-type", "application/json")
+                            .header(RUNTIME_EPOCH_HEADER, &snapshot.value.cursor.epoch)
+                            .extension(axum::extract::ConnectInfo(
+                                crate::server::peer::ConnectionPeer::UnixOwner {
+                                    uid: nix::unistd::geteuid().as_raw(),
+                                },
+                            ))
+                            .body(axum::body::Body::from(body.to_string()))?,
+                    )
+                    .await?;
+                assert_eq!(response.status(), 403);
+                assert_eq!(
+                    response.headers()[crate::daemon::ERROR_CODE_HEADER],
+                    ApiErrorCode::CityhallMode.as_str()
+                );
+            }
+        }
+        assert_eq!(std::fs::read(storage.sessions_path())?, before);
         Ok(())
     }
 

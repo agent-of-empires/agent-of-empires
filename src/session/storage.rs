@@ -1016,6 +1016,11 @@ fn acquire_open_storage_shared_flock(file: fs::File, path: &Path) -> Result<Stor
 pub(crate) fn acquire_session_identity_lock() -> Result<StorageFlock> {
     acquire_storage_flock(&get_app_dir()?, SESSION_IDENTITY_LOCK_FILENAME)
 }
+
+pub(crate) fn try_acquire_session_identity_lock() -> Result<Option<StorageFlock>> {
+    try_acquire_storage_flock(&get_app_dir()?, SESSION_IDENTITY_LOCK_FILENAME)
+}
+
 pub(crate) fn acquire_migration_lifecycle_lock(
     profile_dir: &Path,
     instance_id: &str,

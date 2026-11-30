@@ -778,14 +778,61 @@ pub fn get_default_base_ref(repo_path: &Path) -> Result<String> {
     Ok(git_wt.detect_default_branch_info()?.qualified_ref())
 }
 
+type CheckoutPathStamp = ((u64, u64), Option<std::time::SystemTime>);
+
+pub(crate) struct CheckoutProof {
+    paths: [(PathBuf, Option<CheckoutPathStamp>); 6],
+}
+
+impl CheckoutProof {
+    fn stamp(path: &Path) -> std::io::Result<Option<CheckoutPathStamp>> {
+        match std::fs::metadata(path) {
+            Ok(metadata) => Ok(Some((
+                crate::process::metadata_identity(&metadata),
+                if metadata.is_file() {
+                    Some(metadata.modified()?)
+                } else {
+                    None
+                },
+            ))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn observe(path: PathBuf) -> std::io::Result<(PathBuf, Option<CheckoutPathStamp>)> {
+        let stamp = Self::stamp(&path)?;
+        Ok((path, stamp))
+    }
+
+    pub(crate) fn still_current(&self) -> bool {
+        self.paths
+            .iter()
+            .all(|(path, before)| Self::stamp(path).is_ok_and(|after| after == *before))
+    }
+}
+
 /// Validate a ref in the recorded checkout. AoE-owned checkouts must be linked worktrees.
-pub fn validate_ref(
+pub(crate) fn validate_ref(
     repo_path: &Path,
     reference: &str,
     main_repo_path: Option<&Path>,
     managed: bool,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<CheckoutProof> {
+    let checkout = CheckoutProof::observe(repo_path.to_owned())?;
+    anyhow::ensure!(checkout.1.is_some(), "Checkout path is missing");
+    let gitfile = CheckoutProof::observe(repo_path.join(".git"))?;
     let repo = git2::Repository::open(repo_path)?;
+    let proof = CheckoutProof {
+        paths: [
+            checkout,
+            gitfile,
+            CheckoutProof::observe(repo.path().to_owned())?,
+            CheckoutProof::observe(repo.commondir().to_owned())?,
+            CheckoutProof::observe(repo.path().join("HEAD"))?,
+            CheckoutProof::observe(repo.path().join("gitdir"))?,
+        ],
+    };
     if let Some(main_repo_path) = main_repo_path {
         let main = git2::Repository::open(main_repo_path)?;
         let common_dir = main.commondir().canonicalize()?;
@@ -816,7 +863,7 @@ pub fn validate_ref(
         }
     }
     get_commit_from_ref(&repo, reference)?;
-    Ok(())
+    Ok(proof)
 }
 
 #[cfg(test)]

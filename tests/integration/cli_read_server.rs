@@ -325,18 +325,17 @@ async fn set_base_remote_neither_depends_on_local_schema_nor_login_cache() -> an
     std::fs::write(&marker, &schema)?;
     std::fs::write(app.join("remote-passphrase-sessions"), b"not a directory")?;
 
-    let run = |endpoint: OsString| {
+    let run = |endpoint: OsString, authenticated| {
         let home = home.path().to_path_buf();
         let xdg = xdg.clone();
         tokio::task::spawn_blocking(move || {
-            Command::new(env!("CARGO_BIN_EXE_aoe"))
+            let mut command = Command::new(env!("CARGO_BIN_EXE_aoe"));
+            command
                 .current_dir(&home)
                 .env("HOME", &home)
                 .env("XDG_CONFIG_HOME", xdg)
                 .env("XDG_DATA_HOME", home.join(".local/share"))
                 .env("AOE_DAEMON_URL", endpoint)
-                .env("AOE_DAEMON_TOKEN", TOKEN)
-                .env("AOE_DAEMON_PASSPHRASE", "set-base test phrase")
                 .env("DO_NOT_TRACK", "1")
                 .env_remove("AGENT_OF_EMPIRES_PROFILE")
                 .args([
@@ -347,14 +346,39 @@ async fn set_base_remote_neither_depends_on_local_schema_nor_login_cache() -> an
                     "set-base",
                     "Selected session",
                     "--clear",
-                ])
-                .output()
+                ]);
+            if authenticated {
+                command
+                    .env("AOE_DAEMON_TOKEN", TOKEN)
+                    .env("AOE_DAEMON_PASSPHRASE", "set-base test phrase");
+            } else {
+                command
+                    .env_remove("AOE_DAEMON_TOKEN")
+                    .env_remove("AOE_DAEMON_PASSPHRASE");
+            }
+            command.output()
         })
     };
-    let invalid = run(OsString::from_vec(vec![0xff])).await??;
+    let invalid = run(OsString::from_vec(vec![0xff]), true).await??;
     assert!(!invalid.status.success());
     assert!(invalid.stdout.is_empty());
     assert!(String::from_utf8_lossy(&invalid.stderr).contains("AOE_DAEMON_URL must be valid UTF-8"));
+
+    let app = axum::Router::new().route(
+        "/api/runtime",
+        axum::routing::get(|| async { (axum::http::StatusCode::BAD_GATEWAY, "offline\tprobe") }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let probe_address = listener.local_addr()?;
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let output = run(format!("http://{probe_address}").into(), false).await;
+    server.abort();
+    let output = output??;
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(stderr.contains("offlineprobe"), "{stderr:?}");
+    assert!(!stderr.contains('\t'), "{stderr:?}");
 
     for (capability, health, read_only, message) in [
         (
@@ -405,7 +429,7 @@ async fn set_base_remote_neither_depends_on_local_schema_nor_login_cache() -> an
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let server = tokio::spawn(async move { axum::serve(listener, app).await });
-        let refused = run(format!("http://{address}").into()).await;
+        let refused = run(format!("http://{address}").into(), true).await;
         server.abort();
         let refused = refused??;
         assert!(!refused.status.success());
@@ -414,7 +438,7 @@ async fn set_base_remote_neither_depends_on_local_schema_nor_login_cache() -> an
         assert!(stderr.contains(message), "{stderr}");
     }
 
-    let output = run(format!("http://{address}").into()).await??;
+    let output = run(format!("http://{address}").into(), true).await??;
     assert!(
         output.status.success(),
         "{}",

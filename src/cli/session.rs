@@ -2907,7 +2907,10 @@ async fn set_base(profile: &str, args: SetBaseArgs) -> Result<()> {
         Some(endpoint) => endpoint,
         None => require_daemon().await?,
     };
-    let (daemon, info, baseline) = HttpClient::new(endpoint)?.runtime_mutation_client().await?;
+    let (daemon, info, baseline) = HttpClient::new(endpoint)?
+        .runtime_mutation_client()
+        .await
+        .map_err(|error| anyhow::anyhow!("{}", super::terminal_text(&error.to_string())))?;
     anyhow::ensure!(
         info.cli_set_base_selection,
         "Daemon does not support strict set-base; upgrade the Daemon"
