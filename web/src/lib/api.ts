@@ -3789,7 +3789,14 @@ export async function fetchTaskOutput(sessionId: string, taskId: string): Promis
 
 // --- Setup wizard ---
 
-export type SetupStepKey = "theme_telemetry" | "agents" | "project" | "worktrees" | "sandbox" | "notifications";
+export type SetupStepKey =
+  | "theme_telemetry"
+  | "agents"
+  | "project"
+  | "worktrees"
+  | "sandbox"
+  | "notifications"
+  | "first_session";
 
 export interface SetupStep {
   key: SetupStepKey;
@@ -3807,6 +3814,12 @@ export interface SetupStatus {
   deferred: boolean;
   banner_dismissed: boolean;
   steps: SetupStep[];
+  /** What the user wants done first, from this wizard or the TUI welcome. */
+  goal?: string;
+  /** Where that first session starts. */
+  project_path?: string;
+  /** Agent hooks are approved; only the Daemon host grants that (`aoe hooks approve`). */
+  agent_hooks_acknowledged: boolean;
   tmux: boolean;
   git: boolean;
   access: { serve_mode: string; tunnel_url?: string };
@@ -3819,6 +3832,8 @@ export type SetupPatch = Partial<{
   finished: boolean;
   deferred: boolean;
   banner_dismissed: boolean;
+  /** An empty string clears it. */
+  goal: string;
 }>;
 
 export type ContainerRuntimeKind = "docker" | "podman" | "apple_container";

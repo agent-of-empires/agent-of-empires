@@ -20,11 +20,13 @@ import { SetupRail } from "./SetupRail";
 import { GhostButton } from "./ui";
 import { AccessStep } from "./steps/AccessStep";
 import { AgentsStep } from "./steps/AgentsStep";
+import { FirstSessionStep } from "./steps/FirstSessionStep";
 import { ProjectStep } from "./steps/ProjectStep";
 import { SandboxStep } from "./steps/SandboxStep";
 import { ThemeTelemetryStep, type TelemetryLoad } from "./steps/ThemeTelemetryStep";
 import { WorktreesStep } from "./steps/WorktreesStep";
 import { BUTTON_INLINE } from "../../lib/surfaces";
+import type { WizardPrefill } from "../session-wizard/SessionWizard";
 import { CloseButton } from "../Dialog";
 
 interface Props {
@@ -33,8 +35,8 @@ interface Props {
   profile: string;
   /** Re-read setup status; the page renders whatever the caller then passes back. */
   refresh: () => Promise<SetupStatus | null>;
-  /** Back to the dashboard. */
-  onLeave: () => void;
+  /** Back to the dashboard; with a prefill, straight into the new-session form. */
+  onLeave: (firstSession?: WizardPrefill) => void;
 }
 
 type MachineValues = Partial<Record<string, Record<string, unknown>>>;
@@ -61,6 +63,7 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
   const [telemetry, setTelemetry] = useState<TelemetryLoad>("loading");
   const [telemetryChecks, setTelemetryChecks] = useState(0);
   const [error, setError] = useState<string | null>(null);
+  const [goal, setGoal] = useState(status.goal ?? "");
   const [busy, setBusy] = useState(false);
   const [sheetOpen, setSheetOpen] = useState(false);
   const sheetRef = useRef<HTMLDialogElement>(null);
@@ -172,7 +175,7 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
     setSheetOpen(false);
   };
 
-  const finish = async (current: SetupStatus) => {
+  const finish = async (current: SetupStatus, firstSession?: WizardPrefill) => {
     const open = openRequiredStep(current.steps);
     if (open) {
       goTo(current.steps.indexOf(open));
@@ -189,7 +192,7 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
       setError(RELOAD_FAILED);
       return;
     }
-    onLeave();
+    onLeave(firstSession);
   };
 
   const run = async (action: () => Promise<void>) => {
@@ -212,6 +215,19 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
           return;
         }
         current = (await refresh()) ?? status;
+      }
+      if (step.key === "first_session") {
+        const result = await updateSetup({ goal });
+        if (!result.ok) {
+          setError(result.message ?? "Couldn't save your goal.");
+          return;
+        }
+        const prompt = goal.trim();
+        await finish(current, {
+          path: status.project_path,
+          initialPrompt: prompt || undefined,
+        });
+        return;
       }
       // Next on an optional step keeps its defaults, which counts as set up.
       if (
@@ -283,6 +299,10 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
             <span className="font-semibold">aoe</span>
             <span className="text-text-secondary">Setup</span>
           </div>
+          <p className="text-sm text-text-secondary">
+            Building blocks for your own software factory. It runs on this machine, drives the agent CLIs you already
+            use, and needs no account.
+          </p>
           <div className="flex justify-between text-xs text-text-secondary">
             <span>
               {done} of {steps.length} done
@@ -379,6 +399,14 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
                 onSaveField={saveField}
               />
             )}
+            {step.key === "first_session" && (
+              <FirstSessionStep
+                goal={goal}
+                onGoalChange={setGoal}
+                projectPath={status.project_path ?? null}
+                hooksApproved={status.agent_hooks_acknowledged}
+              />
+            )}
             {error && (
               <p role="alert" className="text-sm text-status-error-text">
                 {error}
@@ -418,7 +446,7 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
                 disabled={busy || blocked}
                 className="h-10 px-4 rounded-md bg-brand-600 text-sm font-medium text-white hover:bg-brand-700 disabled:opacity-50 cursor-pointer"
               >
-                {last ? "Finish setup" : "Next"}
+                {step.key === "first_session" ? "Start session" : last ? "Finish setup" : "Next"}
               </button>
             </div>
           </footer>

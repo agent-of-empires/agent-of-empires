@@ -5,7 +5,7 @@
 import type { Page } from "@playwright/test";
 import { test, expect } from "./helpers/mockedTest";
 
-const KEYS = ["theme_telemetry", "agents", "project", "worktrees", "sandbox", "notifications"];
+const KEYS = ["theme_telemetry", "agents", "project", "worktrees", "sandbox", "notifications", "first_session"];
 
 interface Handle {
   finished: boolean;
@@ -55,6 +55,7 @@ async function installSetupMocks(page: Page, opts: { finished?: boolean; readOnl
           tmux: true,
           git: true,
           access: { serve_mode: "local" },
+          agent_hooks_acknowledged: true,
           steps: KEYS.map((key) => ({
             key,
             required: key === "agents",
@@ -136,7 +137,7 @@ test("a finished setup shows the leftover steps on the dashboard, and the banner
   const banner = page.getByRole("region", { name: "Finish setting up AoE" });
   await expect(banner).toBeVisible();
   await expect(page).toHaveURL(/\/$/);
-  await expect(banner.getByText("1 of 6 done. Nothing here blocks you.")).toBeVisible();
+  await expect(banner.getByText("1 of 7 done. Nothing here blocks you.")).toBeVisible();
   await expect(banner.getByRole("link", { name: "Settings › Sandbox" })).toBeVisible();
   await banner.getByRole("button", { name: "Dismiss setup checklist" }).click();
   await expect.poll(() => handle.patches).toEqual([{ banner_dismissed: true }]);
@@ -155,7 +156,7 @@ test("on a phone the rail folds into a step sheet", async ({ page }) => {
   await page.setViewportSize({ width: 375, height: 812 });
   await installSetupMocks(page);
   await page.goto("/setup");
-  await expect(page.getByText("Step 1 of 6", { exact: true })).toBeVisible();
+  await expect(page.getByText("Step 1 of 7", { exact: true })).toBeVisible();
   const stepsButton = page.getByRole("button", { name: "Steps" });
   const sheet = page.getByRole("dialog", { name: "Setup steps" });
   // Escape closes the sheet and focus returns to its opener.

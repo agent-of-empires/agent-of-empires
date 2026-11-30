@@ -1,6 +1,7 @@
-//! Web setup wizard state. Step progress is derived from real configuration on
-//! every read; `state.toml` only records which steps were skipped or confirmed
-//! and whether the wizard was finished, deferred, or its banner dismissed.
+//! First-run setup state, shared by the web wizard and the TUI welcome. Step progress is
+//! derived from real configuration on every read; `state.toml` only records which steps
+//! were skipped or confirmed, the first-run goal, and whether setup was finished, deferred,
+//! or its banner dismissed. Finishing or deferring on either surface ends first run on both.
 
 use std::sync::Arc;
 
@@ -11,13 +12,14 @@ use super::{api_error, AppState};
 use crate::session::config::AppStateConfig;
 
 /// The closed step catalog, in wizard order: `(key, required)`.
-const STEPS: [(&str, bool); 6] = [
+const STEPS: [(&str, bool); 7] = [
     ("theme_telemetry", false),
     ("agents", true),
     ("project", false),
     ("worktrees", false),
     ("sandbox", false),
     ("notifications", false),
+    ("first_session", false),
 ];
 
 /// Global `config.toml` keys that configure a step. Every config write saves
@@ -56,6 +58,7 @@ struct SetupInputs {
     telemetry_answered: bool,
     agent_installed: bool,
     project_exists: bool,
+    session_exists: bool,
     config: toml::Table,
     defaults: toml::Table,
 }
@@ -65,6 +68,7 @@ fn step_configured(key: &str, inputs: &SetupInputs) -> bool {
         "theme_telemetry" => inputs.telemetry_answered,
         "agents" => inputs.agent_installed,
         "project" => inputs.project_exists,
+        "first_session" => inputs.session_exists,
         _ => CONFIG_KEYS
             .iter()
             .find(|(step, _, _)| *step == key)
@@ -106,6 +110,13 @@ pub struct SetupStatus {
     pub deferred: bool,
     pub banner_dismissed: bool,
     pub steps: Vec<SetupStep>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_path: Option<String>,
+    /// Host sessions of most agents need this approval, which is only granted on the
+    /// Daemon host (`aoe hooks approve` or the TUI), never through this route.
+    pub agent_hooks_acknowledged: bool,
     pub tmux: bool,
     pub git: bool,
     pub access: SetupAccess,
@@ -156,14 +167,22 @@ fn open_required_step(inputs: &SetupInputs) -> Option<&'static str> {
         .map(|(key, _)| *key)
 }
 
-fn load_inputs(profile: &str, project_exists: bool) -> SetupInputs {
+/// What the setup record knows before it reads configuration.
+#[derive(Clone, Copy)]
+struct Existing {
+    projects: bool,
+    sessions: bool,
+}
+
+fn load_inputs(profile: &str, existing: Existing) -> SetupInputs {
     // Typed, so a value `Config` rejects counts as unset rather than configured.
     let config = crate::session::Config::load_or_warn();
     SetupInputs {
         telemetry_answered: config.app_state.has_responded_to_telemetry
             || crate::telemetry::do_not_track(),
         agent_installed: !detect_agents(profile).available_list().is_empty(),
-        project_exists,
+        project_exists: existing.projects,
+        session_exists: existing.sessions,
         config: toml::Table::try_from(&config).unwrap_or_default(),
         defaults: toml::from_str::<crate::session::Config>("")
             .ok()
@@ -179,9 +198,14 @@ fn detect_agents(profile: &str) -> crate::tmux::AvailableTools {
     )
 }
 
-async fn project_exists(state: &AppState) -> bool {
+async fn existing(state: &AppState) -> Existing {
+    let sessions = !state.instances.read().await.is_empty();
     let metadata = state.canonical_metadata.read().await;
-    !metadata.global_projects.is_empty() || metadata.profiles.iter().any(|p| !p.projects.is_empty())
+    Existing {
+        projects: !metadata.global_projects.is_empty()
+            || metadata.profiles.iter().any(|p| !p.projects.is_empty()),
+        sessions,
+    }
 }
 
 /// The public tunnel URL from `serve.url`, without its token.
@@ -206,17 +230,20 @@ fn internal_error(e: impl std::fmt::Display) -> axum::response::Response {
 }
 
 pub async fn get_setup(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let projects = project_exists(&state).await;
+    let existing = existing(&state).await;
     let serve_mode = state.serve_mode;
     let profile = state.served_profile().clone();
     let result = tokio::task::spawn_blocking(move || -> anyhow::Result<SetupStatus> {
         let app = AppStateConfig::load()?;
-        let inputs = load_inputs(&profile, projects);
+        let inputs = load_inputs(&profile, existing);
         Ok(SetupStatus {
             finished: app.setup_finished,
             deferred: app.setup_deferred,
             banner_dismissed: app.setup_banner_dismissed,
             steps: build_steps(&inputs, &app),
+            goal: app.setup_goal.clone(),
+            project_path: app.setup_project_path.clone(),
+            agent_hooks_acknowledged: app.has_acknowledged_agent_hooks,
             tmux: crate::tmux::is_tmux_available(),
             git: which::which("git").is_ok(),
             access: SetupAccess {
@@ -241,6 +268,19 @@ pub struct SetupPatch {
     finished: Option<bool>,
     deferred: Option<bool>,
     banner_dismissed: Option<bool>,
+    /// An empty string clears it.
+    goal: Option<String>,
+    /// An empty string clears it.
+    project_path: Option<String>,
+    /// The TUI welcome was answered without finishing setup, as when it hands off to the
+    /// web wizard.
+    welcome_seen: Option<bool>,
+}
+
+/// A trimmed value, `None` when blank.
+fn cleared(value: String) -> Option<String> {
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_string())
 }
 
 pub async fn patch_setup(
@@ -271,11 +311,11 @@ pub async fn patch_setup(
             return api_error(StatusCode::BAD_REQUEST, "validation_failed", message)
         }
     };
-    let projects = project_exists(&state).await;
+    let existing = existing(&state).await;
     let profile = state.served_profile().clone();
     let result = tokio::task::spawn_blocking(move || -> anyhow::Result<Result<(), String>> {
         if patch.finished == Some(true) {
-            if let Some(key) = open_required_step(&load_inputs(&profile, projects)) {
+            if let Some(key) = open_required_step(&load_inputs(&profile, existing)) {
                 return Ok(Err(format!("setup step '{key}' is required")));
             }
         }
@@ -302,6 +342,15 @@ pub async fn patch_setup(
             }
             if let Some(dismissed) = patch.banner_dismissed {
                 app.setup_banner_dismissed = dismissed;
+            }
+            if let Some(goal) = patch.goal {
+                app.setup_goal = cleared(goal);
+            }
+            if let Some(path) = patch.project_path {
+                app.setup_project_path = cleared(path);
+            }
+            if app.setup_finished || app.setup_deferred || patch.welcome_seen == Some(true) {
+                app.has_seen_welcome = true;
             }
         })?;
         Ok(Ok(()))
@@ -479,6 +528,10 @@ mod tests {
         let app = AppStateConfig::load().unwrap();
         assert_eq!(app.setup_skipped_steps, ["sandbox"]);
         assert!(app.setup_deferred && app.setup_banner_dismissed && !app.setup_finished);
+        assert!(
+            app.has_seen_welcome,
+            "leaving web setup ends the TUI welcome too"
+        );
 
         crate::session::update_app_state(|app| app.setup_finished = true).unwrap();
         assert_eq!(
@@ -519,6 +572,50 @@ mod tests {
             AppStateConfig::load().unwrap().setup_skipped_steps,
             ["worktrees"]
         );
+
+        // The first-run goal is trimmed, kept across unrelated patches, and cleared by a blank.
+        for (body, goal, path) in [
+            (
+                serde_json::json!({ "goal": "  Fix the login test ", "project_path": "/src/app" }),
+                Some("Fix the login test"),
+                Some("/src/app"),
+            ),
+            (
+                serde_json::json!({ "banner_dismissed": false }),
+                Some("Fix the login test"),
+                Some("/src/app"),
+            ),
+            (
+                serde_json::json!({ "goal": " ", "project_path": "" }),
+                None,
+                None,
+            ),
+        ] {
+            assert_eq!(send(body.clone()).await, StatusCode::NO_CONTENT);
+            let app = AppStateConfig::load().unwrap();
+            assert_eq!(app.setup_goal.as_deref(), goal, "{body}");
+            assert_eq!(app.setup_project_path.as_deref(), path, "{body}");
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn handing_off_to_the_web_ends_only_the_tui_welcome() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let status = patch_setup(
+            State(state),
+            Ok(Json(
+                serde_json::from_value(serde_json::json!({ "welcome_seen": true })).unwrap(),
+            )),
+        )
+        .await
+        .into_response()
+        .status();
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let app = AppStateConfig::load().unwrap();
+        assert!(app.has_seen_welcome);
+        assert!(!app.setup_finished && !app.setup_deferred);
     }
 
     #[test]
