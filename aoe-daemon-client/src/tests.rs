@@ -1055,3 +1055,21 @@ async fn managed_resume_refusal_does_not_reflect_private_bodies() {
         }
     }
 }
+
+#[test]
+fn host_only_refusal_prints_the_daemon_body_or_the_fixed_text() {
+    let code = Some(ApiErrorCode::HostOnlyAgentInSandbox);
+    let status = StatusCode::CONFLICT;
+    assert_eq!(
+        daemon_status_message(
+            status,
+            code,
+            "Cannot switch to codex: it runs on the host only"
+        ),
+        "Cannot switch to codex: it runs on the host only"
+    );
+    assert_eq!(
+        daemon_status_message(status, code, ""),
+        "That agent only runs on the host, without a sandbox or worktree; nothing changed"
+    );
+}
