@@ -427,6 +427,35 @@ impl ContainerRuntime {
         }
     }
 
+    /// Like `inspect_container_label`, but a present empty label stays `Some("")`,
+    /// so only a missing key reads as absent.
+    fn inspect_container_label_presence(&self, name: &str, key: &str) -> Result<Option<String>> {
+        if !matches!(self.kind, RuntimeKind::Docker | RuntimeKind::Podman) {
+            return self.inspect_container_label(name, key);
+        }
+        let mut cmd = self.base.command();
+        cmd.args([
+            "container",
+            "inspect",
+            "-f",
+            "{{json .Config.Labels}}",
+            name,
+        ]);
+        let output = self
+            .base
+            .probe_output(&mut cmd)
+            .map_err(|error| DockerError::InspectFailed(error.to_string()))?;
+        if !output.status.success() {
+            return Err(DockerError::InspectFailed(
+                String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            ));
+        }
+        let labels: Option<std::collections::HashMap<String, String>> =
+            serde_json::from_slice(&output.stdout)
+                .map_err(|error| DockerError::InspectFailed(error.to_string()))?;
+        Ok(labels.and_then(|mut labels| labels.remove(key)))
+    }
+
     /// Read actual runtime configuration, not desired create arguments.
     pub(crate) fn inspect_container(&self, name_or_id: &str) -> Result<Option<InspectedContainer>> {
         let mut command = self.base.command();
@@ -735,7 +764,7 @@ impl ContainerRuntime {
         if !self.base.supports_labels {
             return Ok(None);
         }
-        let value = self.inspect_container_label(
+        let value = self.inspect_container_label_presence(
             name,
             crate::containers::container_interface::WORKSPACE_ROOT_LABEL,
         )?;
@@ -1155,7 +1184,7 @@ mod tests {
             parse_workspace_root_label("7:42").unwrap(),
             DirectoryIdentity { dev: 7, ino: 42 }
         );
-        for invalid in ["junk", "7:", ":1", "7:x", "7:42:1"] {
+        for invalid in ["", " ", "junk", "7:", ":1", "7:x", "7:42:1"] {
             assert!(parse_workspace_root_label(invalid).is_err(), "{invalid:?}");
         }
     }
