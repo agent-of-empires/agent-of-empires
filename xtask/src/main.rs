@@ -366,7 +366,8 @@ fn is_watch_relevant(path: &Path) -> bool {
 }
 
 fn generate_cli_docs() {
-    let markdown = clap_markdown::help_markdown::<agent_of_empires::cli::Cli>();
+    let markdown =
+        strip_empty_subcommands(&clap_markdown::help_markdown::<agent_of_empires::cli::Cli>());
 
     let docs_dir = Path::new("docs/cli");
     fs::create_dir_all(docs_dir).expect("Failed to create docs/cli directory");
@@ -375,6 +376,26 @@ fn generate_cli_docs() {
     fs::write(&output_path, markdown).expect("Failed to write CLI reference");
 
     println!("Generated CLI documentation at {}", output_path.display());
+}
+
+/// clap-markdown prints the heading even when every child is hidden.
+fn strip_empty_subcommands(markdown: &str) -> String {
+    let lines: Vec<&str> = markdown.lines().collect();
+    let mut out = Vec::with_capacity(lines.len());
+    for (i, line) in lines.iter().enumerate() {
+        if *line == "###### **Subcommands:**" {
+            let next = lines[i + 1..].iter().find(|l| !l.trim().is_empty());
+            if next.is_none_or(|l| l.starts_with('#')) {
+                continue;
+            }
+        }
+        out.push(*line);
+    }
+    let mut joined = out.join("\n");
+    if markdown.ends_with('\n') {
+        joined.push('\n');
+    }
+    joined
 }
 
 const LIVE_WIRE_PATH: &str = "web/src/lib/generated/liveWire.ts";
@@ -812,6 +833,25 @@ mod skill_check_tests {
                 .all(|alias| !cli.commands.contains(alias)),
             "an alias must not also be advertised as a canonical command"
         );
+    }
+
+    #[test]
+    fn empty_subcommand_sections_are_dropped() {
+        let h = "###### **Subcommands:**";
+        let cases = [
+            (
+                format!("## a\n\n{h}\n\n\n## b\n"),
+                format!("## a\n\n\n\n## b\n"),
+            ),
+            (format!("## a\n\n{h}\n"), "## a\n\n".to_string()),
+            (
+                format!("## a\n\n{h}\n\n* `x` — y\n"),
+                format!("## a\n\n{h}\n\n* `x` — y\n"),
+            ),
+        ];
+        for (input, want) in cases {
+            assert_eq!(super::strip_empty_subcommands(&input), want, "{input:?}");
+        }
     }
 }
 
