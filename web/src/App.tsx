@@ -117,6 +117,7 @@ import {
   acpEnable,
   fetchAbout,
   fetchSettings,
+  getSettingsSchema,
   reportTelemetrySeen,
   isDebugBuild,
   markWebTourSeen,
@@ -146,7 +147,13 @@ import { usableAgentProfile } from "./lib/agentProfile";
 import { IdleDecayWindowContext, parseIdleDecayWindowMs } from "./lib/idleDecay";
 import { parseUnreadIndicatorEnabled, UnreadIndicatorContext, useUnreadIndicatorEnabled } from "./lib/unreadIndicator";
 import { parseSessionRowTagMode, SessionRowTagContext, type SessionRowTagMode } from "./lib/sessionRowTag";
-import { PanelDefaultsContext, parsePanelDefaults, usePanelDefaults, type PanelDefaults } from "./lib/panelDefaults";
+import {
+  LOADING_PANELS,
+  PanelDefaultsContext,
+  parsePanelDefaults,
+  usePanelDefaults,
+  type PanelDefaults,
+} from "./lib/panelDefaults";
 import { settleSettingsIntrosReadOnly } from "./lib/settingsIntros";
 import { onSettingsChanged } from "./lib/settingsEvents";
 import { parseSystemHealthEnabled, SystemHealthEnabledContext } from "./lib/systemHealth";
@@ -331,7 +338,7 @@ import type { TourScope } from "./lib/tourSteps";
 import type { WizardPrefill } from "./components/session-wizard/SessionWizard";
 import { DialogLoading } from "./components/DialogLoading";
 import type { NewSessionLike } from "./components/acp/ContainerGoneBanner";
-import type { ProjectInfo, RepoGroup, SessionResponse, Workspace } from "./lib/types";
+import type { ProjectInfo, RepoGroup, SessionResponse, SettingsFieldDescriptor, Workspace } from "./lib/types";
 import { Dashboard } from "./components/Dashboard";
 import { LoginPage } from "./components/LoginPage";
 import { TokenEntryPage } from "./components/TokenEntryPage";
@@ -363,22 +370,25 @@ export default function App() {
   const [unreadIndicatorEnabled, setUnreadIndicatorEnabled] = useState(true);
   const [sessionRowTagMode, setSessionRowTagMode] = useState<SessionRowTagMode>("branch");
   const [systemHealthEnabled, setSystemHealthEnabled] = useState(false);
-  const [panelDefaults, setPanelDefaults] = useState<PanelDefaults>(() => parsePanelDefaults(null));
+  const [panelDefaults, setPanelDefaults] = useState<PanelDefaults>(LOADING_PANELS);
 
-  const applyAppSettings = useCallback((settings: SettingsResponse | null | undefined) => {
-    setIdleDecayWindowMs(parseIdleDecayWindowMs(settings));
-    setUnreadIndicatorEnabled(parseUnreadIndicatorEnabled(settings));
-    setSessionRowTagMode(parseSessionRowTagMode(settings));
-    setSystemHealthEnabled(parseSystemHealthEnabled(settings));
-    setPanelDefaults(parsePanelDefaults(settings));
-  }, []);
+  const applyAppSettings = useCallback(
+    (settings: SettingsResponse | null | undefined, schema: SettingsFieldDescriptor[] | null) => {
+      setIdleDecayWindowMs(parseIdleDecayWindowMs(settings));
+      setUnreadIndicatorEnabled(parseUnreadIndicatorEnabled(settings));
+      setSessionRowTagMode(parseSessionRowTagMode(settings));
+      setSystemHealthEnabled(parseSystemHealthEnabled(settings));
+      setPanelDefaults(parsePanelDefaults(settings, schema));
+    },
+    [],
+  );
 
   // A save can land while an earlier read is in flight; only the latest applies.
   const settingsReadSeq = useRef(0);
   const refreshAppSettings = useCallback(async () => {
     const seq = ++settingsReadSeq.current;
-    const settings = await fetchSettings();
-    if (seq === settingsReadSeq.current) applyAppSettings(settings);
+    const [settings, schema] = await Promise.all([fetchSettings(), getSettingsSchema()]);
+    if (seq === settingsReadSeq.current) applyAppSettings(settings, schema);
   }, [applyAppSettings]);
 
   useEffect(() => onSettingsChanged(() => void refreshAppSettings()), [refreshAppSettings]);

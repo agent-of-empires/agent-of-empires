@@ -1,7 +1,7 @@
 import { createContext, useContext } from "react";
 
 import type { SettingsResponse } from "./api";
-import type { SettingsField } from "./generated/settingsKeys";
+import type { SettingsFieldDescriptor } from "./types";
 
 /** The Daemon's `web.auto_open_*` settings. */
 export interface PanelDefaults {
@@ -10,26 +10,28 @@ export interface PanelDefaults {
   plugins: boolean;
 }
 
-/** The `web` fields the Panels tab renders rather than the Notifications tab. */
-export const PANEL_SETTING_FIELDS: readonly SettingsField<"web">[] = [
-  "auto_open_diff_pane",
-  "auto_open_terminal_pane",
-  "auto_open_plugin_panes",
-];
+/** Loading state until settings and the schema arrive, not a copy of the Daemon defaults. */
+export const LOADING_PANELS: PanelDefaults = { diff: false, terminal: false, plugins: false };
 
-/** Matches the Daemon defaults, and stands in until the first settings read lands. */
-const CLOSED: PanelDefaults = { diff: false, terminal: false, plugins: false };
-
-export function parsePanelDefaults(settings: SettingsResponse | null | undefined): PanelDefaults {
-  const web = settings?.web;
+/** A stored boolean wins, then the schema default, else closed. */
+export function parsePanelDefaults(
+  settings: SettingsResponse | null | undefined,
+  schema: SettingsFieldDescriptor[] | null | undefined,
+): PanelDefaults {
+  const resolve = (field: "auto_open_diff_pane" | "auto_open_terminal_pane" | "auto_open_plugin_panes") => {
+    const stored = settings?.web?.[field];
+    if (typeof stored === "boolean") return stored;
+    const fallback = schema?.find((d) => d.section === "web" && d.field === field)?.default;
+    return fallback === true;
+  };
   return {
-    diff: web?.auto_open_diff_pane === true,
-    terminal: web?.auto_open_terminal_pane === true,
-    plugins: web?.auto_open_plugin_panes === true,
+    diff: resolve("auto_open_diff_pane"),
+    terminal: resolve("auto_open_terminal_pane"),
+    plugins: resolve("auto_open_plugin_panes"),
   };
 }
 
-export const PanelDefaultsContext = createContext<PanelDefaults>(CLOSED);
+export const PanelDefaultsContext = createContext<PanelDefaults>(LOADING_PANELS);
 
 export function usePanelDefaults(): PanelDefaults {
   return useContext(PanelDefaultsContext);
