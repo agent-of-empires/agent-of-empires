@@ -49,6 +49,23 @@ fn content_token(canonical_root: &std::path::Path, file: &std::path::Path) -> Op
     Some(token)
 }
 
+/// Tokens for every file of `scan`, computed on first use and then reused for
+/// the life of the cached scan.
+fn scan_content_tokens<'a>(
+    scan: &'a crate::server::state::ChangedFiles,
+    repo_path: &std::path::Path,
+) -> &'a std::collections::HashMap<std::path::PathBuf, String> {
+    scan.content_tokens.get_or_init(|| {
+        let Ok(root) = repo_path.canonicalize() else {
+            return Default::default();
+        };
+        scan.files
+            .iter()
+            .filter_map(|f| Some((f.path.clone(), content_token(&root, &f.path)?)))
+            .collect()
+    })
+}
+
 #[derive(Serialize)]
 pub struct RepoBase {
     /// None for single-repo sessions; Some for each workspace member.
@@ -359,13 +376,11 @@ pub async fn session_diff_files(
                 )
                 .ok();
 
-            let canonical_root = path.canonicalize().ok();
+            let tokens = scan.as_deref().map(|s| scan_content_tokens(s, path));
             for f in scan.iter().flat_map(|s| s.files.iter().cloned()) {
                 all_files.push(RichDiffFileInfo {
                     base_token: scan.as_ref().and_then(|s| s.base_ids.get(&f.path).cloned()),
-                    content_token: canonical_root
-                        .as_deref()
-                        .and_then(|root| content_token(root, &f.path)),
+                    content_token: tokens.and_then(|t| t.get(&f.path).cloned()),
                     path: f.path.to_string_lossy().to_string(),
                     old_path: f.old_path.map(|p| p.to_string_lossy().to_string()),
                     status: f.status.label().to_string(),
@@ -969,8 +984,34 @@ pub async fn preview_volume_ignores_globs(
 
 #[cfg(test)]
 mod tests {
-    use super::content_token;
+    use super::{content_token, scan_content_tokens};
     use std::path::Path;
+
+    #[test]
+    fn scan_content_tokens_are_computed_once_per_scan() {
+        use crate::git::diff::{DiffFile, FileStatus};
+        use crate::server::state::ChangedFiles;
+        let new_scan = || ChangedFiles {
+            files: vec![DiffFile {
+                path: "a.txt".into(),
+                old_path: None,
+                status: FileStatus::Modified,
+                additions: 1,
+                deletions: 0,
+            }],
+            base_ids: Default::default(),
+            content_tokens: Default::default(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let file = Path::new("a.txt");
+        std::fs::write(dir.path().join(file), "one").unwrap();
+
+        let scan = new_scan();
+        let first = scan_content_tokens(&scan, dir.path())[file].clone();
+        std::fs::write(dir.path().join(file), "longer content").unwrap();
+        assert_eq!(scan_content_tokens(&scan, dir.path())[file], first);
+        assert_ne!(scan_content_tokens(&new_scan(), dir.path())[file], first);
+    }
 
     #[test]
     fn content_token_tracks_size_and_mtime_and_is_none_when_missing() {

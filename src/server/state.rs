@@ -100,6 +100,10 @@ pub(super) struct ChangedFilesEntry {
 pub struct ChangedFiles {
     pub files: Vec<crate::git::diff::DiffFile>,
     pub base_ids: std::collections::HashMap<std::path::PathBuf, String>,
+    /// Working-file content tokens, filled by the first list request on this
+    /// entry. They share its lifetime, so a cache hit does no per-file
+    /// syscalls and a token flips at most once per TTL after an edit.
+    pub content_tokens: std::sync::OnceLock<std::collections::HashMap<std::path::PathBuf, String>>,
 }
 
 /// Freshness for the per-file endpoint, which reads the cached list to decide
@@ -471,7 +475,11 @@ impl AppState {
         tracing::debug!(target: "server.diff", repo = %key.0, base = %key.1, "changed files scan");
         let (files, base_ids) =
             crate::git::diff::compute_changed_files_with_base_ids(repo_path, base)?;
-        let scan = Arc::new(ChangedFiles { files, base_ids });
+        let scan = Arc::new(ChangedFiles {
+            files,
+            base_ids,
+            content_tokens: Default::default(),
+        });
         if let Ok(mut cache) = self.changed_files_cache.write() {
             // Drop expired entries while we hold the write lock so the map can't
             // grow without bound across stale (repo, base) combinations.
@@ -650,6 +658,7 @@ mod tests {
                         deletions: 0,
                     }],
                     base_ids: Default::default(),
+                    content_tokens: Default::default(),
                 }),
             },
         );
