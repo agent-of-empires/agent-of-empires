@@ -60,6 +60,9 @@ function useInstallInfo(sessionId: string, detail: IncompatibleAgentDetail): Age
   return info;
 }
 
+// As the Update banner gives it.
+const DAEMON_RESTART_COMMAND = "aoe serve --restart";
+
 /** An ACP protocol version as the Daemon sends it: `ProtocolVersion(2)`, its Debug form, or a bare `2`. */
 function protocolNumber(version: string): number | null {
   const m = /^(?:ProtocolVersion\()?(\d+)\)?$/.exec(version.trim());
@@ -289,7 +292,11 @@ export function StartupErrorScreen({
                   )}
                 </Step>
                 <Step n={2} title="Then restart the Daemon">
-                  The adapter is checked again when the Daemon starts it.
+                  Run this, or restart it through your service manager. The adapter is checked again when the Daemon
+                  starts it.
+                  <div className="mt-2">
+                    <CommandBlock command={DAEMON_RESTART_COMMAND} testId="startup-error-restart-command" />
+                  </div>
                 </Step>
               </>
             ) : side === "adapter_older" && detail.kind === "unsupported_protocol_version" ? (
@@ -428,10 +435,17 @@ export function StartupErrorScreen({
                   " Recreate container restarts this Session on the current image; files outside the Working directory and mounted folders are lost."}
               </p>
             )}
-            <p>
-              Check again restarts the agent, and the check runs again at the next ACP <Code>initialize</Code>{" "}
-              handshake. <Code>aoe serve</Code> doesn't need a restart.
-            </p>
+            {adapterNewer ? (
+              <p data-testid="startup-error-recheck">
+                The check runs again at the next ACP <Code>initialize</Code> handshake, once the updated AoE's Daemon
+                restarts and starts the adapter.
+              </p>
+            ) : (
+              <p data-testid="startup-error-recheck">
+                Check again restarts the agent, and the check runs again at the next ACP <Code>initialize</Code>{" "}
+                handshake. <Code>aoe serve</Code> doesn't need a restart.
+              </p>
+            )}
             <DetailRows detail={detail} sandboxed={sandboxed} />
           </div>
         )}

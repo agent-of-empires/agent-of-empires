@@ -208,6 +208,10 @@ test("a newer adapter says to update AoE, and Use Terminal view confirms through
     disables.push(r.request().url());
     return r.fulfill({ json: {} });
   });
+  // Requests are routed in the order the page sends them, so once this one answers, any disable sent
+  // before it has been recorded.
+  await page.route("**/api/__barrier", (r) => r.fulfill({ json: {} }));
+  const settled = () => page.evaluate(() => fetch("/api/__barrier").then(() => undefined));
   await page.route("**/api/system/update-status", (r) => r.fulfill({ json: { update_command: "brew upgrade aoe" } }));
   await page.route("**/api/sessions/*/acp/install-info", (r) =>
     r.fulfill({
@@ -236,8 +240,16 @@ test("a newer adapter says to update AoE, and Use Terminal view confirms through
   const dialog = page.getByTestId("switch-view-dialog");
   await expect(dialog).toBeVisible();
   // The card only opens the confirmation; the switch waits for it.
+  await settled();
   expect(disables).toEqual([]);
   await dialog.getByRole("button", { name: "Cancel" }).click();
   await expect(dialog).toBeHidden();
+  await settled();
   expect(disables).toEqual([]);
+
+  await screen.getByRole("button", { name: "Use Terminal view" }).click();
+  await dialog.getByTestId("switch-view-confirm").click();
+  await expect.poll(() => disables.length).toBe(1);
+  await settled();
+  expect(disables).toHaveLength(1);
 });

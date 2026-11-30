@@ -874,13 +874,26 @@ describe("which side a protocol mismatch updates", () => {
     fetchUpdateStatus.mockResolvedValue(status);
     const { findByTestId, getByTestId } = await renderScreen(ADAPTER_NEWER);
     expect((await findByTestId("startup-error-aoe-update-command")).textContent).toBe(command);
+    expect(getByTestId("startup-error-restart-command").textContent).toBe("aoe serve --restart");
     expect(buttons(getByTestId("startup-error-screen"))).not.toContain("Check again");
+  });
+
+  it.each<[string, IncompatibleAgentDetail, string, string]>([
+    ["a newer adapter's needs the Daemon restarted", ADAPTER_NEWER, "Daemon restarts", "doesn't need a restart"],
+    ["an older adapter's needs none", ADAPTER_OLDER, "doesn't need a restart", "Daemon restarts"],
+  ])("Details agree with the steps: %s", async (_label, detail, says, never) => {
+    const { getByTestId } = await renderScreen(detail);
+    fireEvent.click(getByTestId("startup-error-details"));
+    const recheck = getByTestId("startup-error-recheck").textContent;
+    expect(recheck).toContain(says);
+    expect(recheck).not.toContain(never);
   });
 
   it("an older adapter asks for no AoE update", async () => {
     const { queryByTestId } = await renderScreen(ADAPTER_OLDER);
     expect(fetchUpdateStatus).not.toHaveBeenCalled();
     expect(queryByTestId("startup-error-aoe-update-command")).toBeNull();
+    expect(queryByTestId("startup-error-restart-command")).toBeNull();
   });
 });
 
