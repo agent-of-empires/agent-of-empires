@@ -161,19 +161,37 @@ where
     F: FnOnce(&mut Vec<Instance>) -> Result<R, axum::response::Response> + Send + 'static,
     R: Send + 'static,
 {
+    commit_profile_update_with_store(state, profile, label, mutate, status_id, None).await
+}
+
+async fn commit_profile_update_with_store<F, R>(
+    state: &Arc<AppState>,
+    profile: String,
+    label: &'static str,
+    mutate: F,
+    status_id: Option<String>,
+    store: Option<crate::server::session_store::NativeSessionStore>,
+) -> Result<R, axum::response::Response>
+where
+    F: FnOnce(&mut Vec<Instance>) -> Result<R, axum::response::Response> + Send + 'static,
+    R: Send + 'static,
+{
     if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
         return Err(StatusCode::SERVICE_UNAVAILABLE.into_response());
     }
     let commit_state = state.clone();
     let commit_profile = profile.clone();
     let persisted = tokio::task::spawn_blocking(move || {
-        let store = match crate::server::session_store::NativeSessionStore::open(
-            commit_state,
-            &commit_profile,
-            status_id,
-        ) {
-            Ok(store) => store,
-            Err(error) => return (Err(error), None),
+        let store = match store {
+            Some(store) => store,
+            None => match crate::server::session_store::NativeSessionStore::open(
+                commit_state,
+                &commit_profile,
+                status_id,
+            ) {
+                Ok(store) => store,
+                Err(error) => return (Err(error), None),
+            },
         };
         let mut mutate = Some(mutate);
         let mut refusal = None;
@@ -417,6 +435,72 @@ pub async fn update_session_diff_base(
     crate::server::runtime::session_mutation_response(&state, &id, None::<()>).await
 }
 
+pub async fn select_session_diff_base(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<crate::daemon::SetBaseSelectionQuery>,
+) -> axum::response::Response {
+    use crate::daemon::{ApiErrorCode, SessionLookupError, SetBaseSelection, RUNTIME_EPOCH_HEADER};
+    if !headers.contains_key(RUNTIME_EPOCH_HEADER) {
+        return api_error_with_code_header(
+            ApiErrorCode::RuntimeEpochMismatch,
+            "Runtime epoch required",
+        );
+    }
+    let Ok(snapshot) = state.runtime.snapshot(&state).await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let contents = &snapshot.value.contents;
+    if contents.health != crate::daemon::RuntimeHealth::Healthy {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    let refusal = |error| {
+        super::lifecycle::session_selection_refused(error, ApiErrorCode::SetBaseSelectionRefused)
+    };
+    let profile = if query.profile.is_empty() {
+        contents.default_profile.as_str()
+    } else if contents
+        .profiles
+        .iter()
+        .any(|profile| profile.name == query.profile)
+    {
+        query.profile.as_str()
+    } else {
+        return refusal(SessionLookupError::ProfileNotFound(query.profile));
+    };
+    let rows = contents
+        .sessions
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.profile == profile);
+    let row = match aoe_daemon_client::lookup_session(&query.identifier, rows) {
+        Ok((_, row)) => row,
+        Err(error) => return refusal(error),
+    };
+    let repo = match select_base_repo(
+        &row.workspace_repos,
+        row.workspace_dir.is_some(),
+        query.repo.as_deref(),
+        |repo| &repo.name,
+    ) {
+        Ok(repo) => repo,
+        Err(refusal) => return strict_diff_base_refusal(refusal),
+    };
+    let selection = SetBaseSelection {
+        profile: row.profile.clone(),
+        session_id: row.id.clone(),
+        repo: repo.map(|repo| repo.name.clone()),
+        generation: repo.map_or(row.diff_base_generation, |repo| repo.diff_base_generation),
+    };
+    crate::server::runtime::mutation_response(
+        &snapshot.value.cursor,
+        (
+            [(axum::http::header::CACHE_CONTROL, "private, no-store")],
+            Json(selection),
+        ),
+    )
+}
+
 pub async fn set_session_diff_base(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -487,7 +571,7 @@ pub async fn set_session_diff_base(
 
     let selected_repo = body.selected_repo;
     let lock = state.instance_lock(&id).await;
-    let (validated, lifecycle) = if let Some(reference) = value.clone() {
+    let (validated, lifecycle, store) = if let Some(reference) = value.clone() {
         let namespace = state.profile_namespace.clone().read_owned().await;
         if !state
             .instances
@@ -531,16 +615,16 @@ pub async fn set_session_diff_base(
                     "Branch does not resolve in the selected checkout",
                 )
             })?;
-            Ok((target, lifecycle))
+            Ok((target, lifecycle, store))
         })
         .await;
         match checked {
-            Ok(Ok((target, lifecycle))) => (Some(target), Some(lifecycle)),
+            Ok(Ok((target, lifecycle, store))) => (Some(target), Some(lifecycle), Some(store)),
             Ok(Err(response)) => return response,
             Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         }
     } else {
-        (None, None)
+        (None, None, None)
     };
 
     let (namespace, guard) = if lifecycle.is_some() {
@@ -564,7 +648,7 @@ pub async fn set_session_diff_base(
     {
         return crate::server::api::session_not_found();
     }
-    let committed = commit_profile_update_with_refusal(
+    let committed = commit_profile_update_with_store(
         &state,
         profile,
         "strict diff-base update",
@@ -602,6 +686,7 @@ pub async fn set_session_diff_base(
             })
         },
         None,
+        store,
     )
     .await;
     drop(lifecycle);
@@ -660,8 +745,12 @@ struct BaseTarget {
     managed: bool,
 }
 
-fn resolve_base_target(inst: &Instance, repo: Option<&str>) -> Result<BaseTarget, SetBaseRefusal> {
-    let repos = inst.all_repos();
+fn select_base_repo<'a, Repo>(
+    repos: &'a [Repo],
+    has_workspace: bool,
+    repo: Option<&str>,
+    name_of: impl Fn(&Repo) -> &str,
+) -> Result<Option<&'a Repo>, SetBaseRefusal> {
     let names = || {
         // Bound worst-case JSON escaping within the client error body limit.
         let mut remaining = 1000;
@@ -669,34 +758,43 @@ fn resolve_base_target(inst: &Instance, repo: Option<&str>) -> Result<BaseTarget
             .iter()
             .take(16)
             .map_while(|repo| {
-                let end = repo.name.floor_char_boundary(remaining);
+                let name = name_of(repo);
+                let end = name.floor_char_boundary(remaining);
                 if end == 0 {
                     return None;
                 }
                 remaining -= end;
-                let name = &repo.name[..end];
-                Some(if end == repo.name.len() {
+                Some(if end == name.len() {
                     name.to_owned()
                 } else {
-                    format!("{name}…")
+                    format!("{}…", &name[..end])
                 })
             })
             .collect()
     };
-    let member = match repo {
+    Ok(match repo {
         Some(_) if repos.is_empty() => return Err(SetBaseRefusal::RepoNotApplicable),
         Some(name) => Some(
             repos
                 .iter()
-                .find(|repo| repo.name == name)
+                .find(|repo| name_of(repo) == name)
                 .ok_or_else(|| SetBaseRefusal::UnknownRepo { available: names() })?,
         ),
         None => match repos {
             [only] => Some(only),
-            [] if inst.workspace_info.is_none() => None,
+            [] if !has_workspace => None,
             _ => return Err(SetBaseRefusal::RepoRequired { available: names() }),
         },
-    };
+    })
+}
+
+fn resolve_base_target(inst: &Instance, repo: Option<&str>) -> Result<BaseTarget, SetBaseRefusal> {
+    let member = select_base_repo(
+        inst.all_repos(),
+        inst.workspace_info.is_some(),
+        repo,
+        |repo| &repo.name,
+    )?;
     Ok(match member {
         Some(repo) => BaseTarget {
             repo_name: Some(repo.name.clone()),
@@ -832,7 +930,24 @@ mod set_base_target_tests {
             .epoch
             .clone();
         let instance_lock = state.instance_lock(&id).await;
-        let app = crate::server::test_support::build_router_for_test(state);
+        let app = crate::server::test_support::build_router_for_test(state.clone());
+        let selection = |query: &str, epoch: Option<&str>| {
+            let mut request = axum::http::Request::builder()
+                .uri(format!(
+                    "/api/runtime/set-base-selection?identifier={id}&{query}"
+                ))
+                .header("host", "localhost")
+                .extension(axum::extract::ConnectInfo(
+                    crate::server::peer::ConnectionPeer::UnixOwner {
+                        uid: nix::unistd::geteuid().as_raw(),
+                    },
+                ));
+            if let Some(epoch) = epoch {
+                request = request.header(RUNTIME_EPOCH_HEADER, epoch);
+            }
+            app.clone()
+                .oneshot(request.body(axum::body::Body::empty()).unwrap())
+        };
         let request = |epoch: Option<&str>, body: serde_json::Value| {
             let mut builder = axum::http::Request::builder()
                 .method("POST")
@@ -865,6 +980,28 @@ mod set_base_target_tests {
             malformed.as_object_mut().unwrap().remove(field);
             assert_eq!(request(Some(&epoch), malformed).await?.status(), 422);
         }
+        let mut unchecked = body("api", None, 0);
+        let unchecked_fields = unchecked.as_object_mut().unwrap();
+        let generation = unchecked_fields.remove("expected_generation").unwrap();
+        unchecked_fields.insert("expected_generaton".into(), generation);
+        assert_eq!(request(Some(&epoch), unchecked).await?.status(), 422);
+        let missing_epoch = selection("profile=default&repo=api", None).await?;
+        assert_eq!(
+            missing_epoch.headers()[crate::daemon::ERROR_CODE_HEADER],
+            ApiErrorCode::RuntimeEpochMismatch.as_str()
+        );
+        let wrong_profile = selection("profile=missing&repo=api", Some(&epoch)).await?;
+        assert_eq!(
+            wrong_profile.headers()[crate::daemon::ERROR_CODE_HEADER],
+            ApiErrorCode::SetBaseSelectionRefused.as_str()
+        );
+        let wrong_repo = selection("profile=default&repo=missing", Some(&epoch)).await?;
+        assert_eq!(
+            route_refusal(wrong_repo).await?,
+            SetBaseRefusal::UnknownRepo {
+                available: vec!["api".into(), "web".into()]
+            }
+        );
         for invalid in [None, Some("replaced")] {
             let refused = request(invalid, body("api", None, 0)).await?;
             assert_eq!(
@@ -956,6 +1093,48 @@ mod set_base_target_tests {
         assert_eq!(rows[0].all_repos()[0].base_branch_override, None);
         assert_eq!(rows[0].all_repos()[0].diff_base_generation, 2);
         assert_eq!(rows[0].all_repos()[1].diff_base_generation, 0);
+        let selected = selection("profile=default&repo=api", Some(&epoch)).await?;
+        assert_eq!(selected.status(), 200);
+        assert_eq!(selected.headers()[RUNTIME_EPOCH_HEADER], epoch.as_str());
+        let selected = axum::body::to_bytes(selected.into_body(), 8192).await?;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&selected)?,
+            serde_json::json!({"profile":"default","session_id":id,"repo":"api","generation":2})
+        );
+
+        let bound_state = state.clone();
+        let bound = tokio::task::spawn_blocking(move || {
+            crate::server::session_store::NativeSessionStore::open(bound_state, "default", None)
+        })
+        .await??;
+        let saved = std::fs::read(storage.sessions_path())?;
+        let profile = storage.sessions_path().parent().unwrap();
+        let retired = profile
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("retired-profile");
+        std::fs::rename(profile, &retired)?;
+        std::fs::create_dir(profile)?;
+        std::fs::write(storage.sessions_path(), &saved)?;
+        let replacement = super::Storage::open("default", state.file_watch.clone())?;
+        assert_eq!(replacement.load()?[0].id, id);
+        let refused = super::commit_profile_update_with_store(
+            &state,
+            "default".into(),
+            "set-base bound profile test",
+            |rows| {
+                rows[0].title = "must not commit".into();
+                Ok(())
+            },
+            None,
+            Some(bound),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(refused.status(), 503);
+        assert_eq!(std::fs::read(replacement.sessions_path())?, saved);
         Ok(())
     }
 

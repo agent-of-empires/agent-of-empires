@@ -2907,7 +2907,7 @@ async fn set_base(profile: &str, args: SetBaseArgs) -> Result<()> {
         Some(endpoint) => endpoint,
         None => require_daemon().await?,
     };
-    let (daemon, info, _) = HttpClient::new(endpoint)?.runtime_mutation_client().await?;
+    let (daemon, info, baseline) = HttpClient::new(endpoint)?.runtime_mutation_client().await?;
     anyhow::ensure!(
         info.cli_set_base_selection,
         "Daemon does not support strict set-base; upgrade the Daemon"
@@ -2916,26 +2916,32 @@ async fn set_base(profile: &str, args: SetBaseArgs) -> Result<()> {
         info.interaction_capabilities.mutations,
         "Daemon does not allow mutations"
     );
-    let (cursor, row) = snapshot_row(
-        &daemon,
-        &info,
-        Some(profile),
-        pick_by_identifier(&args.identifier),
-    )
-    .await?;
-    let selected_repo = select_set_base_repo(&row, args.repo.as_deref())
-        .map_err(|refusal| set_base_refusal_error(refusal, args.repo.as_deref()))?
-        .map(str::to_owned);
+    anyhow::ensure!(
+        info.protocol_version == RUNTIME_PROTOCOL_VERSION && info.health == RuntimeHealth::Healthy,
+        "Daemon runtime is not ready"
+    );
+    let (cursor, selection) = daemon
+        .select_set_base(profile, &args.identifier, args.repo.as_deref(), &baseline)
+        .await
+        .map_err(|error| match error {
+            DaemonClientError::SetBaseSelectionRefused(refusal) => {
+                super::session_lookup_error_for_cli(refusal, &args.identifier)
+            }
+            DaemonClientError::SetBaseRefused(refusal) => {
+                set_base_refusal_error(refusal, args.repo.as_deref())
+            }
+            error => anyhow::anyhow!("{}", super::terminal_text(&error.to_string())),
+        })?;
     let body = crate::daemon::SetBaseBody {
-        profile: row.profile,
+        profile: selection.profile,
         identifier: args.identifier,
-        selected_repo,
+        selected_repo: selection.repo,
         base_branch: new_value,
         repo: args.repo,
         expected_generation: args.expected_generation,
     };
     let outcome = daemon
-        .set_base(&row.id, &body, &cursor)
+        .set_base(&selection.session_id, &body, &cursor, selection.generation)
         .await
         .map_err(|error| set_base_error(error, &body))?;
     let title = super::terminal_text(&outcome.title);
@@ -2948,45 +2954,6 @@ async fn set_base(profile: &str, args: SetBaseArgs) -> Result<()> {
         None => println!("✓ Cleared diff base override for {}", label),
     }
     Ok(())
-}
-
-fn select_set_base_repo<'a>(
-    row: &'a SessionResponse,
-    requested: Option<&str>,
-) -> std::result::Result<Option<&'a str>, crate::daemon::SetBaseRefusal> {
-    use crate::daemon::SetBaseRefusal;
-    let repos = row.workspace_repos.as_slice();
-    let names = || repos.iter().map(|repo| repo.name.clone()).collect();
-    match (requested, repos) {
-        (Some(_), []) => Err(SetBaseRefusal::RepoNotApplicable),
-        (Some(name), repos) => repos
-            .iter()
-            .find(|repo| repo.name == name)
-            .map(|repo| Some(repo.name.as_str()))
-            .ok_or_else(|| SetBaseRefusal::UnknownRepo { available: names() }),
-        (None, [only]) => Ok(Some(&only.name)),
-        (None, []) if row.workspace_dir.is_none() => Ok(None),
-        (None, _) => Err(SetBaseRefusal::RepoRequired { available: names() }),
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn set_base_requires_repo_membership_in_snapshot() {
-    use crate::daemon::SetBaseRefusal;
-    let row: SessionResponse = serde_json::from_value(serde_json::json!({
-        "id": "session",
-        "workspace_dir": "/checkout",
-        "workspace_repos": [{"name": "api", "source_path": "/src/api", "branch": "main"}],
-    }))
-    .unwrap();
-    assert_eq!(
-        select_set_base_repo(&row, Some("web")),
-        Err(SetBaseRefusal::UnknownRepo {
-            available: vec!["api".into()]
-        })
-    );
-    assert_eq!(select_set_base_repo(&row, None), Ok(Some("api")));
 }
 
 fn set_base_refusal_error(
@@ -3820,6 +3787,7 @@ mod daemon_route_tests {
                         epoch: "epoch".into(),
                         revision: 1,
                     },
+                    0,
                 )
                 .await;
             let Err(error) = result else {

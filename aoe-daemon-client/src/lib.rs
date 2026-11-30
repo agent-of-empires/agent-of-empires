@@ -132,6 +132,8 @@ pub enum DaemonClientError {
     PinSelection(SessionLookupError),
     #[error("Daemon refused the diff-base update")]
     SetBaseRefused(SetBaseRefusal),
+    #[error("Daemon could not resolve the diff-base selector")]
+    SetBaseSelectionRefused(SessionLookupError),
 }
 
 fn committed_failure_message(code: ApiErrorCode) -> &'static str {
@@ -607,11 +609,55 @@ impl DaemonClient {
         Ok(receipt.outcome)
     }
 
+    pub async fn select_set_base(
+        &self,
+        profile: &str,
+        identifier: &str,
+        repo: Option<&str>,
+        baseline: &RuntimeCursor,
+    ) -> Result<(RuntimeCursor, SetBaseSelection), DaemonClientError> {
+        let mut url = self
+            .sessions_url
+            .join("runtime/set-base-selection")
+            .map_err(|_| DaemonClientError::Transport)?;
+        {
+            let mut query = url.query_pairs_mut();
+            query
+                .append_pair("profile", profile)
+                .append_pair("identifier", identifier);
+            if let Some(repo) = repo {
+                query.append_pair("repo", repo);
+            }
+        }
+        let response = self
+            .request_response_with_peer(
+                self.http
+                    .get(url)
+                    .header(RUNTIME_EPOCH_HEADER, &baseline.epoch),
+                None,
+                true,
+            )
+            .await?;
+        let cursor = mutation_cursor(response.headers(), &baseline.epoch)?;
+        let selection: SetBaseSelection =
+            decode_json_bounded(response, MAX_ERROR_BODY_BYTES).await?;
+        if cursor.revision < baseline.revision
+            || selection.session_id.is_empty()
+            || selection.profile.is_empty()
+            || (!profile.is_empty() && selection.profile != profile)
+            || repo.is_some_and(|name| selection.repo.as_deref() != Some(name))
+        {
+            return Err(DaemonClientError::InvalidMutationReceipt);
+        }
+        Ok((cursor, selection))
+    }
+
     pub async fn set_base(
         &self,
         session_id: &str,
         body: &SetBaseBody,
         baseline: &RuntimeCursor,
+        observed_generation: u64,
     ) -> Result<SetBaseOutcome, DaemonClientError> {
         let url = format!(
             "{}/{}/diff-base",
@@ -634,7 +680,7 @@ impl DaemonClient {
             || outcome.session_id != session_id
             || outcome.base_branch != body.base_branch
             || outcome.repo != body.selected_repo
-            || outcome.generation == 0
+            || outcome.generation <= observed_generation
             || body
                 .expected_generation
                 .is_some_and(|generation| generation.checked_add(1) != Some(outcome.generation))
@@ -1202,6 +1248,10 @@ impl DaemonClient {
             if code == Some(ApiErrorCode::PinSelectionRefused) {
                 let body = decode_json_bounded(response, MAX_ERROR_BODY_BYTES).await?;
                 return Err(DaemonClientError::PinSelection(body));
+            }
+            if set_base && code == Some(ApiErrorCode::SetBaseSelectionRefused) {
+                let body = decode_json_bounded(response, MAX_ERROR_BODY_BYTES).await?;
+                return Err(DaemonClientError::SetBaseSelectionRefused(body));
             }
             if set_base
                 && matches!(

@@ -1098,6 +1098,7 @@ pub struct UpdateDiffBaseBody {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SetBaseBody {
     pub profile: String,
     pub identifier: String,
@@ -1108,6 +1109,23 @@ pub struct SetBaseBody {
     pub repo: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_generation: Option<u64>,
+}
+
+#[derive(Deserialize)]
+pub struct SetBaseSelectionQuery {
+    #[serde(default)]
+    pub profile: String,
+    pub identifier: String,
+    pub repo: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct SetBaseSelection {
+    pub profile: String,
+    pub session_id: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub repo: Option<String>,
+    pub generation: u64,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -58,6 +58,7 @@ pub enum ApiErrorCode {
     /// A conditional diff-base write named a generation that is no longer current.
     DiffBaseSuperseded,
     SetBaseRepoRefused,
+    SetBaseSelectionRefused,
     AccountSwapUnavailable,
     ModelPinned,
     UnknownAgent,
@@ -126,6 +127,7 @@ impl ApiErrorCode {
             Self::SessionTrashed => "session_trashed",
             Self::DiffBaseSuperseded => "diff_base_superseded",
             Self::SetBaseRepoRefused => "set_base_repo_refused",
+            Self::SetBaseSelectionRefused => "set_base_selection_refused",
             Self::AccountSwapUnavailable => "account_swap_unavailable",
             Self::ModelPinned => "model_pinned",
             Self::UnknownAgent => "unknown_agent",
@@ -202,7 +204,9 @@ impl ApiErrorCode {
             Self::SmartRenameFailed | Self::PluginPreviewFailed => StatusCode::BAD_GATEWAY,
             Self::SmartRenameTimeout => StatusCode::GATEWAY_TIMEOUT,
             Self::StartFailed | Self::SandboxMigrationFailed => StatusCode::INTERNAL_SERVER_ERROR,
-            Self::PinSelectionRefused => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::PinSelectionRefused | Self::SetBaseSelectionRefused => {
+                StatusCode::UNPROCESSABLE_ENTITY
+            }
             Self::OutcomeUnconfirmed => StatusCode::SERVICE_UNAVAILABLE,
             Self::TerminalSwitchRefused(
                 TerminalSwitchReason::HandoffPending | TerminalSwitchReason::ContextUnconfirmed,
@@ -283,6 +287,7 @@ impl ApiErrorCode {
             b"session_trashed" => Self::SessionTrashed,
             b"diff_base_superseded" => Self::DiffBaseSuperseded,
             b"set_base_repo_refused" => Self::SetBaseRepoRefused,
+            b"set_base_selection_refused" => Self::SetBaseSelectionRefused,
             b"account_swap_unavailable" => Self::AccountSwapUnavailable,
             b"model_pinned" => Self::ModelPinned,
             b"unknown_agent" => Self::UnknownAgent,

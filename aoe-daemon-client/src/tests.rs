@@ -13,15 +13,13 @@ type TestResponse = Response<Full<Bytes>>;
 fn reply(
     status: u16,
     headers: impl IntoIterator<Item = (&'static str, &'static str)>,
-    body: &'static str,
+    body: impl Into<Bytes>,
 ) -> TestResponse {
     let mut response = Response::builder().status(status);
     for (name, value) in headers {
         response = response.header(name, value);
     }
-    response
-        .body(Full::new(Bytes::from_static(body.as_bytes())))
-        .unwrap()
+    response.body(Full::new(body.into())).unwrap()
 }
 
 fn serve_stream<S, H, F>(stream: S, handler: H) -> JoinHandle<()>
@@ -97,9 +95,10 @@ async fn serve_mutation_once(
     route: &'static str,
     status: u16,
     headers: Vec<(&'static str, &'static str)>,
-    body: &'static str,
+    body: impl Into<Bytes>,
     tx: tokio::sync::oneshot::Sender<CapturedRequest>,
 ) -> String {
+    let body = body.into();
     serve_tcp(move |request| async move {
         let (parts, incoming) = request.into_parts();
         let path = parts.uri.path();
@@ -276,7 +275,7 @@ async fn strict_set_base_requires_a_matching_commit_receipt() {
         epoch: "one".into(),
         revision: 7,
     };
-    let body = SetBaseBody {
+    let mut body = SetBaseBody {
         profile: "default".into(),
         identifier: "id".into(),
         selected_repo: Some("api".into()),
@@ -284,31 +283,37 @@ async fn strict_set_base_requires_a_matching_commit_receipt() {
         repo: None,
         expected_generation: Some(2),
     };
-    for (epoch, revision, repo, valid) in [
-        ("one", None, "api", false),
-        ("two", Some("8"), "api", false),
-        ("one", Some("7"), "api", false),
-        ("one", Some("8"), "web", false),
-        ("one", Some("8"), "api", true),
+    for (epoch, revision, repo, expected, observed, generation, valid) in [
+        ("one", None, "api", Some(2), 2, 3, false),
+        ("two", Some("8"), "api", Some(2), 2, 3, false),
+        ("one", Some("7"), "api", Some(2), 2, 3, false),
+        ("one", Some("8"), "web", Some(2), 2, 3, false),
+        ("one", Some("8"), "api", Some(2), 2, 3, true),
+        ("one", Some("8"), "api", Some(2), 2, 4, false),
+        ("one", Some("8"), "api", None, 9, 8, false),
+        ("one", Some("8"), "api", None, 9, 9, false),
+        ("one", Some("8"), "api", None, 9, 10, true),
+        ("one", Some("8"), "api", None, 9, 11, true),
     ] {
+        body.expected_generation = expected;
         let mut headers = vec![(RUNTIME_EPOCH_HEADER, epoch)];
         if let Some(revision) = revision {
             headers.push((RUNTIME_REVISION_HEADER, revision));
         }
-        let payload = if repo == "api" {
-            r#"{"session_id":"sess-1","title":"Title","repo":"api","base_branch":null,"generation":3}"#
-        } else {
-            r#"{"session_id":"sess-1","title":"Title","repo":"web","base_branch":null,"generation":3}"#
-        };
+        let payload = serde_json::json!({
+            "session_id": "sess-1", "title": "Title", "repo": repo,
+            "base_branch": null, "generation": generation,
+        })
+        .to_string();
         let (tx, rx) = tokio::sync::oneshot::channel();
         let base =
             serve_mutation_once("/api/sessions/sess-1/diff-base", 200, headers, payload, tx).await;
         let result = DaemonClient::new(&base, None)
             .unwrap()
-            .set_base("sess-1", &body, &baseline)
+            .set_base("sess-1", &body, &baseline, observed)
             .await;
         if valid {
-            assert_eq!(result.unwrap().title, "Title");
+            assert_eq!(result.unwrap().generation, generation);
         } else {
             assert!(matches!(
                 result,
@@ -317,6 +322,46 @@ async fn strict_set_base_requires_a_matching_commit_receipt() {
         }
         let request = next_request(rx).await;
         assert_eq!(request.method, "POST");
+        assert_eq!(request.epoch.as_deref(), Some("one"));
+    }
+}
+
+#[tokio::test]
+async fn strict_set_base_selection_requires_a_current_epoch_and_revision() {
+    let baseline = RuntimeCursor {
+        epoch: "one".into(),
+        revision: 7,
+    };
+    for (epoch, revision, accepted) in
+        [("two", "8", false), ("one", "6", false), ("one", "7", true)]
+    {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let base = serve_mutation_once(
+            "/api/runtime/set-base-selection",
+            200,
+            vec![
+                (RUNTIME_EPOCH_HEADER, epoch),
+                (RUNTIME_REVISION_HEADER, revision),
+            ],
+            r#"{"profile":"default","session_id":"sess-1","repo":"api","generation":9}"#,
+            tx,
+        )
+        .await;
+        let result = DaemonClient::new(&base, None)
+            .unwrap()
+            .select_set_base("default", "title", Some("api"), &baseline)
+            .await;
+        if accepted {
+            let (_, selection) = result.unwrap();
+            assert_eq!(selection.generation, 9);
+        } else {
+            assert!(matches!(
+                result,
+                Err(DaemonClientError::InvalidMutationReceipt)
+            ));
+        }
+        let request = next_request(rx).await;
+        assert_eq!(request.method, "GET");
         assert_eq!(request.epoch.as_deref(), Some("one"));
     }
 }
@@ -379,7 +424,7 @@ async fn strict_set_base_preserves_typed_refusals_with_credentials() {
         .await;
         let result = DaemonClient::new(&base, Some("token"))
             .unwrap()
-            .set_base("sess-1", &body, &baseline)
+            .set_base("sess-1", &body, &baseline, 2)
             .await;
         assert!(
             matches!(result, Err(DaemonClientError::SetBaseRefused(refusal)) if refusal == expected)

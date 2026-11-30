@@ -788,14 +788,14 @@ pub fn validate_ref(
     if let Some(main_repo_path) = main_repo_path {
         let main = git2::Repository::open(main_repo_path)?;
         let common_dir = main.commondir().canonicalize()?;
+        let admin = repo.path().canonicalize()?;
         anyhow::ensure!(
             repo.is_worktree()
                 && repo_path.symlink_metadata()?.is_dir()
                 && repo.commondir().canonicalize()? == common_dir
-                && super::worktree::GitWorktree::admin_points_back_to(
-                    &repo.path().canonicalize()?,
-                    repo_path,
-                ),
+                && repo_path.join(".git").symlink_metadata()?.is_file()
+                && admin.parent() == Some(common_dir.join("worktrees").as_path())
+                && super::worktree::GitWorktree::admin_points_back_to(&admin, repo_path),
             "Checkout is no longer a worktree of its recorded repository"
         );
     }

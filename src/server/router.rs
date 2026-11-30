@@ -23,6 +23,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             "/api/runtime/snapshot",
             get(super::runtime::get_runtime_snapshot),
         )
+        .route(
+            "/api/runtime/set-base-selection",
+            get(api::select_session_diff_base),
+        )
         .route("/api/runtime/ws", get(super::runtime::runtime_ws))
         // Explicit browser visibility heartbeat. Ordinary API requests do not
         // imply the dashboard is foregrounded, so they must not suppress push.
