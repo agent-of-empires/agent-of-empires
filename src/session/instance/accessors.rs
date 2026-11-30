@@ -378,10 +378,10 @@ impl Instance {
 
     /// Lowercased screen text that shows the agent's input box is up.
     ///
-    /// Only the program a declaration actually owns takes its markers, so a
-    /// custom wrapper, command override, stored command or ambiguous claim keeps
-    /// the built-in table's markers for its tool. An unknown agent's list is
-    /// empty, which refuses automatic input.
+    /// A declaration that owns the program supplies the list, even an empty one.
+    /// A custom wrapper, command override, stored command, retained native
+    /// execution or ambiguous claim keeps the built-in table's markers for its
+    /// tool. An unknown agent's list is empty, which refuses automatic input.
     pub(crate) fn ready_markers(&self) -> Vec<String> {
         let declared = self.declared_agent().and_then(|agent| {
             agent.with_definition(|definition| {
@@ -392,13 +392,12 @@ impl Instance {
                     .collect::<Vec<_>>()
             })
         });
-        match declared.filter(|markers| !markers.is_empty()) {
-            Some(markers) => markers,
-            None => crate::agents::ready_markers(&self.tool)
+        declared.unwrap_or_else(|| {
+            crate::agents::ready_markers(&self.tool)
                 .iter()
                 .map(|marker| marker.to_lowercase())
-                .collect(),
-        }
+                .collect()
+        })
     }
 
     /// Whether the row launches the agent's own program: nothing stored, the
@@ -1499,6 +1498,39 @@ replies = true
             inst.command = command.into();
             assert_eq!(inst.launches_agent_itself(), itself, "{command:?}");
         }
+    }
+
+    /// An owning declaration's marker list is final, empty included; a retained
+    /// native row keeps the native table.
+    #[test]
+    #[serial_test::serial]
+    fn a_takeover_declaration_owns_its_ready_markers() {
+        let dir = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
+        let native: Vec<String> = crate::agents::ready_markers("claude")
+            .iter()
+            .map(|marker| marker.to_lowercase())
+            .collect();
+        assert!(!native.is_empty());
+        let markers = |command: &str| {
+            let mut inst = Instance::new("claude", "/tmp");
+            inst.command = command.into();
+            inst.ready_markers()
+        };
+
+        take_over_claude();
+        assert!(markers("claude-next").is_empty());
+        assert!(markers("").is_empty());
+        assert_eq!(markers("claude"), native);
+        assert_eq!(markers("claude-wrapper"), native);
+
+        crate::session::test_support::install_agent_plugin(
+            "aoe.claude",
+            "id = \"aoe.claude\"\nname = \"Claude\"\nversion = \"2.0.0\"\napi_version = 31\n[[agent_integrations]]\ntool = \"claude\"\ncommand = \"claude-next\"\n[agent_integrations.launch]\nready_markers = [\"Next Ready\"]\n",
+        );
+        assert_eq!(markers("claude-next"), ["next ready"]);
+        assert_eq!(markers("claude"), native);
     }
 
     fn worktree(main_repo_path: &str) -> WorktreeInfo {
