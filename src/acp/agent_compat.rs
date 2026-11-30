@@ -163,7 +163,8 @@ impl ProxyCompat {
 
 /// Adapters may report `v1.2.3`; semver rejects the prefix.
 fn parse_adapter_version(raw: &str) -> Result<semver::Version, semver::Error> {
-    semver::Version::parse(raw.trim().trim_start_matches('v'))
+    let raw = raw.trim();
+    semver::Version::parse(raw.strip_prefix('v').unwrap_or(raw))
 }
 
 /// Why aoe refuses a session after a successful `initialize`; the same
@@ -579,13 +580,7 @@ mod tests {
             Other,
         ] {
             for protocol in [ProtocolVersion::V0, future] {
-                // Valid name and version, so only the protocol can fail.
-                let info = match agent {
-                    ClaudeAgentAcp => Some((CLAUDE, "999.0.0")),
-                    OpenCode => Some(("OpenCode", "999.0.0")),
-                    _ => None,
-                };
-                let err = validate(agent, &init_with(protocol, info)).unwrap_err();
+                let err = validate(agent, &init_with(protocol, None)).unwrap_err();
                 assert_eq!(
                     err.kind(),
                     "unsupported_protocol_version",
@@ -602,7 +597,12 @@ mod tests {
             version_req: Some(semver::VersionReq::parse(">=1.0.0").unwrap()),
         };
         // (reported version, accepted)
-        for (version, ok) in [("1.2.0", true), ("v1.2.0", true), ("v0.9.0", false)] {
+        for (version, ok) in [
+            ("1.2.0", true),
+            ("v1.2.0", true),
+            ("v0.9.0", false),
+            ("vv1.2.0", false),
+        ] {
             let info = Implementation::new("adapter", version);
             assert_eq!(compat.check(Some(&info)).is_ok(), ok, "{version}");
         }
