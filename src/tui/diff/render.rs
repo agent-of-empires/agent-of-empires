@@ -27,14 +27,11 @@ fn truncate_left(s: &str, max_width: usize) -> String {
         return ".".to_string();
     }
     let budget = max_width - 1;
-    let mut used = 0;
     let mut start = s.len();
-    for (idx, c) in s.char_indices().rev() {
-        let w = c.width().unwrap_or(0);
-        if used + w > budget {
+    for (idx, _) in s.char_indices().rev() {
+        if s[idx..].width() > budget {
             break;
         }
-        used += w;
         start = idx;
     }
     let tail = s[start..].trim_start_matches(|c: char| c.width().unwrap_or(0) == 0);
@@ -781,6 +778,8 @@ mod tests {
                 3,
                 "\u{2026}e\u{301}e\u{301}",
             ),
+            // A VS16 emoji sequence widens only as a whole.
+            ("dir/\u{2764}\u{fe0f}.rs", 5, "\u{2026}.rs"),
         ];
         for (input, max, expected) in cases {
             let got = truncate_left(input, max);
