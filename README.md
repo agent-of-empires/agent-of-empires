@@ -51,7 +51,7 @@ in.
 ## Special thanks
 
 <p align="center">
-  <a href="https://aws.amazon.com/"><b>AWS</b></a>
+  <a href="https://aws.amazon.com/"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/thanks/aws-white.svg"><img src="assets/thanks/aws.svg" alt="AWS" height="32"></picture></a>
   &nbsp;&nbsp;&nbsp;
   <a href="https://tessl.io/"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/thanks/tessl-white.svg"><img src="assets/thanks/tessl.svg" alt="Tessl" height="32"></picture></a>
   &nbsp;&nbsp;&nbsp;

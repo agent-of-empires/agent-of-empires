@@ -1,6 +1,7 @@
-// Record the TUI demo GIF (`docs/assets/demo.gif`): create a Claude Code
-// session that launches into live mode, send a message, and show the session's
-// status update in the sidebar while Claude works in the preview pane.
+// Record the TUI demo GIF (`docs/assets/demo.gif`): step through agents
+// already working in their own worktrees, then create a Claude Code session
+// that launches into live mode, send a message, and show its status update in
+// the sidebar while Claude works in the preview pane.
 //
 // The native TUI is captured by running `aoe` inside ttyd (a web terminal) and
 // driving it with Playwright, then converting the recording to GIF with ffmpeg.
@@ -24,12 +25,17 @@
 //      `$CLEAN target/release/aoe telemetry disable`, then open the TUI and
 //      skip the walkthrough. Start Claude Code once in the project to trust
 //      the folder.
-//   4. Serve the TUI through ttyd from inside the project dir (so the New
+//   4. Create the background agents, each on its own worktree branch:
+//        $CLEAN target/release/aoe add . -t "Due dates" -w feat/due-dates -b -l -p demo
+//      (likewise "Delete endpoint" and "Store tests"), trust each worktree in
+//      Claude Code, and give each a task with `aoe send` just before step 6
+//      so they are mid-turn while the script steps through them.
+//   5. Serve the TUI through ttyd from inside the project dir (so the New
 //      Session dialog's Path defaults to it), using the DOM renderer:
 //        cd $SB/home/demo-projects/my-app
 //        $CLEAN ttyd --port 7683 --interface 127.0.0.1 -t rendererType=dom \
 //          -t fontSize=15 --writable target/release/aoe -p demo
-//   5. Run this script.
+//   6. Run this script.
 // Status detection in live mode relies on the agent status hooks; accept the
 // one-time prompt (this script presses `y`) or pre-enable `agent_status_hooks`.
 
@@ -77,6 +83,12 @@ await sleep(4200);
 if (/Welcome to Agent of Empires/i.test(await text())) {
   await page.keyboard.press("Escape");
   await sleep(900);
+}
+
+// === Step through the agents already working in the background ===
+for (let i = 0; i < 3; i++) {
+  await page.keyboard.press("ArrowDown");
+  await sleep(2200);
 }
 
 // === Create a Claude Code session (lands in live mode) ===
