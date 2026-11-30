@@ -65,8 +65,12 @@ impl PreAssignment {
         let State::Unassigned(prompts) = &mut *state else {
             return (Vec::new(), true);
         };
-        let prompts = std::mem::take(prompts);
+        let mut prompts = std::mem::take(prompts);
         *state = State::HandedOff(prompts.iter().map(|prompt| prompt.token).collect());
+        // Tokens are per client; the replacement must not match one of its own.
+        for prompt in &mut prompts {
+            prompt.token = 0;
+        }
         (prompts, false)
     }
 

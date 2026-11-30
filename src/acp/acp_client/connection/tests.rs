@@ -2389,6 +2389,19 @@ struct CarriedFixture {
 /// A connection whose agent holds each `session/prompt` until answered, so
 /// carried prompts behind the first stay unpopped.
 async fn carried_fixture(texts: &[&str], new_reply: &'static str) -> CarriedFixture {
+    carried_fixture_with(
+        CarriedPrompts::for_test(texts),
+        Arc::new(PreAssignment::new(false)),
+        new_reply,
+    )
+    .await
+}
+
+async fn carried_fixture_with(
+    carried: CarriedPrompts,
+    pre_assignment: Arc<PreAssignment>,
+    new_reply: &'static str,
+) -> CarriedFixture {
     let (daemon_write, agent_read) = tokio::io::duplex(64 * 1024);
     let (agent_write, daemon_read) = tokio::io::duplex(64 * 1024);
     let agent_write: SharedWrite = Arc::new(Mutex::new(agent_write));
@@ -2397,9 +2410,8 @@ async fn carried_fixture(texts: &[&str], new_reply: &'static str) -> CarriedFixt
     let (ready_tx, ready_rx) = oneshot::channel::<Result<(), AcpError>>();
     let temp = tempfile::tempdir().unwrap();
     let cwd = temp.path().to_path_buf();
-    let carried = CarriedPrompts::for_test(texts);
     let params = ConnectionParams {
-        pre_assignment: Arc::new(PreAssignment::new(false)),
+        pre_assignment,
         carried_prompts: carried.clone(),
         claude_home: None,
         shutdown: tokio_util::sync::CancellationToken::new(),
@@ -2472,6 +2484,32 @@ async fn carried_fixture(texts: &[&str], new_reply: &'static str) -> CarriedFixt
         connection,
         cmd_tx,
     }
+}
+
+/// Tokens are per client: a handed-off prompt whose old token equals one the
+/// replacement dropped still runs there.
+#[tokio::test]
+async fn a_carried_prompt_runs_though_its_old_token_was_dropped_by_the_replacement() {
+    let text = |text: &str| PromptInput::from(vec![ContentBlock::Text(TextContent::new(text))]);
+    let old = PreAssignment::new(false);
+    old.register(text("carried"));
+    let (taken, _) = old.take_for_handoff();
+    let carried = CarriedPrompts::default();
+    carried.extend(taken);
+
+    // The replacement's first prompt drew the same token and was force-stopped.
+    let replacement = Arc::new(PreAssignment::new(false));
+    replacement.register(text("dropped"));
+    replacement.discard_unassigned();
+
+    let mut fx = carried_fixture_with(carried, replacement, NEW_SESSION).await;
+    let first = tokio::time::timeout(Duration::from_secs(10), fx.prompt_rx.recv())
+        .await
+        .expect("the agent receives the carried prompt");
+    assert_eq!(first.as_deref(), Some("carried"));
+    fx.answer_tx.send(END_TURN).unwrap();
+    fx.agent.abort();
+    fx.connection.abort();
 }
 
 /// A carried prompt the worker has not yet run stays visible to a stop and
