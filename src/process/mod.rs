@@ -1589,6 +1589,24 @@ pub(crate) struct RunnerProcessGuard {
 /// Upper bound on handles kept for escaped descendants.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const MAX_DESCENDANT_HANDLES: usize = 256;
+/// One deadline for the whole pre-signal descendant scan, so TERM is never delayed past it.
+const DESCENDANT_CAPTURE_BUDGET: Duration = Duration::from_secs(2);
+
+/// A failed discovery is an incomplete census, not a reason to skip group settlement.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn discovery_or_incomplete(
+    pid: u32,
+    result: anyhow::Result<(Vec<platform::ProcessHandle>, bool)>,
+) -> (Vec<platform::ProcessHandle>, bool) {
+    result.unwrap_or_else(|error| {
+        tracing::warn!(
+            target: "process.reap",
+            pid,
+            "descendant discovery failed; settling the group without it: {error:#}"
+        );
+        (Vec::new(), true)
+    })
+}
 
 impl RunnerProcessGuard {
     pub(crate) fn capture(
@@ -1810,6 +1828,7 @@ impl RunnerProcessGuard {
             std::collections::HashMap::from([(self.pid, None)]);
         let mut unproven = false;
         let budget = MAX_DESCENDANT_HANDLES.min(platform::descriptor_budget());
+        let deadline = Instant::now() + DESCENDANT_CAPTURE_BUDGET;
         // The walk is in parent-first order, so a parent is accepted before its children.
         let Some(tree) = platform::collect_descendant_pids(self.pid) else {
             return Ok((handles, true));
@@ -1818,11 +1837,11 @@ impl RunnerProcessGuard {
             if pid == self.pid {
                 continue;
             }
-            if handles.len() >= budget {
+            if handles.len() >= budget || Instant::now() >= deadline {
                 unproven = true;
                 break;
             }
-            let handle = match platform::ProcessHandle::capture_descendant(pid) {
+            let handle = match platform::ProcessHandle::capture_descendant(pid, deadline) {
                 Ok(Some(handle)) => handle,
                 Ok(None) => continue,
                 Err(_) => {
@@ -1863,7 +1882,8 @@ impl RunnerProcessGuard {
 
     pub(crate) fn settle(&self, grace: Duration) -> anyhow::Result<()> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let (descendants, descendants_unproven) = self.capture_descendants()?;
+        let (descendants, descendants_unproven) =
+            discovery_or_incomplete(self.pid, self.capture_descendants());
         // Descendants are best effort: an error on one never skips the group's KILL escalation.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let signal_descendants = |signal: i32| {
@@ -2879,6 +2899,13 @@ mod tests {
             !escapee_survives_settle(handler, "sleep 600", Duration::from_secs(1)),
             "a descendant that execed on TERM survived"
         );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_failed_descendant_discovery_is_an_incomplete_census() {
+        let (handles, unproven) = discovery_or_incomplete(1, Err(anyhow::anyhow!("probe failed")));
+        assert!(handles.is_empty() && unproven);
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

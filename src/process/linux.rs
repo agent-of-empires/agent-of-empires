@@ -2789,7 +2789,10 @@ impl ProcessHandle {
     }
 
     /// A handle on `pid`'s current incarnation, kept across exec.
-    pub(super) fn capture_descendant(pid: u32) -> anyhow::Result<Option<Self>> {
+    pub(super) fn capture_descendant(
+        pid: u32,
+        _deadline: std::time::Instant,
+    ) -> anyhow::Result<Option<Self>> {
         let Some(start_id) = process_start_id(pid)? else {
             return Ok(None);
         };

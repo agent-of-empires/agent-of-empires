@@ -2274,8 +2274,10 @@ impl ProcessHandle {
 
     /// A handle on `pid`'s physical birth. Unlike [`Self::capture`], it survives an exec, which
     /// changes the audit token's version but not the birth.
-    pub(super) fn capture_descendant(pid: u32) -> anyhow::Result<Option<Self>> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    pub(super) fn capture_descendant(
+        pid: u32,
+        deadline: std::time::Instant,
+    ) -> anyhow::Result<Option<Self>> {
         let Some(birth) = unique_identity(pid, false)?.map(|info| info.unique_id) else {
             return Ok(None);
         };
