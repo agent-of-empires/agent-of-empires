@@ -1232,6 +1232,26 @@ fn fresh_terminal_target(
     state
 }
 
+/// Applies a pending agent switch to the row's terminal tool and launch command, as retirement
+/// does; the sandbox pre-flight applies it to a copy.
+fn rebind_for_terminal(
+    row: &mut Instance,
+) -> Result<(), crate::session::LifecycleReservationError> {
+    let tool = row
+        .agent_name
+        .as_deref()
+        .and_then(crate::agents::terminal_tool_for_acp_agent)
+        .ok_or(crate::session::LifecycleReservationError::Superseded)?;
+    row.rebind_terminal_tool_fresh(tool);
+    let config = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+        &row.source_profile,
+        row.repo_config_path(),
+    );
+    let yolo = row.yolo_mode;
+    crate::session::builder::apply_agent_launch_config(row, &config.session, "", "", Some(yolo));
+    Ok(())
+}
+
 fn record_retired_handoff_in(
     native: &crate::server::session_store::NativeSessionStore,
     session_id: &str,
@@ -1284,25 +1304,7 @@ fn record_retired_handoff_in(
                     .as_ref()
                     .is_some_and(|target| target.intent == ResumeIntent::Cleared);
                 if row.terminal_rebind_pending {
-                    let tool = row
-                        .agent_name
-                        .as_deref()
-                        .and_then(crate::agents::terminal_tool_for_acp_agent)
-                        .ok_or(LifecycleReservationError::Superseded)?;
-                    row.rebind_terminal_tool_fresh(tool);
-                    let config =
-                        crate::session::config::repo_config::resolve_config_with_repo_or_warn(
-                            &row.source_profile,
-                            row.repo_config_path(),
-                        );
-                    let yolo = row.yolo_mode;
-                    crate::session::builder::apply_agent_launch_config(
-                        row,
-                        &config.session,
-                        "",
-                        "",
-                        Some(yolo),
-                    );
+                    rebind_for_terminal(row)?;
                 }
                 // Rebuild the recorded choice from the retired row.
                 let terminal = row.conversation_state();
@@ -1568,14 +1570,17 @@ async fn terminal_handoff_request(
             Ok(context) => context,
             Err(reason) => return terminal_refusal(reason, &agent),
         };
-        // A pending agent rebind sets the launch tool only at retirement, so it is admitted there.
-        if instance.is_sandboxed()
-            && instance.ensure_startable().is_ok()
-            && !instance.terminal_rebind_pending
-        {
+        if instance.is_sandboxed() && instance.ensure_startable().is_ok() {
             // Bring the container up while the Session is still in Structured view, so a
             // failure refuses the switch. A row that owes no launch has no container to start.
             // The launch exclusion replaces the handoff's.
+            let mut launching = instance.clone();
+            if launching.terminal_rebind_pending {
+                // Admit the destination tool, which retirement would otherwise set later.
+                if let Err(error) = rebind_for_terminal(&mut launching) {
+                    return (StatusCode::CONFLICT, format!("{error:#}")).into_response();
+                }
+            }
             drop(exclusion);
             let launch =
                 match crate::acp::sandbox::LaunchExclusion::acquire(state.clone(), &id, true).await
@@ -4786,6 +4791,53 @@ mod tests {
         let (status, body) = response_json(response).await?;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(std::fs::read_to_string(&calls).unwrap_or_default(), "");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_pending_agent_rebind_is_admitted_as_the_destination_tool() -> anyhow::Result<()> {
+        let home = crate::session::test_support::isolate_app_dir();
+        let (_runtime, calls) =
+            crate::session::test_support::failing_container_runtime(home.path());
+        let project = tempfile::tempdir()?;
+        let mut row = structured_claude_row("rebound", project.path().to_str().unwrap(), None);
+        crate::session::test_support::sandbox_needing_login(home.path(), &mut row);
+        crate::session::test_support::write_fake_shared_credential(
+            &home.path().join(".claude/sandbox-v2/.credentials.json"),
+        );
+        row.agent_name = Some("codex".into());
+        row.terminal_rebind_pending = true;
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state =
+            crate::server::test_support::build_native_test_app_state(vec![row.clone()]).await;
+
+        let response = acp_disable(
+            State(state.clone()),
+            Path(row.id.clone()),
+            axum::body::Bytes::new(),
+        )
+        .await
+        .into_response();
+        let (status, body) = response_json(response).await?;
+        assert_ne!(status, StatusCode::OK, "{body}");
+        assert!(
+            !std::fs::read_to_string(&calls)
+                .unwrap_or_default()
+                .is_empty()
+                || body["error"] == "sandbox_login_required",
+            "the destination tool was admitted before the switch: {body}"
+        );
+        let stored = crate::session::Storage::open_unwatched("default")?
+            .load()?
+            .into_iter()
+            .find(|r| r.id == row.id)
+            .unwrap();
+        assert_eq!(stored.view, View::Structured);
+        assert!(stored.terminal_handoff.is_none());
+        assert!(stored.terminal_rebind_pending);
+        assert_eq!(stored.tool, "claude");
         Ok(())
     }
 
