@@ -2415,4 +2415,92 @@ esac
             Err(LoginError::AlreadyLoggedIn)
         ));
     }
+
+    /// Holds the credential config lock on a std thread for at most `hold`, or until the
+    /// returned sender fires. Returns once the lock is held.
+    fn hold_credential_lock(
+        shared: PathBuf,
+        hold: Duration,
+    ) -> (std::thread::JoinHandle<()>, std::sync::mpsc::Sender<()>) {
+        let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            crate::hooks::with_config_lock_policy(
+                &shared,
+                "lock",
+                crate::hooks::SymlinkPolicy::Never,
+                || {
+                    acquired_tx.send(()).unwrap();
+                    let _ = release_rx.recv_timeout(hold);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        });
+        acquired_rx
+            .recv_timeout(DEADLINE)
+            .expect("the credential lock was taken");
+        (holder, release_tx)
+    }
+
+    fn median(samples: &mut [Duration]) -> Duration {
+        samples.sort();
+        samples[samples.len() / 2]
+    }
+
+    /// Run with `--ignored --nocapture`: how late a Tokio worker runs while the credential
+    /// lock is held elsewhere.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(sandbox_login_helper)]
+    #[ignore = "measurement, not a check"]
+    async fn sandbox_login_measure_worker_lateness_under_credential_lock() {
+        const TICK: Duration = Duration::from_millis(10);
+        const ITERATIONS: usize = 30;
+        let mut latency = Vec::new();
+        let mut lateness = Vec::new();
+        for _ in 0..ITERATIONS {
+            let fake = Fake::new();
+            let helper = fake.start(false).await.unwrap();
+            let (holder, _release) =
+                hold_credential_lock(fake.shared.clone(), Duration::from_millis(500));
+            let max_late = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+            let ticker = {
+                let max_late = max_late.clone();
+                tokio::spawn(async move {
+                    let mut interval = tokio::time::interval(TICK);
+                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    interval.tick().await;
+                    let mut last = tokio::time::Instant::now();
+                    let _ = ready_tx.send(());
+                    loop {
+                        interval.tick().await;
+                        let now = tokio::time::Instant::now();
+                        let late = (now - last).saturating_sub(TICK);
+                        max_late.fetch_max(late.as_micros() as u64, Ordering::Relaxed);
+                        last = now;
+                    }
+                })
+            };
+            ready_rx.await.unwrap();
+            let started = std::time::Instant::now();
+            bounded(helper.submit_code(code("good-code#good-state")))
+                .await
+                .unwrap();
+            latency.push(started.elapsed());
+            ticker.abort();
+            holder.join().unwrap();
+            lateness.push(Duration::from_micros(max_late.load(Ordering::Relaxed)));
+        }
+        println!(
+            "helper operation latency median: {:?}",
+            median(&mut latency)
+        );
+        let median_late = median(&mut lateness);
+        println!("max tick lateness per iteration, median: {median_late:?}");
+        println!(
+            "max tick lateness per iteration, p99: {:?}",
+            lateness[(lateness.len() * 99).div_ceil(100) - 1]
+        );
+    }
 }
