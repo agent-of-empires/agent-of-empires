@@ -321,11 +321,7 @@ impl Instance {
 
     fn normalized_handoff_launch_state(&self, launch: &TerminalHandoffLaunch) -> ConversationState {
         let mut desired = launch.launched.clone();
-        if matches!(desired.intent, ResumeIntent::Cleared)
-            || (matches!(desired.intent, ResumeIntent::Fork { .. }) && !desired.awaits_fork_child())
-            || (matches!(desired.intent, ResumeIntent::Use(_))
-                && self.launch_has_session_publisher())
-        {
+        if desired.promotes_on_launch(self.launch_has_session_publisher()) {
             desired.intent = ResumeIntent::Default;
             desired.resume_binding = None;
         }
@@ -947,6 +943,12 @@ impl Instance {
                 container: execution.inputs.container,
             });
 
+            debug_assert!(
+                prepared.fork_mints_child
+                    || !matches!(self.resume_intent, ResumeIntent::Fork { .. })
+                    || self.agent_session_id.is_some(),
+                "a non-minting fork must be seeded with its child"
+            );
             if prepared.fork_mints_child {
                 self.set_agent_conversation(None, None, None);
             } else if let Some(sid) = self.agent_session_id.clone() {
@@ -1067,12 +1069,7 @@ impl Instance {
             // Mirror persist_session_id's promotion of one-shot launch
             // directives, or the comparison below would reject the state it
             // itself produces for Cleared, Fork and publisher-pinned Use.
-            if matches!(desired.intent, ResumeIntent::Cleared)
-                || (matches!(desired.intent, ResumeIntent::Fork { .. })
-                    && !desired.awaits_fork_child())
-                || (matches!(desired.intent, ResumeIntent::Use(_))
-                    && self.launch_has_session_publisher())
-            {
+            if desired.promotes_on_launch(self.launch_has_session_publisher()) {
                 desired.intent = ResumeIntent::Default;
                 desired.resume_binding = None;
             }

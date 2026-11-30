@@ -184,14 +184,13 @@ impl Instance {
         {
             return SidPersistOutcome::Skip;
         }
-        // Cleared and Fork are one-shot launch directives. Use stays durable
-        // only when no pane-scoped capture backend can observe a later `/new`;
+        // Cleared is a one-shot launch directive; so is Fork, unless its agent
+        // mints the child and none is captured yet. Use stays durable only when
+        // no pane-scoped capture backend can observe a later `/new`;
         // capture-backed agents hand ownership back to their poller.
-        let promote_one_shot = matches!(self.resume_intent, ResumeIntent::Cleared)
-            || (matches!(self.resume_intent, ResumeIntent::Fork { .. })
-                && !self.conversation_state().awaits_fork_child())
-            || matches!(self.resume_intent, ResumeIntent::Use(_))
-                && self.launch_has_session_publisher();
+        let promote_one_shot = self
+            .conversation_state()
+            .promotes_on_launch(self.launch_has_session_publisher());
         // OMP seeds its poller with the in-memory sid. Keeping the pin there
         // would suppress the first equal observation, which is the launch's
         // confirmation. Leave the durable sid intact but make this launch's

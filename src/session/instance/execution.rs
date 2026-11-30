@@ -3329,10 +3329,19 @@ pub(crate) struct ConversationState {
 }
 
 impl ConversationState {
-    /// A fork whose agent mints the child: no child id is known yet, so the
-    /// intent must survive until the child is captured.
+    /// A fork that has not recorded a child yet, so the intent must survive
+    /// until the child is captured. Only minting forks reach this state: the
+    /// launch asserts that any other fork is seeded.
     pub(crate) fn awaits_fork_child(&self) -> bool {
         matches!(self.intent, ResumeIntent::Fork { .. }) && self.session_id.is_none()
+    }
+
+    /// Whether a launch spends this intent, so the durable state falls back to
+    /// `Default`.
+    pub(crate) fn promotes_on_launch(&self, has_publisher: bool) -> bool {
+        matches!(self.intent, ResumeIntent::Cleared)
+            || (matches!(self.intent, ResumeIntent::Fork { .. }) && !self.awaits_fork_child())
+            || (matches!(self.intent, ResumeIntent::Use(_)) && has_publisher)
     }
 
     pub(crate) fn matches(&self, instance: &Instance) -> bool {
