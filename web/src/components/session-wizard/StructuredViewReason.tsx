@@ -53,7 +53,7 @@ export function StructuredViewReason({
         <span>{sentence}</span>
         {fix}
       </span>
-      {canFix && showInstall && installCommand && (
+      {canFix && block === "adapter_missing" && showInstall && installCommand && (
         <CommandBlock {...splitInstallHint(installCommand)} testId="wizard-structured-install-command" />
       )}
     </div>

@@ -1273,6 +1273,7 @@ export function SessionWizard({
             note={
               structuredBlocked && (
                 <StructuredViewReason
+                  key={d.tool}
                   block={structuredBlocked}
                   name={selectedAgent?.display_name ?? d.tool}
                   installCommand={selectedAgent?.acp_install_command}

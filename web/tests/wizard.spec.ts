@@ -786,6 +786,14 @@ test.describe("View row", () => {
         expect(box.x + box.width).toBeLessThanOrEqual(dialog.x + dialog.width);
         await expect(fix).toBeInViewport();
         if (width < 768) expect((await fix.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+        // Nothing inside is cut off, so the sentence and an open command show in full.
+        const clipped = await reason.evaluate((el) =>
+          [el, ...el.querySelectorAll("*")]
+            .filter((e) => e.clientWidth > 0)
+            .filter((e) => e.scrollWidth > e.clientWidth + 1 || e.scrollHeight > e.clientHeight + 1)
+            .map((e) => e.textContent),
+        );
+        expect(clipped).toEqual([]);
         const overflow = await page.evaluate(
           () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
         );
@@ -799,6 +807,29 @@ test.describe("View row", () => {
         const reason = wizard(page).getByTestId("wizard-structured-reason");
         await expect(reason).toContainText("Structured view isn't allowed for Claude Code on this machine.");
         await fits(page, reason.getByRole("button", { name: "Change in Settings" }));
+
+        // The link opens Settings on the Allowed Agents field, in its Advanced fold.
+        await page.route("**/api/settings/schema", (r) =>
+          r.fulfill({
+            json: [
+              {
+                section: "acp",
+                field: "allowed_agents",
+                label: "Allowed Agents",
+                category: "acp",
+                description: "",
+                widget: { kind: "list" },
+                advanced: true,
+                profile_overridable: false,
+                validation: { rule: "str_list" },
+                web_write: { policy: "requires_elevation", reason: "restricts which coding agents a session may run" },
+              },
+            ],
+          }),
+        );
+        await reason.getByRole("button", { name: "Change in Settings" }).click();
+        await expect(page).toHaveURL(/\/settings\/structured-view\?(.*&)?field=acp\.allowed_agents$/);
+        await expect(page.locator('[data-settings-field="acp.allowed_agents"]')).toBeVisible();
       });
 
       test("adapter missing: the reason and the open install command fit", async ({ page }) => {
