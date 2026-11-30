@@ -454,7 +454,7 @@ case "$1" in
     exec) exit 1 ;;
     run)
         shift
-        name= workdir= generation= agent= fingerprint= wsroot=
+        name= workdir= generation= agent= fingerprint=
         while [ "$#" -gt 0 ]; do
             case "$1" in
                 --name) name=$2; shift 2 ;;
@@ -483,7 +483,7 @@ case "$1" in
         printf '%s' "$generation" > "$resource/generation"
         printf '%s' "$agent" > "$resource/agent"
         printf '%s' "$fingerprint" > "$resource/fingerprint"
-        printf '%s' "$wsroot" > "$resource/root"
+        if [ -n "${wsroot+x}" ]; then printf '%s' "$wsroot" > "$resource/root"; fi
         printf '%s' true > "$resource/running"
         printf '%s\n' "$id"
         ;;
@@ -502,7 +502,12 @@ case "$1" in
                 *sandbox-store-generation*) cat "$resource/generation" ;;
                 *agent-tool*) cat "$resource/agent" ;;
                 *mount-fingerprint*) cat "$resource/fingerprint" ;;
-                *workspace-root*) cat "$resource/root" 2>/dev/null || echo ;;
+                '{{json .Config.Labels}}')
+                    if [ -e "$resource/root" ]; then
+                        printf '{"com.agent-of-empires.workspace-root":"%s"}\n' "$(cat "$resource/root")"
+                    else
+                        echo null
+                    fi ;;
                 *) echo 'unsupported inspect format' >&2; exit 64 ;;
             esac
         fi
@@ -558,7 +563,7 @@ esac
         let labelled = DirectoryIdentity { dev: 7, ino: 42 };
         // Adoption takes the identity from the container's own label: a labelled
         // container restores it, an unlabelled one clears the stored value.
-        for (label, expected) in [("7:42", Some(labelled)), ("", None)] {
+        for (label, expected) in [(Some("7:42"), Some(labelled)), (None, None)] {
             let _app = crate::session::test_support::isolate_app_dir();
             crate::session::config::update_config(|config| {
                 config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
@@ -574,13 +579,55 @@ esac
             sandbox.workspace_root_identity = Some(stale);
             let name = sandbox.container_name.clone();
             seed_running_resource(runtime.path(), "live-id", &name);
-            std::fs::write(runtime.path().join("resources/live-id/root"), label).unwrap();
+            let root = runtime.path().join("resources/live-id/root");
+            match label {
+                Some(label) => std::fs::write(root, label).unwrap(),
+                None => std::fs::remove_file(root).unwrap_or(()),
+            }
             let (_state, store) = native(&instance).await;
             let (built, _container, created) = construct_for_test(store, instance).await;
             assert!(!created);
             let sandbox = built.sandbox_info.unwrap();
             assert_eq!(sandbox.container_id.as_deref(), Some("live-id"));
             assert_eq!(sandbox.workspace_root_identity, expected, "{label:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
+    async fn a_present_root_label_is_validated_even_when_empty() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_config(|config| {
+            config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+        })
+        .unwrap();
+        let (runtime, _path) = construction_runtime();
+        let project = runtime.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let instance = construction_instance(&project);
+        let _hooks = ConstructionHookCleanup(instance.id.clone());
+        let (_state, store) = native(&instance).await;
+        let (_built, container, _created) = construct_for_test(store, instance).await;
+        let root = runtime.path().join("resources/built-original/root");
+
+        std::fs::remove_file(&root).unwrap_or(());
+        assert_eq!(
+            container.workspace_root_identity("built-original").unwrap(),
+            None
+        );
+        std::fs::write(&root, "7:42").unwrap();
+        assert!(container
+            .workspace_root_identity("built-original")
+            .unwrap()
+            .is_some());
+        for invalid in ["", "junk"] {
+            std::fs::write(&root, invalid).unwrap();
+            assert!(
+                container.workspace_root_identity("built-original").is_err(),
+                "{invalid:?}"
+            );
         }
     }
 
