@@ -1567,9 +1567,10 @@ async fn terminal_handoff_request(
             Ok(context) => context,
             Err(reason) => return terminal_refusal(reason, &agent),
         };
-        if instance.is_sandboxed() {
+        if instance.is_sandboxed() && instance.ensure_startable().is_ok() {
             // Bring the container up while the Session is still in Structured view, so a
-            // failure refuses the switch. The launch exclusion replaces the handoff's.
+            // failure refuses the switch. A row that owes no launch has no container to start.
+            // The launch exclusion replaces the handoff's.
             drop(exclusion);
             let launch =
                 match crate::acp::sandbox::LaunchExclusion::acquire(state.clone(), &id, true).await
@@ -4749,6 +4750,37 @@ mod tests {
             .unwrap();
         assert_eq!(stored.view, View::Structured);
         assert!(stored.terminal_handoff.is_none());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_switch_that_owes_no_launch_does_not_start_the_sandbox() -> anyhow::Result<()> {
+        let home = crate::session::test_support::isolate_app_dir();
+        let (_runtime, calls) =
+            crate::session::test_support::failing_container_runtime(home.path());
+        let project = tempfile::tempdir()?;
+        let mut row = structured_claude_row("archived", project.path().to_str().unwrap(), None);
+        crate::session::test_support::sandbox_needing_login(home.path(), &mut row);
+        crate::session::test_support::write_fake_shared_credential(
+            &home.path().join(".claude/sandbox-v2/.credentials.json"),
+        );
+        row.archived_at = Some(crate::time::Timestamp::now());
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state =
+            crate::server::test_support::build_native_test_app_state(vec![row.clone()]).await;
+
+        let response = acp_disable(
+            State(state.clone()),
+            Path(row.id.clone()),
+            axum::body::Bytes::new(),
+        )
+        .await
+        .into_response();
+        let (status, body) = response_json(response).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(std::fs::read_to_string(&calls).unwrap_or_default(), "");
         Ok(())
     }
 
