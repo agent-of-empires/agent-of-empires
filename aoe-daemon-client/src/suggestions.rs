@@ -157,6 +157,10 @@ pub struct Started {
     pub status: String,
     #[serde(default)]
     pub archived: bool,
+    /// The exact prompt a one-click Start sent; `None` for a wizard start, a
+    /// start that sent none, or a link recorded before the field existed.
+    #[serde(default)]
+    pub initial_prompt: Option<String>,
     /// `"start"` for a one-click Start; only those may be trashed and started again.
     #[serde(default)]
     pub started_via: Option<String>,

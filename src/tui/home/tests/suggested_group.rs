@@ -1345,6 +1345,30 @@ fn an_undelivered_first_prompt_is_announced_once_per_failure() {
     let dialog = env.view.confirm_dialog.as_ref().expect("Copy is offered");
     assert_eq!(dialog.action(), "copy_undelivered_prompt");
     assert_eq!(env.view.undelivered_prompt.as_deref(), Some("fix the bug"));
+
+    // A suggestion's Session holds no turn locally, so its link's prompt is offered.
+    env.view.confirm_dialog = None;
+    env.view
+        .instances
+        .get_mut(&row.id)
+        .unwrap()
+        .pending_initial_turn = None;
+    let mut linked = snapshot(1, &[]);
+    linked["items"][0]["started_session"] = serde_json::json!({
+        "id": row.id, "status": "Idle", "started_via": "start",
+        "initial_prompt": "review the pull request"
+    });
+    env.view.suggestions_feed.set_snapshot_for_test(linked);
+    row.initial_prompt_error = None;
+    announce(&mut env, &row);
+    row.initial_prompt_error = Some("the agent was not ready".into());
+    announce(&mut env, &row);
+    let dialog = env.view.confirm_dialog.as_ref().expect("Copy is offered");
+    assert_eq!(dialog.action(), "copy_undelivered_prompt");
+    assert_eq!(
+        env.view.undelivered_prompt.as_deref(),
+        Some("review the pull request")
+    );
 }
 
 #[test]

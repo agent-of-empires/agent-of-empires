@@ -1951,10 +1951,25 @@ impl SuggestionsFeed {
                 id: session_id.to_owned(),
                 status: "Starting".into(),
                 archived: false,
+                initial_prompt: None,
                 started_via: None,
             });
         }
         self.reload();
+    }
+
+    /// The prompt a one-click Start sent for the Session `session_id`, kept with
+    /// the item's link: what to offer copying when the Session did not get it.
+    pub(super) fn started_prompt(&self, session_id: &str) -> Option<String> {
+        self.snapshot
+            .iter()
+            .flat_map(|s| &s.items)
+            .find_map(|item| {
+                let started = item.started_session.as_ref()?;
+                (started.id == session_id)
+                    .then(|| started.initial_prompt.clone())
+                    .flatten()
+            })
     }
 
     /// Sets the profile the TUI shows, `None` while it shows every profile
@@ -3019,6 +3034,7 @@ mod tests {
             id: id.into(),
             status: status.into(),
             archived: false,
+            initial_prompt: None,
             started_via: None,
         })
     }
@@ -3128,6 +3144,7 @@ mod tests {
             id: "s1".into(),
             status: "Idle".into(),
             archived: false,
+            initial_prompt: None,
             started_via: Some("start".into()),
         });
         let mut rig = view_with(vec![started], idle_worker());
