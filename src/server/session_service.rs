@@ -6560,12 +6560,15 @@ ready_markers = ["ask anything"]
         assert!(inst.launches_agent_itself());
         assert_eq!(inst.ready_markers(), ["ask anything"]);
 
-        let _pane = start_terminal_pane(&inst, "echo 'ask anything'; exec sh", false);
+        let pane = start_terminal_pane(&inst, "echo 'ask anything'; exec sh", false);
+        let pane_id = crate::tmux::test_helpers::only_pane_id(pane.name());
+        let shell = crate::tmux::test_helpers::wait_for_pane_shell(&pane_id);
+        assert!(pane_text(&pane).contains("ask anything"));
         assert!(
             crate::server::api::sessions::ready_agent_session_for_automatic_input(&inst)
                 .unwrap()
                 .is_none(),
-            "a shell is not the agent, even with its marker on screen"
+            "a shell ({shell}) is not the agent, even with its marker on screen"
         );
     }
 
