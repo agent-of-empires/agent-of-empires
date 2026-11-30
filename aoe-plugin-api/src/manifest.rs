@@ -2177,8 +2177,8 @@ impl PluginManifest {
             }
             if let Some(acp) = &integration.acp {
                 check(
-                    self.api_version >= 33,
-                    format!("agent_integrations[{i}].acp requires api_version >= 33"),
+                    self.api_version >= 34,
+                    format!("agent_integrations[{i}].acp requires api_version >= 34"),
                 );
                 check(
                     self.capabilities
