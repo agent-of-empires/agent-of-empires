@@ -663,16 +663,27 @@ impl Instance {
     /// What the agent's input box in `pane` holds, read through its detection manifest. A pane
     /// that cannot be captured, or an agent with no `[input_line]` table, is `Unknown`.
     pub(crate) fn input_line_in(&self, session: &tmux::Session, pane: &str) -> tmux::InputLine {
+        self.input_line_and_screen_in(session, pane).0
+    }
+
+    /// [`Self::input_line_in`] with the coloured capture it read, so a caller can also look for
+    /// its own blockers in the same read instead of capturing the pane again.
+    fn input_line_and_screen_in(
+        &self,
+        session: &tmux::Session,
+        pane: &str,
+    ) -> (tmux::InputLine, Option<String>) {
         let tool = self.input_line_tool();
         if !tmux::detect::has_input_line(&tool) {
-            return tmux::InputLine::Unknown;
+            return (tmux::InputLine::Unknown, None);
         }
         let Ok(capture) = session.try_capture_pane_in(pane, 0) else {
-            return tmux::InputLine::Unknown;
+            return (tmux::InputLine::Unknown, None);
         };
         #[cfg(test)]
         tmux::test_helpers::after_input_captured(pane);
-        tmux::detect::input_line(&tool, &capture)
+        let line = tmux::detect::input_line(&tool, &capture);
+        (line, Some(capture))
     }
 
     /// What the input box in `capture`, a coloured capture of the agent's pane, holds.
@@ -696,21 +707,46 @@ impl Instance {
     /// Polls [`Self::input_line_in`] until the box reads empty. A first read that is `Empty` or
     /// `Unknown` passes at once, as for an agent with no input-line rule. Once a draft is seen,
     /// only an empty read that completes before `budget` runs out passes: an unreadable pane
-    /// proves nothing.
-    pub(crate) fn wait_for_input_line(
+    /// proves nothing. `blocked` decides on the plain screen each read came from: a match ends
+    /// the wait as [`tmux::InputLineWait::Blocked`] before the box's own state, so the read that
+    /// would let keys through is also the read that refuses them. Checking a separate capture
+    /// instead would leave the window the wait itself opens.
+    pub(crate) fn wait_for_input_line_unless(
         &self,
         session: &tmux::Session,
         pane: &str,
         budget: std::time::Duration,
-    ) -> bool {
+        mut blocked: impl FnMut(&str) -> bool,
+    ) -> tmux::InputLineWait {
         let deadline = std::time::Instant::now() + budget;
         #[cfg(test)]
         tmux::test_helpers::record_input_wait_deadline(pane, deadline);
         let mut drafted = false;
         loop {
-            match self.input_line_in(session, pane) {
-                tmux::InputLine::Empty => return !drafted || std::time::Instant::now() < deadline,
-                tmux::InputLine::Unknown if !drafted => return true,
+            let (line, screen) = self.input_line_and_screen_in(session, pane);
+            // An agent with no input-line rule is `Unknown` without a capture, but the
+            // caller's blockers still need the screen, so only this read pays for one.
+            let screen = match screen {
+                Some(screen) => Some(screen),
+                None if !tmux::detect::has_input_line(&self.input_line_tool()) => {
+                    session.try_capture_pane_in(pane, 0).ok()
+                }
+                None => None,
+            };
+            if let Some(screen) = screen {
+                if blocked(&tmux::utils::strip_ansi(&screen)) {
+                    return tmux::InputLineWait::Blocked;
+                }
+            }
+            match line {
+                tmux::InputLine::Empty => {
+                    return if !drafted || std::time::Instant::now() < deadline {
+                        tmux::InputLineWait::Cleared
+                    } else {
+                        tmux::InputLineWait::Busy
+                    };
+                }
+                tmux::InputLine::Unknown if !drafted => return tmux::InputLineWait::Cleared,
                 tmux::InputLine::Unknown => {}
                 tmux::InputLine::Draft => {
                     #[cfg(test)]
@@ -722,11 +758,11 @@ impl Instance {
             }
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
-                return false;
+                return tmux::InputLineWait::Busy;
             }
             std::thread::sleep(left.min(std::time::Duration::from_millis(200)));
             if std::time::Instant::now() >= deadline {
-                return false;
+                return tmux::InputLineWait::Busy;
             }
         }
     }

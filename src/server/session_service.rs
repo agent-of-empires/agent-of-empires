@@ -3246,24 +3246,6 @@ fn pane_accepts_automatic_input(
         .any(|marker| screen.contains(marker)))
 }
 
-/// The declared blocked marker showing on the pane, if there is one. A ready marker
-/// only says the input box is drawn: an agent that draws its own dialog over that box
-/// still shows it, so every automatic send checks this before typing.
-pub(crate) fn declared_block_in(
-    instance: &Instance,
-    tmux: &crate::tmux::Session,
-    pane: &str,
-) -> anyhow::Result<Option<TerminalPromptBlocker>> {
-    let capture = tmux.try_capture_pane_in(pane, 0)?;
-    #[cfg(test)]
-    crate::tmux::test_helpers::after_screen_captured(pane);
-    let screen = crate::tmux::utils::strip_ansi(&capture);
-    Ok(TerminalPromptBlocker::declared(
-        &instance.blocked_markers(),
-        &screen,
-    ))
-}
-
 /// Blocks until the terminal session's agent process is up (alive pane, not a
 /// bare shell) and its ready marker is showing. An agent without a ready marker
 /// is refused: stable output alone cannot tell a prompt from a dialog.
@@ -3334,8 +3316,18 @@ fn wait_for_terminal_agent(instance: &Instance, budget: std::time::Duration) -> 
         crate::server::api::sessions::ready_agent_pane_for_automatic_input(instance)?
     {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if !instance.wait_for_input_line(&tmux, &pane, remaining) {
-            return Err(TerminalPromptBlocker::InputLineBusy.into());
+        // The wait reads the pane until the box clears, so a declared dialog that appears
+        // during it is refused on that same read instead of after the box is already clear.
+        match instance.wait_for_input_line_unless(&tmux, &pane, remaining, |screen| {
+            TerminalPromptBlocker::declared(&blocked, screen).is_some()
+        }) {
+            crate::tmux::InputLineWait::Cleared => {}
+            crate::tmux::InputLineWait::Busy => {
+                return Err(TerminalPromptBlocker::InputLineBusy.into())
+            }
+            crate::tmux::InputLineWait::Blocked => {
+                return Err(TerminalPromptBlocker::DeclaredBlock.into())
+            }
         }
     }
     Ok(())
@@ -5968,12 +5960,13 @@ mod tests {
             }
             // A first read loads the detection manifest; the budget measures only the wait.
             let _ = inst.input_line_in(&session, &pane_id);
-            let got = inst.wait_for_input_line(
+            let got = inst.wait_for_input_line_unless(
                 &session,
                 &pane_id,
                 std::time::Duration::from_millis(budget_ms),
+                |_| false,
             );
-            assert_eq!(got, want, "{name}");
+            assert_eq!(got == crate::tmux::InputLineWait::Cleared, want, "{name}");
             let waited = drafts.try_recv().is_ok();
             assert_eq!(
                 waited,
@@ -6783,6 +6776,36 @@ blocked_markers = ["reached the concurrent session limit"]
             pane_text(&pane)
         );
         assert!(!crate::tmux::utils::strip_ansi(&pane_text(&pane)).contains("hello"));
+    }
+
+    /// A dialog that appears after the draft was first read still refuses: every
+    /// read in the wait checks the declarations before it lets the box's state
+    /// through, so the wait cannot hand a dialog the keys.
+    #[test]
+    #[serial_test::serial]
+    fn a_dialog_during_the_draft_wait_ends_it_blocked() {
+        if !crate::tmux::is_tmux_available() {
+            return;
+        }
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let mut inst = terminal_turn_instance("sess-wait-blocked", "term-wait-blocked", "unused");
+        inst.tool = "claude".into();
+        let pane = start_terminal_pane(&inst, INPUT_BOX_SCRIPT, false);
+        let pane_id = type_draft(&pane, "half typed");
+        let tmux = crate::tmux::Session::from_name(pane.name());
+        // The first read sees the draft alone, as it would while the dialog is
+        // still being drawn.
+        let mut reads = 0;
+        let waited = inst.wait_for_input_line_unless(
+            &tmux,
+            &pane_id,
+            std::time::Duration::from_secs(10),
+            |_| {
+                reads += 1;
+                reads > 1
+            },
+        );
+        assert_eq!(waited, crate::tmux::InputLineWait::Blocked);
     }
 
     /// A stored command for the agent's own binary, as a plugin launch writes

@@ -257,18 +257,26 @@ async fn send_terminal_message_inner(
                     &instance.ready_markers(),
                 )
                 .map_err(|_| TerminalNotRunning)?;
-            // Readiness says the box is drawn, not that it takes input: a dialog drawn over that
-            // box still shows the ready marker, so the plugin's declared blockers refuse here too.
-            if let Some(blocker) =
-                crate::server::session_service::declared_block_in(&instance, &session, &pane)?
-            {
-                return Err(anyhow::Error::new(blocker));
+            // The input-line wait reads the pane until the box clears, and readiness says the box
+            // is drawn rather than that it takes input, so the plugin's declared blockers are
+            // checked on that same read: a dialog can appear while the wait runs.
+            let blocked = instance.blocked_markers();
+            let waited =
+                instance.wait_for_input_line_unless(&session, &pane, target.draft_wait, |screen| {
+                    crate::server::session_service::TerminalPromptBlocker::declared(
+                        &blocked, screen,
+                    )
+                    .is_some()
+                });
+            match waited {
+                crate::tmux::InputLineWait::Cleared => {}
+                crate::tmux::InputLineWait::Busy => return Err(anyhow::Error::new(InputLineBusy)),
+                crate::tmux::InputLineWait::Blocked => {
+                    return Err(anyhow::Error::new(
+                        crate::server::session_service::TerminalPromptBlocker::DeclaredBlock,
+                    ))
+                }
             }
-            // Typed after a person's unsent text, the message would merge with it on Enter.
-            anyhow::ensure!(
-                instance.wait_for_input_line(&session, &pane, target.draft_wait),
-                InputLineBusy
-            );
             session.send_keys_to_pane(&pane, &message, instance.send_keys_enter_delay())?;
             anyhow::Ok((instance, ownership))
         })
