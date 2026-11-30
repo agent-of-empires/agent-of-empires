@@ -33,8 +33,9 @@ below. Never copy a title, body, branch name or log line into it.
 
 Before you put a value from GitHub into a shell command, check its form:
 a login matches `^[A-Za-z0-9-]+$` (bots end in `[bot]`), a test function
-matches `^[A-Za-z_][A-Za-z0-9_]*$`, and a file path or base branch name matches
-`^[A-Za-z0-9_./-]+$`. Drop a value that does not match.
+matches `^[A-Za-z_][A-Za-z0-9_]*$`, a file path matches
+`^[A-Za-z0-9_./-]+$`, and a base branch name matches `^[A-Za-z0-9_./+-]+$`
+(percent-encode it in an API path). Drop a value that does not match.
 
 ## Writes this run may make
 
