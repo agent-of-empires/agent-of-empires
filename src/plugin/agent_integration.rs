@@ -202,13 +202,16 @@ pub(crate) fn acp_declaration_applies(
     plugin: &super::LoadedPlugin,
     entry: &AgentIntegrationContribution,
 ) -> bool {
-    let reserved = if super::bundled_agents::contains(&entry.tool) {
-        (!plugin.manifest.id.is_reserved_namespace()).then_some(entry.tool.as_str())
+    let (reserved, reason) = if super::bundled_agents::contains(&entry.tool) {
+        (
+            (!plugin.manifest.id.is_reserved_namespace()).then_some(entry.tool.as_str()),
+            "only plugin ids in the reserved aoe.* or agent-of-empires.* namespace can replace a bundled fallback",
+        )
     } else {
-        reserved_builtin(&entry.tool)
+        (reserved_builtin(&entry.tool), NAME_COLLISION)
     };
     if let Some(builtin) = reserved {
-        warn_reserved(plugin.id(), &entry.tool, builtin);
+        warn_reserved(plugin.id(), &entry.tool, builtin, reason);
     }
     reserved.is_none()
 }
