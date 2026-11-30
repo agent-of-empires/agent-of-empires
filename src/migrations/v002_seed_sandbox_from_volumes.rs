@@ -5,8 +5,13 @@
 
 use anyhow::Result;
 use std::path::Path;
-use std::process::{Child, Command, ExitStatus};
+use std::process::{Command, Stdio};
+use std::time::Duration;
 use tracing::info;
+
+use crate::process::run_with_timeout;
+
+const DOCKER_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Mapping from legacy named volume to the host-relative sandbox directory.
 struct VolumeMigration {
@@ -38,13 +43,12 @@ const VOLUME_MIGRATIONS: &[VolumeMigration] = &[
     },
 ];
 
-/// Check whether Docker is available and the daemon is running.
-fn docker_available() -> bool {
-    Command::new("docker")
-        .arg("info")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+/// Check whether Docker is available and the daemon is running. A hung
+/// daemon counts as unavailable.
+fn docker_available(timeout: Duration) -> bool {
+    let mut cmd = Command::new("docker");
+    cmd.arg("info").stdin(Stdio::null());
+    matches!(run_with_timeout(&mut cmd, timeout), Ok(Some(o)) if o.status.success())
 }
 
 /// Check whether a named Docker volume exists.
@@ -156,30 +160,8 @@ fn merge_into(src: &Path, dest: &Path) -> Result<u32> {
     Ok(count)
 }
 
-/// Wait for a child process with a timeout. Kills the process if it exceeds the deadline.
-fn wait_with_timeout(
-    mut child: Child,
-    timeout: std::time::Duration,
-) -> std::io::Result<ExitStatus> {
-    let start = std::time::Instant::now();
-    loop {
-        match child.try_wait()? {
-            Some(status) => return Ok(status),
-            None if start.elapsed() >= timeout => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "process timed out",
-                ));
-            }
-            None => std::thread::sleep(std::time::Duration::from_millis(200)),
-        }
-    }
-}
-
 pub fn run() -> Result<()> {
-    if !docker_available() {
+    if !docker_available(DOCKER_PROBE_TIMEOUT) {
         info!("Docker not available, skipping volume migration");
         return Ok(());
     }
@@ -200,12 +182,11 @@ pub fn run() -> Result<()> {
             // Try pulling alpine as a last resort, with a timeout so we don't hang
             // on slow/absent networks.
             info!("No local images found, attempting to pull alpine (15s timeout)");
-            let pull = Command::new("docker")
-                .args(["pull", "alpine"])
-                .spawn()
-                .and_then(|child| wait_with_timeout(child, std::time::Duration::from_secs(15)));
+            let mut pull = Command::new("docker");
+            pull.args(["pull", "alpine"]).stdin(Stdio::null());
+            let pull = run_with_timeout(&mut pull, Duration::from_secs(15));
             match pull {
-                Ok(status) if status.success() => "alpine".to_string(),
+                Ok(Some(out)) if out.status.success() => "alpine".to_string(),
                 _ => {
                     tracing::warn!(target: "migrations",
                         "No container images available for volume migration. \
@@ -264,4 +245,55 @@ pub fn run() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use serial_test::serial;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Instant;
+    use tempfile::TempDir;
+
+    #[test]
+    fn merge_into_copies_recurses_and_keeps_existing() {
+        let src = TempDir::new().unwrap();
+        let dest = TempDir::new().unwrap();
+        std::fs::write(src.path().join("new.txt"), "src new").unwrap();
+        std::fs::write(src.path().join("both.txt"), "src both").unwrap();
+        std::fs::create_dir_all(src.path().join("a/b")).unwrap();
+        std::fs::write(src.path().join("a/b/deep.txt"), "src deep").unwrap();
+        std::fs::write(dest.path().join("both.txt"), "dest both").unwrap();
+
+        let count = merge_into(src.path(), dest.path()).unwrap();
+
+        assert_eq!(count, 2);
+        let read = |p: &str| std::fs::read_to_string(dest.path().join(p)).unwrap();
+        assert_eq!(read("new.txt"), "src new");
+        assert_eq!(read("a/b/deep.txt"), "src deep");
+        assert_eq!(read("both.txt"), "dest both");
+        assert_eq!(merge_into(src.path(), dest.path()).unwrap(), 0);
+    }
+
+    #[test]
+    #[serial]
+    fn docker_probe_is_bounded() {
+        let bin = TempDir::new().unwrap();
+        let script = bin.path().join("docker");
+        std::fs::write(&script, "#!/bin/sh\nsleep 3\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let old_path = std::env::var_os("PATH").unwrap_or_default();
+        let mut paths = vec![bin.path().to_path_buf()];
+        paths.extend(std::env::split_paths(&old_path));
+        std::env::set_var("PATH", std::env::join_paths(paths).unwrap());
+
+        let start = Instant::now();
+        let available = docker_available(Duration::from_millis(300));
+        let elapsed = start.elapsed();
+        std::env::set_var("PATH", old_path);
+
+        assert!(!available);
+        assert!(elapsed < Duration::from_secs(2), "probe took {elapsed:?}");
+    }
 }
