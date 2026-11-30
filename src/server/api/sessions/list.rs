@@ -218,14 +218,12 @@ pub(crate) async fn project_sessions(
             // A terminal row's tool a plugin declares: a custom agent of that name shadows it.
             let (session_cfg, _) =
                 session_cfg_cache.profile_config(&inst.source_profile, &inst.project_path);
-            let profile = crate::acp::agent_profiles::resolve_for(
+            resp.agent_profile = crate::acp::agent_profiles::wire_for(
                 crate::plugin::registry(),
                 agent_key,
                 crate::acp::agent_profiles::custom_agent_names(session_cfg),
-            )
-            .profile;
-            resp.agent_profile =
-                crate::acp::agent_profiles::to_wire(&profile, profile.probe_fullscreen(&probes));
+                &probes,
+            );
             resp.claude_fullscreen = inst.tool == "claude" && resp.agent_profile.fullscreen;
         }
         // Only a terminal session that could switch needs the setting resolved.

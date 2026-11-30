@@ -4215,9 +4215,23 @@ command = "acme-omp-shim"
         session
             .custom_agents
             .insert("fresh".into(), "my-fresh".into());
-        assert!(client_profile(registry, "fresh", &session)
+        assert!(client_profile(registry.clone(), "fresh", &session)
             .subagent_tool_names
             .is_empty());
+
+        // The wire profile every endpoint serves goes through the same names.
+        let probes = crate::json_probe::Memo::default();
+        let wire = |session: &crate::session::config::SessionConfig| {
+            crate::acp::agent_profiles::wire_for(
+                registry.clone(),
+                "fresh",
+                crate::acp::agent_profiles::custom_agent_names(session),
+                &probes,
+            )
+        };
+        assert!(wire(&session).subagent_tool_names.is_empty());
+        let plugin_only = crate::session::config::SessionConfig::default();
+        assert_eq!(wire(&plugin_only).subagent_tool_names, ["Reset"]);
     }
 
     #[test]

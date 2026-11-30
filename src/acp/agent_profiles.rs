@@ -613,6 +613,18 @@ pub fn resolve_for<'a>(
     }
 }
 
+/// The profile clients are shown for `key`, as [`resolve_for`] with the session's custom
+/// agents. Every endpoint that serves `agent_profile` builds it here.
+pub(crate) fn wire_for<'a>(
+    registry: Arc<crate::plugin::PluginRegistry>,
+    key: &str,
+    custom_names: impl IntoIterator<Item = &'a str>,
+    probes: &crate::json_probe::Memo,
+) -> AgentProfileWire {
+    let profile = resolve_for(registry, key, custom_names).profile;
+    to_wire(&profile, profile.probe_fullscreen(probes))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
