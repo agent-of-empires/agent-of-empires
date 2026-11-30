@@ -6,7 +6,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
+import { fetchProfileAgents } from "../../../lib/api";
 import { SessionWizard, type WizardPrefill } from "../SessionWizard";
+import { agent } from "./fixtures";
 
 async function clickLaunch(getByText: (m: RegExp) => HTMLElement) {
   const button = getByText(/Launch session/).closest("button") as HTMLButtonElement;
@@ -127,6 +129,7 @@ describe("project agent on the remembered last-used path", () => {
   });
 
   it("starts on the project's agent over the profile's default", async () => {
+    vi.mocked(fetchProfileAgents).mockResolvedValue([agent("claude"), agent("codex")]);
     fetchSettings.mockResolvedValue({ session: { default_tool: "claude" } });
     fetchProjects.mockResolvedValue(project({ default_tool: "codex" }));
     const { getByText } = renderWizard();
@@ -138,6 +141,7 @@ describe("project agent on the remembered last-used path", () => {
   });
 
   it("keeps the profile's agent for a project that sets none", async () => {
+    vi.mocked(fetchProfileAgents).mockResolvedValue([agent("opencode")]);
     fetchSettings.mockResolvedValue({ session: { default_tool: "opencode" } });
     fetchProjects.mockResolvedValue(project());
     const { getByText } = renderWizard();

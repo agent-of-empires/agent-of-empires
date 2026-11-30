@@ -326,6 +326,7 @@ export function SessionWizard({
   const issueText = prefill?.source?.text ?? restore?.issueText;
   const [state, dispatch] = useReducer(reducer, {
     data: restore?.data ?? initialWizardData(prefill, nameOnly),
+    servedProfile: servedProfile ?? "",
     isSubmitting: false,
     error: null,
     failure: restore?.failure ?? null,

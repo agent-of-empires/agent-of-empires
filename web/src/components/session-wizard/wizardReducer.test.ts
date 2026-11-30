@@ -3,9 +3,10 @@ import { describe, expect, it } from "vitest";
 import type { CreateStage } from "../../lib/types";
 import { agentsView, initialData, reducer, type Action, type WizardData, type WizardState } from "./wizardReducer";
 
-function makeState(data: Partial<WizardData> = {}): WizardState {
+function makeState(data: Partial<WizardData> = {}, servedProfile = ""): WizardState {
   return {
     data: { ...initialData, ...data },
+    servedProfile,
     isSubmitting: false,
     error: null,
     failure: null,
@@ -417,6 +418,30 @@ describe("tool ownership across profile loads", () => {
     expect(loaded.data).toMatchObject({ tool: "claude", baseTool: "claude", profileToolDefault: "" });
     // A project with no agent of its own falls back to the profile default, not to `gemini`.
     expect(reducer(loaded, { type: "SEED_PROJECT_OVERRIDES", overrides: undefined }).data.tool).toBe("claude");
+  });
+
+  it("checks a project agent against the list loaded for the served profile", () => {
+    const claude = { name: "claude" } as WizardState["agents"][number];
+    // No profile is picked, so the wizard loads the served one's agents under its name.
+    const state = reducer(makeState({ path: "/repo" }, "work"), {
+      type: "SET_AGENTS",
+      agents: [claude],
+      agentsFor: "work",
+      agentsProject: "",
+    });
+    const seeded = reducer(state, { type: "SEED_PROJECT_OVERRIDES", overrides: { default_tool: "custom-a" } });
+    expect(seeded.data).toMatchObject({ tool: "claude", baseTool: "claude", projectToolOverride: undefined });
+  });
+
+  it("replaces a profile default the arriving list does not offer, with no remembered tool", () => {
+    const claude = { name: "claude" } as WizardState["agents"][number];
+    const seeded = run(makeState({ path: "/repo" }), defaults({ tool: "gemini" }), {
+      type: "SEED_PROJECT_OVERRIDES",
+      overrides: undefined,
+    });
+    expect(seeded.data).toMatchObject({ tool: "gemini", baseTool: "gemini", profileToolDefault: "gemini" });
+    const loaded = reducer(seeded, { type: "SET_AGENTS", agents: [claude], agentsFor: "", agentsProject: "" });
+    expect(loaded.data).toMatchObject({ tool: "claude", baseTool: "claude", profileToolDefault: "" });
   });
 
   it("leaves a project for Scratch with a fallback a late settings response cannot poison", () => {

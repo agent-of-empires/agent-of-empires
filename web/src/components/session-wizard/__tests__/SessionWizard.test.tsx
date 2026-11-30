@@ -1290,6 +1290,7 @@ describe("SessionWizard Docker readiness", () => {
 
   it("holds a sandboxed Launch for the probe, then reports an unavailable runtime", async () => {
     const answer = pendingProbe();
+    vi.mocked(fetchProfileAgents).mockResolvedValue([agent("opencode")]);
     vi.mocked(fetchSettings).mockResolvedValueOnce({ session: { default_tool: "opencode" }, sandbox: {} } as never);
     renderWizard({ path: "/tmp/proj", sandboxEnabled: true });
     // The seeded defaults are applied, so only the Docker probe can still hold Launch.
