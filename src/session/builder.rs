@@ -1454,8 +1454,18 @@ pub mod structured {
         if choice.sandboxed {
             return Ok(());
         }
-        let resolved = crate::acp::agent_registry::AgentRegistry::with_defaults()
-            .resolve_spec(agent, &config.session)
+        // Check the adapter a spawn runs: the picker's key, which `agent_acp_cmd` and
+        // `agent_detect_as` can resolve to a different row than the tool's own name.
+        let registry = crate::acp::agent_registry::AgentRegistry::with_defaults();
+        let picked = crate::acp::pick_acp_agent_name(
+            &registry,
+            &config.session,
+            &config.acp,
+            choice.tool,
+            choice.agent_name,
+        );
+        let resolved = registry
+            .resolve_spec(&picked, &config.session)
             .map_err(|e| {
                 StructuredChoiceError::NotCapable(format!(
                     "invalid [session.agent_acp_cmd] for `{agent}`: {e}"
@@ -1477,7 +1487,7 @@ pub mod structured {
         if let Some(ovr) = crate::acp::supervisor::command_override_for_spawn(choice.tool, &command)
         {
             crate::acp::supervisor::apply_agent_command_override(
-                agent,
+                &picked,
                 spec_from_registry,
                 &ovr,
                 &mut spec,
