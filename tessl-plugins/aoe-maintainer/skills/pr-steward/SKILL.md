@@ -83,8 +83,9 @@ gh pr checks <n> -R $REPO --required --json name,bucket
 
 `gh pr checks --required` reports the current head's required checks only.
 Advisory checks (such as Tessl Reviewer) and runs superseded by a newer
-attempt never appear in it. If it reports no required
-checks, treat the PR as having none. Check states, by `bucket`:
+attempt never appear in it. An empty report is unknown, not "no required
+checks": a required check that has not started is missing from it, so rely on
+`mergeStateStatus` below. Check states, by `bucket`:
 
 - **green**: `pass` or `skipping`.
 - **red**: `fail` or `cancel`.
@@ -106,7 +107,9 @@ once with `gh pr view <n> -R $REPO --json mergeable`. If it is still
 A PR is ready when all of these hold:
 
 - `reviewDecision` is `APPROVED`;
-- `mergeStateStatus` is `CLEAN`, which means GitHub's merge requirements
+- `mergeStateStatus` is `CLEAN` and `headRefOid` is unchanged when read again
+  with `gh pr view <n> -R $REPO --json mergeStateStatus,headRefOid`, which
+  means GitHub's merge requirements
   and the required checks pass on the current head;
 - `mergeable` is `MERGEABLE`;
 - it is not in the merge queue:
