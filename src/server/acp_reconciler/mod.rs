@@ -1542,14 +1542,14 @@ mod tests {
         }
     }
 
-    /// Config resolves and the held ids that remain after one pass, on this thread.
+    /// Config resolves and the ids one pass releases, on this thread.
     #[cfg(unix)]
     fn run_login_pass(pass: &LoginPass) -> (usize, Vec<String>) {
         use crate::session::config::profile_config::RESOLVES;
         let _entered = pass._runtime.enter();
         RESOLVES.with(|n| n.set(0));
-        let held = logged_in_ids(&pass.state, pass.rows.clone());
-        (RESOLVES.with(|n| n.get()), held)
+        let released = logged_in_ids(&pass.state, pass.rows.clone());
+        (RESOLVES.with(|n| n.get()), released)
     }
 
     /// Prints config resolves and wall time of one login pass. Run with
@@ -1597,9 +1597,9 @@ mod tests {
         let mut pass = login_pass(3, 1);
         pass.rows[1].1.as_mut().unwrap().sandbox_info = None;
         pass.rows[2].1 = None;
-        let (_, held) = run_login_pass(&pass);
+        let (_, released) = run_login_pass(&pass);
         assert_eq!(
-            held,
+            released,
             ["s-pass-1", "s-pass-2"],
             "only the sandboxed row stays held"
         );
@@ -1610,8 +1610,8 @@ mod tests {
                 .path()
                 .join(".claude/sandbox-v2/.credentials.json"),
         );
-        let (_, held) = run_login_pass(&pass);
-        assert_eq!(held.len(), 3, "the credential releases every session");
+        let (_, released) = run_login_pass(&pass);
+        assert_eq!(released.len(), 3, "the credential releases every session");
     }
 
     #[cfg(unix)]
@@ -1626,8 +1626,8 @@ mod tests {
                 .path()
                 .join(".claude/sandbox-v2/.credentials.json"),
         );
-        let (_, held) = run_login_pass(&pass);
-        assert_eq!(held, ["s-pass-0"], "the unreadable profile stays held");
+        let (_, released) = run_login_pass(&pass);
+        assert_eq!(released, ["s-pass-0"], "the unreadable profile stays held");
     }
 
     #[cfg(unix)]

@@ -2493,8 +2493,8 @@ esac
         samples[samples.len() / 2]
     }
 
-    /// Run with `--ignored --nocapture`: how late a Tokio worker runs while the credential
-    /// lock is held elsewhere.
+    /// Run with `cargo nextest run --run-ignored only --no-capture`: how late a Tokio worker
+    /// runs while the credential lock is held elsewhere.
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial(sandbox_login_helper)]
     #[ignore = "measurement, not a check"]
