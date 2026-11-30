@@ -216,7 +216,7 @@ impl AgentRegistry {
                     .cloned()
             })
             .collect();
-        for (plugin, tool, acp) in &candidates {
+        for (index, (plugin, tool, acp)) in candidates.iter().enumerate() {
             let ambiguous = std::iter::once(&acp.id)
                 .chain(&acp.aliases)
                 .any(|name| claims(name) > 1)
@@ -224,11 +224,23 @@ impl AgentRegistry {
                     .iter()
                     .filter(|(_, other, _)| other == tool)
                     .count()
-                    > 1;
+                    > 1
+                || candidates
+                    .iter()
+                    .enumerate()
+                    .filter(|(other, _)| *other != index)
+                    .any(|(_, (_, other_tool, other))| {
+                        (!reserved.contains(*tool)
+                            && (other.id == *tool || other.aliases.iter().any(|a| a == tool)))
+                            || (!reserved.contains(*other_tool)
+                                && std::iter::once(&acp.id)
+                                    .chain(&acp.aliases)
+                                    .any(|name| name == other_tool))
+                    });
             if ambiguous {
                 if first_warning(plugin.id(), &acp.id, "ambiguous") {
                     tracing::warn!(target: "plugin.agents", plugin = plugin.id(), %tool, agent = %acp.id,
-                        "ACP agent id, alias or tool is claimed by more than one plugin; ignoring it");
+                        "ACP agent id, alias or tool is claimed by more than one declaration; ignoring it");
                 }
                 continue;
             }
@@ -712,6 +724,7 @@ mod tests {
                 ("zzb", "two", &["shared"][..]),
             ),
             (("zza", "one", &[][..]), ("zza", "two", &[][..])),
+            (("zza", "one", &["zzzeta"][..]), ("zzb", "zzzeta", &[][..])),
         ] {
             let registry = registry_of(vec![
                 acp_plugin("acme.a", a.0, a.1, a.2, &dir),
@@ -1020,7 +1033,7 @@ mod tests {
 
     #[test]
     fn default_env_allowlists_come_from_the_binarys_catalog_entry() {
-        let reg = AgentRegistry::with_defaults();
+        let reg = registry_of(Vec::new());
         for (name, spec) in reg.list() {
             let catalog = env_allowlist_for(&spec.command);
             let want = (!catalog.is_empty()).then(|| strings(catalog));
