@@ -151,7 +151,7 @@ impl ProxyCompat {
             return Err(format!("adapter `{}` is not supported", info.name));
         }
         if let Some(req) = &self.version_req {
-            let version = semver::Version::parse(info.version.trim())
+            let version = parse_adapter_version(&info.version)
                 .map_err(|_| format!("adapter version `{}` is not valid semver", info.version))?;
             if !req.matches(&version) {
                 return Err(format!("adapter version {version} does not satisfy {req}"));
@@ -159,6 +159,11 @@ impl ProxyCompat {
         }
         Ok(())
     }
+}
+
+/// Adapters may report `v1.2.3`; semver rejects the prefix.
+fn parse_adapter_version(raw: &str) -> Result<semver::Version, semver::Error> {
+    semver::Version::parse(raw.trim().trim_start_matches('v'))
 }
 
 /// Why aoe refuses a session after a successful `initialize`; the same
@@ -290,7 +295,7 @@ pub fn validate(expected: ExpectedAgent, init: &InitializeResponse) -> Result<()
             }
             return Ok(());
         }
-        let parsed = match semver::Version::parse(raw) {
+        let parsed = match parse_adapter_version(raw) {
             Ok(v) => v,
             Err(_) => {
                 return Err(StartupError::UnparseableAgentVersion {
@@ -447,6 +452,7 @@ mod tests {
             ),
             (ClaudeAgentAcp, Some((CLAUDE, "999.0.0")), None),
             (ClaudeAgentAcp, Some((CLAUDE, "0.103.0+build")), None),
+            (ClaudeAgentAcp, Some((CLAUDE, "v0.103.0")), None),
             (ClaudeAgentAcp, None, Some("missing_agent_info")),
             (
                 ClaudeAgentAcp,
@@ -572,20 +578,33 @@ mod tests {
             PiAcp,
             Other,
         ] {
-            for protocol in [ProtocolVersion::V0, future.clone()] {
+            for protocol in [ProtocolVersion::V0, future] {
                 // Valid name and version, so only the protocol can fail.
                 let info = match agent {
                     ClaudeAgentAcp => Some((CLAUDE, "999.0.0")),
                     OpenCode => Some(("OpenCode", "999.0.0")),
                     _ => None,
                 };
-                let err = validate(agent, &init_with(protocol.clone(), info)).unwrap_err();
+                let err = validate(agent, &init_with(protocol, info)).unwrap_err();
                 assert_eq!(
                     err.kind(),
                     "unsupported_protocol_version",
                     "{agent:?} {protocol:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn proxy_compat_accepts_v_prefixed_versions() {
+        let compat = ProxyCompat {
+            agent_names: Vec::new(),
+            version_req: Some(semver::VersionReq::parse(">=1.0.0").unwrap()),
+        };
+        // (reported version, accepted)
+        for (version, ok) in [("1.2.0", true), ("v1.2.0", true), ("v0.9.0", false)] {
+            let info = Implementation::new("adapter", version);
+            assert_eq!(compat.check(Some(&info)).is_ok(), ok, "{version}");
         }
     }
 
