@@ -1865,9 +1865,9 @@ const BUNDLE_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 ///   user in a workspace with default settings and no projects, which is the
 ///   exact confusion the bundle exists to remove, so the boot fails loudly and
 ///   CityHall surfaces it as a workspace that would not start.
-/// - **A cached bundle exists**, so the workspace is already configured. A
-///   transient CityHall outage must not brick it, so this warns and serves with
-///   what is on disk.
+/// - **A cached bundle exists**, meaning a bundle was applied before, even if
+///   some projects failed to clone. A transient CityHall outage must not brick
+///   the workspace, so this warns and serves with what is on disk.
 ///
 /// A bundle that arrives but is malformed or carries an unknown settings key is
 /// fatal either way: that is an admin error, and swallowing it would leave the
@@ -1918,12 +1918,10 @@ async fn apply_cityhall_bundle() -> Result<()> {
         tracing::warn!(target: "serve.cityhall", "{failure}");
     }
 
-    // Cache only a bundle that fully applied, so a failed one is not remembered as the
-    // running configuration. Owner-only: it holds the git token and MCP headers.
-    if report.failures.is_empty() {
-        if let Err(e) = cityhall_bundle::write_owner_only(&cache, &raw) {
-            tracing::warn!(target: "serve.cityhall", error = %e, "could not cache the bundle");
-        }
+    // Soft failures stay in the report; the cache only marks that an apply completed.
+    // Owner-only: it holds the git token and MCP headers.
+    if let Err(e) = cityhall_bundle::write_owner_only(&cache, &raw) {
+        tracing::warn!(target: "serve.cityhall", error = %e, "could not cache the bundle");
     }
     Ok(())
 }
@@ -3329,6 +3327,61 @@ mod tests {
             matches!(error.downcast_ref::<crate::daemon::DaemonClientError>(),
             Some(crate::daemon::DaemonClientError::Status { status, .. }) if *status == reqwest::StatusCode::FORBIDDEN)
         );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn cityhall_cache_survives_a_failed_project_clone_and_an_outage() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _home = crate::session::test_support::isolate_app_dir();
+        let cache = crate::session::cityhall_bundle::cache_path().unwrap();
+
+        // No cache and no server: a first boot must fail.
+        let down = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let down_url = format!("http://{}/bundle", down.local_addr().unwrap());
+        drop(down);
+        let _env = crate::session::test_support::EnvGuard::set(&[(BUNDLE_URL_ENV, down_url)])
+            .and_set(BUNDLE_TOKEN_ENV, "t");
+        assert!(apply_cityhall_bundle().await.is_err());
+        assert!(!cache.exists());
+
+        // Boot 1: the bundle applies but its project cannot be cloned.
+        let missing = _home.path().join("no-such-remote");
+        let body = format!(
+            "schema_version = 1\n[[projects]]\nname = \"p\"\nremote = \"{}\"\n",
+            missing.display()
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/bundle", listener.local_addr().unwrap());
+        let served = body.clone();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            assert!(stream.read(&mut request).await.unwrap() > 0);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{served}",
+                served.len()
+            );
+            stream.write_all(head.as_bytes()).await.unwrap();
+        });
+        let boot1 = crate::session::test_support::EnvGuard::set(&[(BUNDLE_URL_ENV, url)]);
+        apply_cityhall_bundle().await.unwrap();
+        server.await.unwrap();
+        assert!(!crate::session::get_app_dir()
+            .unwrap()
+            .join("repos/p")
+            .exists());
+        assert_eq!(std::fs::read_to_string(&cache).unwrap(), body);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&cache).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        // Boot 2: the service is down, the cache lets the workspace start.
+        drop(boot1);
+        apply_cityhall_bundle().await.unwrap();
     }
 
     #[test]
