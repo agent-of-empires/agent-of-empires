@@ -484,7 +484,12 @@ pub(crate) fn pick_acp_agent_name_with_default(
         return base;
     }
     if let Some(agent) = registry.for_tool(tool) {
-        return agent.id.clone();
+        // A spawn applies `agent_detect_as` to the id it is given, so name the row by its
+        // tool when the user's entry for that id would send it to another row.
+        let diverted = registry
+            .inherited_base(&agent.id, &session.agent_detect_as)
+            .is_some();
+        return if diverted { tool } else { &agent.id }.to_string();
     }
     default_agent.to_string()
 }
@@ -840,7 +845,7 @@ mod tests {
             // The user's command for the tool outranks the plugin paired to it.
             ("zzzeta", "zzzeta"),
             ("mine", "claude"),
-            ("zzmine", "mine"),
+            ("zzmine", "zzmine"),
             ("claude", "claude"),
         ] {
             assert_eq!(
@@ -849,6 +854,11 @@ mod tests {
                 "{tool}"
             );
         }
+        // The picked name launches the plugin row, not the base the user mapped its id to.
+        let picked = pick_acp_agent_name(&registry, &session, &acp, "zzmine", None);
+        let launched = registry.resolve_spec(&picked, &session).unwrap().unwrap();
+        assert_eq!(launched.spec.command, "zzmine");
+        assert!(launched.proxy.is_some());
         // Without the user's config the plugin answers.
         let bare = crate::session::config::SessionConfig::default();
         assert_eq!(
