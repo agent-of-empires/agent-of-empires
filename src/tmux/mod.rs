@@ -59,6 +59,7 @@ pub mod test_support {
 }
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 #[cfg(test)]
@@ -117,45 +118,70 @@ fn tmux_socket() -> Option<TmuxSocket> {
     static SOCKET: OnceLock<Option<TmuxSocket>> = OnceLock::new();
     SOCKET
         .get_or_init(|| {
-            if let Some(explicit) = std::env::var_os(TMUX_SOCKET_ENV) {
-                if !explicit.is_empty() {
-                    return Some(TmuxSocket::Path(PathBuf::from(explicit)));
-                }
-            }
-            if let Some(path) = build_isolation_socket() {
-                return Some(TmuxSocket::Path(path));
-            }
-            socket_from_config_name(configured_socket_name())
+            let env = std::env::var_os(TMUX_SOCKET_ENV);
+            // Per-process so concurrent test binaries never share a server.
+            #[cfg(test)]
+            let env = env.filter(|v| !v.is_empty()).or_else(|| {
+                Some(
+                    std::env::temp_dir()
+                        .join(format!("aoe-unit-test-tmux-{}.sock", std::process::id()))
+                        .into_os_string(),
+                )
+            });
+            resolve_socket(env, BUILD_KIND, debug_app_dir(), configured_socket_name())
         })
         .clone()
 }
 
-/// The build-specific isolation socket path, if this build forces one. Test
-/// and debug builds get their own server so they can never poison an installed
-/// release build's shared tmux server (#2608). Release builds return `None` so
-/// the user's `tmux.socket_name` setting (or the default socket) applies.
-fn build_isolation_socket() -> Option<PathBuf> {
-    #[cfg(test)]
-    {
-        // Per-process so concurrent test binaries never share a server.
-        return Some(
-            std::env::temp_dir().join(format!("aoe-unit-test-tmux-{}.sock", std::process::id())),
-        );
+/// Which socket namespace this binary belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuildKind {
+    Release,
+    Debug,
+}
+
+const BUILD_KIND: BuildKind = if cfg!(debug_assertions) {
+    BuildKind::Debug
+} else {
+    BuildKind::Release
+};
+
+/// The pure resolution behind [`tmux_socket`]: `env_socket` is the
+/// `AOE_TMUX_SOCKET` value, `app_dir` the debug build's app directory (`None`
+/// if unavailable) and `configured_name` the `tmux.socket_name` setting.
+fn resolve_socket(
+    env_socket: Option<OsString>,
+    kind: BuildKind,
+    app_dir: Option<PathBuf>,
+    configured_name: Option<String>,
+) -> Option<TmuxSocket> {
+    if let Some(explicit) = env_socket.filter(|v| !v.is_empty()) {
+        return Some(TmuxSocket::Path(PathBuf::from(explicit)));
     }
-    #[cfg(all(not(test), debug_assertions))]
-    {
-        match crate::session::get_app_dir() {
-            Ok(dir) => return Some(dir.join("tmux.sock")),
-            Err(e) => tracing::warn!(
+    if let (BuildKind::Debug, Some(dir)) = (kind, app_dir) {
+        return Some(TmuxSocket::Path(dir.join("tmux.sock")));
+    }
+    socket_from_config_name(configured_name)
+}
+
+/// The app directory a debug build isolates its tmux socket in. `None` for
+/// release and unit-test builds, or when the directory cannot be resolved.
+fn debug_app_dir() -> Option<PathBuf> {
+    if BUILD_KIND == BuildKind::Release || cfg!(test) {
+        return None;
+    }
+    match crate::session::get_app_dir() {
+        Ok(dir) => Some(dir),
+        Err(e) => {
+            tracing::warn!(
                 target: "tmux.socket",
                 error = %e,
                 "get_app_dir() failed; debug build falling back to tmux's default socket, \
                  which a dev build can share with (and poison for) release (#2608)"
-            ),
+            );
+            None
         }
     }
-    #[allow(unreachable_code)]
-    None
 }
 
 /// The user-configured tmux socket name (`tmux.socket_name`), if any.
@@ -274,27 +300,35 @@ fn tmux_query_command_for_socket(socket: &str) -> Command {
     cmd
 }
 
+struct Prefixes {
+    session: &'static str,
+    terminal: &'static str,
+    container_terminal: &'static str,
+    tool: &'static str,
+}
+
+const fn prefixes(kind: BuildKind) -> Prefixes {
+    match kind {
+        BuildKind::Release => Prefixes {
+            session: "aoe_",
+            terminal: "aoe_term_",
+            container_terminal: "aoe_cterm_",
+            tool: "aoe_tool_",
+        },
+        BuildKind::Debug => Prefixes {
+            session: "aoe_dev_",
+            terminal: "aoe_dev_term_",
+            container_terminal: "aoe_dev_cterm_",
+            tool: "aoe_dev_tool_",
+        },
+    }
+}
+
 // Debug builds use a separate socket and prefix so dev and release sessions never mix.
-pub const SESSION_PREFIX: &str = if cfg!(debug_assertions) {
-    "aoe_dev_"
-} else {
-    "aoe_"
-};
-pub const TERMINAL_PREFIX: &str = if cfg!(debug_assertions) {
-    "aoe_dev_term_"
-} else {
-    "aoe_term_"
-};
-pub const CONTAINER_TERMINAL_PREFIX: &str = if cfg!(debug_assertions) {
-    "aoe_dev_cterm_"
-} else {
-    "aoe_cterm_"
-};
-pub const TOOL_PREFIX: &str = if cfg!(debug_assertions) {
-    "aoe_dev_tool_"
-} else {
-    "aoe_tool_"
-};
+pub const SESSION_PREFIX: &str = prefixes(BUILD_KIND).session;
+pub const TERMINAL_PREFIX: &str = prefixes(BUILD_KIND).terminal;
+pub const CONTAINER_TERMINAL_PREFIX: &str = prefixes(BUILD_KIND).container_terminal;
+pub const TOOL_PREFIX: &str = prefixes(BUILD_KIND).tool;
 
 #[derive(Debug, Clone)]
 pub enum ToolPaneOwner {
@@ -4893,6 +4927,97 @@ mod tests {
             let got = socket_from_config_name(configured.map(str::to_string));
             assert_eq!(got, want, "{configured:?}");
         }
+    }
+
+    #[test]
+    fn resolve_socket_picks_the_namespace_per_build_kind() {
+        use BuildKind::{Debug, Release};
+        let path = |p: &str| Some(TmuxSocket::Path(PathBuf::from(p)));
+        let name = |n: &str| Some(TmuxSocket::Name(n.to_string()));
+        let dir = || Some(PathBuf::from("/app"));
+        let cfg = || Some("work".to_string());
+        let env = |v: &str| Some(OsString::from(v));
+        for (label, env_socket, kind, app_dir, configured, want) in [
+            (
+                "env wins, release",
+                env("/e.sock"),
+                Release,
+                dir(),
+                cfg(),
+                path("/e.sock"),
+            ),
+            (
+                "env wins, debug",
+                env("/e.sock"),
+                Debug,
+                dir(),
+                cfg(),
+                path("/e.sock"),
+            ),
+            (
+                "empty env, debug",
+                env(""),
+                Debug,
+                dir(),
+                cfg(),
+                path("/app/tmux.sock"),
+            ),
+            (
+                "empty env, release",
+                env(""),
+                Release,
+                dir(),
+                cfg(),
+                name("work"),
+            ),
+            (
+                "debug uses app dir",
+                None,
+                Debug,
+                dir(),
+                cfg(),
+                path("/app/tmux.sock"),
+            ),
+            (
+                "debug without app dir",
+                None,
+                Debug,
+                None,
+                cfg(),
+                name("work"),
+            ),
+            (
+                "release ignores app dir",
+                None,
+                Release,
+                dir(),
+                cfg(),
+                name("work"),
+            ),
+            ("release without config", None, Release, dir(), None, None),
+            ("debug without anything", None, Debug, None, None, None),
+        ] {
+            let got = resolve_socket(env_socket, kind, app_dir, configured);
+            assert_eq!(got, want, "{label}");
+        }
+    }
+
+    #[test]
+    fn prefixes_namespace_each_build_kind() {
+        let want = |p: &Prefixes| [p.session, p.terminal, p.container_terminal, p.tool];
+        assert_eq!(
+            want(&prefixes(BuildKind::Release)),
+            ["aoe_", "aoe_term_", "aoe_cterm_", "aoe_tool_"]
+        );
+        assert_eq!(
+            want(&prefixes(BuildKind::Debug)),
+            [
+                "aoe_dev_",
+                "aoe_dev_term_",
+                "aoe_dev_cterm_",
+                "aoe_dev_tool_"
+            ]
+        );
     }
 
     #[test]
