@@ -210,15 +210,30 @@ impl AgentRegistry {
                     .cloned()
             })
             .collect();
-        // Only a takeover can hold a reserved name, so a community plugin naming one cannot
-        // make the takeover ambiguous; it collides with the built-in below.
+        // A reserved name is claimable only by a takeover of the tool that owns it; any other
+        // claim cannot make that takeover ambiguous and collides with the built-in below.
+        let owners: std::collections::HashSet<(String, String)> = self
+            .agents
+            .values()
+            .filter_map(|builtin| {
+                let tool = builtin.paired_tool.as_ref()?;
+                Some(
+                    std::iter::once(&builtin.id)
+                        .chain(&builtin.aliases)
+                        .chain(&builtin.paired_tool)
+                        .map(|name| (tool.clone(), name.clone()))
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .flatten()
+            .collect();
         let claims = |name: &str| {
             candidates
                 .iter()
                 .filter(|(_, tool, acp)| {
                     (acp.id == name || acp.aliases.iter().any(|a| a == name))
                         && (!reserved.contains(name)
-                            || crate::plugin::bundled_agents::contains(tool))
+                            || owners.contains(&(tool.to_string(), name.to_string())))
                 })
                 .count()
         };
@@ -758,6 +773,21 @@ mod tests {
             assert!(matches!(claude.source, AcpAgentSource::Plugin { .. }));
             assert!(registry.resolved("zzhelper").is_none());
         }
+    }
+
+    #[test]
+    fn a_takeover_of_another_tool_cannot_make_a_takeover_ambiguous() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = plugin_dir(temp.path(), "acme");
+        let registry = registry_of(vec![
+            acp_plugin("aoe.claude", "claude", "claude", &[], &dir),
+            acp_plugin("aoe.omp", "omp", "omp", &["claude"], &dir),
+        ]);
+        let source = |id: &str| registry.resolved(id).unwrap().source.clone();
+        assert!(matches!(source("claude"), AcpAgentSource::Plugin { .. }));
+        assert_eq!(registry.resolved("claude").unwrap().id, "claude");
+        // The OMP row is refused for the name it does not own.
+        assert_eq!(source("omp"), AcpAgentSource::Builtin);
     }
 
     #[test]
