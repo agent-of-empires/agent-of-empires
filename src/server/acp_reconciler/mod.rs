@@ -557,22 +557,32 @@ async fn release_logged_in(state: &Arc<AppState>, held: Vec<String>) -> Vec<Stri
         .unwrap_or_default()
 }
 
+/// One launch configuration per distinct profile and project within the pass: the
+/// next pass reads the files again.
 fn logged_in_ids(state: &Arc<AppState>, rows: Vec<(String, Option<Instance>)>) -> Vec<String> {
+    let mut resolved: HashMap<(String, String), anyhow::Result<crate::session::LaunchConfig>> =
+        HashMap::new();
     rows.into_iter()
         .filter(|(_, row)| {
             row.as_ref().is_none_or(|i| {
                 // A store that cannot be read keeps the session held.
-                let config = crate::server::session_store::NativeSessionStore::open(
-                    state.clone(),
-                    &i.source_profile,
-                    None,
-                )
-                .and_then(|native| {
-                    use crate::session::SessionStore;
-                    (&native as &dyn SessionStore)
-                        .launch_configuration(std::path::Path::new(&i.project_path))
-                });
-                config.is_ok_and(|config| i.ensure_sandbox_login_with(&config).is_ok())
+                let config = resolved
+                    .entry((i.source_profile.clone(), i.project_path.clone()))
+                    .or_insert_with(|| {
+                        crate::server::session_store::NativeSessionStore::open(
+                            state.clone(),
+                            &i.source_profile,
+                            None,
+                        )
+                        .and_then(|native| {
+                            use crate::session::SessionStore;
+                            (&native as &dyn SessionStore)
+                                .launch_configuration(std::path::Path::new(&i.project_path))
+                        })
+                    });
+                config
+                    .as_ref()
+                    .is_ok_and(|config| i.ensure_sandbox_login_with(config).is_ok())
             })
         })
         .map(|(id, _)| id)
@@ -1549,6 +1559,72 @@ mod tests {
                 started.elapsed()
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn login_pass_shares_one_resolution_per_profile_and_project() {
+        // Rows without a sandbox skip the per-session gate, leaving only the shared resolve.
+        let resolves = |sessions, projects| {
+            let mut pass = login_pass(sessions, projects);
+            for (_, row) in &mut pass.rows {
+                row.as_mut().unwrap().sandbox_info = None;
+            }
+            run_login_pass(&pass).0
+        };
+        let single = resolves(1, 1);
+        assert!(single > 0);
+        assert_eq!(
+            resolves(5, 1),
+            single,
+            "sessions of one project share a resolve"
+        );
+        assert_eq!(
+            resolves(6, 2),
+            2 * single,
+            "each project resolves on its own"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn login_pass_decides_each_session_on_its_own() {
+        let mut pass = login_pass(3, 1);
+        pass.rows[1].1.as_mut().unwrap().sandbox_info = None;
+        pass.rows[2].1 = None;
+        let (_, held) = run_login_pass(&pass);
+        assert_eq!(
+            held,
+            ["s-pass-1", "s-pass-2"],
+            "only the sandboxed row stays held"
+        );
+
+        crate::session::test_support::write_fake_shared_credential(
+            &pass
+                ._home
+                .path()
+                .join(".claude/sandbox-v2/.credentials.json"),
+        );
+        let (_, held) = run_login_pass(&pass);
+        assert_eq!(held.len(), 3, "the credential releases every session");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn login_pass_keeps_sessions_held_when_their_store_cannot_open() {
+        let mut pass = login_pass(2, 1);
+        pass.rows[1].1.as_mut().unwrap().source_profile = "no/such".into();
+        crate::session::test_support::write_fake_shared_credential(
+            &pass
+                ._home
+                .path()
+                .join(".claude/sandbox-v2/.credentials.json"),
+        );
+        let (_, held) = run_login_pass(&pass);
+        assert_eq!(held, ["s-pass-0"], "the unreadable profile stays held");
     }
 
     #[cfg(unix)]
