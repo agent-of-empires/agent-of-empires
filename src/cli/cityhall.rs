@@ -13,7 +13,7 @@ pub enum CityHallCommands {
     Export(ExportArgs),
 
     /// Apply a bundle to this install (merge settings, clone and register
-    /// projects, install the git identity)
+    /// projects, register MCP servers, install the git identity)
     Apply(ApplyArgs),
 }
 
