@@ -22,6 +22,8 @@ use crate::process::worker_registry;
 struct StopPolicy {
     cancel_pending: bool,
     terminal: StopTerminal,
+    /// A restart's own stop leaves the prompts it carries alone.
+    keeps_carried: bool,
 }
 
 /// Grace after SIGTERM before SIGKILL, and after SIGKILL before parking the teardown.
@@ -559,8 +561,11 @@ impl<S: BroadcastSink> Supervisor<S> {
             deadline,
             false,
             Some(target),
-            false,
-            StopTerminal::Publish,
+            StopPolicy {
+                cancel_pending: false,
+                terminal: StopTerminal::Publish,
+                keeps_carried: false,
+            },
         )
         .await
     }
@@ -672,7 +677,15 @@ impl<S: BroadcastSink> Supervisor<S> {
             return Err(SupervisorError::spawn_cancelled(session_id));
         }
         self.shutdown_and_wait_with_pending_cancellation(
-            session_id, deadline, false, None, true, terminal,
+            session_id,
+            deadline,
+            false,
+            None,
+            StopPolicy {
+                cancel_pending: true,
+                terminal,
+                keeps_carried: true,
+            },
         )
         .await
     }
@@ -690,8 +703,11 @@ impl<S: BroadcastSink> Supervisor<S> {
             deadline,
             delete_adapter_state,
             expected,
-            true,
-            StopTerminal::Publish,
+            StopPolicy {
+                cancel_pending: true,
+                terminal: StopTerminal::Publish,
+                keeps_carried: false,
+            },
         )
         .await
     }
@@ -703,8 +719,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         deadline: Duration,
         delete_adapter_state: bool,
         expected: Option<&RetirementTarget>,
-        cancel_pending: bool,
-        terminal: StopTerminal,
+        policy: StopPolicy,
     ) -> Result<(), SupervisorError> {
         let record_before = if expected.is_none() {
             worker_registry::load_strict(session_id).map_err(|error| {
@@ -723,10 +738,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 delete_adapter_state,
                 expected,
                 None,
-                StopPolicy {
-                    cancel_pending,
-                    terminal,
-                },
+                policy,
             )
             .await;
         // The existing synchronous teardown grace precedes the settlement wait.
@@ -805,6 +817,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             StopPolicy {
                 cancel_pending: true,
                 terminal: StopTerminal::Publish,
+                keeps_carried: false,
             },
         )
         .await
@@ -822,6 +835,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         let StopPolicy {
             cancel_pending,
             terminal,
+            keeps_carried,
         } = policy;
         // A real stop owns the Stopped of prompts a restart is still carrying.
         // The winner claims it on the debt (a Handoff debt keeps its own) under
@@ -839,6 +853,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         };
         let terminal = if terminal == StopTerminal::Publish
             && observed.is_none()
+            && !keeps_carried
             && self.drop_carried_prompts(
                 session_id,
                 expected.and_then(|target| target.lease.as_ref()),
