@@ -93,7 +93,12 @@ export async function bootDashboard(page: Page, handle: ServeHandle, path = "/")
 /** The tail of the server's stdout and stderr; read before the server's HOME is deleted. */
 function readServeLog(home: string): string {
   const log = join(home, "serve.log");
-  return existsSync(log) ? readFileSync(log, "utf8").slice(-64_000) : `no serve.log under ${home}`;
+  if (!existsSync(log)) return `no serve.log under ${home}`;
+  try {
+    return readFileSync(log, "utf8").slice(-64_000);
+  } catch (error) {
+    return `could not read ${log}: ${error instanceof Error ? error.message : String(error)}`;
+  }
 }
 
 async function attachServeLog(testInfo: TestInfo, body: string): Promise<void> {
