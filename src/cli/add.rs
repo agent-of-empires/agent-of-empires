@@ -293,10 +293,30 @@ fn terminal_prompt_is_deliverable(profile: &str, args: &AddArgs) -> bool {
         .filter(|(_, command)| !command.trim().is_empty())
         .map(|(name, _)| name.as_str())
         .collect();
+    // An override replaces that program, so the markers describe a different
+    // one; the drain refuses it for the same reason.
+    let launched = args
+        .cmd_override
+        .clone()
+        .filter(|command| !command.trim().is_empty())
+        .or_else(|| {
+            config.as_ref().and_then(|config| {
+                let resolved = config.session.resolve_tool_command(tool);
+                (!resolved.is_empty()).then_some(resolved)
+            })
+        });
+    // A retained native session keeps its binary as a valid override while a
+    // plugin takes the agent over, with the markers of that binary.
+    let native = crate::agents::get_agent(tool).or_else(|| crate::agents::native_definition(tool));
+    if let (Some(launched), Some(native)) = (&launched, native) {
+        if launched == native.binary {
+            return !native.ready_markers.is_empty();
+        }
+    }
     // The program the agent is built to run, and the markers that show a prompt
     // can be typed into it. A plugin agent stands in for the built-in table, so
     // its declaration is the only place its markers can come from.
-    let (own, markers) = match crate::agents::get_agent(tool) {
+    let (own, markers): (String, Vec<String>) = match crate::agents::get_agent(tool) {
         Some(agent) => (
             agent.binary.to_string(),
             crate::agents::ready_markers(tool)
@@ -312,18 +332,6 @@ fn terminal_prompt_is_deliverable(profile: &str, args: &AddArgs) -> bool {
     if markers.is_empty() {
         return false;
     }
-    // An override replaces that program, so the markers describe a different
-    // one; the drain refuses it for the same reason.
-    let launched = args
-        .cmd_override
-        .clone()
-        .filter(|command| !command.trim().is_empty())
-        .or_else(|| {
-            config.as_ref().and_then(|config| {
-                let resolved = config.session.resolve_tool_command(tool);
-                (!resolved.is_empty()).then_some(resolved)
-            })
-        });
     launched.is_none_or(|launched| launched == own)
 }
 
@@ -1276,6 +1284,46 @@ mod tests {
         })
         .unwrap();
         assert!(super::terminal_prompt_is_deliverable("default", &args()));
+    }
+
+    /// A retained native session keeps its binary as a valid override while a plugin
+    /// takes the agent over; any other override stays refused.
+    #[test]
+    #[serial_test::serial]
+    fn native_binary_override_stays_deliverable_after_takeover() {
+        let dir = tempfile::tempdir().unwrap();
+        // Declared first so it reloads after the app directory is restored.
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
+        crate::session::test_support::install_agent_plugin(
+            "aoe.claude",
+            "id = \"aoe.claude\"\nname = \"Claude\"\nversion = \"2.0.0\"\n\
+             api_version = 28\n[[agent_integrations]]\ntool = \"claude\"\n\
+             command = \"claude-next\"\n[agent_integrations.launch]\noneshot_flag = \"-p\"\n",
+        );
+        assert!(crate::agents::get_agent("claude").is_none());
+
+        let path = tempfile::tempdir().unwrap();
+        let path = path.path().to_str().unwrap();
+        for (command, deliverable) in [("claude", true), ("claude-next", false)] {
+            let args = parse_add(&[
+                "aoe",
+                "add",
+                path,
+                "--tool",
+                "claude",
+                "--cmd-override",
+                command,
+                "--prompt",
+                "go",
+            ])
+            .unwrap();
+            assert_eq!(
+                super::terminal_prompt_is_deliverable("default", &args),
+                deliverable,
+                "{command}"
+            );
+        }
     }
 
     #[test]
