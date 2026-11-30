@@ -1,6 +1,7 @@
 //! Rendering for the diff view
 
 use ratatui::{
+    buffer::CellWidth,
     layout::{Constraint, Direction, Layout, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
@@ -11,30 +12,43 @@ use ratatui::{
     Frame,
 };
 use similar::ChangeTag;
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::{BranchPickerMouse, DiffView};
 use crate::git::diff::FileStatus;
 use crate::tui::styles::Theme;
 
+/// Display width as the renderer measures it: per grapheme cluster.
+fn grapheme_width(g: &str) -> usize {
+    g.cell_width() as usize
+}
+
 /// Truncate a string from the left by display width, adding an ellipsis prefix if it
-/// doesn't fit.
+/// doesn't fit. Never splits a grapheme cluster.
 fn truncate_left(s: &str, max_width: usize) -> String {
-    if s.width() <= max_width {
+    if s.graphemes(true).map(grapheme_width).sum::<usize>() <= max_width {
         return s.to_string();
     }
     if max_width <= 1 {
         return ".".to_string();
     }
     let budget = max_width - 1;
+    let mut used = 0;
     let mut start = s.len();
-    for (idx, _) in s.char_indices().rev() {
-        if s[idx..].width() > budget {
+    for (idx, g) in s.grapheme_indices(true).rev() {
+        used += grapheme_width(g);
+        if used > budget {
             break;
         }
         start = idx;
     }
-    let tail = s[start..].trim_start_matches(|c: char| c.width().unwrap_or(0) == 0);
+    let skip = s[start..]
+        .graphemes(true)
+        .take_while(|g| grapheme_width(g) == 0)
+        .map(str::len)
+        .sum::<usize>();
+    let tail = &s[start + skip..];
     format!("\u{2026}{tail}")
 }
 
@@ -780,11 +794,22 @@ mod tests {
             ),
             // A VS16 emoji sequence widens only as a whole.
             ("dir/\u{2764}\u{fe0f}.rs", 5, "\u{2026}.rs"),
+            // Renderer counts each halfwidth voiced mark as a cell: fits by whole-string
+            // width (4) but needs 8 cells, so it must truncate.
+            (
+                "\u{ff76}\u{ff9e}\u{ff77}\u{ff9e}\u{ff78}\u{ff9e}\u{ff79}\u{ff9e}",
+                7,
+                "\u{2026}\u{ff77}\u{ff9e}\u{ff78}\u{ff9e}\u{ff79}\u{ff9e}",
+            ),
+            ("dir/\u{2d4f}\u{2d7f}\u{2d3e}.rs", 5, "\u{2026}\u{2d3e}.rs"),
         ];
         for (input, max, expected) in cases {
             let got = truncate_left(input, max);
             assert_eq!(got, expected, "{input:?} at {max}");
-            assert!(got.width() <= max.max(1), "{input:?} at {max}: {got:?}");
+            assert!(
+                got.graphemes(true).map(grapheme_width).sum::<usize>() <= max.max(1),
+                "{input:?} at {max}: {got:?}"
+            );
         }
     }
 
