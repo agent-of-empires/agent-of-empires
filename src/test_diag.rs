@@ -40,8 +40,18 @@ fn report(label: &str, extra: &str) -> String {
     )
 }
 
+/// Looked up here, not on `PATH`: tests that isolate `PATH` would otherwise hide the tools.
+const TOOL_DIRS: [&str; 4] = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+
 fn run(program: &str, args: &[&str]) -> String {
-    match crate::process::run_with_timeout(Command::new(program).args(args), COMMAND_TIMEOUT) {
+    let Some(path) = TOOL_DIRS
+        .iter()
+        .map(|dir| std::path::Path::new(dir).join(program))
+        .find(|path| path.exists())
+    else {
+        return format!("{program} unavailable: not in {TOOL_DIRS:?}");
+    };
+    match crate::process::run_with_timeout(Command::new(path).args(args), COMMAND_TIMEOUT) {
         Ok(Some(out)) => String::from_utf8_lossy(&out.stdout).into_owned(),
         Ok(None) => format!("{program} timed out"),
         Err(e) => format!("{program} unavailable: {e}"),
