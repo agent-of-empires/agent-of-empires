@@ -474,13 +474,15 @@ pub fn replay_floor(
         .optional()?;
     let Some(first) = first_unpinned else {
         // Only pinned rows remain; a seq hole means retention pruned unpinned rows between them.
-        let (count, highest): (i64, Option<i64>) = conn.query_row(
-            &format!("SELECT COUNT(*), MAX(seq) FROM {events} WHERE session_id = ?1"),
+        let (count, lowest, highest): (i64, Option<i64>, Option<i64>) = conn.query_row(
+            &format!("SELECT COUNT(*), MIN(seq), MAX(seq) FROM {events} WHERE session_id = ?1"),
             params![topic],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
-        return match highest {
-            Some(highest) if count != highest => Ok(Some(highest as u64 + 1)),
+        return match lowest.zip(highest) {
+            Some((lowest, highest)) if count != highest - lowest + 1 => {
+                Ok(Some(highest as u64 + 1))
+            }
             _ => try_lowest_seq(conn, schema, topic),
         };
     };
