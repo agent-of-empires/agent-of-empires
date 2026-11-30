@@ -3900,15 +3900,25 @@ pub(crate) fn apply_prompt_persist_to_disk(disk: &mut crate::session::Instance, 
     }
 }
 
-/// Slash commands and daemon-generated turns never carry the default instructions.
+/// Slash commands (a first token like `/compact`, not a path) and daemon-generated
+/// turns never carry the default instructions.
 pub(crate) fn takes_default_instructions(
     text: &str,
     synthesized: bool,
     origin: crate::daemon::PromptOrigin,
 ) -> bool {
-    !synthesized
-        && origin != crate::daemon::PromptOrigin::Aoe
-        && !text.trim_start().starts_with('/')
+    !synthesized && origin != crate::daemon::PromptOrigin::Aoe && !is_slash_command(text)
+}
+
+fn is_slash_command(text: &str) -> bool {
+    text.split_whitespace().next().is_some_and(|token| {
+        token.strip_prefix('/').is_some_and(|name| {
+            !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '-'))
+        })
+    })
 }
 
 /// `instructions` and a blank line before `text`, when the instructions are
@@ -3933,6 +3943,9 @@ mod tests {
             ("hi", false, Dashboard, true),
             ("/clear", false, Dashboard, false),
             ("  /compact", false, Dashboard, false),
+            ("/review foo", false, Dashboard, false),
+            ("/home/me/x.rs panics", false, Dashboard, true),
+            ("/tmp/a b", false, Dashboard, true),
             ("hi", true, Dashboard, false),
             ("hi", false, Aoe, false),
         ];
