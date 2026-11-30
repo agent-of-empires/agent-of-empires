@@ -1086,10 +1086,10 @@ impl AcpClient {
         sent
     }
 
-    /// Prompts accepted before this client's session was assigned, in order.
-    /// Each is delivered by the replacement or skipped by this client's own
-    /// command loop, never both.
-    pub(crate) fn take_unassigned_prompts(&self) -> Vec<PromptInput> {
+    /// Prompts accepted before this client's session was assigned, in order,
+    /// and whether it was already assigned. Each prompt is delivered by the
+    /// replacement or skipped by this client's own command loop, never both.
+    pub(crate) fn take_unassigned_prompts(&self) -> (Vec<PromptInput>, bool) {
         self.pre_assignment.take_for_handoff()
     }
 

@@ -220,18 +220,25 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     /// Every prompt of the worker not yet consumed: those an earlier restart
-    /// carried to it, then those typed since. Call with the submission barrier
-    /// held, so none is accepted after.
-    pub(crate) async fn take_unconsumed_prompts(&self, session_id: &str) -> Vec<PromptInput> {
+    /// carried to it, then those typed since, and whether its session was
+    /// already assigned (no client counts as unassigned). Call with the
+    /// submission barrier held, so none is accepted after.
+    pub(crate) async fn take_unconsumed_prompts(
+        &self,
+        session_id: &str,
+    ) -> (Vec<PromptInput>, bool) {
         let mut prompts = lock_recover(&self.lifecycle)
             .current_lease(session_id)
             .and_then(|lease| lease.carried_prompts())
             .map(|carried| carried.take())
             .unwrap_or_default();
+        let mut assigned = false;
         if let Ok(client) = self.client_for_session(session_id).await {
-            prompts.extend(client.take_unassigned_prompts());
+            let (unassigned, was_assigned) = client.take_unassigned_prompts();
+            prompts.extend(unassigned);
+            assigned = was_assigned;
         }
-        prompts
+        (prompts, assigned)
     }
 
     /// Drops the prompts a restart is still handing to its replacement worker,

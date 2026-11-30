@@ -2140,7 +2140,7 @@ async fn a_handed_off_prompt_is_skipped_when_the_old_session_establishes_later()
     let text = |text: &str| PromptInput::from(vec![ContentBlock::Text(TextContent::new(text))]);
     let handed_off = pre_assignment.register(text("handed off"));
     cmd_tx.send(ClientCmd::Prompt(handed_off)).await.unwrap();
-    assert_eq!(pre_assignment.take_for_handoff().len(), 1);
+    assert_eq!(pre_assignment.take_for_handoff().0.len(), 1);
     release_tx.send(()).unwrap();
     cmd_tx
         .send(ClientCmd::Prompt(text("sentinel")))
