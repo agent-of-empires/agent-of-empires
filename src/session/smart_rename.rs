@@ -1382,7 +1382,7 @@ mod serve {
     use super::*;
     use crate::server::AppState;
     use std::collections::HashSet;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     /// Should this ACP broadcast event trigger a smart-rename one-shot for its
     /// session? Cheap sync predicate: reason-allowlists `prompt_complete` (all
@@ -1419,26 +1419,32 @@ mod serve {
     /// rapid first prompts cannot spawn concurrent title generators. Removed on
     /// drop, so every exit path (including early returns) releases it.
     struct InflightGuard<'a> {
-        set: &'a Mutex<HashSet<String>>,
+        state: &'a AppState,
         id: String,
     }
 
     impl<'a> InflightGuard<'a> {
-        fn acquire(set: &'a Mutex<HashSet<String>>, id: &str) -> Option<Self> {
-            let mut guard = set.lock().expect("smart_rename_inflight poisoned");
+        fn acquire(state: &'a AppState, id: &str) -> Option<Self> {
+            let mut guard = state
+                .smart_rename_inflight
+                .lock()
+                .expect("smart_rename_inflight poisoned");
             let id = id.to_string();
             if !guard.insert(id.clone()) {
                 return None;
             }
-            Some(Self { set, id })
+            drop(guard);
+            state.runtime.bump_projection();
+            Some(Self { state, id })
         }
     }
 
     impl Drop for InflightGuard<'_> {
         fn drop(&mut self) {
-            if let Ok(mut guard) = self.set.lock() {
+            if let Ok(mut guard) = self.state.smart_rename_inflight.lock() {
                 guard.remove(&self.id);
             }
+            self.state.runtime.bump_projection();
         }
     }
 
@@ -1561,7 +1567,7 @@ mod serve {
             }
         };
 
-        let Some(_guard) = InflightGuard::acquire(&state.smart_rename_inflight, &session_id) else {
+        let Some(_guard) = InflightGuard::acquire(&state, &session_id) else {
             return Err(skipped("Auto-name is already running for this session"));
         };
 
@@ -1623,6 +1629,7 @@ mod serve {
                 return Err(skipped("This session was already auto-named"));
             }
         }
+        state.runtime.bump_projection();
         let Some(new_title) = sanitize_title(&raw, &input.first_user_prompt) else {
             tracing::debug!(target: "smart_rename", session = %session_id, "skip: agent output not a usable title");
             return Err(SmartRenameError::Failed(
@@ -2534,10 +2541,7 @@ mod tests {
             build_oneshot_argv(claude(), "name this", OneshotModel::CliDefault).unwrap(),
             vec!["claude", "-p", "name this"]
         );
-        for agent in agents::AGENTS
-            .iter()
-            .filter(|agent| agent.oneshot_flag.is_some())
-        {
+        for agent in agents::native_agents().filter(|agent| agent.oneshot_flag.is_some()) {
             let default_args = resolve_title_model_args(agent, &HashMap::new());
             let model_arg_count = default_args.len();
             let title = build_oneshot_argv(agent, "name this", OneshotModel::Title(default_args))

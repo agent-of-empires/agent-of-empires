@@ -399,6 +399,7 @@ describe("SuggestionsView", () => {
         source_ref: "example/1",
         project: { name: "aoe", path: "/work/aoe" },
         tool: "opencode",
+        customized: true,
         view: "terminal",
         yolo: true,
         sandbox: false,

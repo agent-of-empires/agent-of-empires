@@ -5408,6 +5408,7 @@ async fn create_holds_a_structured_fork_to_the_parents_agent_and_profile() {
         .await
         .unwrap_err();
     assert_eq!(refusal.status(), StatusCode::CONFLICT);
+    assert_refusal_body(refusal, "fork_unsupported").await;
     let seed = create::resolve_canonical_fork_seed(&state, &body("work"), &parent_id)
         .await
         .unwrap();
@@ -5446,12 +5447,16 @@ async fn list_sessions_judges_custom_agent_capability_by_the_agent_name() {
         inst.tool = "plain-tool".to_string();
         inst.agent_name = agent_name.map(str::to_string);
         inst.source_profile = "default".to_string();
+        inst.view = crate::session::View::Structured;
         inst
     };
+    let mut terminal_wrapper = mk("claude-wrapper-terminal", Some("claude-acct"));
+    terminal_wrapper.view = crate::session::View::Terminal;
     let state = crate::server::test_support::build_test_app_state(vec![
         mk("named-agent", Some("acp-helper")),
         mk("tool-only", None),
         mk("claude-wrapper", Some("claude-acct")),
+        terminal_wrapper,
     ]);
 
     let response = list_sessions(
@@ -5476,6 +5481,7 @@ async fn list_sessions_judges_custom_agent_capability_by_the_agent_name() {
             ("named-agent", true, false),
             ("tool-only", false, false),
             ("claude-wrapper", true, true),
+            ("claude-wrapper-terminal", true, false),
         ]
     );
 }
@@ -5524,7 +5530,7 @@ async fn list_sessions_advertises_the_running_agents_reset_command() {
         crate::acp::supervisor::test_support::save_agent_record("runs-bridge", "bridge", true);
     crate::acp::supervisor::test_support::save_agent_record("dead-bridge", "bridge", false);
 
-    let advertised: Vec<_> = project_sessions(&state)
+    let advertised: Vec<_> = project_current(&state)
         .await
         .into_iter()
         .map(|s| {
@@ -5857,6 +5863,9 @@ fn fork_seed_and_structured_fork_guard_agree_per_agent() {
         ] {
             let mut inst = make_test_instance();
             inst.tool = tool.to_string();
+            // A terminal row never carries the flag, whatever the agent.
+            assert!(!session_response_from_instance(&inst).acp_can_fork);
+            inst.view = crate::session::View::Structured;
             assert_eq!(
                 session_response_from_instance(&inst).acp_can_fork,
                 crate::session::fork::structured_fork_capable(tool, None),
@@ -7747,7 +7756,10 @@ async fn worker_stopping_handlers_wait_for_an_in_flight_submission() {
             "snooze" => update_session_snooze(
                 State(state),
                 Path(id),
-                Ok(Json(UpdateSnoozeBody { minutes: Some(30) })),
+                Ok(Json(UpdateSnoozeBody {
+                    minutes: Some(30),
+                    use_default: false,
+                })),
             )
             .await
             .into_response(),
@@ -9650,9 +9662,7 @@ async fn rename_session_quiesces_structured_worker_only_on_profile_move() -> any
         state.acp_supervisor.test_insert_worker(id).await;
 
         assert_eq!(
-            project_sessions(&state).await[0]
-                .agent_profile
-                .clear_aliases,
+            project_current(&state).await[0].agent_profile.clear_aliases,
             ["/clear"]
         );
         let response = rename_session(
@@ -9680,9 +9690,7 @@ async fn rename_session_quiesces_structured_worker_only_on_profile_move() -> any
                 .await;
             let _live = crate::acp::supervisor::test_support::save_agent_record(id, "bridge", true);
             assert_eq!(
-                project_sessions(&state).await[0]
-                    .agent_profile
-                    .clear_aliases,
+                project_current(&state).await[0].agent_profile.clear_aliases,
                 ["/new"]
             );
             state
@@ -10834,14 +10842,14 @@ async fn list_sessions_projects_pending_approvals_only_for_running_workers() {
         .expect("record pending approval");
 
     // A durable nonce without a live worker cannot be resolved.
-    let response = project_sessions(&state).await;
+    let response = project_current(&state).await;
     assert!(
         response[0].pending_approvals.is_empty(),
         "a pending approval on a non-running worker must not be projected"
     );
 
     state.acp_supervisor.test_insert_worker(&id).await;
-    let response = project_sessions(&state).await;
+    let response = project_current(&state).await;
     assert_eq!(
         response[0].pending_approvals,
         vec![PendingApproval {
@@ -10919,6 +10927,47 @@ async fn list_sessions_applies_project_smart_rename_override_to_worktree_session
         .map(|s| s["smart_rename"].as_str().unwrap())
         .collect();
     assert_eq!(states, ["inactive", "inactive", "pending"]);
+}
+
+// A session path that reaches a registered project through a symlink still finds its override.
+#[test]
+#[serial_test::serial]
+fn project_override_matches_a_verbatim_or_symlinked_path_and_not_a_stranger() {
+    let tmp_home = tempfile::tempdir().expect("tempdir HOME");
+    let _home = crate::session::test_support::isolate_app_dir_at(tmp_home.path());
+    let repo = tempfile::tempdir().expect("repo");
+    let stranger = tempfile::tempdir().expect("stranger");
+    let link = tmp_home.path().join("repo-link");
+    std::os::unix::fs::symlink(repo.path(), &link).unwrap();
+    crate::session::projects::add(
+        "default",
+        crate::session::ProjectScope::Global,
+        crate::session::Project::new(
+            "demo",
+            repo.path().to_string_lossy(),
+            crate::session::ProjectScope::Global,
+        )
+        .with_overrides(crate::session::ProjectOverrides {
+            smart_rename: Some(false),
+            ..Default::default()
+        }),
+        false,
+    )
+    .unwrap();
+    let cfg = crate::session::config::SessionConfig::default();
+    let mut cache = ProjectRegistryCache::new();
+    for (case, path, want) in [
+        ("verbatim", repo.path(), Some(false)),
+        ("symlinked", link.as_path(), Some(false)),
+        ("symlinked again", link.as_path(), Some(false)),
+        ("stranger", stranger.path(), None),
+    ] {
+        assert_eq!(
+            cache.smart_rename_override("default", false, path.to_str().unwrap(), &cfg),
+            want,
+            "{case}"
+        );
+    }
 }
 
 #[test]
@@ -11829,6 +11878,23 @@ async fn a_dropped_suggestion_create_frees_its_link() {
         })
     };
     assert_eq!(linked(), 1, "claimed while provisioning");
+    let link_rows = || {
+        host.with_suggestions_db(|conn, _| {
+            conn.prepare("SELECT holder, pending FROM suggestion_links")
+                .unwrap()
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        })
+    };
+    let before_second = link_rows();
+    let _diag = crate::test_diag::on_panic("dropped suggestion create", || {
+        format!(
+            "suggestion_links (holder, pending) before the second start: {before_second:?}, now: {:?}",
+            link_rows()
+        )
+    });
     let (status, starting) = post_create(&state, linked_body("second", None)).await;
     assert_eq!(status, axum::http::StatusCode::CONFLICT, "{starting}");
     assert_eq!(starting["error"], "already_started");
@@ -14747,6 +14813,15 @@ async fn creation_boundary_cli_fork_reads_the_pinned_binding_across_agent_accoun
         .await
         .unwrap_err();
     assert_eq!(refusal.status(), StatusCode::BAD_REQUEST);
+    // The message is the denial's own reason, not a fixed sentence.
+    let message = assert_refusal_body(refusal, "fork_unsupported").await;
+    assert!(message.starts_with("Nothing to fork:"), "{message}");
+
+    let refusal = create::resolve_canonical_fork_seed(&state, &body, "missing-source")
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.status(), StatusCode::NOT_FOUND);
+    assert_refusal_body(refusal, "not_found").await;
 
     let profile = "fork-after-profile-create";
     let created = crate::server::api::system::create_profile(
@@ -14799,6 +14874,18 @@ async fn creation_boundary_cli_fork_reads_the_pinned_binding_across_agent_accoun
         .await
         .unwrap_err();
     assert_eq!(refusal.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_refusal_body(refusal, "fork_source_unavailable").await;
+}
+
+async fn assert_refusal_body(response: axum::response::Response, code: &str) -> String {
+    let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["error"], code, "{body}");
+    let message = body["message"].as_str().unwrap_or_default();
+    assert!(!message.is_empty(), "{body}");
+    message.to_string()
 }
 
 #[tokio::test]
@@ -17328,6 +17415,36 @@ async fn an_entirely_limited_pool_is_attempted_once_per_account() {
     assert!(!live.is_idle_dormant());
 }
 
+async fn project_current(state: &Arc<AppState>) -> Vec<SessionResponse> {
+    let workers = state.acp_supervisor.worker_states_snapshot().await;
+    project_sessions(state, &workers).await
+}
+
+// The projection reports the caller's worker snapshot, not a fresh read, so a
+// recorded snapshot always matches what was published.
+#[tokio::test]
+#[serial_test::serial]
+async fn project_sessions_reports_the_supplied_worker_snapshot() {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let state = crate::server::test_support::build_test_app_state(vec![Instance::new(
+        "w",
+        "/tmp/projection-worker",
+    )]);
+    let id = state.instances.read().await[0].id.clone();
+    assert!(state
+        .acp_supervisor
+        .worker_states_snapshot()
+        .await
+        .is_empty());
+    let resuming =
+        std::collections::HashMap::from([(id, (crate::daemon::AcpWorkerState::Resuming, None))]);
+    let response = project_sessions(&state, &resuming).await;
+    assert_eq!(
+        response[0].acp_worker_state,
+        crate::daemon::AcpWorkerState::Resuming
+    );
+}
+
 // A projection must resolve each profile's config once, not once per row (#5665).
 #[tokio::test]
 #[serial_test::serial]
@@ -17347,7 +17464,7 @@ async fn project_sessions_resolves_profile_config_once_per_profile() {
     let resolves_for = |rows: Vec<Instance>| async move {
         let state = crate::server::test_support::build_test_app_state(rows);
         crate::session::config::profile_config::RESOLVES.with(|n| n.set(0));
-        project_sessions(&state).await;
+        project_current(&state).await;
         crate::session::config::profile_config::RESOLVES.with(|n| n.get())
     };
     let one = resolves_for(terminal_rows(1)).await;
@@ -17373,7 +17490,7 @@ async fn project_sessions_omits_context_resume_for_archived_and_trashed_rows() {
     let mut trashed = row("trashed");
     trashed.trashed_at = Some(crate::time::Timestamp::now());
     let state = crate::server::test_support::build_test_app_state(vec![live, archived, trashed]);
-    let response = project_sessions(&state).await;
+    let response = project_current(&state).await;
     let resume = |id: &str| {
         response
             .iter()
@@ -17515,7 +17632,7 @@ async fn the_list_projects_each_queues_count_and_what_it_waits_on() {
         );
     }
 
-    let response = project_sessions(&state).await;
+    let response = project_current(&state).await;
     assert!(response[5].rate_limit.is_some(), "the park is projected");
     assert_eq!(
         response[6].acp_worker_state,
@@ -17618,4 +17735,264 @@ async fn missing_path_and_branch_refusals_carry_their_code() {
         .unwrap();
         assert_eq!(code(&create_failure_response(failure)), Some(expected));
     }
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn snooze_use_default_resolves_profile_config_on_the_daemon() -> anyhow::Result<()> {
+    let _guard = crate::session::test_support::isolate_app_dir();
+    crate::session::config::update_config(|c| c.session.snooze_duration_minutes = 7)?;
+    let mut row = Instance::new("snooze-default", "/tmp/snooze-default");
+    row.source_profile = "receipt".into();
+    let id = row.id.clone();
+    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+    let storage = Storage::new("receipt", state.file_watch.clone())?;
+    storage.update(|rows, _| {
+        rows.push(row);
+        Ok(())
+    })?;
+    *state.canonical_metadata.write().await =
+        crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
+    state.runtime.publish(&state).await?;
+
+    let conflict = update_session_snooze(
+        State(state.clone()),
+        Path(id.clone()),
+        Ok(Json(UpdateSnoozeBody {
+            minutes: Some(5),
+            use_default: true,
+        })),
+    )
+    .await
+    .into_response();
+    assert_eq!(conflict.status(), StatusCode::BAD_REQUEST);
+    assert!(storage
+        .load()?
+        .iter()
+        .all(|row| row.snoozed_until.is_none()));
+
+    let response = update_session_snooze(
+        State(state.clone()),
+        Path(id.clone()),
+        Ok(Json(UpdateSnoozeBody {
+            minutes: None,
+            use_default: true,
+        })),
+    )
+    .await
+    .into_response();
+    assert_eq!(response.status(), StatusCode::OK);
+    let stored = storage.load()?;
+    let until = stored
+        .iter()
+        .find(|row| row.id == id)
+        .unwrap()
+        .snoozed_until;
+    let remaining = until.unwrap() - crate::time::Timestamp::now();
+    assert!(
+        remaining > crate::time::Duration::minutes(6)
+            && remaining <= crate::time::Duration::minutes(7)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn snooze_use_default_names_an_out_of_range_profile_default() -> anyhow::Result<()> {
+    let _guard = crate::session::test_support::isolate_app_dir();
+    crate::session::config::update_config(|c| c.session.snooze_duration_minutes = 0)?;
+    let mut row = Instance::new("snooze-bad-default", "/tmp/snooze-bad-default");
+    row.source_profile = "receipt".into();
+    let id = row.id.clone();
+    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+    let storage = Storage::new("receipt", state.file_watch.clone())?;
+    storage.update(|rows, _| {
+        rows.push(row);
+        Ok(())
+    })?;
+    *state.canonical_metadata.write().await =
+        crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
+    state.runtime.publish(&state).await?;
+
+    let response = update_session_snooze(
+        State(state),
+        Path(id),
+        Ok(Json(UpdateSnoozeBody {
+            minutes: None,
+            use_default: true,
+        })),
+    )
+    .await
+    .into_response();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        response.headers()["AoE-Error-Code"],
+        "invalid_snooze_duration"
+    );
+    assert!(storage
+        .load()?
+        .iter()
+        .all(|row| row.snoozed_until.is_none()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn snooze_use_default_refuses_an_unreadable_profile_config() -> anyhow::Result<()> {
+    let _guard = crate::session::test_support::isolate_app_dir();
+    let mut row = Instance::new("snooze-bad-toml", "/tmp/snooze-bad-toml");
+    row.source_profile = "receipt".into();
+    let id = row.id.clone();
+    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+    let storage = Storage::new("receipt", state.file_watch.clone())?;
+    storage.update(|rows, _| {
+        rows.push(row);
+        Ok(())
+    })?;
+    *state.canonical_metadata.write().await =
+        crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
+    state.runtime.publish(&state).await?;
+    std::fs::write(
+        crate::session::config::profile_config::get_profile_config_path("receipt")?,
+        "[session\nsnooze_duration_minutes = ",
+    )?;
+
+    let response = update_session_snooze(
+        State(state.clone()),
+        Path(id.clone()),
+        Ok(Json(UpdateSnoozeBody {
+            minutes: None,
+            use_default: true,
+        })),
+    )
+    .await
+    .into_response();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        response.headers()["AoE-Error-Code"],
+        "invalid_snooze_duration"
+    );
+    assert!(storage
+        .load()?
+        .iter()
+        .all(|row| row.snoozed_until.is_none()));
+
+    let explicit = update_session_snooze(
+        State(state),
+        Path(id.clone()),
+        Ok(Json(UpdateSnoozeBody {
+            minutes: Some(5),
+            use_default: false,
+        })),
+    )
+    .await
+    .into_response();
+    assert_eq!(explicit.status(), StatusCode::OK);
+    assert!(storage
+        .load()?
+        .iter()
+        .find(|row| row.id == id)
+        .unwrap()
+        .snoozed_until
+        .is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn snooze_rechecks_the_reservation_on_the_persisted_row() -> anyhow::Result<()> {
+    let _guard = crate::session::test_support::isolate_app_dir();
+    let mut row = Instance::new("snooze-stored-busy", "/tmp/snooze-stored-busy");
+    row.source_profile = "receipt".into();
+    let id = row.id.clone();
+    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+    let storage = Storage::new("receipt", state.file_watch.clone())?;
+    let mut stored = row;
+    stored.try_acquire_lifecycle_reservation(
+        crate::session::LifecycleOperation::Purge,
+        Instance::LIFECYCLE_RESERVATION_TTL,
+        crate::time::Timestamp::now(),
+    )?;
+    storage.update(|rows, _| {
+        rows.push(stored);
+        Ok(())
+    })?;
+    *state.canonical_metadata.write().await =
+        crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
+    state.runtime.publish(&state).await?;
+    assert!(state.instances.read().await[0]
+        .lifecycle_reservation
+        .is_none());
+
+    let response = update_session_snooze(
+        State(state),
+        Path(id),
+        Ok(Json(UpdateSnoozeBody {
+            minutes: Some(5),
+            use_default: false,
+        })),
+    )
+    .await
+    .into_response();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        crate::daemon::ApiErrorCode::from_headers(response.status(), response.headers(), false),
+        Some(crate::daemon::ApiErrorCode::LifecycleLocked)
+    );
+    assert!(storage
+        .load()?
+        .iter()
+        .all(|row| row.snoozed_until.is_none()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn snooze_refuses_while_a_lifecycle_reservation_is_held() -> anyhow::Result<()> {
+    let _guard = crate::session::test_support::isolate_app_dir();
+    let mut row = Instance::new("snooze-busy", "/tmp/snooze-busy");
+    row.source_profile = "receipt".into();
+    let id = row.id.clone();
+    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+    let storage = Storage::new("receipt", state.file_watch.clone())?;
+    storage.update(|rows, _| {
+        rows.push(row);
+        Ok(())
+    })?;
+    *state.canonical_metadata.write().await =
+        crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
+    state.runtime.publish(&state).await?;
+    state.instances.write().await[0].try_acquire_lifecycle_reservation(
+        crate::session::LifecycleOperation::Purge,
+        Instance::LIFECYCLE_RESERVATION_TTL,
+        crate::time::Timestamp::now(),
+    )?;
+
+    let snooze = |state: Arc<AppState>, id: String| async move {
+        update_session_snooze(
+            State(state),
+            Path(id),
+            Ok(Json(UpdateSnoozeBody {
+                minutes: Some(5),
+                use_default: false,
+            })),
+        )
+        .await
+        .into_response()
+    };
+    let response = snooze(state.clone(), id.clone()).await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        crate::daemon::ApiErrorCode::from_headers(response.status(), response.headers(), false),
+        Some(crate::daemon::ApiErrorCode::LifecycleLocked)
+    );
+    assert!(storage
+        .load()?
+        .iter()
+        .all(|row| row.snoozed_until.is_none()));
+
+    state.instances.write().await[0].lifecycle_reservation = None;
+    let response = snooze(state.clone(), id).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(storage
+        .load()?
+        .iter()
+        .all(|row| row.snoozed_until.is_some()));
+    Ok(())
 }

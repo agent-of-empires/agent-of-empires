@@ -7,6 +7,9 @@ function normalizePath(p: string): string {
   return p.replace(/\/+$/, "");
 }
 
+/** Keyed by a group's first session, so an untouched workspace keeps its identity across polls. */
+const built = new WeakMap<SessionResponse, Workspace>();
+
 export function useWorkspaces(sessions: SessionResponse[]): Workspace[] {
   const idleDecayWindowMs = useIdleDecayWindowMs();
 
@@ -38,16 +41,26 @@ export function useWorkspaces(sessions: SessionResponse[]): Workspace[] {
       const projectName = projectPath.split("/").pop() ?? projectPath;
       const displayName = groupSessions.length === 1 ? title || branch || projectName : branch || projectName;
 
-      workspaces.push({
-        id,
-        branch,
-        projectPath,
-        displayName,
-        agents,
-        primaryAgent: agents[0] ?? "",
-        status,
-        sessions: groupSessions,
-      });
+      const held = built.get(first);
+      const reusable =
+        held &&
+        held.status === status &&
+        held.sessions.length === groupSessions.length &&
+        held.sessions.every((s, i) => s === groupSessions[i]);
+      const workspace: Workspace = reusable
+        ? held
+        : {
+            id,
+            branch,
+            projectPath,
+            displayName,
+            agents,
+            primaryAgent: agents[0] ?? "",
+            status,
+            sessions: groupSessions,
+          };
+      built.set(first, workspace);
+      workspaces.push(workspace);
     }
 
     return workspaces;

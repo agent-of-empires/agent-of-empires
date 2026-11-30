@@ -299,7 +299,14 @@ export function useSessions() {
             const held = prev.observedById[s.id];
             if (held) observedById[s.id] = held;
           }
-          return { sessions: [...rows, ...carried], observedById, epoch: cursor.epoch };
+          const next = [...rows, ...carried].map((row) => {
+            const held = previous.get(row.id);
+            // A fresh-idle row's look depends on the clock, so it re-renders each poll.
+            const timed = row.status === "Idle" && row.idle_entered_at;
+            return !timed && held && JSON.stringify(held) === JSON.stringify(row) ? held : row;
+          });
+          const unchanged = next.length === prev.sessions.length && next.every((row, i) => row === prev.sessions[i]);
+          return { sessions: unchanged ? prev.sessions : next, observedById, epoch: cursor.epoch };
         });
         const read: SharedRead = { cursor };
         if (pollMayReplace(orderHold.current, cursor)) {

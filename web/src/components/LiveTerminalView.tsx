@@ -587,7 +587,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
           clearCtrl={clearCtrl}
           inputRef={inputRef}
           onInputFocusChange={setInputFocused}
-          bottomAlign={surface === "agent"}
+          chatStyle={surface === "agent"}
           keyboardOpen={keyboardOpen}
         />
         {!readOnly && coarse && live.state.connected && (
