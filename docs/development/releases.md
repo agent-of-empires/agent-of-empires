@@ -16,6 +16,14 @@ A new workspace crate starts at the root's version and gets a `[[package]]` entr
 
 release-plz force-pushes the release PR on every update, so edits made on its branch are lost. To ship a different version, merge a normal PR that sets the same version in all workspace `Cargo.toml` files and in `Cargo.lock`. The version group takes the highest proposed version, so a root-only override loses to child commits. release-plz keeps a version that is already ahead of the last tag.
 
+## Featured plugin pins
+
+The release PR also carries `plugins/featured.toml`. After release-plz updates the PR, the `Update release PR` job runs `cargo run -p aoe-featured-pins` on its own `main` checkout and pushes a `chore(plugins): pin featured plugin releases` commit to the release PR branch, so only the pinned file crosses from trusted code to a PR branch. The command pins every release above each plugin's newest pinned version: it lists the plugin repository's published stable GitHub Releases, clones each missing tag, and hashes the tree with the same `tree_hash` an install verifies against. It needs an authenticated `gh` for the release list. A release this `aoe` cannot pin (a `release-binary` worker, or a manifest it cannot parse) is reported and skipped so it does not block the releases above it; a transient failure such as a clone or hash error stops that plugin there and is retried on the next refresh.
+
+The hash records which tree an install must match; it is not itself the review. The pin commit's body and the job summary list `https://github.com/<plugin repo>/tree/<tag>` for every pin the run added, and those trees are what the reviewer approves: read each one, diffed against that plugin's previously pinned release, before approving. The header of `plugins/featured.toml` states the same contract for a pin added by hand.
+
+release-plz force-pushes the release PR on every refresh, so that commit is dropped and recreated; a plugin release published after the last refresh is pinned by the next one. Run `cargo run -p aoe-featured-pins` locally to see what it would add.
+
 ## Rebuilding an existing tag
 
 Dispatch the release workflow with the existing tag, subject to the same release-environment approval:

@@ -185,6 +185,25 @@ describe("buildNestedSidebarGroups", () => {
     ]);
   });
 
+  it("renders a Group named after its repository straight under the header, after the ungrouped rows", () => {
+    const [nested] = buildNested(
+      [
+        repoGroup("/repo-a", {
+          displayName: "repo-a",
+          workspaces: [ws("w1", "feature"), ws("w2", "repo-a"), ws("w3", ""), ws("w4", "repo-a/sub")],
+        }),
+      ],
+      () => true,
+    );
+    expect(nested!.subgroups.map((sg) => [sg.id, sg.headerless ?? false, sg.collapsed, wsIds(sg)])).toEqual([
+      [UNGROUPED_GROUP_ID, true, false, ["w3"]],
+      ["repo-a", true, false, ["w2"]],
+      ["feature", false, true, ["w1"]],
+      ["repo-a/sub", false, true, ["w4"]],
+    ]);
+    expect(nested!.subgroups[1]!.groupPath).toBe("repo-a");
+  });
+
   it("keeps Scratch sessions out of Groups, as the TUI does", () => {
     const [scratch] = buildNested([repoGroup(SCRATCH_GROUP_ID, { workspaces: [ws("w1", "feature"), ws("w2", "")] })]);
     expect(scratch!.subgroups.map((sg) => [sg.id, wsIds(sg)])).toEqual([[UNGROUPED_GROUP_ID, ["w1", "w2"]]]);

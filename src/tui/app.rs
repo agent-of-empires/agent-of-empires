@@ -20,6 +20,7 @@ use crate::session::config::AppStateConfig;
 use crate::session::{get_update_settings, update_app_state, Config};
 use crate::tmux::AvailableTools;
 use crate::update::{check_for_update, UpdateInfo};
+use crate::util::open_url::open_url;
 
 /// Gap between periodic update re-check evaluations, keeping the config read off the ~20Hz loop.
 const UPDATE_CHECK_THROTTLE_GAP: Duration = Duration::from_secs(60);
@@ -1004,14 +1005,13 @@ impl App {
                                     // an open that did not happen: when no browser
                                     // the user could see is reachable, the
                                     // clipboard still reaches their machine.
-                                    let status =
-                                        match crate::tui::open_url::open_url(&url) {
-                                            Ok(()) => format!("opened {url}"),
-                                            Err(e) => {
-                                                crate::tui::clipboard::copy_to_clipboard(&url);
-                                                format!("{e}; copied {url}")
-                                            }
-                                        };
+                                    let status = match open_url(&url) {
+                                        Ok(()) => format!("opened {url}"),
+                                        Err(e) => {
+                                            crate::tui::clipboard::copy_to_clipboard(&url);
+                                            format!("{e}; copied {url}")
+                                        }
+                                    };
                                     self.home.flash_status(status);
                                     let _ = self.home.clear_preview_selection();
                                     // Otherwise clicking the link again counts as a double-click.
@@ -3268,15 +3268,12 @@ impl App {
                 // Boot the pane at the size it will be shown at, so entering
                 // live send does not immediately reflow it.
                 let boot_size = self.home.live_send_boot_size();
-                if let Err(error) = self
+                if self
                     .home
                     .prepare_send_target(&id, target, message, boot_size)
+                    .is_err()
                 {
                     self.update_status = None;
-                    self.home.info_dialog = Some(crate::tui::dialogs::InfoDialog::new(
-                        "Send Failed",
-                        &error.to_string(),
-                    ));
                 }
             }
             Action::EnterLiveSend(id) => {
@@ -5203,7 +5200,7 @@ mod tests {
         ]);
 
         for deliver_result in [true, false] {
-            for agent in crate::agents::AGENTS {
+            for agent in crate::agents::native_agents() {
                 memo.seed(agent.name, false);
             }
             assert!(

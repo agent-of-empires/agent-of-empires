@@ -1038,6 +1038,7 @@ mod tests {
                     prompt_id: None,
                     synthesized: false,
                     origin_plugin: None,
+                    origin_session: None,
                     origin: crate::daemon::PromptOrigin::Unknown,
                 };
                 state.acp_event_store.record(&id, 1, &event).unwrap();

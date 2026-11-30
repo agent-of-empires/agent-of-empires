@@ -178,7 +178,7 @@ impl HostApiState {
             + 1
     }
 
-    fn settings_revision(&self) -> u64 {
+    pub(super) fn settings_revision(&self) -> u64 {
         self.settings_revision
             .load(std::sync::atomic::Ordering::Acquire)
     }
@@ -1685,6 +1685,7 @@ mod tests {
                 branch_preexisting: false,
                 base_branch: None,
                 base_branch_override: None,
+                diff_base_generation: 0,
             };
             i.workspace_info = Some(crate::session::WorkspaceInfo {
                 branch: "feat/x".into(),

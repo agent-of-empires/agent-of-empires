@@ -181,6 +181,11 @@ pub struct ProjectOverrides {
     /// for new sessions launched against this project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_enabled: Option<bool>,
+    /// Overrides `session.default_tool` for new sessions started in this
+    /// project, including suggested ones. `session.default_tool` is
+    /// repo-denied, so this user-owned entry is how a project picks its agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_tool: Option<String>,
     /// Plugin settings declared `per_project`, keyed by plugin id then setting key.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub plugin_settings: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
@@ -191,6 +196,7 @@ impl ProjectOverrides {
         self.worktree_enabled.is_none()
             && self.smart_rename.is_none()
             && self.sandbox_enabled.is_none()
+            && self.default_tool.is_none()
             && self.plugin_settings.is_empty()
     }
 
@@ -229,6 +235,8 @@ pub struct ProjectPatch {
     pub worktree_enabled: Option<Option<bool>>,
     pub smart_rename: Option<Option<bool>>,
     pub sandbox_enabled: Option<Option<bool>>,
+    /// Absent preserves the override; present None restores inheritance.
+    pub default_tool: Option<Option<String>>,
     pub plugin_settings: BTreeMap<String, BTreeMap<String, Option<serde_json::Value>>>,
 }
 
@@ -242,6 +250,8 @@ impl Serialize for ProjectPatch {
             smart_rename: Option<&'a Option<bool>>,
             #[serde(skip_serializing_if = "Option::is_none")]
             sandbox_enabled: Option<&'a Option<bool>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            default_tool: Option<&'a Option<String>>,
             #[serde(skip_serializing_if = "BTreeMap::is_empty")]
             plugin_settings: &'a BTreeMap<String, BTreeMap<String, Option<serde_json::Value>>>,
         }
@@ -257,11 +267,13 @@ impl Serialize for ProjectPatch {
         let overrides = (self.worktree_enabled.is_some()
             || self.smart_rename.is_some()
             || self.sandbox_enabled.is_some()
+            || self.default_tool.is_some()
             || !self.plugin_settings.is_empty())
         .then_some(Overrides {
             worktree_enabled: self.worktree_enabled.as_ref(),
             smart_rename: self.smart_rename.as_ref(),
             sandbox_enabled: self.sandbox_enabled.as_ref(),
+            default_tool: self.default_tool.as_ref(),
             plugin_settings: &self.plugin_settings,
         });
         Body {

@@ -54,14 +54,20 @@ function trapTab(e: KeyboardEvent, root: HTMLElement | null) {
 
 /**
  * Keeps Tab and Shift+Tab inside a modal while `active`. With `restoreFocus`, closing
- * hands focus back to the element that held it at mount, unless something else has
+ * hands focus back to the element that held it at mount (or `opener`), unless something else has
  * taken it since. Escape and initial focus stay with the caller.
  */
 export function useFocusTrap(
   root: () => HTMLElement | null,
-  { active = true, restoreFocus = false }: { active?: boolean; restoreFocus?: boolean } = {},
+  {
+    active = true,
+    restoreFocus = false,
+    opener: given,
+  }: { active?: boolean; restoreFocus?: boolean; opener?: HTMLElement | null } = {},
 ) {
-  const [opener] = useState(() => document.activeElement as HTMLElement | null);
+  const [captured] = useState(() => document.activeElement as HTMLElement | null);
+  // A caller that mounts behind a lazy boundary passes the opener it captured above it.
+  const opener = given === undefined ? captured : given;
   const currentRoot = useEffectEvent(root);
   useEffect(() => {
     if (!active) return;

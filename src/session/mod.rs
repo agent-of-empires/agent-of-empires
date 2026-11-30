@@ -17,6 +17,7 @@ pub mod conversation_carry;
 // serve daemon. See #2808.
 pub mod conversation_summary;
 pub mod deletion;
+pub mod diff_base;
 pub(crate) mod environment;
 pub mod fork;
 mod groups;
@@ -79,7 +80,6 @@ pub(crate) use instance::before_start_slot_waiters;
 pub(crate) use instance::generate_id;
 #[cfg(test)]
 pub(crate) use instance::install_aliases;
-pub(crate) use instance::lifecycle_busy_reason;
 pub(crate) use instance::resume_profile_config;
 #[cfg(test)]
 pub(crate) use instance::test_helpers::publish_host_pi_transcript;

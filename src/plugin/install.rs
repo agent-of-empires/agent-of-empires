@@ -2228,7 +2228,7 @@ fn confirm_capabilities(
     if !integrations.is_empty() {
         println!("Plugin {id} declares these agent behaviors (commands run as you, unsandboxed):");
         for integration in integrations {
-            for line in super::agent_integration::consent_lines(integration) {
+            for line in super::agent_integration::consent_lines(id, integration) {
                 println!("  {line}");
             }
         }
@@ -3031,6 +3031,7 @@ mod tests {
                 tunnel_url: None,
                 no_tailscale: true,
                 funnel_port: 443,
+                tailnet: false,
                 is_daemon: true,
                 passphrase: None,
                 behind_proxy: false,

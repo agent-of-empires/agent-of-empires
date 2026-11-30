@@ -13,6 +13,10 @@ impl Instance {
         self.ever_confirmed_present = prior.ever_confirmed_present;
         self.unknown_since = prior.unknown_since;
         self.detection = prior.detection;
+        // The evidence describes the prior status; a skipped capture would keep this row's.
+        if self.status != prior.status {
+            self.detection.captured_at = None;
+        }
         self.pane_dead_observed = prior.pane_dead_observed;
         self.agent_pane = std::mem::take(&mut prior.agent_pane);
         self.auxiliary = std::mem::take(&mut prior.auxiliary);
@@ -468,8 +472,12 @@ impl Instance {
         if pre.unread != post.unread {
             self.unread = post.unread;
         }
-        if pre.base_branch_override != post.base_branch_override {
+        // The override and its generation move together, from the same row.
+        if pre.base_branch_override != post.base_branch_override
+            || pre.diff_base_generation != post.diff_base_generation
+        {
             self.base_branch_override = post.base_branch_override.clone();
+            self.diff_base_generation = post.diff_base_generation;
         }
         // Worktree workdir edit (move dir / rename branch) mutates these two;
         // both the TUI and the CLI can write them, so they go through the
@@ -1435,6 +1443,7 @@ mod tests {
         stored.agent_session_id = Some("daemon-sid".to_string());
         stored.notify_on_waiting = Some(true);
         stored.base_branch_override = Some("upstream/main".to_string());
+        stored.diff_base_generation = 3;
         stored.tool = "claude".to_string();
 
         let mut src = Instance::new("tui-stale", "/tmp/different");
@@ -1474,6 +1483,7 @@ mod tests {
             stored.base_branch_override.as_deref(),
             Some("upstream/main")
         );
+        assert_eq!(stored.diff_base_generation, 3);
 
         let mut stale = inst();
         stale.last_accessed_at = Some(earlier);
@@ -1481,6 +1491,29 @@ mod tests {
         src.last_accessed_at = Some(later);
         stale.merge_from_tui(&src);
         assert_eq!(stale.last_accessed_at, Some(later));
+    }
+
+    #[test]
+    fn merge_from_tui_takes_the_diff_base_pair_together() {
+        let mut stored = inst();
+        stored.base_branch_override = Some("old".to_string());
+        stored.diff_base_generation = 2;
+
+        let pre = stored.clone();
+        let mut post = pre.clone();
+        post.diff_base_generation = 3;
+        post.base_branch_override = Some("new".to_string());
+        stored.merge_user_action_diff(&pre, &post);
+        assert_eq!(stored.base_branch_override.as_deref(), Some("new"));
+        assert_eq!(stored.diff_base_generation, 3);
+
+        // A clear changes only the override; a same-value write only the generation.
+        let pre = stored.clone();
+        let mut post = pre.clone();
+        post.diff_base_generation = 4;
+        stored.merge_user_action_diff(&pre, &post);
+        assert_eq!(stored.base_branch_override.as_deref(), Some("new"));
+        assert_eq!(stored.diff_base_generation, 4);
     }
 
     #[test]
@@ -1810,5 +1843,19 @@ mod tests {
             !live.runs(&relaunched.tool, relaunched.active_execution.as_ref()),
             "and the row does not end up on the runtime the relaunch described"
         );
+    }
+
+    /// A reload that moves the status away from what the capture described must not skip the next one.
+    #[test]
+    fn reload_keeps_capture_evidence_only_for_the_same_status() {
+        for (fresh, want) in [(Status::Idle, Some(7)), (Status::Running, None)] {
+            let mut prior = inst();
+            prior.status = Status::Idle;
+            prior.detection.captured_at = Some(7);
+            let mut reloaded = inst();
+            reloaded.status = fresh;
+            reloaded.inherit_runtime(prior, false);
+            assert_eq!(reloaded.detection.captured_at, want, "{fresh:?}");
+        }
     }
 }
