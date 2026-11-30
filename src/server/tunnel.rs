@@ -1475,7 +1475,13 @@ fn root_is_ours(
         .get("Web")
         .and_then(|web| web.get(format!("{host}:{https_port}")))
         .and_then(|cfg| cfg.get("Handlers")?.get("/")?.get("Proxy")?.as_str());
-    if !proxy.is_some_and(|proxy| routes_here(proxy, port)) {
+    // The daemon speaks plain HTTP, so an https backend on its port is not this route.
+    let plain_http = |proxy: &str| {
+        proxy
+            .split_once("://")
+            .is_none_or(|(scheme, _)| scheme.eq_ignore_ascii_case("http"))
+    };
+    if !proxy.is_some_and(|proxy| plain_http(proxy) && routes_here(proxy, port)) {
         return Some(FunnelReach::Lost);
     }
     let public = parsed
@@ -2437,11 +2443,20 @@ mod tests {
             r#"{"Web":{"svc:aoe:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8081"}}}}}"#;
         let funnel_off = r#"{"Web":{"node.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8081"}}}},"AllowFunnel":{"node.ts.net:443":false}}"#;
         let funnel_elsewhere = r#"{"Web":{"node.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8081"}}}},"AllowFunnel":{"other.ts.net:443":true}}"#;
+        let proxied = |to: &str| {
+            format!(r#"{{"Web":{{"node.ts.net:443":{{"Handlers":{{"/":{{"Proxy":"{to}"}}}}}}}}}}"#)
+        };
+        let https_backend = proxied("https://127.0.0.1:8081");
+        let insecure_backend = proxied("https+insecure://127.0.0.1:8081");
+        let trailing_slash = proxied("http://127.0.0.1:8081/");
         let no_root = r#"{"Web":{"node.ts.net:443":{"Handlers":{"/blog":{"Proxy":"http://127.0.0.1:8081"}}}}}"#;
         let cases = [
             (Some(out(0, ours)), Some(Tailnet)),
             (Some(out(0, funnel_on)), Some(Ours)),
             (Some(out(0, no_root)), Some(Lost)),
+            (Some(out(0, &https_backend)), Some(Lost)),
+            (Some(out(0, &insecure_backend)), Some(Lost)),
+            (Some(out(0, &trailing_slash)), Some(Tailnet)),
             (Some(out(0, funnel_off)), Some(Tailnet)),
             (Some(out(0, funnel_elsewhere)), Some(Tailnet)),
             (Some(out(0, taken)), Some(Lost)),
