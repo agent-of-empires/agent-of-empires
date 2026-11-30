@@ -750,16 +750,16 @@ pub async fn shutdown_acp(
                 Ok(claim) => claim,
                 Err(resp) => return resp,
             };
-            // Cancelling pending launches and restarts cannot be undone, so a
-            // conditional stop applies it only after the lock wait confirms its turn.
-            let conditional = condition.if_turn_seq.is_some();
-            let mut stop_request = None;
-            let mut cancelled_target = false;
-            if !conditional {
+            // Cancelling pending launches and restarts cannot be undone. A conditional
+            // stop leaves that to its retirement, which runs after the worker capture
+            // has confirmed the turn, so a refused stop cancels nothing.
+            let (_stop_request, cancelled_target) = if condition.if_turn_seq.is_some() {
+                (None, false)
+            } else {
                 let request = begin_stop_effects(&state, &id).await;
-                cancelled_target = request.cancelled_target();
-                stop_request = Some(request);
-            }
+                let cancelled = request.cancelled_target();
+                (Some(request), cancelled)
+            };
             let Some(_submission) = state
                 .session_service
                 .prompt_submission_for_session(&id)
@@ -787,12 +787,6 @@ pub async fn shutdown_acp(
             if !stop_claim.holds() {
                 return stale_target_response(&state, &id).await;
             }
-            if conditional {
-                let request = begin_stop_effects(&state, &id).await;
-                cancelled_target = request.cancelled_target();
-                stop_request = Some(request);
-            }
-            let _stop_request = stop_request;
             match crate::server::api::sessions::stop_structured_with_commit(
                 &state,
                 instance.source_profile,
