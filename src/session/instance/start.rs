@@ -321,11 +321,10 @@ impl Instance {
 
     fn normalized_handoff_launch_state(&self, launch: &TerminalHandoffLaunch) -> ConversationState {
         let mut desired = launch.launched.clone();
-        if matches!(
-            desired.intent,
-            ResumeIntent::Cleared | ResumeIntent::Fork { .. }
-        ) || (matches!(desired.intent, ResumeIntent::Use(_))
-            && self.launch_has_session_publisher())
+        if matches!(desired.intent, ResumeIntent::Cleared)
+            || (matches!(desired.intent, ResumeIntent::Fork { .. }) && !desired.awaits_fork_child())
+            || (matches!(desired.intent, ResumeIntent::Use(_))
+                && self.launch_has_session_publisher())
         {
             desired.intent = ResumeIntent::Default;
             desired.resume_binding = None;
@@ -1068,11 +1067,11 @@ impl Instance {
             // Mirror persist_session_id's promotion of one-shot launch
             // directives, or the comparison below would reject the state it
             // itself produces for Cleared, Fork and publisher-pinned Use.
-            if matches!(
-                desired.intent,
-                ResumeIntent::Cleared | ResumeIntent::Fork { .. }
-            ) || (matches!(desired.intent, ResumeIntent::Use(_))
-                && self.launch_has_session_publisher())
+            if matches!(desired.intent, ResumeIntent::Cleared)
+                || (matches!(desired.intent, ResumeIntent::Fork { .. })
+                    && !desired.awaits_fork_child())
+                || (matches!(desired.intent, ResumeIntent::Use(_))
+                    && self.launch_has_session_publisher())
             {
                 desired.intent = ResumeIntent::Default;
                 desired.resume_binding = None;

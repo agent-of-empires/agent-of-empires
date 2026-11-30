@@ -3329,6 +3329,12 @@ pub(crate) struct ConversationState {
 }
 
 impl ConversationState {
+    /// A fork whose agent mints the child: no child id is known yet, so the
+    /// intent must survive until the child is captured.
+    pub(crate) fn awaits_fork_child(&self) -> bool {
+        matches!(self.intent, ResumeIntent::Fork { .. }) && self.session_id.is_none()
+    }
+
     pub(crate) fn matches(&self, instance: &Instance) -> bool {
         self.tool == instance.tool
             && self.session_id == instance.agent_session_id
