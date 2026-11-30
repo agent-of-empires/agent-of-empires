@@ -966,6 +966,8 @@ impl Instance {
             }
         }
         let activity = metadata.and_then(|m| m.window_activity);
+        // Read before the plan and the capture, so an install landing mid-poll forces the next one.
+        let rules_generation = tmux::status_rules::generation();
         let plan = tmux::DetectionPlan::for_manifest(&self.source_profile, rules_tool, agent)
             .expect("manifest was resolved before polling");
         let policy = plan.capture_policy();
@@ -983,8 +985,6 @@ impl Instance {
         let observation =
             tmux::Observation::new(osc_title, hook.map(HookRead::observation), live_owned);
         let observation_key = plan.observation_key(&observation);
-        // Read before the capture, so an install landing mid-capture forces the next one.
-        let rules_generation = tmux::status_rules::generation();
         // Configured rules never reuse a hook stamp, so removing them recaptures.
         let hook_stamp = hook
             .and_then(|hook| hook.stamp(plan.detector_id()))
