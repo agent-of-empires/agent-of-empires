@@ -112,6 +112,10 @@ impl EventStore {
             Order::Asc,
             limit,
             |conn| {
+                #[cfg(test)]
+                if self.floor_fails.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
                 events::replay_floor(
                     conn,
                     &self.schema,
@@ -197,7 +201,7 @@ impl EventStore {
                 &self.schema,
                 session_id,
                 super::RETENTION_PINNED_EVENT_DISCRIMINANTS,
-            );
+            )?;
             let (comparison, order, cursor) = match before {
                 Some(before) if before > i64::MAX as u64 => ("<=", "DESC", before),
                 Some(before) => ("<", "DESC", before),
@@ -253,7 +257,7 @@ impl EventStore {
         order: Order,
         limit: Option<usize>,
     ) -> ReplayPage {
-        self.try_page_with(session_id, bound, order, limit, |_| ())
+        self.try_page_with(session_id, bound, order, limit, |_| Ok(()))
             .map(|(page, ())| page)
             .unwrap_or_else(|e| {
                 warn!(target: "acp.event_store", "replay page for {session_id}: {e}");
@@ -274,19 +278,21 @@ impl EventStore {
         bound: SeqBound,
         order: Order,
         limit: Option<usize>,
-        extra: impl FnOnce(&rusqlite::Connection) -> T,
+        extra: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>,
     ) -> rusqlite::Result<(ReplayPage, T)> {
         let conn = self.reader();
         // One snapshot, so the bounds agree with the rows while writes land.
         let snapshot = conn.unchecked_transaction()?;
-        let highest_seq = events::highest_seq(&conn, &self.schema, session_id);
-        let lowest_seq = events::lowest_seq(&conn, &self.schema, session_id);
         #[cfg(test)]
-        tests::AFTER_BOUNDS.with(|hook| hook.take().map(|run| run()));
+        tests::BEFORE_BOUNDS.with(|hook| hook.take().map(|run| run(&conn)));
+        let highest_seq = events::try_highest_seq(&conn, &self.schema, session_id)?;
+        let lowest_seq = events::try_lowest_seq(&conn, &self.schema, session_id)?;
+        #[cfg(test)]
+        tests::AFTER_BOUNDS.with(|hook| hook.take().map(|run| run(&conn)));
         // One probe row past `limit` detects `has_more` without a second query.
         let probe = limit.map(|n| n.saturating_add(1));
         let rows = events::try_scan(&conn, &self.schema, session_id, bound, order, probe)?;
-        let extra = extra(&conn);
+        let extra = extra(&conn)?;
         drop(snapshot);
         let (events, last_scanned_seq, has_more) = decode_rows(session_id, rows, limit);
         let page = ReplayPage {
@@ -509,8 +515,11 @@ mod tests {
         }
     }
     thread_local! {
+        /// Runs once before a page's bounds queries.
+        pub(super) static BEFORE_BOUNDS: std::cell::Cell<Option<Box<dyn FnOnce(&rusqlite::Connection)>>> =
+            const { std::cell::Cell::new(None) };
         /// Runs once between a page's bounds queries and its row scan.
-        pub(super) static AFTER_BOUNDS: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        pub(super) static AFTER_BOUNDS: std::cell::Cell<Option<Box<dyn FnOnce(&rusqlite::Connection)>>> =
             const { std::cell::Cell::new(None) };
         pub(super) static BOUNDED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
@@ -682,7 +691,7 @@ mod tests {
         record_from(&store, "s-1", 1, (1..=3).map(|_| Event::ThinkingStarted));
         let db = tmp.path().join("acp.db");
         AFTER_BOUNDS.with(|hook| {
-            hook.set(Some(Box::new(move || {
+            hook.set(Some(Box::new(move |_| {
                 // A separate connection, as the event writer's would be.
                 let other = EventStore::open(&db, 1000).unwrap();
                 other.record("s-1", 4, &Event::ThinkingEnded).unwrap();
@@ -698,12 +707,35 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_bounds_read_fails_the_snapshot() {
+        let (_tmp, store) = open_store(1000);
+        record_from(&store, "s-1", 1, (1..=3).map(|_| Event::ThinkingStarted));
+        // A temp view shadows the table for the bounds only; the row scan sees it removed.
+        BEFORE_BOUNDS.with(|hook| {
+            hook.set(Some(Box::new(|conn| {
+                conn.execute_batch(
+                    "PRAGMA query_only = OFF;
+                     CREATE TEMP VIEW acp_events AS SELECT * FROM missing_table",
+                )
+                .unwrap();
+            })))
+        });
+        AFTER_BOUNDS.with(|hook| {
+            hook.set(Some(Box::new(|conn| {
+                conn.execute_batch("DROP VIEW temp.acp_events; PRAGMA query_only = ON")
+                    .unwrap();
+            })))
+        });
+        assert!(store.replay_page_with_floor("s-1", 0, Some(10)).is_err());
+    }
+
+    #[test]
     fn a_page_reads_its_floor_from_the_same_snapshot() {
         let (tmp, store) = open_store(4);
         record_from(&store, "s-1", 1, (1..=4).map(|_| Event::ThinkingStarted));
         let db = tmp.path().join("acp.db");
         AFTER_BOUNDS.with(|hook| {
-            hook.set(Some(Box::new(move || {
+            hook.set(Some(Box::new(move |_| {
                 // Retention prunes 1..=4 after the head is read and before the floor would be.
                 let other = EventStore::open(&db, 4).unwrap();
                 record_from(&other, "s-1", 5, (5..=8).map(|_| Event::ThinkingStarted));

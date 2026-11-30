@@ -413,37 +413,39 @@ pub fn try_scan(
 }
 
 pub fn highest_seq(conn: &Connection, schema: &Schema, topic: &str) -> u64 {
-    match conn
-        .query_row(
-            &format!(
-                "SELECT MAX(seq) FROM {} WHERE session_id = ?1",
-                schema.events_table()
-            ),
-            params![topic],
-            |row| row.get::<_, Option<i64>>(0),
-        )
-        .optional()
-    {
-        Ok(Some(Some(max))) => max as u64,
-        _ => 0,
-    }
+    try_highest_seq(conn, schema, topic).unwrap_or(0)
+}
+
+pub fn try_highest_seq(conn: &Connection, schema: &Schema, topic: &str) -> rusqlite::Result<u64> {
+    let max: Option<i64> = conn.query_row(
+        &format!(
+            "SELECT MAX(seq) FROM {} WHERE session_id = ?1",
+            schema.events_table()
+        ),
+        params![topic],
+        |row| row.get(0),
+    )?;
+    Ok(max.map_or(0, |max| max as u64))
 }
 
 pub fn lowest_seq(conn: &Connection, schema: &Schema, topic: &str) -> Option<u64> {
-    match conn
-        .query_row(
-            &format!(
-                "SELECT MIN(seq) FROM {} WHERE session_id = ?1",
-                schema.events_table()
-            ),
-            params![topic],
-            |row| row.get::<_, Option<i64>>(0),
-        )
-        .optional()
-    {
-        Ok(Some(Some(m))) => Some(m as u64),
-        _ => None,
-    }
+    try_lowest_seq(conn, schema, topic).unwrap_or(None)
+}
+
+pub fn try_lowest_seq(
+    conn: &Connection,
+    schema: &Schema,
+    topic: &str,
+) -> rusqlite::Result<Option<u64>> {
+    let min: Option<i64> = conn.query_row(
+        &format!(
+            "SELECT MIN(seq) FROM {} WHERE session_id = ?1",
+            schema.events_table()
+        ),
+        params![topic],
+        |row| row.get(0),
+    )?;
+    Ok(min.map(|m| m as u64))
 }
 
 /// Lowest seq a forward cursor can resume from without a gap. Retention keeps pinned rows,
@@ -456,12 +458,12 @@ pub fn replay_floor(
     schema: &Schema,
     topic: &str,
     pinned_prefixes: &[&str],
-) -> Option<u64> {
+) -> rusqlite::Result<Option<u64>> {
     let events = schema.events_table();
     let (clauses, patterns) = not_like_clauses(pinned_prefixes);
     let mut bind: Vec<Value> = vec![Value::Text(topic.to_owned())];
     bind.extend(patterns.into_iter().map(Value::Text));
-    let first_unpinned: Option<i64> = match conn
+    let first_unpinned: Option<i64> = conn
         .query_row(
             &format!(
                 "SELECT seq FROM {events} WHERE session_id = ? {clauses} ORDER BY seq LIMIT 1"
@@ -469,42 +471,26 @@ pub fn replay_floor(
             params_from_iter(bind),
             |row| row.get(0),
         )
-        .optional()
-    {
-        Ok(first) => first,
-        Err(error) => {
-            warn!(
-                target: "events",
-                topic = %topic,
-                error = %error,
-                "replay floor query failed; falling back to lowest seq"
-            );
-            return lowest_seq(conn, schema, topic);
-        }
-    };
+        .optional()?;
     let Some(first) = first_unpinned else {
         // Only pinned rows remain; a seq hole means retention pruned unpinned rows between them.
-        let (count, highest): (i64, Option<i64>) = conn
-            .query_row(
-                &format!("SELECT COUNT(*), MAX(seq) FROM {events} WHERE session_id = ?1"),
-                params![topic],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap_or((0, None));
+        let (count, highest): (i64, Option<i64>) = conn.query_row(
+            &format!("SELECT COUNT(*), MAX(seq) FROM {events} WHERE session_id = ?1"),
+            params![topic],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
         return match highest {
-            Some(highest) if count != highest => Some(highest as u64 + 1),
-            _ => lowest_seq(conn, schema, topic),
+            Some(highest) if count != highest => Ok(Some(highest as u64 + 1)),
+            _ => try_lowest_seq(conn, schema, topic),
         };
     };
     // Only pinned rows can sit below `first`, so this count stays small.
-    let below: i64 = conn
-        .query_row(
-            &format!("SELECT COUNT(*) FROM {events} WHERE session_id = ?1 AND seq < ?2"),
-            params![topic, first],
-            |row| row.get(0),
-        )
-        .unwrap_or(0);
-    Some(if below == first - 1 { 1 } else { first as u64 })
+    let below: i64 = conn.query_row(
+        &format!("SELECT COUNT(*) FROM {events} WHERE session_id = ?1 AND seq < ?2"),
+        params![topic, first],
+        |row| row.get(0),
+    )?;
+    Ok(Some(if below == first - 1 { 1 } else { first as u64 }))
 }
 
 pub fn all_topic_seqs(conn: &Connection, schema: &Schema) -> Vec<(String, u64)> {
