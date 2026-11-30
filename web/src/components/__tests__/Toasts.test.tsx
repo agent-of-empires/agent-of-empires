@@ -121,6 +121,8 @@ describe("ToastProvider", () => {
 
     const dismiss = screen.getAllByRole("button", { name: "Dismiss" });
     expect(dismiss.length).toBe(3);
+    // A plain toast's message is not a control: only the three Dismiss buttons exist.
+    expect(screen.getAllByRole("button")).toHaveLength(3);
     act(() => fireEvent.click(dismiss[2]!));
     expect(screen.queryByText("boom")).toBeNull();
   });
@@ -140,6 +142,18 @@ describe("ToastProvider", () => {
     expect(screen.queryByText("Saved again")).toBeTruthy();
     act(() => vi.advanceTimersByTime(1));
     expect(screen.queryByText("Saved again")).toBeNull();
+  });
+
+  it("keeps an info action toast whose action returns false, and lets its caller dismiss it", () => {
+    renderProvider();
+    let dismiss: (() => void) | undefined;
+    act(() => {
+      dismiss = toastBus.handler?.infoAction("Switched to Custom", "Undo", () => false);
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Undo" }));
+    expect(screen.queryByText("Switched to Custom")).toBeTruthy();
+    act(() => dismiss?.());
+    expect(screen.queryByText("Switched to Custom")).toBeNull();
   });
 
   it("removes a toast after its 6s lifetime elapses", () => {
@@ -453,5 +467,101 @@ describe("ToastBusBridge", () => {
     expect(toastBus.handler).not.toBeNull();
     unmount();
     expect(toastBus.handler).toBeNull();
+  });
+});
+
+// #5548: activating a linked toast from the keyboard must not leave focus on the page body.
+describe("focus after a linked toast is activated", () => {
+  const openerOf = (message: string) => screen.getByRole("button", { name: message });
+
+  it("moves to the next toast's opener, then an earlier one, then the previous element", () => {
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    renderProvider();
+    const before = document.createElement("button");
+    document.body.appendChild(before);
+    before.focus();
+    act(() => {
+      toastBus.handler?.openLink("first", "https://example.com/1");
+      toastBus.handler?.openLink("second", "https://example.com/2");
+      toastBus.handler?.openLink("third", "https://example.com/3");
+    });
+    // jsdom has no scrollIntoView; the handed-to opener must be revealed in the scrolling column.
+    const scrolled = vi.fn();
+    Element.prototype.scrollIntoView = function () {
+      scrolled(this);
+    };
+    openerOf("second").focus();
+    act(() => fireEvent.click(openerOf("second")));
+    expect(document.activeElement).toBe(openerOf("third"));
+    expect(scrolled).toHaveBeenLastCalledWith(openerOf("third"));
+    delete (Element.prototype as Partial<Element>).scrollIntoView;
+    act(() => fireEvent.click(openerOf("third")));
+    expect(document.activeElement).toBe(openerOf("first"));
+    act(() => fireEvent.click(openerOf("first")));
+    expect(document.activeElement).toBe(before);
+    before.remove();
+    open.mockRestore();
+  });
+
+  it("moves focus out of an external link's toast before the tab opens", () => {
+    let focusedWhenOpened: Element | null = null;
+    const open = vi.spyOn(window, "open").mockImplementation(() => {
+      focusedWhenOpened = document.activeElement;
+      return null;
+    });
+    renderProvider();
+    const before = document.createElement("button");
+    document.body.appendChild(before);
+    before.focus();
+    act(() => toastBus.handler?.openLink("ext", "https://example.com/1"));
+    openerOf("ext").focus();
+    act(() => fireEvent.click(openerOf("ext")));
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(focusedWhenOpened).toBe(before);
+    before.remove();
+    open.mockRestore();
+  });
+
+  it("skips a next toast that is not an opener and a previous element that is gone", () => {
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    renderProvider();
+    const before = document.createElement("button");
+    document.body.appendChild(before);
+    before.focus();
+    act(() => {
+      toastBus.handler?.openLink("link", "https://example.com/1");
+      toastBus.handler?.info("plain");
+    });
+    openerOf("link").focus();
+    before.remove();
+    act(() => fireEvent.click(openerOf("link")));
+    expect(document.activeElement).toBe(document.body);
+    open.mockRestore();
+  });
+
+  it("leaves focus alone when the open already moved it out of the toast", () => {
+    const target = document.createElement("textarea");
+    document.body.appendChild(target);
+    const focusTarget = () => target.focus();
+    window.addEventListener(OPEN_SESSION_EVENT, focusTarget);
+    renderProvider();
+    act(() => dispatchPush({ type: "aoe-push", payload: { title: "Done", session_id: "sess-1" } }));
+    openerOf("Done").focus();
+    act(() => fireEvent.click(openerOf("Done")));
+    expect(document.activeElement).toBe(target);
+    window.removeEventListener(OPEN_SESSION_EVENT, focusTarget);
+    target.remove();
+  });
+
+  it("falls back for a session the app does not open", () => {
+    const before = document.createElement("button");
+    document.body.appendChild(before);
+    renderProvider();
+    before.focus();
+    act(() => dispatchPush({ type: "aoe-push", payload: { title: "Done", session_id: "ghost" } }));
+    openerOf("Done").focus();
+    act(() => fireEvent.click(openerOf("Done")));
+    expect(document.activeElement).toBe(before);
+    before.remove();
   });
 });

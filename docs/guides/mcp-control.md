@@ -11,7 +11,7 @@ The server is off by default. Turn on **Let other apps control AoE** in Settings
 mcp_enabled = true
 ```
 
-The daemon reads this global setting at startup. With it enabled, a fresh CLI or TUI acquisition opens the existing TCP API on loopback with token authentication, unless the registered `aoe.web` plugin is disabled. This includes MCP over Streamable HTTP at `/mcp`. Builds with the `web` Cargo feature also serve the dashboard. It does not request a LAN bind or a tunnel. Passphrase and CityHall protections still apply.
+The daemon reads this global setting at startup. With it enabled, a fresh CLI or TUI acquisition opens the existing TCP API on loopback with token authentication, unless the registered `aoe.web` plugin is disabled. This includes MCP over Streamable HTTP at `/mcp`. Builds with the `web` Cargo feature also serve the dashboard. It does not request a LAN bind, and it opens a tunnel only when `[serve] remote` is on (see the [`[serve]` settings](configuration.md#serve)). Passphrase and CityHall protections still apply.
 
 The private local runtime and `aoe plugin enable aoe.web` remain available while that plugin is disabled. Re-enabling it does not promote an existing private daemon. With readable global configuration, explicit TCP starts remain rejected until the plugin is enabled.
 
@@ -51,7 +51,7 @@ It prints an `mcpServers` entry for the running daemon: its `/mcp` URL, preferri
 }
 ```
 
-Paste it into the agent's user-level MCP configuration, for example `claude mcp add --scope user`. Do not put it in a project `.mcp.json`: sandboxed Sessions mount the project, so the daemon token would be readable inside the container, and the token would risk version control. The token grants full control of AoE, including starting unsandboxed Sessions.
+The daemon keeps no MCP session, so every request must carry the `2026-07-28` per-request metadata (the `MCP-Protocol-Version` header and `params._meta`); a client on an older MCP version is refused. Paste it into the agent's user-level MCP configuration, for example `claude mcp add --scope user`. Do not put it in a project `.mcp.json`: sandboxed Sessions mount the project, so the daemon token would be readable inside the container, and the token would risk version control. The token grants full control of AoE, including starting unsandboxed Sessions.
 
 AoE never forwards HTTP or SSE MCP servers on a loopback host, on the daemon's own address, or carrying the daemon token in the URL or a header into sandboxed structured Sessions. Stdio servers are not checked: do not put the token in a stdio server's arguments or environment. Other MCP servers still forward as described in [MCP Servers](mcp-servers.md).
 

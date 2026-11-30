@@ -6,7 +6,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
+import { fetchProfileAgents } from "../../../lib/api";
 import { SessionWizard, type WizardPrefill } from "../SessionWizard";
+import { agent } from "./fixtures";
 
 async function clickLaunch(getByText: (m: RegExp) => HTMLElement) {
   const button = getByText(/Launch session/).closest("button") as HTMLButtonElement;
@@ -108,6 +110,46 @@ describe("SessionWizard prefill.worktreeEnabled (project override on quick-creat
 
     await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
     expect(createSession.mock.calls[0][0]).toMatchObject({ path: "/repo/alpha", worktree_enabled: false });
+  });
+});
+
+describe("project agent on the remembered last-used path", () => {
+  const project = (overrides?: Record<string, unknown>) => [
+    { name: "alpha", path: "/repo/alpha", scope: "global", pinned: false, ...(overrides && { overrides }) },
+  ];
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    localStorage.clear();
+    localStorage.setItem("aoe-new-session-last-project", "/repo/alpha");
+    createSession.mockResolvedValue({ ok: true, session: { id: "s1" } });
+    fetchDockerStatus.mockResolvedValue({ available: false, runtime: "docker", runtime_name: "Docker" });
+    fetchProfiles.mockResolvedValue([]);
+    fetchRecentProjects.mockResolvedValue({ projects: [] });
+  });
+
+  it("starts on the project's agent over the profile's default", async () => {
+    vi.mocked(fetchProfileAgents).mockResolvedValue([agent("claude"), agent("codex")]);
+    fetchSettings.mockResolvedValue({ session: { default_tool: "claude" } });
+    fetchProjects.mockResolvedValue(project({ default_tool: "codex" }));
+    const { getByText } = renderWizard();
+    await waitFor(() => expect(fetchProjects).toHaveBeenCalled());
+    await clickLaunch(getByText);
+
+    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+    expect(createSession.mock.calls[0][0]).toMatchObject({ path: "/repo/alpha", tool: "codex" });
+  });
+
+  it("keeps the profile's agent for a project that sets none", async () => {
+    vi.mocked(fetchProfileAgents).mockResolvedValue([agent("opencode")]);
+    fetchSettings.mockResolvedValue({ session: { default_tool: "opencode" } });
+    fetchProjects.mockResolvedValue(project());
+    const { getByText } = renderWizard();
+    await waitFor(() => expect(fetchProjects).toHaveBeenCalled());
+    await clickLaunch(getByText);
+
+    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+    expect(createSession.mock.calls[0][0]).toMatchObject({ path: "/repo/alpha", tool: "opencode" });
   });
 });
 

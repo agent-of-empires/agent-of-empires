@@ -36,3 +36,22 @@ describe("useSidebarSelection active hint", () => {
     expect(result.current.displayedActiveSessionId).toBe("c");
   });
 });
+
+describe("useSidebarSelection handleRowActivate", () => {
+  it("stays referentially stable when only onSelect changes and calls the latest onSelect", () => {
+    const first = vi.fn();
+    const second = vi.fn();
+    const base = { rows: [], orderedIds: [], triage, activeId: "w", activeSessionId: "a" };
+    const { result, rerender } = renderHook(({ onSelect }) => useSidebarSelection({ ...base, onSelect }), {
+      initialProps: { onSelect: first },
+    });
+    const activate = result.current.handleRowActivate;
+
+    rerender({ onSelect: second });
+    expect(result.current.handleRowActivate).toBe(activate);
+
+    act(() => activate("row-b", navigateClick(), "b"));
+    expect(first).not.toHaveBeenCalled();
+    expect(second).toHaveBeenCalledWith("row-b", "b");
+  });
+});

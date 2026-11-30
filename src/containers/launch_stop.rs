@@ -108,7 +108,7 @@ pub(crate) fn fake_container(
 }
 
 /// The argv [`fake_container`] last recorded in `dir`.
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn recorded_argv(dir: &std::path::Path) -> Vec<String> {
     std::fs::read(dir.join("argv"))
         .unwrap()
@@ -118,7 +118,7 @@ pub(crate) fn recorded_argv(dir: &std::path::Path) -> Vec<String> {
         .collect()
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 
@@ -146,7 +146,6 @@ mod tests {
     /// The stop, on real processes: the script's proc root holds only this test's processes, so
     /// nothing else on the machine is read or signalled. This launch's go, a TERM-ignoring one
     /// by KILL; an earlier launch's, a prefix of this launch's id, and an unmarked one stay.
-    #[cfg(target_os = "linux")]
     #[test]
     fn the_stop_takes_only_this_launch_s_processes() {
         use std::os::unix::process::ExitStatusExt;
@@ -217,7 +216,6 @@ mod tests {
 
     /// The host side of the stop: the constant script with the launch id as its own argument,
     /// and only a reported count of zero is success.
-    #[cfg(target_os = "linux")]
     #[test]
     fn the_stop_succeeds_only_when_nothing_survives() {
         let bin = tempfile::tempdir().unwrap();

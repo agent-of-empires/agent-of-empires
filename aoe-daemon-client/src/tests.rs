@@ -223,15 +223,15 @@ async fn next_request(rx: tokio::sync::oneshot::Receiver<CapturedRequest>) -> Ca
 }
 
 #[tokio::test]
-async fn favorite_requires_a_newer_receipt_in_the_selected_epoch() {
+async fn pin_requires_a_newer_receipt_in_the_selected_epoch() {
     let baseline = RuntimeCursor {
         epoch: "epoch-1".into(),
         revision: 7,
     };
-    let body = UpdateFavoriteBody::Scoped {
+    let body = UpdatePinBody::Scoped {
         profile: "main".into(),
         selector: ".".into(),
-        select_favorited: true,
+        select_pinned: true,
     };
     for (epoch, revision, accepted) in [
         ("epoch-1", "7", false),
@@ -240,7 +240,7 @@ async fn favorite_requires_a_newer_receipt_in_the_selected_epoch() {
     ] {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let base = serve_mutation_once(
-            "/api/sessions/by-selector/favorite",
+            "/api/sessions/by-selector/pin",
             200,
             vec![
                 (RUNTIME_EPOCH_HEADER, epoch),
@@ -251,7 +251,7 @@ async fn favorite_requires_a_newer_receipt_in_the_selected_epoch() {
         )
         .await;
         let client = DaemonClient::new(&base, None).unwrap();
-        let result = client.set_favorite_by_selector(&body, &baseline).await;
+        let result = client.set_pin_by_selector(&body, &baseline).await;
         if accepted {
             assert_eq!(result.unwrap().title, "Committed title");
         } else {
@@ -271,24 +271,24 @@ async fn favorite_requires_a_newer_receipt_in_the_selected_epoch() {
 }
 
 #[test]
-fn favorite_wire_rejects_partial_and_mixed_selectors() {
+fn pin_wire_rejects_partial_and_mixed_selectors() {
     for malformed in [
-        serde_json::json!({"profile": "main", "favorited": true}),
-        serde_json::json!({"selector": null, "favorited": true}),
-        serde_json::json!({"select_favorited": null, "favorited": true}),
-        serde_json::json!({"profile": "main", "select_favorited": true}),
-        serde_json::json!({"profile": "main", "selector": "title", "select_favorited": true, "favorited": false}),
-        serde_json::json!({"profile": "main", "selector": "title", "select_favorited": true, "client_tag": "batch"}),
+        serde_json::json!({"profile": "main", "pinned": true}),
+        serde_json::json!({"selector": null, "pinned": true}),
+        serde_json::json!({"select_pinned": null, "pinned": true}),
+        serde_json::json!({"profile": "main", "select_pinned": true}),
+        serde_json::json!({"profile": "main", "selector": "title", "select_pinned": true, "pinned": false}),
+        serde_json::json!({"profile": "main", "selector": "title", "select_pinned": true, "client_tag": "batch"}),
         serde_json::json!(["main", "title", true]),
     ] {
-        assert!(serde_json::from_value::<UpdateFavoriteBody>(malformed).is_err());
+        assert!(serde_json::from_value::<UpdatePinBody>(malformed).is_err());
     }
     assert!(matches!(
-        serde_json::from_str::<UpdateFavoriteBody>(
-            r#"{"favorited":false,"client_tag":{"origin":"batch"}}"#
+        serde_json::from_str::<UpdatePinBody>(
+            r#"{"pinned":false,"client_tag":{"origin":"batch"}}"#
         )
         .unwrap(),
-        UpdateFavoriteBody::Unscoped { favorited: false }
+        UpdatePinBody::Unscoped { pinned: false }
     ));
 }
 

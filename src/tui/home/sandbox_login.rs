@@ -128,7 +128,7 @@ impl HomeView {
                 if let Some(url) = self.sandbox_login_url() {
                     self.open_sign_in_link(
                         &url,
-                        crate::tui::open_url::open_url,
+                        crate::util::open_url::open_url,
                         crate::tui::clipboard::copy_to_clipboard,
                     );
                 }

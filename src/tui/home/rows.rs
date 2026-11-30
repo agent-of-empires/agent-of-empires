@@ -21,9 +21,10 @@ pub(super) fn project_group_key(inst: &Instance) -> String {
 
 /// Repository-mode tree path: the repository header, then the session's own Group nested
 /// inside it. Repository labels are basenames, so the first segment is always the repository.
+/// A Group named after its repository would repeat the header, so its rows sit under the header.
 pub(super) fn project_view_path(inst: &Instance) -> String {
     let key = project_group_key(inst);
-    if inst.scratch || inst.group_path.is_empty() {
+    if inst.scratch || inst.group_path.is_empty() || inst.group_path == key {
         key
     } else {
         format!("{key}/{}", inst.group_path)
@@ -35,6 +36,65 @@ pub(super) fn split_project_view_path(path: &str) -> (&str, Option<&str>) {
     match path.split_once('/') {
         Some((repo, group)) => (repo, Some(group)),
         None => (path, None),
+    }
+}
+
+/// Whether `path` is the header a Group named after its repository would draw inside it. Its
+/// own rows sit under the repository header, so only a descendant Group recreates it.
+fn repeats_its_repository(path: &str) -> bool {
+    matches!(split_project_view_path(path), (label, Some(group)) if group == label)
+}
+
+/// Drops each header `repeats_its_repository` names and lifts its subtree one level, labelling
+/// the lifted Groups by their full path so `api/sub` stays apart from a `sub` Group. Paths are
+/// kept, so collapse and ordering still address the original Groups.
+fn hide_repeated_repository_headers(items: Vec<Item>) -> Vec<Item> {
+    let mut hidden: Option<(String, usize)> = None;
+    let mut out = Vec::with_capacity(items.len());
+    for mut item in items {
+        if hidden.as_ref().is_some_and(|(_, at)| item.depth() <= *at) {
+            hidden = None;
+        }
+        if let Item::Group { path, depth, .. } = &item {
+            if hidden.is_none() && repeats_its_repository(path) {
+                hidden = Some((split_project_view_path(path).0.to_string(), *depth));
+                continue;
+            }
+        }
+        if let Some((label, at)) = &hidden {
+            match &mut item {
+                Item::Group { name, depth, .. } => {
+                    if *depth == at + 1 {
+                        *name = format!("{label}/{name}");
+                    }
+                    *depth -= 1;
+                }
+                Item::Session { depth, .. } => *depth -= 1,
+                Item::Suggested { .. } => {}
+            }
+        }
+        out.push(item);
+    }
+    out
+}
+
+/// Orders each repository header's own rows as the web does: ungrouped sessions, then those
+/// of the Group named after the repository, each bucket keeping its sort.
+fn ungrouped_rows_first(items: &mut [Item], in_repository_group: impl Fn(&str) -> bool) {
+    let mut at = 0;
+    while at < items.len() {
+        let start = at + 1;
+        let mut end = start;
+        if matches!(items[at], Item::Group { depth: 0, .. }) {
+            while matches!(items.get(end), Some(Item::Session { depth: 1, .. })) {
+                end += 1;
+            }
+            items[start..end].sort_by_key(|item| match item {
+                Item::Session { id, .. } => in_repository_group(id),
+                _ => false,
+            });
+        }
+        at = end.max(start);
     }
 }
 
@@ -55,7 +115,46 @@ impl NeedsYouCounts {
     }
 }
 
+/// Orders Group paths as the Custom tree does: a Group before its descendants, siblings in
+/// `order`, and siblings it lacks after the listed ones, by name. The web's `groupPathComparator`.
+pub(super) fn compare_group_paths(order: &[String], a: &str, b: &str) -> std::cmp::Ordering {
+    let rank = |path: &str| order.iter().position(|p| p == path).unwrap_or(usize::MAX);
+    let left: Vec<&str> = a.split('/').collect();
+    let right: Vec<&str> = b.split('/').collect();
+    for i in 0..left.len().min(right.len()) {
+        if left[i] == right[i] {
+            continue;
+        }
+        return rank(&left[..=i].join("/"))
+            .cmp(&rank(&right[..=i].join("/")))
+            .then_with(|| left[i].to_lowercase().cmp(&right[i].to_lowercase()))
+            .then_with(|| left[i].cmp(right[i]));
+    }
+    left.len().cmp(&right.len())
+}
+
 impl HomeView {
+    /// The Group order behind headers that may merge profiles: the shown profile's
+    /// `groups.json` order, or every profile's by profile name, each path where first seen.
+    fn merged_group_order(&self) -> Vec<String> {
+        let mut names: Vec<&String> = self
+            .group_trees
+            .keys()
+            .filter(|name| self.active_profile.as_ref().is_none_or(|p| p == *name))
+            .collect();
+        names.sort();
+        let mut order: Vec<String> = Vec::new();
+        for group in names
+            .into_iter()
+            .flat_map(|n| self.group_trees[n].get_all_groups())
+        {
+            if !order.contains(&group.path) {
+                order.push(group.path);
+            }
+        }
+        order
+    }
+
     pub fn instances(&self) -> impl ExactSizeIterator<Item = &Instance> + '_ {
         self.instances.values()
     }
@@ -449,15 +548,42 @@ impl HomeView {
             ));
         }
         headers.sort_by_key(|(rank, _)| (rank.is_some(), *rank));
-        let headers: Vec<Group> = headers.into_iter().map(|(_, group)| group).collect();
-        // Under Custom a repository's own groups follow their rows' order, which a move
-        // from Name or Newest first keeps as shown.
-        let mut nested = seeded.clone();
+        let mut headers: Vec<Group> = headers.into_iter().map(|(_, group)| group).collect();
+        // Under Custom, nested Groups follow the Group order, as under Groups.
         if self.sort_order == SortOrder::Custom {
-            nested.sort_by_key(|i| i.custom_order_key());
+            let mut nested: Vec<(usize, String)> = Vec::new();
+            for inst in &seeded {
+                let (label, Some(group)) = split_project_view_path(&inst.group_path) else {
+                    continue;
+                };
+                let Some(at) = headers.iter().position(|h| h.path == label) else {
+                    continue;
+                };
+                let mut path = String::new();
+                for part in group.split('/') {
+                    if !path.is_empty() {
+                        path.push('/');
+                    }
+                    path.push_str(part);
+                    if !nested.iter().any(|(a, p)| *a == at && *p == path) {
+                        nested.push((at, path.clone()));
+                    }
+                }
+            }
+            let order = self.merged_group_order();
+            nested
+                .sort_by(|(a, x), (b, y)| a.cmp(b).then_with(|| compare_group_paths(&order, x, y)));
+            let nested: Vec<Group> = nested
+                .into_iter()
+                .map(|(at, path)| {
+                    let name = path.rsplit('/').next().unwrap_or(&path);
+                    Group::new(name, &format!("{}/{path}", headers[at].path))
+                })
+                .collect();
+            headers.extend(nested);
         }
         let mut tree =
-            GroupTree::new_with_group_paths(nested.iter().map(|i| i.group_path.as_str()), &headers);
+            GroupTree::new_with_group_paths(seeded.iter().map(|i| i.group_path.as_str()), &headers);
         let scratch = populated_labels
             .contains(crate::session::SCRATCH_GROUP_PATH)
             .then(|| {
@@ -467,7 +593,11 @@ impl HomeView {
                 )
             });
         tree.append_groups(scratch);
-        for (path, _) in self.project_group_collapsed.iter().filter(|(_, &c)| c) {
+        for (path, _) in self
+            .project_group_collapsed
+            .iter()
+            .filter(|(p, &c)| c && !repeats_its_repository(p))
+        {
             tree.set_collapsed(path, true);
         }
         // Seeded and ranked before filtering, so a header keeps its place while its sessions
@@ -490,12 +620,16 @@ impl HomeView {
             paths
         });
         let grouped = self.shown_in_groups(grouped, hide_stopped);
-        let mut items = flatten_tree(
+        let mut items = hide_repeated_repository_headers(flatten_tree(
             &tree,
             &grouped,
             ranked.as_deref().unwrap_or(&grouped),
             self.sort_order,
-        );
+        ));
+        ungrouped_rows_first(&mut items, |id| {
+            self.get_instance(id)
+                .is_some_and(|inst| !inst.scratch && inst.group_path == project_group_key(inst))
+        });
         if let Some(paths) = listed_paths {
             items.retain(|item| match item {
                 Item::Group { path, .. } => paths.contains(path),
@@ -511,5 +645,31 @@ impl HomeView {
         );
         append_trash_section(&mut items, &grouped, self.trashed_section_collapsed);
         items
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compare_group_paths;
+    use std::cmp::Ordering::{Greater, Less};
+
+    #[test]
+    fn group_paths_follow_the_order_then_names_with_parents_first() {
+        let order: Vec<String> = ["b", "a", "b/y", "b/x"].map(String::from).into();
+        for (a, b, expected) in [
+            ("b", "a", Less),
+            ("a", "b/x", Greater),
+            ("b", "b/y", Less),
+            ("b/y", "b/x", Less),
+            ("b/x", "b/Z", Less),
+            ("c", "a", Greater),
+            ("D", "c", Greater),
+            ("c/x", "d", Less),
+            // Unlisted names tie-break as the web's `groupPathComparator` does.
+            ("1", "_misc", Less),
+            ("Work", "work", Less),
+        ] {
+            assert_eq!(compare_group_paths(&order, a, b), expected, "{a} vs {b}");
+        }
     }
 }

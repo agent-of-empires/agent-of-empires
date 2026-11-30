@@ -72,6 +72,7 @@ pub(super) fn session_response_from_instance_with_plan(
         group_path: row.group_path.to_string(),
         sort_index: inst.sort_index,
         tool: row.tool.to_string(),
+        detect_as: inst.detect_as.clone(),
         command: row.command.to_string(),
         extra_args: inst.extra_args.clone(),
         status: status.wire_str().to_string(),
@@ -97,6 +98,7 @@ pub(super) fn session_response_from_instance_with_plan(
         main_repo_path: row.worktree.map(|w| w.main_repo_path.clone()),
         base_branch: row.worktree.and_then(|w| w.base_branch.clone()),
         base_branch_override: inst.base_branch_override.clone(),
+        diff_base_generation: inst.diff_base_generation,
         worktree_created_at: inst
             .worktree_info
             .as_ref()
@@ -109,8 +111,6 @@ pub(super) fn session_response_from_instance_with_plan(
             && outside_repository_cached(&inst.project_path),
         scratch: inst.scratch,
         created_without_setup: inst.created_without_setup,
-        favorited: inst.is_favorited(),
-        favorited_at: inst.favorited_at.map(|t| t.to_rfc3339()),
         urgent: inst.is_urgent(),
         pinned_at: timestamp(row.pinned_at),
         archived_at: timestamp(row.archived_at),
@@ -183,10 +183,11 @@ pub(super) fn session_response_from_instance_with_plan(
         // The create-time guard calls the same classifiers, so the web
         // "Fork" affordance and server-side acceptance cannot drift. Custom
         // agents are overlaid in list_sessions, like `acp_capable`.
-        acp_can_fork: crate::session::fork::structured_fork_capable(
-            &inst.tool,
-            inst.agent_name.as_deref(),
-        ),
+        acp_can_fork: inst.is_structured()
+            && crate::session::fork::structured_fork_capable(
+                &inst.tool,
+                inst.agent_name.as_deref(),
+            ),
         structured_view_off: false,
         // Same agent resolution as `acp_agent` above; computed once here so
         // the web dashboard and native TUI stop mirroring the gate.
@@ -212,6 +213,7 @@ pub(super) fn session_response_from_instance_with_plan(
                 branch_preexisting: r.branch_preexisting,
                 base_branch: r.base_branch.clone(),
                 base_branch_override: r.base_branch_override.clone(),
+                diff_base_generation: r.diff_base_generation,
             })
             .collect(),
         workspace_dir: inst
@@ -387,6 +389,15 @@ fn fingerprint<'a>(
         .or_insert_with(|| crate::session::config::read_file(path))
 }
 
+/// [`fingerprint`] for the `.git` entry, which is compared by its bytes alone.
+fn git_fingerprint<'a>(
+    seen: &'a mut HashMap<std::path::PathBuf, Fingerprint>,
+    path: &std::path::Path,
+) -> &'a Fingerprint {
+    seen.entry(path.to_path_buf())
+        .or_insert_with(|| crate::session::config::read_file_bytes(path))
+}
+
 /// `(profile, repo config source)` config resolutions kept across requests. Each
 /// request revalidates them against the bytes of their input files, so an edit
 /// shows on the next publish. See #5665.
@@ -452,7 +463,7 @@ impl<'a> SessionCfgCache<'a> {
             return std::path::PathBuf::new();
         }
         let project = std::path::Path::new(project_path);
-        let git = fingerprint(&mut self.seen, &project.join(".git")).clone();
+        let git = git_fingerprint(&mut self.seen, &project.join(".git")).clone();
         // Resolve from the `.git` bytes just read, with its gitdir looked up afresh, so a
         // rewrite or a retargeted link is never missed. A linked worktree needs nothing more.
         let gitdir = git
@@ -579,11 +590,20 @@ impl<'a> SessionCfgCache<'a> {
     }
 }
 
-/// Per-request cache of each profile's merged project registry, keyed by canonical path, so a
-/// per-project override lookup (e.g. `smart_rename`) reads and canonicalizes the registry once per
-/// profile per request rather than once per session row.
+/// A profile's merged project registry. Canonical keys are built only when a session path
+/// matches no entry verbatim; `load_merged` keeps entries unique by canonical key, so a
+/// verbatim match is the entry the canonical match would pick.
+struct ProfileRegistry {
+    projects: Vec<crate::session::Project>,
+    keys: Option<Vec<String>>,
+    targets: HashMap<String, String>,
+}
+
+/// Per-request cache of each profile's merged project registry, so a per-project override
+/// lookup (e.g. `smart_rename`) reads the registry once per profile per request rather than
+/// once per session row.
 pub(super) struct ProjectRegistryCache {
-    by_profile: HashMap<String, Vec<(String, crate::session::Project)>>,
+    by_profile: HashMap<String, ProfileRegistry>,
 }
 
 impl ProjectRegistryCache {
@@ -595,21 +615,31 @@ impl ProjectRegistryCache {
 
     fn find(&mut self, profile: &str, project_path: &str) -> Option<&crate::session::Project> {
         use crate::session::projects::{canonical_key, load_merged};
-        let projects = self
+        let registry = self
             .by_profile
             .entry(profile.to_string())
-            .or_insert_with(|| {
-                load_merged(profile)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|p| (canonical_key(&p.path), p))
-                    .collect()
+            .or_insert_with(|| ProfileRegistry {
+                projects: load_merged(profile).unwrap_or_default(),
+                keys: None,
+                targets: HashMap::new(),
             });
-        let target = canonical_key(project_path);
-        projects
+        if let Some(at) = registry
+            .projects
             .iter()
-            .find(|(key, _)| *key == target)
-            .map(|(_, p)| p)
+            .position(|p| p.path == project_path)
+        {
+            return registry.projects.get(at);
+        }
+        let projects = &registry.projects;
+        let keys = registry
+            .keys
+            .get_or_insert_with(|| projects.iter().map(|p| canonical_key(&p.path)).collect());
+        let target = registry
+            .targets
+            .entry(project_path.to_string())
+            .or_insert_with(|| canonical_key(project_path));
+        let at = keys.iter().position(|key| key == target)?;
+        projects.get(at)
     }
 
     /// Scratch sessions have no stable path to key a registry entry on, so their override lives

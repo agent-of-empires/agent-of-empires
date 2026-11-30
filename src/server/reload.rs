@@ -1141,10 +1141,10 @@ pub(super) fn skip_tmux_decision_for_structured(inst: &mut Instance) -> bool {
 }
 
 /// Logs health transitions only, so steady-state reloads stay silent.
-async fn set_canonical_health(state: &AppState, to: crate::daemon::RuntimeHealth) {
+async fn set_canonical_health(state: &AppState, to: crate::daemon::RuntimeHealth) -> bool {
     let mut health = state.canonical_health.write().await;
     if *health == to {
-        return;
+        return false;
     }
     if to == crate::daemon::RuntimeHealth::Healthy {
         tracing::info!(target: "server.runtime", from = ?*health, to = ?to, "runtime health recovered");
@@ -1152,6 +1152,7 @@ async fn set_canonical_health(state: &AppState, to: crate::daemon::RuntimeHealth
         tracing::warn!(target: "server.runtime", from = ?*health, to = ?to, "runtime health degraded");
     }
     *health = to;
+    true
 }
 
 // Both polling and disk notifications use this merge; polling remains authoritative.
@@ -1411,27 +1412,86 @@ pub(super) async fn reload_state_instances_from_disk(
         }
     }
 
+    let before = projection_fingerprint(
+        &current,
+        &state
+            .runtime_read_cache
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
     let changes = merge_loaded_rows(&mut current, fresh, status_source, &suppressed_ids);
-    {
+    let after = {
         let mut previous_cache = state
             .runtime_read_cache
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         merge_supplementary_cache(&mut previous_cache, &mut cache, status_source);
         *previous_cache = cache;
-    }
+        projection_fingerprint(&current, &previous_cache)
+    };
     drop(current);
-    *state.canonical_metadata.write().await = metadata;
-    set_canonical_health(state, native_health).await;
-    *state
-        .canonical_diagnostics
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = native_diagnostics;
-    state.runtime.request_publish();
+    let mut changed = before != after;
+    {
+        let mut canonical = state.canonical_metadata.write().await;
+        changed |= *canonical != metadata;
+        *canonical = metadata;
+    }
+    changed |= set_canonical_health(state, native_health).await;
+    {
+        let mut diagnostics = state
+            .canonical_diagnostics
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        changed |= *diagnostics != native_diagnostics;
+        *diagnostics = native_diagnostics;
+    }
+    // An unchanged reload leaves the timer gate to decide; see `should_project_on_tick`.
+    if changed {
+        state.runtime.request_publish();
+    }
     for change in &changes {
         publish(&state.status_tx, change.clone());
     }
     changes
+}
+
+/// Hash of everything a reload can change that the projection reads from rows and the cache.
+/// The `Debug` output covers every field by default; the poll bookkeeping the projection never
+/// reads (`detection.captured_at` is restamped on every poll) is cleared first.
+fn projection_fingerprint(rows: &[Instance], cache: &RuntimeReadCache) -> u64 {
+    use std::fmt::Write as _;
+    use std::hash::{Hash as _, Hasher as _};
+    struct HashWriter(std::collections::hash_map::DefaultHasher);
+    impl std::fmt::Write for HashWriter {
+        fn write_str(&mut self, text: &str) -> std::fmt::Result {
+            self.0.write(text.as_bytes());
+            Ok(())
+        }
+    }
+    let mut out = HashWriter(std::collections::hash_map::DefaultHasher::new());
+    let projected = |rows: &[Instance]| -> Vec<Instance> {
+        rows.iter()
+            .map(|row| {
+                let mut row = row.clone();
+                row.detection = Default::default();
+                row.unknown_since = None;
+                row.last_error_check = None;
+                row
+            })
+            .collect()
+    };
+    let _ = write!(
+        out,
+        "{:?}{:?}{:?}",
+        projected(rows),
+        cache.inventory,
+        projected(&cache.alias_only_instances)
+    );
+    cache.health.enumeration_failed.hash(&mut out.0);
+    let mut unreadable: Vec<_> = cache.health.unreadable_profiles.iter().collect();
+    unreadable.sort();
+    unreadable.hash(&mut out.0);
+    out.0.finish()
 }
 
 fn merge_supplementary_cache(
@@ -1511,6 +1571,7 @@ pub(super) fn merge_loaded_rows(
             let prior_status = prior.status;
             let prior_last_accessed = prior.last_accessed_at;
             let prior_idle_entered = prior.idle_entered_at;
+            let prior_captured_at = prior.detection.captured_at;
             let prior_generation = prior.lifecycle_generation;
             if matches!(status_source, StatusSource::TmuxApplied) && !row.is_structured() {
                 merge_process_runtime_fields(prior, &mut row);
@@ -1533,6 +1594,7 @@ pub(super) fn merge_loaded_rows(
                 {
                     row.status = prior_status;
                     row.idle_entered_at = prior_idle_entered;
+                    row.detection.captured_at = prior_captured_at;
                 }
             }
             row.last_accessed_at = prior_last_accessed.max(row.last_accessed_at);
