@@ -633,7 +633,7 @@ async fn prompt_with_stop_landing_during_launch(
         settle_stop_fence(id);
     }
 
-    let prompt = tokio::spawn({
+    let mut prompt = tokio::spawn({
         let (state, id) = (Arc::clone(&state), id.to_string());
         async move {
             acp_prompt(State(state), Path(id), headers, prompt_req("wake up"))
@@ -641,9 +641,17 @@ async fn prompt_with_stop_landing_during_launch(
                 .into_response()
         }
     });
-    tokio::time::timeout(Duration::from_secs(10), entered.notified())
-        .await
-        .expect("the admitted start never reached the launcher");
+    tokio::select! {
+        result = &mut prompt => {
+            let response = result.expect("prompt task failed before launch");
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+            panic!("prompt returned before launch: {status} {}", String::from_utf8_lossy(&body));
+        }
+        result = tokio::time::timeout(Duration::from_secs(10), entered.notified()) => {
+            result.expect("the admitted start never reached the launcher");
+        }
+    }
     // The launch is released as soon as the stop has begun, without waiting for it to
     // finish: the prompt must already see the stop.
     let stop = tokio::spawn({
