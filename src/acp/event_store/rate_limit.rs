@@ -634,6 +634,7 @@ mod tests {
             attachments: vec![attachment.clone()],
             synthesized: false,
             origin_plugin: None,
+            origin_session: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         };
         // (events, expected prompt)

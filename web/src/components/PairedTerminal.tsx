@@ -1,4 +1,5 @@
 import { LiveTerminalView } from "./LiveTerminalView";
+import { TrashedWorkerStoppedBanner } from "./acp/SessionBanners";
 import { effectiveShellMode } from "../lib/pairedShells";
 import type { SessionResponse } from "../lib/types";
 
@@ -43,6 +44,7 @@ export function PairedShellPane({
   active = true,
   terminalIndex = 0,
   mode = "host",
+  onRestoreTrashed,
 }: {
   readOnly: boolean;
   session: SessionResponse | null;
@@ -52,6 +54,7 @@ export function PairedShellPane({
   terminalIndex?: number;
   /** The owner's chosen mode; {@link ShellModeToggle} changes it. */
   mode?: ShellMode;
+  onRestoreTrashed?: (sessionId: string) => Promise<boolean> | void;
 }) {
   const effectiveMode = effectiveShellMode(session, mode);
 
@@ -60,6 +63,15 @@ export function PairedShellPane({
       {!session ? (
         <div className="flex-1 flex items-center justify-center bg-surface-950 text-text-dim">
           <p className="text-xs">Select a session</p>
+        </div>
+      ) : session.trashed_at ? (
+        <div className="flex-1 min-h-0 overflow-y-auto">
+          <TrashedWorkerStoppedBanner
+            key={session.id}
+            sessionId={session.id}
+            terminal
+            onRestore={onRestoreTrashed && !readOnly ? () => onRestoreTrashed(session.id) : undefined}
+          />
         </div>
       ) : (
         <LiveTerminalView

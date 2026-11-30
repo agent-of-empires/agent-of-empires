@@ -52,6 +52,52 @@ test("arrow keys skip deleting session rows", async ({ page }) => {
   await expect(page).toHaveURL("/");
 });
 
+test("j and k move focus like Down and Up, skip deleting rows, and stop at the ends", async ({ page }) => {
+  const sessions = threeSessionsInOneRepo().map((session, index) =>
+    index === 1 ? { ...session, fields: { status: "Deleting" } } : session,
+  );
+  await installSidebarMocks(page, { sessions });
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.goto("/");
+
+  const rows = page.getByTestId("sidebar-session-row");
+  await expect(rows).toHaveCount(3);
+  await expect(rows.nth(1)).toHaveAttribute("aria-disabled", "true");
+  await rows.nth(0).focus();
+  await page.keyboard.press("j");
+  await expect(rows.nth(2)).toBeFocused();
+  await page.keyboard.press("j");
+  await expect(rows.nth(2)).toBeFocused();
+  await page.keyboard.press("k");
+  await expect(rows.nth(0)).toBeFocused();
+  await page.keyboard.press("k");
+  await expect(page.locator("[data-testid='sidebar-group-header'] button[aria-expanded]")).toBeFocused();
+  await page.keyboard.press("k");
+  await expect(page.locator("[data-testid='sidebar-group-header'] button[aria-expanded]")).toBeFocused();
+  await expect(page).toHaveURL("/");
+});
+
+test("j and k are ignored with a modifier held or inside the rename input", async ({ page }) => {
+  await installSidebarMocks(page, { sessions: threeSessionsInOneRepo() });
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.goto("/");
+
+  const rows = page.getByTestId("sidebar-session-row");
+  await expect(rows).toHaveCount(3);
+  await rows.nth(0).focus();
+  await page.keyboard.press("Control+j");
+  await page.keyboard.press("Shift+J");
+  await expect(rows.nth(0)).toBeFocused();
+
+  await rows.nth(0).click({ button: "right" });
+  await page.getByTestId("sidebar-context-menu-rename").click();
+  const input = page.locator('[aria-label="Sessions sidebar"] input[type="text"]');
+  await expect(input).toBeFocused();
+  await page.keyboard.press("j");
+  await expect(input).toBeFocused();
+  await expect(input).toHaveValue(/j$/);
+});
+
 test("arrow keys up a scrolled list keep the focused row clear of the pinned title row", async ({ page }) => {
   const sessions = Array.from({ length: 20 }, (_, i) => ({
     id: `s-${i}`,

@@ -298,7 +298,7 @@ A session still on the legacy shared store has no private store to reclaim; dele
 
 ## Host loopback services
 
-On Docker Desktop, OrbStack and Podman machine, a sandbox container reaches services bound to the host's `127.0.0.1` through `host.docker.internal` or `host.containers.internal`, and the host sees a loopback peer. Treat every host loopback listener as reachable by sandboxed code. For this reason `aoe serve --auth none` requires `--behind-proxy`; the default token auth and `--auth passphrase` stay safe against containers.
+On Docker Desktop, OrbStack and Podman machine, a sandbox container reaches services bound to the host's `127.0.0.1` through `host.docker.internal` or `host.containers.internal`, and the host sees a loopback peer. Treat every host loopback listener as reachable by sandboxed code. For this reason `aoe serve --auth none` requires `--behind-proxy` or `--tailnet`; the default token auth and `--auth passphrase` stay safe against containers.
 
 ## Worktrees
 

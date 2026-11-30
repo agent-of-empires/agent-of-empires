@@ -38,15 +38,17 @@ describe("buildSettingsSearchIndex", () => {
     expect(index.map((h) => h.section)).toEqual(["tmux"]);
   });
 
-  it("packs label, description, section, and field into the searchable text", () => {
+  it("packs label, the shown summary, section, and field into the searchable text, not the description", () => {
     const [hit] = buildSettingsSearchIndex([
       descriptor({
         section: "session",
         field: "max_concurrent_workers",
         label: "Max Concurrent Workers",
-        description: "How many agents run at once",
+        summary: "How many agents run at once",
+        description: "Developer detail only",
       }),
     ]);
     expect(hit.searchText).toBe("Max Concurrent Workers How many agents run at once session max_concurrent_workers");
+    expect(hit.searchText).not.toContain("Developer detail");
   });
 });

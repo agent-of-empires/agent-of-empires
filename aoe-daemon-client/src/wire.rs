@@ -270,6 +270,9 @@ pub struct CreateSessionBody {
     /// Typed into the agent as its first turn, only once it is ready.
     #[serde(default)]
     pub initial_prompt: Option<String>,
+    /// Untrusted source text the user chose to append to `initial_prompt`; omitted is off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue_text: Option<String>,
     /// Suggestion this session starts from; omitted by "Start another".
     #[serde(default)]
     pub suggestion: Option<SuggestionOrigin>,
@@ -1050,6 +1053,9 @@ pub struct UpdateSnoozeBody {
     /// Positive minutes within the shared snooze bounds, or null to unsnooze.
     #[serde(default)]
     pub minutes: Option<u32>,
+    /// Snooze for the session profile's configured duration. Excludes `minutes`.
+    #[serde(default)]
+    pub use_default: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1085,6 +1091,10 @@ pub struct UpdateDiffBaseBody {
     /// Required for a workspace; absent for a single-repo session.
     #[serde(default)]
     pub repo: Option<String>,
+    /// Refuse with 409 `diff_base_superseded` unless the target's
+    /// `diff_base_generation` equals this. Absent writes unconditionally.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_generation: Option<u64>,
 }
 
 /// Missing fields preserve overrides; null restores inherited defaults.
@@ -1250,6 +1260,9 @@ pub struct QueuedPromptEntry {
     /// Plugin that queued this through `sessions.message.send`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_plugin: Option<String>,
+    /// Session that queued this over MCP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_session: Option<String>,
     /// Where it was queued from, assigned by the daemon.
     #[serde(default, skip_serializing_if = "PromptOrigin::is_unknown")]
     pub origin: PromptOrigin,
@@ -1371,6 +1384,10 @@ pub struct SessionResponse {
     pub sort_index: Option<u32>,
     #[serde(default)]
     pub tool: String,
+    /// Built-in agent the session's pane heuristics follow; empty when the
+    /// session has no alias of its own.
+    #[serde(default)]
+    pub detect_as: String,
     #[serde(default)]
     pub command: String,
     #[serde(default)]
@@ -1433,6 +1450,10 @@ pub struct SessionResponse {
     /// default, and auto-detection. See #970.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_branch_override: Option<String>,
+    /// Generation of `base_branch_override`; the token for a conditional write
+    /// when the session has no `workspace_repos`.
+    #[serde(default)]
+    pub diff_base_generation: u64,
     #[serde(default)]
     pub is_sandboxed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1743,6 +1764,8 @@ pub struct WorkspaceRepoSummary {
     pub base_branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_branch_override: Option<String>,
+    #[serde(default)]
+    pub diff_base_generation: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, JsonSchema)]

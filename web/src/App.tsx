@@ -37,7 +37,7 @@ import type { NavigateOptions, To } from "react-router-dom";
 import { Navigate, useLocation, useMatch, useNavigate, useSearchParams } from "react-router-dom";
 import { IDLE_DECAY_WINDOW_MS } from "./lib/session";
 import { diffSelectionStale } from "./lib/diffSelection";
-import { lazyView } from "./lib/lazyView";
+import { lazyView, withOpener } from "./lib/lazyView";
 import { CloseOnEscape } from "./components/diff/comments/CloseOnEscape";
 import { useSessions } from "./hooks/useSessions";
 import { useNeedsYouCount } from "./hooks/useNeedsYouCount";
@@ -55,11 +55,7 @@ import { clearDraft } from "./lib/acpDrafts";
 import { useOrphanSweep } from "./hooks/useOrphanSweep";
 import { AcpPrefsProvider } from "./lib/acpPrefs";
 import { SessionActionProvider } from "./components/sidebar/SessionActionProvider";
-import {
-  recreateContainerBlock,
-  recreateContainerTitle,
-  sessionActionEligible,
-} from "./components/sidebar/sessionActionTargets";
+import { recreateContainer, sessionActionEligible } from "./components/sidebar/sessionActionTargets";
 import { safeGetItem, safeRemoveItem } from "./lib/safeStorage";
 import { isAutomatedSession } from "./lib/onboarding";
 import { useWorkspaces } from "./hooks/useWorkspaces";
@@ -100,7 +96,6 @@ import {
 } from "./lib/paneLayout";
 import { isPluginPaneId, resolvePaneIcon, usePluginPanes, type PluginPane } from "./lib/pluginPanes";
 import { PluginPaneBody } from "./components/plugin/PluginPane";
-import { PluginPageView } from "./components/plugin/PluginPageView";
 import { SuggestionsView } from "./components/SuggestionsView";
 import { PluginSessionMenu, type SessionMenuRequest } from "./components/plugin/PluginSessionMenu";
 import {
@@ -184,10 +179,7 @@ import { TrashReadFailed } from "./components/TrashReadFailed";
 import { ContentSplit } from "./components/ContentSplit";
 import { StructuredSessionStack } from "./components/StructuredSessionStack";
 import { TerminalSessionStack } from "./components/TerminalSessionStack";
-// Lazy-load the acp surface so non-acp users never download
-// the @assistant-ui/react, shiki, and in-house StringDiff/DiffLine
-// dependency tree. Cuts ~hundreds of KB off the cold-start bundle
-// for the (currently default) tmux-only flow. The fallback covers the brief
+// Views a user may never open load on demand; the fallback covers the brief
 // load while the chunk arrives.
 const StructuredView = lazyView(
   () => import("./components/acp/StructuredView").then((m) => m.StructuredView),
@@ -200,6 +192,80 @@ const BackgroundAgentsPanel = lazyView(
 const DiffFileViewer = lazyView(
   () => import("./components/diff/DiffFileViewer").then((m) => m.DiffFileViewer),
   <LazyFallback label="Loading diff…" />,
+);
+const SessionWizard = withOpener(
+  lazyView(
+    () => import("./components/session-wizard/SessionWizard").then((m) => m.SessionWizard),
+    (p) => (
+      <DialogLoading
+        id="wizard-loading"
+        title="New session"
+        noun="wizard"
+        onClose={p.onClose}
+        opener={p.opener ?? null}
+      />
+    ),
+    (p) => (
+      <DialogLoading
+        failed
+        id="wizard-loading"
+        title="New session"
+        noun="wizard"
+        onClose={p.onClose}
+        opener={p.opener ?? null}
+      />
+    ),
+  ),
+);
+const SetupWizardPage = lazyView(
+  () => import("./components/setup/SetupWizardPage").then((m) => m.SetupWizardPage),
+  <LazyFallback label="Loading setup…" />,
+);
+const PluginPageView = lazyView(
+  () => import("./components/plugin/PluginPageView").then((m) => m.PluginPageView),
+  <LazyFallback label="Loading page…" />,
+);
+const HelpOverlay = withOpener(
+  lazyView(
+    () => import("./components/HelpOverlay").then((m) => m.HelpOverlay),
+    (p) => (
+      <DialogLoading id="help-loading" title="Help" noun="help overlay" onClose={p.onClose} opener={p.opener ?? null} />
+    ),
+    (p) => (
+      <DialogLoading
+        failed
+        id="help-loading"
+        title="Help"
+        noun="help overlay"
+        onClose={p.onClose}
+        opener={p.opener ?? null}
+      />
+    ),
+  ),
+);
+const AboutModal = withOpener(
+  lazyView(
+    () => import("./components/AboutModal").then((m) => m.AboutModal),
+    (p) => (
+      <DialogLoading
+        id="about-loading"
+        title="About"
+        noun="about dialog"
+        onClose={p.onClose}
+        opener={p.opener ?? null}
+      />
+    ),
+    (p) => (
+      <DialogLoading
+        failed
+        id="about-loading"
+        title="About"
+        noun="about dialog"
+        onClose={p.onClose}
+        opener={p.opener ?? null}
+      />
+    ),
+  ),
 );
 const SettingsView = lazyView(
   () => import("./components/SettingsView").then((m) => m.SettingsView),
@@ -258,22 +324,19 @@ import { MobileRightPanelPicker } from "./components/MobileRightPanelPicker";
 import { MobileMainPane } from "./components/MobileMainPane";
 import { ProjectFormModal } from "./components/ProjectFormModal";
 import { ScratchOverridesModal } from "./components/ScratchOverridesModal";
-import { HelpOverlay } from "./components/HelpOverlay";
 import { useTour } from "./hooks/useTour";
 import { useSetupStatus } from "./hooks/useSetupStatus";
 import { bannerSteps, shouldRedirectToSetup } from "./lib/setup";
-import { SetupWizardPage } from "./components/setup/SetupWizardPage";
 import { SetupBanner } from "./components/setup/SetupBanner";
 import type { TourScope } from "./lib/tourSteps";
-import { SessionWizard } from "./components/session-wizard/SessionWizard";
 import type { WizardPrefill } from "./components/session-wizard/SessionWizard";
+import { DialogLoading } from "./components/DialogLoading";
 import type { NewSessionLike } from "./components/acp/ContainerGoneBanner";
 import type { ProjectInfo, RepoGroup, SessionResponse, Workspace } from "./lib/types";
 import { Dashboard } from "./components/Dashboard";
 import { LoginPage } from "./components/LoginPage";
 import { TokenEntryPage } from "./components/TokenEntryPage";
 import { LOGIN_REQUIRED_EVENT, TOKEN_EXPIRED_EVENT, resetTokenExpired } from "./lib/fetchInterceptor";
-import { AboutModal } from "./components/AboutModal";
 import { TipsModal } from "./components/TipsModal";
 import { useTips, shouldAutoPopTips } from "./hooks/useTips";
 import type { CommandAction } from "./components/command-palette/types";
@@ -2422,6 +2485,7 @@ function AppContent({
           session={(shell && sessionById.get(shell.sessionId)) ?? null}
           terminalIndex={shell?.index ?? 0}
           mode={shell ? shellModeFor(shell.sessionId, shell.index) : "host"}
+          onRestoreTrashed={(id) => handleRestoreSession(trashedWorkspaceRestoreIds(workspaces, id))}
         />
       );
     };
@@ -2501,8 +2565,7 @@ function AppContent({
                           onOpenAgentsPane={openAgentsPane}
                           serverReadOnly={caps.readOnly}
                           isSandboxed={session.is_sandboxed}
-                          recreateContainerTitle={recreateContainerTitle(session)}
-                          recreateContainerBlock={recreateContainerBlock(session, !!session.archived_at)}
+                          recreateContainer={recreateContainer(session)}
                           onSwitchToTerminal={
                             canSwitchToTerminal ? () => handleSwitchView(session.id, false) : undefined
                           }
@@ -2521,6 +2584,7 @@ function AppContent({
                       sessions={sessions.filter((session) => session.view !== "structured")}
                       persistent={webSettings.persistentTerminals}
                       maxPersistentTerminals={webSettings.maxPersistentTerminals}
+                      onRestoreTrashed={(id) => handleRestoreSession(trashedWorkspaceRestoreIds(workspaces, id))}
                     />
                   )}
                 </div>
@@ -2793,6 +2857,7 @@ function AppContent({
       return (
         <MobileMainPane
           onStartSession={(id) => void handleStartSession(id)}
+          onRestoreTrashed={(id) => handleRestoreSession(trashedWorkspaceRestoreIds(workspaces, id))}
           readOnly={caps.readOnly}
           view={rightPanelView}
           pluginPanes={pluginPanes}
@@ -3186,7 +3251,6 @@ function AppContent({
                         : undefined
                     }
                     menuItems={appMenu}
-                    observedById={observedById}
                     runtimeEpoch={runtimeEpoch}
                     onSessionMutation={applySessionMutation}
                     groupBy={sidebar.groupBy}

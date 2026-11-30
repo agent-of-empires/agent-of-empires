@@ -1,5 +1,5 @@
 import type { Workspace } from "../../lib/types";
-import type { RuntimeCursor, SessionMutation } from "../../lib/api";
+import type { SessionMutation } from "../../lib/api";
 import { useIdleDecayWindowMs } from "../../lib/idleDecay";
 import { useUnreadIndicatorEnabled } from "../../lib/unreadIndicator";
 import { usePluginAttention } from "../../lib/pluginUiContext";
@@ -8,7 +8,6 @@ import { deriveRowModel, type RowModel } from "./rowModel";
 import { sessionActionTarget, usePendingSetting } from "./usePendingSetting";
 
 export interface RowObservation {
-  observedById: Record<string, RuntimeCursor>;
   runtimeEpoch: string | null;
   onSessionMutation: (mutation: SessionMutation) => void;
 }

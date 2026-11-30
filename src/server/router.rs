@@ -368,6 +368,14 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             post(api::restart_plugin_worker).layer(read_only.clone()),
         )
         .route("/api/plugins/{id}/action", post(api::invoke_plugin_action))
+        .route(
+            "/api/plugins/{id}/provider-calls/{name}",
+            post(api::invoke_plugin_provider_call)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    2 * aoe_plugin_api::PROVIDER_CALL_MAX_BYTES,
+                ))
+                .layer(read_only.clone()),
+        )
         .route("/api/plugins/{id}/sessions", get(api::plugin_sessions))
         .route("/api/plugins/{id}/panes/{pane_id}", get(api::plugin_pane))
         .route(
@@ -678,22 +686,31 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
     .with_state(state)
 }
 
-/// gzip/zstd for JSON bodies only. Upgrades, SSE, replay streams and assets
-/// carry other content types and pass through untouched.
+/// gzip/zstd for JSON and text-like static assets (JS, CSS, HTML, SVG).
+/// Upgrades, SSE, replay streams and binary assets carry other content types
+/// and pass through untouched.
 fn compression_layer() -> tower_http::compression::CompressionLayer<impl Predicate> {
-    let json = |_: axum::http::StatusCode,
-                _: axum::http::Version,
-                headers: &axum::http::HeaderMap,
-                _: &axum::http::Extensions| {
+    const COMPRESSIBLE: [&str; 6] = [
+        "application/json",
+        "text/javascript",
+        "application/javascript",
+        "text/css",
+        "text/html",
+        "image/svg+xml",
+    ];
+    let compressible = |_: axum::http::StatusCode,
+                        _: axum::http::Version,
+                        headers: &axum::http::HeaderMap,
+                        _: &axum::http::Extensions| {
         headers
             .get(axum::http::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.starts_with("application/json"))
+            .is_some_and(|v| COMPRESSIBLE.iter().any(|t| v.starts_with(t)))
     };
     tower_http::compression::CompressionLayer::new()
         .no_br()
         .no_deflate()
-        .compress_when(SizeAbove::new(1024).and(json))
+        .compress_when(SizeAbove::new(1024).and(compressible))
 }
 
 /// Placeholder logged in place of a route template when axum matched no
@@ -960,15 +977,19 @@ mod tests {
         }
     }
 
-    /// Only large JSON is compressed; streams, other types and small bodies
-    /// pass through byte-identical.
+    /// Only large JSON and text-like assets are compressed; streams, other
+    /// types and small bodies pass through byte-identical.
     #[tokio::test]
-    async fn compression_skips_non_json_and_small_bodies() {
+    async fn compression_skips_streams_binary_and_small_bodies() {
         use tower::ServiceExt;
         let big = "x".repeat(8192);
         let cases = [
             ("application/json", big.clone(), true),
             ("application/json; charset=utf-8", big.clone(), true),
+            ("text/javascript; charset=utf-8", big.clone(), true),
+            ("text/css", big.clone(), true),
+            ("text/html; charset=utf-8", big.clone(), true),
+            ("image/svg+xml", big.clone(), true),
             ("application/json", "{}".to_string(), false),
             ("text/event-stream", big.clone(), false),
             ("text/plain", big.clone(), false),

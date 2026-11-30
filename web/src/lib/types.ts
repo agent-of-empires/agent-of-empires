@@ -54,6 +54,8 @@ export interface SessionResponse {
   base_branch?: string | null;
   /** Per-session diff base override. */
   base_branch_override?: string | null;
+  /** Token for a conditional diff-base write when `workspace_repos` is empty. */
+  diff_base_generation?: number;
   is_sandboxed: boolean;
   /** The Working directory is not a Repository, so Diff does not auto-open. */
   outside_repository?: boolean;
@@ -157,6 +159,8 @@ export interface WorkspaceRepoSummary {
   name: string;
   source_path: string;
   branch: string;
+  base_branch_override?: string | null;
+  diff_base_generation?: number;
 }
 
 export interface CleanupDefaults {
@@ -396,6 +400,8 @@ export interface ProjectOverrides {
   worktree_enabled?: boolean;
   smart_rename?: boolean;
   sandbox_enabled?: boolean;
+  /** The agent new sessions in this project start on, over `session.default_tool`. */
+  default_tool?: string;
   /** Values of plugin settings declared `per_project`, by plugin id then setting key. */
   plugin_settings?: Record<string, Record<string, unknown>>;
 }
@@ -452,6 +458,8 @@ export interface CreateSessionRequest {
   custom_instruction?: string;
   /** Typed into the agent as its first turn once it is ready. */
   initial_prompt?: string;
+  /** Untrusted source text; the server composes it into the prompt. Omitted when empty. */
+  issue_text?: string;
   /** Links the new Session to the suggestion it starts from; omitted by "Start another". */
   suggestion?: { provider_id: string; id: string };
   profile?: string;
@@ -763,6 +771,8 @@ export interface SuggestionPrepared {
   source_ref: string;
   project: { name: string; path: string } | null;
   tool: string;
+  /** True when a saved preset supplied these values; otherwise `tool` is only the fallback. */
+  customized: boolean;
   /** The view a new session opens in, resolved like the wizard's default. */
   view: "structured" | "terminal";
   yolo: boolean;

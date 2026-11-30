@@ -12,7 +12,7 @@ import {
 import { toastBus, type ToastApi, type ToastKind } from "../lib/toastBus";
 import { requestOpenSession } from "../lib/sessionRoute";
 import { openPluginLink } from "../lib/pluginCommands";
-import { isAllowedHref } from "../lib/pluginHref";
+import { isAllowedHref, isInternalHref } from "../lib/pluginHref";
 import { BUTTON_INLINE } from "../lib/surfaces";
 
 interface Toast {
@@ -98,6 +98,40 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     },
     [startTimer],
   );
+
+  // Where focus was before it entered the toast column, restored when no toast opener is left to take it.
+  const listRef = useRef<HTMLDivElement>(null);
+  const lastOutside = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    const onFocusIn = (e: FocusEvent) => {
+      if (e.target instanceof HTMLElement && !listRef.current?.contains(e.target)) lastOutside.current = e.target;
+    };
+    document.addEventListener("focusin", onFocusIn);
+    return () => document.removeEventListener("focusin", onFocusIn);
+  }, []);
+
+  // Dismissing a focused toast unmounts its button; hand focus on first (next opener, earlier opener, previous element).
+  const restoreFocus = useCallback((toast: Element | null | undefined) => {
+    if (!toast || !toast.contains(document.activeElement)) return;
+    const all = Array.from(listRef.current?.querySelectorAll("[data-toast-id]") ?? []);
+    const at = all.indexOf(toast);
+    const openers = [...all.slice(at + 1), ...all.slice(0, at).reverse()].map((el) =>
+      el.querySelector<HTMLElement>("[data-toast-opener]"),
+    );
+    const coarse = window.matchMedia?.("(pointer: coarse)").matches;
+    const prev = lastOutside.current;
+    const prevUsable =
+      prev?.isConnected &&
+      !prev.closest("[inert]") &&
+      !(prev as HTMLButtonElement).disabled &&
+      !(coarse && prev.matches("input, textarea, select, [contenteditable]"));
+    const next = openers.find(Boolean);
+    if (next) {
+      // The column scrolls, so an opener past the intervening toasts may be clipped.
+      next.focus({ preventScroll: true });
+      next.scrollIntoView?.({ block: "nearest" });
+    } else if (prevUsable) prev.focus({ preventScroll: true });
+  }, []);
 
   useEffect(() => {
     const map = timers.current;
@@ -196,7 +230,6 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   }, [push, pushWithSession]);
 
   // Action toasts stay until used, so the column can outgrow the screen; keep the newest in view.
-  const listRef = useRef<HTMLDivElement>(null);
   const newestId = toasts.at(-1)?.id;
   // Ids only increase, so a smaller newest id means the newest was removed, not that one arrived.
   const scrolledFor = useRef(0);
@@ -220,20 +253,28 @@ export function ToastProvider({ children }: { children: ReactNode }) {
           // A blank message would leave the opener without an accessible name.
           const openerLabel = t.message.trim() ? t.message : t.href ? "Open link" : "Open session";
           const onToastClick = () => {
+            const toast = listRef.current?.querySelector(`[data-toast-id="${t.id}"]`);
             if (t.href) {
               // Defensive re-check: the server already rejects disallowed notification hrefs, but never hand an
               // unvalidated scheme to window.open in case a future push path skips that gate.
-              if (isAllowedHref(t.href)) openPluginLink(t.href);
+              if (isAllowedHref(t.href)) {
+                // A new tab may background this page at once, so restore focus before it opens.
+                if (!isInternalHref(t.href)) restoreFocus(toast);
+                openPluginLink(t.href);
+              }
             } else if (t.sessionId) {
               requestOpenSession(t.sessionId);
             } else {
               return;
             }
+            // No-op when the open already moved focus out of the toast (a Session's terminal input).
+            restoreFocus(toast);
             dismiss(t.id);
           };
           return (
             <div
               key={t.id}
+              data-toast-id={t.id}
               role={t.kind === "error" ? "alert" : "status"}
               onClick={clickable ? onToastClick : undefined}
               onPointerEnter={() => pause(t.id, "hover")}
@@ -253,6 +294,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
                 // rest of the toast still opens it through the outer handler.
                 <button
                   type="button"
+                  data-toast-opener
                   onClick={(e) => {
                     e.stopPropagation();
                     onToastClick();

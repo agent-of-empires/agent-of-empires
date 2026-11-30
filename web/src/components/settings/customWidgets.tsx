@@ -5,7 +5,7 @@ import type { AgentInfo, SettingsFieldDescriptor } from "../../lib/types";
 import { CAPTION_INLINE } from "../../lib/surfaces";
 import { PanelMessage } from "../panelParts";
 import { SelectField, SliderField, TextField } from "./FormFields";
-import type { RowLabel } from "./rowLabel";
+import { rowGroupProps, type RowLabel } from "./rowLabel";
 
 export interface CustomWidgetProps {
   descriptor: SettingsFieldDescriptor;
@@ -207,7 +207,7 @@ export function LoggingTargetsWidget({ value, save, row }: CustomWidgetProps) {
     return acc;
   }, {});
   return (
-    <div role="group" aria-labelledby={row.labelId} className="space-y-4">
+    <div {...rowGroupProps(row)} className="space-y-4">
       {Object.entries(grouped).map(([group, items]) => (
         <div key={group} className="space-y-2">
           <h5 className={CAPTION_INLINE}>{group}</h5>
@@ -243,7 +243,7 @@ export function SmartRenameModelWidget({ value, save, row }: CustomWidgetProps) 
     save(next);
   };
   return (
-    <div role="group" aria-labelledby={row.labelId} className="space-y-4">
+    <div {...rowGroupProps(row)} className="space-y-4">
       {tunable.length === 0 ? (
         <PanelMessage>No one-shot-capable agents installed.</PanelMessage>
       ) : (

@@ -76,7 +76,7 @@ fn restore_refused_while_purge_reservation_present_then_succeeds() {
 
     let stderr = h.run_cli_err(&["session", "restore", "RaceRestore"]);
     assert!(
-        stderr.contains("busy with lifecycle operation Purge"),
+        stderr.contains("busy with another operation"),
         "unexpected stderr:\n{stderr}"
     );
     // Refusal leaves the row trashed and the peer's reservation intact.

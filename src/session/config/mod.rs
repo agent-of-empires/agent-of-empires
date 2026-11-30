@@ -2782,6 +2782,53 @@ pub struct ServeConfig {
         summary = "Public port for a Tailscale Funnel, so two Daemons on one machine can each have one. In config.toml write it quoted, as funnel_port = \"8443\"."
     )]
     pub funnel_port: FunnelPort,
+
+    /// Open a public tunnel for a Daemon that AoE autostarts, as `aoe serve --remote` does.
+    /// An explicit `aoe serve` ignores it. The passphrase comes from `AOE_SERVE_PASSPHRASE`.
+    #[serde(default)]
+    #[setting(
+        label = "Remote access on autostart",
+        widget = "toggle",
+        global_only,
+        web = "elevation:exposes the Daemon to the public internet",
+        summary = "Open a public tunnel the next time AoE autostarts the Daemon. Needs AOE_SERVE_PASSPHRASE. `aoe serve --restart` keeps the running exposure."
+    )]
+    pub remote: bool,
+
+    /// Named Cloudflare Tunnel for an autostarted Daemon with `remote` on. Requires
+    /// `tunnel_url`. Blank means unset.
+    #[serde(default)]
+    #[setting(
+        label = "Tunnel name",
+        widget = "optional_text",
+        global_only,
+        web = "elevation:chooses where the Daemon is exposed",
+        summary = "Use this named Cloudflare Tunnel for remote access. Leave empty to let AoE pick Tailscale Funnel when available, otherwise a Cloudflare quick tunnel. Applies on the next autostart."
+    )]
+    pub tunnel_name: Option<String>,
+
+    /// Hostname of the named tunnel, such as `aoe.example.com`. Used with `tunnel_name`.
+    /// Blank means unset.
+    #[serde(default)]
+    #[setting(
+        label = "Tunnel hostname",
+        widget = "optional_text",
+        global_only,
+        web = "elevation:chooses where the Daemon is exposed",
+        summary = "Public hostname of the named tunnel, such as aoe.example.com. Applies on the next autostart."
+    )]
+    pub tunnel_url: Option<String>,
+
+    /// Skip Tailscale Funnel and use Cloudflare for an autostarted Daemon with `remote` on.
+    #[serde(default)]
+    #[setting(
+        label = "Skip Tailscale",
+        widget = "toggle",
+        global_only,
+        web = "elevation:chooses where the Daemon is exposed",
+        summary = "Use Cloudflare for remote access even when Tailscale is installed. Applies on the next autostart."
+    )]
+    pub no_tailscale: bool,
 }
 
 impl Default for ServeConfig {
@@ -2789,6 +2836,10 @@ impl Default for ServeConfig {
         Self {
             port: DEFAULT_SERVE_PORT,
             funnel_port: FunnelPort::default(),
+            remote: false,
+            tunnel_name: None,
+            tunnel_url: None,
+            no_tailscale: false,
         }
     }
 }
@@ -4294,6 +4345,15 @@ pub(crate) type ReadFile<'a> = &'a dyn Fn(&Path) -> FileRead;
 pub(crate) fn read_file(path: &Path) -> FileRead {
     FileRead {
         dir: path.parent().and_then(|dir| fs::canonicalize(dir).ok()),
+        ..read_file_bytes(path)
+    }
+}
+
+/// [`read_file`] without the directory identity, for a file whose location is compared
+/// only through its bytes.
+pub(crate) fn read_file_bytes(path: &Path) -> FileRead {
+    FileRead {
+        dir: None,
         content: fs::read(path)
             .map(std::sync::Arc::from)
             .map_err(|error| (error.kind(), fs::symlink_metadata(path).is_ok())),

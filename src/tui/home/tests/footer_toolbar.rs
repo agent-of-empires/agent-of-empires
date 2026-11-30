@@ -306,6 +306,85 @@ fn r_opens_connections_and_enter_reaches_the_web_dashboard() {
     );
 }
 
+/// A connected Daemon on another aoe version keeps the home screen; the footer and the
+/// Connections row say so, and a City Hall client is left alone.
+#[test]
+#[serial]
+fn a_connected_daemon_on_another_version_shows_outdated_without_a_takeover() {
+    use crate::tui::dialogs::{DaemonAttention as A, SkewRemedy};
+    use crate::tui::session_feed::{SidebarSource, VersionMismatch};
+    let mut env = create_test_env_with_sessions(1);
+    let _runtime = env.view.session_feed.terminal_driver_for_test();
+    env.view.set_sidebar_source(SidebarSource::Daemon, None);
+    let skew = A::VersionSkew(SkewRemedy::Command);
+    env.view
+        .session_feed
+        .set_version_mismatch_for_test(Some(VersionMismatch {
+            attention: skew,
+            detail: "v1.22.0, AoE is v1.22.1".into(),
+        }));
+    assert_eq!(env.view.daemon_attention(), Some(skew));
+
+    let screen = render_home_to_string(&mut env.view, 160, 40);
+    assert!(screen.contains("Daemon outdated"), "{screen}");
+    assert!(!screen.contains("Not responding"), "{screen}");
+
+    env.view
+        .handle_key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SHIFT), None);
+    let screen = render_home_to_string(&mut env.view, 160, 40);
+    for shown in ["Outdated", "v1.22.0, AoE is v1.22.1", "aoe serve --restart"] {
+        assert!(screen.contains(shown), "{shown:?}\n{screen}");
+    }
+    assert!(!screen.contains("[ r"), "{screen}");
+
+    env.view.session_feed.set_cityhall_for_test(true);
+    assert_eq!(env.view.daemon_attention(), None);
+}
+
+/// A creation in flight outranks a version skew, so `r` cannot restart the Daemon under it.
+#[test]
+#[serial]
+fn a_pending_creation_hides_a_version_skew_and_the_r_restart() {
+    use crate::tui::dialogs::{DaemonAttention as A, SkewRemedy};
+    use crate::tui::session_feed::{SidebarSource, VersionMismatch};
+    let mut env = create_test_env_with_sessions(1);
+    let _runtime = env.view.session_feed.terminal_driver_for_test();
+    env.view.set_sidebar_source(SidebarSource::Daemon, None);
+    let daemon = crate::daemon::DaemonIncarnation::sample("old");
+    env.view
+        .session_feed
+        .set_version_mismatch_for_test(Some(VersionMismatch {
+            attention: A::VersionSkew(SkewRemedy::Restart(daemon)),
+            detail: "v1.0.0, AoE is v1.0.1".into(),
+        }));
+    env.view.pending_creation = Some(crate::tui::home::PendingCreation {
+        request: crate::tui::home::CreationRequest {
+            data: Default::default(),
+            trust_hooks: None,
+            trust_review: None,
+            skip_on_create: false,
+        },
+        daemon_id: None,
+        request_key: "creation".into(),
+        origin_epoch: "test".into(),
+        cancel_requested: false,
+        cancel_sent: false,
+        outcome_unknown: false,
+        confirmation: None,
+        reload_retry_at: None,
+    });
+    assert_eq!(env.view.daemon_attention(), None);
+
+    env.view
+        .handle_key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SHIFT), None);
+    assert!(env.view.connections_view.is_some());
+    let action = env.view.handle_key(key(KeyCode::Char('r')), None);
+    assert!(
+        !matches!(action, Some(Action::RestartDaemon(_))),
+        "{action:?}"
+    );
+}
+
 /// With the Daemon offline, the home screen is the Connections hub in its offline state:
 /// what still works, why, and today's r to reconnect.
 #[test]
