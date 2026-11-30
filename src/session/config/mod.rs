@@ -846,7 +846,7 @@ pub struct AppStateConfig {
     /// first-run interactive tour. Stored server-side (rather than in
     /// per-browser localStorage) so a new browser or device does not
     /// re-show the tour. Distinct from `has_seen_welcome`, which gates
-    /// the native TUI intro.
+    /// the native TUI welcome.
     #[serde(default)]
     pub has_seen_web_tour: bool,
 

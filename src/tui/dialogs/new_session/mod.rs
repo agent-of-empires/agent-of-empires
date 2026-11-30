@@ -774,6 +774,11 @@ impl NewSessionDialog {
         self.workspace_repos = paths;
     }
 
+    /// Set the first turn the user already typed, as the first-run goal; edited with Ctrl+O.
+    pub fn set_prompt(&mut self, prompt: String) {
+        self.prompt = Input::new(prompt);
+    }
+
     /// Set the first turn a plugin proposed, edited with Ctrl+O.
     pub fn set_suggestion(&mut self, prompt: String, origin: PromptOrigin) {
         self.prompt = Input::new(prompt);
@@ -989,7 +994,6 @@ impl NewSessionDialog {
         }
     }
 
-    #[cfg(test)]
     pub fn selected_tool(&self) -> &str {
         self.available_tools
             .get(self.tool_index)
