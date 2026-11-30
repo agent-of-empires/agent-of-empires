@@ -1289,4 +1289,30 @@ done
         .into_response();
         assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
+
+    #[tokio::test]
+    async fn acp_replay_fails_when_the_replay_floor_cannot_be_read() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        state
+            .acp_event_store
+            .record("s-1", 1, &Event::ThinkingStarted)
+            .unwrap();
+        state.acp_event_store.test_fail_floor_reads();
+        let q = ReplayQuery {
+            since: 0,
+            limit: None,
+            before: None,
+            view: None,
+            history_identity: None,
+        };
+        let resp = acp_replay(
+            State(Arc::clone(&state)),
+            Path("s-1".to_string()),
+            axum::extract::Query(q),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
 }

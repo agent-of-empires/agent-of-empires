@@ -2041,6 +2041,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn paged_drain_is_incomplete_when_the_floor_read_fails() {
+        let store = Arc::new(crate::acp::event_store::EventStore::temporary_for_test(10).unwrap());
+        for seq in 1..=4 {
+            store.record("s-1", seq, &Event::ThinkingStarted).unwrap();
+        }
+        store.test_fail_floor_reads();
+        let (forwarded, _, _, incomplete) = drain_history(store, |_| {}).await;
+        assert!(forwarded.is_empty());
+        assert!(incomplete);
+    }
+
+    #[tokio::test]
     async fn paged_drain_ignores_a_gap_that_predates_the_pass() {
         let pinned = || Event::AcpSessionAssigned {
             acp_session_id: "a".into(),
