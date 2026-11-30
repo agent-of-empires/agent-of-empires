@@ -845,8 +845,8 @@ mod skill_check_tests {
             ),
             (format!("## a\n\n{h}\n"), "## a\n\n".to_string()),
             (
-                format!("## a\n\n{h}\n\n* `x` — y\n"),
-                format!("## a\n\n{h}\n\n* `x` — y\n"),
+                format!("## a\n\n{h}\n\n* `x` - y\n"),
+                format!("## a\n\n{h}\n\n* `x` - y\n"),
             ),
         ];
         for (input, want) in cases {
