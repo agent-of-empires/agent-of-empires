@@ -643,7 +643,14 @@ mod tests {
             ">=2.0.0"
         );
         assert_eq!(
-            proxy.adapter.min_version.as_ref().unwrap().to_string(),
+            proxy
+                .adapter
+                .as_ref()
+                .unwrap()
+                .min_version
+                .as_ref()
+                .unwrap()
+                .to_string(),
             "2.0.0"
         );
         assert!(registry.resolved("claude").unwrap().proxy.is_none());
@@ -661,7 +668,14 @@ mod tests {
             registry.resolved("claude-next").unwrap().spec.command,
             "claude-agent-acp"
         );
-        assert!(registry.resolved("claude-next").unwrap().proxy.is_some());
+        // No compat table: the proxy keeps the built-in checks for the adapter command.
+        let proxy = registry
+            .resolved("claude-next")
+            .unwrap()
+            .proxy
+            .as_ref()
+            .unwrap();
+        assert!(proxy.adapter.is_none());
         assert_eq!(registry.resolved("plain").unwrap().spec.command, "zzplain");
     }
 

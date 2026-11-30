@@ -92,7 +92,11 @@ impl ResolvedAcpAgent {
         let dir = plugin_dir.ok_or("plugin has no install directory")?;
         let proxy_command = resolve_beneath(dir, &acp.proxy.command)?;
         let env = sanitize_env(&acp.env);
-        let adapter_compat = DeclaredCompat::from_declared(acp.compat.as_ref())?;
+        let adapter_compat = acp
+            .compat
+            .as_ref()
+            .map(|compat| DeclaredCompat::from_declared(Some(compat)))
+            .transpose()?;
         let (command, args) = adapter_argv(tool, acp.adapter.as_ref(), bundled);
         let failure_policy = match acp.failure_policy {
             AcpFailurePolicy::NeutralBoot => ProxyFailurePolicy::NeutralBoot,
@@ -124,7 +128,10 @@ impl ResolvedAcpAgent {
                 args: Vec::new(),
                 failure_policy,
                 display_name: acp.display_name.clone(),
-                compat: adapter_compat.proxy_compat(),
+                compat: adapter_compat
+                    .as_ref()
+                    .map(DeclaredCompat::proxy_compat)
+                    .unwrap_or_default(),
                 adapter: adapter_compat,
             }),
         })
