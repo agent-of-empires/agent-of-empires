@@ -3781,7 +3781,14 @@ async fn prepare_agent_session_inner(
         }
         started.source_profile = native.storage().profile().to_owned();
         started.file_watch = Some(worker_state.file_watch.clone());
+        // A restart that replaces the arguments supplies a startup prompt the
+        // conversation has not received, so this launch must still deliver it.
+        let replaced_extra_args = worker_restart
+            .as_ref()
+            .and_then(|body| body.extra_args.as_ref())
+            .is_some_and(|args| *args != outgoing.extra_args);
         crate::server::reload::merge_runtime_fields(outgoing, &mut started);
+        started.extra_args_replaced = replaced_extra_args;
         let store: &dyn crate::session::SessionStore = &native;
         if worker_restart.as_ref().is_some_and(|body| {
             body.discard_sandbox_container

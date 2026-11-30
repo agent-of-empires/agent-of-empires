@@ -1334,7 +1334,10 @@ impl Instance {
     /// positional startup prompt is dropped only when this launch replays the
     /// conversation that already received it.
     fn launch_extra_args(&self) -> String {
-        if !self.launches_omp_argv() || !self.conversation_state().replays_startup_prompt() {
+        if !self.launches_omp_argv()
+            || self.extra_args_replaced
+            || !self.conversation_state().replays_startup_prompt()
+        {
             return self.extra_args.clone();
         }
         let Ok(command) = shell_words::split(&self.get_launch_command()) else {
@@ -3834,6 +3837,14 @@ sandbox = "unsupported"
         planned.command = "omp --plan".into();
         planned.extra_args = "--model haiku 'Reply with exactly: ok'".into();
         assert_eq!(planned.launch_extra_args(), "--model haiku");
+        // A restart that replaced the arguments supplies a new turn, which the
+        // conversation has not received yet.
+        let mut replaced = custom.clone();
+        replaced.extra_args_replaced = true;
+        assert_eq!(
+            replaced.launch_extra_args(),
+            "haiku 'Reply with exactly: ok'"
+        );
         // An explicit target has not received this prompt yet, so its turn is new.
         for intent in [
             ResumeIntent::Fork { from: sid.into() },

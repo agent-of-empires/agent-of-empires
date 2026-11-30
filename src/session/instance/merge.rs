@@ -14,6 +14,8 @@ impl Instance {
         self.unknown_since = prior.unknown_since;
         self.detection = prior.detection;
         self.pane_dead_observed = prior.pane_dead_observed;
+        // Describes the launch about to run, not the process that was running.
+        self.extra_args_replaced = prior.extra_args_replaced;
         self.agent_pane = std::mem::take(&mut prior.agent_pane);
         self.auxiliary = std::mem::take(&mut prior.auxiliary);
         self.inherit_process_runtime(prior);
@@ -183,6 +185,7 @@ impl Instance {
         self.unknown_since = previous.unknown_since;
         self.pane_dead_observed = previous.pane_dead_observed;
         self.force_fresh_next_launch = previous.force_fresh_next_launch;
+        self.extra_args_replaced = previous.extra_args_replaced;
         self.pending_host_env = previous.pending_host_env.clone();
         self.file_watch = previous.file_watch.clone();
         if let (Some(reloaded_sandbox), Some(runtime_sandbox)) =
