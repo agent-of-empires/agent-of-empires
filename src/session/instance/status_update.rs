@@ -140,8 +140,8 @@ fn skip_capture(
     last_capture_second: Option<i64>,
     hook_reusable: bool,
     pending: bool,
-    observation_key: Option<tmux::ObservationKey>,
-    last_observation_key: Option<tmux::ObservationKey>,
+    observation: (Option<tmux::ObservationKey>, u64),
+    last_observation: (Option<tmux::ObservationKey>, u64),
 ) -> bool {
     let Some(activity) = activity else {
         return false;
@@ -150,7 +150,7 @@ fn skip_capture(
         && last_capture_second.is_some_and(|taken| taken > activity)
         && hook_reusable
         && !pending
-        && observation_key == last_observation_key
+        && observation == last_observation
 }
 
 /// How long a `running` hook write keeps its authority for an agent that is still on a hand-written
@@ -983,6 +983,8 @@ impl Instance {
         let observation =
             tmux::Observation::new(osc_title, hook.map(HookRead::observation), live_owned);
         let observation_key = plan.observation_key(&observation);
+        // Read before the capture, so an install landing mid-capture forces the next one.
+        let rules_generation = tmux::status_rules::generation();
         // Configured rules never reuse a hook stamp, so removing them recaptures.
         let hook_stamp = hook
             .and_then(|hook| hook.stamp(plan.detector_id()))
@@ -998,8 +1000,11 @@ impl Instance {
                 plan.hook_age_bounds(),
             ) && !(hook.is_some() && plan.uses_configured_rules()),
             self.detection.pending.is_some(),
-            observation_key,
-            self.detection.observation_key,
+            (observation_key, rules_generation),
+            (
+                self.detection.observation_key,
+                self.detection.rules_generation,
+            ),
         );
 
         if screen_unchanged {
@@ -1025,6 +1030,7 @@ impl Instance {
             self.detection.captured_at = Some(captured_at);
             self.detection.rule = Some(detection.rule);
             self.detection.observation_key = observation_key;
+            self.detection.rules_generation = rules_generation;
             self.detection.hook = hook_stamp;
             return;
         };
@@ -1074,6 +1080,7 @@ impl Instance {
         self.detection.captured_at = Some(captured_at);
         self.detection.rule = Some(detection.rule);
         self.detection.observation_key = observation_key;
+        self.detection.rules_generation = rules_generation;
         self.detection.hook = hook_stamp;
         tracing::trace!(target: "session.store",
             "status '{}': manifest rule={} candidate={:?} visible={} -> {:?}",
@@ -1167,9 +1174,28 @@ mod tests {
         ] {
             let (activity, last, taken, hook, pending) = args;
             assert_eq!(
-                skip_capture(activity, last, taken, hook, pending, None, None),
+                skip_capture(activity, last, taken, hook, pending, (None, 0), (None, 0)),
                 skip,
                 "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn skip_capture_refuses_a_verdict_from_an_earlier_rules_generation() {
+        for (generation, last, skip) in [(3, 3, true), (4, 3, false)] {
+            assert_eq!(
+                skip_capture(
+                    Some(100),
+                    Some(100),
+                    Some(101),
+                    true,
+                    false,
+                    (None, generation),
+                    (None, last)
+                ),
+                skip,
+                "{last} -> {generation}"
             );
         }
     }
@@ -1430,6 +1456,56 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
+    fn hookless_session_with_configured_rules_recaptures_after_a_rule_install() {
+        use crate::agents::HookStatus;
+        const PROFILE: &str = "hookless-configured-rules-recapture-test";
+        let rule = |status| {
+            vec![crate::session::config::StatusRule {
+                status,
+                contains: Some("rules-marker".to_string()),
+                regex: None,
+            }]
+        };
+        let _registry = install_status_rules(PROFILE, "claude", rule(HookStatus::Waiting));
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut inst = Instance::new("aoe_test_6228_hookless_rules", "/tmp");
+        inst.tool = "claude".into();
+        inst.source_profile = PROFILE.to_string();
+        inst.view = crate::session::View::Terminal;
+        let name = tmux::Session::generate_name(&inst.id, &inst.title);
+        let cache = crate::tmux::SessionCacheGuard::capture();
+        cache.force_present(&[name.as_str()]);
+        if !tmux_available() {
+            eprintln!("skipping: tmux not available");
+            return;
+        }
+        let _pane = spawn_pane(&name, "echo rules-marker; sleep 300");
+        assert!(wait_for_pane(&name, "rules-marker"));
+        let metadata = agent_pane_metadata("claude", Some(100));
+
+        let poll_forks = |inst: &mut Instance| {
+            let _ = crate::tmux::fork_probe::take();
+            let _probe = crate::tmux::fork_probe::arm();
+            inst.update_status_with_metadata(Some(&metadata), None);
+            crate::tmux::fork_probe::take()
+        };
+
+        assert!(poll_forks(&mut inst) > 0, "first poll captures");
+        assert_eq!(
+            poll_forks(&mut inst),
+            0,
+            "an unchanged pane reuses the verdict"
+        );
+        assert_eq!(inst.status, Status::Waiting);
+
+        let _edited = install_status_rules(PROFILE, "claude", rule(HookStatus::Error));
+        assert!(poll_forks(&mut inst) > 0, "a rule edit recaptures");
+        assert_eq!(inst.status, Status::Error);
+        assert_eq!(poll_forks(&mut inst), 0, "and the new verdict is reused");
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn failed_capture_of_hooked_session_is_retried_on_the_next_poll() {
         let _home = crate::session::test_support::isolate_app_dir();
         let mut inst = Instance::new("aoe_test_5788_hook_retry", "/tmp");
@@ -1484,8 +1560,8 @@ mod tests {
                     Some(101),
                     true,
                     false,
-                    current,
-                    previous
+                    (current, 0),
+                    (previous, 0)
                 ),
                 skip,
                 "{previous:?} -> {current:?}",

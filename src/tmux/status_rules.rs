@@ -7,6 +7,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
 
 use crate::agents::HookStatus;
@@ -90,6 +91,14 @@ impl Installed {
         }
         aliases == self.aliases.len() && rules == self.rules.len()
     }
+}
+
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Bumped by every install that changes rules or aliases, so a cached verdict can tell
+/// that the rules which produced it were replaced.
+pub fn generation() -> u64 {
+    GENERATION.load(Ordering::Acquire)
 }
 
 /// Per profile; also serializes installs so a skipped one never races a rebuild.
@@ -185,6 +194,7 @@ pub fn install_from_config(profile: &str, config: &crate::session::Config) {
         map.insert((profile.clone(), agent.clone()), compiled);
     }
     installed.insert(profile, Installed::from_config(config));
+    GENERATION.fetch_add(1, Ordering::Release);
 }
 
 /// Lets an agent's own rules outrank its `agent_detect_as` alias.
@@ -623,6 +633,28 @@ mod tests {
             ),
             Status::Idle
         );
+    }
+
+    #[serial]
+    #[test]
+    fn generation_moves_only_when_an_install_changes_something() {
+        let _registry = ProfileRegistryGuard::take("generation-test");
+        let config = config_with_rules(
+            "gen-agent",
+            vec![rule(HookStatus::Running, Some("spin"), None)],
+        );
+        install_from_config("generation-test", &config);
+        let installed = generation();
+        install_from_config("generation-test", &config);
+        assert_eq!(generation(), installed, "an identical install is a no-op");
+        install_from_config(
+            "generation-test",
+            &config_with_rules(
+                "gen-agent",
+                vec![rule(HookStatus::Error, Some("spin"), None)],
+            ),
+        );
+        assert!(generation() > installed, "an edited rule moves it");
     }
 
     #[serial]
