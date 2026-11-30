@@ -457,6 +457,8 @@ jobs:
       - uses: $/.github/actions/install-nix
       - name: Build default package
         run: nix build --no-link --print-out-paths -L .#packages.x86_64-linux.default
+      - name: Run built binary
+        run: nix run .#packages.x86_64-linux.default -- --version
 
   nix-build-web:
     name: Nix Build Web
