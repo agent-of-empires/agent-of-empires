@@ -42,9 +42,12 @@ cleanup() {
 trap cleanup EXIT
 
 if [ -n "${BENCH_RULES:-}" ]; then
-  mkdir -p "$XDG_CONFIG_HOME/agent-of-empires"
-  printf '[[agents.claude.status_rules]]\nstatus = "running"\ncontains = "bench-never-matches"\n' \
-    > "$XDG_CONFIG_HOME/agent-of-empires/config.toml"
+  # Debug builds read the -dev namespace.
+  for ns in agent-of-empires agent-of-empires-dev; do
+    mkdir -p "$XDG_CONFIG_HOME/$ns"
+    printf '[[agents.claude.status_rules]]\nstatus = "running"\ncontains = "bench-never-matches"\n' \
+      > "$XDG_CONFIG_HOME/$ns/config.toml"
+  done
 fi
 "$AOE" hooks approve >/dev/null  # the Daemon refuses host sessions until approved
 PATH="$B/bin:$PATH" "$AOE" serve --host 127.0.0.1 --port "$PORT" --no-autostart \
