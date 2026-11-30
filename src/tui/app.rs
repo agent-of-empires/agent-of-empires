@@ -726,7 +726,7 @@ impl App {
 
             // True for a preview too: it streams into the pane.
             let embedded_mounted = self.home.structured_preview.is_some();
-            let embedded_deadline = self
+            let mut embedded_deadline = self
                 .home
                 .structured_preview
                 .as_ref()
@@ -737,6 +737,11 @@ impl App {
                     view.tick();
                 }
                 self.draw(terminal)?;
+                embedded_deadline = self
+                    .home
+                    .structured_preview
+                    .as_ref()
+                    .and_then(|v| v.next_deadline());
             }
             unpainted_deadline = embedded_deadline;
 
