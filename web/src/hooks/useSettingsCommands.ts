@@ -51,7 +51,6 @@ export function useSettingsCommands({ open, readOnly, onOpenSettingsTab }: Args)
     for (const f of schema) {
       if (f.web_write.policy === "local_only") continue;
       const tab = tabFor(f);
-      if (!tab) continue;
 
       const sectionValues = (values[f.section] ?? {}) as Record<string, unknown>;
       const current = sectionValues[f.field];
@@ -96,6 +95,7 @@ export function useSettingsCommands({ open, readOnly, onOpenSettingsTab }: Args)
         continue;
       }
 
+      if (!tab) continue;
       actions.push({
         id,
         title: f.label,

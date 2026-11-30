@@ -102,6 +102,19 @@ describe("useSettingsCommands", () => {
     await waitFor(() => expect(updateSettings).toHaveBeenCalledWith({ worktree: { auto_cleanup: false } }));
   });
 
+  it("keeps direct toggles for sections without a tab and skips their other fields", async () => {
+    vi.mocked(getSettingsSchema).mockResolvedValue([
+      field("status_hooks", "enabled", { kind: "toggle" }, { policy: "allow" }, false),
+      field("status_hooks", "on_idle", { kind: "text" }, { policy: "allow" }),
+    ]);
+    vi.mocked(fetchSettings).mockResolvedValue({ status_hooks: { enabled: true } } as never);
+    const { result } = renderHook(() =>
+      useSettingsCommands({ open: true, readOnly: false, onOpenSettingsTab: vi.fn() }),
+    );
+    await waitFor(() => expect(result.current.map((a) => a.id)).toEqual(["setting:status_hooks.enabled"]));
+    expect(result.current[0].subtitle).toBe("On · Global");
+  });
+
   it("generates one Settings entry per writable field, omitting local_only", async () => {
     const { result } = await render();
     const ids = result.current.map((a) => a.id);
