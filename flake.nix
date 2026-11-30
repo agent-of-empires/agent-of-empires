@@ -56,6 +56,7 @@
                 ./assets
                 ./bundled_sounds
                 ./docker
+                ./tests/fixtures/app-dirs
                 ./tests/fixtures/cli-read
                 ./tests/fixtures/input-line
                 ./tests/fixtures/pull-progress
