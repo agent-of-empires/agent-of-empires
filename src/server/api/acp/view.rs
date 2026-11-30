@@ -823,11 +823,17 @@ async fn agent_terminal_plan(
             },
         );
     }
+    // A stored conversation resumes whatever the agent's ACP transcript supports.
+    let resumes_earlier = instance.conversation_target().is_some();
     if !instance.acp_transcript_cli_resumable(agent) {
-        return Ok(TerminalPlan::StartsFresh(AgentNotResumable));
+        return Ok(if resumes_earlier {
+            TerminalPlan::ResumesEarlier
+        } else {
+            TerminalPlan::StartsFresh(AgentNotResumable)
+        });
     }
     let Some(sid) = instance.acp_session_id.as_deref() else {
-        return Ok(if instance.conversation_target().is_some() {
+        return Ok(if resumes_earlier {
             TerminalPlan::ResumesEarlier
         } else {
             TerminalPlan::StartsFresh(NoConversationYet)
@@ -4549,6 +4555,10 @@ mod tests {
         let mut codex = structured_claude_row("codex", path, Some("sid-codex"));
         codex.tool = "codex".into();
         codex.agent_name = Some("codex".into());
+        let mut codex_stored = codex.clone();
+        codex_stored.id = uuid::Uuid::new_v4().to_string();
+        codex_stored.title = "codex stored".into();
+        codex_stored.agent_session_id = Some("codex-thread".into());
         let unborn = structured_claude_row("unborn", path, None);
         let unbound = structured_claude_row("unbound", path, Some("sid-unbound"));
         let mut sandboxed = structured_claude_row("sandboxed", path, Some("sid-sandboxed"));
@@ -4575,7 +4585,7 @@ mod tests {
         let mut terminal = Instance::new("terminal", path);
         terminal.source_profile = "default".into();
 
-        let cases: [(&Instance, StatusCode, serde_json::Value); 8] = [
+        let cases: [(&Instance, StatusCode, serde_json::Value); 9] = [
             (
                 &no_tool,
                 StatusCode::OK,
@@ -4585,6 +4595,11 @@ mod tests {
                 &codex,
                 StatusCode::OK,
                 serde_json::json!({"context": "starts_fresh", "reason": "agent_not_resumable"}),
+            ),
+            (
+                &codex_stored,
+                StatusCode::OK,
+                serde_json::json!({"context": "continues", "reason": "earlier_conversation"}),
             ),
             (
                 &unborn,
