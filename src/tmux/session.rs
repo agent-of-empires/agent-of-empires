@@ -3399,24 +3399,36 @@ mod tests {
         drop(server);
     }
 
-    /// Every capture inside the readiness wait is cut off at the wait's own deadline.
+    /// Every capture inside the readiness wait is cut off at the wait's own deadline, one shared
+    /// instant rather than a fresh budget per poll.
     #[test]
     fn readiness_captures_never_outlast_the_wait() {
-        let budget = Duration::from_millis(500);
+        let budget = Duration::from_millis(1000);
+        let start = Instant::now();
         let seen = std::cell::RefCell::new(Vec::new());
         let ready = Session::poll_until_ready(
             budget,
             &["never"],
             |_| None::<()>,
             |deadline| {
-                seen.borrow_mut().push(deadline.remaining());
+                seen.borrow_mut()
+                    .push(Instant::now() + deadline.remaining());
                 Ok(None)
             },
         );
         assert_eq!(ready, Ok(false));
         let seen = seen.into_inner();
-        assert!(!seen.is_empty());
-        assert!(seen.iter().all(|left| *left <= budget), "{seen:?}");
+        assert!(seen.len() >= 2, "{seen:?}");
+        let (first, last) = (seen.iter().min().unwrap(), seen.iter().max().unwrap());
+        assert!(
+            last.duration_since(*first) < Duration::from_millis(100),
+            "the captures' deadlines spread by {:?}",
+            last.duration_since(*first)
+        );
+        assert!(
+            *last <= start + budget + Duration::from_millis(50),
+            "{seen:?}"
+        );
     }
 
     /// Each capture entry point runs through its deadline: a spent one captures nothing from a
@@ -3436,7 +3448,7 @@ mod tests {
             .capture_target(&pane, 0, &fresh())
             .unwrap()
             .is_some());
-        let rows: [(&str, Box<dyn Fn() -> bool>); 3] = [
+        let rows: [(&str, Box<dyn Fn() -> bool>); 2] = [
             (
                 "capture_target",
                 Box::new(|| {
@@ -3450,14 +3462,44 @@ mod tests {
                 "try_capture_pane_in_with",
                 Box::new(|| session.try_capture_pane_in_with(&pane, 0, &spent()).is_ok()),
             ),
-            (
-                "capture_with",
-                Box::new(|| session.capture_with(0, &spent()).ok().flatten().is_some()),
-            ),
         ];
         for (name, captured) in rows {
             assert!(!captured(), "{name} captured past a spent deadline");
         }
+
+        // capture_with probes first, so its deadline has to survive them and run out at the
+        // capture itself. Warm the exists cache, count the probes, then spend the deadline there.
+        let executions = || crate::tmux::TMUX_COMMAND_EXECUTIONS.with(std::cell::Cell::get);
+        let capture_with = |deadline| session.capture_with(0, &deadline).ok().flatten();
+        let _ = capture_with(fresh());
+        let before = executions();
+        assert!(
+            capture_with(fresh()).is_some(),
+            "capture_with reads the live pane"
+        );
+        let probes = executions() - before - 1;
+        assert!(probes >= 1, "capture_with resolves its pane first");
+        let budget = i64::try_from(probes).unwrap();
+        let before = executions();
+        assert!(
+            capture_with(crate::tmux::TmuxCommandDeadline::expiring_after_commands(
+                budget
+            ))
+            .is_none(),
+            "capture_with captured past a spent deadline"
+        );
+        assert_eq!(
+            executions() - before,
+            probes,
+            "capture_with's probes ran, its capture didn't"
+        );
+        assert!(
+            capture_with(crate::tmux::TmuxCommandDeadline::expiring_after_commands(
+                budget + 1
+            ))
+            .is_some(),
+            "capture_with captures with one command to spare"
+        );
         for (name, run) in [
             (
                 "capture_pane_in_session",
