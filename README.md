@@ -79,7 +79,7 @@ SSO and roles, and runs one aoe per person.
 
 [AWS](https://aws.amazon.com/) and [Tessl](https://tessl.io/) for usage
 credits, [RunsOn](https://runs-on.com/) for the CI runners, and
-[Mozilla.ai](https://www.mozilla.ai/) for supporting the project.
+[Mozilla.ai](https://www.mozilla.ai/) for hosting our Discord community.
 
 ## Install
 
