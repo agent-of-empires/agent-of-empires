@@ -46,6 +46,12 @@ export const SETUP_STEP_INFO: Record<SetupStepKey, SetupStepInfo> = {
     link: "/settings/notifications",
     linkLabel: "Settings › Notifications",
   },
+  first_session: {
+    title: "First session",
+    lead: "Say what you want done first. It becomes the first prompt of a new session.",
+    link: "/setup?step=first_session",
+    linkLabel: "Setup › First session",
+  },
 };
 
 /** Done for the wizard rail: configured, or deliberately skipped. */
