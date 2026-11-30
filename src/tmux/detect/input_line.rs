@@ -26,6 +26,8 @@ pub enum InputLineWait {
     Busy,
     /// A blocker the caller passed matched the same read that would have cleared the box.
     Blocked,
+    /// The pane could not be read, so a caller looking for a blocker saw nothing at all.
+    Unreadable,
 }
 
 impl InputLine {

@@ -279,6 +279,11 @@ async fn send_terminal_message_inner(
                         crate::server::session_service::TerminalPromptBlocker::DeclaredBlock,
                     ))
                 }
+                // The pane went unreadable, so nothing shows it is free of a dialog. Same
+                // refusal the readiness wait gives a pane it cannot reach.
+                crate::tmux::InputLineWait::Unreadable => {
+                    return Err(anyhow::Error::new(TerminalNotRunning))
+                }
             }
             session.send_keys_to_pane(&pane, &message, instance.send_keys_enter_delay())?;
             anyhow::Ok((instance, ownership))

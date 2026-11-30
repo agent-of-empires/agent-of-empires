@@ -667,7 +667,8 @@ impl Instance {
     }
 
     /// [`Self::input_line_in`] with the coloured capture it read, so a caller can also look for
-    /// its own blockers in the same read instead of capturing the pane again.
+    /// its own blockers in the same read instead of capturing the pane again. `None` when the
+    /// agent has no input-line rule, which reads as `Unknown` without a capture.
     fn input_line_and_screen_in(
         &self,
         session: &tmux::Session,
@@ -724,17 +725,30 @@ impl Instance {
         tmux::test_helpers::record_input_wait_deadline(pane, deadline);
         let mut drafted = false;
         loop {
-            let (line, screen) = self.input_line_and_screen_in(session, pane);
-            // An agent with no input-line rule is `Unknown` without a capture, but a caller's
-            // blockers still need the screen, so only such a caller pays for one.
+            let tool = self.input_line_tool();
+            let has_rule = tmux::detect::has_input_line(&tool);
+            // An agent with no input-line rule needs no capture of its own, but a caller's
+            // blockers do, so only such a caller pays for one.
+            let capture =
+                (has_rule || blocked.is_some()).then(|| session.try_capture_pane_in(pane, 0));
+            let (line, screen) = match capture {
+                Some(Ok(capture)) => {
+                    #[cfg(test)]
+                    tmux::test_helpers::after_input_captured(pane);
+                    let line = if has_rule {
+                        tmux::detect::input_line(&tool, &capture)
+                    } else {
+                        tmux::InputLine::Unknown
+                    };
+                    (line, Some(capture))
+                }
+                // An unreadable pane proves nothing about a dialog, so a caller looking for one
+                // is told nobody saw the screen instead of being told it was clear.
+                Some(Err(_)) if blocked.is_some() => return tmux::InputLineWait::Unreadable,
+                Some(Err(_)) => (tmux::InputLine::Unknown, None),
+                None => (tmux::InputLine::Unknown, None),
+            };
             if let Some(blocked) = blocked.as_mut() {
-                let screen = match screen {
-                    Some(screen) => Some(screen),
-                    None if !tmux::detect::has_input_line(&self.input_line_tool()) => {
-                        session.try_capture_pane_in(pane, 0).ok()
-                    }
-                    None => None,
-                };
                 if let Some(screen) = screen {
                     if blocked(&tmux::utils::strip_ansi(&screen)) {
                         return tmux::InputLineWait::Blocked;

@@ -3328,6 +3328,9 @@ fn wait_for_terminal_agent(instance: &Instance, budget: std::time::Duration) -> 
             crate::tmux::InputLineWait::Blocked => {
                 return Err(TerminalPromptBlocker::DeclaredBlock.into())
             }
+            crate::tmux::InputLineWait::Unreadable => {
+                anyhow::bail!("the agent's pane could not be read, so the prompt was not typed")
+            }
         }
     }
     Ok(())
