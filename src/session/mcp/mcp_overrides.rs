@@ -695,24 +695,46 @@ mod tests {
     #[cfg(unix)]
     #[test]
     #[serial_test::serial]
-    fn reconcile_refuses_a_symlinked_file_and_leaves_its_target_alone() {
+    fn reconcile_restricts_the_target_of_a_symlinked_file() {
         use std::os::unix::fs::PermissionsExt;
         let _home = set_tmp_home();
         let path = global_mcp_path().unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let target = path.parent().unwrap().join("elsewhere.json");
-        std::fs::write(&target, r#"{ "mcpServers": {} }"#).unwrap();
-        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        for servers in [vec![http("a", "https://a", &[])], vec![]] {
+            let _ = std::fs::remove_file(&path);
+            std::fs::write(&target, r#"{ "mcpServers": {} }"#).unwrap();
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+            std::os::unix::fs::symlink(&target, &path).unwrap();
+
+            reconcile_cityhall_servers(&servers).unwrap();
+
+            let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "mode was {:o}", mode & 0o777);
+            assert_eq!(std::fs::read_link(&path).unwrap(), target);
+            let root: Value =
+                serde_json::from_str(&std::fs::read_to_string(&target).unwrap()).unwrap();
+            assert_eq!(
+                root["mcpServers"].as_object().unwrap().contains_key("a"),
+                !servers.is_empty()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn reconcile_refuses_a_dangling_symlink() {
+        let _home = set_tmp_home();
+        let path = global_mcp_path().unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let target = path.parent().unwrap().join("missing.json");
         std::os::unix::fs::symlink(&target, &path).unwrap();
 
         assert!(reconcile_cityhall_servers(&[http("a", "https://a", &[])]).is_err());
 
-        let mode = std::fs::metadata(&target).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o644, "mode was {:o}", mode & 0o777);
-        assert_eq!(
-            std::fs::read_to_string(&target).unwrap(),
-            r#"{ "mcpServers": {} }"#
-        );
+        assert!(!target.exists());
+        assert_eq!(std::fs::read_link(&path).unwrap(), target);
     }
 
     #[test]

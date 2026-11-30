@@ -327,13 +327,11 @@ impl ResolvedDataFile {
         Ok(Some(content))
     }
 
-    /// Limits an existing regular file to its owner. A symlinked name is refused, and the
-    /// final component is opened without following links, so nothing else is chmodded.
+    /// Limits an existing regular file to its owner. A data-file link is followed once, at
+    /// resolution; the resolved leaf is opened without following links, so a later swap to a
+    /// link is refused. A dangling link is refused.
     pub(crate) fn restrict_to_owner(&self) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
-        if self._source.is_some() {
-            bail!("data file is a symlink");
-        }
         let fd = match openat(
             &self.parent.fd,
             self.leaf.as_os_str(),
@@ -341,7 +339,8 @@ impl ResolvedDataFile {
             Mode::empty(),
         ) {
             Ok(fd) => fd,
-            Err(Errno::ENOENT) => return Ok(()),
+            Err(Errno::ENOENT) if self._source.is_none() => return Ok(()),
+            Err(Errno::ENOENT) => bail!("data file is a dangling symlink"),
             Err(error) => return Err(error).context("opening data file to restrict it"),
         };
         let file = File::from(fd);
