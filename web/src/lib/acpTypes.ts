@@ -1838,28 +1838,24 @@ function restoreBackgroundTasks(
   records: NonNullable<ReducedState["background_tasks"]>,
   stale: boolean,
 ): BackgroundTask[] {
-  return records
-    .map((r) => {
-      const startedAt = r.started_at ?? null;
-      const status = r.status;
-      const done = local.find(
-        (t) =>
-          t.taskId === r.task_id &&
-          t.status !== "running" &&
-          t.startedAt === startedAt &&
-          (startedAt !== null || stale),
-      );
-      if (done && status === "running") return done;
-      return {
-        taskId: r.task_id,
-        command: r.command,
-        status,
-        exitCode: r.exit_code ?? null,
-        startedAt,
-        endedAt: r.ended_at ?? null,
-        ...(r.workflow && { workflow: true }),
-      };
-    });
+  return records.map((r) => {
+    const startedAt = r.started_at ?? null;
+    const status = r.status;
+    const done = local.find(
+      (t) =>
+        t.taskId === r.task_id && t.status !== "running" && t.startedAt === startedAt && (startedAt !== null || stale),
+    );
+    if (done && status === "running") return done;
+    return {
+      taskId: r.task_id,
+      command: r.command,
+      status,
+      exitCode: r.exit_code ?? null,
+      startedAt,
+      endedAt: r.ended_at ?? null,
+      ...(r.workflow && { workflow: true }),
+    };
+  });
 }
 
 /** The replay window can miss a run's launch or finish. Adopts runs it
