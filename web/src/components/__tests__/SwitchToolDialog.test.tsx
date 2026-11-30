@@ -269,6 +269,19 @@ describe("SwitchToolDialog", () => {
     expect(await screen.findByTestId("switch-tool-option-codex")).toBeTruthy();
   });
 
+  it("hides host-only agents from the row menu of an unmanaged worktree session", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(async () =>
+        jsonResponse([agent("claude", true), agent("codex", true), { ...agent("settl", true), host_only: true }]),
+      ),
+    );
+    openRowMenu(makeWorkspace("w", [makeSession({ id: "s1", view: "terminal", tool: "claude", has_worktree: true })]));
+    fireEvent.click(screen.getByTestId("sidebar-context-menu-switch-agent"));
+    expect(await screen.findByTestId("switch-tool-option-codex")).toBeTruthy();
+    expect(screen.queryByTestId("switch-tool-option-settl")).toBeNull();
+  });
+
   it("returns focus to the row after the row menu's dialog closes", async () => {
     stubApi(jsonResponse({}, 200));
     openRowMenu(makeWorkspace("w", [makeSession({ id: "s1", view: "terminal", tool: "claude" })]));

@@ -6360,6 +6360,36 @@ fn session_response_from_instance_reports_managed_worktree_for_workspace_session
     );
 }
 
+// The agent picker hides host-only agents wherever the Daemon refuses them:
+// any worktree or workspace, managed or not.
+#[test]
+fn session_response_from_instance_reports_has_worktree_for_unmanaged_worktree_and_workspace() {
+    let plain = make_test_instance();
+    assert!(!session_response_from_instance(&plain).has_worktree);
+
+    let mut unmanaged = make_test_instance();
+    unmanaged.worktree_info = Some(crate::session::WorktreeInfo {
+        branch: "feature/abc".to_string(),
+        main_repo_path: "/tmp/src/repo".to_string(),
+        managed_by_aoe: false,
+        created_at: crate::time::Timestamp::now(),
+        base_branch: None,
+    });
+    let resp = session_response_from_instance(&unmanaged);
+    assert!(resp.has_worktree);
+    assert!(!resp.has_managed_worktree);
+
+    let mut workspace = make_test_instance();
+    workspace.workspace_info = Some(crate::session::WorkspaceInfo {
+        branch: "feature/abc".to_string(),
+        workspace_dir: "/tmp/ws".to_string(),
+        repos: vec![],
+        created_at: crate::time::Timestamp::now(),
+        cleanup_on_delete: true,
+    });
+    assert!(session_response_from_instance(&workspace).has_worktree);
+}
+
 #[test]
 #[serial_test::serial(hook_base)]
 fn session_response_from_instance_surfaces_hook_urgent_flag() {
