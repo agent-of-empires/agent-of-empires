@@ -59,11 +59,13 @@ impl PreAssignment {
     }
 
     /// Moves the unassigned prompts out, in order, and reports whether the
-    /// session was already assigned. Empty once assigned or already handed off.
+    /// session was assigned. Empty once assigned or already handed off; a client
+    /// handed off already never ran a turn, so it does not count as assigned.
     pub(super) fn take_for_handoff(&self) -> (Vec<PromptInput>, bool) {
         let mut state = self.state.lock().expect("pre-assignment mutex");
+        let assigned = matches!(&*state, State::Assigned);
         let State::Unassigned(prompts) = &mut *state else {
-            return (Vec::new(), true);
+            return (Vec::new(), assigned);
         };
         let mut prompts = std::mem::take(prompts);
         *state = State::HandedOff(prompts.iter().map(|prompt| prompt.token).collect());
@@ -222,7 +224,7 @@ mod tests {
         assert!(tracker.is_handed_off(second.token));
         assert!(!tracker.is_handed_off(dropped.token));
         let (taken, assigned) = tracker.take_for_handoff();
-        assert!(taken.is_empty() && assigned);
+        assert!(taken.is_empty() && !assigned);
     }
 
     #[test]
