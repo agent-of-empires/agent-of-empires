@@ -1161,7 +1161,7 @@ pub fn funnel_notice(
             "Reachable from your tailnet only, not the public internet. Tailscale Funnel is off for this link.",
         ),
         (FunnelReach::Public, _, _) => Some(
-            "Tailscale Funnel is on for this tailnet link, so this dashboard may be reachable from the public internet. The link is withdrawn and the dashboard is reachable from this machine only. Turn Funnel off with `tailscale funnel --https=443 off`.",
+            "Tailscale Funnel is on for this tailnet link, so this dashboard is reachable from the public internet. aoe has withdrawn the link, but the route keeps serving it until you turn Funnel off with `tailscale funnel --https=443 off`.",
         ),
         (FunnelReach::Lost, false, NoticeSurface::Tui) => Some(
             "Tailscale Funnel now routes to another server. This dashboard is reachable from this machine only. Restart Remote Access once the other server stops.",
