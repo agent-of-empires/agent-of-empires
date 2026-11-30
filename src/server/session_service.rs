@@ -5453,6 +5453,11 @@ mod tests {
         if remain_on_exit {
             crate::tmux::utils::append_remain_on_exit_args(&mut args, &name);
         }
+        let _diag = crate::test_diag::on_panic(
+            "start_terminal_pane",
+            crate::tmux::test_helpers::server_state,
+        );
+        crate::tmux::test_helpers::settle_server();
         let status = crate::tmux::tmux_command()
             .args(args)
             .status()
