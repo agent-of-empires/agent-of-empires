@@ -1077,7 +1077,9 @@ impl Session {
     /// [`Self::capture_window_composited_with_cursor`] plus which rows
     /// soft-wrap, for the Web dashboard. A composited window reports none.
     /// Reuses `pane0` across calls so a steady poll skips the `list-panes`
-    /// fork; a failed capture clears it.
+    /// fork; a failed capture clears it. A pane moved to another session is
+    /// followed until the live loop's 1 s pane probe drops the cache, since a
+    /// membership check per capture would cost the fork this avoids.
     pub(crate) fn capture_window_with_wraps_cached(
         &self,
         lines: usize,
