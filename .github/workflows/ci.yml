@@ -428,7 +428,48 @@ jobs:
           persist-credentials: false
       - uses: $/.github/actions/install-nix
       - name: Build default package
-        run: nix build --no-link --print-out-paths -L .#packages.x86_64-linux.default
+        shell: bash
+        run: |
+          sample() {
+            printf '\n[nix telemetry] %s\n' "$(date -u +%FT%TZ)"
+            free -m
+            df -h /nix/store "${RUNNER_TEMP:-/tmp}"
+            df -i /nix/store "${RUNNER_TEMP:-/tmp}"
+            grep '^oom_kill ' /proc/vmstat || true
+            for resource in cpu memory io; do
+              printf '%s pressure: ' "$resource"
+              cat "/proc/pressure/$resource" || true
+            done
+            ps -C nix,nix-daemon,cargo,rustc,cc,ld,lld,rust-lld \
+              -o pid,ppid,stat,etimes,time,rss,comm --sort=-rss | head -n 16 || true
+            local pid group
+            if pid=$(pgrep -n -x rustc) &&
+               group=$(awk -F: '$1 == 0 {print $3}' "/proc/$pid/cgroup") &&
+               [[ $group == /* && -r /sys/fs/cgroup$group/memory.events ]]; then
+              printf 'rustc cgroup memory events (PID %s):\n' "$pid"
+              cat "/sys/fs/cgroup$group/memory.events" || true
+            fi
+          }
+
+          sample || true
+          (
+            trap 'kill "$timer" 2>/dev/null || true; exit 0' TERM
+            timer=
+            while :; do
+              sleep 60 &
+              timer=$!
+              wait "$timer"
+              sample || true
+            done
+          ) &
+          sampler=$!
+          trap 'kill "$sampler" 2>/dev/null || true; wait "$sampler" 2>/dev/null || true' EXIT
+
+          status=0
+          nix build --no-link --print-out-paths -L .#packages.x86_64-linux.default || status=$?
+          printf '[nix telemetry] build exited with %s\n' "$status"
+          sample || true
+          exit "$status"
 
   nix-build-web:
     name: Nix Build Web
