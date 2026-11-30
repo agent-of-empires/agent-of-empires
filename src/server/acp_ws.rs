@@ -328,7 +328,7 @@ async fn handle(
                         if !send_transcript_snapshot(
                             &mut socket,
                             &session_id,
-                            highest.max(since),
+                            highest,
                             &transcript,
                         )
                         .await
