@@ -88,8 +88,9 @@ Web changes have additional checks in [web/AGENTS.md](web/AGENTS.md).
 A skipped macOS check is not coverage. The `macOS gate` job in
 [tests.yml](.github/workflows/tests.yml) runs macOS when a changed file (or
 its old name, for a rename) is on its sensitive-path list, or a changed line
-adds or removes a macOS `cfg`, or a portable `aoe-daemon-client` module stops being
-portable. It also runs macOS when it cannot inspect the diff: 300 or more
+adds or removes a macOS `cfg`, a portable `aoe-daemon-client` module stops
+being portable, or the PR touches any `aoe-daemon-client` file outside the
+portable list in the gate. It also runs macOS when it cannot inspect the diff: 300 or more
 changed files, or a Rust or TOML file with no patch, by its new or old name.
 `Cargo.lock` is sensitive only in the merge queue, so a lockfile-only PR skips
 macOS and the queue runs it, unless the PR already passed macOS on that head.
@@ -108,8 +109,8 @@ every web job and Rust test leg. PRs with no change to a non-Markdown file under
 and mocked Playwright.
 PRs that change only `web/` files outside `web/src/` and `web/tests/helpers/`
 skip the core-rest and bare-core legs. These skips need the gate to read the
-full file list: a diff of 300 or more files, or a failed gate, runs every job.
-The merge queue runs every job.
+full file list: a diff of 300 or more files, or a failed gate, runs every job
+(a same-repository `release-plz-` PR skips them either way). The merge queue runs every job.
 
 Releases ship from a release-plz PR, with daily nightlies of `main`.
 Maintainer instructions live in
