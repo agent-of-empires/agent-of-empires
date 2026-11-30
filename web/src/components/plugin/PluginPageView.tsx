@@ -22,7 +22,7 @@ import {
 import { isDeepLinkValue } from "../../lib/pluginHref";
 import { usePluginPages } from "../../lib/pluginUiContext";
 import type { SessionMenuRequest } from "./PluginSessionMenu";
-import { requestOpenSession } from "../../lib/sessionRoute";
+import { openSessionTab, requestOpenSession } from "../../lib/sessionRoute";
 import { safeGetItem, safeSetItem } from "../../lib/safeStorage";
 import { getResolvedTheme, subscribeTheme, type ResolvedTheme } from "../../lib/theme";
 import { useIsWideViewport } from "../../hooks/useIsWideViewport";
@@ -51,7 +51,8 @@ interface Props {
 type MenuArgs = Omit<SessionMenuRequest, "key" | "onClose">;
 
 interface PageHost {
-  openSession: (id: string) => void;
+  /** `newTab` opens the session page in a new browser tab, split view or not. */
+  openSession: (id: string, newTab: boolean) => void;
   /** Resolves with the picked page item's id, or null. */
   openMenu: (request: Omit<MenuArgs, "source">) => Promise<string | null>;
 }
@@ -113,7 +114,7 @@ async function runCall(call: BridgeCall, pluginId: string, host: PageHost): Prom
       return reply;
     }
     case "openSession":
-      host.openSession(call.sessionId);
+      host.openSession(call.sessionId, call.newTab);
       return null;
     // Null, not the session row, which is wider than the summary sessions.list hands a page.
     case "session.archive":
@@ -217,7 +218,7 @@ export function PluginPageView({
   const menuResolve = useRef<((picked: string | null) => void) | null>(null);
   const menuKey = useRef(0);
   const [host] = useState(() => ({
-    openSession: (id: string) => openSessionRef.current(id),
+    openSession: (id: string, newTab: boolean) => (newTab ? openSessionTab(id) : openSessionRef.current(id)),
     openMenu: ({ x, y, ...rest }: MenuArgs): Promise<string | null> => {
       // The page sends frame coordinates, kept inside its frame; the menu floats in the dashboard viewport.
       const rect = frameRef.current?.getBoundingClientRect();
