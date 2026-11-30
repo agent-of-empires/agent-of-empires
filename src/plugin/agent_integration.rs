@@ -1510,6 +1510,9 @@ pub fn respond(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use std::time::SystemTime;
+
     #[test]
     fn known_keys_stay_deduplicated_at_capacity() {
         let mut seen = std::collections::HashSet::new();
@@ -1521,9 +1524,6 @@ mod tests {
         assert!(first_sighting(&mut seen, "c", 2));
         assert_eq!(seen.len(), 1);
     }
-
-    use super::*;
-    use std::time::SystemTime;
 
     #[test]
     fn borrowed_definition_preserves_generic_omp_contract() {
