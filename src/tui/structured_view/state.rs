@@ -19,7 +19,7 @@ use crate::acp::state::{AvailableCommand, SessionNotice};
 use crate::daemon::DaemonEndpoint;
 use crate::daemon::QueuedPromptEntry;
 use crate::plugin::ui_state::{Notification, UiSnapshot};
-use crate::session::config::{NoticeDisplay, NoticePolicy};
+use crate::session::config::NoticePolicy;
 use crate::tui::components::hover::HoverState;
 use crate::tui::plugin_ui;
 use crate::tui::styles::Theme;
@@ -398,26 +398,24 @@ impl StructuredViewState {
                 .or_insert(now);
             !self
                 .notice_policy
-                .hides(&n.severity, now.saturating_duration_since(first_seen))
+                .hides_at(&n.severity, first_seen)
+                .is_some_and(|at| now >= at)
         })
     }
 
     /// The next instant the policy will hide a notice now on screen, if any.
     /// Errors, dismissed notices and policies that never hide later give none.
     pub fn next_notice_deadline(&self) -> Option<Instant> {
-        let policy = self.notice_policy;
-        let timeout = std::time::Duration::from_secs(u64::from(policy.timeout_secs));
         let now = Instant::now();
         let first_seen = self.notice_first_seen.borrow();
         self.transcript
             .session_notices
             .iter()
-            .filter(|n| {
-                !self.dismissed_notices.contains(&n.id)
-                    && n.severity != "error"
-                    && policy.display == NoticeDisplay::Timeout
+            .filter(|n| !self.dismissed_notices.contains(&n.id))
+            .filter_map(|n| {
+                let seen = *first_seen.get(&n.id)?;
+                self.notice_policy.hides_at(&n.severity, seen)
             })
-            .filter_map(|n| first_seen.get(&n.id).map(|seen| *seen + timeout))
             .filter(|deadline| *deadline > now)
             .min()
     }
@@ -813,6 +811,7 @@ fn wakeup_repaint_delay(
 mod tests {
     use super::*;
     use crate::daemon::Source;
+    use crate::session::config::NoticeDisplay;
 
     fn test_state(ws: Option<WsHandle>) -> StructuredViewState {
         let endpoint = DaemonEndpoint::new("http://127.0.0.1:8080".into(), None, Source::Env);
