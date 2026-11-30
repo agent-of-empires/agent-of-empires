@@ -327,7 +327,7 @@ impl ResolvedDataFile {
         Ok(Some(content))
     }
 
-    /// Limits an existing regular file to its owner. A data-file link is followed once, at
+    /// Limits an existing regular file to its owner. A data-file link is followed at
     /// resolution; the resolved leaf is opened without following links, so a later swap to a
     /// link is refused. A dangling link is refused.
     pub(crate) fn restrict_to_owner(&self) -> Result<()> {
