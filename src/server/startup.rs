@@ -906,6 +906,16 @@ pub(crate) async fn start_server(
             }
         }
 
+        if let Ok(app_dir) = crate::session::get_app_dir() {
+            // Written before the first publish so `--status` words its notice for this mode.
+            // serve.mode lets the TUI reattach to a running daemon and render the right
+            // transport label.
+            let mode = format!("{}\n", handle.mode_label());
+            if let Err(e) = tokio::fs::write(app_dir.join("serve.mode"), mode).await {
+                tracing::debug!(target: "http.middleware", "Failed to write serve.mode: {e}");
+            }
+        }
+
         // Keep the public tunnel URL first for backwards-compatible consumers,
         // plus a loopback alternate so same-host clients do not round-trip
         // through the tunnel and hit the passphrase wall.
@@ -921,14 +931,6 @@ pub(crate) async fn start_server(
         ));
         serve_url.publish(&token_manager).await;
         remote_serve_url = Some(serve_url);
-        if let Ok(app_dir) = crate::session::get_app_dir() {
-            // serve.mode lets the TUI reattach to a running daemon and render the right
-            // transport label.
-            let mode = format!("{}\n", handle.mode_label());
-            if let Err(e) = tokio::fs::write(app_dir.join("serve.mode"), mode).await {
-                tracing::debug!(target: "http.middleware", "Failed to write serve.mode: {e}");
-            }
-        }
 
         // Start health monitor (uses CancellationToken internally)
         handle.spawn_health_monitor();

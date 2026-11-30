@@ -1619,6 +1619,56 @@ mod tests {
     }
 
     #[test]
+    fn a_tailnet_restart_never_promises_the_funnel_link_back() {
+        use super::super::{RestartProbe, TokenWindow};
+        use crate::server::tunnel::FunnelReach;
+        for (reach, url) in [
+            (FunnelReach::Tailnet, "https://host.tailnet.ts.net/?token=t"),
+            (FunnelReach::Public, "http://127.0.0.1:8080/?token=t"),
+        ] {
+            let mut view = view(ServeViewState::Active {
+                mode: ServeMode::Tunnel,
+                transport: None,
+                urls: vec![ServeUrl {
+                    label: None,
+                    url: url.to_string(),
+                }],
+                url_index: 0,
+                passphrase: Some("correct-horse".to_string()),
+                funnel: reach,
+                opened_at: Instant::now(),
+                log_offset: 0,
+            });
+            view.tailnet = true;
+            view.restart_probe = RestartProbe {
+                on_funnel: true,
+                tailnet: true,
+                persists: true,
+                local_token: TokenWindow::Reused,
+                ..RestartProbe::default()
+            };
+            view.pending_confirm = Some((PendingConfirm::Restart, Instant::now()));
+            let buf = draw_at(&view, 100);
+            let screen = text_in(&buf, buf.area);
+            assert!(
+                !screen.contains("Funnel link comes back"),
+                "{reach:?}: {screen}"
+            );
+            let ServeViewState::Active { urls, .. } = &view.state else {
+                unreachable!()
+            };
+            let help = restart_help(RestartEffect::of(
+                ServeMode::Tunnel,
+                urls,
+                reach,
+                &view.restart_probe,
+                view.running_persists,
+            ));
+            assert!(!help.contains("Funnel"), "{reach:?}: {help}");
+        }
+    }
+
+    #[test]
     fn restart_and_passphrase_copy_say_what_happens_to_devices() {
         use super::super::{RestartProbe, TokenWindow};
         use PendingConfirm::{NewPassphrase as G, Restart as R};

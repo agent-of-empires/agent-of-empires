@@ -562,6 +562,8 @@ struct RestartEffect {
 struct RestartProbe {
     /// The restart takes the server's Funnel path (Tunnel only).
     on_funnel: bool,
+    /// The daemon serves a `--tailnet` route, whose restart never takes the Funnel path.
+    tailnet: bool,
     /// `auth.persist_sessions` as the next start reads it.
     persists: bool,
     /// The port a Local restart reuses; `None` means a fresh random one.
@@ -586,6 +588,7 @@ impl RestartProbe {
         match mode {
             ServeMode::Local => RestartProbe {
                 on_funnel: false,
+                tailnet: false,
                 persists: persist_sessions(),
                 port: crate::acp::client::autostart::saved_port(),
                 local_hosts: crate::server::local_published_hosts()
@@ -599,6 +602,7 @@ impl RestartProbe {
             },
             ServeMode::Tunnel => RestartProbe {
                 on_funnel: restart_on_funnel(transport, cancel),
+                tailnet: crate::cli::serve::serving_tailnet(),
                 persists: persist_sessions(),
                 named_host: recorded
                     .and_then(|launch| launch.tunnel_name.and(launch.tunnel_url))
@@ -625,6 +629,7 @@ impl RestartEffect {
         running_persists: Option<bool>,
     ) -> Self {
         let retakes_funnel = mode == ServeMode::Tunnel
+            && !probe.tailnet
             && funnel != FunnelReach::Ours
             && probe.on_funnel
             && probe.named_host.is_none();
@@ -653,6 +658,8 @@ impl RestartEffect {
                     Some(named) => urls
                         .iter()
                         .any(|u| link_host(&u.url).is_some_and(|host| host == named)),
+                    // A tailnet restart replays its route, so only a `.ts.net` link stays.
+                    None if probe.tailnet => urls.iter().any(|u| is_funnel_link(&u.url)),
                     None => {
                         retakes_funnel
                             || probe.on_funnel && urls.iter().any(|u| is_funnel_link(&u.url))
