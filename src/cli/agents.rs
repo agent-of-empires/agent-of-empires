@@ -50,10 +50,7 @@ pub fn run() -> Result<()> {
 
     println!("Supported AI coding agents:\n");
 
-    for agent in crate::agents::AGENTS
-        .iter()
-        .chain(crate::plugin::bundled_agents::available())
-    {
+    for agent in crate::agents::listed_agents() {
         let installed = available_list.iter().any(|s| s == agent.name);
         if installed {
             println!("  {installed_mark} {:<12} installed", agent.name);
@@ -70,7 +67,7 @@ pub fn run() -> Result<()> {
     let registry = crate::plugin::registry();
     let plugin_agents = crate::plugin::agent_integration::catalog(
         &registry,
-        crate::agents::AGENTS.iter().map(|agent| agent.name),
+        crate::agents::builtin_tool_names(),
         config
             .session
             .custom_agents
@@ -104,20 +101,18 @@ pub fn run() -> Result<()> {
         })
         .count();
     let installed_count = plugin_installed
-        + crate::agents::AGENTS
-            .iter()
-            .chain(crate::plugin::bundled_agents::available())
+        + crate::agents::listed_agents()
             .filter(|a| available_list.iter().any(|s| s == a.name))
             .count();
-    let total_count = crate::agents::AGENTS.len()
-        + crate::plugin::bundled_agents::available().count()
-        + plugin_agents.len();
+    let total_count = crate::agents::listed_agents().count() + plugin_agents.len();
 
     println!("\n{}/{} agents installed.", installed_count, total_count);
 
     if installed_count == 0 {
         println!("\nInstall at least one agent to get started.");
-        println!("Recommended: npm install -g @anthropic-ai/claude-code");
+        if let Some((name, hint)) = crate::agents::labels_for("claude") {
+            println!("Recommended: {name}: {hint}");
+        }
     }
 
     Ok(())

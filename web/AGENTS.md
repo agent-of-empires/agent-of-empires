@@ -53,6 +53,7 @@ and `npx playwright test --config=playwright.live.config.ts` for live tests.
 Live tests use `tests/helpers/aoeServe.ts`, which gives each test an isolated
 home, tmux socket, and port. Use its existing fixtures instead of launching a
 shared server.
+For a flaky web test, see [debugging CI flakes](../docs/development/debugging-ci-flakes.md#web-tests).
 Async React race tests must await request start and the relevant commits.
 Timer counts do not prove completion; `act` may close the race being exercised.
 
