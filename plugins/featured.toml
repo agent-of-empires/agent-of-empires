@@ -131,7 +131,14 @@ versions = {"0.1.0" = "sha256:78526b6fae6810aaa8396b524af2209c23a5a390de6ac18412
 # load error, so the plugin stays inactive there rather than failing startup.
 # The pin is what lets its reserved-namespace id install at all.
 #
-# `suggestions = true` is set because that manifest declares `[suggestions]`.
+# `suggestions` is deliberately left unset even though that manifest declares
+# `[suggestions]`, for the reason the plugin-github entry above records: the flag
+# makes `suggestions_setup_available(&[])` true, so every TUI with no plugin
+# installed opens the "New: suggested sessions" tips modal on first run. That is
+# the intended announcement, but `tests/e2e/harness.rs`'s `wait_for_runtime_ready`
+# calls do not dismiss a modal, so flagging any entry fails the TUI e2e suite. Set
+# it in the PR that teaches the harness to close that modal.
+#
 # The worker reads Reminders through `remindctl`, which exists only on macOS, so
 # off macOS the plugin installs, starts, and reports a failing setup check rather
 # than publishing items. Its build step runs on macOS and Linux, which is what
@@ -142,4 +149,3 @@ versions = {"0.1.0" = "sha256:78526b6fae6810aaa8396b524af2209c23a5a390de6ac18412
 [plugins."agent-of-empires.reminders"]
 source = "gh:agent-of-empires/plugin-reminders"
 versions = {"0.1.1" = "sha256:ee58d2cd8b24b5fd3aa8ac7e3c385f3112ef7787f992e37050244ad53cf8b5c4"}
-suggestions = true
