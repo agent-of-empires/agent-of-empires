@@ -1597,6 +1597,7 @@ async fn terminal_handoff_request(
             match crate::acp::sandbox::ensure_container_for_session(store, launching, launch).await
             {
                 Ok((_, launch)) => drop(launch),
+                Err(error) if error.is::<crate::session::DestinationContainerDeferred>() => {}
                 Err(error) => return sandbox_preflight_refusal(&error),
             }
             exclusion = match HandoffExclusion::acquire(&state, &id).await {
@@ -4886,7 +4887,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn a_pending_agent_rebind_replaces_an_existing_source_container() -> anyhow::Result<()> {
+    async fn the_pre_flight_never_removes_the_running_source_container() -> anyhow::Result<()> {
         let home = crate::session::test_support::isolate_app_dir();
         let (_runtime, calls) =
             crate::session::test_support::existing_container_runtime(home.path(), "claude");
@@ -4899,29 +4900,28 @@ mod tests {
         let state =
             crate::server::test_support::build_native_test_app_state(vec![row.clone()]).await;
 
-        let response = acp_disable(
-            State(state.clone()),
-            Path(row.id.clone()),
-            axum::body::Bytes::new(),
-        )
-        .await
-        .into_response();
-        let (status, body) = response_json(response).await?;
-        assert_eq!(status, StatusCode::CONFLICT, "{body}");
-        assert_eq!(body["error"], "sandbox_start_failed", "{body}");
+        let mut launching = row.clone();
+        launching.rebind_for_terminal_launch()?;
+        launching.terminal_destination_preflight = true;
+        let launch =
+            crate::acp::sandbox::LaunchExclusion::acquire(state.clone(), &row.id, true).await?;
+        let (store, launch) = launch_store_for(&state, &launching, launch)
+            .await
+            .map_err(|_| anyhow::anyhow!("launch store"))?;
+        let Err(error) =
+            crate::acp::sandbox::ensure_container_for_session(store, launching, launch).await
+        else {
+            panic!("the source container is not replaced");
+        };
+        assert!(
+            error.is::<crate::session::DestinationContainerDeferred>(),
+            "{error:#}"
+        );
         let calls = std::fs::read_to_string(&calls).unwrap_or_default();
         assert!(
-            calls.lines().any(|call| call.starts_with("rm -f ")),
-            "the source tool's container was force-removed for the destination, not reused: {calls}"
+            !calls.lines().any(|call| call.starts_with("rm -f ")),
+            "{calls}"
         );
-        let stored = crate::session::Storage::open_unwatched("default")?
-            .load()?
-            .into_iter()
-            .find(|r| r.id == row.id)
-            .unwrap();
-        assert_eq!(stored.view, View::Structured);
-        assert!(stored.terminal_handoff.is_none() && stored.terminal_rebind_pending);
-        assert_eq!(stored.tool, "claude");
         Ok(())
     }
 

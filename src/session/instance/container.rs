@@ -159,6 +159,12 @@ fn drop_if_stale(state: &mut Option<ResolvedBeforeStart>, fingerprint: u64) {
 
 /// What the sandbox login admission of a launch ran with, kept on the row for the come-up
 /// of that launch. The request's environment may hold a key: it is never printed.
+/// A switch's pre-flight found a container built for another tool, which is the live
+/// Structured runner's. The destination's replaces it only after retirement.
+#[derive(Debug, thiserror::Error)]
+#[error("the sandbox container of the running agent cannot be replaced before the switch")]
+pub(crate) struct DestinationContainerDeferred;
+
 #[derive(Clone)]
 pub(crate) struct LaunchAdmission {
     agent: Option<String>,
@@ -536,6 +542,9 @@ impl Instance {
                     session = %self.id,
                     "removing sandbox container built for another tool; it will be recreated"
                 );
+                if self.terminal_destination_preflight {
+                    return Err(DestinationContainerDeferred.into());
+                }
                 checkpoint()?;
                 container.remove(true)?;
             } else if let Err(error) = reloaded {
