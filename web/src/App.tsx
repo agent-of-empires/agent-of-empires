@@ -338,7 +338,7 @@ import type { TourScope } from "./lib/tourSteps";
 import type { WizardPrefill } from "./components/session-wizard/SessionWizard";
 import { DialogLoading } from "./components/DialogLoading";
 import type { NewSessionLike } from "./components/acp/ContainerGoneBanner";
-import type { ProjectInfo, RepoGroup, SessionResponse, SettingsFieldDescriptor, Workspace } from "./lib/types";
+import type { ProjectInfo, RepoGroup, SessionResponse, Workspace } from "./lib/types";
 import { Dashboard } from "./components/Dashboard";
 import { LoginPage } from "./components/LoginPage";
 import { TokenEntryPage } from "./components/TokenEntryPage";
@@ -372,23 +372,26 @@ export default function App() {
   const [systemHealthEnabled, setSystemHealthEnabled] = useState(false);
   const [panelDefaults, setPanelDefaults] = useState<PanelDefaults>(LOADING_PANELS);
 
-  const applyAppSettings = useCallback(
-    (settings: SettingsResponse | null | undefined, schema: SettingsFieldDescriptor[] | null) => {
-      setIdleDecayWindowMs(parseIdleDecayWindowMs(settings));
-      setUnreadIndicatorEnabled(parseUnreadIndicatorEnabled(settings));
-      setSessionRowTagMode(parseSessionRowTagMode(settings));
-      setSystemHealthEnabled(parseSystemHealthEnabled(settings));
-      setPanelDefaults(parsePanelDefaults(settings, schema));
-    },
-    [],
-  );
+  const applyAppSettings = useCallback((settings: SettingsResponse | null | undefined) => {
+    setIdleDecayWindowMs(parseIdleDecayWindowMs(settings));
+    setUnreadIndicatorEnabled(parseUnreadIndicatorEnabled(settings));
+    setSessionRowTagMode(parseSessionRowTagMode(settings));
+    setSystemHealthEnabled(parseSystemHealthEnabled(settings));
+    setPanelDefaults(parsePanelDefaults(settings, null));
+  }, []);
 
   // A save can land while an earlier read is in flight; only the latest applies.
   const settingsReadSeq = useRef(0);
   const refreshAppSettings = useCallback(async () => {
     const seq = ++settingsReadSeq.current;
-    const [settings, schema] = await Promise.all([fetchSettings(), getSettingsSchema()]);
-    if (seq === settingsReadSeq.current) applyAppSettings(settings, schema);
+    const settings = await fetchSettings();
+    if (seq !== settingsReadSeq.current) return;
+    applyAppSettings(settings);
+    // The schema only supplies panel defaults; it must not delay the settings above.
+    const schema = await getSettingsSchema();
+    if (schema && seq === settingsReadSeq.current) {
+      setPanelDefaults(parsePanelDefaults(settings, schema));
+    }
   }, [applyAppSettings]);
 
   useEffect(() => onSettingsChanged(() => void refreshAppSettings()), [refreshAppSettings]);
