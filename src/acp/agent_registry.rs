@@ -498,11 +498,12 @@ pub(crate) fn pick_acp_agent_name_with_default(
         return base;
     }
     if let Some(agent) = registry.for_tool(tool) {
-        // A spawn applies `agent_detect_as` to the id it is given, so name the row by its
-        // tool when the user's entry for that id would send it to another row.
-        let diverted = registry
-            .inherited_base(&agent.id, &session.agent_detect_as)
-            .is_some();
+        // A spawn applies `agent_acp_cmd` and `agent_detect_as` to the id it is given, so
+        // name the row by its tool when the user's entry for that id would send it elsewhere.
+        let diverted = session.agent_acp_cmd.contains_key(&agent.id)
+            || registry
+                .inherited_base(&agent.id, &session.agent_detect_as)
+                .is_some();
         return if diverted { tool } else { &agent.id }.to_string();
     }
     default_agent.to_string()
@@ -843,6 +844,29 @@ mod tests {
                 "{tool} / {explicit:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_custom_command_for_a_plugin_id_does_not_divert_the_picked_row() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = plugin_dir(temp.path(), "acme");
+        let registry = registry_of(vec![acp_plugin(
+            "acme.zeta",
+            "zzzeta",
+            "zeta-acp",
+            &[],
+            &dir,
+        )]);
+        let session = crate::session::config::SessionConfig {
+            agent_acp_cmd: [("zeta-acp".to_string(), "my-zeta acp".to_string())].into(),
+            ..Default::default()
+        };
+        let acp = crate::session::config::AcpConfig::default();
+        let picked = pick_acp_agent_name(&registry, &session, &acp, "zzzeta", None);
+        assert_eq!(picked, "zzzeta");
+        let launched = registry.resolve_spec(&picked, &session).unwrap().unwrap();
+        assert_eq!(launched.spec.command, "zzzeta");
+        assert!(launched.proxy.is_some());
     }
 
     #[test]
