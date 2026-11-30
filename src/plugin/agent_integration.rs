@@ -4086,7 +4086,7 @@ command = "acme-omp-shim"
     #[test]
     fn a_plugin_profile_resolves_by_selection() {
         use crate::acp::agent_profiles::{resolve_for, to_wire, ProfileSource};
-        // (plugins, tool, source, clear aliases)
+        // (plugins, tool, source, subagent tool names)
         type Case = (
             Vec<(String, bool)>,
             &'static str,
@@ -4097,53 +4097,53 @@ command = "acme-omp-shim"
             // A new tool id has no core entry: the plugin supplies the profile.
             (
                 vec![(
-                    profile_manifest("acme.new", "fresh", "clear_aliases = [\"/reset\"]\n"),
+                    profile_manifest("acme.new", "fresh", "subagent_tool_names = [\"Reset\"]\n"),
                     true,
                 )],
                 "fresh",
                 ProfileSource::Plugin,
-                vec!["/reset"],
+                vec!["Reset"],
             ),
             // An ordinary plugin cannot replace the bundled claude profile.
             (
                 vec![(
-                    profile_manifest("acme.x", "claude", "clear_aliases = [\"/wipe\"]\n"),
+                    profile_manifest("acme.x", "claude", "subagent_tool_names = [\"Wipe\"]\n"),
                     true,
                 )],
                 "claude",
                 ProfileSource::Core,
-                vec!["/clear"],
+                vec![],
             ),
             // A reserved plugin replaces it.
             (
                 vec![(
-                    profile_manifest("aoe.claude", "claude", "clear_aliases = [\"/wipe\"]\n"),
+                    profile_manifest("aoe.claude", "claude", "subagent_tool_names = [\"Wipe\"]\n"),
                     true,
                 )],
                 "claude",
                 ProfileSource::Plugin,
-                vec!["/wipe"],
+                vec!["Wipe"],
             ),
             // A disabled plugin declares nothing.
             (
                 vec![(
-                    profile_manifest("acme.new", "fresh", "clear_aliases = [\"/reset\"]\n"),
+                    profile_manifest("acme.new", "fresh", "subagent_tool_names = [\"Reset\"]\n"),
                     false,
                 )],
                 "fresh",
                 ProfileSource::Default,
                 vec![],
             ),
-            (vec![], "codex", ProfileSource::Core, vec!["/new"]),
+            (vec![], "opencode", ProfileSource::Core, vec!["task"]),
             (vec![], "unknown", ProfileSource::Default, vec![]),
         ];
-        for (index, (plugins, tool, source, clear)) in cases.into_iter().enumerate() {
+        for (index, (plugins, tool, source, names)) in cases.into_iter().enumerate() {
             let resolved = resolve_for(test_registry(&plugins), tool, std::iter::empty());
             let context = format!("case {index} {tool}");
             assert_eq!(resolved.source, source, "{context}");
-            assert_eq!(resolved.profile.clear_aliases, clear, "{context}");
+            assert_eq!(resolved.profile.subagent_tool_names, names, "{context}");
             let wire = to_wire(&resolved.profile, false);
-            assert_eq!(wire.clear_aliases, clear, "{context}");
+            assert_eq!(wire.subagent_tool_names, names, "{context}");
         }
     }
 
@@ -4151,50 +4151,40 @@ command = "acme-omp-shim"
     fn a_custom_agent_named_like_a_plugin_tool_gets_no_plugin_profile() {
         use crate::acp::agent_profiles::client_profile;
         let registry = test_registry(&[(
-            profile_manifest("acme.new", "fresh", "clear_aliases = [\"/reset\"]\n"),
+            profile_manifest("acme.new", "fresh", "subagent_tool_names = [\"Reset\"]\n"),
             true,
         )]);
         let mut session = crate::session::config::SessionConfig::default();
         let plugin = client_profile(registry.clone(), "fresh", &session);
-        assert_eq!(plugin.clear_aliases, ["/reset"]);
+        assert_eq!(plugin.subagent_tool_names, ["Reset"]);
         session
             .custom_agents
             .insert("fresh".into(), "my-fresh".into());
         let custom = client_profile(registry, "fresh", &session);
-        assert!(custom.clear_aliases.is_empty());
+        assert!(custom.subagent_tool_names.is_empty());
     }
 
     #[test]
-    fn a_plugin_profile_never_changes_how_prompts_execute() {
-        use crate::acp::agent_profiles::{client_profile, resolve_with_config};
-        // (plugin id, tool, declared alias, a prompt that must stay a plain prompt)
-        let cases = [
-            ("aoe.fresh", "fresh", "/reset", "/reset"),
-            ("aoe.claude", "claude", "/wipe", "/wipe"),
-        ];
-        for (id, tool, alias, prompt) in cases {
-            let registry = test_registry(&[(
-                profile_manifest(
-                    id,
-                    tool,
-                    &format!("clear_aliases = [\"{alias}\"]\nclear_requires_driven_reset = true\n"),
-                ),
-                true,
-            )]);
-            let mut session = crate::session::config::SessionConfig::default();
-            session
-                .agent_acp_cmd
-                .insert(tool.into(), "adapter --stdio".into());
-            let shown = client_profile(registry, tool, &session);
-            assert!(shown.is_clear_command(prompt), "{id}: clients see {alias}");
-            let executed = resolve_with_config(tool, &session);
-            assert!(
-                !executed.is_clear_command(prompt),
-                "{id}: daemon ignores {alias}"
-            );
+    fn a_plugin_cannot_declare_how_prompts_execute() {
+        use crate::acp::agent_profiles::resolve_with_config;
+        // Reset and YOLO fields stay with the core profile until #5319.
+        for field in [
+            "clear_aliases = [\"/reset\"]\n",
+            "compact_aliases = [\"/squash\"]\n",
+            "clear_requires_driven_reset = true\n",
+            "yolo_mode_id = \"bypass\"\n",
+        ] {
+            let manifest = profile_manifest("aoe.fresh", "fresh", field);
+            let err = aoe_plugin_api::PluginManifest::from_toml_str(&manifest).unwrap_err();
+            assert!(err.to_string().contains("unknown field"), "{field}: {err}");
         }
-        let claude = resolve_with_config("claude", &Default::default());
-        assert!(claude.is_clear_command("/clear"));
+        let mut session = crate::session::config::SessionConfig::default();
+        session
+            .agent_acp_cmd
+            .insert("claude".into(), "adapter --stdio".into());
+        let executed = resolve_with_config("claude", &session);
+        assert!(executed.is_clear_command("/clear"));
+        assert!(!executed.is_clear_command("/reset"));
     }
 
     #[test]
@@ -4202,28 +4192,25 @@ command = "acme-omp-shim"
         use crate::acp::agent_profiles::{resolve, resolve_for, to_wire};
         use crate::plugin::automation_policy::{classify_mode, ModeDecision};
         use aoe_plugin_api::acp::ApprovalClass::{Interactive, Unattended};
-        // (plugin id, tool, mode, wire clear alias, classification)
+        // (plugin id, tool, mode, wire subagent tool name, classification)
         let cases = [
             // An unfeatured aoe.* dev plugin with a new tool id: presented, never reviewed.
-            ("aoe.fresh", "fresh", None, "/reset", Unattended),
-            ("aoe.fresh", "fresh", Some("default"), "/reset", Unattended),
+            ("aoe.fresh", "fresh", None, "Reset", Unattended),
+            ("aoe.fresh", "fresh", Some("default"), "Reset", Unattended),
             // An aoe.* plugin for claude: its profile is presented, core still classifies.
-            ("aoe.claude", "claude", None, "/wipe", Interactive),
-            (
-                "aoe.claude",
-                "claude",
-                Some("default"),
-                "/wipe",
-                Interactive,
-            ),
+            ("aoe.claude", "claude", None, "Wipe", Interactive),
+            ("aoe.claude", "claude", Some("default"), "Wipe", Interactive),
         ];
-        for (id, tool, mode, alias, expected) in cases {
+        for (id, tool, mode, name, expected) in cases {
             let registry = test_registry(&[(
-                profile_manifest(id, tool, &format!("clear_aliases = [\"{alias}\"]\n")),
+                profile_manifest(id, tool, &format!("subagent_tool_names = [\"{name}\"]\n")),
                 true,
             )]);
             let resolved = resolve_for(registry, tool, std::iter::empty());
-            assert_eq!(to_wire(&resolved.profile, false).clear_aliases, [alias]);
+            assert_eq!(
+                to_wire(&resolved.profile, false).subagent_tool_names,
+                [name]
+            );
             // The profile admission and the mode lists classify with ignores plugins, custom
             // agents and `agent_acp_cmd` overrides.
             assert_eq!(
@@ -4238,16 +4225,16 @@ command = "acme-omp-shim"
     fn a_shadowing_custom_agent_gets_no_plugin_profile() {
         use crate::acp::agent_profiles::{resolve_for, ProfileSource};
         let registry = test_registry(&[(
-            profile_manifest("aoe.fresh", "fresh", "clear_aliases = [\"/reset\"]\n"),
+            profile_manifest("aoe.fresh", "fresh", "subagent_tool_names = [\"Reset\"]\n"),
             true,
         )]);
         let plugin = resolve_for(registry.clone(), "fresh", std::iter::empty());
         assert_eq!(plugin.source, ProfileSource::Plugin);
-        assert_eq!(plugin.profile.clear_aliases, ["/reset"]);
+        assert_eq!(plugin.profile.subagent_tool_names, ["Reset"]);
 
         let custom = resolve_for(registry, "fresh", ["fresh"]);
         assert_eq!(custom.source, ProfileSource::Default);
-        assert!(custom.profile.clear_aliases.is_empty());
+        assert!(custom.profile.subagent_tool_names.is_empty());
     }
 
     #[test]
@@ -4268,34 +4255,34 @@ command = "acme-omp-shim"
     #[test]
     fn two_registries_resolve_the_same_tool_without_shared_state() {
         use crate::acp::agent_profiles::resolve_for;
-        let with = |alias: &str| {
+        let with = |name: &str| {
             test_registry(&[(
                 profile_manifest(
                     "acme.new",
                     "fresh",
-                    &format!("clear_aliases = [\"{alias}\"]\n"),
+                    &format!("subagent_tool_names = [\"{name}\"]\n"),
                 ),
                 true,
             )])
         };
-        let (first, second) = (with("/one"), with("/two"));
+        let (first, second) = (with("One"), with("Two"));
         assert_eq!(
             resolve_for(first.clone(), "fresh", std::iter::empty())
                 .profile
-                .clear_aliases,
-            ["/one"]
+                .subagent_tool_names,
+            ["One"]
         );
         assert_eq!(
             resolve_for(second, "fresh", std::iter::empty())
                 .profile
-                .clear_aliases,
-            ["/two"]
+                .subagent_tool_names,
+            ["Two"]
         );
         assert_eq!(
             resolve_for(first, "fresh", std::iter::empty())
                 .profile
-                .clear_aliases,
-            ["/one"]
+                .subagent_tool_names,
+            ["One"]
         );
     }
 

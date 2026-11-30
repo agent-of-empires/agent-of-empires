@@ -76,16 +76,12 @@ pub const AGENT_PROFILE_REGEX_MAX: usize = 256;
 #[serde(default, deny_unknown_fields)]
 pub struct AgentProfileDeclaration {
     pub parent_meta_namespaces: Vec<String>,
-    pub clear_aliases: Vec<String>,
-    pub compact_aliases: Vec<String>,
-    pub clear_requires_driven_reset: bool,
     pub supports_exit_plan_mode: bool,
     pub supports_wakeup_tools: bool,
     pub emits_heartbeat_keepalives: bool,
     pub supports_subagents: bool,
     pub todos: bool,
     pub skills: bool,
-    pub yolo_mode_id: Option<String>,
     pub subagent_tool_names: Vec<String>,
     pub mcp_prefixes: Vec<String>,
     pub card_aliases: AgentCardAliasesDeclaration,

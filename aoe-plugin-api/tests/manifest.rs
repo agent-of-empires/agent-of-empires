@@ -1088,11 +1088,8 @@ tool = "example"
 command = "example"
 [agent_integrations.profile]
 parent_meta_namespaces = ["example"]
-clear_aliases = ["/clear"]
-compact_aliases = ["/compact"]
 supports_subagents = true
 todos = true
-yolo_mode_id = "bypass"
 subagent_tool_names = ["Task"]
 mcp_prefixes = ["mcp__"]
 memory_path_regex = "(^|/)\\.example/memory/[^/]+\\.md$"
@@ -1106,10 +1103,9 @@ skill_names = ["Skill"]
 fn agent_profile_round_trips_and_rejects_unknown_fields() {
     let m = parse(35, PROFILE);
     let profile = m.agent_integrations[0].profile.as_ref().unwrap();
-    assert_eq!(profile.clear_aliases, ["/clear"]);
+    assert_eq!(profile.subagent_tool_names, ["Task"]);
     assert_eq!(profile.card_aliases.execute, ["Bash"]);
     assert_eq!(profile.special_titles.skill_names, ["Skill"]);
-    assert_eq!(profile.yolo_mode_id.as_deref(), Some("bypass"));
     assert!(profile.supports_subagents && !profile.skills);
     let reparsed = PluginManifest::from_toml_str(&toml::to_string(&m).unwrap()).unwrap();
     assert_eq!(reparsed.agent_integrations[0], m.agent_integrations[0]);
@@ -1118,6 +1114,10 @@ fn agent_profile_round_trips_and_rejects_unknown_fields() {
         "key = \"x\"\n",
         "oneshot_gate = \"x\"\n",
         "fullscreen_probe = \"x\"\n",
+        "clear_aliases = [\"/clear\"]\n",
+        "compact_aliases = [\"/compact\"]\n",
+        "clear_requires_driven_reset = true\n",
+        "yolo_mode_id = \"bypass\"\n",
     ] {
         let body = PROFILE.replace("todos = true\n", &format!("todos = true\n{extra}"));
         let err = PluginManifest::from_toml_str(&manifest(32, &body)).unwrap_err();
@@ -1154,18 +1154,6 @@ fn agent_profile_is_validated() {
         (with("skills = true"), None),
         ("".to_string(), None),
         (
-            PROFILE.replace("[\"/clear\"]", "[\"clear\"]"),
-            Some("clear_aliases"),
-        ),
-        (
-            PROFILE.replace("[\"/clear\"]", "[\"/clear all\"]"),
-            Some("clear_aliases"),
-        ),
-        (
-            PROFILE.replace("[\"/compact\"]", "[\"/compact\", \"/compact\"]"),
-            Some("compact_aliases"),
-        ),
-        (
             PROFILE.replace("[\"mcp__\"]", "[\"\"]"),
             Some("mcp_prefixes"),
         ),
@@ -1185,7 +1173,6 @@ fn agent_profile_is_validated() {
             PROFILE.replace("[\"Bash\"]", "[\"Bash\", \"Bash\"]"),
             Some("card_aliases.execute"),
         ),
-        (PROFILE.replace("\"bypass\"", "\"\""), Some("yolo_mode_id")),
         (
             PROFILE.replace("\"(^|/)", "\"(unclosed"),
             Some("memory_path_regex"),

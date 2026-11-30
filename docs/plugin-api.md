@@ -142,9 +142,9 @@ For reply-enabled integrations, the provider report's `reply_keys` must contain 
 
 `[agent_integrations.profile]` declares how the web dashboard and TUI render the agent's structured view, with the field names of the host's built-in agent profile. It requires `api_version >= 35` and the entry's `command`. Every field is optional.
 
-- Slash commands: `clear_aliases` and `compact_aliases`, each an array of single-token strings starting with `/` (for example `clear_aliases = ["/clear"]`); `clear_requires_driven_reset`.
+- Reset and compact aliases, driven reset and the YOLO mode id are not declarable until the resolved ACP implementation (#5319); the daemon executes prompts with the core profile.
 - Capabilities: `supports_exit_plan_mode`, `supports_wakeup_tools`, `emits_heartbeat_keepalives`, `supports_subagents`, `todos`, `skills`, `mobile_monitor_only`.
-- Names: `parent_meta_namespaces`, `subagent_tool_names`, `mcp_prefixes`, `yolo_mode_id`.
+- Names: `parent_meta_namespaces`, `subagent_tool_names`, `mcp_prefixes`.
 - Tool cards: `card_aliases` with `execute`, `read`, `edit`, `delete`, `search`, `fetch`, `think`; `special_titles` with `skill_names`, `schedule_names`, `harness_names`, `workflow_names`.
 - `memory_path_regex`: a path regex that marks memory file operations. It must compile with the Rust `regex` crate and, because browsers run it, must not repeat a group (with `*`, `+`, `?` or `{n,m}`) that contains a quantifier or an alternation, and must not use any `(?` group other than `(?:` (so no inline flags and no named groups in any spelling), or the `\A`, `\z` and `\Z` anchors, or the Rust-only escapes `\p`, `\P`, `\U`, `\a`, `\<`, `\>`, `\x{...}`, `\u{...}` and `\b{...}`, or the Unicode-aware `\d`, `\D`, `\w`, `\W`, `\b` and `\B` (a browser matches ASCII only; write `[0-9]` or `[A-Za-z0-9_]`), or inside a bracket class a nested `[` (POSIX classes) or the set operators `&&`, `--` and `~~`, which a browser reads as something else. It may hold at most two quantifiers (`*`, `+`, `?`, `{n}`, `{n,}` or `{n,m}`; a lazy `?` and `(?:` do not count), because sequential overlapping ones backtrack polynomially in a browser.
 

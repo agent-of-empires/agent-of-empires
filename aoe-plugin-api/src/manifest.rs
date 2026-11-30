@@ -935,10 +935,6 @@ fn profile_list_ok(values: &[String], text_ok: impl Fn(&str) -> bool) -> bool {
             == values.len()
 }
 
-fn slash_alias_ok(alias: &str) -> bool {
-    alias.starts_with('/') && !alias.chars().any(char::is_whitespace)
-}
-
 /// End index of a `{n}`, `{n,}` or `{n,m}` repeat starting at `chars[i] == '{'`.
 fn brace_quantifier(chars: &[char], i: usize) -> Option<usize> {
     let close = chars[i..].iter().position(|&c| c == '}')? + i;
@@ -1126,27 +1122,6 @@ fn validate_agent_profile(
             format!(
                 "agent_integrations[{i}].profile.{field} must hold at most {AGENT_PROFILE_LIST_MAX} \
                  unique, nonempty printable strings of at most {AGENT_PROFILE_STRING_MAX} bytes"
-            ),
-        );
-    }
-    for (field, values) in [
-        ("clear_aliases", &profile.clear_aliases),
-        ("compact_aliases", &profile.compact_aliases),
-    ] {
-        check(
-            profile_list_ok(values, slash_alias_ok),
-            format!(
-                "agent_integrations[{i}].profile.{field} must hold at most {AGENT_PROFILE_LIST_MAX} \
-                 unique single-token slash commands of at most {AGENT_PROFILE_STRING_MAX} bytes"
-            ),
-        );
-    }
-    if let Some(id) = &profile.yolo_mode_id {
-        check(
-            profile_list_ok(std::slice::from_ref(id), |_| true),
-            format!(
-                "agent_integrations[{i}].profile.yolo_mode_id must be 1..={AGENT_PROFILE_STRING_MAX} \
-                 printable bytes"
             ),
         );
     }

@@ -246,13 +246,9 @@ impl AgentProfile {
         Self {
             key: key.to_string(),
             parent_meta_namespaces: decl.parent_meta_namespaces.clone(),
-            clear_aliases: decl.clear_aliases.clone(),
-            compact_aliases: decl.compact_aliases.clone(),
-            clear_requires_driven_reset: decl.clear_requires_driven_reset,
             supports_exit_plan_mode: decl.supports_exit_plan_mode,
             supports_wakeup_tools: decl.supports_wakeup_tools,
             emits_heartbeat_keepalives: decl.emits_heartbeat_keepalives,
-            yolo_mode_id: decl.yolo_mode_id.clone(),
             supports_subagents: decl.supports_subagents,
             todos: decl.todos,
             skills: decl.skills,
