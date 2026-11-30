@@ -4354,6 +4354,13 @@ mod tests {
             memo.clear();
             let release = home.path().join("release");
             let ready = home.path().join("ready");
+            let _diag = crate::test_diag::on_panic("agent probe timeouts", || {
+                format!(
+                    "{executable}: ready file {:?}, probe log {:?}",
+                    std::fs::read_to_string(&ready).ok(),
+                    std::fs::read_to_string(home.path().join("probes")).ok(),
+                )
+            });
             let wait = format!(
                 "while [ ! -e {} ]; do /bin/sleep 0.02; done",
                 shell_words::quote(release.to_str().unwrap())
