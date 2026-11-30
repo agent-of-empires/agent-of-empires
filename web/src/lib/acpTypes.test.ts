@@ -464,6 +464,12 @@ describe("applyEvent control state", () => {
     expect(applyReducedState(adopted, reduced()).sessionNotices).toEqual([]);
   });
 
+  it("reads a snapshot elicitation without a mode as a form", () => {
+    const legacy = { nonce: "e-old", message: "Pick", questions: [], resolved: null };
+    const reduced = { pending_approvals: [], pending_elicitations: [legacy] } as unknown as ReducedState;
+    expect(applyReducedState(emptyAcpState(), reduced).pendingElicitations).toEqual([{ ...legacy, mode: "form" }]);
+  });
+
   it("adopts integration_lost from the daemon snapshot and clears a stale live loss", () => {
     const reduced = (extra: object = {}) =>
       ({
