@@ -56,8 +56,8 @@ pub struct CityHallBundle {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git: Option<GitIdentity>,
 
-    /// Global MCP servers (HTTP), written to `mcp.json`. Never written by [`export`]. No schema
-    /// bump: an older aoe ignores the section.
+    /// Global MCP servers (HTTP), written to `mcp.json`. Needs `schema_version = 2`. A v1 bundle
+    /// leaves managed servers alone and an empty v2 list removes them. Never written by [`export`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp_servers: Vec<BundleMcpServer>,
 }
@@ -246,7 +246,9 @@ pub fn apply(bundle: &CityHallBundle) -> Result<ApplyReport> {
     }
 
     apply_projects(&bundle.projects, &app_dir, &mut report);
-    apply_mcp_servers(&bundle.mcp_servers, &mut report);
+    if bundle.schema_version >= MCP_SCHEMA_VERSION {
+        apply_mcp_servers(&bundle.mcp_servers, &mut report);
+    }
 
     Ok(report)
 }
@@ -925,6 +927,37 @@ headers = { Authorization = "Bearer secret-token" }
         assert!(report.mcp_servers.is_empty());
         let root: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(root["mcpServers"], json!({"mine": {"command": "m"}}));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_v1_bundle_leaves_managed_mcp_servers_alone_and_an_empty_v2_removes_them() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let path = mcp_json();
+        apply(&mcp_bundle(vec![mcp("docs", "https://e/mcp", &[])])).unwrap();
+        let provisioned = std::fs::read_to_string(&path).unwrap();
+
+        let exported = export().unwrap();
+        let v1_bundles = [
+            CityHallBundle {
+                schema_version: BASE_SCHEMA_VERSION,
+                ..Default::default()
+            },
+            CityHallBundle::from_toml(&exported.to_toml().unwrap()).unwrap(),
+        ];
+        for bundle in v1_bundles {
+            assert_eq!(bundle.schema_version, BASE_SCHEMA_VERSION);
+            let report = apply(&bundle).unwrap();
+            assert!(report.mcp_servers.is_empty());
+            assert!(report.mcp_removed.is_empty());
+            assert!(report.failures.is_empty(), "{:?}", report.failures);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), provisioned);
+        }
+
+        let report = apply(&mcp_bundle(vec![])).unwrap();
+        assert_eq!(report.mcp_removed, vec!["docs"]);
+        let root: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(root["mcpServers"].get("docs").is_none());
     }
 
     #[test]
