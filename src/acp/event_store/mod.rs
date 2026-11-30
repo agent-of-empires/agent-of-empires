@@ -2,6 +2,8 @@
 
 mod account_limits;
 mod attachments;
+#[cfg(test)]
+mod corpus;
 pub(crate) mod identity;
 mod rate_limit;
 mod replay;
