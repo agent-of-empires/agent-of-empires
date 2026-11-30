@@ -107,10 +107,17 @@ once with `gh pr view <n> -R $REPO --json mergeable`. If it is still
 A PR is ready when all of these hold:
 
 - `reviewDecision` is `APPROVED`;
-- `mergeStateStatus` is `CLEAN` and `headRefOid` is unchanged when read again
-  with `gh pr view <n> -R $REPO --json mergeStateStatus,headRefOid`, which
-  means GitHub's merge requirements
-  and the required checks pass on the current head;
+- `headRefOid` is unchanged when read again with
+  `gh pr view <n> -R $REPO --json mergeStateStatus,headRefOid`, and
+  `mergeStateStatus` is either:
+  - `CLEAN`; or
+  - `UNSTABLE` (an advisory check is failing or pending) with every required
+    context green. Read the contexts once with
+    `gh api repos/$REPO/rules/branches/main --jq '.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[].context'`,
+    and require each one in the `gh pr checks --required` report with a green
+    `bucket`. A required context missing from the report is not green.
+
+  Any other state (`BLOCKED`, `BEHIND`, `DIRTY`) is not ready;
 - `mergeable` is `MERGEABLE`;
 - it is not in the merge queue:
 

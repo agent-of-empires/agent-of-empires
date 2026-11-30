@@ -106,7 +106,9 @@ counts as a web change. Docs-only PRs skip
 every web job and Rust test leg. PRs with no change to a non-Markdown file under `web/` and none under
 `acp-worker/` or `.github/` (Markdown included) skip Vitest, Bundle Analysis and mocked Playwright.
 PRs that change only `web/` files outside `web/src/` and `web/tests/helpers/`
-skip the core-rest and bare-core legs. The merge queue runs every job.
+skip the core-rest and bare-core legs. These skips need the gate to read the
+full file list: a diff of 300 or more files, or a failed gate, runs every job.
+The merge queue runs every job.
 
 Releases ship from a release-plz PR, with daily nightlies of `main`.
 Maintainer instructions live in
