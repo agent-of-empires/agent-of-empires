@@ -24,6 +24,12 @@ export function openFocusWindow(sessionId: string): void {
   window.open(focusSessionPath(sessionId), "_blank");
 }
 
+/** Opens `sessionId`'s normal session page in a new tab, leaving this one as it is. */
+export function openSessionTab(sessionId: string): void {
+  if (typeof window === "undefined") return;
+  window.open(`/session/${encodeURIComponent(sessionId)}`, "_blank", "noopener");
+}
+
 /** Turns this window into a focus window on `sessionId`. */
 export function enterFocusWindow(sessionId: string): void {
   replaceDocument(focusSessionPath(sessionId));

@@ -3277,15 +3277,12 @@ impl App {
                 // Boot the pane at the size it will be shown at, so entering
                 // live send does not immediately reflow it.
                 let boot_size = self.home.live_send_boot_size();
-                if let Err(error) = self
+                if self
                     .home
                     .prepare_send_target(&id, target, message, boot_size)
+                    .is_err()
                 {
                     self.update_status = None;
-                    self.home.info_dialog = Some(crate::tui::dialogs::InfoDialog::new(
-                        "Send Failed",
-                        &error.to_string(),
-                    ));
                 }
             }
             Action::EnterLiveSend(id) => {
