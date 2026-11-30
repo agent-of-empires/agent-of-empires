@@ -481,6 +481,23 @@ describe("a restart of a start in progress", () => {
     const state = run(empty(), ...actions);
     expect([state.restartFailure, state.workerStopped]).toEqual([restartFailure, workerStopped]);
   });
+
+  const startupError = (seq: number) => frame(seq, { AgentStartupError: { message: "boom" } });
+  it.each<[string, Action[], boolean]>([
+    ["a replacement's startup error after the acknowledgement", [restarted, startupError(1)], true],
+    ["a failure answered after the replacement's startup error", [stop(1), startupError(2), failed], true],
+    ["a startup error with no restart", [startupError(1)], false],
+    ["a failure after the restart already ended without an error", [stop(1), assigned(2), failed], false],
+    [
+      "a failed Retry",
+      [startupError(1), { kind: "restart_started", epoch: 1, retriedError: "boom" }, startupError(2)],
+      false,
+    ],
+    ["sending again clears it", [restarted, startupError(1), frame(2, { UserPromptSent: { text: "hi" } })], false],
+    ["the next restart clears it", [restarted, startupError(1), { kind: "restart_started", epoch: 1 }], false],
+  ])("%s", (_label, actions, expected) => {
+    expect(run(empty(), ...actions).restartFailedStart).toBe(expected);
+  });
 });
 
 describe("a Retry of a startup error", () => {

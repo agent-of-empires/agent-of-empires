@@ -508,6 +508,7 @@ describe("persistState (#1833)", () => {
       inflightPromptIds: ["o1"],
       restartInFlight: true,
       restartFailure: "Server returned 500.",
+      restartFailedStart: true,
       retriedError: "boom",
     });
     const { state } = JSON.parse(localStorage.getItem(key("overlay"))!) as { state: AcpState };
@@ -516,8 +517,9 @@ describe("persistState (#1833)", () => {
       state.inflightPromptIds,
       state.restartInFlight,
       state.restartFailure,
+      state.restartFailedStart,
       state.retriedError,
-    ]).toEqual([[], [], false, null, null]);
+    ]).toEqual([[], [], false, null, false, null]);
   });
 
   it("drops what a failed Retry retried, so a reload reads as a first failure", () => {

@@ -83,6 +83,7 @@ export function SessionBanners({
           message={state.startupError}
           acpWorkerState={acpWorkerState}
           retriedError={state.retriedError}
+          restartFailed={state.restartFailedStart}
           restartEpoch={state.restartEpoch}
           onRetryStarted={(epoch, message) => onRestarted?.(epoch, message)}
           onRetryFailed={(epoch, message) => onRestartFailed?.(epoch, message)}
@@ -423,7 +424,7 @@ function WorkerStoppedBanner({ sessionId, restartFailure }: { sessionId: string;
         <>
           {restartFailure && (
             <div data-testid="worker-stopped-restart-failure" className="mt-2 text-xs text-status-warning/90">
-              Restart failed: {restartFailure}
+              Restart failed: {restartFailure} Any message you sent was stopped. Send it again once you reconnect.
             </div>
           )}
           {retryState === "ok" && (

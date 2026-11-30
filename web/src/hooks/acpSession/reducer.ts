@@ -397,6 +397,7 @@ export function reducer(state: AcpState, action: Action): AcpState {
         workerRestarting: false,
         restartInFlight: true,
         restartFailure: null,
+        restartFailedStart: false,
         ...(action.retriedError !== undefined && {
           startupError: null,
           startupCause: null,
@@ -404,7 +405,11 @@ export function reducer(state: AcpState, action: Action): AcpState {
         }),
       };
     case "restart_failed":
-      if (action.epoch !== state.restartEpoch) return state;
+      // A failure answered after the replacement's own startup error still failed the restart.
+      if (action.epoch !== state.restartEpoch)
+        return state.startupError !== null && state.retriedError === null
+          ? { ...state, restartFailedStart: true }
+          : state;
       // A refused Retry fails like the start it retried.
       if (state.retriedError !== null)
         return {
