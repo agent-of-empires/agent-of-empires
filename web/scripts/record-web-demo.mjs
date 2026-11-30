@@ -1,6 +1,8 @@
 // Record the web dashboard demo GIFs against a real `aoe serve` backend.
 // Desktop: create a Claude Code session in the structured (ACP) view through
-// the wizard, send a message, and show its status update in the sidebar.
+// the wizard, send a message, and show its status update in the sidebar; then
+// open the review panel on a background agent's worktree (--diff-session,
+// default "Delete endpoint", set up as for mobile) and show a file's diff.
 // Mobile, at full-screen iPhone 16 size: open the Claude Code terminal
 // sessions that record-tui-demo.mjs uses (create them and send their tasks as
 // in its step 4), watch one work in the terminal view, send it a follow-up
@@ -210,7 +212,25 @@ if (isMobile) {
     await sleep(800);
     if ((await statusOf(sessionId)) === "Idle" && i > 4) break;
   }
-  await sleep(2500);
+  await sleep(2000);
+
+  // === Review a background agent's changes in the diff viewer ===
+  const diffSession = args["diff-session"] ?? "Delete endpoint";
+  if ((await listSessions()).some((s) => s.title === diffSession)) {
+    await page.getByText(diffSession, { exact: true }).first().click();
+    await sleep(1800);
+    await page
+      .getByRole("button", { name: /Toggle review panel/ })
+      .first()
+      .click();
+    await sleep(1800);
+    // Each changed file is a button labelled "<name> +adds -dels".
+    const files = page.getByRole("button", { name: /^[AMDR] .+ \+\d+ -\d+$/ });
+    for (let i = 0; i < Math.min(await files.count(), 2); i++) {
+      await files.nth(i).click();
+      await sleep(3000);
+    }
+  }
 }
 
 await page.close();
