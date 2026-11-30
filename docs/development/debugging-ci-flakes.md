@@ -8,7 +8,7 @@ In the GitHub Actions run, use **Re-run jobs, Enable debug logging**. The `Cargo
 
 ## Print state when a test fails
 
-A test that touches processes, ports or timing should hold a `test_diag` guard (`src/test_diag.rs`):
+A unit test under `src/` that touches processes, ports or timing should hold a `test_diag` guard (`src/test_diag.rs`). Integration tests under `tests/` cannot use it; put their state in the assertion message instead.
 
 ```rust
 let _diag = crate::test_diag::on_panic("what this test checks", || {
