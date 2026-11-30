@@ -277,6 +277,52 @@ test.describe("Sidebar Switch view (#2252)", () => {
     await expect(dialog).toBeVisible();
   });
 
+  test("a late switch-to-terminal success does not close a dialog retargeted to another session", async ({ page }) => {
+    await installSidebarMocks(page, {
+      sessions: [
+        session("sess-a", "Retarget A", "structured", true),
+        session("sess-b", "Retarget B", "structured", true),
+      ],
+    });
+    await page.route("**/api/sessions/*/acp/terminal-check", (r) =>
+      r.fulfill({ json: { context: "continues", reason: null, agent: "claude", container: null } }),
+    );
+    let started!: () => void;
+    const disableStarted = new Promise<void>((resolve) => (started = resolve));
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    await page.route("**/api/sessions/sess-a/acp/disable", async (r) => {
+      started();
+      await held;
+      await r.fulfill({ json: { session_id: "sess-a", view: "terminal" } });
+    });
+
+    await openSwitchMenu(page, "Retarget A");
+    const dialog = page.locator("[data-testid='switch-view-dialog']");
+    const confirm = page.locator("[data-testid='switch-view-confirm']");
+    await expect(confirm).toBeEnabled();
+    await confirm.click();
+    await disableStarted;
+
+    // The open dialog's overlay blocks pointer input, so retarget with a synthetic contextmenu.
+    const rowB = rows(page).filter({ hasText: "Retarget B" }).first();
+    const box = (await rowB.boundingBox())!;
+    await rowB.evaluate(
+      (el, { x, y }) => {
+        el.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: x, clientY: y }));
+      },
+      { x: box.x + 10, y: box.y + 10 },
+    );
+    await expect(menu(page)).toBeVisible();
+    await page.locator("[data-testid='sidebar-context-menu-switch-view']").dispatchEvent("click");
+    await expect(dialog).toContainText("Retarget B");
+
+    release();
+    await expect(page.getByText("Switched to terminal")).toBeVisible();
+    await expect(dialog).toBeVisible();
+    await expect(dialog).toContainText("Retarget B");
+  });
+
   test("a failed switch to structured view keeps the terminal available", async ({ page }) => {
     await installSidebarMocks(page, {
       sessions: [session("sess-9", "Cannot enable", "terminal", true)],

@@ -1625,8 +1625,9 @@ function AppContent({
   }, [switchViewTarget]);
 
   // The dialog runs the switch to terminal itself and stays open on a refusal.
-  const handleSwitchedToTerminal = useCallback(() => {
-    setSwitchViewTarget(null);
+  // A stale dialog's late success must not close a dialog retargeted to another session.
+  const handleSwitchedToTerminal = useCallback((sessionId: string) => {
+    setSwitchViewTarget((t) => (t?.sessionId === sessionId ? null : t));
     toastBus.handler?.info("Switched to terminal");
   }, []);
 
@@ -3496,7 +3497,7 @@ function AppContent({
                   : {
                       toStructured: false as const,
                       sessionId: switchViewTarget.sessionId,
-                      onSwitched: handleSwitchedToTerminal,
+                      onSwitched: () => handleSwitchedToTerminal(switchViewTarget.sessionId),
                     })}
                 sessionTitle={switchViewSession.title}
                 onCancel={() => setSwitchViewTarget(null)}
