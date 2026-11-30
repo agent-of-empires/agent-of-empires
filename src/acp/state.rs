@@ -1908,7 +1908,8 @@ pub fn projects_control_state(event: &Event) -> bool {
         | Event::ConversationCompactionStarted
         | Event::ConversationCompacted
         | Event::ConversationCompactionFailed
-        | Event::AgentSwitched { .. } => true,
+        | Event::AgentSwitched { .. }
+        | Event::TurnStarted { .. } => true,
     }
 }
 
@@ -2100,6 +2101,13 @@ mod tests {
             ),
             (prompt("go"), true),
             (stopped("done"), true),
+            (
+                Event::TurnStarted {
+                    generation: 1,
+                    ordinal: 1,
+                },
+                true,
+            ),
         ];
         for (event, projects) in cases {
             assert_eq!(projects_control_state(&event), projects, "{event:?}");

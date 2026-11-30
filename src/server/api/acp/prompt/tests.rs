@@ -504,6 +504,67 @@ async fn a_stop_that_did_not_land_releases_its_turn_claim() {
     assert_eq!(turns.begin_cancel(Some(live)), CancelClaim::InProgress);
 }
 
+/// A turn that ends while a conditional stop waits for the submission guard
+/// still refuses with a 409, and the stop has cancelled no pending restart.
+#[tokio::test]
+async fn a_conditional_stop_cancels_nothing_when_its_turn_ends_during_the_submission_wait() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-stop-submission-wait".to_string();
+    let state = structured_state(&id, false).await;
+    state.acp_supervisor.test_insert_worker(&id).await;
+    let turns = state.acp_supervisor.test_turns(&id).await;
+    let live = turns.begin_for_test();
+    state
+        .acp_event_store
+        .record_at(
+            &id,
+            1,
+            &Event::TurnStarted {
+                generation: live.generation,
+                ordinal: live.ordinal,
+            },
+            crate::time::Timestamp::now().as_millis(),
+        )
+        .unwrap();
+    let pending_restart = state
+        .acp_supervisor
+        .try_begin_restart_with_reason(&id)
+        .await
+        .expect("claim the restart lane");
+    let submission = state
+        .session_service
+        .prompt_submission_for_session(&id)
+        .await
+        .expect("seeded session must admit a submission");
+    let mut claims = state.session_service.watch_submission_claims();
+
+    let stop = tokio::spawn(shutdown_acp(
+        State(state.clone()),
+        Path(id.clone()),
+        axum::extract::Query(super::TurnCondition {
+            if_turn_seq: Some(1),
+        }),
+    ));
+    // The stop claimed its turn before it queued for the submission guard.
+    let reached = tokio::time::timeout(Duration::from_secs(10), claims.recv())
+        .await
+        .expect("the stop reaches the submission claim");
+    assert_eq!(reached.as_deref(), Some(id.as_str()));
+    turns.begin_for_test();
+    drop(submission);
+
+    let response = tokio::time::timeout(Duration::from_secs(10), stop)
+        .await
+        .expect("the stop finishes once the guard drops")
+        .unwrap()
+        .into_response();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert!(
+        !pending_restart.cancellation().is_cancelled(),
+        "a stale stop leaves a pending restart alone"
+    );
+}
+
 /// A turn that already ended leaves no token to match.
 #[tokio::test]
 async fn conditional_cancel_after_the_turn_ended_is_stale_with_no_turn_seq() {
