@@ -953,4 +953,120 @@ mod tests {
             assert!(json.starts_with(&format!("{{\"{name}\":")), "{json}");
         }
     }
+
+    fn pinned_event(name: &str) -> Event {
+        use crate::acp::state::{
+            AuthStatus, AuthStatusKind, BackgroundAgentStatus, SubagentRecord, WorkflowProgress,
+        };
+        let now = crate::time::Timestamp::now;
+        match name {
+            "AvailableCommandsUpdated" => Event::AvailableCommandsUpdated { commands: vec![] },
+            "ModesAvailable" => Event::ModesAvailable {
+                current_mode_id: "default".into(),
+                modes: vec![],
+            },
+            "CurrentModeChanged" => Event::CurrentModeChanged {
+                current_mode_id: "default".into(),
+            },
+            "AcpSessionAssigned" => Event::AcpSessionAssigned {
+                acp_session_id: "acp-xyz".into(),
+            },
+            "SessionContextReset" => Event::SessionContextReset {
+                reason: "lost".into(),
+            },
+            "SessionCleared" => Event::SessionCleared,
+            "PromptCapabilities" => Event::PromptCapabilities {
+                image: false,
+                audio: false,
+                embedded_context: false,
+                load_session: None,
+                steering: false,
+            },
+            "AuthStatusUpdated" => Event::AuthStatusUpdated {
+                status: Some(AuthStatus {
+                    kind: AuthStatusKind::ApiKey,
+                    label: "API key".into(),
+                    detail: None,
+                    account: None,
+                }),
+            },
+            "BackgroundAgentLaunched" => Event::BackgroundAgentLaunched {
+                agent_id: "a-1".into(),
+                tool_call_id: "t-1".into(),
+                description: "d".into(),
+                prompt: "p".into(),
+                model: "m".into(),
+                output_file: String::new(),
+                workflow: None,
+                started_at: now(),
+            },
+            "BackgroundAgentCompleted" => Event::BackgroundAgentCompleted {
+                agent_id: "a-1".into(),
+                status: BackgroundAgentStatus::Completed,
+                tools: vec![],
+                result: None,
+                warning: None,
+                ended_at: now(),
+            },
+            "BackgroundTaskStarted" => Event::BackgroundTaskStarted {
+                task_id: "b-1".into(),
+                tool_call_id: None,
+                description: None,
+                workflow: None,
+                started_at: None,
+            },
+            "BackgroundTaskFinished" => Event::BackgroundTaskFinished {
+                task_id: "b-1".into(),
+                ended_at: None,
+            },
+            "WorkflowRunStarted" => Event::WorkflowRunStarted {
+                run_id: "w-1".into(),
+                started_at: None,
+            },
+            "WorkflowRunFinished" => Event::WorkflowRunFinished {
+                run_id: "w-1".into(),
+            },
+            "WorkflowRunProgress" => Event::WorkflowRunProgress {
+                run_id: "w-1".into(),
+                progress: WorkflowProgress {
+                    label: None,
+                    completed: Some(1),
+                    total: Some(2),
+                },
+            },
+            "SubagentUpdated" => Event::SubagentUpdated {
+                subagent: SubagentRecord {
+                    session_id: "child".into(),
+                    parent_session_id: "parent".into(),
+                    parent_tool_call_id: None,
+                    title: None,
+                    description: None,
+                    state: Default::default(),
+                    stop_reason: None,
+                    error: None,
+                    cancel_capable: false,
+                    model: None,
+                    background: false,
+                    runs: 0,
+                },
+                at: now(),
+            },
+            other => panic!("no factory for pinned discriminant {other}"),
+        }
+    }
+
+    #[test]
+    fn every_pinned_discriminant_survives_retention() {
+        for name in RETENTION_PINNED_EVENT_DISCRIMINANTS {
+            let (_tmp, store) = open_store(3);
+            let event = pinned_event(name);
+            assert_eq!(event_kind(&serde_json::to_string(&event).unwrap()), *name);
+
+            store.record("s-1", 1, &event).unwrap();
+            record_from(&store, "s-1", 2, (2..=10).map(|_| Event::ThinkingStarted));
+            let kept = seqs(&store.replay_from("s-1", 0));
+            assert!(kept.contains(&1), "{name} was pruned: {kept:?}");
+            assert!(!kept.contains(&2), "{name}: retention never ran: {kept:?}");
+        }
+    }
 }
