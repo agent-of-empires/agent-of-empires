@@ -943,7 +943,7 @@ impl Instance {
         if self.command.is_empty() {
             return false;
         }
-        crate::agents::get_agent(&self.tool)
+        crate::agents::execution_definition(&self.tool, &self.command)
             .map(|a| self.command != a.binary)
             .unwrap_or(true)
     }
@@ -2730,6 +2730,27 @@ sandbox = "unsupported"
             assert_eq!(inst.has_custom_command(), custom, "{label}");
             assert_eq!(inst.has_command_override(), overridden, "{label}");
             assert_eq!(inst.expects_shell(), shell, "{label}");
+        }
+    }
+
+    /// A plugin taking over `claude` hides the listing, but a stored `claude`
+    /// command still runs the native binary rather than a wrapper.
+    #[test]
+    #[serial_test::serial]
+    fn a_retained_native_command_is_no_override_during_a_takeover() {
+        let dir = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
+        crate::session::test_support::install_agent_plugin(
+            "aoe.claude",
+            "id = \"aoe.claude\"\nname = \"Claude\"\nversion = \"2.0.0\"\napi_version = 28\n[[agent_integrations]]\ntool = \"claude\"\ncommand = \"claude-next\"\n[agent_integrations.launch]\noneshot_flag = \"-p\"\n",
+        );
+        assert!(crate::agents::get_agent("claude").is_none());
+
+        for (command, overridden) in [("claude", false), ("claude-next", true)] {
+            let mut inst = tool_instance("claude", "/tmp/test");
+            inst.command = command.to_string();
+            assert_eq!(inst.has_command_override(), overridden, "{command}");
         }
     }
 
