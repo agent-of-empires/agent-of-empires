@@ -3423,6 +3423,31 @@ impl Instance {
         })
     }
 
+    /// Whether an unattended capture may adopt `sid` as this launch's
+    /// conversation: always under `Default`, and under a pending fork only for
+    /// its child, never the parent.
+    pub(super) fn recovers_launch_child(&self, sid: Option<&str>) -> bool {
+        match &self.resume_intent {
+            ResumeIntent::Default => true,
+            ResumeIntent::Fork { .. } => sid.is_some_and(|sid| {
+                super::sid_persist::fork_capture_gate(
+                    &self.resume_intent,
+                    &self.conversation_state(),
+                    sid,
+                ) == Some(true)
+            }),
+            _ => false,
+        }
+    }
+
+    /// Spend a pending fork once its child is adopted in memory.
+    pub(super) fn settle_recovered_fork(&mut self) {
+        if matches!(self.resume_intent, ResumeIntent::Fork { .. }) {
+            self.resume_intent = ResumeIntent::Default;
+            self.resume_binding = None;
+        }
+    }
+
     pub(crate) fn apply_conversation_observation(
         &mut self,
         observation: &crate::session::poller::SessionIdObservation,

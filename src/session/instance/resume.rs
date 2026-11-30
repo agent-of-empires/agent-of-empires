@@ -395,9 +395,10 @@ impl Instance {
     }
 
     pub(super) fn capture_resume_launch_target_in(&mut self, stores: CaptureStorage<'_>) {
-        if matches!(self.resume_intent, ResumeIntent::Default) {
-            if let Some(observation) = self.capture_freshest_conversation_in(stores) {
+        if let Some(observation) = self.capture_freshest_conversation_in(stores) {
+            if self.recovers_launch_child(Some(&observation.sid)) {
                 self.apply_conversation_observation(&observation);
+                self.settle_recovered_fork();
             }
         }
     }
@@ -2159,5 +2160,33 @@ mod tests {
         inst.tool = "work-claude".to_string();
         inst.command = "claude".to_string();
         assert!(inst.should_probe_pinned_fresh_launch(Some("11111111-2222-3333-4444-555555555555")));
+    }
+
+    #[test]
+    #[serial]
+    fn resume_capture_recovers_a_pending_fork_child_but_not_its_parent() {
+        use crate::session::instance::test_helpers::{write_sidecar, SIDECAR_TEST_FRESH_UUID};
+        let parent = "018f47a6-7b80-7cc3-98a2-37b5f486b2a1";
+        for (published, child) in [(SIDECAR_TEST_FRESH_UUID, true), (parent, false)] {
+            let temp = tempdir().unwrap();
+            let _home_guard = crate::session::test_support::isolate_home(temp.path());
+            let mut inst = Instance::new("fork", "/tmp/x");
+            inst.tool = "claude".to_string();
+            inst.resume_intent = ResumeIntent::Fork {
+                from: parent.to_string(),
+            };
+            let storage = crate::session::storage::Storage::new_unwatched("default").unwrap();
+            let dir = write_sidecar(&inst.id, published);
+
+            inst.capture_resume_launch_target_in(CaptureStorage::Scoped(&storage));
+
+            std::fs::remove_dir_all(&dir).ok();
+            assert_eq!(inst.resume_intent.is_default(), child, "{published}");
+            assert_eq!(
+                inst.agent_session_id.as_deref(),
+                child.then_some(published),
+                "{published}"
+            );
+        }
     }
 }
