@@ -30,6 +30,9 @@ changelog_include = ["aoe-daemon-client", "aoe-plugin-api", "aoe-settings-derive
 name = "aoe-daemon-client"
 release = true
 version_group = "aoe"
+# Absent from v1.26.0. A pattern matching no tag makes this an initial release instead
+# of a lookup in that tag; delete it once a `v*` tag contains the crate.
+git_tag_name = "aoe-daemon-client-v{{ version }}"
 git_tag_enable = false
 changelog_update = false
 

@@ -16,10 +16,10 @@ use crate::daemon::{AttachProjectBody, RenameSessionBody, SetWorktreeNameBody};
 use crate::daemon::{
     CleanupDefaults, ContextResumeAvailability, ContextResumeIndeterminateReason,
     ContextResumeUnavailableReason, CreateSessionBody, DeleteSessionBody, ListSessionsQuery,
-    NativePreparationIdentityExt, PendingApproval, PlanSummary, PurgeOutcome, ReclaimOwnershipBody,
-    SessionResponse, TrashSessionBody, Tristate, UpdateArchiveBody, UpdateDiffBaseBody,
-    UpdateFavoriteBody, UpdateGroupBody, UpdateIgnoredBody, UpdateNotificationsBody, UpdatePinBody,
-    UpdateSnoozeBody, UpdateUnreadBody, WorkspaceRepoSummary,
+    PendingApproval, PlanSummary, PurgeOutcome, ReclaimOwnershipBody, SessionResponse,
+    TrashSessionBody, Tristate, UpdateArchiveBody, UpdateDiffBaseBody, UpdateGroupBody,
+    UpdateIgnoredBody, UpdateNotificationsBody, UpdatePinBody, UpdateSnoozeBody, UpdateUnreadBody,
+    WorkspaceRepoSummary,
 };
 
 use crate::git::error::GitError;

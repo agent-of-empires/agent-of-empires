@@ -22,6 +22,7 @@ mod group_delete_options;
 mod hooks_install;
 mod info;
 mod intro;
+mod new_group;
 mod new_session;
 mod no_agents;
 mod option_picker;
@@ -51,7 +52,7 @@ pub use command_palette::{
     builtin_commands, CommandPaletteDialog, PaletteAction, PaletteCommand, PaletteGroup,
 };
 pub use confirm::ConfirmDialog;
-pub use connections::{ConnectionsView, DaemonAttention, WebState};
+pub use connections::{ConnectionsView, DaemonAttention, SkewRemedy, WebState};
 pub use context_menu::{ContextMenuAction, ContextMenuDialog};
 pub use create_hook_failed::{CreateHookFailedAction, CreateHookFailedDialog};
 pub use custom_instruction::CustomInstructionDialog;
@@ -60,10 +61,11 @@ pub use group_delete_options::{GroupDeleteAction, GroupDeleteOptions, GroupDelet
 pub use hooks_install::HooksInstallDialog;
 pub use info::InfoDialog;
 pub use intro::{IntroDialog, IntroOutcome};
+pub use new_group::{NewGroupData, NewGroupDialog};
 pub(crate) use new_session::project_picker_label;
 pub use new_session::{NewSessionData, NewSessionDialog, PromptOrigin};
 pub use no_agents::{NoAgentsAction, NoAgentsDialog};
-pub use option_picker::{GroupPickerDialog, SortPickerDialog};
+pub use option_picker::{GroupPickerDialog, Pick, SortPickerDialog};
 pub use permission_response::{PermissionResponseChoice, PermissionResponseDialog};
 pub use plugin_manager::PluginManagerDialog;
 pub use profile_picker::{ProfileEntry, ProfilePickerAction, ProfilePickerDialog};

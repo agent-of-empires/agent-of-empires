@@ -431,7 +431,8 @@ impl EmbeddedView {
     #[cfg(test)]
     pub(crate) fn for_test(session_id: &str) -> Self {
         let endpoint = crate::daemon::DaemonEndpoint::new(
-            "http://127.0.0.1:8080".into(),
+            // Port 1 is never served, so a submit refuses offline instead of hitting a real daemon.
+            "http://127.0.0.1:1".into(),
             None,
             crate::daemon::Source::Env,
         );
@@ -508,7 +509,7 @@ impl EmbeddedView {
         let restored = self.state.restored_prompt.take();
         self.state.submit_rejected = false;
         match restored {
-            Some(text) if text == self.state.composer.lines().join("\n").trim() => {
+            Some(text) if text == self.state.composer.lines().join("\n") => {
                 self.state.take_composer_text()
             }
             _ => String::new(),

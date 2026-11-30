@@ -58,10 +58,10 @@ test("view switch round-trips between tmux and structured view", async ({ spawnS
       // reach the session projection before handing the conversation back to tmux.
       await waitForAcpReady(serve.baseUrl, sessionId, 30_000, serve.home);
       await expect
-        .poll(
-          async () => (await listSessions(serve.baseUrl)).find((s) => s.id === sessionId)?.acp_session_id ?? "",
-          { timeout: 10_000, intervals: [100, 200, 400] },
-        )
+        .poll(async () => (await listSessions(serve.baseUrl)).find((s) => s.id === sessionId)?.acp_session_id ?? "", {
+          timeout: 10_000,
+          intervals: [100, 200, 400],
+        })
         .not.toBe("");
     }
   }

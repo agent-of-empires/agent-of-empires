@@ -24,6 +24,7 @@ mod turns;
 mod wakeups;
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use anyhow::{Context, Result};
@@ -38,7 +39,7 @@ pub use attachments::AttachmentBlob;
 pub use rate_limit::{RateLimitPark, ResetProvenance};
 pub use replay::ReplayPage;
 pub use search::ContentHit;
-pub use turns::{TerminalRepairProbe, UnresolvedBackgroundAgentLaunch};
+pub use turns::{CompletedTurn, TerminalRepairProbe, UnresolvedBackgroundAgentLaunch};
 
 /// Lifecycle and metadata events that do not count as session activity. All
 /// of them are also retention-pinned.
@@ -75,6 +76,7 @@ const BACKGROUND_WORK_EVENTS: &[(&str, &str, &str, &[&str])] = &[
         "agent_id",
         &[],
     ),
+    ("WorkflowRunStarted", "WorkflowRunFinished", "run_id", &[]),
 ];
 
 /// How often (in seqs) a session's completed background work is swept, which
@@ -82,7 +84,8 @@ const BACKGROUND_WORK_EVENTS: &[(&str, &str, &str, &[&str])] = &[
 const COMPLETED_WORK_SWEEP_INTERVAL: u64 = 64;
 
 /// Rows the retention prune keeps: the non-substantive events above, plus the
-/// background work events of [`BACKGROUND_WORK_EVENTS`].
+/// background work events of [`BACKGROUND_WORK_EVENTS`] and a run's latest
+/// progress (one row per run, see [`replace_run_progress`]).
 const RETENTION_PINNED_EVENT_DISCRIMINANTS: &[&str] = &[
     "AvailableCommandsUpdated",
     "ModesAvailable",
@@ -97,6 +100,9 @@ const RETENTION_PINNED_EVENT_DISCRIMINANTS: &[&str] = &[
     "BackgroundAgentCompleted",
     "BackgroundTaskStarted",
     "BackgroundTaskFinished",
+    "WorkflowRunStarted",
+    "WorkflowRunFinished",
+    "WorkflowRunProgress",
     "SubagentUpdated",
 ];
 
@@ -112,6 +118,8 @@ pub struct EventStore {
     db_path: std::path::PathBuf,
     schema: events::Schema,
     max_events_per_session: usize,
+    /// Bumped after every committed write a projection of the log can see.
+    revision: AtomicU64,
     #[cfg(test)]
     retained_read_gate: Mutex<Option<test_support::RetainedReadGate>>,
     #[cfg(any(test, debug_assertions))]
@@ -190,6 +198,7 @@ impl EventStore {
             db_path: db_path.to_path_buf(),
             schema,
             max_events_per_session,
+            revision: AtomicU64::new(0),
             #[cfg(test)]
             retained_read_gate: Mutex::new(None),
             #[cfg(any(test, debug_assertions))]
@@ -206,6 +215,15 @@ impl EventStore {
         )?;
         store._temp_directory = Some(directory);
         Ok(store)
+    }
+
+    /// Changes whenever a write commits that a read of the log could observe.
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn bump_revision(&self) {
+        self.revision.fetch_add(1, Ordering::SeqCst);
     }
 
     fn conn(&self) -> MutexGuard<'_, Connection> {
@@ -317,8 +335,12 @@ impl EventStore {
         let inserted = events::insert_event(&tx, &self.schema, session_id, seq, &json, now_ms)?;
         if inserted != 0 {
             rate_limit::update_rate_limit_budget(&tx, &self.schema, session_id, seq, event);
+            if let Event::WorkflowRunProgress { run_id, .. } = event {
+                replace_run_progress(&tx, &self.schema, session_id, run_id)?;
+            }
         }
         tx.commit()?;
+        self.bump_revision();
         trace!(
             target: "acp.event_store",
             session = %session_id,
@@ -452,6 +474,7 @@ impl EventStore {
             )?;
         }
         tx.commit()?;
+        self.bump_revision();
         Ok(())
     }
 
@@ -477,6 +500,7 @@ impl EventStore {
     /// Drop every event for a session, cascading to its attachment blobs.
     pub fn delete_session(&self, session_id: &str) {
         let deleted = events::delete_topic(&self.conn(), &self.schema, session_id);
+        self.bump_revision();
         debug!(
             target: "acp.event_store",
             session = %session_id,
@@ -484,6 +508,30 @@ impl EventStore {
             "deleted session events"
         );
     }
+}
+
+/// Keeps only the run's highest-seq progress row, so the pinned progress stays
+/// one row per run even when a lower seq lands late.
+fn replace_run_progress(
+    conn: &Connection,
+    schema: &events::Schema,
+    session_id: &str,
+    run_id: &str,
+) -> Result<()> {
+    conn.execute(
+        &format!(
+            "DELETE FROM {t} WHERE session_id = ?1
+               AND discriminant = 'WorkflowRunProgress'
+               AND json_extract(event_json, '$.WorkflowRunProgress.run_id') = ?2
+               AND seq < (SELECT MAX(seq) FROM {t} WHERE session_id = ?1
+                 AND discriminant = 'WorkflowRunProgress'
+                 AND json_extract(event_json, '$.WorkflowRunProgress.run_id') = ?2)",
+            t = schema.events_table()
+        ),
+        rusqlite::params![session_id, run_id],
+    )
+    .with_context(|| format!("replace progress of {run_id} for {session_id}"))?;
+    Ok(())
 }
 
 /// Deletes background work that has ended and fell past the retention cutoff,
@@ -511,6 +559,22 @@ fn prune_completed_background_work(
     let Some(cutoff) = cutoff else {
         return;
     };
+    // Pinned progress of an ended run goes before its end can be deleted.
+    let delete_progress = format!(
+        "DELETE FROM {events} AS progress
+         WHERE progress.session_id = ?1 AND progress.seq <= ?2
+           AND progress.discriminant = 'WorkflowRunProgress'
+           AND EXISTS (
+               SELECT 1 FROM {events} AS ended
+               WHERE ended.session_id = ?1 AND ended.discriminant = 'WorkflowRunFinished'
+                 AND ended.seq > progress.seq
+                 AND json_extract(ended.event_json, '$.WorkflowRunFinished.run_id') =
+                     json_extract(progress.event_json, '$.WorkflowRunProgress.run_id'))"
+    );
+    if let Err(e) = conn.execute(&delete_progress, rusqlite::params![session_id, cutoff]) {
+        warn!(target: "acp.event_store", "prune run progress {session_id}: {e}");
+        return;
+    }
     for (start, end, id, kept_groups) in BACKGROUND_WORK_EVENTS {
         // An end closes only the starts before it: ids may be reused.
         let closed = |started: &str| {

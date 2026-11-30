@@ -2,7 +2,14 @@
 import { act, fireEvent, render, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { ActivityRow, BackgroundAgent, BackgroundShell, SubagentRecord, WorkflowRun } from "../../../lib/acpTypes";
+import type {
+  ActivityRow,
+  BackgroundAgent,
+  BackgroundShell,
+  LifecycleRun,
+  SubagentRecord,
+  WorkflowRun,
+} from "../../../lib/acpTypes";
 import type * as AcpSessionHooks from "../../../hooks/useAcpSession";
 import { applyEvent, applyReducedState, emptyAcpState } from "../../../lib/acpTypes";
 import { currentControlSnapshot } from "../../../../tests/helpers/acpControlSnapshot";
@@ -18,6 +25,7 @@ const tasksMock = vi.fn<() => string[]>(() => []);
 const runsMock = vi.fn<() => Record<string, WorkflowRun>>(() => ({}));
 const subagentsMock = vi.fn<() => SubagentRecord[]>(() => []);
 const shellsMock = vi.fn<() => BackgroundShell[]>(() => []);
+const lifecycleMock = vi.fn<() => LifecycleRun[]>(() => []);
 const activityMock = vi.fn<() => ActivityRow[]>(() => []);
 const taskOutputMock = vi.fn();
 vi.mock("../../../lib/api", async (importActual) => ({
@@ -29,6 +37,7 @@ vi.mock("../../../hooks/useAcpSession", () => ({
   useBackgroundAgents: () => agentsMock(),
   useBackgroundShells: () => shellsMock(),
   useBackgroundTasks: () => tasksMock(),
+  useLifecycleRuns: () => lifecycleMock(),
   useWorkflowRuns: () => runsMock(),
   useSubagents: () => subagentsMock(),
 }));
@@ -57,6 +66,7 @@ function agent(over: Partial<BackgroundAgent> = {}): BackgroundAgent {
 
 beforeEach(() => {
   shellsMock.mockReturnValue([]);
+  lifecycleMock.mockReturnValue([]);
 });
 
 function shell(over: Partial<BackgroundShell> = {}): BackgroundShell {
@@ -947,5 +957,86 @@ describe("BackgroundAgentsPanel copy", () => {
     expect(writeClipboard).toHaveBeenLastCalledWith(prompt);
     fireEvent.click(getByRole("button", { name: "Copy report" }));
     expect(writeClipboard).toHaveBeenLastCalledWith("done");
+  });
+});
+
+describe("BackgroundAgentsPanel generic workflow runs", () => {
+  it("uses current progress instead of covered history and still applies new progress", () => {
+    const snapshot = currentControlSnapshot(emptyAcpState(), { ready: true }, 10);
+    const state = applyReducedState(
+      emptyAcpState(),
+      {
+        ...snapshot.state,
+        lifecycle_runs: [{ run_id: "r1", progress: { label: "Indexing", completed: 2, total: 4 } }],
+      },
+      snapshot.unchanged,
+      snapshot.seq,
+    );
+    const replay = applyEvent(state, {
+      session_id: "s-1",
+      seq: 9,
+      event: { WorkflowRunFinished: { run_id: "r1" } },
+    });
+    agentsMock.mockReturnValue([]);
+    lifecycleMock.mockReturnValue(replay.lifecycleRuns);
+    const { getByRole, rerender } = render(<BackgroundAgentsPanel sessionId="s-1" />);
+    expect(getByRole("status").textContent).toBe("Indexing 2/4");
+
+    const live = applyEvent(replay, {
+      session_id: "s-1",
+      seq: 11,
+      event: { WorkflowRunProgress: { run_id: "r1", progress: { label: "Indexing", completed: 3, total: 4 } } },
+    });
+    lifecycleMock.mockReturnValue(live.lifecycleRuns);
+    rerender(<BackgroundAgentsPanel sessionId="s-1" />);
+    expect(getByRole("status").textContent).toBe("Indexing 3/4");
+  });
+
+  it.each<[string, LifecycleRun, string, string | null]>([
+    ["label with counts", { runId: "r1", progress: { label: "Indexing", completed: 1, total: 4 } }, "Indexing", "1/4"],
+    ["run id and no count without progress", { runId: "run-7", progress: null }, "run-7", null],
+    ["count without a total", { runId: "r2", progress: { label: "Scan", completed: 2 } }, "Scan", "2"],
+    ["run id for an empty label", { runId: "r3", progress: { label: "", completed: 0, total: 2 } }, "r3", "0/2"],
+  ])("shows %s", (_name, run, title, count) => {
+    agentsMock.mockReturnValue([]);
+    lifecycleMock.mockReturnValue([run]);
+    const { container } = render(<BackgroundAgentsPanel sessionId="s-1" />);
+    const text = container.textContent ?? "";
+    expect(text).not.toContain("No background work yet");
+    expect(text).toContain("Running · 1");
+    expect(text).toContain(title);
+    expect(text).not.toMatch(/null|undefined/);
+    if (count) expect(text).toContain(count);
+    const bar = container.querySelector('[role="progressbar"]');
+    expect(bar === null).toBe(!run.progress?.total);
+  });
+
+  it("fills the bar to the completed share", () => {
+    lifecycleMock.mockReturnValue([{ runId: "r1", progress: { completed: 1, total: 4 } }]);
+    const { container } = render(<BackgroundAgentsPanel sessionId="s-1" />);
+    const bar = container.querySelector('[role="progressbar"]');
+    expect(bar?.getAttribute("aria-valuenow")).toBe("25");
+    expect((bar?.firstElementChild as HTMLElement).style.width).toBe("25%");
+  });
+
+  it("announces progress changes in a polite status region", () => {
+    const run = (completed: number): LifecycleRun => ({
+      runId: "r1",
+      progress: { label: "Indexing", completed, total: 4 },
+    });
+    lifecycleMock.mockReturnValue([run(1)]);
+    const { getByRole, rerender } = render(<BackgroundAgentsPanel sessionId="s-1" />);
+    expect(getByRole("status").textContent).toBe("Indexing 1/4");
+    lifecycleMock.mockReturnValue([run(2)]);
+    rerender(<BackgroundAgentsPanel sessionId="s-1" />);
+    expect(getByRole("status").textContent).toBe("Indexing 2/4");
+    expect(getByRole("status").getAttribute("aria-live")).toBe("polite");
+  });
+
+  it("carries the full label in the row title", () => {
+    const label = "Indexing a very long workflow label that the row truncates";
+    lifecycleMock.mockReturnValue([{ runId: "r1", progress: { label, completed: 1, total: 4 } }]);
+    const { getByTitle } = render(<BackgroundAgentsPanel sessionId="s-1" />);
+    expect(getByTitle(label).textContent).toBe(label);
   });
 });

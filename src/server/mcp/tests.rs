@@ -103,9 +103,10 @@ async fn send(app: &axum::Router, mut req: Request<axum::body::Body>) -> axum::r
     app.clone().oneshot(req).await.unwrap()
 }
 
-/// POST one JSON-RPC message to `/mcp`, with arbitrary extra headers beyond the bearer
-/// (e.g. `X-AoE-Session`); returns the status and the JSON-RPC response.
-async fn rpc_with_headers(
+/// POST one JSON-RPC message to `/mcp` with exactly the given headers and body, no
+/// automatic protocol metadata. Use [`rpc_with_headers`] for ordinary calls; this is for
+/// tests that need to control the modern per-request metadata themselves.
+async fn rpc_raw(
     app: &axum::Router,
     token: Option<&str>,
     extra_headers: &[(&str, &str)],
@@ -135,38 +136,77 @@ async fn rpc_with_headers(
     (status, serde_json::from_slice(&bytes).ok())
 }
 
+const PROTOCOL_META: &str = "io.modelcontextprotocol/protocolVersion";
+
+/// The per-request `_meta` every `2026-07-28` client sends.
+fn protocol_meta() -> Value {
+    json!({
+        PROTOCOL_META: "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {}
+    })
+}
+
+/// A `tools/call` for `whoami` as a modern client sends it: the three protocol headers
+/// (`MCP-Protocol-Version`, SEP-2243 `Mcp-Method`/`Mcp-Name`) are the caller's to add.
+fn modern_whoami_body() -> String {
+    let mut call = tools_call(1, "whoami", json!({}));
+    call["params"]["_meta"] = protocol_meta();
+    call.to_string()
+}
+
+/// POST one JSON-RPC message to `/mcp`, with arbitrary extra headers beyond the bearer
+/// (e.g. `X-AoE-Session`). Ordinary (non-`initialize`, non-notification) requests get the
+/// per-request protocol metadata every real `2026-07-28` client must send: the
+/// `MCP-Protocol-Version` and SEP-2243 `Mcp-Method`/`Mcp-Name` headers, plus `params._meta`.
+/// Use [`rpc_raw`] to control that metadata directly.
+async fn rpc_with_headers(
+    app: &axum::Router,
+    token: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    mut body: Value,
+) -> (StatusCode, Option<Value>) {
+    let method = body["method"].as_str().unwrap_or("").to_string();
+    let mut headers: Vec<(&str, String)> = extra_headers
+        .iter()
+        .map(|(name, value)| (*name, value.to_string()))
+        .collect();
+    if body.get("id").is_some() && method != "initialize" {
+        let params = body
+            .as_object_mut()
+            .expect("jsonrpc message is an object")
+            .entry("params")
+            .or_insert_with(|| json!({}));
+        params["_meta"] = protocol_meta();
+        headers.push(("MCP-Protocol-Version", "2026-07-28".to_string()));
+        headers.push(("Mcp-Method", method.clone()));
+        if method == "tools/call" {
+            if let Some(name) = params["name"].as_str() {
+                headers.push(("Mcp-Name", name.to_string()));
+            }
+        }
+    }
+    let header_refs: Vec<(&str, &str)> = headers
+        .iter()
+        .map(|(name, value)| (*name, value.as_str()))
+        .collect();
+    rpc_raw(app, token, &header_refs, body).await
+}
+
 /// POST one JSON-RPC message to `/mcp`; returns the status and the JSON-RPC response.
 async fn rpc(app: &axum::Router, token: Option<&str>, body: Value) -> (StatusCode, Option<Value>) {
     rpc_with_headers(app, token, &[], body).await
 }
 
-async fn initialize(app: &axum::Router) {
+async fn assert_serves_tools(app: &axum::Router) {
     let (status, message) = rpc(
         app,
         Some(TOKEN),
-        json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-03-26",
-                "capabilities": {},
-                "clientInfo": {"name": "test", "version": "1"}
-            }
-        }),
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let result = message.unwrap()["result"].clone();
-    assert!(result["capabilities"]["tools"].is_object());
-    assert_eq!(result["serverInfo"]["name"], "aoe");
-    let (status, _) = rpc(
-        app,
-        Some(TOKEN),
-        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::ACCEPTED);
+    let tools = message.unwrap()["result"]["tools"].clone();
+    assert!(tools.as_array().is_some_and(|tools| !tools.is_empty()));
 }
 
 /// The whole `tools/call` result, so a test can read a tool error.
@@ -261,7 +301,7 @@ async fn route_exists_only_when_setting_is_on() {
     };
     assert_eq!(status, expected);
 
-    initialize(&app(true, vec![])).await;
+    assert_serves_tools(&app(true, vec![])).await;
 }
 
 /// With passphrase login on, a remote caller without a login session gets a JSON `401`, not a
@@ -320,6 +360,64 @@ async fn requests_without_a_valid_token_are_rejected() {
         let (status, _) = rpc(&app, token, body.clone()).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "token {token:?}");
     }
+}
+
+/// This server has no session store, so a protocol version negotiated by `initialize` is never
+/// remembered on a later call. A plain `tools/call` without the per-request metadata must be
+/// refused rather than served a result shaped for a version the caller never declared.
+#[tokio::test]
+async fn ordinary_call_without_per_request_protocol_metadata_is_refused() {
+    let app = app(true, vec![]);
+
+    let (status, message) =
+        rpc_raw(&app, Some(TOKEN), &[], tools_call(1, "whoami", json!({}))).await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{message:?}");
+    assert_eq!(message.unwrap()["error"]["code"], json!(-32020));
+}
+
+/// A handshake client is never told it may use a version whose ordinary calls are refused.
+#[tokio::test]
+async fn initialize_never_negotiates_a_version_that_needs_the_handshake() {
+    let app = app(true, vec![]);
+
+    let (_, message) = rpc(
+        &app,
+        Some(TOKEN),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "test", "version": "1"}
+            }
+        }),
+    )
+    .await;
+
+    let message = message.unwrap();
+    assert_eq!(message["error"]["code"], json!(-32022), "{message}");
+    assert_eq!(
+        message["error"]["data"]["supported"],
+        json!(["2026-07-28"]),
+        "{message}"
+    );
+}
+
+/// A modern client that sends the metadata on every call gets `resultType` back, so stripping
+/// it is scoped to peers actually on an older protocol version.
+#[tokio::test]
+async fn tools_call_result_includes_result_type_for_a_modern_client() {
+    let app = app(true, vec![]);
+
+    let (status, message) =
+        rpc_with_headers(&app, Some(TOKEN), &[], tools_call(1, "whoami", json!({}))).await;
+
+    assert_eq!(status, StatusCode::OK);
+    let result = message.unwrap()["result"].clone();
+    assert_eq!(result["resultType"], json!("complete"), "{result}");
 }
 
 #[tokio::test]
@@ -505,11 +603,12 @@ async fn whoami_resolves_the_calling_session_under_auth_passphrase_on_loopback()
         .header(header::HOST, "localhost")
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::ACCEPT, "application/json, text/event-stream")
+        .header("MCP-Protocol-Version", "2026-07-28")
+        .header("Mcp-Method", "tools/call")
+        .header("Mcp-Name", "whoami")
         .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
         .header("x-aoe-session", &id)
-        .body(axum::body::Body::from(
-            tools_call(1, "whoami", json!({})).to_string(),
-        ))
+        .body(axum::body::Body::from(modern_whoami_body()))
         .unwrap();
     req.extensions_mut().insert(axum::extract::ConnectInfo(
         crate::server::peer::ConnectionPeer::UnixOwner {
@@ -599,11 +698,12 @@ async fn whoami_resolves_the_calling_session_for_a_browser_authenticated_request
         .header(header::ACCEPT, "application/json, text/event-stream")
         .header("cookie", format!("aoe_session={browser_session_id}"))
         .header("x-aoe-device-binding", URL_SAFE_NO_PAD.encode(binding))
+        .header("MCP-Protocol-Version", "2026-07-28")
+        .header("Mcp-Method", "tools/call")
+        .header("Mcp-Name", "whoami")
         .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
         .header("x-aoe-session", &id)
-        .body(axum::body::Body::from(
-            tools_call(1, "whoami", json!({})).to_string(),
-        ))
+        .body(axum::body::Body::from(modern_whoami_body()))
         .unwrap();
     req.extensions_mut()
         .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
@@ -869,6 +969,7 @@ fn user_prompt(text: &str) -> crate::acp::Event {
         merged_prompt_ids: Vec::new(),
         synthesized: false,
         origin_plugin: None,
+        origin_session: None,
         origin: crate::daemon::PromptOrigin::Unknown,
     }
 }
@@ -1503,7 +1604,10 @@ async fn an_mcp_send_types_into_the_pane_it_checked() {
         match then {
             Then::Kill => assert_eq!(checked_session, None, "{case}: still there"),
             Then::Move => assert_eq!(checked_session.as_deref(), Some(other.name()), "{case}"),
-            Then::Unpin | Then::Draft | Then::Respawn => {}
+            Then::Respawn => {
+                assert_eq!(checked_session.as_deref(), Some(session.name()), "{case}")
+            }
+            Then::Unpin | Then::Draft => {}
         }
 
         if then == Then::Unpin {
@@ -2301,4 +2405,91 @@ async fn send_to_parent_is_listed_and_delivers_only_for_a_live_parent() {
         .acp_event_store
         .replay_from("mcp-parent", 0)
         .is_empty());
+}
+
+/// `send` and `send_to_parent` record the authenticated calling session as the sender; a
+/// credential-less call has none, and a sender named in the arguments is ignored.
+#[tokio::test]
+#[serial_test::serial]
+async fn mcp_send_attributes_the_authenticated_calling_session() {
+    let _guard = crate::session::test_support::isolate_app_dir();
+    let parent = structured_session("mcp-attr-parent");
+    let mut child = structured_session("mcp-attr-child");
+    child.parent_session_id = Some(parent.id.clone());
+    let peer = structured_session("mcp-attr-peer");
+    let other = structured_session("mcp-attr-other");
+    let (parent_id, child_id) = (parent.id.clone(), child.id.clone());
+    let (peer_id, other_id) = (peer.id.clone(), other.id.clone());
+    let (app, state, secret) =
+        seeded_app_with_secret(vec![parent, child, peer, other], false).await;
+    // A turn in flight queues the next send, so each case targets its own session.
+    let mut _cmds = Vec::new();
+    for id in [&parent_id, &peer_id, &other_id] {
+        _cmds.push(
+            state
+                .acp_supervisor
+                .test_insert_worker_cmd_recording(id)
+                .await,
+        );
+    }
+    let forged = json!({"origin_session": "forged", "sender": "forged"});
+    let with_forged = |mut args: Value| {
+        args.as_object_mut()
+            .unwrap()
+            .extend(forged.as_object().unwrap().clone());
+        args
+    };
+
+    // (text, tool, arguments, target, caller, expected sender)
+    let cases = [
+        (
+            "via send",
+            "send",
+            json!({"session_id": peer_id, "message": "via send"}),
+            &peer_id,
+            Some(&child_id),
+            Some(child_id.clone()),
+        ),
+        (
+            "via parent",
+            "send_to_parent",
+            json!({"message": "via parent"}),
+            &parent_id,
+            Some(&child_id),
+            Some(child_id.clone()),
+        ),
+        (
+            "no caller",
+            "send",
+            json!({"session_id": other_id, "message": "no caller"}),
+            &other_id,
+            None,
+            None,
+        ),
+    ];
+    for (text, tool, arguments, target, caller, expected) in cases {
+        let arguments = with_forged(arguments);
+        let sent = match caller {
+            Some(caller) => {
+                let result = rpc_as(&app, &secret, caller, tools_call(3, tool, arguments)).await;
+                assert_ne!(result["isError"], json!(true), "{text}: {result}");
+                result["structuredContent"].clone()
+            }
+            None => call(&app, tool, arguments).await,
+        };
+        assert!(sent["seq"].is_u64(), "{text}: {sent}");
+        let origin_session = state
+            .acp_event_store
+            .replay_from(target, 0)
+            .into_iter()
+            .find_map(|(_, e)| match e {
+                crate::acp::Event::UserPromptSent {
+                    text: t,
+                    origin_session,
+                    ..
+                } if t == text => Some(origin_session),
+                _ => None,
+            });
+        assert_eq!(origin_session, Some(expected), "{text}");
+    }
 }

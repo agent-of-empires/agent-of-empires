@@ -67,6 +67,7 @@ async function expectSilentInputWindow(events: () => AgentEvent[], ready: Native
     .toBe(true);
   expect(snapshot[ready.index]).toEqual(ready.event);
   expect(snapshot.filter((event) => event.event === "prompt")).toEqual([]);
+  expect(closed?.pid).toBe(ready.event.pid);
   expect(closed?.pending_hex).toBe("");
 }
 
@@ -108,7 +109,6 @@ while True:
     if not chunk:
         break
     pending += chunk
-    deadline = time.monotonic() + 1
     while b"\\n" in pending:
         line, pending = pending.split(b"\\n", 1)
         record("prompt", text=line.decode().rstrip("\\r"))
@@ -192,6 +192,7 @@ while True:
 
     if (scenario.name === "idle") {
       // Neither restart path types anything into the relaunched agent.
+      let previousPid = ready.event.pid;
       for (const source of ["api", "cli"]) {
         const offset = events().length;
         if (source === "cli") {
@@ -211,7 +212,9 @@ while True:
         }
         const phaseEvents = () => readAgentEvents(log, offset);
         const phaseReady = await waitForReady(phaseEvents);
+        expect(phaseReady.event.pid).not.toBe(previousPid);
         await expectSilentInputWindow(phaseEvents, phaseReady);
+        previousPid = phaseReady.event.pid;
       }
     }
   });

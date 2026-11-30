@@ -148,6 +148,7 @@ impl Failure {
             Self::Worker(WorkerRequestError::MethodNotFound) => "method_not_found",
             Self::Worker(WorkerRequestError::Rejected) => "rejected",
             Self::Worker(WorkerRequestError::Superseded) => "superseded",
+            Self::Worker(WorkerRequestError::QueueFull) => "queue_full",
             Self::TooLarge => "too_large",
             Self::Malformed => "malformed",
             Self::Cancelled => "cancelled",
@@ -1335,6 +1336,10 @@ mod tests {
                 Box::new(|| Err(WorkerRequestError::Superseded)),
             ),
             ("gone", Box::new(|| Err(WorkerRequestError::WorkerGone))),
+            (
+                "queue full",
+                Box::new(|| Err(WorkerRequestError::QueueFull)),
+            ),
             (
                 "too large",
                 Box::new(move || {

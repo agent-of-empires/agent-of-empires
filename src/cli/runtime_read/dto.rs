@@ -219,6 +219,9 @@ pub(crate) struct SessionRead {
     pub has_managed_worktree: bool,
     #[serde(deserialize_with = "deserialize_required_nullable")]
     pub worktree: Option<WorktreeRead>,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub base_branch_override: Option<String>,
+    pub diff_base_generation: u64,
     pub workspace_repos: Vec<WorkspaceRepo>,
 }
 
@@ -259,6 +262,8 @@ impl SessionRead {
                 managed_by_aoe: worktree.managed_by_aoe,
                 base_branch: worktree.base_branch.clone(),
             }),
+            base_branch_override: row.base_branch_override.map(str::to_string),
+            diff_base_generation: row.diff_base_generation,
             workspace_repos: row
                 .workspace_repos
                 .iter()
@@ -266,6 +271,8 @@ impl SessionRead {
                     name: repo.name.clone(),
                     source_path: repo.source_path.clone(),
                     branch: repo.branch.clone(),
+                    base_branch_override: repo.base_branch_override.clone(),
+                    diff_base_generation: repo.diff_base_generation,
                 })
                 .collect(),
         }
@@ -378,6 +385,9 @@ pub(crate) struct WorkspaceRepo {
     pub name: String,
     pub source_path: String,
     pub branch: String,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub base_branch_override: Option<String>,
+    pub diff_base_generation: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1261,6 +1271,8 @@ mod tests {
             registered: true,
         }];
         let base = SessionRead {
+            base_branch_override: None,
+            diff_base_generation: 0,
             id: "a".into(),
             title: "A".into(),
             project_path: "/repo".into(),
@@ -1341,6 +1353,8 @@ mod tests {
             registered: true,
         }];
         let base = SessionRead {
+            base_branch_override: None,
+            diff_base_generation: 0,
             id: "s0".into(),
             title: "A".into(),
             project_path: "/repo".into(),
@@ -1598,6 +1612,8 @@ mod tests {
     #[test]
     fn workspace_repos_are_accepted_in_any_order_and_refused_when_repeated() {
         let repo = |name: &str, source: &str| WorkspaceRepo {
+            base_branch_override: None,
+            diff_base_generation: 0,
             name: name.into(),
             source_path: source.into(),
             branch: "main".into(),
@@ -1638,6 +1654,8 @@ mod tests {
     #[test]
     fn stored_custom_tools_and_git_labels_do_not_poison_a_session() {
         let mut session = session_with_repos(vec![WorkspaceRepo {
+            base_branch_override: None,
+            diff_base_generation: 0,
             name: "repo".into(),
             source_path: "/repo".into(),
             branch: "feature\u{202e}review".into(),
@@ -1672,6 +1690,8 @@ mod tests {
 
     fn session_with_repos(repos: Vec<WorkspaceRepo>) -> SessionRead {
         SessionRead {
+            base_branch_override: None,
+            diff_base_generation: 0,
             id: "a".into(),
             title: "A".into(),
             project_path: "/repo".into(),

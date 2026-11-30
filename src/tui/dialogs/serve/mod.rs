@@ -311,11 +311,12 @@ impl ServeMode {
     }
 
     /// How a running Daemon is reachable, from the `serve.mode` token it writes. A Tunnel's
-    /// token names its provider ("tailscale", or "tunnel" for Cloudflare).
+    /// token names its provider ("tailscale", "tailnet", or "tunnel" for Cloudflare).
     fn reachability(s: &str) -> Option<&'static str> {
         match s.trim() {
             "tailscale" => Some("Tailscale"),
             "tunnel" => Some("Cloudflare"),
+            "tailnet" => Some("Tailnet"),
             "local" => Some("Local network"),
             _ => None,
         }
@@ -756,7 +757,7 @@ fn shown_reach(mode: ServeMode, urls: &[ServeUrl], read: FunnelReach) -> FunnelR
     let loopback_only = urls
         .iter()
         .all(|url| link_host(&url.url).is_some_and(is_loopback_host));
-    if read == FunnelReach::Ours && loopback_only {
+    if matches!(read, FunnelReach::Ours | FunnelReach::Tailnet) && loopback_only {
         FunnelReach::Unknown
     } else {
         read

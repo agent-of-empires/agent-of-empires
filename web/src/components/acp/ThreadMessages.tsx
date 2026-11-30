@@ -26,6 +26,9 @@ export function UserMessage() {
   const originPlugin = useAuiState(
     (s) => (s.message.metadata?.custom as { originPlugin?: unknown } | undefined)?.originPlugin,
   );
+  const originSession = useAuiState(
+    (s) => (s.message.metadata?.custom as { originSession?: unknown } | undefined)?.originSession,
+  );
   // Cards (diff comments, elicitation answers) bring their own chrome.
   const shareBubble = useAuiState((s) => {
     const custom = s.message.metadata?.custom as { diffComments?: unknown; elicitationAnswers?: unknown } | undefined;
@@ -42,10 +45,16 @@ export function UserMessage() {
   const parts = <MessagePrimitive.Parts components={{ Text: UserText, Image: UserImage, File: UserFile }} />;
   return (
     <MessagePrimitive.Root className="group mt-4 flex flex-col items-end gap-1">
-      {typeof originPlugin === "string" && (
+      {typeof originPlugin === "string" ? (
         <div data-testid="user-message-origin" className="text-xs text-text-dim">
           Sent by plugin {originPlugin}
         </div>
+      ) : (
+        typeof originSession === "string" && (
+          <div data-testid="user-message-origin" className="text-xs text-text-dim">
+            Sent by session {originSession.slice(0, 8)}
+          </div>
+        )
       )}
       {shareBubble ? (
         <div className="acp-copy-host flex max-w-[80%] min-w-0 flex-col items-end">
