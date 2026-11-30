@@ -8838,8 +8838,7 @@ sandbox = "SANDBOX"
         let project_dir = TempDir::new().unwrap();
         git2::Repository::init(project_dir.path()).unwrap();
 
-        let sidecar_agents: Vec<&crate::agents::AgentDef<'_>> = crate::agents::AGENTS
-            .iter()
+        let sidecar_agents: Vec<&crate::agents::AgentDef<'_>> = crate::agents::native_agents()
             .filter(|a| a.sidecar_hooks.is_some() && !a.host_only)
             .collect();
         assert!(
