@@ -1424,7 +1424,7 @@ If a write commits but canonical publication fails, the stop remains durable and
 
 A cancel answers `202` with `{"disposition": "requested"}`. A conditional cancel answers `{"disposition": "cancelling"}` instead when the turn was already being cancelled or stopped and nothing more was sent; an unconditional cancel always sends.
 
-A stop is session-wide, so a turn that begins while the stop is committing is not covered by `if_turn_seq`.
+A stop is session-wide, so a turn that begins while the stop is committing is not covered by `if_turn_seq`. A conditional cancel is checked in the Daemon before its control write reaches the runner; a turn that ends and is replaced during that write can receive the cancel ([#6293](https://github.com/agent-of-empires/agent-of-empires/issues/6293)).
 
 ## POST /api/sessions/{id}/acp/subagents/{child_id}/cancel
 
