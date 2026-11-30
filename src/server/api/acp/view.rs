@@ -8,7 +8,9 @@ use crate::acp::protocol::{
 };
 use crate::acp::state::StartupCause;
 use crate::server::api::{find_instance, instance_exists};
-use crate::session::{Held, Instance, ResumeIntent, SessionStore, Status, Unserved, View};
+use crate::session::{
+    Held, Instance, ResumeIntent, SessionStore, Status, TerminalContextResume, Unserved, View,
+};
 
 use super::*;
 
@@ -840,6 +842,7 @@ async fn agent_terminal_plan(
     source_event_seq: u64,
 ) -> anyhow::Result<TerminalPlan> {
     use TerminalSwitchReason::*;
+    let mut resolved = None;
     if instance.terminal_rebind_pending {
         return Ok(
             if crate::agents::terminal_tool_for_acp_agent(agent).is_none() {
@@ -849,8 +852,18 @@ async fn agent_terminal_plan(
             },
         );
     }
-    // A stored conversation resumes whatever the agent's ACP transcript supports.
-    let resumes_earlier = instance.conversation_target().is_some();
+    // A stored conversation the Terminal launch itself would resume.
+    let resumes_earlier = instance.conversation_target().is_some()
+        && matches!(
+            instance.terminal_context_resume_cached_with(|| {
+                resolved.insert(crate::session::resume_profile_config(
+                    &instance.source_profile,
+                ))
+            }),
+            TerminalContextResume::Available
+                | TerminalContextResume::RuntimeCheckRequired
+                | TerminalContextResume::ForkPending
+        );
     if !instance.acp_transcript_cli_resumable(agent) {
         return Ok(if resumes_earlier {
             TerminalPlan::ResumesEarlier
@@ -4642,6 +4655,12 @@ mod tests {
             before_start_hook_env: Vec::new(),
             container_workdir: None,
         });
+        let mut copilot_sandboxed = sandboxed.clone();
+        copilot_sandboxed.id = uuid::Uuid::new_v4().to_string();
+        copilot_sandboxed.title = "copilot sandboxed".into();
+        copilot_sandboxed.tool = "copilot".into();
+        copilot_sandboxed.agent_name = Some("copilot".into());
+        copilot_sandboxed.agent_session_id = Some("copilot-thread".into());
         let mut bound = structured_claude_row("bound", path, Some("sid-bound"));
         let binding = asserted_claude_binding("sid-bound", path);
         bound.resume_intent = ResumeIntent::Use("sid-bound".into());
@@ -4653,7 +4672,7 @@ mod tests {
         let mut terminal = Instance::new("terminal", path);
         terminal.source_profile = "default".into();
 
-        let cases: [(&Instance, StatusCode, serde_json::Value); 9] = [
+        let cases: [(&Instance, StatusCode, serde_json::Value); 10] = [
             (
                 &no_tool,
                 StatusCode::OK,
@@ -4668,6 +4687,11 @@ mod tests {
                 &codex_stored,
                 StatusCode::OK,
                 serde_json::json!({"context": "continues", "reason": "earlier_conversation"}),
+            ),
+            (
+                &copilot_sandboxed,
+                StatusCode::OK,
+                serde_json::json!({"context": "starts_fresh", "reason": "agent_not_resumable", "container": "stopped"}),
             ),
             (
                 &unborn,
