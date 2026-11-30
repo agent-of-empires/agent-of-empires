@@ -77,6 +77,7 @@ mod resume;
 mod retroactive_capture;
 mod session_id;
 mod sid_persist;
+pub(crate) use sid_persist::fork_capture_gate;
 mod start;
 mod status;
 mod status_update;

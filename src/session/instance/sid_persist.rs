@@ -484,6 +484,23 @@ impl Instance {
     }
 }
 
+/// Whether a captured `sid` may commit over `intent`, and whether it completes
+/// a pending fork. A minting fork stays pending until its child is seen, so the
+/// parent id is refused; any other fork refuses capture entirely.
+pub(crate) fn fork_capture_gate(
+    intent: &ResumeIntent,
+    expected: &ConversationState,
+    sid: &str,
+) -> Option<bool> {
+    match intent {
+        ResumeIntent::Fork { from } if expected.awaits_fork_child() => {
+            (from != sid).then_some(true)
+        }
+        ResumeIntent::Fork { .. } => None,
+        _ => Some(false),
+    }
+}
+
 pub(crate) fn persist_session_with_storage(
     storage: &dyn crate::session::SessionStore,
     instance_id: &str,
@@ -510,19 +527,9 @@ pub(crate) fn persist_session_with_storage(
         if !expected.matches(instance) {
             return Ok(CaptureCommit::unapplied(SidWrite::Skipped));
         }
-        // A minting fork stays pending until its child is seen; the parent id
-        // is not the child.
-        let completes_fork = match &instance.resume_intent {
-            ResumeIntent::Fork { from } if expected.awaits_fork_child() => {
-                if from == session_id {
-                    return Ok(CaptureCommit::unapplied(SidWrite::Skipped));
-                }
-                true
-            }
-            ResumeIntent::Fork { .. } => {
-                return Ok(CaptureCommit::unapplied(SidWrite::Skipped));
-            }
-            _ => false,
+        let Some(completes_fork) = fork_capture_gate(&instance.resume_intent, expected, session_id)
+        else {
+            return Ok(CaptureCommit::unapplied(SidWrite::Skipped));
         };
         match &observation.guard {
             SessionIdGuard::OmpGeneration(generation)
