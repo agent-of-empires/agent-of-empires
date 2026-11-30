@@ -123,13 +123,16 @@ export const test = base.extend<LiveFixtures>({
         await attachServeLog(testInfo, readServeLog(handle.home)).catch(() => {});
       }
     }
-    // Read before stop() deletes HOME, so a teardown failure on a passing test can still attach it.
+    // A successful stop() deletes HOME, so snapshot first; a failed stop() keeps it, so re-read for its shutdown output.
     const logs = handles.map(({ handle }) => readServeLog(handle.home));
     const results = await Promise.allSettled(handles.map(({ handle }) => handle.stop()));
     const errors = results.flatMap((r) => (r.status === "rejected" ? [r.reason] : []));
     if (errors.length) {
       if (testInfo.status === testInfo.expectedStatus) {
-        for (const log of logs) await attachServeLog(testInfo, log).catch(() => {});
+        for (const [i, result] of results.entries()) {
+          const log = result.status === "rejected" ? readServeLog(handles[i].handle.home) : logs[i];
+          await attachServeLog(testInfo, log).catch(() => {});
+        }
       }
       throw new AggregateError(errors, "live server teardown failed");
     }
