@@ -151,7 +151,8 @@ fn compile_rules(agent: &str, rules: &[StatusRule]) -> Vec<CompiledRule> {
 /// Replace `profile`'s rules and aliases, leaving other profiles standing.
 /// Rules that all fail to compile leave no entry. A no-op when the inputs equal
 /// the last install, so a hot `resolve_config` neither recompiles nor re-warns.
-pub fn install_from_config(profile: &str, config: &crate::session::Config) {
+/// Returns whether it rebuilt.
+pub fn install_from_config(profile: &str, config: &crate::session::Config) -> bool {
     // An empty `source_profile` keys the resolved default profile, as lookups do.
     let profile = crate::session::config::effective_profile(profile);
     let mut installed = installed().lock().unwrap_or_else(|p| p.into_inner());
@@ -159,7 +160,7 @@ pub fn install_from_config(profile: &str, config: &crate::session::Config) {
         .get(&profile)
         .is_some_and(|last| last.matches(config))
     {
-        return;
+        return false;
     }
     // A rebuild cut short must not leave a record that makes the next call skip.
     installed.remove(&profile);
@@ -195,6 +196,7 @@ pub fn install_from_config(profile: &str, config: &crate::session::Config) {
     }
     installed.insert(profile, Installed::from_config(config));
     GENERATION.fetch_add(1, Ordering::Release);
+    true
 }
 
 /// Lets an agent's own rules outrank its `agent_detect_as` alias.
@@ -643,17 +645,19 @@ mod tests {
             "gen-agent",
             vec![rule(HookStatus::Running, Some("spin"), None)],
         );
-        install_from_config("generation-test", &config);
+        assert!(install_from_config("generation-test", &config));
         let installed = generation();
-        install_from_config("generation-test", &config);
-        assert_eq!(generation(), installed, "an identical install is a no-op");
-        install_from_config(
+        assert!(
+            !install_from_config("generation-test", &config),
+            "an identical install is a no-op"
+        );
+        assert!(install_from_config(
             "generation-test",
             &config_with_rules(
                 "gen-agent",
                 vec![rule(HookStatus::Error, Some("spin"), None)],
             ),
-        );
+        ));
         assert!(generation() > installed, "an edited rule moves it");
     }
 
