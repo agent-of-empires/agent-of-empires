@@ -346,7 +346,7 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("bin")).unwrap();
         std::fs::write(dir.path().join("bin/proxy"), "").unwrap();
         let manifest = "id = \"zeta-plugin\"\nname = \"Zeta\"\nversion = \"1.0.0\"\n\
-             api_version = 32\ncapabilities = [\"acp.agent.provide\"]\n\
+             api_version = 33\ncapabilities = [\"acp.agent.provide\"]\n\
              [[agent_integrations]]\ntool = \"zeta\"\n\
              [agent_integrations.acp]\nid = \"zeta\"\ndisplay_name = \"Zeta\"\n\
              failure_policy = \"refuse\"\n\
