@@ -674,8 +674,8 @@ mod tests {
         );
         assert_eq!(proxy.compat.agent_names, ["@acme/zeta-acp"]);
         assert_eq!(
-            proxy.compat.version_req.as_ref().unwrap().to_string(),
-            ">=2.0.0"
+            proxy.compat.min_version.as_ref().unwrap().to_string(),
+            "2.0.0"
         );
         assert_eq!(
             proxy
