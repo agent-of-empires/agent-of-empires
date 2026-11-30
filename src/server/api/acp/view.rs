@@ -1593,7 +1593,7 @@ async fn terminal_handoff_request(
                     }
                     Err(error) => return switch_unavailable(&error, SWITCH_UNAVAILABLE),
                 };
-            let (store, launch) = match launch_store_for(&state, &instance, launch).await {
+            let (store, launch) = match launch_store_for(&state, &launching, launch).await {
                 Ok(opened) => opened,
                 Err(response) => return response,
             };
