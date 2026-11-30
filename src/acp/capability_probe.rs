@@ -17,9 +17,10 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 pub async fn probe_agent(agent: &str) -> anyhow::Result<bool> {
     // Registry agents only.
     let registry = AgentRegistry::with_defaults();
-    let Some(mut spec) = registry.get(agent).cloned() else {
+    let Some(row) = registry.resolved(agent) else {
         return Ok(false);
     };
+    let mut spec = row.spec.clone();
     // Absent adapter would just ENOENT at exec; skip the spawn entirely.
     if !crate::cli::acp::command_present(&spec.command) {
         return Ok(false);
@@ -68,7 +69,7 @@ pub async fn probe_agent(agent: &str) -> anyhow::Result<bool> {
         artifact_dir: None,
         proxy: None,
         degraded: None,
-        adapter_compat: None,
+        adapter_compat: row.proxy.as_ref().map(|proxy| proxy.adapter.clone()),
         claude_store_pin: None,
         provider_routing: Vec::new(),
         mcp_credentials: Default::default(),
