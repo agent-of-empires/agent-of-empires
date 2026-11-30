@@ -66,8 +66,8 @@ fn status_icon(store: &SuggestionsFeed, item: &Item, theme: &Theme) -> (&'static
         Some(Status::Waiting) => (ICON_WAITING, style(theme.waiting)),
         Some(Status::Error | Status::Deleting) => (ICON_ERROR, style(theme.error)),
         Some(Status::Stopped) => (ICON_STOPPED, style(theme.dimmed)),
-        Some(Status::Unknown) => (ICON_UNKNOWN, style(theme.idle)),
-        Some(Status::Idle) | None => (ICON_IDLE, style(theme.idle)),
+        Some(Status::Idle) => (ICON_IDLE, style(theme.idle)),
+        Some(Status::Unknown) | None => (ICON_UNKNOWN, style(theme.waiting)),
     }
 }
 
@@ -3054,6 +3054,13 @@ mod tests {
         assert_eq!(start.initial_prompt, "final prompt");
     }
 
+    /// An open item whose Session reports `status`.
+    fn of_status(id: &str, status: &str) -> Item {
+        let mut it = item(id, Some("repo"), false);
+        it.started_session = started(id, status);
+        it
+    }
+
     fn started(id: &str, status: &str) -> Option<Started> {
         Some(Started {
             id: id.into(),
@@ -3083,22 +3090,67 @@ mod tests {
 
     #[test]
     fn a_row_glyph_shows_the_item_state_in_the_session_lists_vocabulary() {
-        let mut running = item("r", Some("repo"), false);
-        running.started_session = started("s1", "Running");
-        let open = item("o", Some("repo"), false);
+        let running = of_status("r", "Running");
         let mut stale = item("s", Some("repo"), false);
         stale.stale = true;
         let mut rig = view_with(
-            vec![running, open, stale, item("d", Some("repo"), true)],
+            vec![
+                running,
+                item("o", Some("repo"), false),
+                stale,
+                item("d", Some("repo"), true),
+                of_status("n", "not a status"),
+            ],
             idle_worker(),
         );
         press(&mut rig, KeyCode::Char('d'), true);
-        let text = render_text(&rig);
+        let text = render_sized(&rig, None, 100, 40);
         for (title, glyph) in [
             ("r", ICON_RUNNING),
             ("o", ICON_SUGGESTED),
             ("s", ICON_ERROR),
             ("d", ICON_STOPPED),
+            ("n", ICON_UNKNOWN),
+        ] {
+            assert!(
+                row(&text, &format!("ref-{title}")).starts_with(&format!("{glyph} ")),
+                "{title:?} should start with {glyph:?}: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_started_row_glyph_covers_every_session_state() {
+        let mut archived = of_status("h", "Idle");
+        archived
+            .started_session
+            .as_mut()
+            .expect("started above")
+            .archived = true;
+        let mut rig = view_with(
+            vec![
+                of_status("w", "Waiting"),
+                of_status("i", "Idle"),
+                of_status("t", "Stopped"),
+                archived,
+                of_status("b", "Idle"),
+                of_status("e", "Error"),
+                of_status("u", "Unknown"),
+            ],
+            idle_worker(),
+        );
+        rig.store
+            .blocked_prompts
+            .insert("b".into(), ("the prompt".into(), None));
+        let text = render_sized(&rig, None, 100, 40);
+        for (title, glyph) in [
+            ("w", ICON_WAITING),
+            ("i", ICON_IDLE),
+            ("t", ICON_STOPPED),
+            ("h", ICON_ARCHIVED_SECTION),
+            ("b", ICON_ERROR),
+            ("e", ICON_ERROR),
+            ("u", ICON_UNKNOWN),
         ] {
             assert!(
                 row(&text, &format!("ref-{title}")).starts_with(&format!("{glyph} ")),
