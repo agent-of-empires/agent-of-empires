@@ -151,8 +151,8 @@ Codecov gates web changes at 75% patch coverage and prevents a project drop
 beyond its threshold. Do not add tautological tests merely to move coverage.
 Codecov reports only when the vitest and both Playwright uploads land, which
 the change gate allows when a PR changes a non-Markdown file under `web/`, or any file under
-`acp-worker/` or `.github/`;
-nothing is carried forward.
+`acp-worker/` or `.github/`, or when the diff has 300 or more files or the
+gate fails; nothing is carried forward.
 
 Do not change git configuration without explicit approval. Adding a contributor
 fork remote for review is the only exception.
