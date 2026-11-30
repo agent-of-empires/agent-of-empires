@@ -250,6 +250,7 @@ pub fn run() -> Result<()> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::session::test_support::EnvGuard;
     use serial_test::serial;
     use std::os::unix::fs::PermissionsExt;
     use std::time::Instant;
@@ -280,20 +281,28 @@ mod tests {
     fn docker_probe_is_bounded() {
         let bin = TempDir::new().unwrap();
         let script = bin.path().join("docker");
-        std::fs::write(&script, "#!/bin/sh\nsleep 3\n").unwrap();
+        let marker = bin.path().join("finished");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\nsleep 5\ntouch '{}'\n", marker.display()),
+        )
+        .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let old_path = std::env::var_os("PATH").unwrap_or_default();
         let mut paths = vec![bin.path().to_path_buf()];
         paths.extend(std::env::split_paths(&old_path));
-        std::env::set_var("PATH", std::env::join_paths(paths).unwrap());
+        let _guard = EnvGuard::set(&[("PATH", std::env::join_paths(paths).unwrap())]);
 
         let start = Instant::now();
         let available = docker_available(Duration::from_millis(300));
         let elapsed = start.elapsed();
-        std::env::set_var("PATH", old_path);
 
         assert!(!available);
-        assert!(elapsed < Duration::from_secs(2), "probe took {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(3), "probe took {elapsed:?}");
+        assert!(
+            !marker.exists(),
+            "probe waited for the fake docker to finish"
+        );
     }
 }
