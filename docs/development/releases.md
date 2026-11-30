@@ -40,6 +40,8 @@ Dispatch skips `Deny advisories`: an old tag's `deny.toml` predates today's igno
 
 A tag that predates the smoke script skips the smoke test with a notice. The build checks out the requested tag and reads `[toolchain].channel` from its `rust-toolchain.toml`. Numeric pins are preserved. Historical tags using `stable` install the current stable compiler through the external setup action, without requiring helper files in the old tree. Such rebuilds do not reproduce the original compiler version.
 
+Rebuilding an already published tag re-drafts that release until `promote` succeeds. The CI-green gate also applies to rebuilds, so a tag whose `tests.yml` or `ci.yml` runs are older than GitHub's retention fails the gate.
+
 ## Bad release
 
 A release is published only after its binaries start and its checksums match, but a bad one can still ship. To pull it back:
