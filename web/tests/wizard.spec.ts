@@ -793,7 +793,7 @@ test.describe("View row", () => {
             .filter((e) => e.scrollWidth > e.clientWidth + 1 || e.scrollHeight > e.clientHeight + 1)
             .map((e) => e.textContent),
         );
-        expect(clipped).toEqual([]);
+        expect(clipped, "nothing in the reason is cut off").toEqual([]);
         const overflow = await page.evaluate(
           () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
         );

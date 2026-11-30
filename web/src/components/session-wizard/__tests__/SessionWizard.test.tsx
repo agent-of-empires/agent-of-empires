@@ -613,32 +613,28 @@ describe("SessionWizard rows", () => {
   const installCommand = () => screen.queryByTestId("wizard-structured-install-command");
   const showInstall = async () => fireEvent.click(await screen.findByRole("button", { name: "Show install command" }));
 
-  it("collapses the install command for another Agent", async () => {
-    vi.mocked(fetchProfileAgents).mockResolvedValue([missing("claude"), missing("aider")]);
-    renderWizard({ path: "/tmp/proj", tool: "claude" }, "default", true);
-    await showInstall();
-    expect(installCommand()?.textContent).toBe("npm i -g acp-claude");
-    fireEvent.click(screen.getByTestId("wizard-agent-row"));
-    fireEvent.click(screen.getByRole("button", { name: /^aider/ }));
-    fireEvent.click(screen.getByRole("button", { name: "Done" }));
-    expect(await screen.findByRole("button", { name: "Show install command" })).toBeTruthy();
-    expect(installCommand()).toBeNull();
-  });
-
-  it("hides the install command once the reason isn't a missing adapter", async () => {
+  // A Profile switch closes its panel first, so its settings land with the form up.
+  it("collapses the install command when the Profile's settings switch the Agent", async () => {
     vi.mocked(fetchProfiles).mockResolvedValueOnce([
       { name: "alpha", is_default: true },
       { name: "beta", is_default: false },
     ]);
-    vi.mocked(fetchProfileAgents).mockImplementation((profile) =>
-      Promise.resolve([profile === "beta" ? missing("claude", { acp_allowed: false }) : missing("claude")]),
+    vi.mocked(fetchProfileAgents).mockResolvedValue([missing("claude"), missing("aider")]);
+    let answerBeta!: (settings: Awaited<ReturnType<typeof fetchSettings>>) => void;
+    onTestFinished(() => void vi.mocked(fetchSettings).mockReset().mockResolvedValue({}));
+    vi.mocked(fetchSettings).mockImplementation((profile) =>
+      profile === "beta"
+        ? new Promise((resolve) => (answerBeta = resolve))
+        : Promise.resolve({ session: { default_tool: "claude" } } as never),
     );
-    renderWizard({ path: "/tmp/proj", tool: "claude" }, "alpha", true);
-    await showInstall();
+    renderWizard({ path: "/tmp/proj" }, "alpha", true);
     fireEvent.click(await screen.findByText("Profile"));
     fireEvent.click(screen.getByRole("radio", { name: /beta/ }));
-    expect(await screen.findByText(/^Structured view isn't allowed for claude/)).toBeTruthy();
-    expect(installCommand()).toBeNull();
+    await showInstall();
+    expect(installCommand()?.textContent).toBe("npm i -g acp-claude");
+    await act(async () => answerBeta({ session: { default_tool: "aider" } } as never));
+    await screen.findByText(/^aider's ACP adapter isn't installed/);
+    expect(installCommand(), "claude's open disclosure carried over to aider").toBeNull();
   });
 
   it("asks for the selected project's readiness, which counts its repository hooks", async () => {
