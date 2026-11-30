@@ -4660,7 +4660,7 @@ impl HomeView {
                         (Some("Attach"), Some("Live"))
                     }
                 }
-                Some(Item::Suggested { .. }) => (Some("Browse"), None),
+                Some(Item::Suggested { .. }) => (Some("Browse"), Some("Browse")),
                 None => (None, None),
             };
             // After another window took live control: its status, then the key that takes

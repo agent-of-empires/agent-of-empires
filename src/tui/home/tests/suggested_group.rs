@@ -197,6 +197,7 @@ fn selecting_the_row_shows_the_list_in_the_preview_pane() {
         "do it",
         "↵ browse",
         "↵ Browse",
+        "⇥  Browse",
     ] {
         assert!(text.contains(expected), "{expected:?}: {text}");
     }
@@ -206,11 +207,11 @@ fn selecting_the_row_shows_the_list_in_the_preview_pane() {
     assert!(!env.view.suggestions_pane_shown());
 }
 
-/// Enter or Right on the row moves the keys into the pane; Esc gives them back.
+/// Enter, Tab or Right on the row moves the keys into the pane; Esc gives them back.
 #[test]
 #[serial]
-fn enter_or_right_focuses_the_pane_and_esc_returns_to_the_row() {
-    for focus in [KeyCode::Enter, KeyCode::Right] {
+fn enter_tab_or_right_focuses_the_pane_and_esc_returns_to_the_row() {
+    for focus in [KeyCode::Enter, KeyCode::Tab, KeyCode::Right] {
         let mut env = create_test_env_with_sessions(1);
         env.view
             .suggestions_feed
