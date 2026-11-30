@@ -1331,18 +1331,22 @@ fn acp_env_name_ok(name: &str) -> bool {
         && !crate::agent_integration::acp_env_denied(name)
 }
 
-/// An npm package name: an optional `@scope/` then a nonblank name.
+/// An npm package name: an optional `@scope/` then a name, each made of URL-safe characters
+/// and not starting with `.` or `_`.
 fn acp_package_name_ok(package: &str) -> bool {
-    let name = match package.strip_prefix('@') {
-        Some(scoped) => match scoped.split_once('/') {
-            Some((scope, name)) if !scope.is_empty() => name,
-            _ => return false,
-        },
-        None => package,
+    let segment_ok = |segment: &str| {
+        !segment.starts_with(['.', '_'])
+            && !segment.is_empty()
+            && segment
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '~'))
     };
-    !matches!(name, "" | "." | "..")
-        && !name.contains(['/', '@'])
-        && !package.contains(char::is_whitespace)
+    match package.strip_prefix('@') {
+        Some(scoped) => scoped
+            .split_once('/')
+            .is_some_and(|(scope, name)| segment_ok(scope) && segment_ok(name)),
+        None => segment_ok(package),
+    }
 }
 
 /// A release asset or target name: one nonblank segment of printable characters.
