@@ -34,7 +34,7 @@ below. Never copy a title, body, branch name or log line into it.
 Before you put a value from GitHub into a shell command, check its form:
 a login matches `^[A-Za-z0-9-]+$` (bots end in `[bot]`), a test function
 matches `^[A-Za-z_][A-Za-z0-9_]*$`, a file path matches
-`^[A-Za-z0-9_./-]+$`, and a base branch name matches `^[A-Za-z0-9_./+-]+$`
+`^[A-Za-z0-9_./@-]+$`, and a base branch name matches `^[A-Za-z0-9_./+@-]+$`
 (percent-encode it in an API path). Drop a value that does not match.
 
 ## Writes this run may make
@@ -80,12 +80,13 @@ For each PR left, read its activity and its required checks once:
 ```sh
 gh pr view <n> -R $REPO --json commits,comments,reviews
 gh pr checks <n> -R $REPO --required --json name,bucket
-gh pr checks <n> -R $REPO --json name,bucket > checks-<n>.json
+gh pr checks <n> -R $REPO --json name,bucket,state > checks-<n>.json
 ```
 
 The third read, `checks-<n>.json`, lists every check on the current head, advisory ones
 included. Steps 4 and 5 use it: a "red check" there is any check whose
-`bucket` is `fail` or `cancel`, required or not.
+`bucket` is `fail` or `cancel`, or whose `state` is `STARTUP_FAILURE` (gh
+reports that one as `pending`), required or not.
 
 `gh pr checks --required` reports the current head's required checks only.
 Advisory checks (such as Tessl Reviewer) and runs superseded by a newer
