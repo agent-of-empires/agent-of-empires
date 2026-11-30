@@ -2,7 +2,8 @@ import { useEffect, useMemo, useState } from "react";
 import { fetchProfiles, fetchSettings, getSettingsSchema, updateSettings } from "../lib/api";
 import { reportError, reportInfo } from "../lib/toastBus";
 import type { CommandAction } from "../components/command-palette/types";
-import { PANEL_SETTING_FIELDS } from "../lib/panelDefaults";
+import { isTabId } from "../components/settings/settingsTabs";
+import { tabOf } from "../components/settings/settingsSearchIndex";
 import type { SettingsFieldDescriptor } from "../lib/types";
 
 interface Args {
@@ -11,11 +12,9 @@ interface Args {
   onOpenSettingsTab: (tab: string) => void;
 }
 
-function tabFor({ section, field }: SettingsFieldDescriptor): string {
-  if (section === "web")
-    return (PANEL_SETTING_FIELDS as readonly string[]).includes(field) ? "panels" : "notifications";
-  if (section === "acp") return "structured-view";
-  return section;
+/** Sections without a `SECTION_TO_TAB` entry jump to a same-named tab when one exists. */
+function tabFor(f: SettingsFieldDescriptor): string | undefined {
+  return tabOf(f) ?? (isTabId(f.section) ? f.section : undefined);
 }
 
 export function useSettingsCommands({ open, readOnly, onOpenSettingsTab }: Args): CommandAction[] {
@@ -51,6 +50,8 @@ export function useSettingsCommands({ open, readOnly, onOpenSettingsTab }: Args)
     const actions: CommandAction[] = [];
     for (const f of schema) {
       if (f.web_write.policy === "local_only") continue;
+      const tab = tabFor(f);
+      if (!tab) continue;
 
       const sectionValues = (values[f.section] ?? {}) as Record<string, unknown>;
       const current = sectionValues[f.field];
@@ -101,7 +102,7 @@ export function useSettingsCommands({ open, readOnly, onOpenSettingsTab }: Args)
         subtitle: `Opens settings · ${f.category}`,
         group: "Settings",
         keywords,
-        perform: () => onOpenSettingsTab(tabFor(f)),
+        perform: () => onOpenSettingsTab(tab),
       });
     }
     return actions;

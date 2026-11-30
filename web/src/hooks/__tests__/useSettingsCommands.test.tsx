@@ -24,6 +24,7 @@ function field(
   widget: SettingsWidget,
   web_write: SettingsWebWritePolicy,
   profile_overridable = true,
+  web_tab?: string,
 ): SettingsFieldDescriptor {
   return {
     section,
@@ -36,6 +37,7 @@ function field(
     profile_overridable,
     validation: { rule: "none" },
     advanced: false,
+    web_tab,
   };
 }
 
@@ -46,7 +48,9 @@ const SCHEMA: SettingsFieldDescriptor[] = [
   field("acp", "replay", { kind: "select", options: [] }, { policy: "allow" }),
   field("session", "secret", { kind: "toggle" }, { policy: "local_only", reason: "x" }),
   field("telemetry", "enabled", { kind: "toggle" }, { policy: "allow" }, false),
-  field("web", "auto_open_diff_pane", { kind: "toggle" }, { policy: "allow" }, false),
+  field("web", "auto_open_diff_pane", { kind: "toggle" }, { policy: "allow" }, false, "panels"),
+  field("serve", "funnel_port", { kind: "text" }, { policy: "allow" }),
+  field("status_hooks", "on_idle", { kind: "text" }, { policy: "allow" }),
 ];
 
 beforeEach(() => {
@@ -65,7 +69,7 @@ async function render(overrides: Partial<Parameters<typeof useSettingsCommands>[
   const hook = renderHook((args: Parameters<typeof useSettingsCommands>[0]) => useSettingsCommands(args), {
     initialProps: { open: true, readOnly: false, onOpenSettingsTab, ...overrides },
   });
-  await waitFor(() => expect(hook.result.current.length).toBe(6));
+  await waitFor(() => expect(hook.result.current.length).toBe(7));
   const action = (id: string) => hook.result.current.find((a) => a.id === id);
   await waitFor(() =>
     expect(action("setting:worktree.auto_cleanup")?.subtitle).toBe(
@@ -153,6 +157,9 @@ describe("useSettingsCommands", () => {
     expect(onOpenSettingsTab).toHaveBeenCalledWith("security");
     action("setting:telemetry.enabled")?.perform();
     expect(onOpenSettingsTab).toHaveBeenCalledWith("telemetry");
+    action("setting:serve.funnel_port")?.perform();
+    expect(onOpenSettingsTab).toHaveBeenCalledWith("updates");
+    expect(action("setting:status_hooks.on_idle")).toBeUndefined();
     expect(updateSettings).not.toHaveBeenCalled();
   });
 

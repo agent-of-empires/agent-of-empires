@@ -1,8 +1,7 @@
-import { PANEL_SETTING_FIELDS } from "../../lib/panelDefaults";
 import type { SettingsFieldDescriptor } from "../../lib/types";
-import type { TabId } from "../SettingsView";
 import { groupSidebar, type SidebarItem } from "./settingsSidebar";
 import { SETTINGS_SEARCH_ROWS, type SettingsSearchRow } from "./settingsSearchRows";
+import { isTabId, type TabId } from "./settingsTabs";
 
 // Section to settings tab; sections without a web tab are not searchable.
 export const SECTION_TO_TAB: Record<string, TabId> = {
@@ -21,10 +20,14 @@ export const SECTION_TO_TAB: Record<string, TabId> = {
   mcp: "mcp",
 };
 
-/** The tab that renders a field: its section's, unless the field is shown on another tab. */
-export function tabOf(d: Pick<SettingsFieldDescriptor, "section" | "field">): TabId | undefined {
-  if (d.section === "web" && (PANEL_SETTING_FIELDS as readonly string[]).includes(d.field)) return "panels";
-  return SECTION_TO_TAB[d.section];
+/** The tab that renders a field: its `web_tab` when the dashboard knows it, else its section's. */
+export function tabOf(d: Pick<SettingsFieldDescriptor, "section" | "web_tab">): TabId | undefined {
+  return isTabId(d.web_tab) ? d.web_tab : SECTION_TO_TAB[d.section];
+}
+
+/** Names of `section` fields rendered on `tab`. */
+export function fieldsOnTab(schema: SettingsFieldDescriptor[], section: string, tab: TabId): string[] {
+  return schema.filter((d) => d.section === section && tabOf(d) === tab).map((d) => d.field);
 }
 
 interface HitBase {

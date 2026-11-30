@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { buildSettingsSearchIndex, type SettingsSearchHit } from "../settingsSearchIndex";
 import type { SettingsSearchRow } from "../settingsSearchRows";
 import type { SidebarItem } from "../settingsSidebar";
-import type { TabId } from "../../SettingsView";
+import type { TabId } from "../settingsTabs";
 import { descriptor } from "./fixtures";
 
 const tab = (id: TabId, label: string, extra: Partial<SidebarItem> = {}): SidebarItem =>
@@ -32,7 +32,7 @@ describe("buildSettingsSearchIndex", () => {
           descriptor({ section: "sandbox", field: "enabled_by_default", label: "Enabled by Default" }),
           descriptor({ section: "acp", field: "show_tool_durations", label: "Show tool-call durations" }),
           descriptor({ section: "web", field: "notify_on_idle", label: "Notify on idle" }),
-          descriptor({ section: "web", field: "auto_open_diff_pane", label: "Open the diff panel" }),
+          descriptor({ section: "web", field: "auto_open_diff_pane", label: "Open the diff panel", web_tab: "panels" }),
         ],
         SIDEBAR,
       ),
@@ -48,6 +48,21 @@ describe("buildSettingsSearchIndex", () => {
     expect(index.find((h) => h.section === "acp")?.tab).toBe("structured-view");
     expect(index.find((h) => h.field === "notify_on_idle")?.tab).toBe("notifications");
     expect(index.find((h) => h.section === "sandbox")?.tab).toBe("sandbox");
+  });
+
+  it("honors a known web_tab and falls back to the section tab for an unknown one", () => {
+    const index = settings(
+      buildSettingsSearchIndex(
+        [
+          descriptor({ section: "web", field: "a", label: "A", web_tab: "panels" }),
+          descriptor({ section: "web", field: "b", label: "B", web_tab: "not-a-tab" }),
+          descriptor({ section: "web", field: "c", label: "C" }),
+          descriptor({ section: "serve", field: "d", label: "D" }),
+        ],
+        [...SIDEBAR, tab("updates", "Updates")],
+      ),
+    );
+    expect(index.map((h) => h.tab)).toEqual(["panels", "notifications", "notifications", "updates"]);
   });
 
   it("skips local_only fields and fields on a page the sidebar lacks, so every hit can jump", () => {
