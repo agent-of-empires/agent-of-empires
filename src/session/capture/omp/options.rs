@@ -138,6 +138,60 @@ pub(crate) fn strip_startup_messages(command: &[String], extra_args: &str) -> Op
     Some(kept.join(" "))
 }
 
+/// `command` with a trailing positional message removed, keeping the program word, every
+/// option and every option value with its original quoting.
+///
+/// A stored command can carry the prompt itself (`omp --model haiku 'review this'`), which
+/// `strip_startup_messages` never sees because it only rewrites the appended arguments.
+/// Only the trailing run of positional words is dropped: a wrapper or assignment in front of
+/// the program (`env FOO=1 omp --yolo`) is not a message.
+///
+/// `None` means the argv could not be read, so the caller keeps it verbatim.
+pub(crate) fn strip_startup_prompt(command: &str) -> Option<String> {
+    let words = inspect_shell_syntax(command).ok()?;
+    let argv = shell_words::split(command).ok()?;
+    if words.len() != argv.len() || argv.is_empty() {
+        return None;
+    }
+    // (keep, index): an option value and the first word are kept wherever they sit.
+    let mut kept: Vec<(&str, bool)> = Vec::new();
+    let mut pending: Option<&str> = None;
+    let mut index = 0;
+    while index < argv.len() {
+        let word = argv[index].as_str();
+        let raw = &command[words[index].start..words[index].end];
+        if let Some(flag) = pending {
+            pending = None;
+            if omp_flag_takes_value(flag, Some(word)) {
+                kept.push((raw, true));
+                index += 1;
+                continue;
+            }
+        }
+        if word == "--" {
+            break;
+        }
+        if index == 0 || (word.starts_with('-') && word != "-") {
+            kept.push((raw, true));
+            if index > 0 {
+                pending = Some(word);
+            }
+        } else {
+            kept.push((raw, false));
+        }
+        index += 1;
+    }
+    while kept.last().is_some_and(|(_, keep)| !keep) {
+        kept.pop();
+    }
+    Some(
+        kept.iter()
+            .map(|(raw, _)| *raw)
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+}
+
 /// The word at `index` of the launch command followed by the extra arguments,
 /// as its decoded token and as the text to write back: extra words keep their
 /// original quoting, so a quoted `"--model"` is still recognized as an option.
@@ -452,6 +506,32 @@ mod tests {
         }
         // Opaque argv is left verbatim rather than guessed at.
         assert_eq!(strip_alone("--model $MODEL 'hi'"), None);
+    }
+
+    #[test]
+    fn a_stored_command_drops_its_trailing_message_and_keeps_its_options() {
+        for (command, expected) in [
+            ("omp", "omp"),
+            ("omp 'review this patch'", "omp"),
+            ("omp --model haiku 'review this patch'", "omp --model haiku"),
+            // A quoted option word keeps its quoting, as in the appended arguments.
+            (
+                "omp \"--model\" 'haiku value' 'hi'",
+                "omp \"--model\" 'haiku value'",
+            ),
+            ("omp --yolo", "omp --yolo"),
+            // A wrapper in front of the program is not a message, a turn after it is.
+            ("env FOO=1 omp --yolo 'hi'", "env FOO=1 omp --yolo"),
+            ("omp -- 'hi'", "omp"),
+        ] {
+            assert_eq!(
+                strip_startup_prompt(command).as_deref(),
+                Some(expected),
+                "{command}"
+            );
+        }
+        // Opaque argv is left verbatim rather than guessed at.
+        assert_eq!(strip_startup_prompt("omp --model $MODEL 'hi'"), None);
     }
 
     #[test]

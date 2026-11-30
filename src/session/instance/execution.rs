@@ -2968,6 +2968,14 @@ fn managed_argument_policy(agent: &AgentDef<'_>) -> ManagedArgumentPolicy {
     }
 }
 
+/// Whether a managed agent reads a bare word as a turn, by the same rule
+/// `managed_argument_policy` applies: its declared capture backend first, then its name.
+/// Session launch filtering and managed validation share this so a launch is validated under
+/// one grammar and rewritten under the same one.
+pub(super) fn follows_omp_argv_contract(agent: &AgentDef<'_>) -> bool {
+    managed_argument_policy(agent) == ManagedArgumentPolicy::Omp
+}
+
 /// The resume contract a recorded binding answers to: whether its identity
 /// declares resume, and the capture backend that identity names.
 fn resume_contract(

@@ -1321,13 +1321,29 @@ impl Instance {
         )
     }
 
-    /// Whether this launch follows OMP's argv contract, as
-    /// `managed_argument_policy` decides: the `omp` tool, whose plugin
-    /// declaration may capture through the hook sidecar, or any declaration that
-    /// names OMP's capture backend.
+    /// Whether this launch follows OMP's argv contract, by the rule managed validation uses
+    /// (`follows_omp_argv_contract`): the effective agent's declared capture backend first,
+    /// then its name.
     fn launches_omp_argv(&self) -> bool {
-        self.tool == "omp"
-            || self.resolved_capture_backend() == Some(crate::agents::SessionCaptureBackend::Omp)
+        if let Some(backend) = self.resolved_capture_backend() {
+            return backend == crate::agents::SessionCaptureBackend::Omp;
+        }
+        crate::agents::get_agent(&self.tool)
+            .or_else(|| {
+                crate::plugin::bundled_agents::definitions().find(|agent| agent.name == self.tool)
+            })
+            .is_some_and(super::execution::follows_omp_argv_contract)
+    }
+
+    /// The stored command with a positional startup prompt removed, for a relaunch that
+    /// replays a conversation which already received it. A declaration or override can carry
+    /// the prompt in its own argv (`omp --model haiku 'review this patch'`), not only in
+    /// `extra_args`, and the frozen command would otherwise send that turn again.
+    fn launch_base_command(&self, supplied: String) -> String {
+        if !self.launches_omp_argv() || !self.conversation_state().replays_startup_prompt() {
+            return supplied;
+        }
+        crate::session::capture::strip_startup_prompt(&supplied).unwrap_or(supplied)
     }
 
     /// Launch arguments for this launch. `omp` sends a bare word as a turn, so a
@@ -1528,7 +1544,7 @@ impl Instance {
             // The guard is about the text the user or declaration wrote, before
             // AoE renders and pins it: quoting AoE adds for a model value or a
             // program path is not a shell construct.
-            let supplied = self.get_launch_command();
+            let supplied = self.launch_base_command(self.get_launch_command());
             let guarded = appended_flag_invocation(&supplied, &self.extra_args);
             let launch_cmd =
                 self.freeze_native_invocation(supplied.clone(), execution, None, launch_context)?;
@@ -1814,7 +1830,7 @@ impl Instance {
                     // A blank stored command can still select an approved
                     // declaration whose command carries an assignment and fixed
                     // arguments; the binary alone would drop them.
-                    let supplied = self.get_launch_command();
+                    let supplied = self.launch_base_command(self.get_launch_command());
                     let guarded = appended_flag_invocation(&supplied, &self.extra_args);
                     let mut cmd = self.freeze_native_invocation(
                         supplied.clone(),
@@ -1925,7 +1941,7 @@ impl Instance {
                 }),
             }
         } else {
-            let supplied = self.command.clone();
+            let supplied = self.launch_base_command(self.command.clone());
             let guarded = appended_flag_invocation(&supplied, &self.extra_args);
             let mut cmd = self.freeze_native_invocation(
                 supplied.clone(),
@@ -3892,6 +3908,29 @@ sandbox = "unsupported"
         assert!(command.contains(&format!("--resume {sid}")), "{command}");
         assert!(command.contains("--model haiku"), "{command}");
         assert!(!command.contains("Reply with exactly"), "{command}");
+
+        // A stored command can carry the turn itself, not only the appended arguments: the
+        // first launch sends it and a relaunch that replays the conversation does not.
+        let mut stored = resumed.clone();
+        stored.command = "omp --model haiku 'Reply with exactly: ok'".into();
+        stored.extra_args = String::new();
+        let command = stored
+            .prepare_launch_command(stored.conversation_state())
+            .unwrap()
+            .command
+            .expect("resume command");
+        assert!(command.contains(&format!("--resume {sid}")), "{command}");
+        assert!(command.contains("--model haiku"), "{command}");
+        assert!(!command.contains("Reply with exactly"), "{command}");
+
+        let mut first = tool_instance("omp", project.to_str().unwrap());
+        first.command = "omp --model haiku 'Reply with exactly: ok'".into();
+        let command = first
+            .prepare_launch_command(first.conversation_state())
+            .unwrap()
+            .command
+            .expect("fresh launch command");
+        assert!(command.contains("Reply with exactly"), "{command}");
     }
 
     #[test]
