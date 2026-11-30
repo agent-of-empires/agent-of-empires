@@ -43,7 +43,7 @@ in.
     </td>
     <td align="center" valign="middle">
       <img src="docs/assets/web-mobile.gif" alt="Web dashboard on a phone" width="200">
-      <br><sub><b>Phone</b>: structured view</sub>
+      <br><sub><b>Phone</b>: Claude Code in the terminal view</sub>
     </td>
   </tr>
 </table>

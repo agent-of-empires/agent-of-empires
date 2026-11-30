@@ -1,12 +1,14 @@
-// Record the web dashboard demo GIFs (desktop + mobile) against a real
-// `aoe serve` backend driving a real Claude Code session in the structured
-// (ACP) view. Each recording: open the dashboard, create a Claude Code
-// session through the wizard, send a message, and show the session's status
-// update in the sidebar.
+// Record the web dashboard demo GIFs against a real `aoe serve` backend.
+// Desktop: create a Claude Code session in the structured (ACP) view through
+// the wizard, send a message, and show its status update in the sidebar.
+// Mobile, at full-screen iPhone 16 size: open the Claude Code terminal
+// sessions that record-tui-demo.mjs uses (create them and send their tasks as
+// in its step 4), watch one work in the terminal view, send it a follow-up
+// from the compose sheet, and check the others from the session drawer.
 //
 // Usage:
 //   node web/scripts/record-web-demo.mjs --viewport desktop|mobile \
-//     --project /abs/path/to/repo [--port 8182] [--out path.gif]
+//     [--project /abs/path/to/repo] [--port 8182] [--out path.gif]
 //
 // Recipe (the script does not stand up the backend):
 //   1. Build with the web dashboard:           cargo build --release --features web
@@ -51,7 +53,7 @@ const isMobile = viewport === "mobile";
 const port = Number(args.port ?? 8182);
 const baseUrl = `http://127.0.0.1:${port}`;
 const project = args.project;
-if (!project) throw new Error("pass --project /abs/path/to/repo (must be in the wizard's Recent list)");
+if (!project && !isMobile) throw new Error("pass --project /abs/path/to/repo (must be in the wizard's Recent list)");
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(__dirname, "..", "..");
 const outGif = args.out ?? join(repoRoot, "docs", "assets", `web-${viewport}.gif`);
@@ -76,14 +78,21 @@ const runOrThrow = (cmd, cmdArgs) => {
   if (r.status !== 0) throw new Error(`${cmd} exited with code ${r.status}`);
 };
 
-const sizeOpts = isMobile ? devices["iPhone 13"] : { viewport: { width: 1280, height: 800 }, deviceScaleFactor: 2 };
+// The full iPhone 16 screen (393x852), as the installed dashboard app fills it.
+const phone = { width: 393, height: 852 };
+const sizeOpts = isMobile
+  ? { ...devices["iPhone 16"], viewport: phone, screen: phone }
+  : { viewport: { width: 1280, height: 800 }, deviceScaleFactor: 2 };
 
 const browser = await chromium.launch({ args: ["--no-sandbox"] });
 const context = await browser.newContext({
   ...sizeOpts,
-  // Match the iPhone 13 viewport height so there is no letterbox padding.
-  recordVideo: { dir: recDir, size: isMobile ? { width: 390, height: 664 } : { width: 1280, height: 800 } },
+  recordVideo: { dir: recDir, size: isMobile ? phone : { width: 1280, height: 800 } },
 });
+// A larger terminal font than the 8px default, as set under Settings >
+// Terminal, so the terminal stays legible at README size.
+if (isMobile)
+  await context.addInitScript(() => localStorage.setItem("aoe-web-settings", JSON.stringify({ mobileFontSize: 12 })));
 const page = await context.newPage();
 
 await page.goto(baseUrl, { waitUntil: "networkidle" });
@@ -94,84 +103,109 @@ if (await notNow.count())
     .first()
     .click()
     .catch(() => {});
-// The phone layout shows an install-for-notifications banner; close it so it
-// does not cover the top of every frame.
-const hideBanner = page.getByRole("button", { name: "Hide notification steps" });
-if (await hideBanner.count())
-  await hideBanner
-    .first()
-    .click()
-    .catch(() => {});
-// Hold on the dashboard a moment so the starting point reads before the wizard.
-await sleep(1500);
-
-// === Create a Claude Code session via the wizard ===
-await page
-  .getByRole("button", { name: /Pick a project/i })
-  .first()
-  .click();
-await sleep(900);
-// Pick it inside the wizard: the sidebar lists the same path behind the overlay.
-await page.getByRole("dialog").getByText(project, { exact: true }).first().click();
-await sleep(700);
-const title = page.getByPlaceholder(/Auto-generated/i);
-if (await title.count()) await title.first().fill("Claude Code");
-await sleep(500);
-// The Agent row defaults to the profile's default tool; pick claude only if offered as a button.
-const claudeButton = page.getByRole("button", { name: "claude", exact: true });
-if (await claudeButton.count()) {
-  await claudeButton.first().click();
-  await sleep(700);
-}
-const idsBefore = new Set((await listSessions()).map((s) => s.id));
-await page
-  .getByRole("button", { name: /Launch session/i })
-  .first()
-  .click();
-
-// Wait for the new session to appear and its structured view to be ready
-// (agent Idle + composer visible). Track it by id so a stray pre-existing
-// session never confuses the status waits.
-const composer = page.getByPlaceholder(/Send a message/i).first();
-let sessionId = null;
-for (let i = 0; i < 40; i++) {
-  await sleep(1000);
-  const fresh = (await listSessions()).find((s) => !idsBefore.has(s.id));
-  if (fresh) sessionId = fresh.id;
-  if (
-    sessionId &&
-    (await statusOf(sessionId)) === "Idle" &&
-    (await composer.count()) &&
-    (await composer.isVisible().catch(() => false))
-  )
-    break;
-}
-await sleep(1500);
-
-// === Send a message and watch the status update in the sidebar ===
-await composer.click();
-await composer.fill("In one sentence, what does the README in this repo say?");
-await sleep(700);
-await page.getByRole("button", { name: "Send message" }).first().click();
-await sleep(1800); // status flips to Running
-
-if (isMobile) {
-  // Reveal the sidebar so the session's Running status is visible.
-  const toggle = page.getByRole("button", { name: "Show sessions" });
-  if (await toggle.count()) {
-    await toggle
+// The phone layout shows an install-for-notifications banner (in the session
+// drawer once it opens); close it so it does not cover the frame.
+const hideBanner = async () => {
+  const hide = page.getByRole("button", { name: "Hide notification steps" });
+  if (await hide.count())
+    await hide
       .first()
       .click()
       .catch(() => {});
-    await sleep(2800);
+};
+await hideBanner();
+if (isMobile) {
+  const showSessions = async () => {
+    await page.getByRole("button", { name: "Show sessions" }).first().click();
+    await sleep(300);
+    await hideBanner();
+    await sleep(1900);
+  };
+  const statusByTitle = async (title) => (await listSessions()).find((s) => s.title === title)?.status;
+
+  await sleep(800);
+  // === The agents already working, from the session drawer ===
+  await showSessions();
+
+  // === Watch one work in its terminal ===
+  const watched = args.session ?? "Delete endpoint";
+  await page.getByText(watched, { exact: true }).first().click();
+  // Wait for the turn to finish so the follow-up is sent, not queued.
+  for (let i = 0; i < 30; i++) {
+    await sleep(1000);
+    if (i > 5 && (await statusByTitle(watched)) === "Idle") break;
   }
-  for (let i = 0; i < 24; i++) {
-    await sleep(800);
-    if ((await statusOf(sessionId)) === "Idle" && i > 2) break;
+  await sleep(800);
+
+  // === Send a follow-up from the compose sheet ===
+  await page.getByRole("button", { name: "Compose" }).first().click();
+  await sleep(700);
+  await page.getByRole("textbox", { name: "Message" }).pressSequentially("Now add a test for it.", { delay: 45 });
+  await sleep(600);
+  await page.getByRole("button", { name: "Send", exact: true }).first().click();
+  for (let i = 0; i < 8; i++) {
+    await sleep(1000);
+    if (i > 3 && (await statusByTitle(watched)) === "Idle") break;
   }
-  await sleep(2500);
+
+  // === Back to the drawer to check on the others ===
+  await showSessions();
+  await sleep(1500);
 } else {
-  // Desktop keeps the sidebar visible; just let the answer stream in.
+  // Hold on the dashboard a moment so the starting point reads before the wizard.
+  await sleep(1500);
+
+  // === Create a Claude Code session via the wizard ===
+  await page
+    .getByRole("button", { name: /Pick a project/i })
+    .first()
+    .click();
+  await sleep(900);
+  // Pick it inside the wizard: the sidebar lists the same path behind the overlay.
+  await page.getByRole("dialog").getByText(project, { exact: true }).first().click();
+  await sleep(700);
+  const title = page.getByPlaceholder(/Auto-generated/i);
+  if (await title.count()) await title.first().fill("Claude Code");
+  await sleep(500);
+  // The Agent row defaults to the profile's default tool; pick claude only if offered as a button.
+  const claudeButton = page.getByRole("button", { name: "claude", exact: true });
+  if (await claudeButton.count()) {
+    await claudeButton.first().click();
+    await sleep(700);
+  }
+  const idsBefore = new Set((await listSessions()).map((s) => s.id));
+  await page
+    .getByRole("button", { name: /Launch session/i })
+    .first()
+    .click();
+
+  // Wait for the new session to appear and its structured view to be ready
+  // (agent Idle + composer visible). Track it by id so a stray pre-existing
+  // session never confuses the status waits.
+  const composer = page.getByPlaceholder(/Send a message/i).first();
+  let sessionId = null;
+  for (let i = 0; i < 40; i++) {
+    await sleep(1000);
+    const fresh = (await listSessions()).find((s) => !idsBefore.has(s.id));
+    if (fresh) sessionId = fresh.id;
+    if (
+      sessionId &&
+      (await statusOf(sessionId)) === "Idle" &&
+      (await composer.count()) &&
+      (await composer.isVisible().catch(() => false))
+    )
+      break;
+  }
+  await sleep(1500);
+
+  // === Send a message and watch the status update in the sidebar ===
+  await composer.click();
+  await composer.fill("In one sentence, what does the README in this repo say?");
+  await sleep(700);
+  await page.getByRole("button", { name: "Send message" }).first().click();
+  await sleep(1800); // status flips to Running
+
+  // The sidebar stays visible; let the answer stream in.
   for (let i = 0; i < 24; i++) {
     await sleep(800);
     if ((await statusOf(sessionId)) === "Idle" && i > 4) break;
@@ -192,10 +226,21 @@ const webmPath = join(recDir, webm);
 console.log("recorded:", webmPath);
 
 const palette = join(recDir, "palette.png");
-const fps = 12;
-const ss = "0.7"; // trim the initial page-load lead-in (keep a little dashboard dwell)
-const filters = `fps=${fps},scale=${isMobile ? 360 : 960}:-1:flags=lanczos`;
-runOrThrow("ffmpeg", ["-y", "-ss", ss, "-i", webmPath, "-vf", `${filters},palettegen=max_colors=128`, palette]);
+// The phone terminal redraws most of the frame, so it gets a lower rate and width to keep the GIF small.
+const fps = isMobile ? 8 : 12;
+// Trim the page-load lead-in; on the phone also the notifications banner before it closes.
+const ss = isMobile ? "2.0" : "0.7";
+const filters = `fps=${fps},scale=${isMobile ? 300 : 960}:-1:flags=lanczos`;
+runOrThrow("ffmpeg", [
+  "-y",
+  "-ss",
+  ss,
+  "-i",
+  webmPath,
+  "-vf",
+  `${filters},palettegen=max_colors=${isMobile ? 96 : 128}`,
+  palette,
+]);
 runOrThrow("ffmpeg", [
   "-y",
   "-ss",
