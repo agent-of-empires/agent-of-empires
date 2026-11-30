@@ -191,7 +191,7 @@ fn resolve_beneath(root: &Path, rel: &str) -> Result<String, String> {
         .map_err(|_| format!("proxy command {rel:?} resolves to a path that is not valid UTF-8"))
 }
 
-fn builtin_env(spec: &AgentSpec) -> AcpEnv {
+pub(crate) fn builtin_env(spec: &AgentSpec) -> AcpEnv {
     AcpEnv {
         allowlist: spec.env_allowlist.clone().unwrap_or_default(),
         host_only: Vec::new(),

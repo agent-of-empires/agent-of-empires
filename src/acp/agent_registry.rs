@@ -87,6 +87,13 @@ impl AgentRegistry {
         registry
     }
 
+    /// The env a takeover of `tool` keeps when it declares none.
+    pub(crate) fn builtin_env_for(tool: &str) -> Option<aoe_plugin_api::agent_integration::AcpEnv> {
+        let registry = Self::builtin();
+        let agent = registry.paired_agent(tool)?;
+        Some(crate::acp::resolved_agent::builtin_env(&agent.spec))
+    }
+
     fn builtin() -> Self {
         let claude_install = install_hint_for("claude-agent-acp").unwrap_or("(see project docs)");
         let claude_description =
