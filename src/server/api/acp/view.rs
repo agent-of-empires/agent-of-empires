@@ -1247,26 +1247,6 @@ fn fresh_terminal_target(
     state
 }
 
-/// Applies a pending agent switch to the row's terminal tool and launch command, as retirement
-/// does; the sandbox pre-flight applies it to a copy.
-fn rebind_for_terminal(
-    row: &mut Instance,
-) -> Result<(), crate::session::LifecycleReservationError> {
-    let tool = row
-        .agent_name
-        .as_deref()
-        .and_then(crate::agents::terminal_tool_for_acp_agent)
-        .ok_or(crate::session::LifecycleReservationError::Superseded)?;
-    row.rebind_terminal_tool_fresh(tool);
-    let config = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
-        &row.source_profile,
-        row.repo_config_path(),
-    );
-    let yolo = row.yolo_mode;
-    crate::session::builder::apply_agent_launch_config(row, &config.session, "", "", Some(yolo));
-    Ok(())
-}
-
 fn record_retired_handoff_in(
     native: &crate::server::session_store::NativeSessionStore,
     session_id: &str,
@@ -1319,7 +1299,7 @@ fn record_retired_handoff_in(
                     .as_ref()
                     .is_some_and(|target| target.intent == ResumeIntent::Cleared);
                 if row.terminal_rebind_pending {
-                    rebind_for_terminal(row)?;
+                    row.rebind_for_terminal_launch()?;
                 }
                 // Rebuild the recorded choice from the retired row.
                 let terminal = row.conversation_state();
@@ -1592,9 +1572,10 @@ async fn terminal_handoff_request(
             let mut launching = instance.clone();
             if launching.terminal_rebind_pending {
                 // Admit the destination tool, which retirement would otherwise set later.
-                if let Err(error) = rebind_for_terminal(&mut launching) {
+                if let Err(error) = launching.rebind_for_terminal_launch() {
                     return (StatusCode::CONFLICT, format!("{error:#}")).into_response();
                 }
+                launching.terminal_destination_preflight = true;
             }
             drop(exclusion);
             let launch =
@@ -4860,6 +4841,47 @@ mod tests {
         assert_eq!(stored.view, View::Structured);
         assert!(stored.terminal_handoff.is_none());
         assert!(stored.terminal_rebind_pending);
+        assert_eq!(stored.tool, "claude");
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_pending_agent_rebind_replaces_an_existing_source_container() -> anyhow::Result<()> {
+        let home = crate::session::test_support::isolate_app_dir();
+        let (_runtime, calls) =
+            crate::session::test_support::existing_container_runtime(home.path(), "claude");
+        let project = tempfile::tempdir()?;
+        let mut row = structured_claude_row("rebound", project.path().to_str().unwrap(), None);
+        crate::session::test_support::sandbox_needing_login(home.path(), &mut row);
+        row.agent_name = Some("codex".into());
+        row.terminal_rebind_pending = true;
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state =
+            crate::server::test_support::build_native_test_app_state(vec![row.clone()]).await;
+
+        let response = acp_disable(
+            State(state.clone()),
+            Path(row.id.clone()),
+            axum::body::Bytes::new(),
+        )
+        .await
+        .into_response();
+        let (status, body) = response_json(response).await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"], "sandbox_start_failed", "{body}");
+        let calls = std::fs::read_to_string(&calls).unwrap_or_default();
+        assert!(
+            calls.lines().any(|call| call.starts_with("rm -f ")),
+            "the source tool's container was force-removed for the destination, not reused: {calls}"
+        );
+        let stored = crate::session::Storage::open_unwatched("default")?
+            .load()?
+            .into_iter()
+            .find(|r| r.id == row.id)
+            .unwrap();
+        assert_eq!(stored.view, View::Structured);
+        assert!(stored.terminal_handoff.is_none() && stored.terminal_rebind_pending);
         assert_eq!(stored.tool, "claude");
         Ok(())
     }

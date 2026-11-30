@@ -47,6 +47,7 @@ impl Instance {
         self.pending_host_env = prior.pending_host_env;
         self.launch_admission = prior.launch_admission;
         self.before_start_minted_for_launch = prior.before_start_minted_for_launch;
+        self.terminal_destination_preflight = prior.terminal_destination_preflight;
         self.pi_extension_launched = prior.pi_extension_launched;
         self.identity_publisher_launched = prior.identity_publisher_launched;
         self.file_watch = self.file_watch.take().or(prior.file_watch);
@@ -237,6 +238,30 @@ impl Instance {
         self.active_execution = None;
         self.sandbox_launch = None;
         self.terminal_rebind_pending = false;
+    }
+
+    /// Rebind a row with a pending agent switch to its destination Terminal tool and launch
+    /// configuration, as retirement does.
+    pub(crate) fn rebind_for_terminal_launch(&mut self) -> Result<(), LifecycleReservationError> {
+        let tool = self
+            .agent_name
+            .as_deref()
+            .and_then(crate::agents::terminal_tool_for_acp_agent)
+            .ok_or(LifecycleReservationError::Superseded)?;
+        self.rebind_terminal_tool_fresh(tool);
+        let config = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+            &self.source_profile,
+            self.repo_config_path(),
+        );
+        let yolo = self.yolo_mode;
+        crate::session::builder::apply_agent_launch_config(
+            self,
+            &config.session,
+            "",
+            "",
+            Some(yolo),
+        );
+        Ok(())
     }
 
     /// Switch tools, parking completed conversations per tool.

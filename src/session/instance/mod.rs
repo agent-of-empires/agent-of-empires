@@ -1088,6 +1088,11 @@ pub struct Instance {
     /// destructive steps of this launch: the come-up itself does not mint again.
     #[serde(skip)]
     before_start_minted_for_launch: bool,
+    /// The row is the Terminal destination a switch is preparing ahead of retirement: a reload
+    /// from the store re-applies the pending agent rebind, so the container is the
+    /// destination tool's.
+    #[serde(skip)]
+    pub(crate) terminal_destination_preflight: bool,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) capture_started_at: Option<std::time::SystemTime>,

@@ -516,7 +516,17 @@ impl Instance {
         // or a defaulted config would remove a valid container. A failed reload
         // still permits reuse, never removal.
         if container.exists()? {
-            let reloaded = self.try_reconcile_from_store(store);
+            let mut reloaded = self.try_reconcile_from_store(store);
+            if self.terminal_destination_preflight
+                && self.terminal_rebind_pending
+                && matches!(reloaded, Ok(true))
+            {
+                // The reload restored the source tool; the container is the destination's.
+                reloaded = self
+                    .rebind_for_terminal_launch()
+                    .map(|()| true)
+                    .map_err(Into::into);
+            }
             if container.agent_tool_matches(&self.container_agent_identity()?)? == Some(false) {
                 reloaded.context(
                     "cannot confirm the session's tool before removing its sandbox container",
