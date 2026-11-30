@@ -1838,9 +1838,7 @@ function restoreBackgroundTasks(
   records: NonNullable<ReducedState["background_tasks"]>,
   stale: boolean,
 ): BackgroundTask[] {
-  // An older daemon sent plain ids.
   return records
-    .filter((r) => typeof r === "object")
     .map((r) => {
       const startedAt = r.started_at ?? null;
       const status = r.status;
