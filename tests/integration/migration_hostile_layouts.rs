@@ -2,9 +2,10 @@
 
 use anyhow::Result;
 use serial_test::serial;
+use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::common::setup_temp_home;
 
@@ -32,40 +33,66 @@ fn move_out(path: &Path, outside: &Path) -> Result<()> {
 /// Expected outcome of `run_migrations` from schema 29 over each layout. Links to
 /// files are followed and written through, as `Storage` does; a directory where a
 /// file belongs fails at the migration that first reads or writes it.
+///
+/// A write-through must leave the outside file byte-identical to the same file
+/// after migrating the plain layout.
 #[test]
 #[serial]
 fn migrations_on_hostile_layouts() -> Result<()> {
     let current = agent_of_empires::migrations::current_schema_version();
+    let plain = {
+        let _home = setup_temp_home();
+        let app = agent_of_empires::session::get_app_dir()?;
+        seed(&app, &agent_of_empires::session::get_profile_dir("work")?)?;
+        agent_of_empires::migrations::run_migrations()?;
+        snapshot(&app)
+            .into_iter()
+            .map(|(path, bytes)| (path.strip_prefix(&app).unwrap().to_path_buf(), bytes))
+            .collect::<BTreeMap<_, _>>()
+    };
+    assert!(
+        String::from_utf8_lossy(&plain[Path::new("profiles/work/sessions.json")])
+            .contains("agent_session_binding"),
+        "the plain run did not migrate the session row"
+    );
+    let plain_text = |rel: &str| String::from_utf8_lossy(&plain[Path::new(rel)]).into_owned();
+    assert!(plain_text("config.toml").contains("dracula"));
+    assert!(!plain_text("profiles/work/config.toml").contains("theme"));
+
     type Layout = fn(&Path, &Path, &Path) -> Result<()>;
-    // (layout, setup, Ok, marker afterwards, outside files rewritten)
-    let cases: &[(&str, Layout, bool, Option<u32>, bool)] = &[
+    type Written = &'static [(&'static str, &'static str)];
+    // (layout, setup, Ok, marker afterwards, outside file -> plain-run file it must equal)
+    let cases: &[(&str, Layout, bool, Option<u32>, Written)] = &[
         (
             "sessions.json links outside",
             |_, profile, out| move_out(&profile.join("sessions.json"), &out.join("sessions.json")),
             true,
             Some(current),
-            true,
+            &[("sessions.json", "profiles/work/sessions.json")],
         ),
         (
             "config.toml links outside",
             |app, _, out| move_out(&app.join("config.toml"), &out.join("config.toml")),
             true,
             Some(current),
-            true,
+            &[("config.toml", "config.toml")],
         ),
         (
             "profiles links outside",
             |app, _, out| move_out(&app.join("profiles"), &out.join("profiles")),
             true,
             Some(current),
-            true,
+            &[
+                ("profiles/work/sessions.json", "profiles/work/sessions.json"),
+                ("profiles/work/config.toml", "profiles/work/config.toml"),
+            ],
         ),
         (
             ".schema_version links outside",
             |app, _, out| move_out(&app.join(".schema_version"), &out.join("schema_version")),
             true,
             Some(current),
-            true,
+            &[("schema_version", ".schema_version")],
         ),
         (
             // An unreadable marker reads as 0, so v001 runs and stamping it fails.
@@ -76,7 +103,7 @@ fn migrations_on_hostile_layouts() -> Result<()> {
             },
             false,
             None,
-            false,
+            &[],
         ),
         (
             // v030 completes and v031 fails to read the sessions file.
@@ -87,7 +114,7 @@ fn migrations_on_hostile_layouts() -> Result<()> {
             },
             false,
             Some(30),
-            false,
+            &[],
         ),
         (
             "sessions.json and config.toml read-only",
@@ -99,7 +126,7 @@ fn migrations_on_hostile_layouts() -> Result<()> {
             },
             true,
             Some(current),
-            false,
+            &[],
         ),
         (
             "sessions.json dangles",
@@ -112,10 +139,10 @@ fn migrations_on_hostile_layouts() -> Result<()> {
             },
             true,
             Some(current),
-            false,
+            &[],
         ),
     ];
-    for &(name, layout, ok, marker, rewritten) in cases {
+    for &(name, layout, ok, marker, written) in cases {
         // Root ignores file modes.
         if name.contains("read-only") && nix::unistd::geteuid().is_root() {
             continue;
@@ -138,7 +165,17 @@ fn migrations_on_hostile_layouts() -> Result<()> {
             .ok()
             .map(|marker| marker.trim().parse::<u32>().unwrap());
         assert_eq!(found, marker, "{name}");
-        assert_eq!(snapshot(&outside) != before, rewritten, "{name}");
+        if written.is_empty() {
+            assert_eq!(snapshot(&outside), before, "{name}");
+        }
+        for (outside_file, plain_file) in written {
+            let actual = fs::read(outside.join(outside_file))?;
+            assert_eq!(
+                String::from_utf8_lossy(&actual),
+                String::from_utf8_lossy(&plain[Path::new(plain_file)]),
+                "{name}: {outside_file}"
+            );
+        }
         assert_eq!(symlinks(&app), links, "{name}");
         if let Ok(sessions) = fs::read_to_string(profile.join("sessions.json")) {
             assert!(sessions.contains(ROW), "{name}: {sessions}");
@@ -151,12 +188,14 @@ fn migrations_on_hostile_layouts() -> Result<()> {
     Ok(())
 }
 
-fn symlinks(dir: &Path) -> Vec<std::path::PathBuf> {
+/// Every link under `dir` with its target, so a retargeted link shows up.
+fn symlinks(dir: &Path) -> Vec<(PathBuf, PathBuf)> {
     let mut links = Vec::new();
     for entry in fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
         if path.is_symlink() {
-            links.push(path);
+            let target = fs::read_link(&path).unwrap();
+            links.push((path, target));
         } else if path.is_dir() {
             links.extend(symlinks(&path));
         }
@@ -165,7 +204,7 @@ fn symlinks(dir: &Path) -> Vec<std::path::PathBuf> {
     links
 }
 
-fn snapshot(dir: &Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+fn snapshot(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     let mut files = Vec::new();
     for entry in fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
