@@ -275,6 +275,9 @@ export function useAcpConnection(
       };
     };
 
+    // The tail reload is the ordered baseline after a lost cursor; the snapshot that follows would reorder it.
+    let dropNextSnapshot = false;
+
     const handleMessage = (data: ServerMessage) => {
       const kind = typeof data === "object" && data !== null && "kind" in data ? data.kind : undefined;
       switch (kind) {
@@ -288,6 +291,7 @@ export function useAcpConnection(
           void startReplay();
           return;
         case "cursor_outside_retained_history": {
+          dropNextSnapshot = true;
           replayAbortRef.current?.abort();
           const controller = new AbortController();
           replayAbortRef.current = controller;
@@ -315,6 +319,10 @@ export function useAcpConnection(
           return;
         }
         case "transcript_snapshot": {
+          if (dropNextSnapshot) {
+            dropNextSnapshot = false;
+            return;
+          }
           const rows = toActivityRows((data as { rows?: TranscriptRow[] }).rows ?? [], sessionId);
           lastActivityRef.current = Date.now();
           dispatch({ kind: "transcript_snapshot", rows });
@@ -339,6 +347,7 @@ export function useAcpConnection(
       if (cancelled) return;
       clearRetryTimers();
       dialGenRef.current += 1;
+      dropNextSnapshot = false;
       if (wsRef.current) {
         closeQuietly(wsRef.current);
         wsRef.current = null;

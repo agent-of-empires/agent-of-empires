@@ -704,6 +704,72 @@ describe("recent-first cold open + loadOlder (#2236)", () => {
     expect(result.current.hasMoreOlder).toBe(true);
   });
 
+  describe("snapshot after a lost cursor", () => {
+    const row = (id: string) => ({ id, kind: "user_prompt", at: "t", text: id });
+    const ids = (r: { current: { state: { activity: { id: string }[] } } }) =>
+      r.current.state.activity.map((a) => a.id);
+
+    async function setup() {
+      let lost = false;
+      let tailStarted = false;
+      let releaseTail: () => void = () => {};
+      const gate = new Promise<void>((resolve) => (releaseTail = resolve));
+      let gateTail = false;
+      installAcpFakes(({ url }) => {
+        if (!url.includes("/acp/replay")) return undefined;
+        const params = new URL(url, "http://x").searchParams;
+        const rows = params.get("view") === "rows";
+        if (!lost) return json({ frames: [], rows: rows ? [] : null, lost: false, highest_seq: 1 });
+        const body = () =>
+          json({
+            frames: [],
+            rows: rows ? [row("t2")] : null,
+            lost: false,
+            highest_seq: 50,
+            next_cursor: 40,
+            has_more: false,
+          });
+        if (!gateTail) return body();
+        tailStarted = true;
+        return gate.then(body);
+      });
+      const hook = await openSession("sess-snap");
+      const loseCursor = async (hold: boolean) => {
+        lost = true;
+        gateTail = hold;
+        lastSocket().message({ kind: "cursor_outside_retained_history", since: 900 });
+        if (hold) await vi.waitFor(() => expect(tailStarted).toBe(true));
+      };
+      return { ...hook, loseCursor, releaseTail: () => releaseTail() };
+    }
+
+    it("keeps the tail's rows in order when the tail lands before the snapshot", async () => {
+      const { result, loseCursor } = await setup();
+      await loseCursor(false);
+      await vi.waitFor(() => expect(ids(result)).toEqual(["t2"]));
+
+      lastSocket().message({ kind: "transcript_snapshot", rows: [row("t1"), row("t2")] });
+      await flushAsync();
+      expect(ids(result)).toEqual(["t2"]);
+
+      lastSocket().message({ kind: "transcript_snapshot", rows: [row("t2"), row("t3")] });
+      await flushAsync();
+      expect(ids(result)).toEqual(["t2", "t3"]);
+    });
+
+    it("keeps the tail's rows in order when the snapshot lands before the tail", async () => {
+      const { result, loseCursor, releaseTail } = await setup();
+      await loseCursor(true);
+
+      lastSocket().message({ kind: "transcript_snapshot", rows: [row("t1"), row("t2")] });
+      await flushAsync();
+      expect(ids(result)).toEqual([]);
+
+      releaseTail();
+      await vi.waitFor(() => expect(ids(result)).toEqual(["t2"]));
+    });
+  });
+
   it("resets older-paging state when the session changes", async () => {
     installAcpFakes(replay);
     const { result, rerender } = renderHook(({ id }: { id: string }) => useAcpSession(id), {
