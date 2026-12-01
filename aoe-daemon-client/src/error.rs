@@ -450,6 +450,8 @@ pub enum TerminalSwitchReason {
     ContextUnconfirmed,
     /// Refusal only: the Session changed during the switch.
     SessionChanged,
+    /// Refusal only: the switch would no longer do what the request expected.
+    PlanChanged,
     /// Check only: the Session isn't in Structured view.
     NotStructured,
     /// With `command_decides`: the launch command carries a native session selector.
@@ -460,7 +462,7 @@ pub enum TerminalSwitchReason {
 }
 
 impl TerminalSwitchReason {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::AgentNotResumable,
         Self::NoConversationYet,
         Self::EarlierConversation,
@@ -470,6 +472,7 @@ impl TerminalSwitchReason {
         Self::NoTerminalTool,
         Self::ContextUnconfirmed,
         Self::SessionChanged,
+        Self::PlanChanged,
         Self::NotStructured,
         Self::CommandSelectsConversation,
         Self::CommandSelectorConflict,
@@ -486,6 +489,7 @@ impl TerminalSwitchReason {
             Self::NoTerminalTool => "no_terminal_tool",
             Self::ContextUnconfirmed => "context_unconfirmed",
             Self::SessionChanged => "session_changed",
+            Self::PlanChanged => "plan_changed",
             Self::NotStructured => "not_structured",
             Self::CommandSelectsConversation => "command_selects_conversation",
             Self::CommandSelectorConflict => "command_selector_conflict",
@@ -718,6 +722,7 @@ mod tests {
                 NoTerminalTool => ("no_terminal_tool", StatusCode::CONFLICT),
                 ContextUnconfirmed => ("context_unconfirmed", StatusCode::SERVICE_UNAVAILABLE),
                 SessionChanged => ("session_changed", StatusCode::CONFLICT),
+                PlanChanged => ("plan_changed", StatusCode::CONFLICT),
                 NotStructured => ("not_structured", StatusCode::CONFLICT),
                 CommandSelectsConversation => {
                     ("command_selects_conversation", StatusCode::CONFLICT)
