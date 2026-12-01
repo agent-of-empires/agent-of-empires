@@ -2,7 +2,9 @@
 //! Docker volumes that used to hold agent auth. Files already present in a
 //! sandbox dir win, so a dir `sync_agent_config` has populated is safe. The
 //! volumes are left in place for the user to remove. A missing, stopped or slow
-//! Docker skips the import so it never blocks startup.
+//! Docker skips the import so it never blocks startup. A probe that does not
+//! answer in time skips the import for good: the runner stamps v002 and does
+//! not retry on later starts, so the volumes stay for a manual import.
 
 use anyhow::Result;
 use std::path::Path;
@@ -46,7 +48,8 @@ const VOLUME_MIGRATIONS: &[VolumeMigration] = &[
 
 /// Check whether Docker is available and the daemon is running. A missing
 /// binary or a failing `docker info` means there is nothing to import. A probe
-/// that does not answer within `timeout` skips the import with a warning.
+/// that does not answer within `timeout` skips the import with a warning. The
+/// runner then stamps v002, so the import is not retried on later starts.
 fn docker_available(timeout: Duration) -> bool {
     let mut cmd = Command::new("docker");
     cmd.arg("info").stdin(Stdio::null());
