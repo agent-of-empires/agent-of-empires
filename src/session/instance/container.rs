@@ -702,8 +702,7 @@ impl Instance {
                 // Built before its agent shared a credential file, so it
                 // mounts only the store, whose copy the come-up no longer
                 // refreshes.
-                recreate = container.shared_credential_mounts_match(&config)? == Some(false)
-                    || Self::workspace_root_changed(&container, &config)?;
+                recreate = container.shared_credential_mounts_match(&config)? == Some(false);
                 if recreate {
                     checkpoint()?;
                     container.remove(false)?;
@@ -829,17 +828,6 @@ impl Instance {
         }
 
         Ok((container, created))
-    }
-
-    /// Whether the container's recorded root is no longer the directory its mount
-    /// resolves to, so a stopped container is recreated instead of refused.
-    fn workspace_root_changed(
-        container: &containers::DockerContainer,
-        config: &crate::containers::ContainerConfig,
-    ) -> Result<bool> {
-        let recorded = container.workspace_root_identity(&container.id()?)?;
-        let current = Self::open_workspace_root(config).map(|(_, identity)| identity);
-        Ok(matches!((recorded, current), (Some(a), Some(b)) if a != b))
     }
 
     /// The workdir as the container config mounts it, with its identity: the mount
@@ -4774,8 +4762,6 @@ claude-personal = "~/.claude-global"
              if [ \"$#\" -eq 3 ]; then echo '[{{\"Id\":\"fake\",\"State\":{{\"Running\":false}},\"Mounts\":[]}}]'; exit 0; fi\n\
              case \"$*\" in\n\
              *agent-tool*) ;;\n\
-             *json*) echo null ;;\n\
-             *.Id*) echo fake ;;\n\
              *sandbox-store-generation*) echo 2 ;;\n\
              *State.Running*) echo false ;;\n\
              esac\n\
