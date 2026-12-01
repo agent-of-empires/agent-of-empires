@@ -38,23 +38,40 @@ test('evaluate', () => {
   }
 });
 
+test('queuedPr', () => {
+  const sha = 'c'.repeat(40);
+  for (const [ref, number] of [
+    [`refs/heads/gh-readonly-queue/main/pr-6405-${sha}`, 6405],
+    [`gh-readonly-queue/release/v1/pr-7-${sha}`, 7],
+    [`refs/heads/gh-readonly-queue/main/pr-0-${sha}`, null],
+    [`refs/heads/gh-readonly-queue/main/pr-12-${sha.slice(1)}`, null],
+    ['refs/heads/main', null],
+    [undefined, null],
+  ]) assert.equal(guard.queuedPr(ref), number, String(ref));
+});
+
 test('run gathers live facts', async () => {
   const cases = [
-    { name: 'merge group', eventName: 'merge_group', fails: null },
+    { name: 'queued fix lane', eventName: 'merge_group', fails: null },
+    { name: 'queued non-fix without approval', eventName: 'merge_group', title: 'feat: x', fails: /title/ },
+    { name: 'queued approval on PR head, not group sha', eventName: 'merge_group', title: 'feat: x',
+      reviews: [review('alice', 'APPROVED')], fails: null },
+    { name: 'unparseable queue ref', eventName: 'merge_group', headRef: 'refs/heads/main', fails: /Unrecognized/ },
     { name: 'other author', author: 'someone', fails: null },
     { name: 'writer approval', title: 'feat: x', reviews: [review('alice', 'APPROVED')], fails: null },
     { name: 'reader approval', title: 'feat: x', reviews: [review('alice', 'APPROVED')], permission: 'read', fails: /title[\s\S]*coderabbitai/ },
     { name: 'resolved threads', threads: [[{ isResolved: true }], []], fails: null },
     { name: 'unresolved on page 2', threads: [[{ isResolved: true }], [{ isResolved: false }]], fails: /1 review thread/ },
   ];
-  for (const { name, eventName = 'pull_request', author = 'Seluj78', title = 'fix: x', reviews = bots,
+  const queueRef = `refs/heads/gh-readonly-queue/main/pr-1-${'d'.repeat(40)}`;
+  for (const { name, eventName = 'pull_request', headRef = queueRef, author = 'Seluj78', title = 'fix: x', reviews = bots,
     permission = 'write', threads = [[]], fails } of cases) {
     let message = null;
     const pages = [...threads];
     const github = {
       rest: {
         pulls: {
-          get: async () => ({ data: { user: { login: author }, title, head: { sha: head } } }),
+          get: async ({ pull_number }) => assert.equal(pull_number, 1) ?? ({ data: { user: { login: author }, title, head: { sha: head } } }),
           listReviews: () => {},
         },
         repos: { getCollaboratorPermissionLevel: async () => ({ data: { permission, role_name: permission } }) },
@@ -67,7 +84,9 @@ test('run gathers live facts', async () => {
         } } } };
       },
     };
-    const context = { eventName, repo: { owner: 'o', repo: 'r' }, payload: { pull_request: { number: 1 } } };
+    const context = { eventName, repo: { owner: 'o', repo: 'r' }, payload: eventName === 'merge_group'
+      ? { merge_group: { head_ref: headRef, head_sha: 'd'.repeat(40) } }
+      : { pull_request: { number: 1 } } };
     await guard({ github, context, core: { info() {}, setFailed: m => { message = m; } } });
     if (fails) assert.match(message ?? '', fails, name);
     else assert.equal(message, null, name);

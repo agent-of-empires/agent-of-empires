@@ -59,9 +59,20 @@ async function countUnresolvedThreads(github, context, number) {
   return unresolved;
 }
 
+// The ref names one PR; each queue entry gets its own merge group and run.
+function queuedPr(headRef) {
+  const match = /^(?:refs\/heads\/)?gh-readonly-queue\/.+\/pr-([1-9]\d*)-[0-9a-f]{40}$/.exec(headRef ?? '');
+  return match ? Number(match[1]) : null;
+}
+
 async function run({ github, context, core }) {
-  if (context.eventName === 'merge_group') return;
-  const number = context.payload.pull_request.number;
+  const number = context.eventName === 'merge_group'
+    ? queuedPr(context.payload.merge_group.head_ref)
+    : context.payload.pull_request.number;
+  if (number === null) {
+    core.setFailed(`Unrecognized merge group ref ${context.payload.merge_group.head_ref}`);
+    return;
+  }
   // Read live state: a re-run reuses the original event payload.
   const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: number });
   if (pr.user.login !== SELF_MERGER) {
@@ -98,4 +109,4 @@ async function run({ github, context, core }) {
   }
 }
 
-module.exports = Object.assign(run, { evaluate });
+module.exports = Object.assign(run, { evaluate, queuedPr });
