@@ -2462,11 +2462,12 @@ esac
     }
 
     /// Holds the credential config lock on a std thread for at most `hold`, or until the
-    /// returned sender fires. Returns once the lock is held.
+    /// returned sender fires. Returns once the lock is held; the thread yields whether the
+    /// sender, not the timeout, released it.
     fn hold_credential_lock(
         shared: PathBuf,
         hold: Duration,
-    ) -> (std::thread::JoinHandle<()>, std::sync::mpsc::Sender<()>) {
+    ) -> (std::thread::JoinHandle<bool>, std::sync::mpsc::Sender<()>) {
         let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let holder = std::thread::spawn(move || {
@@ -2476,11 +2477,10 @@ esac
                 crate::hooks::SymlinkPolicy::Never,
                 || {
                     acquired_tx.send(()).unwrap();
-                    let _ = release_rx.recv_timeout(hold);
-                    Ok(())
+                    Ok(release_rx.recv_timeout(hold).is_ok())
                 },
             )
-            .unwrap();
+            .unwrap()
         });
         acquired_rx
             .recv_timeout(DEADLINE)
@@ -2568,9 +2568,14 @@ esac
                 .map(|()| helper)
         });
         let elapsed = probe.await.unwrap();
+        let waiting_on_the_lock = !submit.is_finished();
         let _ = release.send(());
-        holder.join().unwrap();
+        let released_by_the_test = holder.join().unwrap();
         bounded(submit).await.unwrap().unwrap();
+        assert!(
+            released_by_the_test && waiting_on_the_lock,
+            "the lock was not held while the submission waited on it"
+        );
         assert!(
             elapsed < Duration::from_millis(500),
             "a timer 50 ms out fired after {elapsed:?}: the lock wait stalled the runtime"
