@@ -103,7 +103,7 @@ In `--remote` and `--tailnet` modes the token rotates every four hours. Use `aoe
 
 `--remote` selects a tunnel in this order, unless named-tunnel flags override it:
 
-1. **Tailscale Funnel:** if `tailscale` is installed and logged in, AoE runs `tailscale funnel --bg --yes --https=443 <port>` for a stable `https://<machine>.<tailnet>.ts.net` URL. Install Tailscale, run `tailscale up`, enable [Funnel](https://login.tailscale.com/f/funnel), and grant the node the `funnel` nodeAttr in its [ACL](https://login.tailscale.com/admin/acls/file). Target the node's tag if tagged. `--funnel-port 8443` or `10000`, or `[serve] funnel_port` (see [Serve](configuration.md#serve)), puts the Funnel on that port instead, with the port in the URL, so a second daemon on the machine can have its own; the tailnet's `funnel` nodeAttr must list the port, and a refusal on one port names another that's free. Port 443 below means the chosen port. A conflicting non-loopback Funnel on port 443 is refused, not replaced; clear it with `tailscale funnel --https=443 off`, which removes every path on that port and leaves other ports alone (`tailscale funnel reset` clears every port), or use `--no-tailscale`. A loopback route at `/` is replaced only when it's this daemon's own `127.0.0.1:<port>` route or nothing accepts connections on it; a live server there, such as another user's aoe daemon, is refused. AoE also refuses to start Funnel when port 443 has tailnet-only Serve config, which Funnel would make public, or when `tailscale funnel status` can't be read. If a start fails after turning Funnel on, AoE turns it back off, but only when port 443 was unused before and still holds just AoE's route; otherwise the error says what was left on. Two aoe daemons of one user, such as a release and a debug build, take turns: a start waits up to 60 s for the other's to finish, then refuses if the other still serves `/`. A running daemon re-reads `tailscale funnel status` every 60 s. Once `/` on port 443 routes elsewhere, or the status can't be read 3 times in a row, it drops the `.ts.net` URL from `serve.url` and adds it back when a read shows the route is its own again. Remote Access and `aoe serve --status` then say why and that the dashboard is reachable from this machine only; Remote Access shows no QR code. When Funnel is off for the host but its Serve route still points here, and with `--tailnet`, Remote Access says "tailnet only" and keeps the QR code. A restart takes the Funnel link back if no other server holds it.
+1. **Tailscale Funnel:** if `tailscale` is installed and logged in, AoE runs `tailscale funnel --bg --yes --https=443 <port>` for a stable `https://<machine>.<tailnet>.ts.net` URL. Install Tailscale, run `tailscale up`, enable [Funnel](https://login.tailscale.com/f/funnel), and grant the node the `funnel` nodeAttr in its [ACL](https://login.tailscale.com/admin/acls/file). Target the node's tag if tagged. `--funnel-port 8443` or `10000`, or `[serve] funnel_port` (see [Serve](configuration.md#serve)), puts the Funnel on that port instead, with the port in the URL, so a second daemon on the machine can have its own; the tailnet's `funnel` nodeAttr must list the port, and a refusal on one port names another that's free. Port 443 below means the chosen port. A conflicting non-loopback Funnel on port 443 is refused, not replaced; clear it with `tailscale funnel --https=443 off`, which removes every path on that port and leaves other ports alone (`tailscale funnel reset` clears every port), or use `--no-tailscale`. A loopback route at `/` is replaced only when it's this daemon's own `127.0.0.1:<port>` route or nothing accepts connections on it; a live server there, such as another user's aoe daemon, is refused. AoE also refuses to start Funnel when port 443 has tailnet-only Serve config, which Funnel would make public, or when `tailscale funnel status` can't be read. If a start fails after turning Funnel on, AoE turns it back off, but only when port 443 was unused before and still holds just AoE's route; otherwise the error says what was left on. Two aoe daemons of one user, such as a release and a debug build, take turns: a start waits up to 60 s for the other's to finish, then refuses if the other still serves `/`. A running daemon re-reads `tailscale funnel status` every 60 s. Once `/` on port 443 routes elsewhere, or the status can't be read 3 times in a row, it drops the `.ts.net` URL from `serve.url` and adds it back when a read shows the route is its own again. Remote Access and `aoe serve --status` then say why and that the dashboard is reachable from this machine only; Remote Access shows no QR code. When Funnel is off for the host but its Serve route still points here, Remote Access says "tailnet only" and keeps the QR code. A healthy `--tailnet` route shows no notice and keeps the QR code. A restart takes the Funnel link back if no other server holds it.
 2. **Named Cloudflare tunnel:** an explicit named tunnel takes precedence over Tailscale and provides a stable hostname on your domain:
 
    ```bash
@@ -148,7 +148,7 @@ Settings expose Theme without color-mode or idle-decay controls, field-filtered 
 A bundle configures a locked-down client with one TOML document:
 
 ```toml
-schema_version = 1
+schema_version = 2
 
 [settings.acp]
 default_agent = "claude-code"
@@ -157,19 +157,26 @@ default_agent = "claude-code"
 name = "cityhall"
 remote = "https://github.com/agent-of-empires/cityhall.git"
 default_base_branch = "main"
+
+[[mcp_servers]]
+name = "docs"
+url = "https://mcp.example.com/mcp"
+headers = { Authorization = "Bearer <token>" }
 ```
 
 Projects use git remotes, not the administrator's paths; `apply` clones into `<app_dir>/repos/<name>` and registers them. Settings are sparse section/field patches, validated like `PATCH /api/settings`.
 
 Export with `aoe cityhall export --out cityhall.toml` or **Settings > CityHall**. Exports omit host-specific/local-only fields and all credentials. Apply with `aoe cityhall apply cityhall.toml`. Application is idempotent: existing checkouts and uncommitted work stay untouched, registrations are not duplicated, and one failed clone does not stop others. Bundles set values but cannot unset them.
 
-`AOE_CITYHALL_BUNDLE_URL` fetches a bundle before config loading; `AOE_CITYHALL_BUNDLE_TOKEN` supplies its bearer token. Without a cached bundle, fetch failure aborts startup. After a successful application, later fetch failure warns and uses the cache. Malformed bundles or unknown settings remain fatal.
+`[[mcp_servers]]` entries (HTTP only) are written into the global `<app_dir>/mcp.json` at mode 0600, and the cached bundle is owner-only too. Servers the bundle added are replaced or removed on each apply; servers you added yourself are never touched, and a name clash with one fails the whole MCP section while other sections still apply. Exports never include MCP servers. A bundle with MCP servers needs `schema_version = 2` because an older aoe refuses it. A v1 bundle leaves bundle-added servers alone, and a v2 bundle with an empty list removes them all.
+
+`AOE_CITYHALL_BUNDLE_URL` fetches a bundle before config loading; `AOE_CITYHALL_BUNDLE_TOKEN` supplies its bearer token. Without a cached bundle, fetch failure aborts startup. Once a bundle has been applied (even with failed project clones), later fetch failure warns and uses the cache. Malformed bundles or unknown settings remain fatal.
 
 The serving host can compose a per-user `[git]` identity and credential for clone, pull and push. Export never writes that section.
 
 ### Tailnet-only HTTPS
 
-`aoe serve --tailnet` runs `tailscale serve --bg --https=443 http://127.0.0.1:<port>`. It is not Funnel, so only devices in your tailnet reach the URL. The daemon binds loopback, treats the connection as TLS-terminated, and allows the `.ts.net` host automatically. `--auth=passphrase` and `--auth=none` are allowed as with `--behind-proxy`. HTTPS certificates must be enabled for the tailnet. It does not re-check the route after startup, so a route removed or Funnel enabled later is not reflected in the advertised URL.
+`aoe serve --tailnet` runs `tailscale serve --bg --https=443 http://127.0.0.1:<port>`. It is not Funnel, so only devices in your tailnet reach the URL. The daemon binds loopback, treats the connection as TLS-terminated, and allows the `.ts.net` host automatically. `--auth=passphrase` and `--auth=none` are allowed as with `--behind-proxy`. HTTPS certificates must be enabled for the tailnet. The daemon re-checks the route every 15 seconds. If the route is removed or redirected, it withdraws the URL; if Funnel is switched on for it, it also withdraws the URL and warns that the dashboard is publicly reachable.
 
 AoE refuses to start when port 443 has any Serve or Funnel config, or `tailscale serve status` can't be read. After a crash that left AoE's route behind, clear it with `tailscale serve --https=443 off`. On stop, AoE removes the route only while port 443 still holds just its own `/` proxy and no Funnel.
 

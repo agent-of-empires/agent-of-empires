@@ -49,6 +49,7 @@ pub(crate) fn push(conn: &Connection, profile: &str, input: Push) -> Result<Valu
         source_url: String::new(),
         source_ref: input.pushed_by,
         preview: String::new(),
+        author: None,
         project: input.project.filter(|p| !p.trim().is_empty()),
         mapping_key: None,
         criterion: CRITERION.to_string(),

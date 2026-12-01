@@ -172,6 +172,7 @@ impl super::AcpClient {
             launch,
             Some(tokio::time::Instant::now() + std::time::Duration::from_secs(10)),
             crate::acp::runner_lifecycle::RunnerIdentity::from_record(record),
+            None,
         )
         .await
         .expect("original child completed initialize")

@@ -1328,7 +1328,11 @@ for attempt in range(2):
                 let HeldChild::Constructor(child) = &mut runner.child else {
                     unreachable!()
                 };
-                lease.record_spawned_child(child.take().unwrap(), identity);
+                lease.record_spawned_child(
+                    child.take().unwrap(),
+                    identity,
+                    tokio::sync::watch::channel(None).0,
+                );
             }
             worker_registry::save(&runner.record).unwrap();
         })

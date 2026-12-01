@@ -308,8 +308,9 @@ pub fn dispatch(
         "suggestions.set" => {
             ctx.require(CAP_WORKER)?;
             let spec = suggestions_spec(ctx)?;
+            let api_version = plugin_api_version(ctx);
             let stored = state.with_suggestions_db_as(ctx, |conn, profile| {
-                suggestions::set(conn, profile, &ctx.plugin_id, &spec, params)
+                suggestions::set(conn, profile, &ctx.plugin_id, &spec, api_version, params)
             });
             if stored.is_ok() {
                 state.record_publish(&ctx.plugin_id);
@@ -416,6 +417,15 @@ pub fn dispatch(
         }
         other => Err(DispatchError::method_not_found(other)),
     }
+}
+
+/// The `api_version` of the plugin's manifest, which gates payload fields a
+/// worker may publish.
+fn plugin_api_version(ctx: &PluginRpcContext) -> u32 {
+    crate::plugin::registry()
+        .get(&ctx.plugin_id)
+        .filter(|p| p.active())
+        .map_or(0, |p| p.manifest.api_version)
 }
 
 /// The spec the worker launched with, refused once the installed manifest has moved on.
