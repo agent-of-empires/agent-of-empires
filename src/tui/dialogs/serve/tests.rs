@@ -113,6 +113,7 @@ fn snapshot() -> JobResult {
         target: crate::cli::serve::tui_control_target().unwrap(),
         passphrase: Some("saved test passphrase".to_owned()),
         local_primary: Some("fresh interface".to_owned()),
+        tailnet: false,
     })
 }
 
@@ -1076,6 +1077,7 @@ fn a_liveness_result_cannot_beat_a_published_url() {
                 Vec::new()
             },
             funnel: crate::server::tunnel::FunnelReach::Ours,
+            tailnet: false,
             passphrase: None,
             log_offset: 0,
             tail: Default::default(),

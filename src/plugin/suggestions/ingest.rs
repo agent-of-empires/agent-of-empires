@@ -22,6 +22,7 @@ pub(crate) fn set(
     profile: &str,
     provider_id: &str,
     spec: &SuggestionsSpec,
+    api_version: u32,
     params: &Value,
 ) -> Result<Value, DispatchError> {
     set_at(
@@ -29,6 +30,7 @@ pub(crate) fn set(
         profile,
         provider_id,
         spec,
+        api_version,
         params,
         crate::time::Timestamp::now().as_unix_secs(),
     )
@@ -39,6 +41,7 @@ fn set_at(
     profile: &str,
     provider_id: &str,
     spec: &SuggestionsSpec,
+    api_version: u32,
     params: &Value,
     now: i64,
 ) -> Result<Value, DispatchError> {
@@ -47,8 +50,8 @@ fn set_at(
     })?;
     let total = request.items.len();
     let overrides = overrides(conn, profile, provider_id).map_err(db_error)?;
-    let accepted =
-        validate_items(spec, &overrides, request.items).map_err(DispatchError::invalid_params)?;
+    let accepted = validate_items(spec, &overrides, api_version, request.items)
+        .map_err(DispatchError::invalid_params)?;
     let first_stale: HashMap<String, i64> = conn
         .prepare(
             "SELECT item_id, since FROM suggestion_stale WHERE profile = ?1 AND provider_id = ?2",
@@ -214,6 +217,7 @@ fn validate_checks(checks: &[SetupCheck]) -> Result<(), String> {
 fn validate_items(
     spec: &SuggestionsSpec,
     overrides: &HashMap<String, bool>,
+    api_version: u32,
     items: Vec<Suggestion>,
 ) -> Result<Vec<Suggestion>, String> {
     if items.len() > MAX_ITEMS {
@@ -221,6 +225,13 @@ fn validate_items(
     }
     let mut ids = HashSet::new();
     for item in &items {
+        // `author` arrived in api_version 33; older workers must not publish it.
+        if item.author.is_some() && api_version < AUTHOR_API_VERSION {
+            return Err(format!(
+                "suggestion {:?}: author requires api_version >= {AUTHOR_API_VERSION}",
+                item.id
+            ));
+        }
         validate_item(spec, item, false)?;
         if !ids.insert(item.id.as_str()) {
             return Err(format!("duplicate suggestion id {:?}", item.id));
@@ -254,6 +265,16 @@ pub(super) fn validate_item(
             return Err(format!("suggestion {id:?}: {name} must not be empty"));
         }
     }
+    if let Some(author) = &item.author {
+        if author.trim().is_empty() {
+            return Err(format!("suggestion {id:?}: author must not be empty"));
+        }
+        if author.chars().any(char::is_control) {
+            return Err(format!(
+                "suggestion {id:?}: author must not contain control characters"
+            ));
+        }
+    }
     let bounded = [
         ("id", id.len(), MAX_KEY_BYTES),
         ("title", item.title.len(), MAX_TITLE_BYTES),
@@ -261,6 +282,11 @@ pub(super) fn validate_item(
         ("source_url", item.source_url.len(), MAX_URL_BYTES),
         ("source_ref", item.source_ref.len(), MAX_URL_BYTES),
         ("preview", item.preview.len(), MAX_PREVIEW_BYTES),
+        (
+            "author",
+            item.author.as_ref().map_or(0, String::len),
+            MAX_TITLE_BYTES,
+        ),
         ("draft.title", item.draft.title.len(), MAX_TITLE_BYTES),
         (
             "draft.prompt",
@@ -352,6 +378,7 @@ mod tests {
         let kept = validate_items(
             &spec(),
             &HashMap::new(),
+            AUTHOR_API_VERSION,
             vec![item("a", "assigned"), item("q", "quiet")],
         )
         .unwrap();
@@ -362,7 +389,7 @@ mod tests {
     #[test]
     fn contract_violations_are_rejected() {
         type Mutate = fn(&mut Suggestion);
-        let cases: [(&str, Mutate); 22] = [
+        let cases: [(&str, Mutate); 25] = [
             ("undeclared", |i| i.criterion = "nope".into()),
             ("must not be empty", |i| i.title = " ".into()),
             ("http(s)", |i| i.source_url = "javascript:alert(1)".into()),
@@ -405,11 +432,15 @@ mod tests {
             ("variable values", |i| {
                 i.variables.insert("repo".into(), "x".repeat(2049));
             }),
+            ("author must not be empty", |i| i.author = Some(" ".into())),
+            ("control characters", |i| i.author = Some("a\u{0}b".into())),
+            ("limited to 512", |i| i.author = Some("a".repeat(513))),
         ];
         for (expected, mutate) in cases {
             let mut bad = item("a", "assigned");
             mutate(&mut bad);
-            let err = validate_items(&spec(), &HashMap::new(), vec![bad]).unwrap_err();
+            let err = validate_items(&spec(), &HashMap::new(), AUTHOR_API_VERSION, vec![bad])
+                .unwrap_err();
             assert!(err.contains(expected), "{expected:?} not in {err:?}");
         }
         for url in [
@@ -420,7 +451,7 @@ mod tests {
         ] {
             let mut ok = item("a", "assigned");
             ok.source_url = url.into();
-            assert!(validate_items(&spec(), &HashMap::new(), vec![ok]).is_ok());
+            assert!(validate_items(&spec(), &HashMap::new(), AUTHOR_API_VERSION, vec![ok]).is_ok());
         }
         for url in [
             "https://example.com:7z/",
@@ -434,22 +465,47 @@ mod tests {
             let mut bad = item("a", "assigned");
             bad.source_url = url.into();
             assert!(
-                validate_items(&spec(), &HashMap::new(), vec![bad]).is_err(),
+                validate_items(&spec(), &HashMap::new(), AUTHOR_API_VERSION, vec![bad]).is_err(),
                 "{url} accepted"
             );
         }
         let dup = validate_items(
             &spec(),
             &HashMap::new(),
+            AUTHOR_API_VERSION,
             vec![item("a", "assigned"), item("a", "assigned")],
         );
         assert!(dup.unwrap_err().contains("duplicate"));
         let many = (0..=MAX_ITEMS)
             .map(|n| item(&n.to_string(), "assigned"))
             .collect();
-        assert!(validate_items(&spec(), &HashMap::new(), many)
-            .unwrap_err()
-            .contains("at most 500"));
+        assert!(
+            validate_items(&spec(), &HashMap::new(), AUTHOR_API_VERSION, many)
+                .unwrap_err()
+                .contains("at most 500")
+        );
+    }
+
+    #[test]
+    fn author_needs_api_version_33() {
+        let publish_with = |api_version: u32| {
+            let mut with_author = item("a", "assigned");
+            with_author.author = Some("athal7".into());
+            validate_items(&spec(), &HashMap::new(), api_version, vec![with_author])
+        };
+        let err = publish_with(AUTHOR_API_VERSION - 1).unwrap_err();
+        assert!(err.contains("author requires api_version >= 33"), "{err:?}");
+        let kept = publish_with(AUTHOR_API_VERSION).unwrap();
+        assert_eq!(kept[0].author.as_deref(), Some("athal7"));
+    }
+
+    #[test]
+    fn a_published_author_reaches_the_snapshot() {
+        let conn = store();
+        let mut with_author = item("a", "assigned");
+        with_author.author = Some("athal7".into());
+        publish(&conn, "p", &[with_author]);
+        assert_eq!(snap(&conn, "p")["items"][0]["author"], "athal7");
     }
 
     #[test]
@@ -460,7 +516,7 @@ mod tests {
             json!({ "ok": true, "accepted": 1, "dropped": 1 })
         );
         let bad = json!({ "items": [], "provider_id": "x" });
-        assert!(set(&conn, "p", "acme.github", &spec(), &bad).is_err());
+        assert!(set(&conn, "p", "acme.github", &spec(), AUTHOR_API_VERSION, &bad).is_err());
         assert_eq!(
             sources(&conn, "p", "acme.github", &spec()).unwrap(),
             json!({ "sources": [
@@ -632,7 +688,15 @@ mod tests {
         error(&conn, "p", "acme.github", &json!({ "message": "again" })).unwrap();
         assert!(fix_method(&conn, "p", "acme.github").unwrap().is_none());
         fixed(json!({ "label": "Fix", "method": "suggestions.fix.sign-in" })).unwrap();
-        set(&conn, "p", "acme.github", &spec(), &json!({ "items": [] })).unwrap();
+        set(
+            &conn,
+            "p",
+            "acme.github",
+            &spec(),
+            AUTHOR_API_VERSION,
+            &json!({ "items": [] }),
+        )
+        .unwrap();
         assert!(fix_method(&conn, "p", "acme.github").unwrap().is_none());
         let entry = snapshot(&conn, "p", &[provider()]).unwrap()["providers"][0].clone();
         assert!(entry.get("fix").is_none() && entry.get("uses_agent").is_none());
@@ -647,6 +711,7 @@ mod tests {
                 "p",
                 "acme.github",
                 &spec(),
+                AUTHOR_API_VERSION,
                 &json!({ "items": items }),
                 now,
             )

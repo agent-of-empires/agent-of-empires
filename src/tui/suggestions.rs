@@ -8,7 +8,7 @@ use std::sync::mpsc::TryRecvError;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
@@ -21,8 +21,13 @@ use crate::daemon::suggestions::{Item, Prepared, Provider, Snapshot, Started};
 use crate::acp::client::locate_daemon;
 #[cfg(not(test))]
 use crate::daemon::DaemonClient;
+use crate::session::Status;
 use crate::tui::components::text::{
     fixed_width, rendered_width, truncate_to_width, wrapped_line_count,
+};
+use crate::tui::home::icons::{
+    ICON_ARCHIVED_SECTION, ICON_ERROR, ICON_IDLE, ICON_RUNNING, ICON_STOPPED, ICON_SUGGESTED,
+    ICON_UNKNOWN, ICON_WAITING,
 };
 use crate::tui::session_feed::MutationBlock;
 use crate::tui::styles::Theme;
@@ -31,6 +36,39 @@ use crate::tui::worker::Worker;
 /// Open and not started: what Start and batch marking act on.
 fn item_startable(item: &Item) -> bool {
     !item.stale && !item.dismissed && item.started_session.is_none()
+}
+
+/// The gutter glyph and colour for an item, in the Session list's vocabulary: the
+/// state of the Session Enter opens, or that a still-open item is ready to start.
+fn status_icon(store: &SuggestionsFeed, item: &Item, theme: &Theme) -> (&'static str, Style) {
+    let style = |color: Color| Style::default().fg(color);
+    if item.dismissed {
+        return (ICON_STOPPED, style(theme.dimmed));
+    }
+    let Some(started) = item.started_session.as_ref() else {
+        return if item.stale {
+            (ICON_ERROR, style(theme.dimmed))
+        } else {
+            (ICON_SUGGESTED, style(theme.accent))
+        };
+    };
+    if started.archived {
+        return (ICON_ARCHIVED_SECTION, style(theme.dimmed));
+    }
+    // A Session that never got its prompt needs the user whatever its status says.
+    if store.blocked_prompt(item).is_some() {
+        return (ICON_ERROR, style(theme.error));
+    }
+    match Status::from_api_str(&started.status) {
+        Some(Status::Running | Status::Starting | Status::Creating) => {
+            (ICON_RUNNING, style(theme.running))
+        }
+        Some(Status::Waiting) => (ICON_WAITING, style(theme.waiting)),
+        Some(Status::Error | Status::Deleting) => (ICON_ERROR, style(theme.error)),
+        Some(Status::Stopped) => (ICON_STOPPED, style(theme.dimmed)),
+        Some(Status::Idle) => (ICON_IDLE, style(theme.idle)),
+        Some(Status::Unknown) | None => (ICON_UNKNOWN, style(theme.waiting)),
+    }
 }
 
 /// `(key, name)` for the item's repository or resolved Project.
@@ -1538,8 +1576,10 @@ impl SuggestionsView {
                 })
                 .unwrap_or_default();
             let ref_width = rendered_width(&source_ref);
-            let title_width = width.saturating_sub(ref_width + usize::from(ref_width > 0));
+            let title_width = width.saturating_sub(2 + ref_width + usize::from(ref_width > 0));
+            let (icon, icon_style) = status_icon(store, item, theme);
             lines.push(Line::from(vec![
+                Span::styled(format!("{icon} "), icon_style),
                 Span::styled(
                     fixed_width(
                         &plain_line(&format!("{marker}{}{state}", item.title)),
@@ -1623,7 +1663,7 @@ impl SuggestionsView {
         if let Some((_, message)) = store.failed.as_ref().filter(|(key, _)| *key == item_key) {
             return Line::from(Span::styled(
                 plain_line(&format!(
-                    "      Couldn't start: {message} · Enter tries again"
+                    "        Couldn't start: {message} · Enter tries again"
                 )),
                 error,
             ));
@@ -1641,7 +1681,7 @@ impl SuggestionsView {
                 _ => "Enter opens it".to_string(),
             };
             return Line::from(Span::styled(
-                format!("      Prompt not typed · {next}"),
+                format!("        Prompt not typed · {next}"),
                 error,
             ));
         }
@@ -1655,6 +1695,9 @@ impl SuggestionsView {
         if !(headed && item_group(item).is_some()) {
             parts.extend(named.or_else(|| (!headed).then(|| "No project".to_string())));
         }
+        if let Some(author) = item.author.as_deref().filter(|a| !a.trim().is_empty()) {
+            parts.push(format!("by {}", plain_line(author)));
+        }
         if let Some(s) = &item.started_session {
             parts.push(if s.archived {
                 "Archived: Enter opens".to_string()
@@ -1663,7 +1706,7 @@ impl SuggestionsView {
             });
         }
         Line::from(Span::styled(
-            plain_line(&format!("      {}", parts.join(" · "))),
+            plain_line(&format!("        {}", parts.join(" · "))),
             Style::default().fg(theme.dimmed),
         ))
     }
@@ -1724,6 +1767,11 @@ impl SuggestionsView {
             )));
         }
         if detail.len() > 1 {
+            detail.push(Line::from(""));
+        }
+        if let Some(author) = item.author.as_deref().filter(|a| !a.trim().is_empty()) {
+            detail.push(Line::from(Span::styled("Author", bold)));
+            detail.extend(indented(&plain_line(author)));
             detail.push(Line::from(""));
         }
         detail.push(Line::from(Span::styled("Prompt", bold)));
@@ -1951,10 +1999,25 @@ impl SuggestionsFeed {
                 id: session_id.to_owned(),
                 status: "Starting".into(),
                 archived: false,
+                initial_prompt: None,
                 started_via: None,
             });
         }
         self.reload();
+    }
+
+    /// The prompt a one-click Start sent for the Session `session_id`, kept with
+    /// the item's link: what to offer copying when the Session did not get it.
+    pub(super) fn started_prompt(&self, session_id: &str) -> Option<String> {
+        self.snapshot
+            .iter()
+            .flat_map(|s| &s.items)
+            .find_map(|item| {
+                let started = item.started_session.as_ref()?;
+                (started.id == session_id)
+                    .then(|| started.initial_prompt.clone())
+                    .flatten()
+            })
     }
 
     /// Sets the profile the TUI shows, `None` while it shows every profile
@@ -2730,6 +2793,7 @@ mod tests {
             source_url: "https://example.test/x".into(),
             source_ref: format!("ref-{id}"),
             preview: "preview text".into(),
+            author: None,
             project: project.map(str::to_owned),
             dismissed,
             draft: Draft {
@@ -3014,11 +3078,19 @@ mod tests {
         assert_eq!(start.initial_prompt, "final prompt");
     }
 
+    /// An open item whose Session reports `status`.
+    fn of_status(id: &str, status: &str) -> Item {
+        let mut it = item(id, Some("repo"), false);
+        it.started_session = started(id, status);
+        it
+    }
+
     fn started(id: &str, status: &str) -> Option<Started> {
         Some(Started {
             id: id.into(),
             status: status.into(),
             archived: false,
+            initial_prompt: None,
             started_via: None,
         })
     }
@@ -3039,6 +3111,77 @@ mod tests {
         assert!(poll_until_settled(&mut rig));
         let start = rig.view.take_prepared().expect("the prefill is ready");
         assert!(start.suggestion.is_none());
+    }
+
+    #[test]
+    fn a_row_glyph_shows_the_item_state_in_the_session_lists_vocabulary() {
+        let running = of_status("r", "Running");
+        let mut stale = item("s", Some("repo"), false);
+        stale.stale = true;
+        let mut rig = view_with(
+            vec![
+                running,
+                item("o", Some("repo"), false),
+                stale,
+                item("d", Some("repo"), true),
+                of_status("n", "not a status"),
+            ],
+            idle_worker(),
+        );
+        press(&mut rig, KeyCode::Char('d'), true);
+        let text = render_sized(&rig, None, 100, 40);
+        for (title, glyph) in [
+            ("r", ICON_RUNNING),
+            ("o", ICON_SUGGESTED),
+            ("s", ICON_ERROR),
+            ("d", ICON_STOPPED),
+            ("n", ICON_UNKNOWN),
+        ] {
+            assert!(
+                row(&text, &format!("ref-{title}")).starts_with(&format!("{glyph} ")),
+                "{title:?} should start with {glyph:?}: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_started_row_glyph_covers_every_session_state() {
+        let mut archived = of_status("h", "Idle");
+        archived
+            .started_session
+            .as_mut()
+            .expect("started above")
+            .archived = true;
+        let mut rig = view_with(
+            vec![
+                of_status("w", "Waiting"),
+                of_status("i", "Idle"),
+                of_status("t", "Stopped"),
+                archived,
+                of_status("b", "Idle"),
+                of_status("e", "Error"),
+                of_status("u", "Unknown"),
+            ],
+            idle_worker(),
+        );
+        rig.store
+            .blocked_prompts
+            .insert("b".into(), ("the prompt".into(), None));
+        let text = render_sized(&rig, None, 100, 40);
+        for (title, glyph) in [
+            ("w", ICON_WAITING),
+            ("i", ICON_IDLE),
+            ("t", ICON_STOPPED),
+            ("h", ICON_ARCHIVED_SECTION),
+            ("b", ICON_ERROR),
+            ("e", ICON_ERROR),
+            ("u", ICON_UNKNOWN),
+        ] {
+            assert!(
+                row(&text, &format!("ref-{title}")).starts_with(&format!("{glyph} ")),
+                "{title:?} should start with {glyph:?}: {text}"
+            );
+        }
     }
 
     #[test]
@@ -3128,6 +3271,7 @@ mod tests {
             id: "s1".into(),
             status: "Idle".into(),
             archived: false,
+            initial_prompt: None,
             started_via: Some("start".into()),
         });
         let mut rig = view_with(vec![started], idle_worker());
@@ -3938,6 +4082,24 @@ mod tests {
             assert!(text.contains(expected), "missing {expected:?}: {text}");
         }
         assert!(!text.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn the_item_author_shows_on_its_row_and_in_the_detail() {
+        let mut with_author = item("a", Some("repo"), false);
+        with_author.author = Some("athal7\u{1b}[31m".into());
+        let rig = view_with(vec![with_author], idle_worker());
+        let text = render_text(&rig);
+        assert!(
+            text.contains("reason · repo · by athal7\u{fffd}[31m"),
+            "{text}"
+        );
+        assert!(text.contains("Author"), "{text}");
+        assert!(!text.contains('\u{1b}'));
+
+        let plain_row = view_with(vec![item("a", Some("repo"), false)], idle_worker());
+        let text = render_text(&plain_row);
+        assert!(!text.contains("by ") && !text.contains("Author"), "{text}");
     }
 
     #[test]

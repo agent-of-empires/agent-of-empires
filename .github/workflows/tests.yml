@@ -77,7 +77,7 @@ jobs:
         leg: ${{ fromJSON(needs.changes.result == 'success' && needs.changes.outputs.legs || '["web-e2e","core-rest","bare-core"]') }}
     steps:
       # Routes actions/cache to the RunsOn S3 bucket (Magic Cache); no-op on GitHub-hosted runners.
-      - uses: runs-on/action@v2.6.0
+      - uses: runs-on/action@v2.7.1
       - uses: actions/checkout@v7.0.1
         with:
           # These jobs run repository-controlled build/test code after checkout
@@ -101,7 +101,7 @@ jobs:
       - uses: $/.github/actions/kache
         with:
           manifest-key: test-${{ matrix.leg }}
-      - uses: taiki-e/install-action@v2.88.0
+      - uses: taiki-e/install-action@v2.90.8
         if: matrix.leg == 'core-rest'
         with:
           tool: cargo-nextest
@@ -142,6 +142,26 @@ jobs:
         env:
           CARGO_BUILD_JOBS: '1'
         run: python3 .github/scripts/test-vendored-crossterm.py
+      # Built before the 10 minute suite so a bad download fails fast.
+      - name: Cache tmux 3.8
+        id: tmux-vt-cache
+        if: matrix.leg == 'web-e2e'
+        uses: actions/cache@v6.1.0
+        with:
+          path: ${{ runner.temp }}/tmux-vt
+          key: tmux-vt-3.8-${{ runner.os }}-${{ runner.arch }}
+      - name: Install tmux 3.8 for VT revocation
+        if: matrix.leg == 'web-e2e' && steps.tmux-vt-cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get install -y build-essential bison libevent-dev libncurses-dev pkg-config
+          cd "$RUNNER_TEMP"
+          curl -fsSLO --retry 5 --retry-all-errors --retry-delay 3 https://github.com/tmux/tmux/releases/download/3.8/tmux-3.8.tar.gz
+          echo 'e79c699c7e949dccd0a4a125e17b8d1261e311b16979dbc8eb34542f3966d82e  tmux-3.8.tar.gz' | sha256sum -c -
+          tar -xzf tmux-3.8.tar.gz
+          cd tmux-3.8
+          ./configure --prefix="$RUNNER_TEMP/tmux-vt"
+          make -j2
+          make install
       # web-e2e: just the e2e binary, and the only leg that builds the
       # dashboard bundle. The e2e target is gated behind the `e2e-tests`
       # feature so the core-rest leg below can skip it; this leg opts in.
@@ -162,18 +182,6 @@ jobs:
         run: |
           cargo test --features web,e2e-tests --test e2e -- \
             --test-threads="$E2E_THREADS" --skip live_vt_revocation_e2e::stale_pending_vt_arm_is_fenced_after_disconnect
-      - name: Install tmux 3.8 for VT revocation
-        if: matrix.leg == 'web-e2e'
-        run: |
-          sudo apt-get install -y build-essential bison libevent-dev libncurses-dev pkg-config
-          cd "$RUNNER_TEMP"
-          curl -fsSLO https://github.com/tmux/tmux/releases/download/3.8/tmux-3.8.tar.gz
-          echo 'e79c699c7e949dccd0a4a125e17b8d1261e311b16979dbc8eb34542f3966d82e  tmux-3.8.tar.gz' | sha256sum -c -
-          tar -xzf tmux-3.8.tar.gz
-          cd tmux-3.8
-          ./configure --prefix="$RUNNER_TEMP/tmux-vt"
-          make -j2
-          make install
       - name: Test VT revocation with tmux 3.8
         if: matrix.leg == 'web-e2e'
         run: |
@@ -436,7 +444,7 @@ jobs:
           manifest-key: test-macos
       - name: Install tmux
         run: command -v tmux >/dev/null || brew install tmux
-      - uses: taiki-e/install-action@v2.88.0
+      - uses: taiki-e/install-action@v2.90.8
         with:
           tool: cargo-nextest
       - uses: actions/setup-node@v7.1.0
@@ -471,7 +479,7 @@ jobs:
     timeout-minutes: 15
     steps:
       # Routes actions/cache to the RunsOn S3 bucket (Magic Cache); no-op on GitHub-hosted runners.
-      - uses: runs-on/action@v2.6.0
+      - uses: runs-on/action@v2.7.1
       - uses: actions/checkout@v7.0.1
         with:
           # These jobs run repository-controlled build/test code after checkout
@@ -558,7 +566,7 @@ jobs:
     runs-on: ${{ (github.event.pull_request.head.repo.fork || vars.RUNS_ON_DISABLED == 'true') && 'ubuntu-latest' || format('runs-on={0}-bundle-analysis-{1}/runner=2cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64/volume=80gb:125mbs/extras=s3-cache', github.run_id, github.run_attempt) }}
     steps:
       # Routes actions/cache to the RunsOn S3 bucket (Magic Cache); no-op on GitHub-hosted runners.
-      - uses: runs-on/action@v2.6.0
+      - uses: runs-on/action@v2.7.1
       - uses: actions/checkout@v7.0.1
         with:
           # These jobs run repository-controlled build/test code after checkout
@@ -594,7 +602,7 @@ jobs:
     timeout-minutes: 20
     steps:
       # Routes actions/cache to the RunsOn S3 bucket (Magic Cache); no-op on GitHub-hosted runners.
-      - uses: runs-on/action@v2.6.0
+      - uses: runs-on/action@v2.7.1
       - uses: actions/checkout@v7.0.1
         with:
           # These jobs run repository-controlled build/test code after checkout
@@ -694,7 +702,7 @@ jobs:
       id-token: write
     steps:
       # Routes actions/cache to the RunsOn S3 bucket (Magic Cache); no-op on GitHub-hosted runners.
-      - uses: runs-on/action@v2.6.0
+      - uses: runs-on/action@v2.7.1
       - uses: actions/checkout@v7.0.1
         with:
           # These jobs run repository-controlled build/test code after checkout

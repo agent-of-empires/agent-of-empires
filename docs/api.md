@@ -819,16 +819,21 @@ remain sanitized rather than exposing their internal causes.
 agent is ready. Structured sessions deliver it once the worker is live and
 retry until it lands. A terminal session running an agent with a ready marker
 waits up to 60 seconds for that marker, then types it. A terminal session that has not been launched (`aoe add` without
-`--launch`, status `stopped`) keeps its prompt until the agent starts. A shell, a
-command-override session or an agent without a ready marker is refused
+`--launch`, status `stopped`) keeps its prompt until the agent starts. An agent
+without a ready marker has none to wait for: it gets a full 5 seconds to start,
+then is typed into. Its status rules are still read before typing, so a dialog
+they report holds the prompt back, and a markerless agent with no status rules
+gets no dialog check. A shell or a command-override session is refused
 immediately and surfaces `initial_prompt_error`. On timeout nothing is typed;
 a send error can leave partial input in the pane. Either way the session row
 carries `initial_prompt_error`. Claude Code's first-run folder-trust dialog and
 its one-time Bypass Permissions screen stop the wait within about a second;
 nothing is typed and neither screen is ever accepted for the user. The row
 then also carries `initial_prompt_error_code`: `agent_folder_not_trusted`
-(turn on `session.pre_trust_agent_folders`, or trust the folder once) or
-`agent_bypass_not_accepted` (open the session once and accept it). Text a
+(turn on `session.pre_trust_agent_folders`, or trust the folder once),
+`agent_bypass_not_accepted` (open the session once and accept it), or
+`agent_waiting` (a markerless agent is waiting on a dialog: answer it in the
+session). Text a
 person typed into Claude Code's input box and has not sent keeps the wait
 going; if it is still there at the end, nothing is typed and the code is
 `input_line_busy`. The code is

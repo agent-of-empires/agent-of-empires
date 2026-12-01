@@ -65,10 +65,10 @@ enum PublishStep {
     Url,
 }
 
-/// Back to ours, the public URL goes first and the old marker still says it isn't; any other
-/// change marks first and then drops the public URL.
-fn publish_order(reach: FunnelReach) -> [PublishStep; 2] {
-    if reach == FunnelReach::Ours {
+/// Back to `healthy`, the public URL goes first and the old marker still says it isn't; any
+/// other change marks first and then drops the public URL.
+fn publish_order(reach: FunnelReach, healthy: FunnelReach) -> [PublishStep; 2] {
+    if reach == healthy {
         [PublishStep::Url, PublishStep::Marker]
     } else {
         [PublishStep::Marker, PublishStep::Url]
@@ -76,6 +76,7 @@ fn publish_order(reach: FunnelReach) -> [PublishStep; 2] {
 }
 
 /// Whether the `.ts.net` URL is written: it works on the tailnet even when the Funnel is off.
+/// `Public` is a `--tailnet` route that Funnel exposed to the internet, so its URL is withdrawn.
 fn advertises_url(reach: FunnelReach) -> bool {
     matches!(reach, FunnelReach::Ours | FunnelReach::Tailnet)
 }
@@ -85,10 +86,11 @@ fn advertises_url(reach: FunnelReach) -> bool {
 pub(super) struct RemoteServeUrl {
     base_url: String,
     local_port: u16,
-    /// Tailscale only: `Lost` and `Unknown` drop the public URL.
+    /// Tailscale and Tailnet: any reach but the healthy one drops the public URL.
     reach: Option<tokio::sync::watch::Receiver<FunnelReach>>,
-    /// The reach when nothing watches one: `Tailnet` for `--tailnet`, `Ours` otherwise.
-    unwatched: FunnelReach,
+    /// The reach of a healthy route, and of a daemon nothing watches: `Tailnet` for `--tailnet`,
+    /// `Ours` otherwise.
+    healthy: FunnelReach,
     write: tokio::sync::Mutex<()>,
 }
 
@@ -97,13 +99,13 @@ impl RemoteServeUrl {
         base_url: String,
         local_port: u16,
         reach: Option<tokio::sync::watch::Receiver<FunnelReach>>,
-        unwatched: FunnelReach,
+        healthy: FunnelReach,
     ) -> Self {
         Self {
             base_url,
             local_port,
             reach,
-            unwatched,
+            healthy,
             write: tokio::sync::Mutex::new(()),
         }
     }
@@ -111,7 +113,7 @@ impl RemoteServeUrl {
     fn reach(&self) -> FunnelReach {
         self.reach
             .as_ref()
-            .map_or(self.unwatched, |reach| *reach.borrow())
+            .map_or(self.healthy, |reach| *reach.borrow())
     }
 
     fn contents(&self, reach: FunnelReach, token: Option<&str>) -> String {
@@ -135,7 +137,7 @@ impl RemoteServeUrl {
         let Ok(app_dir) = crate::session::get_app_dir() else {
             return;
         };
-        for step in publish_order(reach) {
+        for step in publish_order(reach, self.healthy) {
             match step {
                 PublishStep::Marker => {
                     let marker = app_dir.join("serve.funnel");
@@ -909,6 +911,16 @@ pub(crate) async fn start_server(
             }
         }
 
+        if let Ok(app_dir) = crate::session::get_app_dir() {
+            // Written before the first publish so `--status` words its notice for this mode.
+            // serve.mode lets the TUI reattach to a running daemon and render the right
+            // transport label.
+            let mode = format!("{}\n", handle.mode_label());
+            if let Err(e) = tokio::fs::write(app_dir.join("serve.mode"), mode).await {
+                tracing::debug!(target: "http.middleware", "Failed to write serve.mode: {e}");
+            }
+        }
+
         // Keep the public tunnel URL first for backwards-compatible consumers,
         // plus a loopback alternate so same-host clients do not round-trip
         // through the tunnel and hit the passphrase wall.
@@ -924,14 +936,6 @@ pub(crate) async fn start_server(
         ));
         serve_url.publish(&token_manager).await;
         remote_serve_url = Some(serve_url);
-        if let Ok(app_dir) = crate::session::get_app_dir() {
-            // serve.mode lets the TUI reattach to a running daemon and render the right
-            // transport label.
-            let mode = format!("{}\n", handle.mode_label());
-            if let Err(e) = tokio::fs::write(app_dir.join("serve.mode"), mode).await {
-                tracing::debug!(target: "http.middleware", "Failed to write serve.mode: {e}");
-            }
-        }
 
         // Start health monitor (uses CancellationToken internally)
         handle.spawn_health_monitor();
@@ -2117,9 +2121,15 @@ mod tests {
     /// no marker, the pair Remote Access can only show as unknown.
     #[test]
     fn no_write_order_leaves_a_loopback_url_without_its_marker() {
-        let all = [
+        let funnel = [
             FunnelReach::Ours,
             FunnelReach::Tailnet,
+            FunnelReach::Lost,
+            FunnelReach::Unknown,
+        ];
+        let tailnet = [
+            FunnelReach::Tailnet,
+            FunnelReach::Public,
             FunnelReach::Lost,
             FunnelReach::Unknown,
         ];
@@ -2128,12 +2138,20 @@ mod tests {
             PublishStep::Marker => (to.marker().is_some(), public),
             PublishStep::Url => (marker, advertises_url(to)),
         };
-        for from in all {
-            for to in all {
-                let mut files = (from.marker().is_some(), advertises_url(from));
-                for step in publish_order(to) {
-                    files = after(files, to, step);
-                    assert_ne!(files, (false, false), "{from:?} -> {to:?} after {step:?}");
+        // A Funnel is healthy as `Ours`, a `--tailnet` route as `Tailnet`, and each has
+        // states the other never reports.
+        for (healthy, all) in [(FunnelReach::Ours, funnel), (FunnelReach::Tailnet, tailnet)] {
+            for from in all {
+                for to in all {
+                    let mut files = (from.marker().is_some(), advertises_url(from));
+                    for step in publish_order(to, healthy) {
+                        files = after(files, to, step);
+                        assert_ne!(
+                            files,
+                            (false, false),
+                            "{healthy:?}: {from:?} -> {to:?} after {step:?}"
+                        );
+                    }
                 }
             }
         }
