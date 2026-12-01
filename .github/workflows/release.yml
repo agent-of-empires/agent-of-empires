@@ -62,11 +62,20 @@ jobs:
           fi
           echo "✓ Versions match"
 
+      # The gate script comes from the workflow's own commit, so rebuilding a
+      # tag that predates it still works.
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: .workflow-tools
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
       # Binaries are built from this commit, so its own CI must be green.
       - name: Require green tests and CI on the tagged commit
         env:
           GH_TOKEN: ${{ github.token }}
-        run: bash .github/scripts/require-green-workflows.sh "$(git rev-parse HEAD)"
+        run: bash .workflow-tools/.github/scripts/require-green-workflows.sh "$(git rev-parse "$RELEASE_REF^{commit}")"
 
   deny-advisories:
     name: Deny Advisories
