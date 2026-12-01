@@ -458,6 +458,7 @@ export function SuggestionsView({
                             title={item.title}
                             inlineRef={snapshot.prefs.show_source_ref ? shortRef(item.source_ref) : ""}
                             reason={item.reason}
+                            author={item.author}
                             session={liveSession(item.started_session, sessions)}
                             stale={item.stale}
                             failure={failures[key]}

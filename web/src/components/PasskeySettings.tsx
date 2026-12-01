@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { CAPTION } from "../lib/surfaces";
+import { PASSKEYS_ROW } from "./settings/settingsSearchRows";
 
 import { fetchPasskeys, passkeysSupported, registerPasskey, removePasskey, type PasskeyInfo } from "../lib/api";
 
@@ -45,7 +46,9 @@ export function PasskeySettings() {
 
   return (
     <div className="mt-8">
-      <h3 className={CAPTION}>Passkeys</h3>
+      <h3 className={CAPTION} data-settings-anchor={PASSKEYS_ROW.id}>
+        {PASSKEYS_ROW.label}
+      </h3>
       {loadFailed && (
         <div className="flex items-center gap-3 mb-3">
           <p className="font-body text-[13px] text-status-error">Could not load passkeys</p>

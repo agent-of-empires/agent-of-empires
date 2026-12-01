@@ -17,6 +17,53 @@ pub struct RichDiffFileInfo {
     /// path collisions across repos (#1047).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repo_name: Option<String>,
+    /// Size and mtime of the live working file, so a client can tell this
+    /// file changed without comparing the whole list. Absent when the file
+    /// is missing (deleted) or unreadable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_token: Option<String>,
+    /// Blob id of the file's base side, so a client can tell the comparison
+    /// base moved while the working file did not. Absent for added files.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_token: Option<String>,
+}
+
+/// `canonical_root` must already be canonical; a file resolving outside it
+/// (e.g. through a symlink) yields no token.
+fn content_token(canonical_root: &std::path::Path, file: &std::path::Path) -> Option<String> {
+    let resolved = canonical_root.join(file).canonicalize().ok()?;
+    if !resolved.starts_with(canonical_root) {
+        return None;
+    }
+    let meta = std::fs::metadata(resolved).ok()?;
+    let mtime_nanos = match meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => d.as_nanos() as i128,
+        Err(e) => -(e.duration().as_nanos() as i128),
+    };
+    let mut token = format!("{}-{}", meta.len(), mtime_nanos);
+    let path = canonical_root.join(file);
+    if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_symlink()) {
+        token.push('-');
+        token.push_str(&std::fs::read_link(&path).ok()?.to_string_lossy());
+    }
+    Some(token)
+}
+
+/// Tokens for every file of `scan`, computed on first use and then reused for
+/// the life of the cached scan.
+fn scan_content_tokens<'a>(
+    scan: &'a crate::server::state::ChangedFiles,
+    repo_path: &std::path::Path,
+) -> &'a std::collections::HashMap<std::path::PathBuf, String> {
+    scan.content_tokens.get_or_init(|| {
+        let Ok(root) = repo_path.canonicalize() else {
+            return Default::default();
+        };
+        scan.files
+            .iter()
+            .filter_map(|f| Some((f.path.clone(), content_token(&root, &f.path)?)))
+            .collect()
+    })
 }
 
 #[derive(Serialize)]
@@ -321,12 +368,19 @@ pub async fn session_diff_files(
                 DiffScope::Branch => diff::check_merge_base_status(path, &base_branch),
                 DiffScope::Uncommitted => None,
             };
-            let changed = scan_state
-                .changed_files_cached(path, scope_base(query.scope, &base_branch))
-                .unwrap_or_default();
+            let scan = scan_state
+                .changed_files_cached(
+                    path,
+                    scope_base(query.scope, &base_branch),
+                    crate::server::state::CHANGED_FILES_LIST_TTL,
+                )
+                .ok();
 
-            for f in changed {
+            let tokens = scan.as_deref().map(|s| scan_content_tokens(s, path));
+            for f in scan.iter().flat_map(|s| s.files.iter().cloned()) {
                 all_files.push(RichDiffFileInfo {
+                    base_token: scan.as_ref().and_then(|s| s.base_ids.get(&f.path).cloned()),
+                    content_token: tokens.and_then(|t| t.get(&f.path).cloned()),
                     path: f.path.to_string_lossy().to_string(),
                     old_path: f.old_path.map(|p| p.to_string_lossy().to_string()),
                     status: f.status.label().to_string(),
@@ -441,11 +495,16 @@ pub async fn session_diff_file(
             // diff is served through the full-file fallback below. The
             // traversal and containment checks are the security boundary.
             let base = scope_base(query.scope, &base_branch);
-            let changed_files = scan_state
-                .changed_files_cached(repo_path, base)
+            let scan = scan_state
+                .changed_files_cached(
+                    repo_path,
+                    base,
+                    crate::server::state::CHANGED_FILES_CONTENTS_TTL,
+                )
                 .map_err(|e| DiffFileError::Internal(e.into()))?;
+            let changed_files = &scan.files;
             let (canonical_path, is_changed) =
-                match validate_diff_path(repo_path, file_path, &changed_files) {
+                match validate_diff_path(repo_path, file_path, changed_files) {
                     Ok(v) => v,
                     Err((status, msg)) => {
                         return Err(if status == StatusCode::NOT_FOUND {
@@ -470,6 +529,8 @@ pub async fn session_diff_file(
                     additions: 0,
                     deletions: 0,
                     repo_name: selected_repo_name.clone(),
+                    content_token: None,
+                    base_token: None,
                 };
                 let total_lines = full.content.lines().count();
                 let resp = if full.content.len() > MAX_CONTENTS_BYTES
@@ -516,6 +577,8 @@ pub async fn session_diff_file(
                 additions,
                 deletions,
                 repo_name: selected_repo_name.clone(),
+                content_token: None,
+                base_token: None,
             };
             let total_bytes =
                 contents.old_content.len() + contents.new_content.len() + contents.patch.len();
@@ -923,5 +986,117 @@ pub async fn preview_volume_ignores_globs(
                 "Internal server error",
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{content_token, scan_content_tokens};
+    use std::path::Path;
+
+    #[test]
+    fn scan_content_tokens_are_computed_once_per_scan() {
+        use crate::git::diff::{DiffFile, FileStatus};
+        use crate::server::state::ChangedFiles;
+        let new_scan = || ChangedFiles {
+            files: vec![DiffFile {
+                path: "a.txt".into(),
+                old_path: None,
+                status: FileStatus::Modified,
+                additions: 1,
+                deletions: 0,
+            }],
+            base_ids: Default::default(),
+            content_tokens: Default::default(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let file = Path::new("a.txt");
+        std::fs::write(dir.path().join(file), "one").unwrap();
+
+        let scan = new_scan();
+        let first = scan_content_tokens(&scan, dir.path())[file].clone();
+        std::fs::write(dir.path().join(file), "longer content").unwrap();
+        assert_eq!(scan_content_tokens(&scan, dir.path())[file], first);
+        assert_ne!(scan_content_tokens(&new_scan(), dir.path())[file], first);
+    }
+
+    #[test]
+    fn content_token_tracks_size_and_mtime_and_is_none_when_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = Path::new("a.txt");
+        assert_eq!(content_token(&root, file), None);
+
+        let path = dir.path().join(file);
+        std::fs::write(&path, "one").unwrap();
+        let first = content_token(&root, file).unwrap();
+        assert_eq!(content_token(&root, file).unwrap(), first);
+
+        std::fs::write(&path, "three").unwrap();
+        let resized = content_token(&root, file).unwrap();
+        assert_ne!(resized, first);
+
+        let handle = std::fs::File::options().write(true).open(&path).unwrap();
+        handle
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_ne!(content_token(&root, file).unwrap(), resized);
+    }
+
+    #[test]
+    fn content_token_survives_pre_epoch_mtimes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = Path::new("a.txt");
+        let path = root.join(file);
+        std::fs::write(&path, "x").unwrap();
+        let handle = std::fs::File::options().write(true).open(&path).unwrap();
+        let before = |secs| std::time::UNIX_EPOCH - std::time::Duration::from_secs(secs);
+        if handle.set_modified(before(10)).is_err() {
+            eprintln!("skipped: filesystem rejects pre-epoch mtimes");
+            return;
+        }
+        let first = content_token(&root, file).expect("token for a pre-epoch mtime");
+        handle.set_modified(before(20)).unwrap();
+        assert_ne!(content_token(&root, file).unwrap(), first);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn content_token_ignores_symlinks_leaving_the_root() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret"), "x").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::os::unix::fs::symlink(outside.path().join("secret"), root.join("link")).unwrap();
+        std::fs::write(root.join("real"), "x").unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("inner")).unwrap();
+
+        assert_eq!(content_token(&root, Path::new("link")), None);
+        assert!(content_token(&root, Path::new("real")).is_some());
+        assert!(content_token(&root, Path::new("inner")).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn content_token_changes_when_an_in_root_symlink_is_retargeted() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let when = std::time::SystemTime::now();
+        for name in ["a", "b"] {
+            std::fs::write(root.join(name), "x").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(root.join(name))
+                .unwrap()
+                .set_modified(when)
+                .unwrap();
+        }
+        let link = root.join("link");
+        std::os::unix::fs::symlink(root.join("a"), &link).unwrap();
+        let first = content_token(&root, Path::new("link")).unwrap();
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(root.join("b"), &link).unwrap();
+        assert_ne!(content_token(&root, Path::new("link")).unwrap(), first);
     }
 }

@@ -78,12 +78,14 @@ test("Restart on the startup line replaces a start stuck in session/new, again i
   await expect(page.getByRole("button", { name: "Pending until Claude Code is ready", exact: true })).toBeEnabled({
     timeout: 15_000,
   });
-  await expect.poll(() => snapshots.get(session!.id)).toMatchObject({
-    connection_ready: false,
-    connection_unavailable: null,
-    prompt_wake_eligible: true,
-    host_prompt_intent: null,
-  });
+  await expect
+    .poll(() => snapshots.get(session!.id))
+    .toMatchObject({
+      connection_ready: false,
+      connection_unavailable: null,
+      prompt_wake_eligible: true,
+      host_prompt_intent: null,
+    });
   // Stop and the caption are optimistic; the response proves the daemon took the prompt before Restart.
   const admitted = page.waitForResponse(
     (r) =>

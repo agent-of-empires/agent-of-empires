@@ -2625,11 +2625,21 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_launched_process_matches_its_own_entry() {
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
+        use std::io::BufRead;
+        // spawn returns before exec publishes the new environ, so wait for the
+        // child to run its own code; it never execs again.
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "echo ready; read _"])
             .env("AOE_TEST_INSTANCE", "abc")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
             .spawn()
             .unwrap();
+        let mut ready = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        assert_eq!(ready, "ready\n");
         let pid = child.id();
         let matched = launched_process_matches(pid, "AOE_TEST_INSTANCE=abc", None);
         let foreign = launched_process_matches(pid, "AOE_TEST_INSTANCE=other", None);

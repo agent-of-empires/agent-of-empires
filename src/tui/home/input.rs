@@ -3618,6 +3618,9 @@ impl HomeView {
                 }
             }
             ActionId::ActivateAlt => {
+                if self.focus_suggestions_pane() {
+                    return None;
+                }
                 let live_key = self.selected_session.as_deref().map(|id| self.live_key(id));
                 // Neither meaning has a pane to reach in a structured view, so the press
                 // takes the session's native view through the same activation as
@@ -5714,6 +5717,12 @@ impl HomeView {
                 return false;
             }
         }
+        if self.suggestions_pane_shown() {
+            if let Some(view) = &mut self.suggestions_view {
+                return view.handle_wheel(false, col, row);
+            }
+            return false;
+        }
         if self.selected_session.is_none() {
             return false;
         }
@@ -7157,6 +7166,12 @@ impl HomeView {
             if !self.hit_preview(col, row) {
                 return false;
             }
+        }
+        if self.suggestions_pane_shown() {
+            if let Some(view) = &mut self.suggestions_view {
+                return view.handle_wheel(true, col, row);
+            }
+            return false;
         }
         if self.selected_session.is_none() {
             return false;

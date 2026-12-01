@@ -1,0 +1,18 @@
+name: Self-merge guard relay
+
+# Review events run the PR's own workflow files, so this job does nothing.
+# Its completion wakes self-merge-guard-rerun.yml on the default branch.
+
+on:
+  pull_request_review:
+    types: [submitted, dismissed]
+
+permissions: {}
+
+jobs:
+  relay:
+    name: Self-merge guard relay
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - run: echo "Review changed; the rerun workflow re-evaluates the guard."
