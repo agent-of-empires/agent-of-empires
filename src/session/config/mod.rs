@@ -2143,16 +2143,23 @@ pub struct NoticePolicy {
 }
 
 impl NoticePolicy {
-    /// Whether a notice of `severity` that has been visible for `age` is
-    /// hidden. Errors are never hidden: they are failures, not advisories.
-    pub fn hides(&self, severity: &str, age: std::time::Duration) -> bool {
+    /// When a notice of `severity` first seen at `first_seen` is hidden: `None`
+    /// if never (errors are failures, not advisories), `first_seen` itself when
+    /// hidden at once.
+    pub fn hides_at(
+        &self,
+        severity: &str,
+        first_seen: std::time::Instant,
+    ) -> Option<std::time::Instant> {
         if severity == "error" {
-            return false;
+            return None;
         }
         match self.display {
-            NoticeDisplay::Persistent => false,
-            NoticeDisplay::Hidden => true,
-            NoticeDisplay::Timeout => age.as_secs() >= u64::from(self.timeout_secs),
+            NoticeDisplay::Persistent => None,
+            NoticeDisplay::Hidden => Some(first_seen),
+            NoticeDisplay::Timeout => {
+                Some(first_seen + std::time::Duration::from_secs(u64::from(self.timeout_secs)))
+            }
         }
     }
 }
@@ -4839,7 +4846,7 @@ mod tests {
 
     #[test]
     fn notice_policy_hides_by_display_severity_and_age() {
-        use std::time::Duration;
+        use std::time::{Duration, Instant};
 
         let policy = |display| NoticePolicy {
             display,
@@ -4855,9 +4862,13 @@ mod tests {
             (NoticeDisplay::Timeout, "warning", 10, true),
             (NoticeDisplay::Timeout, "error", 999, false),
         ];
+        let first_seen = Instant::now();
         for (display, severity, age, hidden) in cases {
+            let now = first_seen + secs(age);
             assert_eq!(
-                policy(display).hides(severity, secs(age)),
+                policy(display)
+                    .hides_at(severity, first_seen)
+                    .is_some_and(|at| now >= at),
                 hidden,
                 "{display:?} {severity} {age}s"
             );

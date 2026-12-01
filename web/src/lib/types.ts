@@ -250,6 +250,10 @@ export interface RichDiffFile {
   deletions: number;
   /** Omitted for single-repo sessions. */
   repo_name?: string;
+  /** Size and mtime of the working file; omitted when it is missing. */
+  content_token?: string;
+  /** Blob id of the comparison base; omitted for added files. */
+  base_token?: string;
 }
 
 export interface RepoBase {

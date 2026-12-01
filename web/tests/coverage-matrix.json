@@ -137,7 +137,10 @@
         "tests/diff-scope.spec.ts",
         "src/components/diff/__tests__/DiffScopePicker.test.tsx",
         "src/hooks/useDiffFiles.test.ts",
-        "src/lib/__tests__/diffScope.test.ts"
+        "src/hooks/useDiffFilesRefetch.test.ts",
+        "src/hooks/useFileContents.test.ts",
+        "src/lib/__tests__/diffScope.test.ts",
+        "src/lib/__tests__/diffSelection.test.ts"
       ],
       "components": [
         "web/src/components/diff/DiffScopePicker.tsx",
