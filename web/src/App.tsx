@@ -117,7 +117,6 @@ import {
   acpEnable,
   fetchAbout,
   fetchSettings,
-  getSettingsSchema,
   reportTelemetrySeen,
   isDebugBuild,
   markWebTourSeen,
@@ -377,7 +376,7 @@ export default function App() {
     setUnreadIndicatorEnabled(parseUnreadIndicatorEnabled(settings));
     setSessionRowTagMode(parseSessionRowTagMode(settings));
     setSystemHealthEnabled(parseSystemHealthEnabled(settings));
-    setPanelDefaults(parsePanelDefaults(settings, null));
+    setPanelDefaults(parsePanelDefaults(settings));
   }, []);
 
   // A save can land while an earlier read is in flight; only the latest applies.
@@ -387,11 +386,6 @@ export default function App() {
     const settings = await fetchSettings();
     if (seq !== settingsReadSeq.current) return;
     applyAppSettings(settings);
-    // The schema only supplies panel defaults; it must not delay the settings above.
-    const schema = await getSettingsSchema();
-    if (schema && seq === settingsReadSeq.current) {
-      setPanelDefaults(parsePanelDefaults(settings, schema));
-    }
   }, [applyAppSettings]);
 
   useEffect(() => onSettingsChanged(() => void refreshAppSettings()), [refreshAppSettings]);

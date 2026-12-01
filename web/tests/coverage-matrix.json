@@ -3767,7 +3767,7 @@
         "src/lib/__tests__/panelDefaults.test.ts"
       ],
       "components": ["web/src/App.tsx", "web/src/components/PanelControl.tsx", "web/src/components/TopBar.tsx"],
-      "notes": "Diff and terminal follow the Daemon's web.auto_open_* settings until the user changes a Session's tabs; nothing is saved on view, so a changed default reaches Sessions already viewed. A closed Diff shows its changed-file count. The schema fallback for a missing stored value is covered by the resolver unit test only, not through App."
+      "notes": "Diff and terminal follow the Daemon's web.auto_open_* settings until the user changes a Session's tabs; nothing is saved on view, so a changed default reaches Sessions already viewed. A closed Diff shows its changed-file count."
     },
     {
       "id": "devices",

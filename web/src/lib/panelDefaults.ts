@@ -1,7 +1,6 @@
 import { createContext, useContext } from "react";
 
 import type { SettingsResponse } from "./api";
-import type { SettingsFieldDescriptor } from "./types";
 
 /** The Daemon's `web.auto_open_*` settings. */
 export interface PanelDefaults {
@@ -10,19 +9,13 @@ export interface PanelDefaults {
   plugins: boolean;
 }
 
-/** Loading state until settings and the schema arrive, not a copy of the Daemon defaults. */
+/** State before settings arrive, not a copy of the Daemon defaults. */
 export const LOADING_PANELS: PanelDefaults = { diff: false, terminal: false, plugins: false };
 
-/** A stored boolean wins, then the schema default, else closed. */
-export function parsePanelDefaults(
-  settings: SettingsResponse | null | undefined,
-  schema: SettingsFieldDescriptor[] | null | undefined,
-): PanelDefaults {
+/** A stored boolean opens the panel, anything else leaves it closed. */
+export function parsePanelDefaults(settings: SettingsResponse | null | undefined): PanelDefaults {
   const resolve = (field: "auto_open_diff_pane" | "auto_open_terminal_pane" | "auto_open_plugin_panes") => {
-    const stored = settings?.web?.[field];
-    if (typeof stored === "boolean") return stored;
-    const fallback = schema?.find((d) => d.section === "web" && d.field === field)?.default;
-    return fallback === true;
+    return settings?.web?.[field] === true;
   };
   return {
     diff: resolve("auto_open_diff_pane"),
