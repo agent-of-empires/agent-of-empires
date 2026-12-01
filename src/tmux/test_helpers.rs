@@ -71,9 +71,12 @@ pub(crate) fn settle_server() {
     }
 }
 
-/// The server's answer to `list-sessions`, for a failure's diagnostics.
+/// The server's answer to `list-sessions`, for a failure's diagnostics. Bounded like any tmux
+/// command, since a panic that unwinds into it would otherwise wait on a stuck server.
 pub(crate) fn server_state() -> String {
-    match crate::tmux::tmux_command().arg("list-sessions").output() {
+    match crate::tmux::run_tmux_command_with_timeout(
+        crate::tmux::tmux_command().arg("list-sessions"),
+    ) {
         Ok(out) => format!(
             "tmux list-sessions: {}, stdout {:?}, stderr {:?}",
             out.status,
@@ -338,5 +341,15 @@ pub(crate) fn on_text_typed(pane: &str, hook: impl FnOnce() + Send + 'static) {
 pub(crate) fn after_text_typed(pane: &str) {
     for hook in take_hooks(&TEXT_TYPED_HOOKS, pane) {
         hook();
+    }
+}
+
+mod tests {
+    #[test]
+    fn server_state_runs_under_the_tmux_command_timeout() {
+        let executions = || crate::tmux::TMUX_COMMAND_EXECUTIONS.with(std::cell::Cell::get);
+        let before = executions();
+        let _ = super::server_state();
+        assert_eq!(executions(), before + 1);
     }
 }
