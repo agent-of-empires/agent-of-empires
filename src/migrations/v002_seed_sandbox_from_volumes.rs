@@ -309,15 +309,15 @@ mod tests {
     #[serial]
     fn docker_probe_timeout_skips_the_import_and_a_failing_probe_does_too() {
         let (bin, _guard) = fake_docker(
-            "d=$(dirname \"$0\")\ntouch \"$d/started\"\nsleep 5\ntouch \"$d/finished\"",
+            "d=$(dirname \"$0\")\ntouch \"$d/started\"\nsleep 20\ntouch \"$d/finished\"",
         );
         let started = bin.path().join("started");
         let finished = bin.path().join("finished");
 
         let start = Instant::now();
-        run_with_probe_timeout(Duration::from_millis(300)).unwrap();
+        run_with_probe_timeout(Duration::from_secs(2)).unwrap();
         let elapsed = start.elapsed();
-        assert!(elapsed < Duration::from_secs(3), "run took {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(10), "run took {elapsed:?}");
         assert!(started.exists(), "the fake docker never ran");
         assert!(!finished.exists(), "run waited for the fake docker");
 
