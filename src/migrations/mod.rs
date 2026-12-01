@@ -561,12 +561,32 @@ fn run_migrations_inner(
     }
     // A run that just executed v002 already probed Docker.
     if current >= 2 {
-        v002_seed_sandbox_from_volumes::retry(announce)?;
+        retry_v002_import(announce, transaction, serve)?;
     }
     if announce {
         run_explicit_recovery(transaction, serve)?;
     }
     Ok(())
+}
+
+/// Retry v002's deferred import under the exclusion a migration needs:
+/// serve.lock, which also serializes its marker, and no live daemon. Ordinary
+/// TUI and CLI starts hold neither, so only daemon starts and `aoe migrate`
+/// retry.
+fn retry_v002_import(
+    explicit: bool,
+    transaction: Option<&crate::daemon::lifecycle::Transaction>,
+    serve: Option<&crate::cli::serve::ServeLock>,
+) -> Result<()> {
+    let (Some(transaction), Some(_)) = (transaction, serve) else {
+        return Ok(());
+    };
+    if !matches!(transaction.try_lifetime(), Ok(Some(_)))
+        || crate::cli::serve::daemon_status() != crate::cli::serve::DaemonStatus::Absent
+    {
+        return Ok(());
+    }
+    v002_seed_sandbox_from_volumes::retry(explicit)
 }
 
 fn run_explicit_recovery(

@@ -1,10 +1,13 @@
 //! Migration v002: seed the shared sandbox directories from the legacy named
 //! Docker volumes that used to hold agent auth. Files already present in a
 //! sandbox dir win, so a dir `sync_agent_config` has populated is safe. The
-//! volumes are left in place for the user to remove. A missing or stopped
-//! Docker skips the import and drops a pending one, as on the first run. A probe that does not answer in time records
-//! `PENDING_FILE` instead of blocking startup; [`retry`] repeats the import on
-//! later starts up to `STARTUP_RETRIES` timeouts, then only on `aoe migrate`.
+//! volumes are left in place for the user to remove.
+//!
+//! Without a `docker` binary there is nothing to import. A `docker info` that
+//! times out defers the import to `PENDING_FILE`, which counts attempts; once
+//! a marker exists, a failing `docker info` counts as an attempt too.
+//! [`retry`] repeats the import on daemon starts until `STARTUP_RETRIES`
+//! attempts, then only on `aoe migrate`.
 
 use anyhow::{Context, Result};
 use std::path::Path;
@@ -51,8 +54,9 @@ const VOLUME_MIGRATIONS: &[VolumeMigration] = &[
 
 enum Docker {
     Running,
-    /// Missing binary or failing `docker info`: nothing to import.
-    Unavailable,
+    /// No `docker` binary: nothing to import.
+    Missing,
+    Failed,
     TimedOut,
 }
 
@@ -62,8 +66,9 @@ fn probe_docker(timeout: Duration) -> Docker {
     cmd.arg("info").stdin(Stdio::null());
     match run_with_timeout(&mut cmd, timeout) {
         Ok(Some(o)) if o.status.success() => Docker::Running,
+        Ok(Some(_)) => Docker::Failed,
         Ok(None) => Docker::TimedOut,
-        _ => Docker::Unavailable,
+        Err(_) => Docker::Missing,
     }
 }
 
@@ -180,14 +185,19 @@ pub fn run() -> Result<()> {
     run_in(&crate::session::get_app_dir()?, DOCKER_PROBE_TIMEOUT)
 }
 
-/// Retry an import a slow Docker deferred. Startup gives up after
-/// `STARTUP_RETRIES` timeouts; an `explicit` run (`aoe migrate`) always tries.
+/// Retry a deferred import. Startup gives up after `STARTUP_RETRIES` attempts
+/// and only logs its errors; an `explicit` run (`aoe migrate`) always tries and
+/// returns them.
 pub(super) fn retry(explicit: bool) -> Result<()> {
-    retry_in(
-        &crate::session::get_app_dir()?,
-        explicit,
-        DOCKER_PROBE_TIMEOUT,
-    )
+    let result = crate::session::get_app_dir()
+        .and_then(|app_dir| retry_in(&app_dir, explicit, DOCKER_PROBE_TIMEOUT));
+    match result {
+        Err(error) if !explicit => {
+            warn!(target: "migrations", "Retrying the legacy volume import failed: {error:#}");
+            Ok(())
+        }
+        result => result,
+    }
 }
 
 fn retry_in(app_dir: &Path, explicit: bool, probe_timeout: Duration) -> Result<()> {
@@ -197,17 +207,18 @@ fn retry_in(app_dir: &Path, explicit: bool, probe_timeout: Duration) -> Result<(
     if !explicit && attempts >= STARTUP_RETRIES {
         warn!(
             target: "migrations",
-            "The legacy Docker volume import timed out {attempts} times; run `aoe migrate` to retry it"
+            "The legacy Docker volume import failed {attempts} times; run `aoe migrate` to retry it"
         );
         return Ok(());
     }
     run_in(app_dir, probe_timeout)
 }
 
+/// An unreadable count is taken as the cap, so it cannot restart the retries.
 fn pending_attempts(app_dir: &Path) -> Result<Option<u32>> {
     let path = app_dir.join(PENDING_FILE);
     match std::fs::read_to_string(&path) {
-        Ok(content) => Ok(Some(content.trim().parse().unwrap_or(0))),
+        Ok(content) => Ok(Some(content.trim().parse().unwrap_or(STARTUP_RETRIES))),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error).with_context(|| format!("Failed to read {}", path.display())),
     }
@@ -215,18 +226,28 @@ fn pending_attempts(app_dir: &Path) -> Result<Option<u32>> {
 
 fn run_in(app_dir: &Path, probe_timeout: Duration) -> Result<()> {
     let pending = app_dir.join(PENDING_FILE);
-    match probe_docker(probe_timeout) {
-        Docker::TimedOut => {
-            let attempts = pending_attempts(app_dir)?.unwrap_or(0) + 1;
-            crate::session::atomic_write(&pending, attempts.to_string().as_bytes())?;
-            warn!(
-                target: "migrations",
-                "Deferred the legacy volume import: `docker info` did not answer within {probe_timeout:?}; a later start retries it"
-            );
-            return Ok(());
+    let owed = pending_attempts(app_dir)?;
+    let deferred = match probe_docker(probe_timeout) {
+        Docker::Running => {
+            import();
+            None
         }
-        Docker::Unavailable => info!("Docker not available, skipping volume migration"),
-        Docker::Running => import()?,
+        Docker::Missing => None,
+        // Without a marker, a failing daemon gives no sign of volumes to import.
+        Docker::Failed if owed.is_none() => None,
+        Docker::Failed => Some("`docker info` failed".to_string()),
+        Docker::TimedOut => Some(format!(
+            "`docker info` did not answer within {probe_timeout:?}"
+        )),
+    };
+    if let Some(reason) = deferred {
+        let attempts = owed.unwrap_or(0).saturating_add(1);
+        crate::session::atomic_write(&pending, attempts.to_string().as_bytes())?;
+        warn!(
+            target: "migrations",
+            "Deferred the legacy volume import (attempt {attempts}): {reason}"
+        );
+        return Ok(());
     }
     match std::fs::remove_file(&pending) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
@@ -236,10 +257,10 @@ fn run_in(app_dir: &Path, probe_timeout: Duration) -> Result<()> {
     }
 }
 
-fn import() -> Result<()> {
+fn import() {
     let Some(home) = dirs::home_dir() else {
         info!("Cannot determine home directory, skipping volume migration");
-        return Ok(());
+        return;
     };
 
     // Find a locally available image to use for extraction. Avoids pulling
@@ -263,7 +284,7 @@ fn import() -> Result<()> {
                         "No container images available for volume migration. \
                          Run 'docker pull alpine' manually and restart to retry."
                     );
-                    return Ok(());
+                    return;
                 }
             }
         }
@@ -314,8 +335,6 @@ fn import() -> Result<()> {
             tracing::debug!(target: "migrations", "Failed to clean up temp dir {}: {}", tmp.display(), e);
         }
     }
-
-    Ok(())
 }
 
 #[cfg(all(test, unix))]
@@ -404,13 +423,19 @@ mod tests {
 
     #[test]
     #[serial]
-    fn an_unavailable_docker_skips_the_import_and_drops_a_pending_one() {
+    fn a_failing_docker_counts_once_owed_and_a_missing_one_drops_the_marker() {
         let app = TempDir::new().unwrap();
-        let (_bin, _guard) = fake_docker("exit 1");
+        let (_bin, guard) = fake_docker("exit 1");
         run_in(app.path(), Duration::from_secs(5)).unwrap();
-        assert_eq!(marker(app.path()), None);
+        assert_eq!(marker(app.path()), None, "nothing owed, nothing deferred");
 
         std::fs::write(app.path().join(PENDING_FILE), "1").unwrap();
+        retry_in(app.path(), false, Duration::from_secs(5)).unwrap();
+        assert_eq!(marker(app.path()).as_deref(), Some("2"));
+        drop(guard);
+
+        let empty = TempDir::new().unwrap();
+        let _path = EnvGuard::set(&[("PATH", empty.path())]);
         retry_in(app.path(), false, Duration::from_secs(5)).unwrap();
         assert_eq!(marker(app.path()), None);
     }
@@ -425,13 +450,57 @@ mod tests {
         retry_in(app.path(), false, Duration::from_secs(5)).unwrap();
         assert!(!called.exists(), "retried without a marker");
 
-        std::fs::write(app.path().join(PENDING_FILE), STARTUP_RETRIES.to_string()).unwrap();
-        retry_in(app.path(), false, Duration::from_secs(5)).unwrap();
-        assert!(!called.exists(), "startup retried past the cap");
-        assert_eq!(marker(app.path()), Some(STARTUP_RETRIES.to_string()));
+        for capped in [STARTUP_RETRIES.to_string(), "garbage".to_string()] {
+            std::fs::write(app.path().join(PENDING_FILE), &capped).unwrap();
+            retry_in(app.path(), false, Duration::from_secs(5)).unwrap();
+            assert!(
+                !called.exists(),
+                "startup retried past the cap at {capped:?}"
+            );
+            assert_eq!(marker(app.path()), Some(capped));
+        }
 
         retry_in(app.path(), true, Duration::from_secs(5)).unwrap();
         assert!(called.exists(), "`aoe migrate` did not retry");
-        assert_eq!(marker(app.path()), None);
+        assert_eq!(marker(app.path()), Some((STARTUP_RETRIES + 1).to_string()));
+    }
+
+    #[test]
+    #[serial]
+    fn only_aoe_migrate_surfaces_a_retry_error() {
+        let home = TempDir::new().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let app = crate::session::get_app_dir().unwrap();
+        std::fs::create_dir_all(app.join(PENDING_FILE)).unwrap();
+
+        retry(false).unwrap();
+        assert!(retry(true).is_err());
+    }
+
+    #[test]
+    #[serial]
+    fn only_a_runner_holding_serve_lock_retries_at_startup() {
+        let home = TempDir::new().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let app = crate::session::get_app_dir().unwrap();
+        std::fs::create_dir_all(&app).unwrap();
+        crate::migrations::set_version(crate::migrations::CURRENT_VERSION).unwrap();
+        std::fs::write(app.join(PENDING_FILE), "1").unwrap();
+        let (bin, _guard) =
+            fake_docker("[ \"$1\" = info ] && touch \"$(dirname \"$0\")/called\"\nexit 1");
+        let called = bin.path().join("called");
+
+        crate::migrations::run_migrations().unwrap();
+        assert!(!called.exists(), "a lock-free start probed docker");
+        assert_eq!(marker(&app).as_deref(), Some("1"));
+
+        let transaction =
+            crate::daemon::lifecycle::Transaction::acquire_blocking_for(Duration::from_secs(1))
+                .unwrap();
+        let serve = crate::cli::serve::try_lock_serve().unwrap().unwrap();
+        crate::migrations::run_migrations_under_exclusion(None, false, &transaction, &serve)
+            .unwrap();
+        assert!(called.exists(), "a daemon start did not retry");
+        assert_eq!(marker(&app).as_deref(), Some("2"));
     }
 }
