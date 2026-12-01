@@ -259,8 +259,10 @@ pub enum ElicitationValidationError {
     OutOfRange { field: String },
     #[error("field {field:?} must be a whole number")]
     NotAnInteger { field: String },
-    #[error("a url elicitation takes no answers")]
-    UnexpectedAnswers,
+    #[error("a url elicitation is resolved with open")]
+    UrlNeedsOpen,
+    #[error("open only resolves a url elicitation")]
+    OpenOnForm,
 }
 
 /// The user's decision, as sent by the web client on resolution.
@@ -272,6 +274,8 @@ pub enum ElicitationResolution {
         #[serde(default)]
         answers: BTreeMap<String, AnswerValue>,
     },
+    /// User opened the link of a URL elicitation (ACP `accept`).
+    Open,
     /// User skipped the form (ACP `decline`).
     Decline,
     /// User aborted the agent's tool call (ACP `cancel`).
@@ -292,7 +296,9 @@ pub enum AnswerValue {
 impl ElicitationResolution {
     pub fn outcome(&self) -> ElicitationOutcome {
         match self {
-            ElicitationResolution::Accept { .. } => ElicitationOutcome::Accepted,
+            ElicitationResolution::Accept { .. } | ElicitationResolution::Open => {
+                ElicitationOutcome::Accepted
+            }
             ElicitationResolution::Decline => ElicitationOutcome::Declined,
             ElicitationResolution::Cancel => ElicitationOutcome::Cancelled,
         }
@@ -709,15 +715,18 @@ pub fn build_response(
         ElicitationResolution::Cancel => {
             return Ok(CreateElicitationResponse::new(ElicitationAction::Cancel));
         }
+        ElicitationResolution::Open => {
+            return match elicitation.kind {
+                ElicitationKind::Url { .. } => Ok(CreateElicitationResponse::new(
+                    ElicitationAction::Accept(ElicitationAcceptAction::new()),
+                )),
+                ElicitationKind::Form { .. } => Err(ElicitationValidationError::OpenOnForm),
+            };
+        }
         ElicitationResolution::Accept { answers } => answers,
     };
     let ElicitationKind::Form { questions } = &elicitation.kind else {
-        if !answers.is_empty() {
-            return Err(ElicitationValidationError::UnexpectedAnswers);
-        }
-        return Ok(CreateElicitationResponse::new(ElicitationAction::Accept(
-            ElicitationAcceptAction::new(),
-        )));
+        return Err(ElicitationValidationError::UrlNeedsOpen);
     };
     if let Some(key) = answers
         .keys()
@@ -1265,29 +1274,19 @@ mod tests {
     }
 
     #[test]
-    fn url_responses_carry_no_content() {
+    fn url_resolves_only_through_open() {
         let e = parse_url(ElicitationSessionScope::new("s"), "https://example.com").unwrap();
-        let accept = build_response(
-            &e,
-            ElicitationResolution::Accept {
-                answers: answers(vec![]),
-            },
-        )
-        .unwrap();
-        let ElicitationAction::Accept(a) = accept.action else {
+        let open = build_response(&e, ElicitationResolution::Open).unwrap();
+        let ElicitationAction::Accept(a) = open.action else {
             panic!("expected accept");
         };
         assert_eq!(a.content, None);
-        assert_eq!(
-            build_response(
-                &e,
-                ElicitationResolution::Accept {
-                    answers: answers(vec![("x", text("y"))])
-                }
-            )
-            .unwrap_err(),
-            E::UnexpectedAnswers
-        );
+        for answers in [answers(vec![]), answers(vec![("x", text("y"))])] {
+            assert_eq!(
+                build_response(&e, ElicitationResolution::Accept { answers }).unwrap_err(),
+                E::UrlNeedsOpen
+            );
+        }
         assert!(matches!(
             build_response(&e, ElicitationResolution::Decline)
                 .unwrap()
@@ -1301,6 +1300,16 @@ mod tests {
             ElicitationAction::Cancel
         ));
         assert!(summarize_answers(&e, &answers(vec![("x", text("y"))])).is_empty());
+    }
+
+    #[test]
+    fn open_is_rejected_on_a_form() {
+        assert_eq!(
+            build_response(&sample_form(), ElicitationResolution::Open).unwrap_err(),
+            E::OpenOnForm
+        );
+        let wire: ElicitationResolution = serde_json::from_str(r#"{"action":"open"}"#).unwrap();
+        assert_eq!(wire, ElicitationResolution::Open);
     }
 
     #[test]
