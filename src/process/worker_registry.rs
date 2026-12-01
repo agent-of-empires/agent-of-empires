@@ -118,7 +118,7 @@ pub(crate) fn persisted_sample() -> serde_json::Value {
         "runner_version": RUNNER_VERSION,
         "build_version": "1.2.3",
         "session_id": "abcd1234",
-        "pid": 1,
+        "pid": 4_000_000_000_u32,
         "runner_identity": {"boot_id": "boot", "start_id": "start"},
         "socket_path": "/run/worker.sock",
         "agent_name": "Claude",
@@ -130,7 +130,7 @@ pub(crate) fn persisted_sample() -> serde_json::Value {
         "stored_acp_session_id": "acp",
         "source_profile": "default",
         "prime_runtime": crate::process::prime::persisted_sample(),
-        "generation": 1,
+        "generation": 5_000_000_000_u64,
         "proxy": {
             "plugin_id": "aoe.proxy",
             "command": "proxy",
@@ -141,9 +141,9 @@ pub(crate) fn persisted_sample() -> serde_json::Value {
         },
         "degraded": "Proxy",
         "scope": {"state": "owned", "unit": "u"},
-        "started_at": 1,
-        "last_attached_at": 2,
-        "detached_at": 3,
+        "started_at": 5_000_000_000_u64,
+        "last_attached_at": 5_000_000_001_u64,
+        "detached_at": 5_000_000_002_u64,
     }))
 }
 

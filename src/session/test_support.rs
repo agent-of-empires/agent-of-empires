@@ -710,6 +710,7 @@ pub(crate) fn shape_skeleton(
 
 /// Deserializes `sample` into `T` and serializes it back. Fails when a sample key does not
 /// survive the round trip, which is how a renamed or removed persisted field shows up.
+/// Samples keep integers above the range of any narrower type, so narrowing a field fails too.
 pub(crate) fn round_trip_sample<T>(sample: serde_json::Value) -> serde_json::Value
 where
     T: serde::Serialize + serde::de::DeserializeOwned,
