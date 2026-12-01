@@ -16,6 +16,13 @@ on:
 permissions:
   contents: read
 
+# Held from generation through publication: a run whose `pin` finishes late
+# must not force-push an older pin set over a newer one. Never cancel, since a
+# cancelled run can leave the pin PR branch half-pushed.
+concurrency:
+  group: featured-pins
+  cancel-in-progress: false
+
 jobs:
   pin:
     name: Pin featured plugin releases
@@ -70,7 +77,11 @@ jobs:
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: featured-pin
-          path: ${{ runner.temp }}/pin
+          # Named individually: the directory could also hold a file a
+          # dependency's build script left there.
+          path: |
+            ${{ runner.temp }}/pin/featured.toml
+            ${{ runner.temp }}/pin/pins.md
           if-no-files-found: error
           retention-days: 1
 
@@ -79,10 +90,6 @@ jobs:
     needs: pin
     if: github.repository == 'agent-of-empires/agent-of-empires' && github.ref == 'refs/heads/main'
     runs-on: ${{ vars.RUNS_ON_DISABLED == 'true' && 'ubuntu-latest' || format('runs-on={0}-featured-pins-publish-{1}/runner=2cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64/volume=80gb:125mbs/extras=s3-cache', github.run_id, github.run_attempt) }}
-    # Never cancel: a cancelled run can leave the pin PR branch half-pushed.
-    concurrency:
-      group: featured-pins
-      cancel-in-progress: false
     permissions:
       contents: read
     steps:
@@ -109,10 +116,13 @@ jobs:
             exit 0
           fi
 
-          # `gh pr view <branch>` also matches merged and closed PRs, so ask for
-          # an open one from this repository into `main` explicitly.
+          # `gh pr view <branch>` also matches merged and closed PRs, and `--head`
+          # matches a fork's branch of the same name, so ask for an open PR from
+          # this repository into `main` explicitly. No `--limit`, which would keep
+          # only the newest match before the fork filter could drop it.
           OPEN_PR="$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$BRANCH" --base main \
-            --state open --limit 1 --json number --jq '.[0].number // empty')"
+            --state open --json number,isCrossRepository \
+            --jq '[.[] | select(.isCrossRepository == false)] | .[0].number // empty')"
 
           # A run that adds nothing new must not restart the open PR's CI, but it
           # still has to publish: a push can land and its PR creation fail, and
