@@ -173,6 +173,24 @@ mod tests {
 
     #[test]
     #[serial]
+    fn a_terminal_destination_pre_flight_without_a_rebind_keeps_its_view_across_a_reload() {
+        let temp = tempdir().unwrap();
+        let _home_guard = crate::session::test_support::isolate_home(temp.path());
+        let profile = "reconcile-preflight-plain";
+        let mut stored = Instance::new("plain destination", "/tmp/x");
+        stored.source_profile = profile.to_string();
+        stored.view = View::Structured;
+        let storage = seeded(profile, &stored);
+
+        let mut preflight = disk_row(&storage, &stored.id);
+        preflight.terminal_destination_preflight = true;
+        preflight.reconcile_from_store(&storage).unwrap();
+        assert_eq!(preflight.view, View::Terminal);
+        assert_eq!(preflight.tool, stored.tool);
+    }
+
+    #[test]
+    #[serial]
     fn reconcile_from_disk_picks_up_peer_writes() {
         type ReconcileCase = (&'static str, fn(&mut Instance), fn(&Instance));
         let cases: &[ReconcileCase] = &[

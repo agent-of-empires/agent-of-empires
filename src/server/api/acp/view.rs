@@ -661,6 +661,7 @@ fn terminal_refusal(reason: TerminalSwitchReason, agent: &str) -> Response {
         }
         CommandSelectorConflict => COMMAND_SELECTOR_CONFLICT.into(),
         SandboxStartFailed => "This Session's sandbox container did not start".into(),
+        ResumeUnverifiable => "Terminal view cannot verify this Session's earlier conversation; restore its agent store, or clear it with `aoe session set-session-id <session> \"\"`".into(),
     };
     crate::server::api::text_error_with_code_header(
         crate::daemon::ApiErrorCode::TerminalSwitchRefused(reason),
@@ -818,6 +819,24 @@ async fn terminal_plan(
                 TerminalPlan::Blocked(TerminalSwitchReason::CommandSelectorConflict)
             } else {
                 TerminalPlan::CommandDecides(Box::new(plan))
+            }
+        }
+        // The launch refuses an earlier conversation it cannot attest, after retirement, unless
+        // it adopts a live pane first.
+        TerminalPlan::ResumesEarlier => {
+            let instance = instance.clone();
+            let launchable = tokio::task::spawn_blocking(move || {
+                instance
+                    .tmux_session()
+                    .is_ok_and(|session| session.exists_live() && !session.is_pane_dead())
+                    || instance.terminal_resume_attested()
+            })
+            .await
+            .unwrap_or(false);
+            if launchable {
+                plan
+            } else {
+                TerminalPlan::Blocked(TerminalSwitchReason::ResumeUnverifiable)
             }
         }
         plan => plan,
@@ -1584,12 +1603,12 @@ async fn terminal_handoff_request(
             // The Terminal launch runs after retirement, and the login gate counts only what
             // that launch forwards.
             launching.view = View::Terminal;
+            launching.terminal_destination_preflight = true;
             if launching.terminal_rebind_pending {
                 // Admit the destination tool, which retirement would otherwise set later.
                 if let Err(error) = launching.rebind_for_terminal_launch() {
                     return (StatusCode::CONFLICT, format!("{error:#}")).into_response();
                 }
-                launching.terminal_destination_preflight = true;
             }
             drop(exclusion);
             let launch =
@@ -4682,7 +4701,7 @@ mod tests {
             (
                 &codex_stored,
                 StatusCode::OK,
-                serde_json::json!({"context": "continues", "reason": "earlier_conversation"}),
+                serde_json::json!({"context": "blocked", "reason": "resume_unverifiable"}),
             ),
             (
                 &copilot_sandboxed,
@@ -4810,6 +4829,40 @@ mod tests {
         let (status, body) = response_json(response).await?;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(body["error"], "sandbox_login_required", "{body}");
+        let stored = crate::session::Storage::open_unwatched("default")?
+            .load()?
+            .into_iter()
+            .find(|r| r.id == row.id)
+            .unwrap();
+        assert_eq!(stored.view, View::Structured);
+        assert!(stored.terminal_handoff.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_stored_conversation_the_launch_cannot_attest_refuses_the_switch(
+    ) -> anyhow::Result<()> {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir()?;
+        let mut row = structured_claude_row("unverifiable", project.path().to_str().unwrap(), None);
+        row.tool = "codex".into();
+        row.agent_name = Some("codex".into());
+        row.agent_session_id = Some("codex-thread".into());
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state =
+            crate::server::test_support::build_native_test_app_state(vec![row.clone()]).await;
+
+        let response = acp_disable(
+            State(state.clone()),
+            Path(row.id.clone()),
+            axum::body::Bytes::new(),
+        )
+        .await
+        .into_response();
+        let (status, body) = response_json(response).await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"], "resume_unverifiable", "{body}");
         let stored = crate::session::Storage::open_unwatched("default")?
             .load()?
             .into_iter()

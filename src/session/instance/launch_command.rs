@@ -1027,6 +1027,12 @@ impl Instance {
             .map(|(execution, _)| execution)
     }
 
+    /// Whether a Terminal launch can attest the conversation this row stores. The launch
+    /// refuses to replace one it cannot, so a switch checks this before it retires anything.
+    pub(crate) fn terminal_resume_attested(&self) -> bool {
+        self.resolve_launch_routing().is_ok()
+    }
+
     /// The unpinned routing a verified rollout admits despite `error`, if any.
     fn verified_codex_resume_routing(
         &self,
