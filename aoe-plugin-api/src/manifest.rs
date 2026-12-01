@@ -1137,6 +1137,7 @@ fn validate_agent_profile(
     if let Some(pattern) = &profile.memory_path_regex {
         let ok = !pattern.is_empty()
             && pattern.len() <= AGENT_PROFILE_REGEX_MAX
+            && pattern.is_ascii()
             && pattern.chars().all(declaration_character_ok)
             && regex::RegexBuilder::new(pattern)
                 .size_limit(1 << 20)
@@ -1145,7 +1146,7 @@ fn validate_agent_profile(
         check(
             ok,
             format!(
-                "agent_integrations[{i}].profile.memory_path_regex must be a printable regex of \
+                "agent_integrations[{i}].profile.memory_path_regex must be a printable ASCII regex of \
                  1..={AGENT_PROFILE_REGEX_MAX} bytes that compiles"
             ),
         );

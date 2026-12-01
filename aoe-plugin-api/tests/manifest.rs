@@ -1320,10 +1320,9 @@ fn agent_profile_is_validated() {
             ),
             Some("memory_path_regex"),
         ),
-        (
-            PROFILE.replace("\"(^|/)", "\"a?b?c?"),
-            Some("memory_path_regex"),
-        ),
+        (with_regex(r"a?b?c?"), Some("at most 2 quantifiers")),
+        (with_regex("[😀-🙏]"), Some("printable ASCII regex")),
+        (with_regex("é"), Some("printable ASCII regex")),
         (
             PROFILE.replace("\"(^|/)", "\"[[:alpha:]]"),
             Some("memory_path_regex"),
@@ -1351,6 +1350,7 @@ fn agent_profile_is_validated() {
             None,
         ),
         (with_regex(r"a{1,3}b{2}d\\."), None),
+        (with_regex(r"a?b?"), None),
         (with_regex(r"a*?b+?"), None),
         (with_regex(r"[a&b~c-]x"), None),
         (with_regex(r"[\\]a]x"), None),
