@@ -668,6 +668,50 @@ async fn cancel_body_is_optional_and_a_matching_token_passes_the_gate() {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
 
+/// A named cancel whose runner write fails is a retryable 503, never the 409
+/// that says the turn is gone: the turn is still live.
+#[tokio::test]
+async fn a_named_cancel_whose_runner_write_fails_is_a_503_not_a_stale_target() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-cancel-write-fails".to_string();
+    let state = structured_state(&id, false).await;
+    state
+        .acp_supervisor
+        .test_insert_worker_cancel_write_fails(&id)
+        .await;
+    let live = state.acp_supervisor.test_turns(&id).await.begin_for_test();
+    state
+        .acp_event_store
+        .record_at(
+            &id,
+            1,
+            &Event::TurnStarted {
+                generation: live.generation,
+                ordinal: live.ordinal,
+            },
+            crate::time::Timestamp::now().as_millis(),
+        )
+        .unwrap();
+    let responses = [
+        acp_cancel(State(state.clone()), Path(id.clone()), if_turn_seq(1))
+            .await
+            .into_response(),
+        acp_cancel_turn(State(state.clone()), Path((id.clone(), 1)))
+            .await
+            .into_response(),
+    ];
+    for response in responses {
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&body).starts_with("worker_not_ready"),
+            "{body:?}"
+        );
+    }
+}
+
 /// A misspelled condition is refused, never downgraded to an unconditional
 /// cancel or stop of whichever turn is live.
 #[tokio::test]

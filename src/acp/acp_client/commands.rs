@@ -9,6 +9,7 @@ use crate::daemon::PromptAttachmentRef;
 use super::delete::DeleteSessionOutcome;
 use super::reset::ResetSessionOutcome;
 use super::turns::CancelOutcome;
+use super::AcpError;
 use crate::acp::state::TurnIdentity;
 
 /// A user prompt as `send_prompt` built it (#1000): the blocks the agent
@@ -49,7 +50,7 @@ pub(super) enum ClientCmd {
     /// check runs where the cancel executes, before any effect.
     Cancel {
         expect: Option<TurnIdentity>,
-        respond_to: oneshot::Sender<CancelOutcome>,
+        respond_to: oneshot::Sender<Result<CancelOutcome, AcpError>>,
     },
     /// `session/cancel` for one subagent session. Answers whether it was sent:
     /// false when the child is unknown or did not advertise `cancel`.

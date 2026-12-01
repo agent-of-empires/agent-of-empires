@@ -19,11 +19,19 @@ use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 type SharedWrite = Arc<Mutex<tokio::io::DuplexStream>>;
 
-fn unconditional_cancel() -> (ClientCmd, oneshot::Receiver<CancelOutcome>) {
+fn unconditional_cancel() -> (
+    ClientCmd,
+    oneshot::Receiver<Result<CancelOutcome, AcpError>>,
+) {
     cancel_cmd(None)
 }
 
-fn cancel_cmd(expect: Option<TurnIdentity>) -> (ClientCmd, oneshot::Receiver<CancelOutcome>) {
+fn cancel_cmd(
+    expect: Option<TurnIdentity>,
+) -> (
+    ClientCmd,
+    oneshot::Receiver<Result<CancelOutcome, AcpError>>,
+) {
     let (respond_to, outcome) = oneshot::channel();
     (ClientCmd::Cancel { expect, respond_to }, outcome)
 }
@@ -1038,6 +1046,7 @@ async fn cancel_outcome(fake: &FakeConnection, expect: Option<TurnIdentity>) -> 
         .await
         .expect("the cancel is answered")
         .expect("the connection answers")
+        .expect("the cancel is not a write failure")
 }
 
 fn queued_events(fake: &mut FakeConnection) -> Vec<Event> {

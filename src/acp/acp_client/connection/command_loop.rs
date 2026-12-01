@@ -29,6 +29,7 @@ use crate::acp::acp_client::control::DaemonControlClient;
 use crate::acp::acp_client::control::{control_outcome_reason, prompt_outcome_to_response};
 use crate::acp::acp_client::delete::handle_delete_session_cmd;
 use crate::acp::acp_client::errors::acp_internal_error;
+use crate::acp::acp_client::errors::AcpError;
 use crate::acp::acp_client::lifecycle::LifecycleEnvelope;
 use crate::acp::acp_client::rate_limit::take_rate_limit_from_captured_rejection;
 use crate::acp::acp_client::reset::{
@@ -63,6 +64,13 @@ pub(super) struct Session {
     /// Steers the adapter handed back unconsumed, run as ordinary turns.
     /// Kept here rather than re-sent on the bounded channel this task drains.
     pub(super) pending_prompts: VecDeque<PromptInput>,
+}
+
+/// A named cancel whose control write failed: the turn is still live, so the
+/// caller is told the worker is not ready, never that the turn is gone.
+pub(super) fn control_write_failed(error: &agent_client_protocol::Error) -> AcpError {
+    warn!(target: "acp.protocol", %error, "named session/cancel was not written to the runner");
+    AcpError::NotRunning
 }
 
 impl Session {
@@ -226,11 +234,11 @@ impl Session {
                     // A claimed terminal is already being published, so the
                     // named turn is over even while the tracker still lists it.
                     if expect.is_some() && shared.terminal_claim.claimed() {
-                        let _ = respond_to.send(CancelOutcome::Stale);
+                        let _ = respond_to.send(Ok(CancelOutcome::Stale));
                         continue;
                     }
                     if let Some(outcome) = shared.turns.begin_cancel(expect).refusal() {
-                        let _ = respond_to.send(outcome);
+                        let _ = respond_to.send(Ok(outcome));
                         continue;
                     }
                     let claimed = shared.turns.current();
@@ -242,9 +250,10 @@ impl Session {
                         self.request_cancel().await;
                         if let Err(e) = self.send_cancel_for(expect).await {
                             shared.turns.release_cancel(claimed);
-                            return Err(e);
+                            let _ = respond_to.send(Err(control_write_failed(&e)));
+                            continue;
                         }
-                        let _ = respond_to.send(CancelOutcome::Requested);
+                        let _ = respond_to.send(Ok(CancelOutcome::Requested));
                         continue;
                     }
                     info!(target: "acp.protocol", "sending session/cancel (no prompt in flight)");
@@ -254,7 +263,8 @@ impl Session {
                     if let Err(e) = self.send_cancel_for(expect).await {
                         if expect.is_some() {
                             shared.turns.release_cancel(claimed);
-                            return Err(e);
+                            let _ = respond_to.send(Err(control_write_failed(&e)));
+                            continue;
                         }
                         warn!(
                             target: "acp.protocol",
@@ -272,7 +282,7 @@ impl Session {
                     self.shared
                         .publish_terminal(claimed, "cancelled".into(), vec![])
                         .await;
-                    let _ = respond_to.send(CancelOutcome::CancelledIdle);
+                    let _ = respond_to.send(Ok(CancelOutcome::CancelledIdle));
                 }
                 Some(ClientCmd::ForceStop) => {
                     // The supervisor publishes the terminal here (#1100).

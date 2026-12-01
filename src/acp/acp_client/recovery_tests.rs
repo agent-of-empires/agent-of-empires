@@ -519,10 +519,7 @@ async fn a_named_cancel_of_an_agent_turn_reports_a_failed_runner_write() {
     .expect("the client must see the runner go");
     let outcome = first.cancel_prompt(Some(live)).await;
     assert!(
-        !matches!(
-            outcome,
-            Ok(CancelOutcome::CancelledIdle | CancelOutcome::Requested)
-        ),
+        matches!(outcome, Err(AcpError::AgentExited | AcpError::NotRunning)),
         "{outcome:?}"
     );
     while let Ok(Some(event)) = timeout(Duration::from_millis(200), first.next_event()).await {
