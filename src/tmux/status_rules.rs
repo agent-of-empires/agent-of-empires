@@ -7,7 +7,8 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::{OnceLock, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 use crate::agents::HookStatus;
 use crate::session::config::StatusRule;
@@ -38,6 +39,72 @@ type Aliases = HashMap<(String, String), String>;
 fn aliases() -> &'static RwLock<Aliases> {
     static ALIASES: OnceLock<RwLock<Aliases>> = OnceLock::new();
     ALIASES.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// The config inputs one profile's registry entries were last built from.
+#[derive(Default)]
+struct Installed {
+    aliases: HashMap<String, String>,
+    rules: HashMap<String, Vec<StatusRule>>,
+}
+
+impl Installed {
+    fn from_config(config: &crate::session::Config) -> Self {
+        Self {
+            aliases: config
+                .session
+                .agent_detect_as
+                .iter()
+                .filter(|(agent, target)| !agent.is_empty() && !target.is_empty())
+                .map(|(agent, target)| (agent.clone(), target.clone()))
+                .collect(),
+            rules: config
+                .agents
+                .iter()
+                .filter(|(_, runtime)| !runtime.status_rules.is_empty())
+                .map(|(agent, runtime)| (agent.clone(), runtime.status_rules.clone()))
+                .collect(),
+        }
+    }
+
+    /// Whether `config` yields these inputs, without cloning it.
+    fn matches(&self, config: &crate::session::Config) -> bool {
+        let mut aliases = 0;
+        for (agent, target) in &config.session.agent_detect_as {
+            if agent.is_empty() || target.is_empty() {
+                continue;
+            }
+            aliases += 1;
+            if self.aliases.get(agent) != Some(target) {
+                return false;
+            }
+        }
+        let mut rules = 0;
+        for (agent, runtime) in &config.agents {
+            if runtime.status_rules.is_empty() {
+                continue;
+            }
+            rules += 1;
+            if self.rules.get(agent) != Some(&runtime.status_rules) {
+                return false;
+            }
+        }
+        aliases == self.aliases.len() && rules == self.rules.len()
+    }
+}
+
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Bumped by every install that changes rules or aliases, so a cached verdict can tell
+/// that the rules which produced it were replaced.
+pub fn generation() -> u64 {
+    GENERATION.load(Ordering::Acquire)
+}
+
+/// Per profile; also serializes installs so a skipped one never races a rebuild.
+fn installed() -> &'static Mutex<HashMap<String, Installed>> {
+    static INSTALLED: OnceLock<Mutex<HashMap<String, Installed>>> = OnceLock::new();
+    INSTALLED.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn hook_status_to_status(status: HookStatus) -> Status {
@@ -82,10 +149,21 @@ fn compile_rules(agent: &str, rules: &[StatusRule]) -> Vec<CompiledRule> {
 }
 
 /// Replace `profile`'s rules and aliases, leaving other profiles standing.
-/// Rules that all fail to compile leave no entry.
-pub fn install_from_config(profile: &str, config: &crate::session::Config) {
+/// Rules that all fail to compile leave no entry. A no-op when the inputs equal
+/// the last install, so a hot `resolve_config` neither recompiles nor re-warns.
+/// Returns whether it rebuilt.
+pub fn install_from_config(profile: &str, config: &crate::session::Config) -> bool {
     // An empty `source_profile` keys the resolved default profile, as lookups do.
     let profile = crate::session::config::effective_profile(profile);
+    let mut installed = installed().lock().unwrap_or_else(|p| p.into_inner());
+    if installed
+        .get(&profile)
+        .is_some_and(|last| last.matches(config))
+    {
+        return false;
+    }
+    // A rebuild cut short must not leave a record that makes the next call skip.
+    installed.remove(&profile);
 
     {
         let mut map = aliases().write().unwrap_or_else(|p| p.into_inner());
@@ -116,6 +194,9 @@ pub fn install_from_config(profile: &str, config: &crate::session::Config) {
         }
         map.insert((profile.clone(), agent.clone()), compiled);
     }
+    installed.insert(profile, Installed::from_config(config));
+    GENERATION.fetch_add(1, Ordering::Release);
+    true
 }
 
 /// Lets an agent's own rules outrank its `agent_detect_as` alias.
@@ -214,6 +295,8 @@ impl ProfileRegistryGuard {
     }
 
     fn restore(&mut self) {
+        let mut installed = installed().lock().unwrap_or_else(|p| p.into_inner());
+        installed.remove(&self.profile);
         let mut map = aliases().write().unwrap_or_else(|p| p.into_inner());
         map.retain(|(p, _), _| p != &self.profile);
         map.extend(self.aliases.drain(..));
@@ -365,6 +448,62 @@ mod tests {
         assert!(!has_rules("default", "rules-agent"));
     }
 
+    /// An install with unchanged inputs leaves the registries alone; any input edit rebuilds.
+    #[serial]
+    #[test]
+    fn install_with_unchanged_inputs_is_a_noop() {
+        let _registry = ProfileRegistryGuard::take("default");
+        let key = ("default".to_string(), "rules-agent".to_string());
+        let mut config = config_with_rules(
+            "rules-agent",
+            vec![rule(HookStatus::Running, Some("spin"), None)],
+        );
+        config
+            .session
+            .agent_detect_as
+            .insert("rules-agent".into(), "claude".into());
+        install_from_config("default", &config);
+
+        // Drop both entries behind the installer's back: only a rebuild brings them back.
+        registry().write().unwrap().remove(&key);
+        aliases().write().unwrap().remove(&key);
+        install_from_config("default", &config);
+        assert!(!has_rules("default", "rules-agent"), "same inputs rebuilt");
+        assert_eq!(effective_detect_as("default", "rules-agent", ""), "");
+
+        let mut edited_rule = config.clone();
+        edited_rule
+            .agents
+            .get_mut("rules-agent")
+            .unwrap()
+            .status_rules[0]
+            .contains = Some("other".into());
+        let mut edited_alias = config.clone();
+        edited_alias
+            .session
+            .agent_detect_as
+            .insert("rules-agent".into(), "codex".into());
+        let mut dropped_rules = config.clone();
+        dropped_rules.agents.clear();
+        for (case, edited) in [
+            ("rule edit", edited_rule),
+            ("alias edit", edited_alias),
+            ("rules removed", dropped_rules),
+        ] {
+            install_from_config("default", &config);
+            registry().write().unwrap().remove(&key);
+            install_from_config("default", &edited);
+            assert_eq!(
+                has_rules("default", "rules-agent"),
+                !edited.agents.is_empty(),
+                "{case}"
+            );
+            if case == "alias edit" {
+                assert_eq!(effective_detect_as("default", "rules-agent", ""), "codex");
+            }
+        }
+    }
+
     #[serial]
     #[test]
     fn install_is_scoped_to_its_profile() {
@@ -496,6 +635,30 @@ mod tests {
             ),
             Status::Idle
         );
+    }
+
+    #[serial]
+    #[test]
+    fn generation_moves_only_when_an_install_changes_something() {
+        let _registry = ProfileRegistryGuard::take("generation-test");
+        let config = config_with_rules(
+            "gen-agent",
+            vec![rule(HookStatus::Running, Some("spin"), None)],
+        );
+        assert!(install_from_config("generation-test", &config));
+        let installed = generation();
+        assert!(
+            !install_from_config("generation-test", &config),
+            "an identical install is a no-op"
+        );
+        assert!(install_from_config(
+            "generation-test",
+            &config_with_rules(
+                "gen-agent",
+                vec![rule(HookStatus::Error, Some("spin"), None)],
+            ),
+        ));
+        assert!(generation() > installed, "an edited rule moves it");
     }
 
     #[serial]

@@ -4,9 +4,10 @@ import { createPortal } from "react-dom";
 import { fetchAgentInstallInfo } from "../../lib/api";
 import { writeClipboard } from "../../lib/clipboard";
 import { RecreateContainerDialog } from "../sidebar/RecreateContainerDialog";
-import type { RecreateContainerBlock } from "../sidebar/sessionActionTargets";
+import type { RecreateContainer } from "../sidebar/sessionActionTargets";
 import { containerGoneRemedy, REMEDY_LINE } from "./containerGone";
 import { RecoveryActionRow, type RecoveryAction } from "./RecoveryActionRow";
+import { BUTTON_INLINE } from "../../lib/surfaces";
 
 export interface NewSessionLike {
   /** The Project, as the button names it. */
@@ -21,8 +22,7 @@ export function ContainerGoneBanner({
   sessionId,
   message,
   canRestart,
-  recreateContainerTitle,
-  recreateBlock,
+  recreateContainer,
   newSession,
   onRecreated,
   onRestore,
@@ -31,10 +31,8 @@ export function ContainerGoneBanner({
   message: string;
   /** False on read-only and CityHall dashboards, which get the owner line instead of actions. */
   canRestart: boolean;
-  /** The Session's title when the dashboard may recreate its container. */
-  recreateContainerTitle?: string;
-  /** Why Recreate isn't offered; the line names what to do instead. */
-  recreateBlock: RecreateContainerBlock | null;
+  /** Offered when its `block` is null; otherwise the line names what to do instead. */
+  recreateContainer: RecreateContainer;
   newSession?: NewSessionLike;
   onRecreated?: () => void;
   /** Restore the trashed Session; resolves false on failure. */
@@ -45,7 +43,7 @@ export function ContainerGoneBanner({
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [copied, setCopied] = useState(false);
   const [restoring, setRestoring] = useState(false);
-  const remedy = containerGoneRemedy(canRestart, recreateBlock);
+  const remedy = containerGoneRemedy(canRestart, recreateContainer.block);
 
   useEffect(() => {
     let alive = true;
@@ -70,7 +68,7 @@ export function ContainerGoneBanner({
   };
   const actions: RecoveryAction[] = canRestart
     ? [
-        ...(recreateContainerTitle !== undefined
+        ...(recreateContainer.block === null
           ? [{ label: "Recreate container", onClick: () => setRecreating(true), testId: "container-gone-recreate" }]
           : []),
         ...(remedy === "restore" && onRestore
@@ -79,6 +77,7 @@ export function ContainerGoneBanner({
                 label: restoring ? "Restoring…" : "Restore",
                 onClick: restore,
                 disabled: restoring,
+                busy: restoring,
                 testId: "container-gone-restore",
               },
             ]
@@ -115,7 +114,7 @@ export function ContainerGoneBanner({
           data-testid="container-gone-details"
           aria-expanded={detailsOpen}
           onClick={() => setDetailsOpen(!detailsOpen)}
-          className="text-xs font-medium text-text-primary underline-offset-2 hover:underline"
+          className={BUTTON_INLINE}
         >
           Details
         </button>
@@ -125,7 +124,7 @@ export function ContainerGoneBanner({
             <button
               type="button"
               onClick={() => void writeClipboard(message).then(setCopied)}
-              className="mt-1 text-xs font-medium text-text-primary underline-offset-2 hover:underline"
+              className={`${BUTTON_INLINE} mt-1`}
             >
               {copied ? "Copied" : "Copy"}
             </button>
@@ -133,11 +132,11 @@ export function ContainerGoneBanner({
         )}
       </div>
       {recreating &&
-        recreateContainerTitle !== undefined &&
+        recreateContainer.block === null &&
         createPortal(
           <RecreateContainerDialog
             sessionId={sessionId}
-            sessionTitle={recreateContainerTitle}
+            sessionTitle={recreateContainer.title}
             onClose={() => setRecreating(false)}
             onRecreated={onRecreated}
           />,

@@ -103,9 +103,10 @@ async fn send(app: &axum::Router, mut req: Request<axum::body::Body>) -> axum::r
     app.clone().oneshot(req).await.unwrap()
 }
 
-/// POST one JSON-RPC message to `/mcp`, with arbitrary extra headers beyond the bearer
-/// (e.g. `X-AoE-Session`); returns the status and the JSON-RPC response.
-async fn rpc_with_headers(
+/// POST one JSON-RPC message to `/mcp` with exactly the given headers and body, no
+/// automatic protocol metadata. Use [`rpc_with_headers`] for ordinary calls; this is for
+/// tests that need to control the modern per-request metadata themselves.
+async fn rpc_raw(
     app: &axum::Router,
     token: Option<&str>,
     extra_headers: &[(&str, &str)],
@@ -135,38 +136,77 @@ async fn rpc_with_headers(
     (status, serde_json::from_slice(&bytes).ok())
 }
 
+const PROTOCOL_META: &str = "io.modelcontextprotocol/protocolVersion";
+
+/// The per-request `_meta` every `2026-07-28` client sends.
+fn protocol_meta() -> Value {
+    json!({
+        PROTOCOL_META: "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {}
+    })
+}
+
+/// A `tools/call` for `whoami` as a modern client sends it: the three protocol headers
+/// (`MCP-Protocol-Version`, SEP-2243 `Mcp-Method`/`Mcp-Name`) are the caller's to add.
+fn modern_whoami_body() -> String {
+    let mut call = tools_call(1, "whoami", json!({}));
+    call["params"]["_meta"] = protocol_meta();
+    call.to_string()
+}
+
+/// POST one JSON-RPC message to `/mcp`, with arbitrary extra headers beyond the bearer
+/// (e.g. `X-AoE-Session`). Ordinary (non-`initialize`, non-notification) requests get the
+/// per-request protocol metadata every real `2026-07-28` client must send: the
+/// `MCP-Protocol-Version` and SEP-2243 `Mcp-Method`/`Mcp-Name` headers, plus `params._meta`.
+/// Use [`rpc_raw`] to control that metadata directly.
+async fn rpc_with_headers(
+    app: &axum::Router,
+    token: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    mut body: Value,
+) -> (StatusCode, Option<Value>) {
+    let method = body["method"].as_str().unwrap_or("").to_string();
+    let mut headers: Vec<(&str, String)> = extra_headers
+        .iter()
+        .map(|(name, value)| (*name, value.to_string()))
+        .collect();
+    if body.get("id").is_some() && method != "initialize" {
+        let params = body
+            .as_object_mut()
+            .expect("jsonrpc message is an object")
+            .entry("params")
+            .or_insert_with(|| json!({}));
+        params["_meta"] = protocol_meta();
+        headers.push(("MCP-Protocol-Version", "2026-07-28".to_string()));
+        headers.push(("Mcp-Method", method.clone()));
+        if method == "tools/call" {
+            if let Some(name) = params["name"].as_str() {
+                headers.push(("Mcp-Name", name.to_string()));
+            }
+        }
+    }
+    let header_refs: Vec<(&str, &str)> = headers
+        .iter()
+        .map(|(name, value)| (*name, value.as_str()))
+        .collect();
+    rpc_raw(app, token, &header_refs, body).await
+}
+
 /// POST one JSON-RPC message to `/mcp`; returns the status and the JSON-RPC response.
 async fn rpc(app: &axum::Router, token: Option<&str>, body: Value) -> (StatusCode, Option<Value>) {
     rpc_with_headers(app, token, &[], body).await
 }
 
-async fn initialize(app: &axum::Router) {
+async fn assert_serves_tools(app: &axum::Router) {
     let (status, message) = rpc(
         app,
         Some(TOKEN),
-        json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-03-26",
-                "capabilities": {},
-                "clientInfo": {"name": "test", "version": "1"}
-            }
-        }),
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let result = message.unwrap()["result"].clone();
-    assert!(result["capabilities"]["tools"].is_object());
-    assert_eq!(result["serverInfo"]["name"], "aoe");
-    let (status, _) = rpc(
-        app,
-        Some(TOKEN),
-        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::ACCEPTED);
+    let tools = message.unwrap()["result"]["tools"].clone();
+    assert!(tools.as_array().is_some_and(|tools| !tools.is_empty()));
 }
 
 /// The whole `tools/call` result, so a test can read a tool error.
@@ -261,7 +301,7 @@ async fn route_exists_only_when_setting_is_on() {
     };
     assert_eq!(status, expected);
 
-    initialize(&app(true, vec![])).await;
+    assert_serves_tools(&app(true, vec![])).await;
 }
 
 /// With passphrase login on, a remote caller without a login session gets a JSON `401`, not a
@@ -320,6 +360,64 @@ async fn requests_without_a_valid_token_are_rejected() {
         let (status, _) = rpc(&app, token, body.clone()).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "token {token:?}");
     }
+}
+
+/// This server has no session store, so a protocol version negotiated by `initialize` is never
+/// remembered on a later call. A plain `tools/call` without the per-request metadata must be
+/// refused rather than served a result shaped for a version the caller never declared.
+#[tokio::test]
+async fn ordinary_call_without_per_request_protocol_metadata_is_refused() {
+    let app = app(true, vec![]);
+
+    let (status, message) =
+        rpc_raw(&app, Some(TOKEN), &[], tools_call(1, "whoami", json!({}))).await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{message:?}");
+    assert_eq!(message.unwrap()["error"]["code"], json!(-32020));
+}
+
+/// A handshake client is never told it may use a version whose ordinary calls are refused.
+#[tokio::test]
+async fn initialize_never_negotiates_a_version_that_needs_the_handshake() {
+    let app = app(true, vec![]);
+
+    let (_, message) = rpc(
+        &app,
+        Some(TOKEN),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "test", "version": "1"}
+            }
+        }),
+    )
+    .await;
+
+    let message = message.unwrap();
+    assert_eq!(message["error"]["code"], json!(-32022), "{message}");
+    assert_eq!(
+        message["error"]["data"]["supported"],
+        json!(["2026-07-28"]),
+        "{message}"
+    );
+}
+
+/// A modern client that sends the metadata on every call gets `resultType` back, so stripping
+/// it is scoped to peers actually on an older protocol version.
+#[tokio::test]
+async fn tools_call_result_includes_result_type_for_a_modern_client() {
+    let app = app(true, vec![]);
+
+    let (status, message) =
+        rpc_with_headers(&app, Some(TOKEN), &[], tools_call(1, "whoami", json!({}))).await;
+
+    assert_eq!(status, StatusCode::OK);
+    let result = message.unwrap()["result"].clone();
+    assert_eq!(result["resultType"], json!("complete"), "{result}");
 }
 
 #[tokio::test]
@@ -386,6 +484,7 @@ async fn tools_list_advertises_each_tool_with_an_output_schema() {
             "list_sessions",
             "read_output",
             "send",
+            "suggest_session",
             "wait_for",
             "whoami"
         ]
@@ -504,11 +603,12 @@ async fn whoami_resolves_the_calling_session_under_auth_passphrase_on_loopback()
         .header(header::HOST, "localhost")
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::ACCEPT, "application/json, text/event-stream")
+        .header("MCP-Protocol-Version", "2026-07-28")
+        .header("Mcp-Method", "tools/call")
+        .header("Mcp-Name", "whoami")
         .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
         .header("x-aoe-session", &id)
-        .body(axum::body::Body::from(
-            tools_call(1, "whoami", json!({})).to_string(),
-        ))
+        .body(axum::body::Body::from(modern_whoami_body()))
         .unwrap();
     req.extensions_mut().insert(axum::extract::ConnectInfo(
         crate::server::peer::ConnectionPeer::UnixOwner {
@@ -598,11 +698,12 @@ async fn whoami_resolves_the_calling_session_for_a_browser_authenticated_request
         .header(header::ACCEPT, "application/json, text/event-stream")
         .header("cookie", format!("aoe_session={browser_session_id}"))
         .header("x-aoe-device-binding", URL_SAFE_NO_PAD.encode(binding))
+        .header("MCP-Protocol-Version", "2026-07-28")
+        .header("Mcp-Method", "tools/call")
+        .header("Mcp-Name", "whoami")
         .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
         .header("x-aoe-session", &id)
-        .body(axum::body::Body::from(
-            tools_call(1, "whoami", json!({})).to_string(),
-        ))
+        .body(axum::body::Body::from(modern_whoami_body()))
         .unwrap();
     req.extensions_mut()
         .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
@@ -868,6 +969,7 @@ fn user_prompt(text: &str) -> crate::acp::Event {
         merged_prompt_ids: Vec::new(),
         synthesized: false,
         origin_plugin: None,
+        origin_session: None,
         origin: crate::daemon::PromptOrigin::Unknown,
     }
 }
@@ -1358,6 +1460,236 @@ async fn terminal_sessions_send_and_read_through_their_pane() {
     assert_eq!(sent["structuredContent"]["disposition"], "sent", "{sent}");
     assert!(sent["structuredContent"].get("seq").is_none(), "{sent}");
     pane_shows("from-the-child").await;
+}
+
+/// MCP `send` types into the pane its dialog check read, or refuses, even when the live target
+/// moves to another pane after the check, or the checked pane leaves the session. A draft typed
+/// after the check refuses at once rather than being waited out.
+#[tokio::test]
+#[serial_test::serial]
+async fn an_mcp_send_types_into_the_pane_it_checked() {
+    use crate::tmux::test_helpers::{
+        on_draft_seen, on_input_checked, only_pane_id, split_pane, wait_for_pane_command,
+        TmuxTestSession, INPUT_BOX_SCRIPT,
+    };
+    if !crate::tmux::test_helpers::tmux_available() {
+        return;
+    }
+    let _guard = crate::session::test_support::isolate_app_dir();
+    let shows = |pane: &str, text: &str| {
+        crate::tmux::tmux_command()
+            .args(["capture-pane", "-p", "-t", pane])
+            .output()
+            .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains(text))
+    };
+    let start_cat = |name: &str| {
+        let mut args: Vec<String> = ["new-session", "-d", "-s", name, "exec cat"]
+            .map(str::to_string)
+            .to_vec();
+        crate::tmux::utils::append_pane_base_index_args(&mut args, name);
+        assert!(crate::tmux::tmux_command()
+            .args(&args)
+            .status()
+            .unwrap()
+            .success());
+    };
+    #[derive(Clone, Copy, PartialEq)]
+    enum Then {
+        Unpin,
+        Kill,
+        Move,
+        Draft,
+    }
+    // (case, what happens to the checked pane after the check besides losing its pin, the code)
+    for (case, then, want) in [
+        ("unpinned", Then::Unpin, None),
+        ("killed", Then::Kill, Some("not_running")),
+        ("moved", Then::Move, Some("send_failed")),
+        ("drafted-after-check", Then::Draft, Some("input_line_busy")),
+    ] {
+        let mut live = Instance::new("mcp-checked", "/tmp/aoe-mcp-checked");
+        live.source_profile = "default".into();
+        let live_id = live.id.clone();
+        let session = live.tmux_session().unwrap();
+        let (app, _state, _secret) = seeded_app_with_secret(vec![live], false).await;
+        start_cat(session.name());
+        let _cleanup = TmuxTestSession::from_name(session.name());
+        let other = TmuxTestSession::new("mcp_checked_other");
+        start_cat(other.name());
+        let first = only_pane_id(session.name());
+        wait_for_pane_command(&first, "cat");
+        let checked = split_pane(
+            session.name(),
+            if then == Then::Draft {
+                INPUT_BOX_SCRIPT
+            } else {
+                "exec cat"
+            },
+        );
+        wait_for_pane_command(&checked, "cat");
+        if then == Then::Draft {
+            // The draft's clear, at the send's first read of it, would let a wait type.
+            let target = checked.clone();
+            on_draft_seen(&checked, move || {
+                assert!(crate::tmux::tmux_command()
+                    .args(["send-keys", "-t", &target, "C-u"])
+                    .status()
+                    .unwrap()
+                    .success());
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while shows(&target, "half typed") {
+                    assert!(std::time::Instant::now() < deadline, "the draft clears");
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            });
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let pin =
+            crate::tmux::vt::register_live_target_for_test(session.name(), dir.path(), &checked);
+        let (target, to) = (checked.clone(), format!("={}:", other.name()));
+        // The hook runs on the check's blocking thread, where a panic would read as an
+        // unreadable pane; it reports to the test thread instead.
+        let (mutated, mutation) = std::sync::mpsc::channel();
+        on_input_checked(&checked, move || {
+            drop(pin);
+            let action = match then {
+                Then::Kill => vec!["kill-pane", "-t", &target],
+                Then::Move => vec!["join-pane", "-d", "-s", &target, "-t", &to],
+                Then::Draft => vec!["send-keys", "-t", &target, "-l", "half typed"],
+                Then::Unpin => {
+                    let _ = mutated.send(true);
+                    return;
+                }
+            };
+            let done = crate::tmux::tmux_command()
+                .args(action)
+                .status()
+                .is_ok_and(|status| status.success());
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while then == Then::Draft
+                && !shows(&target, "❯ half typed")
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let _ = mutated.send(done && (then != Then::Draft || shows(&target, "❯ half typed")));
+        });
+
+        let arguments = json!({"session_id": live_id, "message": "typed-by-mcp"});
+        let result = call_result(&app, "send", arguments).await;
+        assert!(
+            mutation
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the check ran its hook"),
+            "{case}: the mutation failed"
+        );
+        // `display-message -t` falls back to another pane for a gone one; the pane list doesn't.
+        let panes = crate::tmux::tmux_command()
+            .args(["list-panes", "-a", "-F", "#{pane_id} #{session_name}"])
+            .output()
+            .unwrap();
+        assert!(
+            panes.status.success(),
+            "{case}: list-panes: {}",
+            String::from_utf8_lossy(&panes.stderr)
+        );
+        let checked_session = String::from_utf8_lossy(&panes.stdout)
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix(&format!("{checked} "))
+                    .map(str::to_string)
+            });
+        match then {
+            Then::Kill => assert_eq!(checked_session, None, "{case}: still there"),
+            Then::Move => assert_eq!(checked_session.as_deref(), Some(other.name()), "{case}"),
+            Then::Unpin | Then::Draft => {}
+        }
+
+        if then == Then::Unpin {
+            assert_eq!(
+                result["structuredContent"]["disposition"], "sent",
+                "{case}: {result}"
+            );
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !shows(&checked, "typed-by-mcp") {
+                assert!(std::time::Instant::now() < deadline, "{case}: never typed");
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        } else {
+            assert_eq!(error_code(&result), want, "{case}: {result}");
+            // A killed pane is shown gone by the pane list above; any other is captured.
+            if then != Then::Kill {
+                assert!(
+                    !captured(&checked).contains("typed-by-mcp"),
+                    "{case}: typed after the check"
+                );
+            }
+        }
+        assert!(
+            !captured(&first).contains("typed-by-mcp"),
+            "{case}: typed into the other pane"
+        );
+    }
+}
+
+/// MCP `send` never types without a pane its check read. A snapshot that says `Stopped` reads
+/// `Gone` before any capture, so it is refused as not running even while its pane is live.
+#[tokio::test]
+#[serial_test::serial]
+async fn an_mcp_send_without_a_checked_pane_is_refused() {
+    use crate::tmux::test_helpers::{only_pane_id, wait_for_pane_command, TmuxTestSession};
+    if !crate::tmux::test_helpers::tmux_available() {
+        return;
+    }
+    let _guard = crate::session::test_support::isolate_app_dir();
+    let mut stopped = Instance::new("mcp-stopped", "/tmp/aoe-mcp-stopped");
+    stopped.source_profile = "default".into();
+    stopped.status = crate::session::Status::Stopped;
+    let id = stopped.id.clone();
+    let session = stopped.tmux_session().unwrap();
+    let (app, _state, _secret) = seeded_app_with_secret(vec![stopped], false).await;
+    let mut args: Vec<String> = ["new-session", "-d", "-s", session.name(), "exec cat"]
+        .map(str::to_string)
+        .to_vec();
+    crate::tmux::utils::append_pane_base_index_args(&mut args, session.name());
+    assert!(crate::tmux::tmux_command()
+        .args(&args)
+        .status()
+        .unwrap()
+        .success());
+    let _cleanup = TmuxTestSession::from_name(session.name());
+    let pane = only_pane_id(session.name());
+    wait_for_pane_command(&pane, "cat");
+
+    let arguments = json!({"session_id": id, "message": "typed-by-mcp"});
+    let result = call_result(&app, "send", arguments).await;
+    assert_eq!(
+        error_code(&result),
+        Some("not_running"),
+        "stopped-snapshot: {result}"
+    );
+    assert_eq!(
+        result["structuredContent"]["message"], "The terminal session is not running",
+        "stopped-snapshot: {result}"
+    );
+    assert!(
+        !captured(&pane).contains("typed-by-mcp"),
+        "stopped-snapshot: typed without a checked pane"
+    );
+}
+
+/// The pane's screen; a failed capture fails the test rather than reading as nothing typed.
+fn captured(pane: &str) -> String {
+    let out = crate::tmux::tmux_command()
+        .args(["capture-pane", "-p", "-t", pane])
+        .output()
+        .expect("tmux capture-pane");
+    assert!(
+        out.status.success(),
+        "capture {pane}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
 /// A retried `idempotency_key` answers with the first create's session and delivers nothing:
@@ -2068,4 +2400,91 @@ async fn send_to_parent_is_listed_and_delivers_only_for_a_live_parent() {
         .acp_event_store
         .replay_from("mcp-parent", 0)
         .is_empty());
+}
+
+/// `send` and `send_to_parent` record the authenticated calling session as the sender; a
+/// credential-less call has none, and a sender named in the arguments is ignored.
+#[tokio::test]
+#[serial_test::serial]
+async fn mcp_send_attributes_the_authenticated_calling_session() {
+    let _guard = crate::session::test_support::isolate_app_dir();
+    let parent = structured_session("mcp-attr-parent");
+    let mut child = structured_session("mcp-attr-child");
+    child.parent_session_id = Some(parent.id.clone());
+    let peer = structured_session("mcp-attr-peer");
+    let other = structured_session("mcp-attr-other");
+    let (parent_id, child_id) = (parent.id.clone(), child.id.clone());
+    let (peer_id, other_id) = (peer.id.clone(), other.id.clone());
+    let (app, state, secret) =
+        seeded_app_with_secret(vec![parent, child, peer, other], false).await;
+    // A turn in flight queues the next send, so each case targets its own session.
+    let mut _cmds = Vec::new();
+    for id in [&parent_id, &peer_id, &other_id] {
+        _cmds.push(
+            state
+                .acp_supervisor
+                .test_insert_worker_cmd_recording(id)
+                .await,
+        );
+    }
+    let forged = json!({"origin_session": "forged", "sender": "forged"});
+    let with_forged = |mut args: Value| {
+        args.as_object_mut()
+            .unwrap()
+            .extend(forged.as_object().unwrap().clone());
+        args
+    };
+
+    // (text, tool, arguments, target, caller, expected sender)
+    let cases = [
+        (
+            "via send",
+            "send",
+            json!({"session_id": peer_id, "message": "via send"}),
+            &peer_id,
+            Some(&child_id),
+            Some(child_id.clone()),
+        ),
+        (
+            "via parent",
+            "send_to_parent",
+            json!({"message": "via parent"}),
+            &parent_id,
+            Some(&child_id),
+            Some(child_id.clone()),
+        ),
+        (
+            "no caller",
+            "send",
+            json!({"session_id": other_id, "message": "no caller"}),
+            &other_id,
+            None,
+            None,
+        ),
+    ];
+    for (text, tool, arguments, target, caller, expected) in cases {
+        let arguments = with_forged(arguments);
+        let sent = match caller {
+            Some(caller) => {
+                let result = rpc_as(&app, &secret, caller, tools_call(3, tool, arguments)).await;
+                assert_ne!(result["isError"], json!(true), "{text}: {result}");
+                result["structuredContent"].clone()
+            }
+            None => call(&app, tool, arguments).await,
+        };
+        assert!(sent["seq"].is_u64(), "{text}: {sent}");
+        let origin_session = state
+            .acp_event_store
+            .replay_from(target, 0)
+            .into_iter()
+            .find_map(|(_, e)| match e {
+                crate::acp::Event::UserPromptSent {
+                    text: t,
+                    origin_session,
+                    ..
+                } if t == text => Some(origin_session),
+                _ => None,
+            });
+        assert_eq!(origin_session, Some(expected), "{text}");
+    }
 }

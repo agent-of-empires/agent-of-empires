@@ -490,10 +490,13 @@ impl HomeView {
             return false;
         }
         let (id, mut message) = self.prompt_failure_queue.remove(0);
+        // A Session started from a suggestion holds no turn locally, so the
+        // prompt comes from the item's link, the same one the web dashboard copies.
         let prompt = self
             .get_instance(&id)
             .and_then(|i| i.pending_initial_turn.as_ref())
-            .map(|turn| turn.text.clone());
+            .map(|turn| turn.text.clone())
+            .or_else(|| self.suggestions_feed.started_prompt(&id));
         match prompt {
             Some(text) => {
                 message.push_str("\n\nCopy the prompt, then attach the session and paste it.");
@@ -719,6 +722,7 @@ fn wizard_create_body(
         command_override: data.command_override.clone(),
         custom_instruction: None,
         initial_prompt: data.initial_prompt.clone(),
+        issue_text: data.issue_text.clone(),
         suggestion: data.suggestion.clone(),
         profile: Some(data.profile.clone()),
         view: if data.structured {
@@ -791,15 +795,6 @@ impl HomeView {
                 // snapshot so the preview follows the row back.
                 self.pending_archive_cursor = Some(pending);
                 return false;
-            }
-            return true;
-        }
-        if self.sort_order == crate::session::config::SortOrder::Attention {
-            // Attention sort is a triage flow: the cursor advances to the next
-            // item that needs attention.
-            self.select_top_attention(None);
-            if self.selected_session.as_deref() == Some(pending.id.as_str()) {
-                self.clear_selection_off_archived_row();
             }
             return true;
         }

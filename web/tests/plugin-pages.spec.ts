@@ -37,7 +37,7 @@ fetch("/api/sessions").then(() => "reached", (e) => "blocked:" + e.name).then((a
 </script>`;
 
 // A page driving the bridge the way the docs/plugin-api.md client snippet does.
-const BRIDGE_FIXTURE = `<!doctype html><p>bridge fixture</p><script>
+const BRIDGE_FIXTURE = `<!doctype html><p>bridge fixture</p><button id="tab" onclick="call('openSession', { id: 'sess-a', newTab: true })">tab</button><script>
 let next = 0;
 const pending = new Map();
 const pushes = [];
@@ -276,6 +276,27 @@ test.describe("Plugin pages (#4460)", () => {
       (window as typeof window & { call: (m: string, p: unknown) => unknown }).call("openSession", { id: "sess-a" }),
     );
     await expect(page).toHaveURL("/session/sess-a");
+  });
+
+  test("openSession with newTab opens the session page in a new tab, also in split view", async ({ page }) => {
+    await mockApis(page, [PAGE]);
+    await openPanelsByDefault(page);
+    await page.route(`**${PAGE.url}`, (r) =>
+      r.fulfill({ contentType: "text/html", headers: { "content-security-policy": PAGE_CSP }, body: BRIDGE_FIXTURE }),
+    );
+    await page.route("**/api/plugins/*/action", (r) => r.fulfill({ status: 202, json: { ok: true } }));
+
+    await page.goto("/plugins/acme.kit/board");
+    await expect.poll(() => latestReport(page, "results")).toBeTruthy();
+    await page.getByRole("button", { name: "Split view" }).click();
+    await expect(page.getByRole("button", { name: "Split view" })).toHaveAttribute("aria-pressed", "true");
+
+    const frame = page.frames().find((f) => new URL(f.url()).pathname === PAGE.url)!;
+    const popup = page.waitForEvent("popup");
+    await frame.locator("#tab").click();
+    expect(new URL((await popup).url()).pathname).toBe("/session/sess-a");
+    await expect(page).toHaveURL("/plugins/acme.kit/board");
+    await expect(page.getByTestId("plugin-page-split-session")).toContainText("No session selected");
   });
 
   test("split view shows the opened session below the page and tells the page", async ({ page }) => {

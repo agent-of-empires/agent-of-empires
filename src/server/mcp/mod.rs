@@ -3,6 +3,7 @@
 //! Tool handlers call the same in-process code as the HTTP handlers. Auth, host
 //! and origin checks come from the router's middleware, not from `rmcp`.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use rmcp::{
@@ -11,7 +12,7 @@ use rmcp::{
         wrapper::{Json, Parameters},
     },
     model::{
-        CallToolResult, Implementation, ListToolsResult, PaginatedRequestParams,
+        CallToolResult, Implementation, ListToolsResult, PaginatedRequestParams, ProtocolVersion,
         ServerCapabilities, ServerConfig,
     },
     service::{RequestContext, RoleServer},
@@ -105,9 +106,10 @@ impl McpServer {
             return Json(WhoAmI { session: None });
         };
         let instances = self.state.instances.read().await;
-        let session = instances.iter().find(|inst| inst.id == id).map(|inst| {
-            session_response_from_instance(inst, crate::claude_settings::read_tui_fullscreen())
-        });
+        let session = instances
+            .iter()
+            .find(|inst| inst.id == id)
+            .map(session_response_from_instance);
         Json(WhoAmI { session })
     }
 }
@@ -131,6 +133,12 @@ impl ServerHandler for McpServer {
             tools.retain(|tool| tool.name != "send_to_parent");
         }
         Ok(ListToolsResult::with_all_items(tools))
+    }
+
+    /// Per-request metadata is required, so no version that negotiates through `initialize` can
+    /// be advertised: its ordinary calls would be refused.
+    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+        Cow::Borrowed(&[ProtocolVersion::LATEST])
     }
 }
 
@@ -164,13 +172,19 @@ pub(super) fn service(
     StreamableHttpService::new(
         move || Ok(McpServer::new(state.clone())),
         Arc::default(),
-        // `rmcp` reads the body itself, so the router's `DefaultBodyLimit` does not apply.
-        StreamableHttpServerConfig::default()
-            .with_legacy_session_mode(false)
-            .with_json_response(true)
-            .disable_allowed_hosts()
-            .with_max_request_body_bytes(1024 * 1024),
+        stateless_config().with_stateless_protocol_metadata_required(true),
     )
+}
+
+/// Stateless JSON replies; host and origin checks belong to the router's middleware.
+/// Shared with the plugin endpoints: options only `/mcp` needs go on [`service`], not here.
+pub(super) fn stateless_config() -> StreamableHttpServerConfig {
+    // `rmcp` reads the body itself, so the router's `DefaultBodyLimit` does not apply.
+    StreamableHttpServerConfig::default()
+        .with_legacy_session_mode(false)
+        .with_json_response(true)
+        .disable_allowed_hosts()
+        .with_max_request_body_bytes(1024 * 1024)
 }
 
 #[cfg(test)]

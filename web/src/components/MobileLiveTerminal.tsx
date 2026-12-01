@@ -96,8 +96,9 @@ export interface MobileLiveTerminalProps {
   inputRef: RefObject<HTMLTextAreaElement | null>;
   /** On touch devices input focus means the soft keyboard is up. */
   onInputFocusChange: (focused: boolean) => void;
-  /** Bottom-align a short screen chat-style (agents); paired shells top-align like a normal terminal. */
-  bottomAlign: boolean;
+  /** An agent's chat: a short screen bottom-aligns and a sent line puts the soft keyboard away. A paired shell
+   *  behaves like a normal terminal, keeping the keyboard up until the user closes it. */
+  chatStyle: boolean;
   /** The soft keyboard occludes the viewport; defers the row latch so keyboard-shrunk rows never reach tmux. */
   keyboardOpen: boolean;
 }
@@ -150,7 +151,7 @@ export function MobileLiveTerminal({
   clearCtrl,
   inputRef,
   onInputFocusChange,
-  bottomAlign,
+  chatStyle,
   keyboardOpen,
 }: MobileLiveTerminalProps) {
   const { settings, update } = useWebSettings();
@@ -708,6 +709,17 @@ export function MobileLiveTerminal({
     syncView,
   ]);
 
+  // The Enter arrives through this view's input or App's keyboard proxy. The blur waits until after the key event,
+  // since iOS can ignore one made while it still handles the Enter, and skips focus that has moved on meanwhile.
+  const dismissSoftKeyboard = useCallback(() => {
+    const owner = document.activeElement;
+    if (!(owner instanceof HTMLElement)) return;
+    if (owner !== inputRef.current && !owner.matches("[data-keyboard-proxy]")) return;
+    setTimeout(() => {
+      if (document.activeElement === owner) owner.blur();
+    }, 0);
+  }, [inputRef]);
+
   const input = useTerminalInput({
     active,
     inputRef,
@@ -718,6 +730,8 @@ export function MobileLiveTerminal({
     uploadPastedImage,
     captureWriteAdmission,
     onTabEscape,
+    // A hardware keyboard never occludes, so it keeps focus for the next line.
+    onSubmit: chatStyle && coarse && keyboardOpen ? dismissSoftKeyboard : undefined,
   });
 
   const cursorRow = connected && !reading ? live.row : -1;
@@ -757,8 +771,8 @@ export function MobileLiveTerminal({
             lineHeight: `${lineH}px`,
             // A variable, so a re-measure restyles mounted rows without re-rendering them.
             "--term-cell": `${charW}px`,
-            background: "var(--term-bg, #1c1c1f)",
-            color: "var(--term-fg, #e4e4e7)",
+            background: "var(--term-bg, #1f1f1f)",
+            color: "var(--term-fg, #e5e5e5)",
             // A fixed grid: ligatures would merge cells.
             fontVariantLigatures: "none",
             fontFeatureSettings: '"liga" 0, "calt" 0',
@@ -780,7 +794,7 @@ export function MobileLiveTerminal({
           MMMMMMMMMMMMMMMMMMMM
         </span>
         {/* `mt-auto` bottom-aligns a short screen; it collapses once content overflows. */}
-        <div className={`relative whitespace-pre ${bottomAlign ? "mt-auto" : ""}`} data-live-content>
+        <div className={`relative whitespace-pre ${chatStyle ? "mt-auto" : ""}`} data-live-content>
           {blocks.flatMap(({ padLines, start, end }, block) => [
             padLines > 0 ? (
               <div key={`pad-${block}`} style={{ height: `${padLines * lineH}px` }} aria-hidden="true" />

@@ -3,6 +3,8 @@ import { FileDiff, Virtualizer } from "@pierre/diffs/react";
 import { processFile } from "@pierre/diffs";
 import type { DiffLineAnnotation, FileContents, FileDiffOptions, SelectedLineRange } from "@pierre/diffs";
 import { useFileContents } from "../../hooks/useFileContents";
+import { useDiffScopeContext } from "../../lib/diffScope";
+import type { FileRevision } from "../../lib/diffSelection";
 import { useWebSettings } from "../../hooks/useWebSettings";
 import { useShikiTheme } from "../../hooks/useShikiTheme";
 import type { UseDiffCommentsResult } from "../../hooks/useDiffComments";
@@ -31,7 +33,7 @@ interface Props {
   /** 1-based new-side line to scroll to and highlight, from a transcript `path:line` link. */
   targetLine?: number;
   /** Triggers a re-fetch when the file list changes. */
-  revision?: number;
+  revision?: FileRevision;
   onClose?: () => void;
   /** Enables line selection comments; requires `commentsStore`. */
   commentsEnabled?: boolean;
@@ -65,7 +67,8 @@ export function DiffFileViewer({
   commentsEnabled = false,
   commentsStore,
 }: Props) {
-  const { contents, loading, error } = useFileContents(sessionId, filePath, repoName, revision);
+  const { scope } = useDiffScopeContext();
+  const { contents, loading, error } = useFileContents(sessionId, filePath, repoName, revision, scope);
   const { theme } = useShikiTheme();
   const { settings } = useWebSettings();
 
@@ -247,21 +250,21 @@ export function DiffFileViewer({
   if (loading && !contents) {
     return (
       <Centered className="bg-surface-900 text-text-dim">
-        <span className="text-sm">Loading diff...</span>
+        <span>Loading diff...</span>
       </Centered>
     );
   }
   if (error) {
     return (
       <Centered className="bg-surface-900 text-status-error">
-        <span className="text-sm">{error}</span>
+        <span>{error}</span>
       </Centered>
     );
   }
   if (!contents) {
     return (
       <Centered className="bg-surface-900 text-text-dim">
-        <span className="text-sm">Select a file to view changes</span>
+        <span>Select a file to view changes</span>
       </Centered>
     );
   }
@@ -275,7 +278,7 @@ export function DiffFileViewer({
   } else if (contents.is_binary) {
     body = (
       <Centered>
-        <span className="text-sm">{isFullFile ? "Binary file" : "Binary file changed"}</span>
+        <span>{isFullFile ? "Binary file" : "Binary file changed"}</span>
       </Centered>
     );
   } else if (contents.truncated) {
@@ -285,7 +288,7 @@ export function DiffFileViewer({
   } else if (oldContent === newContent && staleComments.length === 0) {
     body = (
       <Centered>
-        <span className="text-sm">No changes in this file</span>
+        <span>No changes in this file</span>
       </Centered>
     );
   } else {

@@ -12,7 +12,7 @@ Over the web API, `GET /api/settings` returns the settings as they apply to the 
 
 Global-only settings use the global config. On upgrade, values from the default profile move there and copies in other profiles are removed. The profile settings API rejects global-only fields; use `PATCH /api/settings` instead.
 
-A project registry entry can override `worktree.enabled`, `session.smart_rename` and `sandbox.enabled_by_default` for that project from the web Projects view or the TUI add-project form. Project overrides win over all three configuration layers. They live in the user's `projects.json`, not the repository, so they do not weaken these fields' `repo = "deny"` policy.
+A project registry entry can override `worktree.enabled`, `session.smart_rename` and `sandbox.enabled_by_default` for that project from the web Projects view or the TUI add-project form, and `session.default_tool` through `PATCH /api/projects` or `projects.json`. Project overrides win over all three configuration layers. They live in the user's `projects.json`, not the repository, so they do not weaken these fields' `repo = "deny"` policy. A project's `default_tool` is the agent new sessions started in it begin on, wherever they are created: `aoe add`, the New session dialog (TUI or web) and [suggested sessions](suggested-sessions.md#presets). An explicit tool choice wins, and a project that sets none inherits the profile's `session.default_tool`.
 
 ## File locations
 
@@ -64,7 +64,7 @@ color_mode = "truecolor"  # truecolor | palette (TUI only)
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `name` | `""` | Theme for the TUI and web dashboard. Builtins: `zinc`, `empire`, `phosphor`, `tokyo-night-storm`, `catppuccin-latte`, `dracula`, `rose-pine`, `deep-ocean`. Custom TOML themes appear in the picker. Empty means `zinc`. |
+| `name` | `""` | Theme for the TUI and web dashboard. Builtins: `zinc` and `light`, which the dashboard's pickers list first as `dark` and `light`, then `empire`, `phosphor`, `tokyo-night-storm`, `catppuccin-latte`, `dracula`, `rose-pine`, `deep-ocean`. Custom TOML themes appear in the picker. Empty means `zinc`. |
 | `color_mode` | `"truecolor"` | TUI only. `palette` downsamples to xterm-256 for transports that mangle 24-bit RGB (e.g. some `mosh` setups). The web dashboard always renders truecolor. |
 | `idle_decay_minutes` | `0` | TUI only. Minutes a freshly idle session keeps its highlight and breathing icon, and counts for the `w` jump. 0 turns it off. |
 
@@ -76,7 +76,7 @@ aoe theme list
 aoe theme dir
 ```
 
-Every field is optional. Missing colors fall back to the Empire baseline, except `unread` and `favorite`, which inherit the theme's own `accent`. An omitted `appearance` or `[syntax].shiki_theme` is derived from the theme's background luminance. `appearance = "dark" | "light"` and `[syntax].shiki_theme` (any id [Shiki bundles](https://shiki.style/themes)) drive the dashboard's surface ramp and code highlighting. An unknown `shiki_theme` falls back to `github-dark` or `github-light` by appearance.
+Every field is optional. Missing colors fall back to the Empire baseline, except `unread`, which inherits the theme's own `accent`. An omitted `appearance` or `[syntax].shiki_theme` is derived from the theme's background luminance. `appearance = "dark" | "light"` and `[syntax].shiki_theme` (any id [Shiki bundles](https://shiki.style/themes)) drive the dashboard's surface ramp and code highlighting. An unknown `shiki_theme` falls back to `github-dark` or `github-light` by appearance.
 
 ## Session
 
@@ -102,16 +102,14 @@ You can browse tips from **Ctrl+K > Show tips** even with the bar hidden.
 |--------|---------|-------------|
 | `default_tool` | (auto-detect) | Default agent for new sessions. Falls back to the first available tool if unset or unavailable. Can be set to a custom agent name. |
 | `auto_stop_idle_secs` | `0` | Seconds a plain tmux session may stay `Idle` before its tmux session and sandbox container are stopped, leaving a restartable `Stopped` row. `0` disables it. Idle age starts at the later of the last `Idle` transition and last interaction; an attached tmux client spares the session. The Daemon checks about once a minute. Structured workers use `acp.auto_stop_idle_secs`. |
-| `startup_recovery_wake` | `false` | Send `restart_wake_message` after automatic recovery of a missing terminal agent pane at Daemon startup, including after a reboot. Off still restores the pane, honoring native resume settings, without sending a new prompt. Explicit CLI, TUI, and API restarts keep their existing behavior. Global and profile settings only; repository overrides cannot enable it. |
-| `restart_wake_message` | `"wake up: pick up what you were doing"` | Wake text for explicit restarts and opted-in startup recovery. An empty string disables the message even when `startup_recovery_wake` is on, without disabling recovery or native resume. Custom text is sent unchanged. |
 | `prevent_sleep_when_active` | `false` | Have the Daemon inhibit user-idle system sleep while sessions are active; the display can sleep. Global only. Uses `caffeinate -i` or `systemd-inhibit --what=idle:sleep`; missing tools or logind warn once and skip inhibition. |
 | `prevent_sleep_idle_grace_minutes` | `15` | Minutes a session must stay idle before the sleep-inhibit assertion may be released. Only consulted when `prevent_sleep_when_active` is on. Range `0` to `240`; `0` releases as soon as every session leaves an active status. The grace period only begins once a session goes `Idle`, so a session that never reaches `Idle` keeps holding the assertion: `Waiting` on an unanswered prompt, or `Creating` on a container, worktree, or submodule setup that never returns, can hold sleep indefinitely. A `Starting` session is bounded by a short (~3s) launch guard and then re-resolves. |
 | `session_id_poller_max_threads` | `50` | Ceiling on concurrent native-session-ID pollers per process. Overflow IDs stop refreshing until a poller is available, with a 5 s to 60 s retry backoff. `0` keeps the default. Global only; applied when the Daemon starts. |
 | `plugin_staging_sandbox` | `false` | Strict plugin staging. Global only; profiles and repositories cannot override it. Disabled by default. Enabling requires native OS sandbox support and tools and fails closed when unavailable. Default streamed byte, archive-entry, and source snapshot accounting cannot hard-limit Git/helper filesystem writes. |
 | `row_tag` | `"branch"` | Controls the compact metadata shown next to each TUI session title: `none` shows nothing; `auto` shows the profile code only in all-profiles view; `profile` always shows the profile code; `sandbox` shows `sb` on sandboxed sessions; `branch` shows a compact worktree or workspace branch tag. |
-| `show_activity_age` | `true` | Show the age column at the right edge of each TUI session row: time since the agent stopped on `Idle` rows, time since last access on `Unknown` rows, and remaining snooze time under the Attention sort. |
+| `show_activity_age` | `true` | Show the age column at the right edge of each TUI session row: time since the agent stopped on `Idle` rows, time since last access on `Unknown` rows, and remaining snooze time on snoozed rows. |
 | `show_structured_badge` | `true` | Show the `[structured]` badge on Structured view rows in the TUI session list. Hiding it returns the width to the title and plugin row badges; the row still opens the Structured view. TUI only; the web session list never shows the badge. |
-| `hide_snoozed_with_stopped` | `false` | Count snoozed sessions among the rows the TUI's `y` filter hides, so a group's header counts them in its `shown/total` figure. Only applies while stopped sessions are hidden. Under Manual grouping a session outside every group stays visible, as stopped ones do; Project, Org and Status grouping place every session in a group. TUI only. |
+| `hide_snoozed_with_stopped` | `false` | Count snoozed sessions among the rows the TUI's `y` filter hides, so a group's header counts them in its `shown/total` figure. Only applies while stopped sessions are hidden. Under Groups grouping a session outside every Group stays visible, as stopped ones do; Repository grouping places every session in a group. TUI only. |
 | `sidebar_position` | `"left"` | Places the TUI session list on the left or right. Narrower than `narrow_breakpoint` columns the layout follows `narrow_layout` instead. Global only. |
 | `narrow_layout` | `"stacked"` | How the TUI lays out the session list and preview once the terminal is too narrow for them side by side (narrower than `narrow_breakpoint`). `stacked` puts the list above the preview; `one_pane` shows only one pane at a time, the list normally and the preview while it is the pane being worked in (live mode relaying keys, an interactive structured transcript, a retained trashed transcript, or System Health), then Esc or Ctrl+Q returns to the list; `big_preview` keeps the stack but squeezes the list to its minimum while the preview is that active pane, giving the preview most of the height. Global only, under Settings > Global > Session. |
 | `narrow_breakpoint` | `80` | TUI window width in columns below which the list and preview stop sitting side by side and the layout follows `narrow_layout`. The preview compares its own pane width against the same value, not the window width, to choose its compact title over its info header, so a narrow preview beside the list shows the compact title while the layout is still side by side. Range `0` to `1000`; values under `50` act as `50`, the narrowest side-by-side split that still leaves the preview's 40-column floor beside a 10-column list, so a hand-edited value below it still saves. A value greater than your terminal width always uses the narrow layout, which still splits the height by `narrow_layout`. Global only, under Settings > Global > Session. |
@@ -355,9 +353,11 @@ environment = [
 ]
 ```
 
-The top-level `environment` list injects variables into every host (non-sandboxed) session, in both views. Entries follow the same grammar as [`sandbox.environment`](sandbox.md#environment-variables): `KEY=value` literal, `KEY=$VAR` read from AoE's environment at spawn, `KEY=$$literal` escape, and a bare `KEY` passthrough. Keys must match `[A-Za-z_][A-Za-z0-9_]*`; anything else is dropped with a warning.
+The top-level `environment` list injects variables into every host (non-sandboxed) session, in both views. Entries follow the same grammar as [`sandbox.environment`](sandbox.md#environment-variables): `KEY=value` literal, `KEY=$VAR` copy another variable, `KEY=$$literal` escape, and a bare `KEY` copy that variable unchanged. Keys must match `[A-Za-z_][A-Za-z0-9_]*`; anything else is dropped with a warning. A profile's `environment` replaces the global list.
 
-In the terminal view each pair becomes a shell-assignment prefix on the pane command and is therefore visible in `ps`; the structured view applies the list to the agent process's environment instead. For genuine secrets prefer `sandbox.environment` or a [host hook](#host-hooks). Host and sandboxed sessions read disjoint lists, so set both if a variable must be present either way. A profile's `environment` replaces the global list.
+For launches handled by the Daemon, `$VAR` and bare keys resolve from the running Daemon's environment, not the TUI's. Opening a new TUI does not update an existing Daemon's environment. See [When AoE has no environment to forward](#when-aoe-has-no-environment-to-forward).
+
+The terminal view exports configured values from a temporary launch script readable and writable only by its owner, rather than passing them as arguments to tmux. The structured view sets them directly in the agent process's environment. Host and sandboxed sessions use separate lists, so set both if a variable must be present in both.
 
 Native host Codex launches add `--no-daemon` only when the attested direct
 executable advertises it. The probe uses that frozen executable and environment,
@@ -375,13 +375,13 @@ To forward everything else too:
 inherit_host_environment = true
 ```
 
-Every variable AoE holds then reaches host sessions, except `AOE_*` and `AGENT_OF_EMPIRES_*` (its own wiring) and `TERM` (owned by tmux). Off by default, since it widens what every agent can read, including tokens exported in your shell. In the terminal view the pairs are exported from a mode 0600 launch script, so values stay out of `ps`. The terminal view skips names that tmux and the shell set for each pane, such as `TMUX`, `PWD`, `UID`, `USERNAME` and `TERM_PROGRAM`, so each pane keeps its own values. Panes you open yourself inside a session do not receive them.
+Every variable AoE holds then reaches host sessions, except `AOE_*` and `AGENT_OF_EMPIRES_*` (its own wiring) and `TERM` (owned by tmux). Off by default, since it widens what every agent can read, including tokens exported in your shell. The terminal view skips names that tmux and the shell set for each pane, such as `TMUX`, `PWD`, `UID`, `USERNAME` and `TERM_PROGRAM`, so each pane keeps its own values. Panes you open yourself inside a session do not receive them.
 
 Managed OpenCode selects this policy before probing or launching the native agent. It also retains process essentials and OpenCode database, configuration and workspace selector inputs for validation when wholesale inheritance is off. Unsupported selectors remain unsupported. Explicit profile `environment` entries and before-session overrides take precedence; login-only exports are not imported. See [managed OpenCode contexts](session-resume.md#supported-managed-contexts).
 
 ### When AoE has no environment to forward
 
-Forwarding is a passthrough, not a store: AoE can only hand a session what its own process holds. A daemon started by systemd, launchd, cron, or an SSH command inherits that launcher's environment, not your shell's.
+Forwarding is a passthrough, not a store: AoE can only hand a session what the launching process holds. A Daemon started by systemd, launchd, cron, or an SSH command inherits that launcher's environment, not your current shell's. To pick up a changed environment, set the values in the Daemon's launcher and restart the Daemon.
 
 ```ini
 [Service]
@@ -523,7 +523,7 @@ systemd-cgls --user
 
 A session that changes profile keeps its old slice until its next start, and a sandbox container keeps the slice it was created in. A config written by an earlier aoe may carry the old default as an explicit `slice = "background-aoe-{profile}.slice"` under `[systemd]` (saving an unrelated setting could write it); that keeps one slice per profile. Delete the line, or set the new template, and restart aoe to get one slice per session. To cap one session, a whole profile or all of aoe, put limits on the slice itself with `systemctl --user set-property background-aoe-<profile>-<id>.slice MemoryMax=8G`, `background-aoe-<profile>.slice` or `background-aoe.slice`, or a drop-in. There `<profile>` is the escaped profile name, for example `my_2dprofile` for `my-profile`. The `memory_max` and `tasks_max` settings apply to each session scope on its own. Set `slice` to group sessions elsewhere, for example `aoe.slice`, or to `background-aoe-{profile}.slice` for one slice per profile.
 
-aoe checks once per process that `systemd-run` works with the configured limits, with `--expand-environment=no` so `$` in session commands stays literal. The check runs in the configured slice when that slice is the same for every session, otherwise (including an invalid `slice`) in `app.slice`. A check that times out after 5 seconds is retried, up to three attempts (about 15 seconds). Sessions start unscoped, with one line in the log, when `systemd-run` or `env` is not on `PATH`, when `systemd-run` cannot reach the user manager or times out on every attempt, when it rejects the configured `memory_max`/`tasks_max` (a warning naming them), or when `enabled` is `false` (`systemd.enabled=false`). If `systemd-run` fails after that check passed, the session start fails visibly: the tmux pane dies, and an ACP session reports an attach error after the dial deadline, with the `systemd-run` error in the runner log.
+aoe checks once per process that `systemd-run` works with the configured limits, with `--expand-environment=no` so `$` in session commands stays literal. The check runs in the configured slice when that slice is the same for every session, otherwise (including an invalid `slice`) in `app.slice`. A check that times out after 5 seconds is retried, up to three attempts (about 15 seconds). Sessions start unscoped, with one line in the log, when `systemd-run` or `env` is not on `PATH`, when `systemd-run` cannot reach the user manager or times out on every attempt, when it rejects the configured `memory_max`/`tasks_max` (a warning naming them), or when `enabled` is `false` (`systemd.enabled=false`). If `systemd-run` fails after that check passed, the session start fails visibly: the tmux pane dies, and a new ACP launch reports an attach error with the exit status as soon as the process exits, with the `systemd-run` error in the runner log. If the daemon could not read the process identity at spawn, that error arrives only after the dial deadline.
 
 Sessions already running are not moved into a scope. Stopping, deleting or trashing a session waits for only its captured exact scope units to stop and have empty cgroups, also when `enabled` is `false`. Scoped structured workers use the same captured PID, worker-generation and producer-lease guards as other ACP retirement; the CLI removal path does not bypass that proof. A failed manager command, a live cgroup or unresolved legacy scope ownership refuses resource cleanup and retains retry ownership instead of guessing from a SID glob. Restarting an old terminal row can record a new scope but does not erase unresolved prior scope evidence.
 
@@ -562,11 +562,17 @@ Checks hit GitHub at most once a day; the dashboard re-polls the cached status h
 [serve]
 port = 8080               # debug builds default to 8081
 funnel_port = "443"       # "443", "8443" or "10000", quoted
+remote = false            # open a public tunnel when AoE autostarts the Daemon
+tunnel_name = ""          # named Cloudflare Tunnel; needs tunnel_url
+tunnel_url = ""           # hostname of the named tunnel
+no_tailscale = false      # use Cloudflare even when Tailscale is installed
 ```
 
 `aoe serve` and runtime autostart take a new daemon's port from `--port`, then `AOE_SERVE_PORT`, then this key. The TUI Serve dialog keeps its own saved port unless `AOE_SERVE_PORT` is set, and does not read this key. A restart keeps the recorded port unless one is requested, so a changed value applies after a stop and start. Global only.
 
 `funnel_port` is the public port of a Tailscale Funnel started by `aoe serve --remote` or the TUI's Remote Access; `--funnel-port` takes precedence. It must be quoted: a bare `funnel_port = 8443` fails to load. A restart keeps the recorded Funnel port while the Daemon stays on Funnel. Global only.
+
+`remote`, `tunnel_name`, `tunnel_url` and `no_tailscale` apply only when AoE autostarts the Daemon for a client and web serving is on; an explicit `aoe serve` uses its own flags. They act like `--remote`, `--tunnel-name`, `--tunnel-url` and `--no-tailscale`, and stay dormant while `remote` is off or web serving is off. A change applies the next time AoE autostarts the Daemon; `aoe serve --restart` replays the recorded launch and keeps the running exposure. `config.toml` never holds the passphrase: autostart reads it from `AOE_SERVE_PASSPHRASE`, a running Daemon keeps a plaintext copy in the app directory, and an autostart with `remote` on and no passphrase fails. Global only; saving them from the web dashboard needs the passphrase step-up.
 
 ## Tools
 
@@ -579,6 +585,22 @@ hotkey = "Alt+g"
 ```
 
 See [Tool Sessions](tool-sessions.md) for the full reference.
+
+## Keybinds
+
+`[keybinds]` changes the TUI's home-view and live-mode shortcuts. Each key is an action name and each value a list of keys in the `live_send_leader` grammar (`C-n`, `M-Up`, `S-PageUp`, `F7`, `x`); a bare letter is lowercase, so write `S-d` for `D`. The list replaces the action's keys in both hotkey modes, and `[]` unbinds it.
+
+```toml
+[keybinds]
+previous-finished = ["M-k"]
+next-finished = ["M-j"]
+move-row-up = []
+activate = ["C-Enter"]
+```
+
+`activate` (Enter) opens the selected session the way `default_attach_mode` says, and `activate-alt` (Tab) does the other of live mode and tmux attach. Ctrl+Enter reaches AoE only in terminals with the kitty keyboard protocol enabled; elsewhere it arrives as Enter.
+
+**Settings > Global > Keybinds** lists every action name with its current keys, read-only, checked against the hotkey mode, leader and exit chord the TUI uses for the current profile. An entry is ignored, with a warning on that page and when the TUI loads config, if it names an unknown action, has a key that does not parse, or adds a key already in use: another action's key in the current hotkey mode, a tool hotkey, `Ctrl+C`, `Ctrl+L`, or the navigation keys (arrows, `j` `k` `h` `l`, `G`, `{` `}`, `<` `>`, Home, End, Page Up/Down, Esc). Keeping one of the action's own default keys is always allowed. `quit` takes its key under every modifier, so no other action or tool hotkey can use that key with Ctrl or Alt, and `quit` itself cannot use Ctrl or Alt, or Shift on a key other than a letter, such as `S-F10` or `S-Space`. The actions live mode keeps from the Agent (`previous-finished`, `next-finished`, `preview-scroll-up`, `preview-scroll-down`) also cannot use the live-send leader or exit chord, or a character key, Enter, Tab, Backspace, Delete or Shift+Tab without Ctrl or Alt. An ignored entry leaves its action on the default keys. Dialog keys are not configurable. Global only: a `[keybinds]` table in a profile's `config.toml` is ignored.
 
 ## Profiles
 

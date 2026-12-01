@@ -14,6 +14,8 @@ release_always = true
 dependencies_update = false
 semver_check = false
 pr_labels = ["release"]
+# Tessl Code Review skips drafts, so refreshes of the release PR are not reviewed.
+pr_draft = true
 
 # Cargo leaves the nested crates out of the root package, so they share its version
 # group: their changes bump the release and land in its changelog, with no tag or
@@ -22,7 +24,32 @@ pr_labels = ["release"]
 name = "agent-of-empires"
 release = true
 version_group = "aoe"
-changelog_include = ["aoe-plugin-api", "aoe-settings-derive", "xtask"]
+changelog_include = [
+  "aoe-daemon-client",
+  "aoe-featured-pins",
+  "aoe-plugin-api",
+  "aoe-settings-derive",
+  "xtask",
+]
+
+[[package]]
+name = "aoe-daemon-client"
+release = true
+version_group = "aoe"
+# Absent from v1.26.0. A pattern matching no tag makes this an initial release instead
+# of a lookup in that tag; delete it once a `v*` tag contains the crate.
+git_tag_name = "aoe-daemon-client-v{{ version }}"
+git_tag_enable = false
+changelog_update = false
+
+[[package]]
+name = "aoe-featured-pins"
+release = true
+version_group = "aoe"
+# Absent from v1.26.0, as aoe-daemon-client above.
+git_tag_name = "aoe-featured-pins-v{{ version }}"
+git_tag_enable = false
+changelog_update = false
 
 [[package]]
 name = "aoe-plugin-api"

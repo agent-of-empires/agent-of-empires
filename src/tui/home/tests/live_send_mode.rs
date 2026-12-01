@@ -1467,3 +1467,136 @@ fn tab_on_a_structured_row_dismisses_the_system_health_panel() {
         "the health takeover must not cover the composer the press focuses"
     );
 }
+
+/// A send refused before or at delivery keeps its text: once the refusal is dismissed, the send
+/// dialog reopens for the same session with that text, and Enter sends it again.
+#[test]
+#[serial]
+fn a_refused_send_keeps_its_text() {
+    use crate::tui::home::live_send::LiveSendTarget;
+    #[derive(Clone, Copy)]
+    enum Refused {
+        /// `deliver_to_live_pane` refused, such as for a person's draft.
+        AtDelivery,
+        /// The row is archived when the receipt arrives.
+        StartBlocked,
+        /// The row is gone when the receipt arrives.
+        SessionGone,
+        /// The stored row is gone, so the input lock refuses.
+        InputLock,
+        /// The pane preparation at submit refuses a trashed row.
+        Prepare,
+        /// The Daemon refuses the agent preparation for an archived row.
+        Daemon,
+    }
+    for (case, refused, refusal) in [
+        (
+            "at-delivery",
+            Refused::AtDelivery,
+            "The agent's input box holds text someone typed",
+        ),
+        (
+            "start-blocked",
+            Refused::StartBlocked,
+            &*crate::session::StartBlocked::Archived.to_string(),
+        ),
+        (
+            "session-gone",
+            Refused::SessionGone,
+            "Session disappeared before the message could be sent.",
+        ),
+        ("input-lock", Refused::InputLock, "session no longer exists"),
+        ("prepare", Refused::Prepare, "Trash sessions are read-only"),
+        (
+            "daemon",
+            Refused::Daemon,
+            &*crate::session::StartBlocked::Archived.to_string(),
+        ),
+    ] {
+        // The Daemon's refusal needs a stored row its snapshot can carry.
+        let mut env = match refused {
+            Refused::Daemon => create_test_env_with_sessions(1),
+            _ => create_test_env_empty(),
+        };
+        // Keeps the command channel open, so native interaction is available.
+        let mut native = env.view.session_feed.engagement_native_driver_for_test();
+        let mut inst = Instance::new("session-one", "/tmp/test");
+        let id = match refused {
+            Refused::Daemon => env.view.instance_at(0).id.clone(),
+            _ => inst.id.clone(),
+        };
+        match refused {
+            Refused::StartBlocked => inst.archived_at = Some(crate::time::Timestamp::now()),
+            Refused::Prepare => inst.trashed_at = Some(crate::time::Timestamp::now()),
+            _ => {}
+        }
+        if !matches!(refused, Refused::SessionGone | Refused::Daemon) {
+            env.view.add_instance(inst);
+        }
+        let lease = crate::tui::session_feed::NativeLease::valid_for_test();
+        match refused {
+            Refused::AtDelivery => {
+                env.view
+                    .refuse_send(&id, LiveSendTarget::Agent, "session-one", "hello", refusal)
+            }
+            Refused::Prepare => {
+                let prepared =
+                    env.view
+                        .prepare_send_target(&id, LiveSendTarget::Agent, "hello".into(), None);
+                assert!(prepared.is_err(), "{case}: prepared");
+            }
+            Refused::Daemon => {
+                // Expanded, so the archived row can be selected.
+                env.view.archived_section_collapsed = false;
+                let snapshot = super::session_feed_tests::archived_daemon_snapshot(&env.view, &id);
+                env.view.session_feed.publish_for_test(snapshot);
+                env.view.apply_session_feed();
+                assert!(env
+                    .view
+                    .get_instance(&id)
+                    .is_some_and(|row| row.is_archived()));
+                env.view.select_session_by_id(&id);
+                env.view
+                    .prepare_send_target(&id, LiveSendTarget::Agent, "hello".into(), None)
+                    .expect("an archived row passes the local checks");
+                assert!(env.view.info_dialog.is_none(), "{case}: refused locally");
+                let target = crate::daemon::TerminalTarget {
+                    tmux_session: "unused".into(),
+                    status: crate::daemon::TerminalTargetStatus::Alive,
+                    lifecycle_generation: 0,
+                    profile: "test".into(),
+                };
+                assert!(
+                    native(Err(refusal.into()), Some(target)).is_some(),
+                    "{case}: no preparation was submitted"
+                );
+                env.view.apply_session_feed();
+                assert!(env.view.take_native_attachment().is_none(), "{case}");
+            }
+            _ => env
+                .view
+                .finish_send(&id, "unused", LiveSendTarget::Agent, "hello", &lease),
+        }
+        assert_eq!(
+            env.view.info_dialog.as_ref().map(|dialog| dialog.message()),
+            Some(refusal),
+            "{case}: the refusal shows"
+        );
+        assert!(
+            env.view.send_message_dialog.is_none(),
+            "{case}: the send dialog waits under the refusal"
+        );
+
+        let _ = env.view.handle_key(key(KeyCode::Enter), None);
+        assert!(env.view.info_dialog.is_none(), "{case}");
+        assert!(
+            env.view.send_message_dialog.is_some(),
+            "{case}: the send dialog reopens"
+        );
+        let resent = env.view.handle_key(key(KeyCode::Enter), None);
+        assert!(
+            matches!(&resent, Some(Action::SendMessage(session, message)) if *session == id && message == "hello"),
+            "{case}: {resent:?}"
+        );
+    }
+}

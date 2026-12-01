@@ -467,6 +467,57 @@ fn switch_view_target_gates_by_view_and_state() {
     assert_eq!(env.view.session_switch_view_target(&id), None);
 }
 
+/// The terminal -> structured confirm only promises continuity conditionally for a
+/// CLI-resumable tool (the wrapper may have no transcript), and still says a fresh
+/// conversation for a tool that cannot resume. The terminal direction is qualified the same way.
+#[test]
+#[serial]
+fn switch_to_structured_confirm_text_follows_resumability() {
+    let mut env = create_test_env_empty();
+    let id = add_session(&mut env.view, "term-one");
+    env.view.flat_items = env.view.build_flat_items();
+    env.view.cursor = 0;
+    env.view.update_selected();
+    for (tool, present, absent) in [
+        ("claude", "transcript", "destroyed"),
+        ("codex", "destroyed", "transcript"),
+    ] {
+        env.view.mutate_instance(&id, |inst| {
+            inst.view = crate::session::View::Terminal;
+            inst.tool = tool.to_string();
+        });
+        env.view.prompt_switch_view_for_selected();
+        let screen = render_home(&mut env);
+        assert!(
+            screen.contains(present),
+            "{tool}: missing {present:?}:\n{screen}"
+        );
+        assert!(
+            !screen.contains(absent),
+            "{tool}: unexpected {absent:?}:\n{screen}"
+        );
+    }
+    for (tool, present, absent) in [
+        ("claude", "otherwise", "restarts"),
+        ("codex", "restarts", "otherwise"),
+    ] {
+        env.view.mutate_instance(&id, |inst| {
+            inst.view = crate::session::View::Structured;
+            inst.tool = tool.to_string();
+        });
+        env.view.prompt_switch_view_for_selected();
+        let screen = render_home(&mut env);
+        assert!(
+            screen.contains(present),
+            "{tool} to terminal: missing {present:?}:\n{screen}"
+        );
+        assert!(
+            !screen.contains(absent),
+            "{tool} to terminal: unexpected {absent:?}:\n{screen}"
+        );
+    }
+}
+
 /// Switching a terminal session into structured view is gated on `acp.structured_view`, so
 /// with it `off` an ACP-capable row offers no switch. A structured row can always switch back, so no session is stranded.
 #[test]
@@ -781,4 +832,117 @@ fn send_message_keeps_buffered_paste_per_session() {
         Some("session a draft".to_string()),
         "the previous target's unsent draft must survive the switch"
     );
+}
+
+/// `[keybinds]` moves activation off Enter and Tab: the override attaches, the footer
+/// button sends it, and the freed keys do nothing.
+#[test]
+#[serial]
+fn activation_follows_keybind_overrides() {
+    use crate::tui::home::keybinds;
+    use ratatui::{backend::TestBackend, Terminal};
+    let mut env = create_test_env_empty();
+    let config = crate::session::Config {
+        keybinds: [
+            ("activate".to_string(), vec!["C-Enter".to_string()]),
+            ("activate-alt".to_string(), vec![]),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    let (keymap, warnings) = keybinds::from_config(&config);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    keybinds::install(keymap);
+    let id = add_session(&mut env.view, "session-one");
+    env.view.flat_items = env.view.build_flat_items();
+    env.view.cursor = 0;
+    env.view.update_selected();
+
+    let ctrl_enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL);
+    let theme = crate::tui::styles::load_theme("empire");
+    let mut terminal = Terminal::new(TestBackend::new(200, 12)).unwrap();
+    terminal
+        .draw(|f| env.view.render(f, f.area(), &theme, None))
+        .unwrap();
+    let buttons: Vec<KeyEvent> = env.view.footer_buttons.iter().map(|(k, _)| *k).collect();
+    assert!(buttons.contains(&ctrl_enter), "{buttons:?}");
+    assert!(
+        !buttons.iter().any(|k| k.code == KeyCode::Tab),
+        "{buttons:?}"
+    );
+
+    assert_eq!(env.view.handle_key(key(KeyCode::Enter), None), None);
+    assert_eq!(env.view.handle_key(key(KeyCode::Tab), None), None);
+    assert_eq!(
+        env.view.handle_key(ctrl_enter, None),
+        Some(Action::AttachSession(id))
+    );
+}
+
+/// The stopped and structured previews name the effective activation key, and drop the
+/// prompt when activation is unbound.
+#[test]
+#[serial]
+fn preview_hints_name_the_activation_key() {
+    use crate::tui::home::keybinds;
+    use ratatui::{backend::TestBackend, Terminal};
+    let cases: [(&[&str], Option<&str>); 3] = [
+        (&["Enter"], Some("Press Enter")),
+        (&["C-Enter"], Some("Press Ctrl+Enter")),
+        (&[], None),
+    ];
+    for (keys, want) in cases {
+        for structured in [false, true] {
+            let mut env = create_test_env_empty();
+            let config = crate::session::Config {
+                keybinds: [(
+                    "activate".to_string(),
+                    keys.iter().map(|k| k.to_string()).collect(),
+                )]
+                .into(),
+                ..Default::default()
+            };
+            let (keymap, warnings) = keybinds::from_config(&config);
+            assert!(warnings.is_empty(), "{warnings:?}");
+            keybinds::install(keymap);
+            let id = add_session(&mut env.view, "session-one");
+            env.view.mutate_instance(&id, |inst| {
+                if structured {
+                    inst.view = crate::session::View::Structured;
+                } else {
+                    inst.status = Status::Stopped;
+                }
+            });
+            env.view.flat_items = env.view.build_flat_items();
+            env.view.cursor = 0;
+            env.view.update_selected();
+            let theme = crate::tui::styles::load_theme("empire");
+            let mut terminal = Terminal::new(TestBackend::new(200, 12)).unwrap();
+            terminal
+                .draw(|f| env.view.render(f, f.area(), &theme, None))
+                .unwrap();
+            let screen: String = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            let tail = if structured {
+                " to open the transcript."
+            } else {
+                " to start it."
+            };
+            match want {
+                Some(press) => assert!(
+                    screen.contains(&format!("{press}{tail}")),
+                    "{keys:?} structured={structured}\n{screen}"
+                ),
+                None => assert!(
+                    !screen.contains(tail),
+                    "{keys:?} structured={structured}\n{screen}"
+                ),
+            }
+        }
+    }
 }

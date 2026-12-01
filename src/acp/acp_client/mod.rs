@@ -48,6 +48,7 @@ pub(crate) use control::ControlLoss;
 pub use delete::DeleteSessionOutcome;
 pub use errors::{is_authentication_failure, AcpError, IncompatibleAgentError};
 pub use list::{list_native_sessions, ListSessionsError};
+pub(crate) use rate_limit::{refine_from_status, Observation, FIVE_HOUR_WINDOW_SECS};
 pub use reset::ResetSessionOutcome;
 pub use resolve_command::{
     is_bare_command, on_agent_path, resolve_agent_command, ResolvedAgentCommand, Unresolved,
@@ -56,7 +57,7 @@ pub(crate) use runner::wrap_in_scope;
 pub use session_sandbox::{effective_launch_env, SessionSandbox};
 pub(crate) use session_sandbox::{known_container_workdir, SandboxLayout};
 pub(crate) use spawn::host_environment_denyreason;
-pub use spawn::SpawnConfig;
+pub use spawn::{ProxyFailurePolicy, ProxySpec, SpawnConfig};
 
 use crate::acp::agent_compat::ExpectedAgent;
 use crate::acp::agent_profiles;
@@ -130,7 +131,7 @@ pub struct AcpClient {
     connection_shutdown: tokio_util::sync::CancellationToken,
     connection_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     _prime_runtime: Option<crate::process::prime::PrimeCleanupGuard>,
-    control_loss: Option<Arc<std::sync::OnceLock<control::ControlLoss>>>,
+    control_loss: Option<control::ControlLossHandle>,
     reattach: Option<Box<ReattachSpec>>,
 }
 
@@ -144,7 +145,19 @@ struct ReattachSpec {
     agent_key: String,
     source_profile: Option<String>,
     claude_home: Option<PathBuf>,
+    proxy: Option<ProxySpec>,
+    /// A `neutral_boot` fallback ran the adapter raw; it keeps the neutral profile.
+    degraded: bool,
     state: Arc<SessionState>,
+}
+
+/// The neutral profile when a failed proxy left the adapter unmediated.
+fn launch_profile(agent_key: &str, degraded: bool) -> &'static agent_profiles::AgentProfile {
+    if degraded {
+        &agent_profiles::DEFAULT
+    } else {
+        agent_profiles::resolve(agent_key)
+    }
 }
 
 /// Resources and turn ownership survive replacement of the control connection.
@@ -253,6 +266,8 @@ struct Launch {
     sandbox: Option<(SessionSandbox, SandboxPathMap)>,
     profile: &'static agent_profiles::AgentProfile,
     install_binary: String,
+    /// Set when the runner launches a proxy; the hello is held to it.
+    proxy: Option<ProxySpec>,
     source_profile: Option<String>,
     default_effort: Option<String>,
     default_model_config: std::collections::BTreeMap<String, String>,
@@ -262,6 +277,20 @@ struct Launch {
     claude_home: Option<PathBuf>,
     cancellation: tokio_util::sync::CancellationToken,
     state: Arc<SessionState>,
+}
+
+async fn runner_exited(exit: Option<tokio::sync::watch::Receiver<Option<String>>>) -> String {
+    let Some(mut exit) = exit else {
+        return std::future::pending().await;
+    };
+    let status = exit
+        .wait_for(Option::is_some)
+        .await
+        .map(|status| status.clone().unwrap_or_default());
+    match status {
+        Ok(status) => status,
+        Err(_) => std::future::pending().await,
+    }
 }
 
 impl Launch {
@@ -301,6 +330,7 @@ impl Launch {
             ready_tx,
             profile: self.profile,
             expected_agent: ExpectedAgent::from_command(&self.install_binary),
+            proxy: self.proxy,
             source_profile: self.source_profile,
             default_effort: self.default_effort,
             default_model_config: self.default_model_config,
@@ -585,8 +615,9 @@ impl AcpClient {
             cwd: config.cwd.clone(),
             additional_dirs: config.additional_dirs.clone(),
             sandbox,
-            profile: agent_profiles::resolve(&config.agent_key),
+            profile: launch_profile(&config.agent_key, config.degraded.is_some()),
             install_binary: config.spec.command.clone(),
+            proxy: config.proxy.clone(),
             source_profile: config.source_profile.clone(),
             default_effort: config.default_effort.clone(),
             default_model_config: config.default_model_config.clone(),
@@ -612,7 +643,7 @@ impl AcpClient {
                 return Err(AcpError::Spawn("launch cancelled before spawning".into()));
             }
             let runner_sandbox = sandbox.as_ref().map(|(handle, _)| handle);
-            let (runner_pid, native_store) =
+            let (runner_pid, native_store, runner_exit) =
                 spawn_runner_detached(&config, &socket_path, session_id.0.clone(), runner_sandbox)
                     .await?;
             let launch = launch(sandbox, &native_store);
@@ -624,9 +655,12 @@ impl AcpClient {
                 agent_key: config.agent_key.clone(),
                 source_profile: launch.source_profile.clone(),
                 claude_home: launch.claude_home.clone(),
+                proxy: launch.proxy.clone(),
+                degraded: config.degraded.is_some(),
                 state: launch.state.clone(),
             };
-            let mut client = Self::connect_via_socket(socket_path, launch, None).await?;
+            let mut client =
+                Self::connect_via_socket(socket_path, launch, None, Some(runner_exit)).await?;
             client.runner_pid = Some(runner_pid);
             client.native_store = native_store;
             client.reattach = Some(Box::new(reattach));
@@ -670,6 +704,7 @@ impl AcpClient {
         socket_path: PathBuf,
         launch: Launch,
         deadline: Option<tokio::time::Instant>,
+        runner_exit: Option<tokio::sync::watch::Receiver<Option<String>>>,
     ) -> Result<Self, AcpError> {
         let control_path = crate::process::worker::control_socket_sibling(&socket_path);
         // Debug-only #1890 hook: fail a fresh handshake after the runner is up.
@@ -702,6 +737,12 @@ impl AcpClient {
                 &control_path, label.clone(),
                 terminal_claim.clone(), prompt_in_flight.clone(),
             ) => connected,
+            status = runner_exited(runner_exit) => {
+                return Err(AcpError::Spawn(format!(
+                    "runner exited before attaching control socket {} ({status}); see the session log for its stderr",
+                    control_path.display()
+                )));
+            }
         };
         let (control, crate_transport) = connected.map_err(|error| {
             AcpError::Spawn(format!(
@@ -751,6 +792,8 @@ impl AcpClient {
         deadline: Option<tokio::time::Instant>,
         launch_lease: Option<crate::acp::runner_lifecycle::Lease>,
         claude_home: Option<PathBuf>,
+        proxy: Option<ProxySpec>,
+        degraded: bool,
     ) -> Result<Self, AcpError> {
         let spec = ReattachSpec {
             socket_path,
@@ -760,6 +803,8 @@ impl AcpClient {
             agent_key,
             source_profile,
             claude_home,
+            proxy,
+            degraded,
             state: Arc::default(),
         };
         let mode = ConnectMode::Resume {
@@ -789,8 +834,9 @@ impl AcpClient {
             cwd: spec.cwd.clone(),
             additional_dirs: spec.additional_dirs.clone(),
             sandbox: spec.sandbox.clone(),
-            profile: agent_profiles::resolve(&spec.agent_key),
+            profile: launch_profile(&spec.agent_key, spec.degraded),
             install_binary,
+            proxy: spec.proxy.clone(),
             source_profile: spec.source_profile.clone(),
             // Resume sends no session/new or load, so defaults and MCP servers
             // were applied on first connect.
@@ -808,14 +854,14 @@ impl AcpClient {
             state: spec.state.clone(),
         };
         let mut client =
-            Self::connect_via_socket(spec.socket_path.clone(), launch, deadline).await?;
+            Self::connect_via_socket(spec.socket_path.clone(), launch, deadline, None).await?;
         client.reattach = Some(Box::new(spec));
         Ok(client)
     }
 
     /// Set once the runner side ended this client's control channel.
     pub(crate) fn control_loss(&self) -> Option<control::ControlLoss> {
-        self.control_loss.as_ref()?.get().copied()
+        self.control_loss.as_ref()?.get()
     }
 
     #[cfg(test)]
@@ -1332,5 +1378,71 @@ mod fs_roots_tests {
         let text =
             crate::acp::fs_handler::handle_read(&resources.fs_policy, "s", &root.join("f.txt"));
         assert_eq!(text.unwrap(), "in");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod runner_exit_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn runner_exited_reports_status_only_once_a_watch_sends_one() {
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        let mut exited = Box::pin(runner_exited(Some(rx)));
+        assert!(futures_util::poll!(&mut exited).is_pending());
+        tx.send(Some("exit status: 3".into())).unwrap();
+        assert_eq!(exited.await, "exit status: 3");
+
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        drop(tx);
+        assert!(futures_util::poll!(Box::pin(runner_exited(Some(rx)))).is_pending());
+        assert!(futures_util::poll!(Box::pin(runner_exited(None))).is_pending());
+    }
+
+    #[tokio::test]
+    async fn connect_fails_fast_with_exit_status_when_runner_dies_before_its_socket() {
+        let temp = tempfile::tempdir().unwrap();
+        let launch = Launch {
+            session_id: AcpSessionId("early-exit".into()),
+            mode: ConnectMode::Resume {
+                acp_session_id: "acp".into(),
+                in_flight_turn: false,
+                live_recovery: None,
+            },
+            cwd: temp.path().to_path_buf(),
+            additional_dirs: Vec::new(),
+            sandbox: None,
+            profile: launch_profile("claude-code", false),
+            install_binary: String::new(),
+            proxy: None,
+            source_profile: None,
+            default_effort: None,
+            default_model_config: Default::default(),
+            default_mode: None,
+            default_model: None,
+            mcp_servers: Vec::new(),
+            claude_home: None,
+            cancellation: tokio_util::sync::CancellationToken::new(),
+            state: Arc::new(SessionState::default()),
+        };
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        tx.send(Some("exit status: 101".into())).unwrap();
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            AcpClient::connect_via_socket(temp.path().join("runner.sock"), launch, None, Some(rx)),
+        )
+        .await
+        .expect("must not wait for the control socket deadline");
+
+        let Err(AcpError::Spawn(message)) = result else {
+            panic!("expected a spawn error");
+        };
+        assert!(
+            message.contains("runner exited before attaching"),
+            "{message}"
+        );
+        assert!(message.contains("exit status: 101"), "{message}");
     }
 }

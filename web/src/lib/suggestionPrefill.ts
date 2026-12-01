@@ -17,11 +17,12 @@ export function toWizardPrefill(
     path: p.project?.path,
     // No resolved project: open the picker, so the prompt never lands in the last-used repo.
     initialTab: p.project ? undefined : "recent",
-    tool: p.tool,
+    // Only a saved preset's agent is a choice; the fallback must leave a later project's to apply.
+    tool: p.customized ? p.tool : undefined,
     useStructuredView: p.view ? p.view === "structured" : undefined,
     useWorktree: p.worktree,
     yoloMode: p.yolo,
-    sandboxEnabled: p.sandbox,
+    useSandbox: p.sandbox,
     // A blank initial_prompt is rejected by POST /api/sessions, so send none.
     initialPrompt: p.initial_prompt || undefined,
   };

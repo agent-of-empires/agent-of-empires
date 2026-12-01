@@ -862,34 +862,6 @@ pub(super) fn server_pid(
     Some(pid.trim_end_matches('\n').to_string())
 }
 
-/// Lists the session's panes rather than resolving `pane`, because a window
-/// linked into several sessions resolves through whichever was active last.
-pub(super) fn session_holds_pane(
-    session: &str,
-    server_pid: &str,
-    pane: &str,
-    deadline: &crate::tmux::TmuxCommandDeadline,
-) -> bool {
-    let target = format!("={session}:");
-    let mut command = crate::tmux::tmux_query_command();
-    command.args([
-        "list-panes",
-        "-s",
-        "-t",
-        &target,
-        "-F",
-        "#{pid}\t#{pane_id}",
-    ]);
-    deadline.run(&mut command).is_ok_and(|out| {
-        out.status.success()
-            && std::str::from_utf8(&out.stdout).is_ok_and(|lines| {
-                lines
-                    .lines()
-                    .any(|line| line.split_once('\t') == Some((server_pid, pane)))
-            })
-    })
-}
-
 /// The held channel's pane, kept after its socket fails while the pane is
 /// still in `session` on the server it was armed on.
 pub(crate) fn channel_pane_id(
@@ -898,7 +870,12 @@ pub(crate) fn channel_pane_id(
 ) -> Option<String> {
     let channel = lookup(session)?;
     (channel.is_alive()
-        || session_holds_pane(session, &channel.server_pid, &channel.target, deadline))
+        || crate::tmux::utils::session_holds_pane(
+            session,
+            Some(&channel.server_pid),
+            &channel.target,
+            deadline,
+        ))
     .then(|| channel.target.clone())
 }
 
@@ -1844,7 +1821,7 @@ fn parse_tmux_pipe_support(version: &str) -> Option<bool> {
     parse_tmux_version(version).map(|v| v >= (3, 4))
 }
 
-fn parse_tmux_pipe_input_support(version: &str) -> Option<bool> {
+pub(super) fn parse_tmux_pipe_input_support(version: &str) -> Option<bool> {
     parse_tmux_version(version).map(|v| v >= (3, 8))
 }
 
@@ -2685,14 +2662,12 @@ impl VtChannel {
         session: &str,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> Result<Arc<VtChannel>, VtUnavailable> {
-        Self::arm(session, deadline).map(|channel| {
-            let channel = Arc::new(channel);
-            REGISTRY
-                .lock()
-                .unwrap()
-                .insert(session.to_string(), Arc::downgrade(&channel));
-            channel
-        })
+        let channel = Arc::new(Self::arm(session, deadline)?);
+        REGISTRY
+            .lock()
+            .unwrap()
+            .insert(session.to_string(), Arc::downgrade(&channel));
+        Ok(channel)
     }
 
     fn arm(name: &str, deadline: &crate::tmux::TmuxCommandDeadline) -> Result<Self, VtUnavailable> {
@@ -3427,6 +3402,10 @@ impl VtChannel {
 
     pub(crate) fn lifecycle(&self) -> VtLifecycle {
         VtLifecycle::load(&self.lifecycle)
+    }
+    #[cfg(feature = "e2e-tests")]
+    pub(crate) fn e2e_arm_result(&self) -> (bool, &str) {
+        (self.input, &self.owner_id)
     }
 
     /// Take the newest OSC 52 clipboard write the pane has emitted since the

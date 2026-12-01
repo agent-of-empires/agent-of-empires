@@ -92,10 +92,27 @@ impl CleanupDefaultsCache {
 /// always reads the live working tree, so file contents are never served stale.
 pub(super) struct ChangedFilesEntry {
     refreshed_at: std::time::Instant,
-    files: Vec<crate::git::diff::DiffFile>,
+    scan: Arc<ChangedFiles>,
 }
 
-pub const CHANGED_FILES_TTL: std::time::Duration = std::time::Duration::from_millis(1500);
+/// A branch-diff scan: the changed files and each one's base blob id. Shared by
+/// `Arc` so the per-file endpoint reads it without cloning the id map.
+pub struct ChangedFiles {
+    pub files: Vec<crate::git::diff::DiffFile>,
+    pub base_ids: std::collections::HashMap<std::path::PathBuf, String>,
+    /// Working-file content tokens, filled by the first list request on this
+    /// entry. They share its lifetime, so a cache hit does no per-file
+    /// syscalls and a token flips at most once per TTL after an edit.
+    pub content_tokens: std::sync::OnceLock<std::collections::HashMap<std::path::PathBuf, String>>,
+}
+
+/// Freshness for the per-file endpoint, which reads the cached list to decide
+/// diff vs full-file fallback.
+pub const CHANGED_FILES_CONTENTS_TTL: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// Freshness for the list endpoint, just above the web client's 10 s poll
+/// (`web/src/hooks/useDiffFiles.ts`) so a single viewer's polls mostly hit.
+pub const CHANGED_FILES_LIST_TTL: std::time::Duration = std::time::Duration::from_secs(11);
 
 /// Per-profile entry tracking a live `FileWatchService` subscription and the
 /// `tokio::spawn`ed forwarder that drains its receiver into
@@ -145,6 +162,10 @@ pub struct AppState {
     pub(crate) profile_namespace: Arc<RwLock<()>>,
     pub(crate) publication: Arc<RwLock<()>>,
     pub(crate) reload_lane: tokio::sync::Mutex<()>,
+    /// Orders sidebar view commits without holding `publication` across the storage write.
+    pub(crate) sidebar_view_lane: Arc<tokio::sync::Mutex<()>>,
+    /// The web plugin sort marker, kept out of `state.toml` so a Daemon restart drops it.
+    pub(crate) web_plugin_sort: std::sync::Mutex<Option<String>>,
     pub(crate) canonical_metadata: RwLock<super::reload::CanonicalMetadata>,
     pub(crate) canonical_health: RwLock<crate::daemon::RuntimeHealth>,
     pub(crate) canonical_diagnostics: std::sync::RwLock<Vec<crate::daemon::OwnerLoadDiagnostic>>,
@@ -155,9 +176,9 @@ pub struct AppState {
     pub session_service: Arc<session_service::SessionService>,
     pub token_manager: Arc<TokenManager>,
     pub login_manager: Arc<login::LoginManager>,
-    /// Signs session-scoped `/mcp` credentials (`X-AoE-Session` + HMAC bearer). `None` when
-    /// `mcp_enabled` is off or the secret failed to load, in which case only the daemon-wide
-    /// bearer token authenticates `/mcp`.
+    /// Signs session-scoped `/mcp` and plugin endpoint credentials (`X-AoE-Session` + HMAC
+    /// bearer). `None` when neither `mcp_enabled` nor an installed `mcp.serve` plugin needs it,
+    /// or the secret failed to load. Present does not mean `/mcp` is mounted.
     pub mcp_session_secret: Option<Arc<super::session_credential::McpSessionSecret>>,
     pub passkey_manager: Arc<super::passkeys::PasskeyManager>,
     pub rate_limiter: Arc<RateLimiter>,
@@ -172,7 +193,7 @@ pub struct AppState {
     /// lifetime. Never the token or passphrase itself, only the mode.
     pub auth_mode: &'static str,
     /// Coarse exposure mode resolved once at launch from the active transport
-    /// (`"tunnel"` / `"tailscale"` / `"local"`), fed to the telemetry snapshot.
+    /// (`"tunnel"` / `"tailscale"` / `"tailnet"` / `"local"`), fed to the telemetry snapshot.
     /// Never a tunnel name, hostname, or `.ts.net` URL, only the mode.
     pub serve_mode: &'static str,
     /// DNS-rebinding gate: accepted `Host` values, port-stripped,
@@ -267,12 +288,11 @@ pub struct AppState {
     pub cleanup_defaults_cache: RwLock<CleanupDefaultsCache>,
     /// Cached (owner, host-scoped key) per repo path. Remote owners don't
     /// change, so entries live for the lifetime of the process. The key
-    /// ("owner@host") lets the web org axis bucket by host-scoped identity
-    /// without merging same-named owners on different hosts; `remote_owner`
-    /// stays the plain owner for display.
+    /// ("owner@host") keeps same-named owners on different hosts apart;
+    /// `remote_owner` stays the plain owner for display.
     pub remote_owner_cache: RwLock<std::collections::HashMap<String, Option<(String, String)>>>,
     /// Short-TTL cache of `compute_changed_files` keyed by `(repo_path,
-    /// base_branch)`, shared by the file-list and per-file diff endpoints so a
+    /// diff base)`, shared by the file-list and per-file diff endpoints so a
     /// burst of file switches reuses one branch scan. See `ChangedFilesEntry`.
     pub(super) changed_files_cache:
         std::sync::RwLock<std::collections::HashMap<(String, String), ChangedFilesEntry>>,
@@ -428,39 +448,51 @@ impl AppState {
     }
 
     /// Read-through cache over `compute_changed_files`. Returns a fresh scan
-    /// when the cached entry is missing or older than `CHANGED_FILES_TTL`;
+    /// when the cached entry is missing or older than `ttl`;
     /// errors are never cached. Safe to call from `spawn_blocking` (the lock is
     /// a `std::sync::RwLock`, held only across the map lookup/insert).
     pub fn changed_files_cached(
         &self,
         repo_path: &std::path::Path,
-        base_branch: &str,
-    ) -> crate::git::error::Result<Vec<crate::git::diff::DiffFile>> {
+        base: crate::git::diff::DiffBase<'_>,
+        ttl: std::time::Duration,
+    ) -> crate::git::error::Result<Arc<ChangedFiles>> {
+        use crate::git::diff::DiffBase;
         let key = (
             repo_path.to_string_lossy().into_owned(),
-            base_branch.to_string(),
+            match base {
+                DiffBase::Branch(branch) => format!("branch:{branch}"),
+                DiffBase::Head => "head".to_string(),
+            },
         );
         if let Ok(cache) = self.changed_files_cache.read() {
             if let Some(entry) = cache.get(&key) {
-                if entry.refreshed_at.elapsed() < CHANGED_FILES_TTL {
-                    return Ok(entry.files.clone());
+                if entry.refreshed_at.elapsed() < ttl {
+                    return Ok(Arc::clone(&entry.scan));
                 }
             }
         }
-        let files = crate::git::diff::compute_changed_files(repo_path, base_branch)?;
+        tracing::debug!(target: "server.diff", repo = %key.0, base = %key.1, "changed files scan");
+        let (files, base_ids) =
+            crate::git::diff::compute_changed_files_with_base_ids(repo_path, base)?;
+        let scan = Arc::new(ChangedFiles {
+            files,
+            base_ids,
+            content_tokens: Default::default(),
+        });
         if let Ok(mut cache) = self.changed_files_cache.write() {
             // Drop expired entries while we hold the write lock so the map can't
             // grow without bound across stale (repo, base) combinations.
-            cache.retain(|_, e| e.refreshed_at.elapsed() < CHANGED_FILES_TTL);
+            cache.retain(|_, e| e.refreshed_at.elapsed() < CHANGED_FILES_LIST_TTL);
             cache.insert(
                 key,
                 ChangedFilesEntry {
                     refreshed_at: std::time::Instant::now(),
-                    files: files.clone(),
+                    scan: Arc::clone(&scan),
                 },
             );
         }
-        Ok(files)
+        Ok(scan)
     }
 
     /// Get or create the per-instance serialization mutex. The outer
@@ -600,6 +632,45 @@ mod tests {
                 .contains_key("held-key"),
             "a key with a live holder must survive pruning"
         );
+    }
+
+    #[test]
+    fn changed_files_cache_honors_the_callers_ttl() {
+        use crate::git::diff::{DiffBase, DiffFile, FileStatus};
+        let state = test_support::build_test_app_state(vec![]);
+        let dir = tempfile::tempdir().unwrap();
+        let key = (
+            dir.path().to_string_lossy().into_owned(),
+            "head".to_string(),
+        );
+        state.changed_files_cache.write().unwrap().insert(
+            key,
+            ChangedFilesEntry {
+                refreshed_at: std::time::Instant::now()
+                    - CHANGED_FILES_CONTENTS_TTL
+                    - std::time::Duration::from_secs(1),
+                scan: Arc::new(ChangedFiles {
+                    files: vec![DiffFile {
+                        path: "a.rs".into(),
+                        old_path: None,
+                        status: FileStatus::Modified,
+                        additions: 1,
+                        deletions: 0,
+                    }],
+                    base_ids: Default::default(),
+                    content_tokens: Default::default(),
+                }),
+            },
+        );
+
+        let listed = state
+            .changed_files_cached(dir.path(), DiffBase::Head, CHANGED_FILES_LIST_TTL)
+            .unwrap();
+        assert_eq!(listed.files.len(), 1, "the list TTL still serves the entry");
+        // A miss rescans; the tempdir is not a repository, so the rescan errors.
+        assert!(state
+            .changed_files_cached(dir.path(), DiffBase::Head, CHANGED_FILES_CONTENTS_TTL)
+            .is_err());
     }
 
     #[test]

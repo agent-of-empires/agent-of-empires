@@ -125,7 +125,7 @@ pub async fn spawn_acp(
         _ = spawn_request.cancellation().cancelled() => {
             return supervisor_error_response(
                 "spawn cancelled",
-                &SupervisorError::SpawnCancelled(id.clone()),
+                &SupervisorError::spawn_cancelled(id.clone()),
             );
         }
         exclusion = crate::acp::sandbox::LaunchExclusion::acquire(state.clone(), &id, true) => {
@@ -141,7 +141,7 @@ pub async fn spawn_acp(
     if spawn_request.cancellation().is_cancelled() {
         return supervisor_error_response(
             "spawn cancelled",
-            &SupervisorError::SpawnCancelled(id.clone()),
+            &SupervisorError::spawn_cancelled(id.clone()),
         );
     }
     if !instance.is_structured() {
@@ -194,14 +194,14 @@ pub async fn spawn_acp(
     if spawn_request.cancellation().is_cancelled() {
         return supervisor_error_response(
             "spawn cancelled",
-            &SupervisorError::SpawnCancelled(id.clone()),
+            &SupervisorError::spawn_cancelled(id.clone()),
         );
     }
     let rate_limit_resume_resets_at = rate_limit_resume_probe(&state, &id).await;
     if spawn_request.cancellation().is_cancelled() {
         return supervisor_error_response(
             "spawn cancelled",
-            &SupervisorError::SpawnCancelled(id.clone()),
+            &SupervisorError::spawn_cancelled(id.clone()),
         );
     }
 
@@ -228,7 +228,7 @@ pub async fn spawn_acp(
     if spawn_request.cancellation().is_cancelled() {
         return supervisor_error_response(
             "spawn cancelled",
-            &SupervisorError::SpawnCancelled(id.clone()),
+            &SupervisorError::spawn_cancelled(id.clone()),
         );
     }
     // Reserve the lifecycle generation while the preparation exclusion is
@@ -255,7 +255,7 @@ pub async fn spawn_acp(
         drop(reservation);
         return supervisor_error_response(
             "spawn cancelled",
-            &SupervisorError::SpawnCancelled(id.clone()),
+            &SupervisorError::spawn_cancelled(id.clone()),
         );
     }
     drop(exclusion);
@@ -272,7 +272,7 @@ pub async fn spawn_acp(
             _ = spawn_request.cancellation().cancelled() => {
                 return supervisor_error_response(
                     "spawn cancelled",
-                    &SupervisorError::SpawnCancelled(id.clone()),
+                    &SupervisorError::spawn_cancelled(id.clone()),
                 );
             }
             exclusion = crate::acp::sandbox::LaunchExclusion::acquire(state.clone(), &id, true) => exclusion,
@@ -281,7 +281,7 @@ pub async fn spawn_acp(
             if spawn_request.cancellation().is_cancelled() {
                 return supervisor_error_response(
                     "spawn cancelled",
-                    &SupervisorError::SpawnCancelled(id.clone()),
+                    &SupervisorError::spawn_cancelled(id.clone()),
                 );
             }
             if let Some(submission) = exclusion.take_submission() {
@@ -440,7 +440,7 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
     if restart.is_cancelled() {
         return supervisor_error_response(
             "restart cancelled by a stop request",
-            &crate::acp::supervisor::SupervisorError::SpawnCancelled(id.clone()),
+            &crate::acp::supervisor::SupervisorError::spawn_cancelled(id.clone()),
         );
     }
     let Some(instance) = find_instance(&state, &id).await else {
@@ -484,7 +484,7 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
     if restart.is_cancelled() {
         return supervisor_error_response(
             "restart cancelled by a stop request",
-            &crate::acp::supervisor::SupervisorError::SpawnCancelled(id.clone()),
+            &crate::acp::supervisor::SupervisorError::spawn_cancelled(id.clone()),
         );
     }
     // Running workers are stopped only after the submission barrier is held.
@@ -500,7 +500,7 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
     if restart.is_cancelled() {
         return supervisor_error_response(
             "restart cancelled by a stop request",
-            &crate::acp::supervisor::SupervisorError::SpawnCancelled(id.clone()),
+            &crate::acp::supervisor::SupervisorError::spawn_cancelled(id.clone()),
         );
     }
     if state.acp_supervisor.worker_state(&id).await != crate::daemon::AcpWorkerState::Absent {
@@ -521,7 +521,7 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
         _ = restart.cancellation().cancelled() => {
             return supervisor_error_response(
                 "restart cancelled by a stop request",
-                &crate::acp::supervisor::SupervisorError::SpawnCancelled(id.clone()),
+                &crate::acp::supervisor::SupervisorError::spawn_cancelled(id.clone()),
             );
         }
         exclusion = crate::acp::sandbox::LaunchExclusion::acquire(state.clone(), &id, true) => {
@@ -573,7 +573,7 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
     if restart.is_cancelled() {
         return supervisor_error_response(
             "restart cancelled by a stop request",
-            &crate::acp::supervisor::SupervisorError::SpawnCancelled(id.clone()),
+            &crate::acp::supervisor::SupervisorError::spawn_cancelled(id.clone()),
         );
     }
     let (native, exclusion) = match launch_store_for(&state, &instance, exclusion).await {
@@ -593,7 +593,7 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
     if restart.is_cancelled() {
         return supervisor_error_response(
             "restart cancelled by a stop request",
-            &crate::acp::supervisor::SupervisorError::SpawnCancelled(id.clone()),
+            &crate::acp::supervisor::SupervisorError::spawn_cancelled(id.clone()),
         );
     }
     let request = SpawnRequest {
@@ -617,7 +617,7 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
     if restart.is_cancelled() {
         return supervisor_error_response(
             "restart cancelled by a stop request",
-            &crate::acp::supervisor::SupervisorError::SpawnCancelled(id.clone()),
+            &crate::acp::supervisor::SupervisorError::spawn_cancelled(id.clone()),
         );
     }
     drop(exclusion);
@@ -1020,6 +1020,7 @@ pub async fn switch_acp_agent(
         prior_conversation: false,
         sandbox_continuation: crate::acp::supervisor::SandboxContinuation::Fresh,
         claude_store_pin: None,
+        proxy: None,
         ..spawn_request_for(&instance, target.clone(), sandbox_info)
     };
     if let Some(resp) = refuse_if_stored_row_shelved(&state, &instance).await {
@@ -1382,6 +1383,7 @@ mod tests {
                 branch_preexisting: false,
                 base_branch: None,
                 base_branch_override: None,
+                diff_base_generation: 0,
             }],
             created_at: crate::time::Timestamp::now(),
             cleanup_on_delete: true,
@@ -3475,6 +3477,7 @@ mod tests {
                     attachments: Vec::new(),
                     synthesized: false,
                     origin_plugin: None,
+                    origin_session: None,
                     origin: crate::daemon::PromptOrigin::Unknown,
                 };
                 state
@@ -3575,6 +3578,8 @@ mod tests {
         let park = |info, cap_reached| RateLimitPark {
             info,
             recorded_at_ms: 0,
+            observed_at_ms: 0,
+            inherited_window: None,
             cap_reached,
             last_resume_attempt_ms: None,
         };
@@ -3703,6 +3708,7 @@ mod tests {
                 "error": "sandbox_login_required",
                 "message": "sandbox login required for claude: run `aoe sandbox login --tool claude`",
                 "tool": "claude",
+                "profile": crate::session::config::effective_profile(""),
             })
         );
         assert!(!state.acp_supervisor.is_running(&id).await);
@@ -4456,6 +4462,7 @@ mod tests {
             prompt_id: None,
             synthesized: false,
             origin_plugin: None,
+            origin_session: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         };
         let rate_limit = || crate::acp::Event::RateLimit {

@@ -159,7 +159,11 @@ pub(super) async fn resolve_canonical_fork_seed(
 ) -> Result<crate::session::ForkSeed, axum::response::Response> {
     let _namespace = state.profile_namespace.read().await;
     if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
-        return Err(StatusCode::SERVICE_UNAVAILABLE.into_response());
+        return Err(api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "fork_source_unavailable",
+            "The session runtime is not healthy enough to fork from",
+        ));
     }
     let lock = state.instance_lock(source_id).await;
     let _guard = lock.lock().await;
@@ -169,7 +173,7 @@ pub(super) async fn resolve_canonical_fork_seed(
             let source = instances
                 .iter()
                 .find(|row| row.id == source_id)
-                .ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
+                .ok_or_else(session_not_found)?;
             let cache = state
                 .runtime_read_cache
                 .read()
@@ -179,7 +183,13 @@ pub(super) async fn resolve_canonical_fork_seed(
                 .iter()
                 .find(|profile| profile.name == source.source_profile)
                 .map(|profile| profile.identity)
-                .ok_or_else(|| StatusCode::SERVICE_UNAVAILABLE.into_response())?;
+                .ok_or_else(|| {
+                    api_error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "fork_source_unavailable",
+                        "The source session's profile is not loaded",
+                    )
+                })?;
             (source.source_profile.clone(), identity)
         };
         let worker_state = state.clone();
@@ -212,32 +222,56 @@ pub(super) async fn resolve_canonical_fork_seed(
                 Ok((source, lifecycle, same_project))
             })
             .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?
+            .map_err(|_| {
+                api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "The fork source could not be read",
+                )
+            })?
             .map_err(|error| {
-                super::lifecycle::lifecycle_rejection(state, &error)
-                    .unwrap_or_else(|| StatusCode::SERVICE_UNAVAILABLE.into_response())
+                super::lifecycle::lifecycle_rejection(state, &error).unwrap_or_else(|| {
+                    api_error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "fork_source_unavailable",
+                        "The source session's store is unavailable",
+                    )
+                })
             })?;
         if source.has_fresh_lifecycle_reservation(crate::time::Timestamp::now()) {
-            return Err((
-                StatusCode::CONFLICT,
-                crate::daemon::ApiErrorCode::LifecycleLocked.header(),
-            )
-                .into_response());
+            return Err(crate::server::api::api_error_with_code_header(
+                crate::daemon::ApiErrorCode::LifecycleLocked,
+                "The source session is mid-lifecycle change; retry shortly",
+            ));
         }
         if source.effective_profile() != body.profile.as_deref().unwrap_or(&state.served_profile())
             || !same_project
         {
-            return Err(StatusCode::CONFLICT.into_response());
+            return Err(api_error(
+                StatusCode::CONFLICT,
+                "fork_unsupported",
+                "A fork must stay in the source session's profile and project",
+            ));
         }
         if body.view != crate::session::View::Terminal {
-            return Err(StatusCode::BAD_REQUEST.into_response());
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "fork_unsupported",
+                "A CLI fork must use the terminal view",
+            ));
         }
         return crate::session::fork::terminal_fork_seed(
             source.fork_parent_ref().ok().flatten(),
             crate::session::capture::generate_session_uuid(),
             source.is_sandboxed(),
         )
-        .map_err(|_| StatusCode::BAD_REQUEST.into_response());
+        .map_err(|denied| {
+            api_error(
+                StatusCode::BAD_REQUEST,
+                "fork_unsupported",
+                denied.user_message(&source.title, &source.id, &source.effective_profile()),
+            )
+        });
     }
     // Judged for the request's agent, which the checks below hold to the source's.
     let profile = body
@@ -250,13 +284,12 @@ pub(super) async fn resolve_canonical_fork_seed(
     let source = instances
         .iter()
         .find(|row| row.id == source_id)
-        .ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
+        .ok_or_else(session_not_found)?;
     if source.has_fresh_lifecycle_reservation(crate::time::Timestamp::now()) {
-        return Err((
-            StatusCode::CONFLICT,
-            crate::daemon::ApiErrorCode::LifecycleLocked.header(),
-        )
-            .into_response());
+        return Err(crate::server::api::api_error_with_code_header(
+            crate::daemon::ApiErrorCode::LifecycleLocked,
+            "The source session is mid-lifecycle change; retry shortly",
+        ));
     }
     if source.tool != body.tool
         || source.view != body.view
@@ -264,11 +297,19 @@ pub(super) async fn resolve_canonical_fork_seed(
             && acp_agent_key(&source.tool, source.agent_name.as_deref())
                 != acp_agent_key(&body.tool, body.agent_name.as_deref()))
     {
-        return Err(StatusCode::BAD_REQUEST.into_response());
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "fork_unsupported",
+            "A fork must match the source session's tool, view and agent",
+        ));
     }
     let parent_id = if source.is_structured() {
         if !structured_fork_capable {
-            return Err(StatusCode::BAD_REQUEST.into_response());
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "fork_unsupported",
+                "This agent cannot fork a structured session",
+            ));
         }
         if !crate::session::fork::structured_fork_profile_compatible(
             &source.tool,
@@ -276,20 +317,36 @@ pub(super) async fn resolve_canonical_fork_seed(
             &source.source_profile,
             &profile,
         ) {
-            return Err(StatusCode::CONFLICT.into_response());
+            return Err(api_error(
+                StatusCode::CONFLICT,
+                "fork_unsupported",
+                "A fork of this custom agent must stay in the source session's profile",
+            ));
         }
         source.acp_session_id.as_deref()
     } else {
         source.agent_session_id.as_deref()
     }
     .filter(|id| crate::session::capture::is_valid_session_id(id))
-    .ok_or_else(|| StatusCode::BAD_REQUEST.into_response())?;
+    .ok_or_else(|| {
+        api_error(
+            StatusCode::BAD_REQUEST,
+            "fork_unsupported",
+            "The source session has no valid conversation id to fork",
+        )
+    })?;
     resolve_create_fork_seed(
         parent_id,
         source.is_structured(),
         std::slice::from_ref(source),
     )
-    .map_err(|_| StatusCode::BAD_REQUEST.into_response())
+    .map_err(|(denied, _)| {
+        api_error(
+            StatusCode::BAD_REQUEST,
+            "fork_unsupported",
+            denied.user_message(&source.title, &source.id, &source.effective_profile()),
+        )
+    })
 }
 
 /// The ACP registry key a create request resolves to: an explicit `agent_name`
@@ -1094,6 +1151,38 @@ pub(super) async fn settle_suggestion_link(
     }
 }
 
+/// Counts a Session started from a suggestion, by how it started and by the item's kind.
+async fn record_suggestion_start(
+    state: &Arc<AppState>,
+    origin: &crate::session::SuggestionOrigin,
+    wizard: bool,
+) {
+    use crate::telemetry::feature_use::{record, FeatureUse};
+    record(if wizard {
+        FeatureUse::SuggestStartChanges
+    } else {
+        FeatureUse::SuggestStart
+    });
+    let (Some(host), Some(provider)) = (
+        state.plugin_host.clone(),
+        crate::plugin::suggestions::providers()
+            .into_iter()
+            .find(|p| p.id == origin.provider_id),
+    ) else {
+        return;
+    };
+    let id = origin.id.clone();
+    let criterion = tokio::task::spawn_blocking(move || {
+        host.with_suggestions_db(|conn, profile| {
+            crate::plugin::suggestions::find_item_with_mapping(conn, profile, &provider, &id)
+        })
+    })
+    .await;
+    if let Ok(Ok(Some((item, _)))) = criterion {
+        crate::telemetry::suggestions::record_kind(&origin.provider_id, &item.criterion);
+    }
+}
+
 pub async fn create_session(
     State(state): State<Arc<AppState>>,
     axum::extract::Query(query): axum::extract::Query<CreateSessionQuery>,
@@ -1157,7 +1246,7 @@ pub(crate) async fn create_session_with(
     local_owner: bool,
     reference: &str,
     wait_ready: bool,
-    body: CreateSessionBody,
+    mut body: CreateSessionBody,
     origin: CreateOrigin,
 ) -> axum::response::Response {
     let CreateOrigin {
@@ -1175,6 +1264,10 @@ pub(crate) async fn create_session_with(
         }
     }
 
+    body.initial_prompt = crate::session::compose_initial_prompt(
+        body.initial_prompt.as_deref(),
+        body.issue_text.as_deref(),
+    );
     if body
         .initial_prompt
         .as_deref()
@@ -1926,6 +2019,7 @@ pub(crate) async fn create_session_with(
     if spec.suggestion.is_some() {
         spec.session_id = Some(crate::session::generate_id());
     }
+    let wizard = matches!(via, crate::plugin::suggestions::StartedVia::Wizard);
     let link = match claim_suggestion_link(
         &state,
         spec.suggestion.as_ref(),
@@ -1975,6 +2069,9 @@ pub(crate) async fn create_session_with(
         // Settled here, not in the handler, so a client that dropped mid-create
         // cannot leave the claim pending.
         settle_suggestion_link(&task_state, link.as_ref(), result.is_ok()).await;
+        if let (true, Some((origin, _, _))) = (result.is_ok(), link.as_ref()) {
+            record_suggestion_start(&task_state, origin, wizard).await;
+        }
         result
     })
     .await
@@ -2420,26 +2517,50 @@ fn not_running(runtime: &str) -> String {
 #[cfg(test)]
 pub(super) mod panic_hook {
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
     use tokio::sync::Notify;
 
-    static GATE: Mutex<Option<(String, Arc<Notify>)>> = Mutex::new(None);
+    #[derive(Default)]
+    pub(in crate::server::api::sessions) struct Gate {
+        entered: Notify,
+        release: Notify,
+    }
 
-    pub(in crate::server::api::sessions) fn arm(key: &str) -> Arc<Notify> {
-        let release = Arc::new(Notify::new());
-        *GATE.lock().unwrap() = Some((key.to_owned(), Arc::clone(&release)));
-        release
+    impl Gate {
+        /// Returns once the detached create is parked here, so a test that aborts the
+        /// request afterwards cannot cancel the create before it owns its claim.
+        pub(in crate::server::api::sessions) async fn wait_until_entered(&self) {
+            tokio::time::timeout(Duration::from_secs(30), self.entered.notified())
+                .await
+                .expect("detached create did not reach the panic gate");
+        }
+
+        pub(in crate::server::api::sessions) fn release(&self) {
+            self.release.notify_one();
+        }
+    }
+
+    static GATE: Mutex<Option<(String, Arc<Gate>)>> = Mutex::new(None);
+
+    pub(in crate::server::api::sessions) fn arm(key: &str) -> Arc<Gate> {
+        let gate = Arc::new(Gate::default());
+        *GATE.lock().unwrap() = Some((key.to_owned(), Arc::clone(&gate)));
+        gate
     }
 
     pub(super) async fn fire(key: Option<&str>) {
-        let release = {
+        let armed = {
             let mut gate = GATE.lock().unwrap();
             match gate.as_ref() {
-                Some((armed, _)) if Some(armed.as_str()) == key => gate.take().map(|(_, r)| r),
+                Some((armed, _)) if Some(armed.as_str()) == key => {
+                    gate.take().map(|(_, gate)| gate)
+                }
                 _ => None,
             }
         };
-        if let Some(release) = release {
-            release.notified().await;
+        if let Some(gate) = armed {
+            gate.entered.notify_one();
+            gate.release.notified().await;
             panic!("create panic injected by test");
         }
     }

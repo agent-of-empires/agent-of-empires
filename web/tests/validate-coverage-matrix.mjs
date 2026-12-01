@@ -10,6 +10,7 @@
 //        a. some matrix entry's `components[]`, or
 //        b. coverage-matrix.exempt.json's `exempt[].path`.
 //   5. Every exempt entry has a `reason`.
+//   6. No two surfaces share an `id`.
 //
 // Run from anywhere; paths are resolved relative to this file.
 //
@@ -77,12 +78,20 @@ async function main() {
 
   // Check matrix entry shape.
   const seenComponents = new Set();
+  const kindById = new Map();
   for (const surface of matrix.surfaces ?? []) {
     if (!surface.id) {
       errors.push("coverage-matrix.json: surface is missing 'id'");
       continue;
     }
     const tag = surface.id;
+    if (kindById.has(tag)) {
+      errors.push(
+        `coverage-matrix.json: id '${tag}' is used by more than one surface (${kindById.get(tag)}, ${surface.kind})`,
+      );
+    } else {
+      kindById.set(tag, surface.kind);
+    }
     if (surface.kind === "deferred") {
       if (!surface.issue) {
         errors.push(`coverage-matrix.json: deferred surface '${tag}' is missing 'issue' link`);

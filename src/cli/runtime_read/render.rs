@@ -5,6 +5,8 @@ use std::path::Path;
 
 use serde::Serialize;
 
+use crate::cli::terminal_text;
+
 use super::dto::{
     component_healthy, freshness_observed, profile_component_healthy, ProfileRead, ProjectRead,
     ProjectScope, SessionRead, SnapshotData, WireState,
@@ -57,16 +59,6 @@ pub(crate) fn evaluate(
             render_projects(args, snapshot, source).map(Projection::text)
         }
     }
-}
-
-fn terminal_text(value: &str) -> Cow<'_, str> {
-    let Some((start, _)) = value.char_indices().find(|(_, ch)| ch.is_control()) else {
-        return Cow::Borrowed(value);
-    };
-    let mut clean = String::with_capacity(value.len());
-    clean.push_str(&value[..start]);
-    clean.extend(value[start..].chars().filter(|ch| !ch.is_control()));
-    Cow::Owned(clean)
 }
 
 fn selected_profile<'a>(
@@ -472,6 +464,17 @@ fn render_show(
             #[serde(skip_serializing_if = "Option::is_none")]
             parent_session_id: Option<String>,
             profile: String,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            base_branch_override: Option<String>,
+            diff_base_generation: u64,
+            workspace_repos: Vec<ShowRepoJson>,
+        }
+        #[derive(Serialize)]
+        struct ShowRepoJson {
+            name: String,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            base_branch_override: Option<String>,
+            diff_base_generation: u64,
         }
         return json_lines(&ShowJson {
             id: session.id.clone(),
@@ -489,6 +492,17 @@ fn render_show(
             agent_session_id: session.agent_session_id.clone(),
             parent_session_id: session.parent_session_id.clone(),
             profile: profile_name.to_string(),
+            base_branch_override: session.base_branch_override.clone(),
+            diff_base_generation: session.diff_base_generation,
+            workspace_repos: session
+                .workspace_repos
+                .iter()
+                .map(|repo| ShowRepoJson {
+                    name: repo.name.clone(),
+                    base_branch_override: repo.base_branch_override.clone(),
+                    diff_base_generation: repo.diff_base_generation,
+                })
+                .collect(),
         })
         .map(Projection::text);
     }
@@ -978,6 +992,8 @@ mod tests {
 
     fn session(id: &str, status: WireStatus) -> SessionRead {
         SessionRead {
+            base_branch_override: None,
+            diff_base_generation: 0,
             id: id.into(),
             title: id.into(),
             project_path: "/repo".into(),
@@ -1168,17 +1184,53 @@ mod tests {
                         branch_preexisting: false,
                         base_branch: None,
                         base_branch_override: None,
+                        diff_base_generation: 0,
                     }],
                 });
+                inst.base_branch_override = Some("up".into());
+                inst.diff_base_generation = 3;
+                inst.workspace_info.as_mut().unwrap().repos[0].diff_base_generation = 2;
                 mutate(&mut inst);
 
                 let cli =
                     serde_json::to_value(session_json(&inst, &inst.source_profile, false)).unwrap();
                 let wire = SessionRead::from_instance(&inst);
-                let rest =
-                    crate::server::api::sessions::session_response_from_instance(&inst, false);
+                let rest = crate::server::api::sessions::session_response_from_instance(&inst);
 
                 assert_eq!(wire.state.as_str(), cli["state"], "{label}");
+                assert_eq!(
+                    (
+                        wire.base_branch_override.as_deref(),
+                        wire.diff_base_generation,
+                        wire.workspace_repos[0].diff_base_generation
+                    ),
+                    (
+                        rest.base_branch_override.as_deref(),
+                        rest.diff_base_generation,
+                        rest.workspace_repos[0].diff_base_generation
+                    ),
+                    "{label}"
+                );
+                let shown = render_show(
+                    &ShowArgs {
+                        identifier: Some(inst.id.clone()),
+                        json: true,
+                    },
+                    &snapshot(vec![SessionRead {
+                        profile: "main".into(),
+                        ..wire.clone()
+                    }]),
+                    &source(),
+                )
+                .unwrap();
+                let shown: serde_json::Value = serde_json::from_str(&shown.stdout).unwrap();
+                assert_eq!(shown["base_branch_override"], "up", "{label}");
+                assert_eq!(shown["diff_base_generation"], 3, "{label}");
+                assert_eq!(
+                    shown["workspace_repos"],
+                    serde_json::json!([{"name": "a", "diff_base_generation": 2}]),
+                    "{label}"
+                );
                 let cli_time = |key: &str| cli[key].as_str().map(instant);
                 let wire_time = |v: &Option<String>| v.as_deref().map(instant);
                 let rest_time = |v: &Option<String>| v.as_deref().map(instant);

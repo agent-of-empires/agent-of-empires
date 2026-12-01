@@ -99,27 +99,6 @@ impl Drop for EnvGuard {
     }
 }
 
-pub(crate) struct FavoritesFirstGuard {
-    previous: bool,
-    _env: EnvGuard,
-}
-
-impl FavoritesFirstGuard {
-    pub(crate) fn new() -> Self {
-        let env = EnvGuard::read_lock();
-        Self {
-            previous: crate::session::favorites_first(),
-            _env: env,
-        }
-    }
-}
-
-impl Drop for FavoritesFirstGuard {
-    fn drop(&mut self) {
-        crate::session::set_favorites_first(self.previous);
-    }
-}
-
 pub(crate) fn path_prepended(dir: &Path) -> EnvGuard {
     let guard = EnvGuard::read_lock();
     let inherited = std::env::var_os("PATH").filter(|value| !value.is_empty());
@@ -209,6 +188,34 @@ pub(crate) fn probing_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
     fake_container_runtime(
         root,
         "case \"$*\" in --version|info|'system status') exit 0;; esac\n",
+    )
+}
+
+/// As [`probing_container_runtime`], except an image pull logs itself and then runs for a
+/// minute, as a slow registry would; the image is never present.
+#[cfg(unix)]
+pub(crate) fn hanging_pull_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
+    hanging_container_runtime(root, "pull*")
+}
+
+/// As [`hanging_pull_container_runtime`], for the listing of containers (`ps`) that the
+/// stale-helper sweep starts with.
+#[cfg(unix)]
+pub(crate) fn hanging_listing_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
+    hanging_container_runtime(root, "ps*")
+}
+
+/// The calls matching `verb` (a shell pattern over the arguments) are logged and then run
+/// for a minute.
+#[cfg(unix)]
+fn hanging_container_runtime(root: &Path, verb: &str) -> (EnvGuard, PathBuf) {
+    let calls = root.join("runtime-calls");
+    fake_container_runtime(
+        root,
+        &format!(
+            "case \"$*\" in --version|info|'system status') exit 0;; {verb}) printf '%s\\n' \"$*\" >> '{}'; exec sleep 60;; esac\n",
+            calls.display()
+        ),
     )
 }
 
@@ -504,7 +511,7 @@ pub(crate) fn launch_owed_handoff(
 pub(crate) fn install_omp_takeover(command: &str) {
     let manifest = format!(
         r#"
-id = "acme.omp-cutover"
+id = "aoe.omp-cutover"
 name = "OMP cutover"
 version = "1.0.0"
 api_version = 21
@@ -523,15 +530,25 @@ host = "pane_scoped"
 sandbox = "pane_scoped"
 "#
     );
-    let dir = crate::plugin::plugins_dir()
-        .unwrap()
-        .join("acme.omp-cutover");
+    install_agent_plugin("aoe.omp-cutover", &manifest);
+}
+
+/// Installs an approved plugin from `manifest`; a reserved-namespace id installs as a
+/// local dev plugin, the only unverified way to load one. Bind an isolated app
+/// directory and `crate::plugin::ReloadRegistryOnDrop` around the caller.
+pub(crate) fn install_agent_plugin(id: &str, manifest: &str) {
+    let dir = crate::plugin::plugins_dir().unwrap().join(id);
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("aoe-plugin.toml"), &manifest).unwrap();
+    std::fs::write(dir.join("aoe-plugin.toml"), manifest).unwrap();
+    let reserved = aoe_plugin_api::PluginId::new(id.to_owned())
+        .unwrap()
+        .is_reserved_namespace();
     crate::session::update_config(|config| {
         config.plugins.insert(
-            "acme.omp-cutover".into(),
+            id.into(),
             crate::session::PluginConfig {
+                dev: reserved,
+                source: reserved.then(|| "local".to_owned()),
                 grant: Some(crate::session::CapabilityGrant {
                     manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(manifest.as_bytes()),
                     capabilities: Vec::new(),
@@ -564,7 +581,7 @@ pub(crate) fn login_required_under(
         tool: tool.to_string(),
         credential: home.join(".claude/sandbox-v2/.credentials.json"),
         command: None,
-        profile: None,
+        profile: Some(crate::session::config::effective_profile("")),
     }
 }
 

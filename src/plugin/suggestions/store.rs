@@ -106,7 +106,7 @@ pub(crate) fn set_source(
 }
 
 /// Stored items whose criterion is currently enabled.
-fn load_items(
+pub(super) fn load_items(
     conn: &Connection,
     profile: &str,
     provider: &Provider,
@@ -233,7 +233,9 @@ pub(crate) fn snapshot(
     let mut per_provider: Vec<Vec<Value>> = Vec::new();
     for &index in &order {
         let provider = &providers[index];
-        let enabled = stored.get(&provider.id).is_some_and(|p| p.0);
+        let enabled = stored
+            .get(&provider.id)
+            .map_or(default_enabled(&provider.id), |p| p.0);
         let status: Option<(Option<String>, i64)> = conn
             .query_row(
                 "SELECT error, updated_at FROM suggestion_providers WHERE profile = ?1 AND provider_id = ?2",
@@ -247,6 +249,7 @@ pub(crate) fn snapshot(
             "name": provider.name,
             "enabled": enabled,
             "status": match &status {
+                None if provider.id == AGENT_PROVIDER_ID => "ok",
                 None => "pending",
                 Some((None, _)) => "ok",
                 Some((Some(_), _)) => "error",
@@ -476,7 +479,15 @@ mod tests {
         .unwrap();
         let publish_for = |id: &str, ids: &[&str]| {
             let items: Vec<_> = ids.iter().map(|i| item(i, "assigned")).collect();
-            set(&conn, "p", id, &spec(), &json!({ "items": items })).unwrap();
+            set(
+                &conn,
+                "p",
+                id,
+                &spec(),
+                aoe_plugin_api::API_VERSION,
+                &json!({ "items": items }),
+            )
+            .unwrap();
         };
         publish_for("acme.github", &["a1", "a2", "a3"]);
         publish_for("acme.other", &["b1"]);
@@ -558,6 +569,7 @@ mod tests {
             "p",
             "acme.github",
             &new().spec,
+            aoe_plugin_api::API_VERSION,
             &json!({ "items": [item("a", "assigned")] }),
         )
         .unwrap();

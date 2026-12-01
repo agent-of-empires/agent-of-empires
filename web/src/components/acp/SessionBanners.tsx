@@ -3,15 +3,19 @@ import { useEffect, useId, useRef, useState } from "react";
 import { useRespawnSession } from "../../hooks/useRespawnSession";
 import type { AcpState } from "../../lib/acpTypes";
 import { RATTLES } from "../../lib/rattles";
-import type { RecreateContainerBlock } from "../sidebar/sessionActionTargets";
+import type { RecreateContainer } from "../sidebar/sessionActionTargets";
+import { IntegrationLostBanner } from "./IntegrationLostBanner";
 import { ContainerGoneBanner, type NewSessionLike } from "./ContainerGoneBanner";
-import { SECONDARY_BUTTON } from "./RecoveryActionRow";
+import { BUTTON_SECONDARY_SM, BUTTON_WARNING_SM } from "../../lib/surfaces";
+import { Spinner } from "../Dialog";
+import { WarningStrip } from "../panelParts";
 import { StartupErrorBanner } from "./StartupErrorBanner";
 import { pickWorkerStoppedVariant, showWorkerStoppingBanner } from "./workerStoppedBanner";
 
 /** Worker lifecycle and triage banners stacked above the transcript. */
 export function SessionBanners({
   sessionId,
+  tool,
   state,
   acpWorkerState,
   trashedAt,
@@ -24,11 +28,12 @@ export function SessionBanners({
   canRestart,
   onRestarted,
   onRestartFailed,
-  recreateContainerTitle,
-  recreateContainerBlock,
+  recreateContainer,
   newSession,
 }: {
   sessionId: string;
+  /** The session's `tool`, for the sandbox login a startup error offers. */
+  tool?: string | null;
   state: AcpState;
   /** Set while a new Session starts: the Agent, as copy names it. */
   startingAgent: string | null;
@@ -36,10 +41,7 @@ export function SessionBanners({
   canRestart: boolean;
   onRestarted?: (epoch: number, stoppedSent: boolean, retriedError?: string) => void;
   onRestartFailed?: (epoch: number, message: string, stoppedSent: boolean) => void;
-  /** The Session's title when the dashboard may recreate its container. */
-  recreateContainerTitle?: string;
-  /** Why Recreate container isn't offered, or null when it is. */
-  recreateContainerBlock: RecreateContainerBlock | null;
+  recreateContainer: RecreateContainer;
   /** Opens the wizard for a Session like this one; omitted on a read-only server. */
   newSession?: NewSessionLike;
   acpWorkerState: "absent" | "resuming" | "running" | "stopping";
@@ -58,7 +60,7 @@ export function SessionBanners({
     snoozedUntil,
     workerStopping: acpWorkerState === "stopping",
   });
-  const healthy = !state.startupError && !state.workerStopped && !state.workerRestarting;
+  const healthy = !state.startupError && !state.integrationLost && !state.workerStopped && !state.workerRestarting;
   const idle = healthy && !state.turnActive;
   return (
     <>
@@ -67,8 +69,7 @@ export function SessionBanners({
           sessionId={sessionId}
           message={state.startupError}
           canRestart={canRestart}
-          recreateContainerTitle={recreateContainerTitle}
-          recreateBlock={recreateContainerBlock}
+          recreateContainer={recreateContainer}
           newSession={newSession}
           onRestore={onRestore}
           // As a Retry does, so the startup line replaces the banner until the Agent starts or fails again.
@@ -78,6 +79,7 @@ export function SessionBanners({
       {state.startupError && state.startupCause?.kind !== "container_missing" && (
         <StartupErrorBanner
           sessionId={sessionId}
+          tool={tool}
           message={state.startupError}
           acpWorkerState={acpWorkerState}
           sentStopped={state.restartStoppedSent}
@@ -85,9 +87,11 @@ export function SessionBanners({
           restartEpoch={state.restartEpoch}
           onRetryStarted={(epoch, message) => onRestarted?.(epoch, false, message)}
           onRetryFailed={(epoch, message) => onRestartFailed?.(epoch, message, false)}
+          cause={state.startupCause}
           onSwitchToTerminal={onSwitchToTerminal}
         />
       )}
+      {state.integrationLost && <IntegrationLostBanner reason={state.integrationLost} />}
       {variant === "trashed" && <TrashedWorkerStoppedBanner sessionId={sessionId} onRestore={onRestore} />}
       {variant === "archived" && <ArchivedWorkerStoppedBanner sessionId={sessionId} />}
       {variant === "snoozed" && snoozedUntil && (
@@ -251,8 +255,10 @@ export function StartupWaitLine({
           onClick={() => void restart()}
           disabled={restartState === "retrying"}
           aria-describedby={cost ? costId : undefined}
-          className={`${SECONDARY_BUTTON} shrink-0`}
+          aria-busy={restartState === "retrying"}
+          className={`${BUTTON_SECONDARY_SM} shrink-0`}
         >
+          {restartState === "retrying" && <Spinner />}
           {restartState === "retrying" ? "Restarting…" : `Restart ${agent}`}
         </button>
       )}
@@ -317,19 +323,9 @@ function ChipBanner({
 
 function InteractionErrorBanner({ message, onDismiss }: { message: string; onDismiss: () => void }) {
   return (
-    <div className="flex items-start justify-between gap-3 border-b border-status-warning/30 bg-status-warning/10 px-4 py-2 text-status-warning">
-      <div className="flex-1 min-w-0">
-        <div className="text-xs font-medium">Action did not complete</div>
-        <div className="mt-0.5 text-xs text-status-warning/90 break-words">{message}</div>
-      </div>
-      <button
-        type="button"
-        onClick={onDismiss}
-        className="shrink-0 rounded-md border border-status-warning/40 bg-status-warning/20 px-2 py-1 text-[10px] font-mono uppercase tracking-wide text-status-warning hover:bg-status-warning/30"
-      >
-        Dismiss
-      </button>
-    </div>
+    <WarningStrip title="Action did not complete." onDismiss={onDismiss}>
+      {message}
+    </WarningStrip>
   );
 }
 
@@ -403,8 +399,7 @@ export function ScheduledWakeupBanner({ wakeAt, reason }: { wakeAt: string; reas
   );
 }
 
-const WARNING_BUTTON =
-  "shrink-0 rounded-md border border-status-warning/40 bg-status-warning/20 px-3 py-1 text-xs font-medium text-status-warning hover:bg-status-warning/30 disabled:cursor-not-allowed disabled:opacity-60";
+const WARNING_BUTTON = `${BUTTON_WARNING_SM} shrink-0`;
 
 function StoppedPanel({
   testId,
@@ -463,7 +458,7 @@ function WorkerStoppedBanner({
             </div>
           )}
           {retryState === "ok" && (
-            <div className="mt-2 text-xs text-emerald-200/90">
+            <div className="mt-2 text-xs text-status-running">
               Spawn requested. The composer will re-enable when the agent is back online.
             </div>
           )}
@@ -482,9 +477,12 @@ function WorkerStoppedBanner({
 export function TrashedWorkerStoppedBanner({
   sessionId,
   onRestore,
+  terminal = false,
 }: {
   sessionId: string;
   onRestore?: () => Promise<boolean> | void;
+  /** A terminal Session has no retained view yet, so the body says it must be restored to open. */
+  terminal?: boolean;
 }) {
   // On success the banner unmounts, so pending only resets on failure.
   const [restoring, setRestoring] = useState(false);
@@ -510,9 +508,9 @@ export function TrashedWorkerStoppedBanner({
         )
       }
     >
-      This session is in the trash. Its transcript and workspace are kept and shown here read-only, but the worker is
-      stopped and will not respawn. Restore it to resume, or delete it permanently from the Trash section in the
-      sidebar.
+      {terminal
+        ? "This session is in the trash and its terminal is not opened. Restore it to open the terminal, or delete it permanently from the Trash section in the sidebar."
+        : "This session is in the trash. Its transcript and workspace are kept and shown here read-only, but the worker is stopped and will not respawn. Restore it to resume, or delete it permanently from the Trash section in the sidebar."}
     </StoppedPanel>
   );
 }

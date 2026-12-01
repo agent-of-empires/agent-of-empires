@@ -4,6 +4,7 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef, type Dispatch } from "react";
 import {
   emptyAcpState,
+  SANDBOX_LOGIN_REQUIRED_CODE,
   type AcpAttachment,
   type AcpState,
   type ApprovalDecision,
@@ -11,6 +12,7 @@ import {
   type PromptAttachmentInput,
   type QueuedPrompt,
   type RejectedPrompt,
+  type StartupCause,
 } from "../lib/acpTypes";
 import {
   cancelSubagent,
@@ -22,6 +24,7 @@ import {
   removeServerQueuedPrompt,
   reportAcpInteraction,
   setSessionSnooze,
+  type ServerQueuedPrompt,
 } from "../lib/api";
 import { classifyResolveResponse, reducer, type Action } from "./acpSession/reducer";
 import { ACP_MAX_RETRIES, useAcpConnection } from "./acpSession/useAcpConnection";
@@ -37,6 +40,7 @@ export {
   useBackgroundShells,
   useBackgroundTasks,
   useSubagents,
+  useLifecycleRuns,
   useWorkflowRuns,
 } from "./acpSession/stateCache";
 
@@ -84,16 +88,42 @@ async function safeText(res: Response, limit = 200): Promise<string> {
 const HOOK_FAILED_QUEUED_MESSAGE =
   "The session's before_start hook failed; your message is queued and will be sent when it works.";
 
+type KeptPrompt = {
+  queuedId: string;
+  message: string;
+  cause: StartupCause | null;
+};
+
 /** The queue id of a prompt the daemon kept until the session can launch (sandbox login or `before_start` hook), with what to tell the user. */
-function keptPrompt(status: number, body: string): { queuedId: string; message: string } | undefined {
+function keptPrompt(status: number, body: string): KeptPrompt | undefined {
   try {
-    const parsed = JSON.parse(body) as { error?: unknown; queued_id?: unknown; message?: unknown };
+    const parsed = JSON.parse(body) as {
+      error?: unknown;
+      queued_id?: unknown;
+      message?: unknown;
+      command?: unknown;
+      profile?: unknown;
+    };
     if (typeof parsed.queued_id !== "string") return undefined;
-    if (status === 409 && parsed.error === "sandbox_login_required") {
-      return { queuedId: parsed.queued_id, message: typeof parsed.message === "string" ? parsed.message : "" };
+    if (status === 409 && parsed.error === SANDBOX_LOGIN_REQUIRED_CODE) {
+      return {
+        queuedId: parsed.queued_id,
+        message: typeof parsed.message === "string" ? parsed.message : "",
+        cause: {
+          kind: "sandbox_login_required",
+          // Present only when the recovery needs `--command`; the login the banner starts takes it.
+          ...(typeof parsed.command === "string" && { command: parsed.command }),
+          // Present only for a session of another profile than the daemon's; the login runs in that profile's file.
+          ...(typeof parsed.profile === "string" && { profile: parsed.profile }),
+        },
+      };
     }
     if (status === 502 && parsed.error === "before_start_hook_failed") {
-      return { queuedId: parsed.queued_id, message: HOOK_FAILED_QUEUED_MESSAGE };
+      return {
+        queuedId: parsed.queued_id,
+        message: HOOK_FAILED_QUEUED_MESSAGE,
+        cause: null,
+      };
     }
   } catch {
     // Not JSON: a plain-text error.
@@ -220,6 +250,30 @@ function markQueuedRemoved(sessionId: string, ids: Iterable<string>): void {
 
 function markQueuedEdited(sessionId: string, id: string, text: string): void {
   queuePosts.get(sessionId)?.edited.set(id, text);
+}
+
+// Counts local queue edits and removals, bumped at issue and again when the server call settles.
+// One monotonic counter, not per session: another session's bump only costs a spare re-list.
+let queueMutations = 0;
+
+function bumpQueueMutations(): void {
+  queueMutations += 1;
+}
+
+// In-flight edit and removal requests per session; a list waits only for its own session's,
+// so it never snapshots uncommitted state and another session's write never delays it.
+const queueWrites = new Map<string, Set<Promise<unknown>>>();
+
+function trackQueueWrite(sessionId: string, write: Promise<unknown>): void {
+  const tracked: Promise<unknown> = write.finally(() => {
+    const writes = queueWrites.get(sessionId);
+    writes?.delete(tracked);
+    if (!writes?.size) queueWrites.delete(sessionId);
+    bumpQueueMutations();
+  });
+  let writes = queueWrites.get(sessionId);
+  if (!writes) queueWrites.set(sessionId, (writes = new Set()));
+  writes.add(tracked);
 }
 
 /** Waits before re-listing after a failed queue list; then the next poll change or turn retries. */
@@ -364,7 +418,14 @@ export function useAcpSession(
           if (kept) {
             dispatch({ kind: "rollback_optimistic_prompt", id: promptId });
             // The queue cannot advance until the login: say what to run.
-            if (kept.message) dispatch({ kind: "blocked_launch", message: kept.message });
+            if (kept.message) {
+              dispatch({
+                kind: "blocked_launch",
+                message: kept.message,
+                cause: kept.cause,
+                promptId,
+              });
+            }
             return { kind: "queued", queuedId: kept.queuedId };
           }
           const rejected = res.status >= 400 && res.status < 500;
@@ -399,6 +460,8 @@ export function useAcpSession(
         dispatch({ kind: "settle_inflight_prompt", id: promptId });
         dispatch({ kind: "error", message: `Network error sending prompt: ${describeError(e)}` });
         return { kind: "retryable_failure" };
+      } finally {
+        dispatch({ kind: "prompt_answered", promptId });
       }
     },
     [sessionId, lastActivityRef],
@@ -521,8 +584,17 @@ export function useAcpSession(
     void (async () => {
       await migrated;
       for (const delay of [...QUEUE_LIST_RETRY_MS, null]) {
-        const rows = await listServerQueue(sessionId);
-        if (cancelled) return;
+        let rows: ServerQueuedPrompt[] | null;
+        let mutations: number;
+        do {
+          mutations = queueMutations;
+          rows = await listServerQueue(sessionId);
+          if (cancelled) return;
+          const pending = queueWrites.get(sessionId);
+          if (pending?.size) await Promise.allSettled([...pending]);
+          if (cancelled) return;
+          // A list that overlapped a local edit or removal would overwrite it; list again.
+        } while (rows !== null && queueMutations !== mutations);
         if (rows !== null) {
           queueListedRef.current = true;
           dispatch({ kind: "hydrate_server_queue", rows });
@@ -548,7 +620,8 @@ export function useAcpSession(
       dispatch({ kind: "dequeue_prompt", id });
       if (!sessionId) return;
       markQueuedRemoved(sessionId, [id]);
-      void removeServerQueuedPrompt(sessionId, id);
+      bumpQueueMutations();
+      trackQueueWrite(sessionId, removeServerQueuedPrompt(sessionId, id));
     },
     [sessionId],
   );
@@ -558,7 +631,8 @@ export function useAcpSession(
       dispatch({ kind: "edit_queued_prompt", id, text });
       if (!sessionId) return;
       markQueuedEdited(sessionId, id, text);
-      void editServerQueuedPrompt(sessionId, id, text);
+      bumpQueueMutations();
+      trackQueueWrite(sessionId, editServerQueuedPrompt(sessionId, id, text));
     },
     [sessionId],
   );

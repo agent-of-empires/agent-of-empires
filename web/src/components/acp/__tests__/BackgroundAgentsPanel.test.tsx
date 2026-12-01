@@ -2,7 +2,14 @@
 import { act, fireEvent, render, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { ActivityRow, BackgroundAgent, BackgroundShell, SubagentRecord, WorkflowRun } from "../../../lib/acpTypes";
+import type {
+  ActivityRow,
+  BackgroundAgent,
+  BackgroundShell,
+  LifecycleRun,
+  SubagentRecord,
+  WorkflowRun,
+} from "../../../lib/acpTypes";
 import { writeClipboard } from "../../../lib/clipboard";
 
 vi.mock("../../../lib/clipboard", () => ({ writeClipboard: vi.fn().mockResolvedValue(true) }));
@@ -14,6 +21,7 @@ const tasksMock = vi.fn<() => string[]>(() => []);
 const runsMock = vi.fn<() => Record<string, WorkflowRun>>(() => ({}));
 const subagentsMock = vi.fn<() => SubagentRecord[]>(() => []);
 const shellsMock = vi.fn<() => BackgroundShell[]>(() => []);
+const lifecycleMock = vi.fn<() => LifecycleRun[]>(() => []);
 const activityMock = vi.fn<() => ActivityRow[]>(() => []);
 const taskOutputMock = vi.fn();
 vi.mock("../../../lib/api", async (importActual) => ({
@@ -25,6 +33,7 @@ vi.mock("../../../hooks/useAcpSession", () => ({
   useBackgroundAgents: () => agentsMock(),
   useBackgroundShells: () => shellsMock(),
   useBackgroundTasks: () => tasksMock(),
+  useLifecycleRuns: () => lifecycleMock(),
   useWorkflowRuns: () => runsMock(),
   useSubagents: () => subagentsMock(),
 }));
@@ -53,6 +62,7 @@ function agent(over: Partial<BackgroundAgent> = {}): BackgroundAgent {
 
 beforeEach(() => {
   shellsMock.mockReturnValue([]);
+  lifecycleMock.mockReturnValue([]);
 });
 
 function shell(over: Partial<BackgroundShell> = {}): BackgroundShell {
@@ -617,6 +627,83 @@ describe("BackgroundAgentsPanel", () => {
       subagentsMock.mockReturnValue([]);
     });
 
+    it("keeps a resumed child running past its first launch result and labels that output", () => {
+      const at = "2026-01-01T00:00:00Z";
+      const rows: ActivityRow[] = [
+        {
+          id: "r1",
+          kind: "tool_start",
+          text: "",
+          at,
+          tool: { id: "msg-1", name: "Explore repo", kind: "think", args_preview: "{}", started_at: at },
+        },
+        { id: "r2", kind: "tool_complete", toolCallId: "msg-1", text: "first report", at: "2026-01-01T00:01:00Z" },
+      ];
+      agentsMock.mockReturnValue([]);
+      subagentsMock.mockReturnValue([
+        record({ parent_tool_call_id: "msg-1", title: "Explore repo", background: true }),
+      ]);
+      activityMock.mockReturnValue(rows);
+      const { container, getByRole, getByTitle } = render(<BackgroundAgentsPanel sessionId="s-1" />);
+      expect(container.textContent).toContain("Running · 1");
+      expect(container.textContent).not.toContain("Recent");
+      expect(getByTitle("Stop this sub-agent")).toBeTruthy();
+      fireEvent.click(getByRole("button", { name: /Explore repo/ }));
+      expect(container.textContent).toContain("Output from an earlier run");
+      expect(container.textContent).toContain("first report");
+      subagentsMock.mockReturnValue([]);
+      activityMock.mockReturnValue([]);
+    });
+
+    it("does not claim an idle resumed child wrote no report, with or without a first report", () => {
+      for (const firstReport of ["first report", ""]) {
+        const at = "2026-01-01T00:00:00Z";
+        const rows: ActivityRow[] = [
+          {
+            id: "r1",
+            kind: "tool_start",
+            text: "",
+            at,
+            tool: { id: "msg-1", name: "Explore repo", kind: "think", args_preview: "{}", started_at: at },
+          },
+          { id: "r2", kind: "tool_complete", toolCallId: "msg-1", text: firstReport, at: "2026-01-01T00:01:00Z" },
+          {
+            id: "r3",
+            kind: "tool_start",
+            text: "",
+            at,
+            tool: {
+              id: "c1",
+              name: "Read",
+              kind: "read",
+              args_preview: "{}",
+              started_at: "2026-01-01T00:02:00Z",
+              parent_tool_call_id: "msg-1",
+            },
+          },
+        ];
+        agentsMock.mockReturnValue([]);
+        subagentsMock.mockReturnValue([
+          record({
+            parent_tool_call_id: "msg-1",
+            title: "Explore repo",
+            background: true,
+            state: "idle",
+            stop_reason: "end_turn",
+          }),
+        ]);
+        activityMock.mockReturnValue(rows);
+        const { container, getByRole, unmount } = render(<BackgroundAgentsPanel sessionId="s-1" />);
+        fireEvent.click(getByRole("button", { name: /Explore repo/ }));
+        expect(container.textContent).toContain("Final report not captured.");
+        expect(container.textContent).not.toContain("Finished without writing a report");
+        expect(container.textContent?.includes("Output from an earlier run")).toBe(firstReport !== "");
+        unmount();
+        subagentsMock.mockReturnValue([]);
+        activityMock.mockReturnValue([]);
+      }
+    });
+
     it("opens the detail Stop confirmation on the header's wrapping row, not in its action group", () => {
       agentsMock.mockReturnValue([agent()]);
       subagentsMock.mockReturnValue([record()]);
@@ -715,5 +802,55 @@ describe("BackgroundAgentsPanel copy", () => {
     expect(writeClipboard).toHaveBeenLastCalledWith(prompt);
     fireEvent.click(getByRole("button", { name: "Copy report" }));
     expect(writeClipboard).toHaveBeenLastCalledWith("done");
+  });
+});
+
+describe("BackgroundAgentsPanel generic workflow runs", () => {
+  it.each<[string, LifecycleRun, string, string | null]>([
+    ["label with counts", { runId: "r1", progress: { label: "Indexing", completed: 1, total: 4 } }, "Indexing", "1/4"],
+    ["run id and no count without progress", { runId: "run-7", progress: null }, "run-7", null],
+    ["count without a total", { runId: "r2", progress: { label: "Scan", completed: 2 } }, "Scan", "2"],
+    ["run id for an empty label", { runId: "r3", progress: { label: "", completed: 0, total: 2 } }, "r3", "0/2"],
+  ])("shows %s", (_name, run, title, count) => {
+    agentsMock.mockReturnValue([]);
+    lifecycleMock.mockReturnValue([run]);
+    const { container } = render(<BackgroundAgentsPanel sessionId="s-1" />);
+    const text = container.textContent ?? "";
+    expect(text).not.toContain("No background work yet");
+    expect(text).toContain("Running · 1");
+    expect(text).toContain(title);
+    expect(text).not.toMatch(/null|undefined/);
+    if (count) expect(text).toContain(count);
+    const bar = container.querySelector('[role="progressbar"]');
+    expect(bar === null).toBe(!run.progress?.total);
+  });
+
+  it("fills the bar to the completed share", () => {
+    lifecycleMock.mockReturnValue([{ runId: "r1", progress: { completed: 1, total: 4 } }]);
+    const { container } = render(<BackgroundAgentsPanel sessionId="s-1" />);
+    const bar = container.querySelector('[role="progressbar"]');
+    expect(bar?.getAttribute("aria-valuenow")).toBe("25");
+    expect((bar?.firstElementChild as HTMLElement).style.width).toBe("25%");
+  });
+
+  it("announces progress changes in a polite status region", () => {
+    const run = (completed: number): LifecycleRun => ({
+      runId: "r1",
+      progress: { label: "Indexing", completed, total: 4 },
+    });
+    lifecycleMock.mockReturnValue([run(1)]);
+    const { getByRole, rerender } = render(<BackgroundAgentsPanel sessionId="s-1" />);
+    expect(getByRole("status").textContent).toBe("Indexing 1/4");
+    lifecycleMock.mockReturnValue([run(2)]);
+    rerender(<BackgroundAgentsPanel sessionId="s-1" />);
+    expect(getByRole("status").textContent).toBe("Indexing 2/4");
+    expect(getByRole("status").getAttribute("aria-live")).toBe("polite");
+  });
+
+  it("carries the full label in the row title", () => {
+    const label = "Indexing a very long workflow label that the row truncates";
+    lifecycleMock.mockReturnValue([{ runId: "r1", progress: { label, completed: 1, total: 4 } }]);
+    const { getByTitle } = render(<BackgroundAgentsPanel sessionId="s-1" />);
+    expect(getByTitle(label).textContent).toBe(label);
   });
 });

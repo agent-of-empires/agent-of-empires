@@ -5,7 +5,6 @@ import { effectiveArchivedOf, type RowOptimistic } from "../../lib/sidebarOptimi
 export type SessionAction =
   | "stop"
   | "start"
-  | "restartUpdate"
   | "ignore"
   | "reclaimOwnership"
   | "recreateContainer"
@@ -36,9 +35,16 @@ export function recreateContainerBlock(s: SessionResponse, archived: boolean): R
 export const canRecreateContainer = (s: SessionResponse, archived: boolean) =>
   recreateContainerBlock(s, archived) === null;
 
-/** The title the startup error screen's Recreate container needs, or undefined when it isn't offered. */
-export const recreateContainerTitle = (s: SessionResponse) =>
-  canRecreateContainer(s, !!s.archived_at) ? s.title : undefined;
+/** What Recreate container needs on a Session's screens: offered when `block` is null, named by `title`. */
+export interface RecreateContainer {
+  block: RecreateContainerBlock | null;
+  title: string;
+}
+
+export const recreateContainer = (s: SessionResponse): RecreateContainer => ({
+  block: recreateContainerBlock(s, !!s.archived_at),
+  title: s.title,
+});
 
 const ELIGIBLE: Record<SessionAction, (s: SessionResponse, archived: boolean) => boolean> = {
   stop: (s) => !["Stopped", "Deleting", "Creating"].includes(s.status),
@@ -49,7 +55,6 @@ const ELIGIBLE: Record<SessionAction, (s: SessionResponse, archived: boolean) =>
   reclaimOwnership: (s) => !s.trashed_at && (s.parent_session_id != null || s.ignored_at != null),
   // Archived and trashed sessions must be unarchived or restored before they start (#4116).
   start: (s, archived) => s.status === "Stopped" && !archived && !s.trashed_at,
-  restartUpdate: (s) => !!s.update_restart,
   recreateContainer: canRecreateContainer,
   fork: (s) => isStructured(s) && !!s.acp_session_id && !!s.acp_can_fork,
   switchAgent: isStructured,
@@ -61,6 +66,10 @@ const ELIGIBLE: Record<SessionAction, (s: SessionResponse, archived: boolean) =>
   showOnly: (s) => !s.trashed_at,
   openOwnWindow: (s) => !s.trashed_at,
 };
+
+/** Whether one Session may take `action`, as its sidebar row menu decides. */
+export const sessionActionEligible = (action: SessionAction, s: SessionResponse) =>
+  ELIGIBLE[action](s, !!s.archived_at);
 
 export type SessionActionTargets = Record<SessionAction, SessionResponse[]>;
 
@@ -75,7 +84,6 @@ export function resolveActionTargets(sessions: SessionResponse[], optimistic: Ro
   return {
     stop: targets("stop"),
     start: targets("start"),
-    restartUpdate: targets("restartUpdate"),
     ignore: targets("ignore"),
     reclaimOwnership: targets("reclaimOwnership"),
     recreateContainer: targets("recreateContainer"),

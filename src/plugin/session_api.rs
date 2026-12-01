@@ -18,8 +18,8 @@ use aoe_plugin_api::acp::{
     AcpThinkingCapability, ApprovalClass, CatalogStatus,
 };
 use aoe_plugin_api::session::{
-    MessageDisposition, MessageSendRequest, MessageSendResponse, SessionsCreateRequest,
-    SessionsCreateResponse, TurnSendRequest,
+    LastTurnRequest, LastTurnResponse, MessageDisposition, MessageSendRequest, MessageSendResponse,
+    SessionsCreateRequest, SessionsCreateResponse, TurnSendRequest,
 };
 
 use crate::acp::option_catalog::{AgentOptionEntry, OptionCatalog};
@@ -29,7 +29,7 @@ use crate::plugin::automation_policy::{
 };
 use crate::plugin::host_api::{DispatchError, PluginRpcContext};
 use crate::plugin::protocol::codes;
-use crate::server::api::sessions::{send_terminal_message, SendKeysError};
+use crate::server::api::sessions::{send_terminal_message, SendKeysError, SendPane};
 use crate::server::session_service::{
     CreateIdempotencyProbe, IdempotencyConflict, PromptTouch, SendTurnError, SendTurnRequest,
     SessionCaller, SessionService,
@@ -46,8 +46,11 @@ const CAP_SESSION_CREATE: &str = "session.create";
 const CAP_SESSION_PROMPT: &str = "session.prompt";
 const CAP_SESSION_UNATTENDED: &str = "session.unattended";
 const CAP_SESSION_MESSAGE: &str = "session.message";
+const CAP_SESSION_TRANSCRIPT_READ: &str = "session.transcript.read";
 
 const MAX_MESSAGE_BYTES: usize = 64 * 1024;
+/// Most agent text `sessions.last_turn.get` returns; the end of the turn is kept.
+const MAX_LAST_TURN_BYTES: usize = 32 * 1024;
 /// Whole-call bound for `sessions.message.send`: the structured worker wait plus a terminal
 /// resume and its pane-ready wait.
 const MESSAGE_DEADLINE: std::time::Duration =
@@ -80,6 +83,7 @@ pub(crate) fn handles(method: &str) -> bool {
             | "acp.capabilities.probe"
             | "sessions.create"
             | "sessions.turn.send"
+            | "sessions.last_turn.get"
     )
 }
 
@@ -93,6 +97,7 @@ pub(crate) fn required_capability(method: &str) -> Option<&'static str> {
         "sessions.create" => Some(CAP_SESSION_CREATE),
         "sessions.turn.send" => Some(CAP_SESSION_PROMPT),
         "sessions.message.send" => Some(CAP_SESSION_MESSAGE),
+        "sessions.last_turn.get" => Some(CAP_SESSION_TRANSCRIPT_READ),
         _ => None,
     }
 }
@@ -123,6 +128,10 @@ pub(crate) async fn dispatch(
         "sessions.message.send" => {
             ctx.require(CAP_SESSION_MESSAGE)?;
             sessions_message_send(deps, ctx, params).await
+        }
+        "sessions.last_turn.get" => {
+            ctx.require(CAP_SESSION_TRANSCRIPT_READ)?;
+            sessions_last_turn_get(deps, ctx, params).await
         }
         other => Err(DispatchError::internal(format!(
             "session_api routed unknown method {other:?}"
@@ -786,6 +795,7 @@ async fn sessions_turn_send(
                 prompt_ids: Vec::new(),
                 synthesized: false,
                 origin: crate::daemon::PromptOrigin::Plugin,
+                origin_session: None,
                 no_revive: false, },
             )
             .await;
@@ -901,6 +911,94 @@ async fn sessions_message_send(
         .map_err(|e| DispatchError::internal(format!("message response encode failed: {e}")))
 }
 
+/// The text of a structured session's last cleanly completed agent turn. Terminal sessions
+/// have no turns to read, so they are refused rather than guessed from the pane.
+async fn sessions_last_turn_get(
+    deps: &Arc<SessionRpcDeps>,
+    ctx: &PluginRpcContext,
+    params: &Value,
+) -> Result<Value, DispatchError> {
+    let req: LastTurnRequest = serde_json::from_value(params.clone()).map_err(|e| {
+        DispatchError::invalid_params(format!("sessions.last_turn.get params: {e}"))
+    })?;
+    let result = last_turn(deps, &req.session_id).await;
+    deps.policy.audit(
+        &ctx.plugin_id,
+        serde_json::json!({
+            "op": "sessions.last_turn.get",
+            "session": req.session_id,
+            "decision": if result.is_ok() { "ok" } else { "denied" },
+            "kind": result.as_ref().err().and_then(|e| {
+                e.data.as_ref().and_then(|d| d.get("kind")).cloned()
+            }),
+        }),
+    );
+    serde_json::to_value(result?)
+        .map_err(|e| DispatchError::internal(format!("last turn response encode failed: {e}")))
+}
+
+async fn last_turn(
+    deps: &Arc<SessionRpcDeps>,
+    session_id: &str,
+) -> Result<LastTurnResponse, DispatchError> {
+    let is_structured = {
+        let instances = deps.session_service.instances.read().await;
+        instances
+            .iter()
+            .find(|i| i.id == session_id)
+            .ok_or_else(session_not_found)?
+            .is_structured()
+    };
+    if !is_structured {
+        return Err(DispatchError::with_kind(
+            codes::FAILED_PRECONDITION,
+            "not_structured",
+            "only structured sessions have readable turns",
+        ));
+    }
+    let store = Arc::clone(&deps.session_service.acp_event_store);
+    let id = session_id.to_string();
+    let (turn, open) = tokio::task::spawn_blocking(move || {
+        // Open work first: a turn that finishes in between reads as busy, never as a stale final.
+        let open = store.holds_live_work(&id);
+        (store.last_completed_turn(&id, MAX_LAST_TURN_BYTES), open)
+    })
+    .await
+    .map_err(|e| DispatchError::internal(format!("last turn read failed: {e}")))?;
+    let turn = turn
+        .ok_or_else(|| DispatchError::internal("the transcript could not be read"))?
+        .ok_or_else(|| {
+            DispatchError::with_kind(
+                codes::FAILED_PRECONDITION,
+                "no_completed_turn",
+                "the session has no cleanly completed agent turn",
+            )
+        })?;
+    let (text, cut) = keep_tail(turn.text, MAX_LAST_TURN_BYTES);
+    let at = crate::time::Timestamp::from_millis(turn.end_at_ms)
+        .ok_or_else(|| DispatchError::internal("turn timestamp out of range"))?;
+    Ok(LastTurnResponse {
+        turn_id: turn.end_seq.to_string(),
+        text,
+        truncated: turn.truncated || cut,
+        at: at.to_rfc3339(),
+        // A failed probe reads as busy, since the turn may already be superseded.
+        mid_turn: open.unwrap_or(true),
+    })
+}
+
+/// `text` cut to its last `max` bytes on a char boundary, and whether anything was cut.
+fn keep_tail(text: String, max: usize) -> (String, bool) {
+    if text.len() <= max {
+        return (text, false);
+    }
+    let mut start = text.len() - max;
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    (text[start..].to_string(), true)
+}
+
 /// Bounds how long the caller waits, not the delivery: a dropped future could stop between
 /// clearing the pending turn and enqueueing the message, or before the live row is synced.
 async fn within_deadline<T: Send + 'static>(
@@ -962,6 +1060,7 @@ async fn deliver_message(
         req.message.clone(),
         true,
         true,
+        SendPane::LIVE,
     )
     .await
     .map_err(|error| map_terminal_error(error.error))?;
@@ -1022,6 +1121,7 @@ async fn deliver_structured(
                     None,
                     crate::server::session_service::QueueSender {
                         plugin: Some(plugin_id.to_string()),
+                        session: None,
                         origin: crate::daemon::PromptOrigin::Plugin,
                     },
                 )
@@ -1046,6 +1146,7 @@ async fn deliver_structured(
                 prompt_ids: Vec::new(),
                 synthesized: false,
                 origin: crate::daemon::PromptOrigin::Plugin,
+                origin_session: None,
                 no_revive: false,
             },
         )
@@ -1127,6 +1228,7 @@ async fn keep_for_login(
             None,
             crate::server::session_service::QueueSender {
                 plugin: origin_plugin.map(str::to_string),
+                session: None,
                 origin: crate::daemon::PromptOrigin::Plugin,
             },
         )
@@ -1220,6 +1322,11 @@ fn map_terminal_error(e: SendKeysError) -> DispatchError {
             codes::FAILED_PRECONDITION,
             "ignored",
             "the session is ignored because another session manages it",
+        ),
+        SendKeysError::InputLineBusy => DispatchError::with_kind(
+            codes::FAILED_PRECONDITION,
+            "input_line_busy",
+            "the agent's input box holds text someone has not sent; retry once it is sent or cleared",
         ),
         SendKeysError::Tmux(error) => {
             tracing::warn!(target: "plugin.host", %error, "plugin terminal send failed");
@@ -1374,6 +1481,7 @@ mod tests {
             "sessions.create",
             "sessions.turn.send",
             "sessions.message.send",
+            "sessions.last_turn.get",
         ] {
             let err = dispatch(&deps, &none, method, &serde_json::json!({}))
                 .await
@@ -1888,6 +1996,7 @@ mod tests {
                 prompt_id: None,
                 synthesized: false,
                 origin_plugin: None,
+                origin_session: None,
                 origin: crate::daemon::PromptOrigin::Unknown,
             },
         ));
@@ -2089,6 +2198,7 @@ mod tests {
                 "session_trashed",
             ),
             (SendKeysError::NotRunning, "session_not_running"),
+            (SendKeysError::InputLineBusy, "input_line_busy"),
             (
                 SendKeysError::Transient(Status::Starting),
                 "session_transient",
@@ -2272,6 +2382,7 @@ mod tests {
             prompt_id: None,
             synthesized: false,
             origin_plugin: None,
+            origin_session: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         };
         // Each state named by the disposition it would have leaked.
@@ -3049,6 +3160,7 @@ mod tests {
                 merged_prompt_ids: Vec::new(),
                 synthesized: false,
                 origin_plugin: None,
+                origin_session: None,
                 origin: crate::daemon::PromptOrigin::Unknown,
             },
         ));
@@ -3197,5 +3309,154 @@ mod tests {
             .filter(|i| i.plugin_revival_pending)
             .count();
         assert_eq!(reserved, MAX_ACTIVE_PLUGIN_SESSIONS);
+    }
+
+    fn last_turn_params(session: &str) -> Value {
+        serde_json::json!({ "session_id": session })
+    }
+
+    fn record_events(deps: &SessionRpcDeps, id: &str, events: Vec<crate::acp::state::Event>) {
+        for (i, event) in events.iter().enumerate() {
+            deps.session_service
+                .acp_event_store
+                .record(id, i as u64 + 1, event)
+                .expect("record");
+        }
+    }
+
+    fn structured(id: &str) -> Instance {
+        let mut inst = Instance::new("structured", "/tmp/aoe-last-turn-project");
+        inst.id = id.to_string();
+        inst.view = crate::session::View::Structured;
+        inst.agent_name = Some("claude".to_string());
+        inst
+    }
+
+    #[tokio::test]
+    async fn last_turn_get_needs_its_own_capability() {
+        let (deps, _state, _dir) = test_deps(Vec::new());
+        for caps in [
+            &["session.read", "session.message", "session.prompt"][..],
+            &[][..],
+        ] {
+            let err = dispatch(
+                &deps,
+                &ctx_with(caps),
+                "sessions.last_turn.get",
+                &last_turn_params("s"),
+            )
+            .await
+            .expect_err("only session.transcript.read grants the transcript");
+            assert_eq!(err.code, codes::FORBIDDEN);
+            assert_eq!(kind(&err), "capability_missing");
+        }
+    }
+
+    #[tokio::test]
+    async fn last_turn_get_reports_errors_with_stable_kinds() {
+        let mut terminal = Instance::new("terminal", "/tmp/aoe-last-turn-project");
+        terminal.id = "term".to_string();
+        let (deps, _state, _dir) = test_deps(vec![terminal, structured("fresh")]);
+        let ctx = ctx_with(&["session.transcript.read"]);
+        for (session, params, code, want) in [
+            (
+                "missing",
+                last_turn_params("missing"),
+                codes::INVALID_PARAMS,
+                "session_not_found",
+            ),
+            (
+                "terminal",
+                last_turn_params("term"),
+                codes::FAILED_PRECONDITION,
+                "not_structured",
+            ),
+            (
+                "no turn yet",
+                last_turn_params("fresh"),
+                codes::FAILED_PRECONDITION,
+                "no_completed_turn",
+            ),
+            (
+                "unknown field",
+                serde_json::json!({ "session_id": "fresh", "limit": 1 }),
+                codes::INVALID_PARAMS,
+                "",
+            ),
+        ] {
+            let err = dispatch(&deps, &ctx, "sessions.last_turn.get", &params)
+                .await
+                .expect_err(session);
+            assert_eq!(err.code, code, "{session}");
+            assert_eq!(kind(&err), want, "{session}");
+        }
+    }
+
+    #[tokio::test]
+    async fn last_turn_get_returns_the_last_clean_turn_and_whether_work_is_open() {
+        use crate::acp::state::Event;
+        let (deps, _state, _dir) = test_deps(vec![structured("s-1")]);
+        let prompt = |text: &str| Event::UserPromptSent {
+            text: text.into(),
+            attachments: Vec::new(),
+            prompt_id: None,
+            merged_prompt_ids: Vec::new(),
+            synthesized: false,
+            origin_plugin: None,
+            origin_session: None,
+            origin: crate::daemon::PromptOrigin::Unknown,
+        };
+        let chunk = |text: &str| Event::AgentMessageChunk {
+            text: text.into(),
+            message_id: None,
+        };
+        let stopped = |reason: &str| Event::Stopped {
+            reason: reason.into(),
+        };
+        record_events(
+            &deps,
+            "s-1",
+            vec![
+                prompt("fix it"),
+                chunk("Fixed. Should I push?"),
+                stopped("prompt_complete"),
+            ],
+        );
+        let ctx = ctx_with(&["session.transcript.read"]);
+        let params = last_turn_params("s-1");
+        let call = || dispatch(&deps, &ctx, "sessions.last_turn.get", &params);
+
+        let first = call().await.expect("completed turn");
+        assert_eq!(first["turn_id"], "3");
+        assert_eq!(first["text"], "Fixed. Should I push?");
+        assert_eq!(first["truncated"], false);
+        assert_eq!(first["mid_turn"], false);
+        crate::time::Timestamp::parse_rfc3339(first["at"].as_str().unwrap()).expect("RFC 3339");
+
+        // A new prompt opens a turn; the previous completed one is still what is returned.
+        deps.session_service
+            .acp_event_store
+            .record("s-1", 4, &prompt("yes"))
+            .unwrap();
+        let busy = call().await.expect("completed turn");
+        assert_eq!(busy["turn_id"], "3");
+        assert_eq!(busy["mid_turn"], true);
+    }
+
+    #[test]
+    fn keep_tail_cuts_on_a_char_boundary_and_reports_it() {
+        for (text, max, want, cut) in [
+            ("short", 10, "short", false),
+            ("exact", 5, "exact", false),
+            ("abcdef", 3, "def", true),
+            // The cut lands inside the two-byte `é`; the partial char is dropped.
+            ("aébc", 3, "bc", true),
+        ] {
+            assert_eq!(
+                keep_tail(text.to_string(), max),
+                (want.to_string(), cut),
+                "{text}"
+            );
+        }
     }
 }

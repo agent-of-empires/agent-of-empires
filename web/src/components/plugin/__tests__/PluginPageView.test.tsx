@@ -4,7 +4,7 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { PluginPage } from "../../../lib/api";
 import type { ResolvedTheme } from "../../../lib/theme";
-import { THEME_CHANGED_EVENT } from "../../../lib/theme";
+import { setResolvedTheme } from "../../../lib/theme";
 import { useState, type ReactNode } from "react";
 import { PluginPageView } from "../PluginPageView";
 import type { SessionMenuRequest } from "../PluginSessionMenu";
@@ -18,11 +18,15 @@ const h = vi.hoisted(() => ({
   archive: vi.fn(),
   trash: vi.fn(),
   openSession: vi.fn(),
+  openTab: vi.fn(),
   renderSession: vi.fn<(id: string) => { title: string; view: ReactNode } | null>(),
   renderSessionMenu: vi.fn<(request: SessionMenuRequest) => ReactNode>(),
 }));
 vi.mock("../../../hooks/useIsWideViewport", () => ({ useIsWideViewport: () => h.wide }));
-vi.mock("../../../lib/sessionRoute", () => ({ requestOpenSession: (id: string) => h.openSession(id) }));
+vi.mock("../../../lib/sessionRoute", () => ({
+  requestOpenSession: (id: string) => h.openSession(id),
+  openSessionTab: (id: string) => h.openTab(id),
+}));
 vi.mock("../../../lib/pluginUiContext", () => ({ usePluginPages: () => h.pages }));
 vi.mock("../../../lib/api", () => ({
   mintPluginPageTicket: (url: string) => h.mint(url),
@@ -103,6 +107,7 @@ beforeEach(() => {
   h.archive.mockReset();
   h.trash.mockReset();
   h.openSession.mockReset();
+  h.openTab.mockReset();
   h.wide = true;
   h.renderSession.mockReset().mockImplementation((id) => ({ title: `Title ${id}`, view: <p>session {id}</p> }));
   h.renderSessionMenu.mockReset().mockReturnValue(null);
@@ -272,7 +277,7 @@ describe("PluginPageView", () => {
       event: "context",
       data: { readOnly: false, cityhall: false, pluginId: "acme.kit", pageId: "board", bridgeVersion: 1, link: null },
     });
-    act(() => window.dispatchEvent(new CustomEvent(THEME_CHANGED_EVENT, { detail: darkTheme })));
+    act(() => setResolvedTheme(darkTheme));
     expect(port.postMessage).toHaveBeenLastCalledWith({
       aoeBridge: 1,
       event: "theme",
@@ -401,6 +406,23 @@ describe("PluginPageView", () => {
     fireEvent.click(screen.getByRole("button", { name: "Split view" }));
     fireEvent.click(screen.getByRole("button", { name: "Split view" }));
     expect(screen.getByText("No session selected")).toBeTruthy();
+  });
+
+  it("opens the session page in a new tab on newTab, also in split view, leaving the split alone", async () => {
+    const { request } = await readyFrame();
+    await request({ aoeBridge: 1, id: 2, method: "openSession", params: { id: "s", newTab: true } });
+    expect(h.openTab.mock.calls).toEqual([["s"]]);
+    expect(h.openSession).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Split view" }));
+    await request({ aoeBridge: 1, id: 3, method: "openSession", params: { id: "t", newTab: true } });
+    expect(h.openTab.mock.calls).toEqual([["s"], ["t"]]);
+    expect(h.openSession).not.toHaveBeenCalled();
+    expect(screen.getByText("No session selected")).toBeTruthy();
+
+    await request({ aoeBridge: 1, id: 4, method: "openSession", params: { id: "u", newTab: false } });
+    expect(screen.getByText("session u")).toBeTruthy();
+    expect(h.openTab).toHaveBeenCalledTimes(2);
   });
 
   it("drops the split's session when a narrowed viewport turns the split off", async () => {
