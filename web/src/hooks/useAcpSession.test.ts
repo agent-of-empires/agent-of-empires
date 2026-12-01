@@ -709,7 +709,9 @@ describe("recent-first cold open + loadOlder (#2236)", () => {
     const ids = (r: { current: { state: { activity: { id: string }[] } } }) =>
       r.current.state.activity.map((a) => a.id);
 
-    async function setup() {
+    type TailFailure = "none" | "not-ok" | "rejected";
+
+    async function setup(failure: TailFailure = "none") {
       let lost = false;
       let tailStarted = false;
       let releaseTail: () => void = () => {};
@@ -720,8 +722,10 @@ describe("recent-first cold open + loadOlder (#2236)", () => {
         const params = new URL(url, "http://x").searchParams;
         const rows = params.get("view") === "rows";
         if (!lost) return json({ frames: [], rows: rows ? [] : null, lost: false, highest_seq: 1 });
-        const body = () =>
-          json({
+        const body = () => {
+          if (failure === "rejected") throw new Error("network down");
+          if (failure === "not-ok") return new Response("boom", { status: 500 });
+          return json({
             frames: [],
             rows: rows ? [row("t2")] : null,
             lost: false,
@@ -729,6 +733,7 @@ describe("recent-first cold open + loadOlder (#2236)", () => {
             next_cursor: 40,
             has_more: false,
           });
+        };
         if (!gateTail) return body();
         tailStarted = true;
         return gate.then(body);
@@ -767,6 +772,58 @@ describe("recent-first cold open + loadOlder (#2236)", () => {
 
       releaseTail();
       await vi.waitFor(() => expect(ids(result)).toEqual(["t2"]));
+    });
+
+    it.each<[string, TailFailure]>([
+      ["a non-ok response", "not-ok"],
+      ["a rejected request", "rejected"],
+    ])("falls back to the snapshot when the tail fails with %s, snapshot after", async (_name, failure) => {
+      const { result, loseCursor } = await setup(failure);
+      await loseCursor(false);
+      await flushAsync();
+
+      lastSocket().message({ kind: "transcript_snapshot", rows: [row("t1"), row("t2")] });
+      await vi.waitFor(() => expect(ids(result)).toEqual(["t1", "t2"]));
+    });
+
+    it.each<[string, TailFailure]>([
+      ["a non-ok response", "not-ok"],
+      ["a rejected request", "rejected"],
+    ])("falls back to the snapshot when the tail fails with %s, snapshot before", async (_name, failure) => {
+      const { result, loseCursor, releaseTail } = await setup(failure);
+      await loseCursor(true);
+
+      lastSocket().message({ kind: "transcript_snapshot", rows: [row("t1"), row("t2")] });
+      await flushAsync();
+      expect(ids(result)).toEqual([]);
+
+      releaseTail();
+      await vi.waitFor(() => expect(ids(result)).toEqual(["t1", "t2"]));
+    });
+
+    it("applies a live delta after the tail, not before it", async () => {
+      const { result, loseCursor, releaseTail } = await setup();
+      await loseCursor(true);
+
+      lastSocket().message({ kind: "transcript_delta", delta: { Append: row("live") } });
+      await flushAsync();
+      expect(ids(result)).toEqual([]);
+
+      releaseTail();
+      await vi.waitFor(() => expect(ids(result)).toEqual(["t2", "live"]));
+    });
+
+    it("applies a live delta after the snapshot fallback when the tail fails", async () => {
+      const { result, loseCursor, releaseTail } = await setup("not-ok");
+      await loseCursor(true);
+
+      lastSocket().message({ kind: "transcript_snapshot", rows: [row("t1"), row("t2")] });
+      lastSocket().message({ kind: "transcript_delta", delta: { Append: row("live") } });
+      await flushAsync();
+      expect(ids(result)).toEqual([]);
+
+      releaseTail();
+      await vi.waitFor(() => expect(ids(result)).toEqual(["t1", "t2", "live"]));
     });
   });
 

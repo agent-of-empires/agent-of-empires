@@ -275,8 +275,25 @@ export function useAcpConnection(
       };
     };
 
-    // The tail reload is the ordered baseline after a lost cursor; the snapshot that follows would reorder it.
-    let dropNextSnapshot = false;
+    // While a lost-cursor tail reload is in flight it is the ordered baseline: the socket snapshot is held as a
+    // fallback and live actions wait, so neither lands before or reorders the tail.
+    let recovering = false;
+    let awaitingSnapshot = false;
+    let tailApplied = false;
+    let fallback: Action | null = null;
+    let held: Action[] = [];
+    let recoveryGen = 0;
+    const clearRecovery = () => {
+      recoveryGen += 1;
+      recovering = false;
+      awaitingSnapshot = false;
+      fallback = null;
+      held = [];
+    };
+    const gated: Dispatch<Action> = (action) => {
+      if (recovering) held.push(action);
+      else dispatch(action);
+    };
 
     const handleMessage = (data: ServerMessage) => {
       const kind = typeof data === "object" && data !== null && "kind" in data ? data.kind : undefined;
@@ -291,11 +308,25 @@ export function useAcpConnection(
           void startReplay();
           return;
         case "cursor_outside_retained_history": {
-          dropNextSnapshot = true;
           replayAbortRef.current?.abort();
           const controller = new AbortController();
           replayAbortRef.current = controller;
-          void recoverFromLostCursor(sessionId, lastSeqRef, resetAware, setHasMoreOlder, controller.signal);
+          clearRecovery();
+          const gen = recoveryGen;
+          recovering = true;
+          awaitingSnapshot = true;
+          void recoverFromLostCursor(sessionId, lastSeqRef, resetAware, setHasMoreOlder, controller.signal).then(
+            (applied) => {
+              if (cancelled || gen !== recoveryGen) return;
+              recovering = false;
+              tailApplied = applied;
+              if (!applied && fallback) dispatch(fallback);
+              fallback = null;
+              const queued = held;
+              held = [];
+              queued.forEach(dispatch);
+            },
+          );
           return;
         }
         case "reduced_state": {
@@ -319,13 +350,16 @@ export function useAcpConnection(
           return;
         }
         case "transcript_snapshot": {
-          if (dropNextSnapshot) {
-            dropNextSnapshot = false;
-            return;
-          }
           const rows = toActivityRows((data as { rows?: TranscriptRow[] }).rows ?? [], sessionId);
           lastActivityRef.current = Date.now();
-          dispatch({ kind: "transcript_snapshot", rows });
+          const snapshot: Action = { kind: "transcript_snapshot", rows };
+          if (awaitingSnapshot) {
+            awaitingSnapshot = false;
+            if (recovering) fallback = snapshot;
+            else if (!tailApplied) dispatch(snapshot);
+            return;
+          }
+          dispatch(snapshot);
           return;
         }
         case "transcript_delta": {
@@ -333,13 +367,13 @@ export function useAcpConnection(
           const act = delta ? transcriptDeltaAction(delta, sessionId) : null;
           if (!act) return;
           lastActivityRef.current = Date.now();
-          dispatch(act);
+          gated(act);
           return;
         }
       }
       if (typeof data === "object" && data !== null && "session_id" in data && "event" in data) {
         lastActivityRef.current = Date.now();
-        dispatch({ kind: "frame", frame: data as AcpFrame });
+        gated({ kind: "frame", frame: data as AcpFrame });
       }
     };
 
@@ -347,7 +381,7 @@ export function useAcpConnection(
       if (cancelled) return;
       clearRetryTimers();
       dialGenRef.current += 1;
-      dropNextSnapshot = false;
+      clearRecovery();
       if (wsRef.current) {
         closeQuietly(wsRef.current);
         wsRef.current = null;
