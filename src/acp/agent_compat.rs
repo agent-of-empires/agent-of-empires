@@ -340,7 +340,7 @@ pub fn supports_steering(expected: ExpectedAgent, init: &InitializeResponse) -> 
     }
     init.agent_info
         .as_ref()
-        .and_then(|info| semver::Version::parse(info.version.trim()).ok())
+        .and_then(|info| parse_adapter_version(&info.version).ok())
         .is_some_and(|version| version >= floor(CLAUDE_AGENT_ACP_STEERING_MIN_VERSION))
 }
 
@@ -540,6 +540,8 @@ mod tests {
             (ClaudeAgentAcp, Some(true), "999.0.0", true),
             // Advertised but pre-opt-in: the case the floor exists for.
             (ClaudeAgentAcp, Some(true), "0.102.0", false),
+            (ClaudeAgentAcp, Some(true), "v999.0.0", true),
+            (ClaudeAgentAcp, Some(true), "v0.102.0", false),
             (ClaudeAgentAcp, Some(true), "0.103.0-alpha.1", false),
             (ClaudeAgentAcp, Some(false), "999.0.0", false),
             (ClaudeAgentAcp, None, "999.0.0", false),
