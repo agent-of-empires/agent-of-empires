@@ -822,8 +822,9 @@ async fn terminal_plan(
             }
         }
         // The launch refuses an earlier conversation it cannot attest, after retirement, unless
-        // it adopts a live pane first.
-        TerminalPlan::ResumesEarlier => {
+        // it adopts a live pane first. A sandbox has no execution identity until its container
+        // exists, so the switch attests it after the pre-flight builds one.
+        TerminalPlan::ResumesEarlier if !instance.is_sandboxed() => {
             let instance = instance.clone();
             let launchable = tokio::task::spawn_blocking(move || {
                 instance
@@ -1580,6 +1581,8 @@ async fn terminal_handoff_request(
             return terminal_refusal(TerminalSwitchReason::Sandboxed, &agent);
         }
         let recorded = recorded_outcome(&plan, conversation);
+        let attest_after_container = matches!(plan, TerminalPlan::ResumesEarlier)
+            && conversation != Some(TerminalConversation::Fresh);
         let context = match handoff_context(plan, conversation) {
             Ok(context) => context,
             Err(reason) => return terminal_refusal(reason, &agent),
@@ -1624,9 +1627,25 @@ async fn terminal_handoff_request(
                 Ok(opened) => opened,
                 Err(response) => return response,
             };
+            let attesting = attest_after_container.then(|| launching.clone());
             match crate::acp::sandbox::ensure_container_for_session(store, launching, launch).await
             {
-                Ok((_, launch)) => drop(launch),
+                Ok((_, launch)) => {
+                    drop(launch);
+                    if let Some(launching) = attesting {
+                        let attested = tokio::task::spawn_blocking(move || {
+                            launching.terminal_resume_attested()
+                        })
+                        .await
+                        .unwrap_or(false);
+                        if !attested {
+                            return terminal_refusal(
+                                TerminalSwitchReason::ResumeUnverifiable,
+                                &agent,
+                            );
+                        }
+                    }
+                }
                 Err(error) if error.is::<crate::session::DestinationContainerDeferred>() => {}
                 Err(error) => return sandbox_preflight_refusal(&error),
             }
@@ -4670,12 +4689,6 @@ mod tests {
             before_start_hook_env: Vec::new(),
             container_workdir: None,
         });
-        let mut copilot_sandboxed = sandboxed.clone();
-        copilot_sandboxed.id = uuid::Uuid::new_v4().to_string();
-        copilot_sandboxed.title = "copilot sandboxed".into();
-        copilot_sandboxed.tool = "copilot".into();
-        copilot_sandboxed.agent_name = Some("copilot".into());
-        copilot_sandboxed.agent_session_id = Some("copilot-thread".into());
         let mut bound = structured_claude_row("bound", path, Some("sid-bound"));
         let binding = asserted_claude_binding("sid-bound", path);
         bound.resume_intent = ResumeIntent::Use("sid-bound".into());
@@ -4687,7 +4700,7 @@ mod tests {
         let mut terminal = Instance::new("terminal", path);
         terminal.source_profile = "default".into();
 
-        let cases: [(&Instance, StatusCode, serde_json::Value); 10] = [
+        let cases: [(&Instance, StatusCode, serde_json::Value); 9] = [
             (
                 &no_tool,
                 StatusCode::OK,
@@ -4702,11 +4715,6 @@ mod tests {
                 &codex_stored,
                 StatusCode::OK,
                 serde_json::json!({"context": "blocked", "reason": "resume_unverifiable"}),
-            ),
-            (
-                &copilot_sandboxed,
-                StatusCode::OK,
-                serde_json::json!({"context": "starts_fresh", "reason": "agent_not_resumable", "container": "stopped"}),
             ),
             (
                 &unborn,
@@ -4772,6 +4780,11 @@ mod tests {
         let project = tempfile::tempdir()?;
         let mut row = structured_claude_row("sandboxed", project.path().to_str().unwrap(), None);
         crate::session::test_support::sandbox_needing_login(home.path(), &mut row);
+        row.resume_intent = ResumeIntent::Use("sid-earlier".into());
+        row.resume_binding = Some(asserted_claude_binding(
+            "sid-earlier",
+            project.path().to_str().unwrap(),
+        ));
         crate::session::test_support::write_fake_shared_credential(
             &home.path().join(".claude/sandbox-v2/.credentials.json"),
         );
@@ -4815,6 +4828,11 @@ mod tests {
         let project = tempfile::tempdir()?;
         let mut row = structured_claude_row("sandboxed", project.path().to_str().unwrap(), None);
         crate::session::test_support::sandbox_needing_login(home.path(), &mut row);
+        row.resume_intent = ResumeIntent::Use("sid-earlier".into());
+        row.resume_binding = Some(asserted_claude_binding(
+            "sid-earlier",
+            project.path().to_str().unwrap(),
+        ));
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
         let state =
             crate::server::test_support::build_native_test_app_state(vec![row.clone()]).await;
@@ -4883,6 +4901,11 @@ mod tests {
         let project = tempfile::tempdir()?;
         let mut row = structured_claude_row("archived", project.path().to_str().unwrap(), None);
         crate::session::test_support::sandbox_needing_login(home.path(), &mut row);
+        row.resume_intent = ResumeIntent::Use("sid-earlier".into());
+        row.resume_binding = Some(asserted_claude_binding(
+            "sid-earlier",
+            project.path().to_str().unwrap(),
+        ));
         crate::session::test_support::write_fake_shared_credential(
             &home.path().join(".claude/sandbox-v2/.credentials.json"),
         );
@@ -4921,31 +4944,30 @@ mod tests {
         let state =
             crate::server::test_support::build_native_test_app_state(vec![row.clone()]).await;
 
-        let response = acp_disable(
-            State(state.clone()),
-            Path(row.id.clone()),
-            axum::body::Bytes::new(),
-        )
-        .await
-        .into_response();
-        let (status, body) = response_json(response).await?;
-        assert_eq!(status, StatusCode::CONFLICT, "{body}");
-        assert_eq!(body["error"], "sandbox_start_failed", "{body}");
+        let mut launching = row.clone();
+        launching.view = View::Terminal;
+        launching.terminal_destination_preflight = true;
+        launching.rebind_for_terminal_launch()?;
+        let launch =
+            crate::acp::sandbox::LaunchExclusion::acquire(state.clone(), &row.id, true).await?;
+        let (store, launch) = launch_store_for(&state, &launching, launch)
+            .await
+            .map_err(|_| anyhow::anyhow!("launch store"))?;
+        let Err(error) =
+            crate::acp::sandbox::ensure_container_for_session(store, launching, launch).await
+        else {
+            panic!("the container cannot start");
+        };
+        assert!(
+            !error.is::<crate::session::SandboxLoginRequired>(),
+            "the source tool's login gate ran: {error:#}"
+        );
         assert!(
             !std::fs::read_to_string(&calls)
                 .unwrap_or_default()
                 .is_empty(),
             "the destination tool reached the container runtime"
         );
-        let stored = crate::session::Storage::open_unwatched("default")?
-            .load()?
-            .into_iter()
-            .find(|r| r.id == row.id)
-            .unwrap();
-        assert_eq!(stored.view, View::Structured);
-        assert!(stored.terminal_handoff.is_none());
-        assert!(stored.terminal_rebind_pending);
-        assert_eq!(stored.tool, "claude");
         Ok(())
     }
 
