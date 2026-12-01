@@ -1565,7 +1565,18 @@ async fn terminal_handoff_request(
             Ok(context) => context,
             Err(reason) => return terminal_refusal(reason, &agent),
         };
-        if instance.is_sandboxed() && instance.ensure_startable().is_ok() {
+        // The launch adopts a live Terminal pane before any container setup.
+        let adopts_live_pane = {
+            let instance = instance.clone();
+            tokio::task::spawn_blocking(move || {
+                instance
+                    .tmux_session()
+                    .is_ok_and(|session| session.exists_live() && !session.is_pane_dead())
+            })
+            .await
+            .unwrap_or(false)
+        };
+        if instance.is_sandboxed() && instance.ensure_startable().is_ok() && !adopts_live_pane {
             // Bring the container up while the Session is still in Structured view, so a
             // failure refuses the switch. A row that owes no launch has no container to start.
             // The launch exclusion replaces the handoff's.
@@ -5924,6 +5935,78 @@ mod tests {
         assert_ne!(cached.status, Status::Error);
         assert!(cached.last_error.is_none());
         assert!(!argv.exists(), "nothing was launched");
+        Ok(())
+    }
+
+    /// The sandbox pre-flight leaves a switch that adopts a live pane to the launch, which never
+    /// sets up the container.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_sandboxed_switch_that_adopts_a_live_pane_skips_the_container_pre_flight(
+    ) -> anyhow::Result<()> {
+        let home = crate::session::test_support::isolate_app_dir();
+        let (_runtime, calls) =
+            crate::session::test_support::failing_container_runtime(home.path());
+        crate::session::config::update_app_state(|state| {
+            state.has_acknowledged_agent_hooks = true
+        })?;
+        let project = tempfile::tempdir()?;
+        let mut row = structured_claude_row(
+            "sandboxed live pane",
+            project.path().to_str().unwrap(),
+            None,
+        );
+        crate::session::test_support::sandbox_needing_login(home.path(), &mut row);
+        row.command = "claude".into();
+        row.agent_session_id = Some("sid-held".into());
+        let name = crate::tmux::Session::generate_name(&row.id, &row.title);
+        let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(name.clone());
+        let mut args: Vec<String> = ["new-session", "-d", "-s", &name, "sleep 600"]
+            .map(String::from)
+            .into();
+        crate::tmux::utils::append_pane_base_index_args(&mut args, &name);
+        assert!(crate::tmux::tmux_command().args(&args).status()?.success());
+        let live = crate::tmux::first_pane_id(&name);
+        assert!(live.is_some());
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state = crate::server::test_support::build_test_app_state_impl_with_event_store(
+            vec![row.clone()],
+            Vec::new(),
+            Vec::new(),
+            None,
+            Some(Arc::new(crate::acp::event_store::EventStore::open(
+                &project.path().join("events.db"),
+                100,
+            )?)),
+            |_| {},
+            |supervisor| supervisor,
+        );
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+        let response = acp_disable(
+            State(state.clone()),
+            Path(row.id.clone()),
+            axum::body::Bytes::from_static(b""),
+        )
+        .await
+        .into_response();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 8192).await?;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        let stored = crate::session::Storage::open_unwatched("default")?
+            .load()?
+            .into_iter()
+            .find(|r| r.id == row.id)
+            .unwrap();
+        assert_eq!(stored.view, View::Terminal);
+        assert_eq!(crate::tmux::first_pane_id(&name), live);
+        assert!(
+            std::fs::read_to_string(&calls)
+                .unwrap_or_default()
+                .is_empty(),
+            "the container runtime was never asked"
+        );
         Ok(())
     }
 
