@@ -682,11 +682,16 @@ impl HomeView {
                 .is_some_and(|d| d.title() == RELOAD_FAILED_TITLE)
         {
             self.info_dialog = None;
-            // A refusal waiting under this dialog was never shown; its text is the draft.
-            if let Some((_, _, title, _)) = self.refused_send.take() {
-                self.flash_status(format!(
-                    "Your message to {title} wasn't sent; it's kept as a draft."
-                ));
+            // A refusal waiting under this dialog was never shown. Without a draft holding its
+            // text, such as for a trashed row, the refusal itself is shown.
+            if let Some((session_id, target, title, _, refusal)) = self.refused_send.take() {
+                if self.send_drafts.contains_key(&(session_id, target)) {
+                    self.flash_status(format!(
+                        "Your message to {title} wasn't sent; it's kept as a draft."
+                    ));
+                } else {
+                    self.info_dialog = Some(InfoDialog::sized_to_fit("Send Failed", &refusal));
+                }
             }
             true
         } else {

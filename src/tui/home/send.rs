@@ -130,6 +130,7 @@ impl HomeView {
             target,
             title.to_owned(),
             message.to_owned(),
+            refusal.to_owned(),
         ));
     }
 
@@ -205,7 +206,7 @@ impl HomeView {
     /// dialog opened behind the refusal stays as it is; the refused text is the session's draft.
     pub(super) fn dismiss_info_dialog(&mut self) {
         self.info_dialog = None;
-        if let Some((session_id, target, title, message)) = self.refused_send.take() {
+        if let Some((session_id, target, title, message, _)) = self.refused_send.take() {
             if self
                 .get_instance(&session_id)
                 .is_some_and(|inst| inst.is_trashed())

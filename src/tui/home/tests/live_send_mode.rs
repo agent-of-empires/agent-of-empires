@@ -1562,6 +1562,9 @@ fn a_refused_send_keeps_its_text() {
         /// A paste opens this session's send dialog while the pane prepares, and the native
         /// grant changes before the next reconcile, so the send is refused under that dialog.
         SendDialogOpenedBefore,
+        /// "Reload Failed" is on screen when a trashed row's send is refused, so no draft holds
+        /// its text when the dialog clears on recovery.
+        ReloadFailedShowingTrashed,
     }
     for (case, refused, refusal) in [
         (
@@ -1647,6 +1650,11 @@ fn a_refused_send_keeps_its_text() {
             Refused::SendDialogOpenedBefore,
             NATIVE_UNAVAILABLE,
         ),
+        (
+            "reload-failed-showing-trashed",
+            Refused::ReloadFailedShowingTrashed,
+            TRASH_READ_ONLY,
+        ),
     ] {
         let preparing = matches!(
             refused,
@@ -1661,6 +1669,7 @@ fn a_refused_send_keeps_its_text() {
                 | Refused::SendDialogOpenedBehind
                 | Refused::OtherSendDialogOpenedBehind
                 | Refused::SendDialogOpenedBefore
+                | Refused::ReloadFailedShowingTrashed
         );
         if preparing {
             let sessions = if matches!(
@@ -1784,6 +1793,27 @@ fn a_refused_send_keeps_its_text() {
                             "{case}: both refused texts are their sessions' drafts"
                         );
                     }
+                    continue;
+                }
+                Refused::ReloadFailedShowingTrashed => {
+                    env.view.info_dialog = Some(InfoDialog::new(
+                        super::super::watchers::RELOAD_FAILED_TITLE,
+                        "x",
+                    ));
+                    env.view.mutate_instance(&id, trashed);
+                    assert!(env.view.take_native_attachment().is_none(), "{case}");
+                    assert!(
+                        env.view.send_drafts.is_empty(),
+                        "{case}: a trashed row keeps no draft"
+                    );
+                    assert!(env.view.try_clear_recovered_reload_dialog(), "{case}");
+                    assert!(
+                        !env.view
+                            .status_flash_text()
+                            .is_some_and(|text| text.contains("draft")),
+                        "{case}: nothing claims a draft"
+                    );
+                    assert_refusal_is_the_end(&mut env, case, refusal);
                     continue;
                 }
                 _ => unreachable!(),
