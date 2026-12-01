@@ -5714,6 +5714,12 @@ impl HomeView {
                 return false;
             }
         }
+        if self.suggestions_pane_shown() {
+            if let Some(view) = &mut self.suggestions_view {
+                return view.handle_wheel(false, col, row);
+            }
+            return false;
+        }
         if self.selected_session.is_none() {
             return false;
         }
@@ -7157,6 +7163,12 @@ impl HomeView {
             if !self.hit_preview(col, row) {
                 return false;
             }
+        }
+        if self.suggestions_pane_shown() {
+            if let Some(view) = &mut self.suggestions_view {
+                return view.handle_wheel(true, col, row);
+            }
+            return false;
         }
         if self.selected_session.is_none() {
             return false;

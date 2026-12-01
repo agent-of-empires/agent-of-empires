@@ -4,10 +4,11 @@
 //! untrusted: it is shown as plain text, control characters stripped, and the
 //! prompt Enter will send is visible before it.
 
+use std::cell::Cell;
 use std::sync::mpsc::TryRecvError;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
@@ -732,6 +733,14 @@ pub(super) struct SuggestionsView {
     prepared: Option<Start>,
     selected: usize,
     detail_scroll: u16,
+    /// The list and detail rects from the last render, so the wheel can tell
+    /// which one the pointer is over. Interior-mutable: the render borrows the
+    /// view immutably.
+    list_area: Cell<Rect>,
+    detail_area: Cell<Rect>,
+    /// The detail's maximum scroll offset from the last render, so a wheel step
+    /// stops at its end.
+    detail_scroll_max: Cell<u16>,
     show_dismissed: bool,
     /// The `?` key list replaces the list and detail.
     help: bool,
@@ -764,6 +773,9 @@ impl SuggestionsView {
             prepared: None,
             selected: 0,
             detail_scroll: 0,
+            list_area: Cell::new(Rect::default()),
+            detail_area: Cell::new(Rect::default()),
+            detail_scroll_max: Cell::new(0),
             show_dismissed: false,
             help: false,
             preparing: None,
@@ -864,6 +876,43 @@ impl SuggestionsView {
     fn select(&mut self, index: usize) {
         self.selected = index.min(self.order.len().saturating_sub(1));
         self.detail_scroll = 0;
+    }
+
+    /// Routes a wheel tick with the pointer at `(col, row)`: the detail scrolls
+    /// under it, and anywhere else in the pane moves the selection, like Home's
+    /// list. At the detail's ends the tick carries on into the selection.
+    pub(super) fn handle_wheel(&mut self, down: bool, col: u16, row: u16) -> bool {
+        const STEP: u16 = 3;
+        if self.help {
+            return false;
+        }
+        let pos = Position::from((col, row));
+        if self.detail_area.get().contains(pos) {
+            let target = if down {
+                self.detail_scroll
+                    .saturating_add(STEP)
+                    .min(self.detail_scroll_max.get())
+            } else {
+                self.detail_scroll.saturating_sub(STEP)
+            };
+            if target != self.detail_scroll {
+                self.detail_scroll = target;
+                return true;
+            }
+        }
+        if self.order.is_empty() {
+            return false;
+        }
+        let next = if down {
+            (self.selected + 1).min(self.order.len() - 1)
+        } else {
+            self.selected.saturating_sub(1)
+        };
+        if next == self.selected {
+            return false;
+        }
+        self.select(next);
+        true
     }
 
     /// `block` says why the daemon refuses mutations, or `None` when it allows them.
@@ -1424,6 +1473,10 @@ impl SuggestionsView {
             units.retain(|unit| unit != "Esc back");
         }
         let (body, footer_area, list_area, detail_area) = split(&units);
+        self.list_area.set(list_area);
+        self.detail_area.set(detail_area);
+        self.detail_scroll_max
+            .set(detail_rows.saturating_sub(visible) as u16);
 
         if self.help {
             let key_width = self
@@ -3033,6 +3086,40 @@ mod tests {
         });
         rig.view.sync(&rig.store);
         assert_eq!(rig.view.selected_key().unwrap().1, "b");
+    }
+
+    #[test]
+    fn the_wheel_scrolls_the_detail_and_moves_the_selection() {
+        let mut rig = view_with(
+            vec![item("a", None, false), item("b", None, false)],
+            idle_worker(),
+        );
+        render_text(&rig);
+        let list = rig.view.list_area.get();
+        let detail = rig.view.detail_area.get();
+        assert!(
+            list.height > 0 && detail.height > 0,
+            "the render records both areas"
+        );
+
+        let list_cell = (list.x + 1, list.y + 1);
+        assert!(rig.view.handle_wheel(true, list_cell.0, list_cell.1));
+        assert_eq!(
+            rig.view.selected, 1,
+            "the wheel over the list moves the selection"
+        );
+        assert!(
+            !rig.view.handle_wheel(true, list_cell.0, list_cell.1),
+            "the last item stops the selection"
+        );
+
+        rig.view.detail_scroll_max.set(9);
+        assert!(rig.view.handle_wheel(true, detail.x + 1, detail.y + 1));
+        assert_eq!(rig.view.detail_scroll, 3);
+        assert_eq!(
+            rig.view.selected, 1,
+            "scrolling the detail leaves the selection"
+        );
     }
 
     #[test]
