@@ -156,11 +156,16 @@ async function fetchTail(
   setHasMoreOlder(hasMore);
   if (applyFrames && tail.highest_seq > lastSeq.current) lastSeq.current = tail.highest_seq;
   if (needsHandshake) {
-    const hsRes = await getReplay(sid, `since=0&limit=${HANDSHAKE_PREFIX_SIZE}`, signal);
-    if (hsRes.ok) {
-      const hs = (await hsRes.json()) as ReplayPageResponse;
+    try {
+      const hsRes = await getReplay(sid, `since=0&limit=${HANDSHAKE_PREFIX_SIZE}`, signal);
+      if (hsRes.ok) {
+        const hs = (await hsRes.json()) as ReplayPageResponse;
+        signal.throwIfAborted();
+        if ((hs.frames ?? []).length > 0) dispatch({ kind: "handshake", frames: hs.frames });
+      }
+    } catch {
+      // The tail is already published; only an abort ends the recovery.
       signal.throwIfAborted();
-      if ((hs.frames ?? []).length > 0) dispatch({ kind: "handshake", frames: hs.frames });
     }
   }
   dispatch({ kind: "lagged_resolved" });
