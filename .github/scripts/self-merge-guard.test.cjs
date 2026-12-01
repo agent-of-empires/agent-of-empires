@@ -158,7 +158,7 @@ test('rerun picks only the trusted guard job', async () => {
   const cases = [
     { name: 'skips spoof, reruns trusted', checks: [{ id: 10, run: 1 }, { id: 20, run: 2 }], rerun: [20] },
     { name: 'skips PR-run copy of the guard', checks: [{ id: 30, run: 3 }], rerun: [] },
-    { name: 'waits for a running job', checks: [{ id: 20, run: 2, status: 'in_progress', finishes: 2 }], rerun: [20], polls: 2 },
+    { name: 'waits for a running guard run', checks: [{ id: 20, run: 2, status: 'in_progress', finishes: 2 }], rerun: [20], polls: 2 },
     { name: 'gives up after the deadline', checks: [{ id: 20, run: 2, status: 'in_progress', finishes: 99 }], rerun: [], failed: true },
     { name: 'other app', checks: [{ id: 20, run: 2, app: 'evil' }], rerun: [] },
     { name: 'none', checks: [], rerun: [] },
@@ -169,17 +169,20 @@ test('rerun picks only the trusted guard job', async () => {
     let slept = 0;
     let message = null;
     const reads = {};
-    const job = c => {
-      reads[c.id] = (reads[c.id] ?? 0) + 1;
-      const done = !c.status || reads[c.id] > c.finishes;
-      return { id: c.id, run_id: c.run, status: done ? 'completed' : c.status };
+    // Jobs always report completed; only their run may still be open.
+    const workflowRun = runId => {
+      const c = checks.find(x => x.run === runId);
+      reads[runId] = (reads[runId] ?? 0) + 1;
+      const done = !c?.status || reads[runId] > c.finishes;
+      return { id: runId, ...runs[runId], status: done ? 'completed' : c.status };
     };
     const github = {
       rest: {
         checks: { listForRef: () => {} },
         actions: {
-          getJobForWorkflowRun: async ({ job_id }) => ({ data: job(checks.find(c => c.id === job_id)) }),
-          getWorkflowRun: async ({ run_id }) => ({ data: runs[run_id] }),
+          getJobForWorkflowRun: async ({ job_id }) =>
+            ({ data: { id: job_id, run_id: checks.find(c => c.id === job_id).run, status: 'completed' } }),
+          getWorkflowRun: async ({ run_id }) => ({ data: workflowRun(run_id) }),
           reRunJobForWorkflowRun: async ({ job_id }) => { rerunJobs.push(job_id); },
         },
       },

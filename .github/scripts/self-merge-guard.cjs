@@ -179,16 +179,17 @@ async function rerun({ github, context, core, sleep = ms => new Promise(r => set
     const { data: job } = await github.rest.actions.getJobForWorkflowRun({ ...context.repo, job_id: check.id });
     const { data: guardRun } = await github.rest.actions.getWorkflowRun({ ...context.repo, run_id: job.run_id });
     if (guardRun.path !== WORKFLOW_PATH || guardRun.event !== 'pull_request_target') continue;
-    // A running job may have read reviews before this one landed: wait, then re-run.
-    let current = job;
+    // A running guard may have read reviews before this one landed. Wait for
+    // its run, not just the job: GitHub refuses re-runs while the run is open.
+    let current = guardRun;
     const deadline = now() + RERUN_DEADLINE_MS;
     while (current.status !== 'completed') {
       if (now() >= deadline) {
-        core.setFailed(`Guard job ${job.id} did not finish; re-run it by hand.`);
+        core.setFailed(`Guard run ${guardRun.id} did not finish; re-run the guard job by hand.`);
         return;
       }
       await sleep(RERUN_POLL_MS);
-      ({ data: current } = await github.rest.actions.getJobForWorkflowRun({ ...context.repo, job_id: job.id }));
+      ({ data: current } = await github.rest.actions.getWorkflowRun({ ...context.repo, run_id: job.run_id }));
     }
     await github.rest.actions.reRunJobForWorkflowRun({ ...context.repo, job_id: job.id });
     core.info(`Re-ran guard job ${job.id} for ${ref}.`);
