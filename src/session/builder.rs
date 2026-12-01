@@ -1466,9 +1466,7 @@ pub mod structured {
         let resolved = registry
             .resolve_spec(&picked, &config.session)
             .map_err(|e| {
-                StructuredChoiceError::NotCapable(format!(
-                    "invalid [session.agent_acp_cmd] for `{agent}`: {e}"
-                ))
+                StructuredChoiceError::NotCapable(format!("cannot start `{picked}`: {e}"))
             })?
             .ok_or_else(|| {
                 StructuredChoiceError::NotCapable(format!(
