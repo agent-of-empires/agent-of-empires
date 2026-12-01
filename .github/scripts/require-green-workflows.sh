@@ -3,7 +3,7 @@
 #
 # Usage: GH_TOKEN=... GITHUB_REPOSITORY=owner/repo require-green-workflows.sh <sha>
 # Waits for runs still in progress. WAIT_TIMEOUT_SECONDS (default 1800) bounds
-# the wait per workflow and POLL_SECONDS (default 30) the poll interval.
+# the wait and POLL_SECONDS (default 30) the poll interval.
 set -euo pipefail
 
 SHA="${1:?usage: $0 <sha>}"
@@ -32,49 +32,62 @@ latest_run() {
   return 1
 }
 
-check() {
-  local wf="$1" end line state detail url
-  end=$((SECONDS + TIMEOUT))
-  while :; do
-    if ! line="$(latest_run "$wf")"; then
-      echo "::error::Could not query $wf runs for $SHA (GitHub API error)."
+# Sets state, detail and url for $1. Returns 0 green, 1 terminal failure, 2 pending.
+judge() {
+  local wf="$1" line
+  if ! line="$(latest_run "$wf")"; then
+    echo "::error::Could not query $wf runs for $SHA (GitHub API error)."
+    return 1
+  fi
+  case "$line" in
+    missing) state=missing detail=missing url="" ;;
+    running\ *) read -r state detail url <<<"$line" ;;
+    *) read -r state url <<<"$line"; detail="" ;;
+  esac
+  case "$state" in
+    success) return 0 ;;
+    cancelled)
+      echo "::error::$wf was cancelled on $SHA ($url). Push-group concurrency cancels a run when a newer push lands; rerun the workflow for this SHA, then rerun this job."
       return 1
-    fi
-    case "$line" in
-      missing) state=missing detail=missing url="" ;;
-      running\ *) read -r state detail url <<<"$line" ;;
-      *) read -r state url <<<"$line"; detail="" ;;
-    esac
-    case "$state" in
-      success)
-        echo "$wf is green on $SHA: $url"
-        return 0
-        ;;
-      cancelled)
-        echo "::error::$wf was cancelled on $SHA ($url). Push-group concurrency cancels a run when a newer push lands; rerun the workflow for this SHA, then rerun this job."
-        return 1
-        ;;
-      running | missing) ;;
-      *)
-        echo "::error::$wf concluded '$state' on $SHA ($url). Fix it before releasing."
-        return 1
-        ;;
-    esac
-    if [ "$SECONDS" -ge "$end" ]; then
-      if [ "$state" = missing ]; then
-        echo "::error::No $wf run found for $SHA (push, workflow_dispatch or merge_group). Run it on this commit, then rerun this job."
-      else
-        echo "::error::$wf is still $detail on $SHA after ${TIMEOUT}s ($url)."
-      fi
+      ;;
+    running | missing) return 2 ;;
+    *)
+      echo "::error::$wf concluded '$state' on $SHA ($url). Fix it before releasing."
       return 1
-    fi
-    echo "Waiting for $wf on $SHA (status: $detail)"
-    sleep "$POLL"
-  done
+      ;;
+  esac
 }
 
-rc=0
-for wf in tests.yml ci.yml; do
-  check "$wf" || rc=1
+# Both workflows are judged in every poll, so a rerun during the wait is seen.
+end=$((SECONDS + TIMEOUT))
+while :; do
+  failed=0 pending=0 greens=() waiting=() timeouts=()
+  for wf in tests.yml ci.yml; do
+    rc=0
+    judge "$wf" || rc=$?
+    case "$rc" in
+      0) greens+=("$wf is green on $SHA: $url") ;;
+      2)
+        pending=1
+        waiting+=("Waiting for $wf on $SHA (status: $detail)")
+        if [ "$state" = missing ]; then
+          timeouts+=("::error::No $wf run found for $SHA (push, workflow_dispatch or merge_group). Run it on this commit, then rerun this job.")
+        else
+          timeouts+=("::error::$wf is still $detail on $SHA after ${TIMEOUT}s ($url).")
+        fi
+        ;;
+      *) failed=1 ;;
+    esac
+  done
+  [ "$failed" = 0 ] || exit 1
+  if [ "$pending" = 0 ]; then
+    printf '%s\n' "${greens[@]}"
+    exit 0
+  fi
+  if [ "$SECONDS" -ge "$end" ]; then
+    printf '%s\n' "${timeouts[@]}"
+    exit 1
+  fi
+  printf '%s\n' "${waiting[@]}"
+  sleep "$POLL"
 done
-exit "$rc"
