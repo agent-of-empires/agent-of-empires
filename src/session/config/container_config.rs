@@ -61,6 +61,7 @@ struct AgentConfigMount {
     sqlite_seed_files: &'static [&'static str],
     /// Known native state paths/globs relative to this mount, for resource alias checks.
     native_state_paths: &'static [&'static str],
+    host_process_markers: &'static [&'static str],
 }
 
 /// The sole source-copy registry. Unknown root files never gain copy authority.
@@ -100,6 +101,7 @@ const AGENT_CONFIG_MOUNTS: &[AgentConfigMount] = &[
             "shell-snapshots",
             "tasks",
         ],
+        host_process_markers: &[".in_use", ".last_inuse_sweep"],
     },
     AgentConfigMount {
         tool_name: "opencode",
@@ -116,6 +118,7 @@ const AGENT_CONFIG_MOUNTS: &[AgentConfigMount] = &[
         credential_pairs: &[],
         sqlite_seed_files: &[],
         native_state_paths: &["opencode.db*", "storage", "log", "snapshot"],
+        host_process_markers: &[],
     },
     AgentConfigMount {
         tool_name: "opencode",
@@ -132,6 +135,7 @@ const AGENT_CONFIG_MOUNTS: &[AgentConfigMount] = &[
         credential_pairs: &[],
         sqlite_seed_files: &[],
         native_state_paths: &[],
+        host_process_markers: &[],
     },
     AgentConfigMount {
         tool_name: "codex",
@@ -158,6 +162,7 @@ const AGENT_CONFIG_MOUNTS: &[AgentConfigMount] = &[
             "logs",
             "tmp",
         ],
+        host_process_markers: &[],
     },
     AgentConfigMount {
         tool_name: "gemini",
@@ -182,6 +187,7 @@ const AGENT_CONFIG_MOUNTS: &[AgentConfigMount] = &[
         credential_pairs: &[],
         sqlite_seed_files: &[],
         native_state_paths: &["tmp", "history", "sessions", "cache"],
+        host_process_markers: &[],
     },
     AgentConfigMount {
         tool_name: "vibe",
@@ -198,6 +204,7 @@ const AGENT_CONFIG_MOUNTS: &[AgentConfigMount] = &[
         credential_pairs: &[],
         sqlite_seed_files: &[],
         native_state_paths: &["logs", "sessions", "history"],
+        host_process_markers: &[],
     },
     AgentConfigMount {
         tool_name: "cursor",
@@ -220,6 +227,7 @@ const AGENT_CONFIG_MOUNTS: &[AgentConfigMount] = &[
         credential_pairs: &[],
         sqlite_seed_files: &[],
         native_state_paths: &["chats", "projects", "agent-transcripts", "store.db*"],
+        host_process_markers: &[],
     },
     AgentConfigMount {
         tool_name: "copilot",
@@ -242,6 +250,7 @@ const AGENT_CONFIG_MOUNTS: &[AgentConfigMount] = &[
         credential_pairs: &[],
         sqlite_seed_files: &[],
         native_state_paths: &["session-state", "sessions", "history.jsonl", "logs"],
+        host_process_markers: &[],
     },
     AgentConfigMount {
         tool_name: "pi",
@@ -277,6 +286,7 @@ const AGENT_CONFIG_MOUNTS: &[AgentConfigMount] = &[
         credential_pairs: &[],
         sqlite_seed_files: &[],
         native_state_paths: &["agent/sessions", "agent/pi-debug.log", "agent/tmp"],
+        host_process_markers: &[],
     },
     AgentConfigMount {
         tool_name: "omp",
@@ -355,6 +365,7 @@ const AGENT_CONFIG_MOUNTS: &[AgentConfigMount] = &[
             "agent/debug",
             "agent/crashes",
         ],
+        host_process_markers: &[],
     },
     AgentConfigMount {
         tool_name: "hermes",
@@ -380,6 +391,7 @@ const AGENT_CONFIG_MOUNTS: &[AgentConfigMount] = &[
         // (`seed/hermes/state.rs`), which registers through `register_home`
         // before this list is ever read.
         native_state_paths: &[],
+        host_process_markers: &[],
     },
     AgentConfigMount {
         tool_name: "droid",
@@ -405,6 +417,7 @@ const AGENT_CONFIG_MOUNTS: &[AgentConfigMount] = &[
         ],
         sqlite_seed_files: &[],
         native_state_paths: &["sessions", "history.json", "logs", "cache"],
+        host_process_markers: &[],
     },
     AgentConfigMount {
         tool_name: "kiro",
@@ -421,6 +434,7 @@ const AGENT_CONFIG_MOUNTS: &[AgentConfigMount] = &[
         credential_pairs: &[],
         sqlite_seed_files: &[],
         native_state_paths: &["sessions", "logs", "cache"],
+        host_process_markers: &[],
     },
     AgentConfigMount {
         tool_name: "qwen",
@@ -443,6 +457,7 @@ const AGENT_CONFIG_MOUNTS: &[AgentConfigMount] = &[
         credential_pairs: &[],
         sqlite_seed_files: &[],
         native_state_paths: &["sessions", "tmp", "cache", "history"],
+        host_process_markers: &[],
     },
     AgentConfigMount {
         tool_name: "antigravity",
@@ -478,6 +493,7 @@ const AGENT_CONFIG_MOUNTS: &[AgentConfigMount] = &[
             "cache",
             "logs",
         ],
+        host_process_markers: &[],
     },
     AgentConfigMount {
         tool_name: "kimi",
@@ -494,6 +510,7 @@ const AGENT_CONFIG_MOUNTS: &[AgentConfigMount] = &[
         credential_pairs: &[],
         sqlite_seed_files: &[],
         native_state_paths: &["sessions", "session_index.jsonl", "logs", "cache", "agents"],
+        host_process_markers: &[],
     },
     AgentConfigMount {
         tool_name: "prime-agent",
@@ -510,6 +527,7 @@ const AGENT_CONFIG_MOUNTS: &[AgentConfigMount] = &[
         credential_pairs: &[],
         sqlite_seed_files: &[],
         native_state_paths: &["sessions", "kernel-venv"],
+        host_process_markers: &[],
     },
 ];
 
