@@ -2577,7 +2577,7 @@ pub(super) fn build_children_map() -> HashMap<u32, Vec<u32>> {
 }
 
 /// `pid`'s descendants, or `None` when the process table could not be read.
-pub(super) fn collect_descendant_pids(pid: u32) -> Option<Vec<u32>> {
+pub(super) fn collect_descendant_pids(pid: u32, _deadline: std::time::Instant) -> Option<Vec<u32>> {
     let (children_map, complete) = read_children_map()?;
     if !complete {
         return None;

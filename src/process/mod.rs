@@ -1592,12 +1592,27 @@ const MAX_DESCENDANT_HANDLES: usize = 256;
 /// One deadline for the whole pre-signal descendant scan, so TERM is never delayed past it.
 const DESCENDANT_CAPTURE_BUDGET: Duration = Duration::from_secs(2);
 
+/// A captured descendant: its pid only filters who the group signal already reached; every
+/// signal goes through the incarnation-bound handle.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct Descendant {
+    pid: u32,
+    handle: platform::ProcessHandle,
+}
+
+/// Whether `pid` still sits in the runner's process group. An unreadable group reads as
+/// "not in it", so the descendant is signalled directly.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn in_runner_group(pid: u32, runner: u32) -> bool {
+    i32::try_from(pid).is_ok_and(|pid| unsafe { libc::getpgid(pid) } == runner as i32)
+}
+
 /// A failed discovery is an incomplete census, not a reason to skip group settlement.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn discovery_or_incomplete(
     pid: u32,
-    result: anyhow::Result<(Vec<platform::ProcessHandle>, bool)>,
-) -> (Vec<platform::ProcessHandle>, bool) {
+    result: anyhow::Result<(Vec<Descendant>, bool)>,
+) -> (Vec<Descendant>, bool) {
     result.unwrap_or_else(|error| {
         tracing::warn!(
             target: "process.reap",
@@ -1814,7 +1829,7 @@ impl RunnerProcessGuard {
     /// before any signal: once the group dies, a `setsid` child is reparented and no walk finds
     /// it. Best effort: a process forked after this snapshot is missed.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn capture_descendants(&self) -> anyhow::Result<(Vec<platform::ProcessHandle>, bool)> {
+    fn capture_descendants(&self) -> anyhow::Result<(Vec<Descendant>, bool)> {
         let attested = !self.obsolete
             && self.fingerprint.is_some()
             && runner_birth_identity(self.pid)?
@@ -1822,7 +1837,7 @@ impl RunnerProcessGuard {
         if !attested {
             return Ok((Vec::new(), false));
         }
-        let mut handles: Vec<platform::ProcessHandle> = Vec::new();
+        let mut handles: Vec<Descendant> = Vec::new();
         // Each accepted PID maps to its handle; the runner (`None`) is held by its attestation.
         let mut owned: std::collections::HashMap<u32, Option<usize>> =
             std::collections::HashMap::from([(self.pid, None)]);
@@ -1830,7 +1845,7 @@ impl RunnerProcessGuard {
         let budget = MAX_DESCENDANT_HANDLES.min(platform::descriptor_budget());
         let deadline = Instant::now() + DESCENDANT_CAPTURE_BUDGET;
         // The walk is in parent-first order, so a parent is accepted before its children.
-        let Some(tree) = platform::collect_descendant_pids(self.pid) else {
+        let Some(tree) = platform::collect_descendant_pids(self.pid, deadline) else {
             return Ok((handles, true));
         };
         for pid in tree {
@@ -1861,7 +1876,7 @@ impl RunnerProcessGuard {
             // The edge holds only if the parent incarnation is still alive after the read: a
             // reused PID, or an orphan whose parent exited, fails it and is not signalled.
             let parent_alive = match parent.and_then(|parent| owned.get(&parent)) {
-                Some(Some(index)) => handles[*index].physically_exited().map(|gone| !gone),
+                Some(Some(index)) => handles[*index].handle.physically_exited().map(|gone| !gone),
                 Some(None) => runner_birth_identity(self.pid).map(|birth| {
                     birth.is_some_and(|birth| {
                         Some(process_birth_fingerprint(&birth)) == self.fingerprint
@@ -1872,7 +1887,7 @@ impl RunnerProcessGuard {
             match parent_alive {
                 Ok(true) => {
                     owned.insert(pid, Some(handles.len()));
-                    handles.push(handle);
+                    handles.push(Descendant { pid, handle });
                 }
                 _ => unproven = true,
             }
@@ -1888,15 +1903,19 @@ impl RunnerProcessGuard {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let signal_descendants = |signal: i32| {
             let deadline = Instant::now() + Duration::from_secs(2);
-            for handle in &descendants {
-                let _ = handle.signal_owned(signal, deadline);
+            for descendant in &descendants {
+                // The group TERM already reached members; a second one can cut a shutdown short.
+                if signal == libc::SIGTERM && in_runner_group(descendant.pid, self.pid) {
+                    continue;
+                }
+                let _ = descendant.handle.signal_owned(signal, deadline);
             }
         };
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let descendants_executing = || {
             descendants
                 .iter()
-                .any(|handle| !handle.physically_exited().unwrap_or(false))
+                .any(|descendant| !descendant.handle.physically_exited().unwrap_or(false))
         };
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let (signal_descendants, descendants_executing) = (|_: i32| (), || false);
@@ -2899,6 +2918,30 @@ mod tests {
             !escapee_survives_settle(handler, "sleep 600", Duration::from_secs(1)),
             "a descendant that execed on TERM survived"
         );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn only_a_member_of_the_runner_group_skips_the_direct_term() {
+        use std::os::unix::process::CommandExt as _;
+        let group = unsafe { libc::getpgrp() } as u32;
+        let mut member = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let mut escaped = std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let (member_in, escaped_in) = (
+            in_runner_group(member.id(), group),
+            in_runner_group(escaped.id(), group),
+        );
+        let _ = (member.kill(), escaped.kill());
+        let _ = (member.wait(), escaped.wait());
+        assert!(member_in && !escaped_in);
+        assert!(!in_runner_group(u32::MAX, group));
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
