@@ -3871,6 +3871,19 @@ mod tests {
         let source_identity = std::fs::metadata(source.path()).unwrap();
         let input = source.path().to_str().unwrap();
         let final_dir = super::super::plugins_dir().unwrap().join(id);
+        let backup = final_dir.with_file_name(format!("{id}.bak"));
+        let _installed = RestoreMode(
+            [&final_dir, &backup]
+                .iter()
+                .flat_map(|tree| {
+                    [
+                        tree.to_path_buf(),
+                        tree.join("assets"),
+                        tree.join("assets/nested"),
+                    ]
+                })
+                .collect(),
+        );
         if case == "failed-install" {
             std::fs::write(
                 &manifest,
@@ -3892,19 +3905,6 @@ mod tests {
             }
             return;
         }
-        let backup = final_dir.with_file_name(format!("{id}.bak"));
-        let _installed = RestoreMode(
-            [&final_dir, &backup]
-                .iter()
-                .flat_map(|tree| {
-                    [
-                        tree.to_path_buf(),
-                        tree.join("assets"),
-                        tree.join("assets/nested"),
-                    ]
-                })
-                .collect(),
-        );
         install(input, true, false).await.unwrap();
         assert_eq!(
             std::fs::metadata(final_dir.join("assets/nested"))
