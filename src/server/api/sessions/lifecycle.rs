@@ -2724,6 +2724,10 @@ fn reserve_structured_restart(
             .map_err(LifecycleTargetError::Blocked)?;
         return Err(LifecycleTargetError::Busy.into());
     }
+    // A row a peer shelved since the early check keeps its own refusal.
+    probe
+        .ensure_startable()
+        .map_err(LifecycleTargetError::Blocked)?;
     // The early check ran on an unlocked row; admit_restart swaps the tool, so check first.
     let mut target_row = probe.clone();
     if let Some(target) = body
@@ -3711,6 +3715,10 @@ async fn prepare_agent_session_inner(
             }
             // The early check ran on an unlocked row and a profile that may have changed since.
             if explicit_restart {
+                // A row a peer shelved since the early check keeps its own refusal.
+                probe
+                    .ensure_startable()
+                    .map_err(LifecycleTargetError::Blocked)?;
                 if let Some(message) = host_only_refusal(&probe, body) {
                     // A structured worker was stopped before this check.
                     let effect = if instance.is_structured() {
