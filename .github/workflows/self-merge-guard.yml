@@ -1,14 +1,18 @@
 name: Self-merge guard
 
-# Required check for the self-merge lane; see .github/scripts/self-merge-guard.cjs.
-# Resolving a review thread fires no Actions event: re-run this check after
-# resolving the last one.
+# Required check; see .github/scripts/self-merge-guard.cjs. Review changes reach
+# it through self-merge-guard-relay.yml and self-merge-guard-rerun.yml.
+# Resolving or reopening a review thread fires no event: re-run this check
+# after resolving the last one. A queued entry keeps its pass if a thread is
+# reopened after it entered the queue.
+#
+# pull_request_target runs base-branch code, which reads the PR only through
+# the API. merge_group runs the queued workflow file but loads the script and
+# CODEOWNERS from the base; a PR touching either already fails at PR level.
 
 on:
-  pull_request:
+  pull_request_target: # zizmor: ignore[dangerous-triggers]
     types: [opened, edited, synchronize, reopened, ready_for_review]
-  pull_request_review:
-    types: [submitted, dismissed]
   merge_group:
 
 permissions:
@@ -16,7 +20,7 @@ permissions:
   pull-requests: read
 
 concurrency:
-  group: self-merge-guard-${{ github.event.pull_request.number || github.ref }}
+  group: self-merge-guard-${{ github.event.pull_request.number || github.ref }}-${{ github.event.pull_request.head.sha }}
   cancel-in-progress: true
 
 jobs:
@@ -27,8 +31,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
         with:
+          ref: ${{ github.event.merge_group.base_sha || github.sha }}
           persist-credentials: false
-          sparse-checkout: .github/scripts
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/scripts/
+            /.github/CODEOWNERS
       - uses: actions/github-script@v9.0.0
         with:
           script: |
