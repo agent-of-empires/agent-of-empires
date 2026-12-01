@@ -246,12 +246,19 @@ impl Session {
                         && shared.prompt_in_flight.load(Ordering::Relaxed)
                         && !shared.terminal_claim.claimed()
                     {
-                        // Arm first: a control loss during the send keeps the deadline.
-                        self.request_cancel().await;
+                        // An unconditional cancel arms first, so a control loss
+                        // during the send keeps the deadline; a named one arms
+                        // after, so a failed write leaves the turn unescalated.
+                        if expect.is_none() {
+                            self.request_cancel().await;
+                        }
                         if let Err(e) = self.send_cancel_for(expect).await {
                             shared.turns.release_cancel(claimed);
                             let _ = respond_to.send(Err(control_write_failed(&e)));
                             continue;
+                        }
+                        if expect.is_some() {
+                            self.request_cancel().await;
                         }
                         let _ = respond_to.send(Ok(CancelOutcome::Requested));
                         continue;
