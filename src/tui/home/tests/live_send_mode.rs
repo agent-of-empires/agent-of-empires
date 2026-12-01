@@ -1555,6 +1555,10 @@ fn a_refused_send_keeps_its_text() {
         /// "Reload Failed" is on screen when the send is refused, then clears itself on
         /// recovery; another session's send is refused meanwhile.
         ReloadFailedShowing,
+        /// A paste opens this session's send dialog behind the refusal.
+        SendDialogOpenedBehind,
+        /// Another session's send dialog is opened behind the refusal.
+        OtherSendDialogOpenedBehind,
     }
     for (case, refused, refusal) in [
         (
@@ -1625,6 +1629,16 @@ fn a_refused_send_keeps_its_text() {
             Refused::ReloadFailedShowing,
             NATIVE_UNAVAILABLE,
         ),
+        (
+            "send-dialog-opened-behind-the-refusal",
+            Refused::SendDialogOpenedBehind,
+            NATIVE_UNAVAILABLE,
+        ),
+        (
+            "other-send-dialog-opened-behind-the-refusal",
+            Refused::OtherSendDialogOpenedBehind,
+            NATIVE_UNAVAILABLE,
+        ),
     ] {
         let preparing = matches!(
             refused,
@@ -1636,9 +1650,14 @@ fn a_refused_send_keeps_its_text() {
                 | Refused::GoneWhilePreparing
                 | Refused::InfoDialogShowing
                 | Refused::ReloadFailedShowing
+                | Refused::SendDialogOpenedBehind
+                | Refused::OtherSendDialogOpenedBehind
         );
         if preparing {
-            let sessions = if matches!(refused, Refused::ReloadFailedShowing) {
+            let sessions = if matches!(
+                refused,
+                Refused::ReloadFailedShowing | Refused::OtherSendDialogOpenedBehind
+            ) {
                 2
             } else {
                 1
@@ -1676,6 +1695,42 @@ fn a_refused_send_keeps_its_text() {
                 Refused::InfoDialogShowing => {
                     env.view.info_dialog = Some(InfoDialog::new("Error", refusal));
                     assert!(env.view.take_native_attachment().is_none(), "{case}");
+                }
+                Refused::SendDialogOpenedBehind | Refused::OtherSendDialogOpenedBehind => {
+                    env.view.session_feed.suspend_for_dashboard();
+                    assert!(env.view.take_native_attachment().is_none(), "{case}");
+                    assert!(env.view.info_dialog.is_some(), "{case}: the refusal shows");
+                    // handle_paste isn't gated on the info dialog; its Agent route needs a
+                    // live pane, so open the dialog the way it would, with the pasted text.
+                    let (owner, paste) = match refused {
+                        Refused::SendDialogOpenedBehind => (id.clone(), "more"),
+                        _ => (ids[1].clone(), "x"),
+                    };
+                    env.view.open_send_dialog_for(
+                        owner.clone(),
+                        &owner,
+                        LiveSendTarget::Agent,
+                        Some(paste),
+                    );
+                    let _ = env.view.handle_key(key(KeyCode::Enter), None);
+                    assert!(
+                        env.view.info_dialog.is_none(),
+                        "{case}: the refusal is dismissed"
+                    );
+                    let expected = if owner == id { "hello\nmore" } else { "x" };
+                    assert_eq!(
+                        env.view.handle_key(key(KeyCode::Enter), None),
+                        Some(Action::SendMessage(owner.clone(), expected.into())),
+                        "{case}: the open dialog kept its text, once"
+                    );
+                    if owner != id {
+                        assert_eq!(
+                            send_from_dialog(&mut env, &id, ""),
+                            Some(Action::SendMessage(id.clone(), "hello".into())),
+                            "{case}: the refused text is its session's draft"
+                        );
+                    }
+                    continue;
                 }
                 Refused::ReloadFailedShowing => {
                     let other = ids[1].clone();

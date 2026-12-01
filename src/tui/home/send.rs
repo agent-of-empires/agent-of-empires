@@ -191,7 +191,8 @@ impl HomeView {
     }
 
     /// Closes the info dialog, then reopens a send it refused at delivery with the same text,
-    /// unless its row is trashed: that row is read-only, so the refusal is the end.
+    /// unless its row is trashed: that row is read-only, so the refusal is the end. A send
+    /// dialog opened behind the refusal stays as it is; the refused text is the session's draft.
     pub(super) fn dismiss_info_dialog(&mut self) {
         self.info_dialog = None;
         if let Some((session_id, target, title, message)) = self.refused_send.take() {
@@ -199,6 +200,15 @@ impl HomeView {
                 .get_instance(&session_id)
                 .is_some_and(|inst| inst.is_trashed())
             {
+                return;
+            }
+            if self.send_message_dialog.is_some() {
+                // A dialog opened for this session since the refusal already holds the draft.
+                let for_it = self.pending_send_session.as_deref() == Some(session_id.as_str())
+                    && self.pending_send_target == target;
+                if !for_it {
+                    self.flash_status(format!("Kept your message as a draft for {title}."));
+                }
                 return;
             }
             let label = live_send::format_target_label(&title, &target);
