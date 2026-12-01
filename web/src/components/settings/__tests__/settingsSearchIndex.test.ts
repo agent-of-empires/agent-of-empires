@@ -50,6 +50,20 @@ describe("buildSettingsSearchIndex", () => {
     expect(index.find((h) => h.section === "sandbox")?.tab).toBe("sandbox");
   });
 
+  it("indexes diff, skills and telemetry fields on their own pages, as the palette does", () => {
+    const index = settings(
+      buildSettingsSearchIndex(
+        [
+          descriptor({ section: "diff", field: "context_lines", label: "Context lines" }),
+          descriptor({ section: "skills", field: "auto_propagate", label: "Auto propagate" }),
+          descriptor({ section: "telemetry", field: "enabled", label: "Telemetry" }),
+        ],
+        [tab("diff", "Diff"), tab("skills", "Skills"), tab("telemetry", "Telemetry")],
+      ),
+    );
+    expect(index.map((h) => `${h.section}:${h.tab}`)).toEqual(["diff:diff", "skills:skills", "telemetry:telemetry"]);
+  });
+
   it("honors a known web_tab and falls back to the section tab for an unknown one", () => {
     const index = settings(
       buildSettingsSearchIndex(
