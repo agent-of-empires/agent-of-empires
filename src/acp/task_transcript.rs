@@ -60,15 +60,17 @@ fn terminal_status(status: &str) -> Option<BackgroundTaskStatus> {
     }
 }
 
-/// The `N` of the last `exit code N` in a notification summary; earlier ones
-/// can be quoted command text.
+/// The `N` of a trailing `exit code N` (optionally parenthesised) in a
+/// notification summary. Quoted command text earlier in the summary is ignored.
 fn summary_exit_code(summary: &str) -> Option<i32> {
-    let rest = summary.rsplit_once("exit code ")?.1;
-    let end = rest
-        .char_indices()
-        .find(|&(i, c)| !(c.is_ascii_digit() || (i == 0 && c == '-')))
-        .map_or(rest.len(), |(i, _)| i);
-    rest[..end].parse().ok()
+    let tail = summary.trim_end();
+    let tail = tail.strip_suffix(')').unwrap_or(tail);
+    let code = tail.rsplit_once("exit code ")?.1;
+    let digits = code.strip_prefix('-').unwrap_or(code);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    code.parse().ok()
 }
 
 /// Called each time a tailer has scanned everything written so far and is
@@ -778,6 +780,34 @@ mod tests {
                 ),
                 Completed,
                 Some(0),
+            ),
+            (
+                "quoted command text, no reported code",
+                line(
+                    "stopped",
+                    Some(r#"Background command \"make exit code 7 check\" was stopped"#),
+                    None,
+                ),
+                Stopped,
+                None,
+            ),
+            (
+                "quoted command text then real code",
+                line(
+                    "failed",
+                    Some(
+                        r#"Background command \"make exit code 7 check\" failed with exit code 3"#,
+                    ),
+                    None,
+                ),
+                Failed,
+                Some(3),
+            ),
+            (
+                "trailing garbage after digits",
+                line("failed", Some("failed with exit code 2oops"), None),
+                Failed,
+                None,
             ),
             (
                 "malformed",
