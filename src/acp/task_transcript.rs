@@ -8,7 +8,8 @@
 //! transcript Claude Code writes itself: a `<task-notification>` naming the
 //! task id and a terminal `<status>` lands there the moment the task ends.
 //! The transcript is followed through the shared file watcher, so nothing
-//! polls while it is quiet.
+//! polls while it is quiet. The outcome uses the `background_task` primitive's
+//! vocabulary; decoding it moves to plugin-claude with #6387.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -21,8 +22,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::time::Timestamp;
 
+use crate::acp::aoe_meta::TaskOutcome;
 use crate::acp::background_agent::TailerStart;
-use crate::acp::state::{BackgroundTaskLaunch, BackgroundTaskStatus, Event};
+use crate::acp::state::{BackgroundTaskLaunch, Event};
 use crate::acp::workflow_journal::WorkflowJournal;
 use crate::file_watch::{FileMatcher, FileWatchService, WatchSpec};
 
@@ -44,20 +46,14 @@ pub(crate) const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 /// How a task ended, from its terminal notification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TaskEnd {
-    status: BackgroundTaskStatus,
+    status: TaskOutcome,
     exit_code: Option<i32>,
     ended_at: Timestamp,
 }
 
 /// The `<status>` values after which a task will not report again.
-fn terminal_status(status: &str) -> Option<BackgroundTaskStatus> {
-    match status {
-        "completed" => Some(BackgroundTaskStatus::Completed),
-        "failed" => Some(BackgroundTaskStatus::Failed),
-        "stopped" => Some(BackgroundTaskStatus::Stopped),
-        "killed" => Some(BackgroundTaskStatus::Killed),
-        _ => None,
-    }
+fn terminal_status(status: &str) -> Option<TaskOutcome> {
+    serde_json::from_value(serde_json::Value::from(status)).ok()
 }
 
 /// The `N` of a trailing `exit code N` (optionally parenthesised) in a
@@ -101,7 +97,7 @@ fn terminal_notification(line: &str, task_id: &str, tool_call_id: &str) -> Optio
         _ => None,
     };
     let content = content?;
-    let matches = |text: &str| -> Option<(BackgroundTaskStatus, Option<i32>)> {
+    let matches = |text: &str| -> Option<(TaskOutcome, Option<i32>)> {
         let body = text.trim_start().strip_prefix("<task-notification>")?;
         let (body, _) = body.split_once("</task-notification>")?;
         let body = body
@@ -309,7 +305,7 @@ impl TaskTailer {
             let end = tokio::select! {
                 () = owner.cancellation.cancelled() => return,
                 () = owner.stop.cancelled() => Some(TaskEnd {
-                    status: BackgroundTaskStatus::Stopped,
+                    status: TaskOutcome::Stopped,
                     exit_code: None,
                     ended_at: Timestamp::now(),
                 }),
@@ -327,7 +323,7 @@ impl TaskTailer {
             // A stop that landed after tracking gave up still ends the task.
             let end = end.or_else(|| {
                 owner.stop.is_cancelled().then(|| TaskEnd {
-                    status: BackgroundTaskStatus::Stopped,
+                    status: TaskOutcome::Stopped,
                     exit_code: None,
                     ended_at: Timestamp::now(),
                 })
@@ -337,7 +333,7 @@ impl TaskTailer {
                     .send(Event::BackgroundTaskFinished {
                         task_id: self.task_id.clone(),
                         // With no end seen, the status stays unknown.
-                        status: end.map(|e| e.status),
+                        status: end.map(|e| e.status.into()),
                         exit_code: end.and_then(|e| e.exit_code),
                         ended_at: end.map(|e| e.ended_at),
                     })
@@ -558,6 +554,7 @@ fn scan_chunk(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::acp::state::BackgroundTaskStatus;
     use std::io::Write;
     use tokio::sync::mpsc::{Receiver, Sender, UnboundedReceiver};
 
@@ -732,7 +729,7 @@ mod tests {
 
     #[test]
     fn a_terminal_notification_reports_its_status_and_summary_exit_code() {
-        use BackgroundTaskStatus::*;
+        use TaskOutcome::*;
         let line = |status: &str, summary: Option<&str>, result: Option<&str>| {
             let summary = summary
                 .map(|s| format!("<summary>{s}</summary>\\n"))

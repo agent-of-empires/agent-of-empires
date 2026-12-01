@@ -1,6 +1,6 @@
 # ACP primitive contract (`_meta.aoe`)
 
-Core consumes generic `_meta.aoe` primitives plus standard ACP. Anything specific to one agent's own `_meta` is translated into these primitives outside core, usually by a plugin-shipped proxy sitting between the worker and the adapter. The wire shape is published as [`assets/aoe-meta-v2.schema.json`](../../../assets/aoe-meta-v2.schema.json), generated from `src/acp/aoe_meta/`.
+Core consumes generic `_meta.aoe` primitives plus standard ACP. Anything specific to one agent's own `_meta` is translated into these primitives outside core, usually by a plugin-shipped proxy sitting between the worker and the adapter. The wire shape is published as [`assets/aoe-meta-v3.schema.json`](../../../assets/aoe-meta-v3.schema.json), generated from `src/acp/aoe_meta/`.
 
 ## Three versions
 
@@ -10,9 +10,9 @@ Each moves independently.
 |---|---|---|
 | Manifest `api_version` | plugin manifest | What the plugin may declare. |
 | Proxy protocol version | `_meta.aoe.proxy.protocol_version` | The proxy process and hello contract. Core speaks `1`. |
-| Primitive schema version | `_meta.aoe.v`, `_meta.aoe.proxy.primitive_schema_version` | The shape of the primitives below. Core speaks `2`. |
+| Primitive schema version | `_meta.aoe.v`, `_meta.aoe.proxy.primitive_schema_version` | The shape of the primitives below. Core speaks `3`. |
 
-A frame or hello naming a version core does not speak is rejected. Adding a primitive bumps the primitive schema version, and core speaks only the current one: there is no v1 support.
+A frame or hello naming a version core does not speak is rejected. Every primitive rejects unknown fields, so adding a primitive or a field to one bumps the primitive schema version. Core speaks only the current one.
 
 ## Hello
 
@@ -23,7 +23,7 @@ A proxy adds `_meta.aoe.proxy = {plugin_id, protocol_version, primitive_schema_v
 `_meta.aoe` on a `session/update` or tool call:
 
 ```json
-{"v": 2, "key": "call-17", "parent_tool_call": "call-3"}
+{"v": 3, "key": "call-17", "parent_tool_call": "call-3"}
 ```
 
 - `key` is an idempotency key. A repeat is dropped, among the last 4096 keys of a native session; a reset starts a fresh key space. A proxy must not replay a key older than that window.
@@ -43,12 +43,12 @@ A `session/update` with no `_meta.aoe` is an unanchored adapter frame: it is cou
 
 Read on any update kind, and forbidden together with `ephemeral: true`. Replayed history emits none of them and takes no lease from them.
 
-- `background_task: {id, state: started|ended, ttl_ms}`: emits `BackgroundTaskStarted` or `BackgroundTaskFinished`. It is listed as a commandless row in the panel's shells group, labelled with its id, and keeps the session `Running` until it ends.
+- `background_task: {id, state: started|ended, ttl_ms, status, exit_code}`: emits `BackgroundTaskStarted` or `BackgroundTaskFinished`. It is listed as a commandless row in the panel's shells group, labelled with its id, and keeps the session `Running` until it ends. On `ended`, the optional `status` (`completed`, `failed`, `stopped` or `killed`) and integer `exit_code` record how it finished; without a `status` it folds as `completed`.
 - `workflow_run: {id, state: started|ended, ttl_ms, progress: {label, completed, total}}`: emits `WorkflowRunStarted`, `WorkflowRunProgress` and `WorkflowRunFinished`. Open runs keep the session `Running` and clear on `ended`, a conversation reset or a clear.
 - `wakeup: {at, reason}`: emits `WakeupScheduled`. `at` is an absolute RFC 3339 time, never a delay.
 - `monitor: {description}`: emits `MonitorArmed`.
 
-`started` requires `ttl_ms` (1 to 3,600,000) and `ended` forbids it. `completed` may not exceed `total`. Ids must not be blank.
+`started` requires `ttl_ms` (1 to 3,600,000) and `ended` forbids it. `status` and `exit_code` are allowed on `ended` only, and any other `status` value is a malformed frame. `completed` may not exceed `total`. Ids must not be blank.
 
 A `started` repeated for an id that is still open renews the task lease and emits no `Started` again (a `workflow_run` renewal still emits its `progress`).
 
