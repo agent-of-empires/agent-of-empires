@@ -435,7 +435,7 @@ pub fn validate_declared(
     let Ok(parsed) = semver::Version::parse(raw) else {
         return Err(unparseable(info.name.clone(), raw.to_string(), min));
     };
-    if parsed < *min {
+    if parsed.cmp_precedence(min).is_lt() {
         return Err(StartupError::IncompatibleAgentVersion {
             package_name: info.name.clone(),
             installed: parsed.to_string(),
@@ -468,7 +468,7 @@ pub fn supports_steering_declared(compat: &DeclaredCompat, init: &InitializeResp
     init.agent_info
         .as_ref()
         .and_then(|info| semver::Version::parse(info.version.trim()).ok())
-        .is_some_and(|version| version >= *floor)
+        .is_some_and(|version| version.cmp_precedence(floor).is_ge())
 }
 
 /// Whether AoE may steer this agent's running turn via the
@@ -609,6 +609,16 @@ mod tests {
             let got = validate_declared(&compat, &init(info)).err();
             assert_eq!(got.as_ref().map(|e| e.kind()), want, "{info:?}");
         }
+        // Build metadata does not change precedence, in the adapter floor or the steering floor.
+        let with_build = declared(Some("acme-adapter"), Some("2.0.0+b1"), Some("2.1.0+b1"));
+        assert!(validate_declared(&with_build, &init(Some(("acme-adapter", "2.0.0")))).is_ok());
+        let advertised = init(Some(("acme-adapter", "2.1.0"))).meta(
+            serde_json::json!({ "steering": { "supported": true } })
+                .as_object()
+                .cloned()
+                .unwrap(),
+        );
+        assert!(supports_steering_declared(&with_build, &advertised));
         // Without a declared floor, an empty version passes; a missing identity does not.
         let unfloored = declared(Some("acme-adapter"), None, None);
         assert!(validate_declared(&unfloored, &init(Some(("acme-adapter", "")))).is_ok());
