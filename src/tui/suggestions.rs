@@ -1476,12 +1476,18 @@ impl SuggestionsView {
             units.retain(|unit| unit != "Esc back");
         }
         let (body, footer_area, list_area, detail_area) = split(&units);
+        // The divider row is drawn above the text, so only the rect below it holds
+        // the detail and counts as the detail for the wheel.
+        let detail_text = Rect {
+            y: detail_area.y + 1,
+            height: detail_area.height.saturating_sub(1),
+            ..detail_area
+        };
         self.list_area.set(list_area);
-        self.detail_area.set(detail_area);
+        self.detail_area.set(detail_text);
         // The hints above can add a footer row, so the limit follows the final viewport.
-        let visible = detail_area.height.saturating_sub(1) as usize;
         self.detail_scroll_max
-            .set(detail_rows.saturating_sub(visible) as u16);
+            .set(detail_rows.saturating_sub(detail_text.height as usize) as u16);
 
         if self.help {
             let key_width = self
@@ -1535,11 +1541,7 @@ impl SuggestionsView {
                 Paragraph::new(detail)
                     .wrap(Wrap { trim: false })
                     .scroll((self.detail_scroll, 0)),
-                Rect {
-                    y: detail_area.y + 1,
-                    height: detail_area.height.saturating_sub(1),
-                    ..detail_area
-                },
+                detail_text,
             );
         }
         footer.insert(0, Line::from(""));
@@ -3120,6 +3122,11 @@ mod tests {
             list.height > 0 && detail.height > 0,
             "the render records both areas"
         );
+        assert_eq!(
+            detail.y,
+            list.y + list.height + 1,
+            "the divider row above the text is not the detail"
+        );
         // Focused, so the paging hints are added after the first split; the limit
         // still has to reach the last detail row.
         let max = rig.view.detail_scroll_max.get();
@@ -3162,6 +3169,13 @@ mod tests {
         );
         assert!(rig.view.handle_wheel(false, list_cell.0, list_cell.1));
         assert_eq!(rig.view.selected, 0, "and back up");
+
+        assert!(rig.view.handle_wheel(true, detail.x + 1, detail.y - 1));
+        assert_eq!(
+            rig.view.selected, 1,
+            "the divider row above the text moves the selection"
+        );
+        assert_eq!(rig.view.detail_scroll, 0);
     }
 
     #[test]
