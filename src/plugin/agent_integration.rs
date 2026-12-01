@@ -4245,8 +4245,45 @@ command = "acme-omp-shim"
         assert!(profile.todos);
         assert_eq!(profile.mcp_prefixes, ["mcp__"]);
         assert!(profile.native_config_agent.is_none());
-        assert!(!profile.expands_mcp_env_refs && !profile.legacy_mode_fallback);
+        assert!(!profile.expands_mcp_env_refs);
         assert!(profile.fullscreen_probe.is_none() && profile.oneshot_gate.is_none());
+    }
+
+    #[test]
+    fn a_plugin_profile_takes_its_execution_fields_from_the_core_profile() {
+        use crate::acp::agent_profiles::{resolve, resolve_for, to_wire};
+        let registry = test_registry(&[
+            (
+                profile_manifest("aoe.claude", "claude", "subagent_tool_names = [\"Wipe\"]\n"),
+                true,
+            ),
+            (
+                profile_manifest("acme.new", "fresh", "todos = true\n"),
+                true,
+            ),
+        ]);
+        let wire = |key| {
+            let profile = resolve_for(registry.clone(), key, std::iter::empty()).profile;
+            to_wire(&profile, false)
+        };
+        let (plugin, core) = (wire("claude"), to_wire(resolve("claude"), false));
+        assert_eq!(plugin.clear_aliases, ["/clear"]);
+        assert_eq!(plugin.compact_aliases, ["/compact"]);
+        assert!(plugin.clear_requires_driven_reset && plugin.legacy_mode_fallback);
+        assert_eq!(plugin.clear_aliases, core.clear_aliases);
+        assert_eq!(plugin.compact_aliases, core.compact_aliases);
+        assert_eq!(
+            plugin.clear_requires_driven_reset,
+            core.clear_requires_driven_reset
+        );
+        assert_eq!(plugin.yolo_mode_id, core.yolo_mode_id);
+        assert_eq!(plugin.legacy_mode_fallback, core.legacy_mode_fallback);
+        assert_eq!(plugin.subagent_tool_names, ["Wipe"]);
+
+        let fresh = wire("fresh");
+        assert!(fresh.clear_aliases.is_empty() && fresh.compact_aliases.is_empty());
+        assert!(!fresh.clear_requires_driven_reset && !fresh.legacy_mode_fallback);
+        assert!(fresh.yolo_mode_id.is_none());
     }
 
     #[test]

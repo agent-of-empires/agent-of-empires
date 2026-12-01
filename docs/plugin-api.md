@@ -150,7 +150,7 @@ For reply-enabled integrations, the provider report's `reply_keys` must contain 
 
 A custom agent the user configures with the same name as a plugin's tool shadows that tool, so the plugin's profile does not apply to it.
 
-The declaration replaces the client profile for the tool in full. A field it omits takes the neutral default, not a value from the host's profile for that agent: lists are empty, flags are off, there is no `/clear` alias, and an omitted or empty `mcp_prefixes` is `["mcp__"]`. A plugin that replaces a bundled fallback such as Claude therefore restates every field it needs. The daemon keeps recognizing the host's own `/clear` for execution either way.
+The declaration replaces the client profile for the tool in full. A presentation field it omits takes the neutral default, not a value from the host's profile for that agent: lists are empty, flags are off, and an omitted or empty `mcp_prefixes` is `["mcp__"]`. A plugin that replaces a bundled fallback such as Claude therefore restates every presentation field it needs. The reset and compact aliases, driven reset, YOLO mode id and legacy mode fallback are never declared: clients get the host's own profile values for the agent id, the ones the daemon executes with.
 
 A profile only changes the payload the web dashboard and TUI receive. The daemon keeps executing prompts (reset aliases, queue batching) with the host's own profile for the agent id, and a profile never makes an agent reviewed or affects approval-mode classification. A plugin profile gains that role once the resolved ACP implementation supplies provenance (#5319).
 

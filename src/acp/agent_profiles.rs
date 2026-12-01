@@ -235,16 +235,23 @@ impl AgentProfile {
         }
     }
 
-    /// A plugin's declaration. Fields a declaration cannot carry keep the base values, so a
-    /// plugin never inherits host-trust settings from a core profile.
+    /// A plugin's declaration. The reset, compact, YOLO and legacy-mode fields come from
+    /// `resolve(key)`, the profile the daemon executes with. Other fields a declaration cannot
+    /// carry keep the base values, so a plugin never inherits host-trust settings.
     fn from_declaration(
         key: &str,
         decl: &aoe_plugin_api::agent_integration::AgentProfileDeclaration,
     ) -> Self {
         let cards = &decl.card_aliases;
         let titles = &decl.special_titles;
+        let executed = resolve(key);
         Self {
             key: key.to_string(),
+            clear_aliases: executed.clear_aliases.clone(),
+            compact_aliases: executed.compact_aliases.clone(),
+            clear_requires_driven_reset: executed.clear_requires_driven_reset,
+            yolo_mode_id: executed.yolo_mode_id.clone(),
+            legacy_mode_fallback: executed.legacy_mode_fallback,
             parent_meta_namespaces: decl.parent_meta_namespaces.clone(),
             supports_exit_plan_mode: decl.supports_exit_plan_mode,
             supports_wakeup_tools: decl.supports_wakeup_tools,

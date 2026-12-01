@@ -23,19 +23,16 @@ pub(crate) fn session_response_from_instance(inst: &Instance) -> SessionResponse
     );
     response.context_resume = Some(context_resume_with(inst, load));
     // Only a plugin profile can be shadowed by a custom agent, so only then read the config.
-    let registry = crate::plugin::registry();
     let key = agent_key(inst);
-    if crate::acp::agent_profiles::resolve_for(registry.clone(), key, std::iter::empty()).source
-        == crate::acp::agent_profiles::ProfileSource::Plugin
-    {
+    if crate::acp::agent_profiles::resolve_undeclared(key).is_none() {
         response.agent_profile = crate::acp::agent_profiles::wire_for(
-            registry,
+            crate::plugin::registry(),
             key,
             crate::acp::agent_profiles::custom_agent_names(load().session()),
             &crate::json_probe::Memo::default(),
         );
+        response.claude_fullscreen = inst.tool == "claude" && response.agent_profile.fullscreen;
     }
-    response.claude_fullscreen = inst.tool == "claude" && response.agent_profile.fullscreen;
     response
 }
 
