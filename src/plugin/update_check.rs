@@ -151,8 +151,22 @@ async fn github_available(
     match reference {
         Some(_) => Ok((!reported_commit.eq_ignore_ascii_case(&current_commit))
             .then(|| short(&reported_commit))),
-        None => Ok(is_newer_version(&version, &locked.version).then_some(version)),
+        None => Ok(release_is_newer(
+            &version,
+            &locked.version,
+            !reported_commit.eq_ignore_ascii_case(&current_commit),
+        )
+        .then_some(version)),
     }
+}
+
+/// Whether the fetched release is an update of the locked one. A manifest may
+/// declare a version semver cannot order (`1.0`, `1.1`), which installs and
+/// updates fine, so a release that moved to a new commit counts there instead of
+/// being hidden behind a comparison that cannot say which is newer.
+fn release_is_newer(version: &str, locked_version: &str, commit_moved: bool) -> bool {
+    is_newer_version(version, locked_version)
+        || (commit_moved && !crate::update::versions_are_orderable(version, locked_version))
 }
 
 /// The fetched candidate's version, or `None` when the update path would refuse
@@ -195,6 +209,23 @@ fn short(commit: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_moved_release_survives_an_unorderable_version() {
+        assert!(
+            release_is_newer("1.1", "1.0", true),
+            "a release that moved is an update however its version reads"
+        );
+        assert!(
+            !release_is_newer("1.1", "1.0", false),
+            "an unorderable version that did not move is not an update"
+        );
+        assert!(release_is_newer("1.1.0", "1.0.0", false));
+        assert!(
+            !release_is_newer("1.0.0", "1.0.0", true),
+            "an ordered pair the comparator rejects stays current"
+        );
+    }
 
     #[tokio::test]
     async fn errors_are_redacted() {

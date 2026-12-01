@@ -676,6 +676,68 @@ async fn outdated_advertises_only_featured_pinned_releases() {
     std::env::remove_var("AOE_UPDATE_API_BASE");
 }
 
+/// A manifest version semver cannot order (`1.0`, then `1.1`) still installs
+/// and updates through the same featured gate, so a release that moved has to
+/// stay discoverable: the version comparison cannot call it newer, and hiding
+/// it would leave the user on the old release with no automatic update.
+#[tokio::test]
+#[serial]
+async fn outdated_reports_a_partial_version_release_that_moved() {
+    let _home = isolate();
+    let id = "agent-of-empires.partial";
+    let base = tempfile::tempdir().unwrap();
+    let manifest = |version: &str| {
+        format!("id = \"{id}\"\nname = \"Partial\"\nversion = \"{version}\"\napi_version = 2\n")
+    };
+    let source = "gh:agent-of-empires/partial";
+    make_bare_repo(
+        base.path(),
+        "agent-of-empires",
+        "partial",
+        &[("aoe-plugin.toml", &manifest("1.0"))],
+    );
+    tag_bare_repo(base.path(), "agent-of-empires", "partial", "v1.0", false);
+    let work = base.path().join("work");
+    let v1_hash = agent_of_empires::plugin::integrity::tree_hash(&work).unwrap();
+    write_featured_versions(base.path(), id, source, &[("1.0", v1_hash.as_str())]);
+    let v1_server = spawn_latest_release("agent-of-empires", "partial", "v1.0").await;
+    install::install(source, true, false).await.unwrap();
+    v1_server.abort();
+
+    push_new_commit(
+        base.path(),
+        "agent-of-empires",
+        "partial",
+        &[("aoe-plugin.toml", &manifest("1.1"))],
+    );
+    tag_bare_repo(base.path(), "agent-of-empires", "partial", "v1.1", false);
+    let v2_hash = agent_of_empires::plugin::integrity::tree_hash(&work).unwrap();
+    write_featured_versions(
+        base.path(),
+        id,
+        source,
+        &[("1.1", v2_hash.as_str()), ("1.0", v1_hash.as_str())],
+    );
+    let server = spawn_latest_release("agent-of-empires", "partial", "v1.1").await;
+
+    let status = status_of(id).await;
+    assert_eq!(status.current, "1.0", "{status:?}");
+    assert_eq!(status.available.as_deref(), Some("1.1"), "{status:?}");
+    assert!(status.needs_update, "{status:?}");
+
+    install::update(id, true).await.unwrap();
+    assert_eq!(Lockfile::load().unwrap().get(id).unwrap().version, "1.1");
+    assert!(
+        !status_of(id).await.needs_update,
+        "the moved release is current once installed"
+    );
+
+    server.abort();
+    std::env::remove_var("AOE_FEATURED_INDEX_PATH");
+    std::env::remove_var("AOE_GITHUB_CLONE_BASE");
+    std::env::remove_var("AOE_UPDATE_API_BASE");
+}
+
 #[tokio::test]
 #[serial]
 async fn featured_reserved_namespace_loads_after_tree_mutating_build() {
