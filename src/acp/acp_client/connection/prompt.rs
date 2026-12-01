@@ -521,15 +521,21 @@ impl Session {
                 }
                 let claimed = self.shared.turns.current();
                 info!(target: "acp.protocol", "sending session/cancel during in-flight prompt");
-                // Only the first cancel arms escalation and tells the UI. Arm it
-                // before the send, so a control loss during it keeps the deadline.
-                if !turn.flags.cancelling {
+                // Only the first cancel arms escalation and tells the UI. An
+                // unconditional cancel arms before the send, so a control loss
+                // during it keeps the deadline; a named one arms after, so a
+                // failed write leaves the turn running and unescalated.
+                let arm_first = expect.is_none();
+                if arm_first && !turn.flags.cancelling {
                     turn.start_cancel_grace(self.request_cancel().await);
                 }
                 if let Err(e) = self.send_cancel_for(expect).await {
                     self.shared.turns.release_cancel(claimed);
                     let _ = respond_to.send(Err(control_write_failed(&e)));
                     return Ok(Flow::Continue);
+                }
+                if !arm_first && !turn.flags.cancelling {
+                    turn.start_cancel_grace(self.request_cancel().await);
                 }
                 let _ = respond_to.send(Ok(CancelOutcome::Requested));
             }

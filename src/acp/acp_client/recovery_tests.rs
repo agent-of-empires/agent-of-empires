@@ -528,6 +528,61 @@ async fn a_named_cancel_of_an_agent_turn_reports_a_failed_runner_write() {
     assert_eq!(state.turns.current(), Some(live));
 }
 
+/// A named cancel of a prompted turn whose runner write fails leaves the turn
+/// unescalated: no deadline and no published cancel state survive to stop it.
+#[tokio::test]
+async fn a_failed_named_cancel_of_a_prompted_turn_arms_no_escalation() {
+    let _env = crate::session::test_support::EnvGuard::read_lock();
+    let mut runner = Runner::new();
+    let mut first = runner.attach(false).await;
+    let state = Arc::clone(&first.reattach.as_ref().unwrap().state);
+    first.send_prompt("run", &[]).await.unwrap();
+    assert!(matches!(runner.frame().await, ControlBody::Prompt { .. }));
+    let live = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(live) = first.turns().current() {
+                return live;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the prompted turn must start");
+    // The cancel is parked at the send gate while the runner goes, so its
+    // write fails.
+    let gate = state.cancel_send_gate.write().await;
+    let lose_runner = async {
+        timeout(Duration::from_secs(5), async {
+            while !state.turns.is_cancelling(live) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the cancel must claim the turn");
+        runner.send.send(None).await.unwrap();
+        timeout(Duration::from_secs(5), async {
+            while first.control_loss().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the client must see the runner go");
+        drop(gate);
+    };
+    let (outcome, ()) = tokio::join!(first.cancel_prompt(Some(live)), lose_runner);
+    assert!(
+        matches!(outcome, Err(AcpError::AgentExited | AcpError::NotRunning)),
+        "{outcome:?}"
+    );
+    assert!(
+        state.cancel_deadline.lock().unwrap().is_none(),
+        "a failed named cancel must not leave an escalation deadline"
+    );
+    while let Ok(Some(event)) = timeout(Duration::from_millis(200), first.next_event()).await {
+        assert!(!matches!(event, Event::CancelRequested { .. }), "{event:?}");
+    }
+}
+
 /// A named cancel of an agent-initiated turn ends only the turn it claimed:
 /// one that begins while the control write is in flight keeps its identity.
 #[tokio::test]
