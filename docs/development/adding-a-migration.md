@@ -13,7 +13,7 @@ To add one:
 1. Create `src/migrations/vNNN_description.rs` with a `pub fn run() -> anyhow::Result<()>`.
 2. In `src/migrations/mod.rs`: add `mod vNNN_description;`, bump `CURRENT_VERSION`, and append `(NNN, "description", vNNN_description::run)` to `MIGRATIONS`.
 
-Migrations must be idempotent, use `tracing::info!`, gate platform-specific ones with `#[cfg(target_os = "...")]`, and be tested by hand-crafting the old state. Each stable release also adds the app dir it wrote under `tests/fixtures/app-dirs/`, which `tests/integration/migration_pipeline.rs` upgrades to the current schema.
+Migrations must be idempotent, use `tracing::info!`, gate platform-specific ones with `#[cfg(target_os = "...")]`, and be tested by hand-crafting the old state. Each stable release also adds the app dir it wrote under `tests/fixtures/app-dirs/`. The tests in `tests/integration/migration_pipeline.rs` are hard-coded to `v1.26.0`, so a new release's directory is not discovered: add a test case for it there.
 
 Do not reuse a published migration number for a different transformation. When integrating divergent schema histories, preserve the published meaning and add idempotent reconciliation steps newer than both histories. Test upgrades from each history and a second run over the migrated state.
 
