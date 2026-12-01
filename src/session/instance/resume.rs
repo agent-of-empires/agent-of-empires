@@ -352,8 +352,20 @@ impl Instance {
         &mut self,
         storage: &dyn crate::session::SessionStore,
     ) -> Result<()> {
-        self.stop_and_flush_poller_lifecycle_locked(storage)?;
-        self.capture_omp_before_restart(storage)
+        self.recovered_fork_child = None;
+        let was_fork = matches!(self.resume_intent, ResumeIntent::Fork { .. });
+        let captured = self
+            .stop_and_flush_poller_lifecycle_locked(storage)
+            .and_then(|()| self.capture_omp_before_restart(storage));
+        self.note_recovered_fork_child(was_fork);
+        captured
+    }
+
+    /// Remember the child that settled a pending fork, so the resume policy keeps it.
+    fn note_recovered_fork_child(&mut self, was_fork: bool) {
+        if was_fork && self.resume_intent.is_default() {
+            self.recovered_fork_child.clone_from(&self.agent_session_id);
+        }
     }
 
     pub(crate) fn discard_reserved_restart_container(
@@ -379,11 +391,9 @@ impl Instance {
             title_lock,
             lifecycle_lock,
         } = reservation;
+        self.recovered_fork_child = None;
         if restart {
-            let capture = self
-                .stop_and_flush_poller_lifecycle_locked(storage)
-                .and_then(|()| self.capture_omp_before_restart(storage));
-            if let Err(error) = capture {
+            if let Err(error) = self.capture_before_restart_in(storage) {
                 self.fail_reserved_launch(storage, generation, &error, false);
                 return Err(error);
             }
@@ -434,7 +444,11 @@ impl Instance {
     ) -> Option<String> {
         let was_fork = matches!(self.resume_intent, ResumeIntent::Fork { .. });
         self.capture_resume_launch_target_in(CaptureStorage::Scoped(storage));
-        let recovered_fork = was_fork && self.resume_intent.is_default();
+        self.note_recovered_fork_child(was_fork);
+        let recovered_fork = self
+            .recovered_fork_child
+            .take()
+            .is_some_and(|sid| self.agent_session_id.as_deref() == Some(sid.as_str()));
         (!recovered_fork)
             .then(|| self.apply_resume_policy(resume_policy))
             .flatten()
@@ -2240,5 +2254,96 @@ mod tests {
             inst.agent_session_id.as_deref(),
             Some(SIDECAR_TEST_FRESH_UUID)
         );
+    }
+
+    /// Restart through the real prepare step (flush + capture), then the
+    /// finish-side reload and policy, with `auto_resume_on_restart = false`.
+    fn restart_with_auto_resume_off(
+        root: &std::path::Path,
+        profile: &str,
+        mut inst: Instance,
+        published: Option<&str>,
+    ) -> (Instance, Option<String>) {
+        use crate::session::instance::test_helpers::{seed_disk_for_sidecar_test, write_sidecar};
+        let (_hooks, _base, _hook_temp) = crate::hooks::test_support::BaseGuard::ready();
+        let _agent = install_fake_claude(root, "#!/bin/sh\nexec sleep 60\n");
+        let config =
+            crate::session::config::profile_config::get_profile_config_path(profile).unwrap();
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(config, "[session]\nauto_resume_on_restart = false\n").unwrap();
+        inst.tool = "claude".to_string();
+        inst.source_profile = profile.to_string();
+        let launch_id = uuid::Uuid::new_v4().to_string();
+        let dir = published.map(|sid| {
+            let dir = write_sidecar(&inst.id, sid);
+            std::fs::remove_file(dir.join("session_id")).unwrap();
+            crate::hooks::write_session_id_via_guard(&inst.id, sid, Some(&launch_id)).unwrap();
+            let leaf = crate::hooks::session_id_leaf(Some(&launch_id)).unwrap();
+            inst.active_execution = Some(ActiveExecution {
+                launch_id: launch_id.clone(),
+                binding: inst.resolve_native_execution(None).unwrap().binding,
+                capture: Some(CaptureContext::Hooks(dir.join(leaf.as_ref()))),
+                container: None,
+            });
+            dir
+        });
+        seed_disk_for_sidecar_test(profile, &inst);
+        let storage = crate::session::storage::Storage::new_unwatched(profile).unwrap();
+        let reservation = LaunchReservation {
+            generation: inst.lifecycle_generation,
+            title_lock: crate::session::acquire_session_title_lock(&inst.id).unwrap(),
+            lifecycle_lock: storage.acquire_instance_lifecycle_lock(&inst.id).unwrap(),
+        };
+        inst.prepare_reserved_launch_hooks(&storage, true, reservation)
+            .unwrap();
+        inst.reconcile_from_store(&storage).unwrap();
+        let skipped = inst.capture_then_apply_resume_policy(
+            &storage,
+            ResumeAttemptPolicy::HonorAutoResumeSetting,
+        );
+        if let Some(dir) = dir {
+            std::fs::remove_dir_all(dir).ok();
+        }
+        (inst, skipped)
+    }
+
+    #[test]
+    #[serial]
+    fn child_recovered_before_the_final_capture_survives_auto_resume_off() {
+        use crate::session::instance::test_helpers::SIDECAR_TEST_FRESH_UUID;
+        let temp = tempdir().unwrap();
+        let _home_guard = crate::session::test_support::isolate_home(temp.path());
+        let mut inst = Instance::new("fork", "/tmp/x");
+        inst.resume_intent = ResumeIntent::Fork {
+            from: "018f47a6-7b80-7cc3-98a2-37b5f486b2a1".to_string(),
+        };
+
+        let (inst, skipped) = restart_with_auto_resume_off(
+            temp.path(),
+            "recovered-fork-restart",
+            inst,
+            Some(SIDECAR_TEST_FRESH_UUID),
+        );
+
+        assert_eq!(skipped, None);
+        assert!(inst.resume_intent.is_default());
+        assert!(!inst.force_fresh_next_launch);
+        assert_eq!(
+            inst.agent_session_id.as_deref(),
+            Some(SIDECAR_TEST_FRESH_UUID)
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn default_row_with_an_old_child_still_goes_fresh_when_auto_resume_is_off() {
+        let temp = tempdir().unwrap();
+        let _home_guard = crate::session::test_support::isolate_home(temp.path());
+        let mut inst = Instance::new("plain", "/tmp/x");
+        inst.agent_session_id = Some("018f47a6-7b80-7cc3-98a2-37b5f486b2a1".to_string());
+
+        let (inst, _) = restart_with_auto_resume_off(temp.path(), "old-child-restart", inst, None);
+
+        assert!(inst.force_fresh_next_launch);
     }
 }

@@ -885,6 +885,11 @@ pub struct Instance {
     #[serde(skip)]
     pub(crate) force_fresh_next_launch: bool,
 
+    /// Runtime-only: the child sid that settled a pending fork before the
+    /// launch capture ran, so the resume policy does not drop it.
+    #[serde(skip)]
+    pub(crate) recovered_fork_child: Option<String>,
+
     /// Runtime-only: which profile this instance was loaded from. Not persisted to disk.
     #[serde(default, skip_serializing)]
     pub source_profile: String,
