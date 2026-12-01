@@ -1381,14 +1381,10 @@ const URL_OPEN: &str = "open";
 
 /// Never opens on its own: the user reads the full URL and picks.
 fn url_picker(nonce: String, message: &str, url: &str) -> ChoicePicker {
-    let context = [url, message.trim()]
-        .into_iter()
-        .filter(|text| !text.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n");
+    let message = message.trim();
     ChoicePicker {
         title: " Open this link? (Enter=pick · Esc=dismiss) ".to_string(),
-        context: Some(context),
+        context: (!message.is_empty()).then(|| message.to_string()),
         details: Vec::new(),
         options: vec![
             (URL_OPEN.into(), "Open link".into()),
@@ -2857,11 +2853,10 @@ mod tests {
         start_elicitation_answer(&mut state, &mut deadline);
         assert!(!log.exists(), "showing the card must not open the link");
         let picker = state.choice.as_ref().expect("picker open");
-        let context = picker.context.as_deref().unwrap();
-        assert!(context.contains("https://example.com/auth?x=1"));
         let ChoicePurpose::ElicitationUrl { url, .. } = &picker.purpose else {
             panic!("expected url purpose");
         };
+        assert_eq!(url, "https://example.com/auth?x=1");
         let url = url.clone();
 
         let accept = url_resolution(&mut state, &mut deadline, URL_OPEN, &url);
