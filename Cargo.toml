@@ -245,7 +245,7 @@ typescript = ["dep:ts-rs"]
 [dev-dependencies]
 hyper = { version = "1", features = ["http1"] }
 serial_test = "4.0"
-jsonschema = { version = "0.59.0", default-features = false }
+jsonschema = { version = "0.61.2", default-features = false }
 # Integration tests are separate crates and don't inherit the normal
 # `serde_json` dependency; the acp-runner orphan test parses a worker
 # registry record to mutate its pid structurally.

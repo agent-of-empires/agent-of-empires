@@ -189,7 +189,8 @@ declares for the agent: its config files, credentials and authored resources.
 The host's native history is never imported, so a session's transcripts,
 caches and logs start empty and belong to it alone. A host file AoE does not
 declare for that agent, such as one you wrote yourself, stays on the host
-instead of being copied. The container mounts the
+instead of being copied. Claude's plugin `.in_use` markers, which only track
+host processes, are skipped too. The container mounts the
 store at the agent's usual config path, so credentials, hooks and conversation
 history belong to one session and `aoe` can resume the right conversation.
 Publication is certified only after that declared projection has been staged,

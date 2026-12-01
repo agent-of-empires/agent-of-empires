@@ -90,6 +90,7 @@ struct SpawnFence {
 }
 
 impl SpawnRequestState {
+    #[track_caller]
     fn admission_error(&self, session_id: &str, restarting: bool) -> Option<SupervisorError> {
         let fence = self.stop_fences.get(session_id)?;
         if restarting && fence.owners == fence.stop_owners {
@@ -98,7 +99,10 @@ impl SpawnRequestState {
         Some(if restarting || fence.stop_owners == 0 {
             SupervisorError::PurgeInProgress(session_id.to_string())
         } else {
-            SupervisorError::SpawnCancelled(session_id.to_string())
+            warn!(target: "acp.supervisor", session = %session_id,
+                owners = fence.owners, stop_owners = fence.stop_owners,
+                "spawn refused by stop fence");
+            SupervisorError::spawn_cancelled(session_id)
         })
     }
 }
@@ -1016,6 +1020,24 @@ fn publish_next_persisted<S: BroadcastSink + ?Sized>(
     (seq, persisted.wait())
 }
 
+impl SupervisorError {
+    /// Builds `SpawnCancelled` and logs the raising site.
+    #[track_caller]
+    pub(crate) fn spawn_cancelled(session_id: impl Into<String>) -> Self {
+        Self::spawn_cancelled_at(session_id, std::panic::Location::caller())
+    }
+
+    /// For async callers, which capture `Location::caller()` before the future starts.
+    pub(crate) fn spawn_cancelled_at(
+        session_id: impl Into<String>,
+        site: &'static std::panic::Location<'static>,
+    ) -> Self {
+        let session_id = session_id.into();
+        warn!(target: "acp.supervisor", %site, session = %session_id, "spawn cancelled");
+        Self::SpawnCancelled(session_id)
+    }
+}
+
 fn lock_recover<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| {
         warn!(
@@ -1030,6 +1052,16 @@ fn lock_recover<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 mod tests {
     use super::test_support::*;
     use super::*;
+
+    #[test]
+    fn spawn_cancelled_keeps_variant_and_display() {
+        let error = SupervisorError::spawn_cancelled("s-1");
+        assert!(matches!(&error, SupervisorError::SpawnCancelled(id) if id == "s-1"));
+        assert_eq!(
+            error.to_string(),
+            "resume of session \"s-1\" was cancelled by a concurrent shutdown"
+        );
+    }
 
     #[tokio::test]
     async fn explicit_restart_guard_serializes_same_session_and_releases_on_drop() {
