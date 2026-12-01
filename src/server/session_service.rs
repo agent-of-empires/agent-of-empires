@@ -6429,11 +6429,23 @@ mod tests {
                 .session_service
                 .clone();
             let budget = std::time::Duration::from_secs(10);
-            // The mutation lands while the drain polls for the missing pane; the
-            // pane comes up after it, so the wait succeeds against a changed row.
-            let (retry, pane) = tokio::join!(
+            // The pane is up before the drain but shows no ready marker until
+            // the gate exists, which is created only after the mutation.
+            let gate_dir = tempfile::tempdir().unwrap();
+            let gate = gate_dir.path().join("go");
+            let pane = start_terminal_pane(
+                &inst,
+                &format!(
+                    "until [ -f '{}' ]; do sleep 0.02; done; {READY_AGENT_SCRIPT}",
+                    gate.display()
+                ),
+                false,
+            );
+            let (retry, ()) = tokio::join!(
                 service.drain_terminal_initial_turn_once(&id, budget),
                 async {
+                    // Polled first, the drain has claimed and read the row.
+                    assert!(service.pending_drains.lock().unwrap().contains(&id));
                     change(
                         service
                             .instances
@@ -6443,10 +6455,10 @@ mod tests {
                             .find(|i| i.id == id)
                             .expect("row"),
                     );
-                    start_terminal_pane(&inst, READY_AGENT_SCRIPT, false)
+                    std::fs::write(&gate, "").unwrap();
                 },
             );
-            assert!(!retry, "{case}");
+            assert!(!retry, "{case}: the wait failed:\n{}", pane_text(&pane));
             assert!(!pane_text(&pane).contains("must-not-be-typed"), "{case}");
             let turn = pending_turn(&service, &id).await.expect("turn is kept");
             assert!(turn.error.is_none(), "{case}");
