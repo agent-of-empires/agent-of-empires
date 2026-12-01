@@ -15,6 +15,8 @@ import { listen } from "../domEvents";
 import { useLatestRef } from "../useLatestRef";
 import { toActivityRows, transcriptDeltaAction, type Action } from "./reducer";
 import { fetchOlderPage, fetchReplay } from "./replay";
+import { RUNTIME_PROTOCOL_VERSION } from "../../lib/generated/runtimeProtocol";
+import { clearProtocolReloadGuard, reloadOnProtocolMismatch } from "./protocolRefusal";
 import { cacheGet } from "./stateCache";
 
 export type ConnectionStatus = "connecting" | "open" | "closed" | "error";
@@ -337,9 +339,10 @@ export function useAcpConnection(
         if (!isCurrentDial()) return;
         if (replay.delivered()) setReplayedWhileDown(true);
         const protocol = window.location.protocol === "https:" ? "wss" : "ws";
-        const url = `${protocol}://${window.location.host}/sessions/${encodeURIComponent(sessionId)}/acp/ws?since=${lastSeqRef.current}&projection=web`;
+        const url = `${protocol}://${window.location.host}/sessions/${encodeURIComponent(sessionId)}/acp/ws?since=${lastSeqRef.current}&projection=web&protocol=${RUNTIME_PROTOCOL_VERSION}`;
         const ws = new WebSocket(url, acpSocketProtocols());
         wsRef.current = ws;
+        let opened = false;
         const handshakeTimer = setTimeout(() => {
           if (!isCurrentDial() || ws.readyState !== WebSocket.CONNECTING) return;
           ws.onclose = null;
@@ -354,6 +357,8 @@ export function useAcpConnection(
             closeQuietly(ws);
             return;
           }
+          opened = true;
+          clearProtocolReloadGuard();
           setStatus("open");
           setHasEverOpened(true);
           setReplayedWhileDown(false);
@@ -368,6 +373,7 @@ export function useAcpConnection(
         ws.onclose = () => {
           clearTimeout(handshakeTimer);
           if (!isCurrentDial()) return;
+          if (!opened) void reloadOnProtocolMismatch();
           setStatus("closed");
           wsRef.current = null;
           scheduleReconnect();
