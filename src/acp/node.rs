@@ -359,6 +359,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial]
     fn a_hanging_node_probe_is_killed_after_the_timeout() {
         use std::os::unix::fs::PermissionsExt;
         use std::time::Instant;
@@ -397,6 +398,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial]
     fn an_interrupted_probe_kills_its_descendants() {
         use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
@@ -456,6 +458,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial]
     fn a_descendant_holding_stdout_does_not_block_the_node_probe() {
         use std::os::unix::fs::PermissionsExt;
         use std::time::Instant;
