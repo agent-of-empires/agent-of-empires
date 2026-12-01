@@ -80,7 +80,7 @@ export async function fetchReplay(
 
 /**
  * Drop state tied to a cursor the server no longer retains, then reload the tail and adopt its head as the
- * cursor. Not recursive: a second lost report ends the attempt.
+ * cursor. Not recursive: a second lost report ends the attempt. Resolves whether the tail was applied.
  */
 export async function recoverFromLostCursor(
   sid: string,
@@ -88,13 +88,13 @@ export async function recoverFromLostCursor(
   dispatch: Dispatch,
   setHasMoreOlder: (value: boolean) => void,
   signal: AbortSignal,
-): Promise<void> {
+): Promise<boolean> {
   dispatch({ kind: "reset" });
   lastSeq.current = 0;
   try {
-    await fetchTail(sid, lastSeq, null, dispatch, setHasMoreOlder, signal);
+    return await fetchTail(sid, lastSeq, null, dispatch, setHasMoreOlder, signal);
   } catch {
-    // Best effort; the next dial opens cold from cursor 0.
+    return false; // Best effort; the next dial opens cold from cursor 0.
   }
 }
 
@@ -108,13 +108,13 @@ async function fetchTail(
   dispatch: Dispatch,
   setHasMoreOlder: (value: boolean) => void,
   signal: AbortSignal,
-): Promise<void> {
+): Promise<boolean> {
   const applyFrames = catchUp === null;
   const [tailRes, tailRowsRes] = await getReplayPair(sid, `before=${TAIL_BEFORE}&limit=${REPLAY_PAGE_SIZE}`, signal);
-  if (!tailRes.ok) return;
+  if (!tailRes.ok) return false;
   const tail = (await tailRes.json()) as ReplayPageResponse;
   signal.throwIfAborted();
-  if (!tailRowsRes.ok) return;
+  if (!tailRowsRes.ok) return false;
   let rows = toActivityRows(await readRows(tailRowsRes), sid);
   let cursor = tail.next_cursor ?? 0;
   let hasMore = tail.has_more ?? false;
@@ -146,7 +146,7 @@ async function fetchTail(
   if (catchUp && reached === null) {
     signal.throwIfAborted();
     caughtUp.filter((a) => a.kind === "lagged").forEach(dispatch);
-    return;
+    return false;
   }
   signal.throwIfAborted();
   dispatch({ kind: "frames", frames: applyFrames ? (tail.frames ?? []) : [], rows, oldestSeq: cursor });
@@ -164,6 +164,7 @@ async function fetchTail(
     }
   }
   dispatch({ kind: "lagged_resolved" });
+  return true;
 }
 
 type ForwardLegs = "both" | "frames" | "rows";
