@@ -905,6 +905,14 @@ impl HomeView {
                                     .collect();
                                 self.send_drafts
                                     .retain(|(id, _), _| live.contains(id.as_str()));
+                                // Nor does a refusal reopen its text once the row is gone.
+                                if self
+                                    .refused_send
+                                    .as_ref()
+                                    .is_some_and(|(id, ..)| !live.contains(id.as_str()))
+                                {
+                                    self.refused_send = None;
+                                }
                                 self.repository_order
                                     .clone_from(&snapshot.contents.repository_order);
                                 self.refresh_projection_presentation();

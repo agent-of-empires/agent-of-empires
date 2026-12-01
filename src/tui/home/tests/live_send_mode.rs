@@ -1565,6 +1565,8 @@ fn a_refused_send_keeps_its_text() {
         /// "Reload Failed" is on screen when a trashed row's send is refused, so no draft holds
         /// its text when the dialog clears on recovery.
         ReloadFailedShowingTrashed,
+        /// The row is trashed and restored while the refusal is on screen.
+        TrashedAndRestoredUnderTheRefusal,
     }
     for (case, refused, refusal) in [
         (
@@ -1655,6 +1657,11 @@ fn a_refused_send_keeps_its_text() {
             Refused::ReloadFailedShowingTrashed,
             TRASH_READ_ONLY,
         ),
+        (
+            "trashed-and-restored-under-the-refusal",
+            Refused::TrashedAndRestoredUnderTheRefusal,
+            NATIVE_UNAVAILABLE,
+        ),
     ] {
         let preparing = matches!(
             refused,
@@ -1670,6 +1677,7 @@ fn a_refused_send_keeps_its_text() {
                 | Refused::OtherSendDialogOpenedBehind
                 | Refused::SendDialogOpenedBefore
                 | Refused::ReloadFailedShowingTrashed
+                | Refused::TrashedAndRestoredUnderTheRefusal
         );
         if preparing {
             let sessions = if matches!(
@@ -1816,6 +1824,44 @@ fn a_refused_send_keeps_its_text() {
                     assert_refusal_is_the_end(&mut env, case, refusal);
                     continue;
                 }
+                Refused::TrashedAndRestoredUnderTheRefusal => {
+                    use crate::tui::session_feed::SessionFeedResult;
+                    env.view.session_feed.suspend_for_dashboard();
+                    assert!(env.view.take_native_attachment().is_none(), "{case}");
+                    assert!(env.view.info_dialog.is_some(), "{case}: the refusal shows");
+                    for trash in [true, false] {
+                        let SessionFeedResult::Snapshot(mut snapshot) =
+                            super::session_feed_tests::daemon_snapshot(&env.view, &id, "Idle")
+                        else {
+                            unreachable!()
+                        };
+                        let next = std::sync::Arc::make_mut(&mut snapshot);
+                        next.contents.sessions[0].trashed_at =
+                            trash.then(|| crate::time::Timestamp::now().to_rfc3339());
+                        next.contents.sessions[0].lifecycle_generation += 1;
+                        env.view
+                            .session_feed
+                            .publish_for_test(SessionFeedResult::Snapshot(snapshot));
+                        env.view.apply_session_feed();
+                    }
+                    assert!(
+                        env.view
+                            .get_instance(&id)
+                            .is_some_and(|row| !row.is_trashed()),
+                        "{case}: the row is restored"
+                    );
+                    assert!(
+                        env.view.send_drafts.is_empty(),
+                        "{case}: trash took the draft"
+                    );
+                    let _ = env.view.handle_key(key(KeyCode::Enter), None);
+                    assert!(env.view.info_dialog.is_none(), "{case}");
+                    assert!(
+                        env.view.send_message_dialog.is_none(),
+                        "{case}: the trashed text doesn't come back"
+                    );
+                    continue;
+                }
                 _ => unreachable!(),
             }
             // Dropping the driver drops the queued preparation unanswered, so its outcome is unknown.
@@ -1906,6 +1952,12 @@ fn a_refused_send_keeps_its_text() {
             _ => env
                 .view
                 .finish_send(&id, "unused", LiveSendTarget::Agent, "hello", &lease),
+        }
+        if matches!(refused, Refused::SessionGone) {
+            assert!(
+                env.view.send_drafts.is_empty(),
+                "{case}: a row that is gone keeps no draft"
+            );
         }
         if matches!(refused, Refused::Prepare) {
             assert_refusal_is_the_end(&mut env, case, refusal);
@@ -2234,7 +2286,7 @@ fn a_send_draft_belongs_to_its_session_until_sent() {
                 env.view.select_session_by_id(&id);
                 env.view
                     .send_drafts
-                    .insert((id.clone(), LiveSendTarget::Terminal), "hello".into());
+                    .insert((id.clone(), LiveSendTarget::Terminal), "term".into());
                 env.view.handle_paste("status?");
                 assert_eq!(
                     (
@@ -2246,7 +2298,7 @@ fn a_send_draft_belongs_to_its_session_until_sent() {
                 );
                 let sent = env.view.handle_key(key(KeyCode::Enter), None);
                 assert!(
-                    matches!(&sent, Some(Action::SendMessage(session, message)) if *session == id && message == "hello\nstatus?"),
+                    matches!(&sent, Some(Action::SendMessage(session, message)) if *session == id && message == "term\nstatus?"),
                     "{case}: {sent:?}"
                 );
             }
