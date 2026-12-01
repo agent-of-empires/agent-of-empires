@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { emptyAcpState } from "../lib/acpTypes";
 import { STATE_TTL_MS, STORAGE_KEY_PREFIX, getLiveQueueCount } from "../lib/acpStateStorage";
 import { listServerQueue, reportAcpInteraction, type ServerQueuedPrompt } from "../lib/api";
+import { RUNTIME_PROTOCOL_VERSION } from "../lib/generated/runtimeProtocol";
 import type { SessionResponse } from "../lib/types";
 import { cacheGet, cacheSet } from "./acpSession/stateCache";
 import { ACP_DIAL_TIMEOUT_MS, ACP_MAX_RETRIES, ACP_WS_STALE_MS, acpRetryDelayMs } from "./acpSession/useAcpConnection";
@@ -105,6 +106,22 @@ describe("reconnect (#1130)", () => {
     await flushAsync();
     expect(sockets).toHaveLength(before + 1);
     expect(result.current.retryCount).toBe(0);
+  });
+
+  it("dials with the protocol version and probes the daemon only when a socket never opened", async () => {
+    render("sess-probe");
+    await flushAsync();
+    expect(new URL(lastSocket().url).searchParams.get("protocol")).toBe(String(RUNTIME_PROTOCOL_VERSION));
+    lastSocket().open();
+    lastSocket().drop();
+    await flushAsync();
+    expect(calls.filter((c) => c.url === "/api/runtime")).toHaveLength(0);
+
+    await act(() => vi.advanceTimersByTimeAsync(acpRetryDelayMs(1)));
+    await flushAsync();
+    lastSocket().drop();
+    await flushAsync();
+    expect(calls.filter((c) => c.url === "/api/runtime")).toHaveLength(1);
   });
 
   it("dials anyway when the replay fetch hangs", async () => {

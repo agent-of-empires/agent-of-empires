@@ -59,7 +59,7 @@ pub struct AcpWsQuery {
     /// Web derives background-agent details from raw events, not control snapshots.
     #[serde(default)]
     pub projection: SnapshotProjection,
-    /// The runtime protocol version a native client speaks.
+    /// The runtime protocol version the client speaks; required from every client.
     #[serde(default)]
     pub protocol: Option<u16>,
 }
@@ -81,7 +81,7 @@ pub async fn acp_ws(
     {
         return resp;
     }
-    if q.projection != SnapshotProjection::Web && q.protocol != Some(RUNTIME_PROTOCOL_VERSION) {
+    if q.protocol != Some(RUNTIME_PROTOCOL_VERSION) {
         return crate::server::api::api_error_with_code_header(
             crate::daemon::ApiErrorCode::ProtocolMismatch,
             format!(
@@ -1998,8 +1998,19 @@ mod tests {
         );
     }
 
+    #[test]
+    fn web_bundle_protocol_constant_matches_the_daemon() {
+        let ts = include_str!("../../web/src/lib/generated/runtimeProtocol.ts");
+        assert!(
+            ts.contains(&format!(
+                "RUNTIME_PROTOCOL_VERSION = {RUNTIME_PROTOCOL_VERSION};"
+            )),
+            "update web/src/lib/generated/runtimeProtocol.ts"
+        );
+    }
+
     #[tokio::test]
-    async fn upgrade_requires_the_daemon_protocol_from_a_native_client() {
+    async fn upgrade_requires_the_daemon_protocol_from_every_client() {
         use tower::ServiceExt;
         let current = RUNTIME_PROTOCOL_VERSION;
         let cases = [
@@ -2007,7 +2018,12 @@ mod tests {
             (&format!("since=0&protocol={}", current - 1), false),
             (&format!("since=0&protocol={}", current + 1), false),
             (&format!("since=0&protocol={current}"), true),
-            ("since=0&projection=web", true),
+            ("since=0&projection=web", false),
+            (
+                &format!("since=0&projection=web&protocol={}", current - 1),
+                false,
+            ),
+            (&format!("since=0&projection=web&protocol={current}"), true),
         ];
         for (query, upgrades) in cases {
             let state = crate::server::test_support::build_test_app_state(Vec::new());
