@@ -1598,6 +1598,8 @@ const DESCENDANT_CAPTURE_BUDGET: Duration = Duration::from_secs(2);
 struct Descendant {
     pid: u32,
     handle: platform::ProcessHandle,
+    /// Read at capture, before any signal: only then can the group TERM have reached it.
+    in_group_at_capture: bool,
 }
 
 /// Whether `pid` still sits in the runner's process group. An unreadable group reads as
@@ -1825,6 +1827,21 @@ impl RunnerProcessGuard {
         Ok(())
     }
 
+    /// Whether the last [`Self::signal`] reached `pid`: always on the group path, and on the
+    /// per-process fallback only for a tracked member.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn signal_covers(&self, pid: u32) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.group_anchor.is_some() {
+            return true;
+        }
+        self.members
+            .lock()
+            .processes
+            .iter()
+            .any(|(identity, _)| identity.pid == pid)
+    }
+
     /// Parent-PID descendants of the attested runner, bound to their start identity. Taken
     /// before any signal: once the group dies, a `setsid` child is reparented and no walk finds
     /// it. Best effort: a process forked after this snapshot is missed.
@@ -1845,9 +1862,11 @@ impl RunnerProcessGuard {
         let budget = MAX_DESCENDANT_HANDLES.min(platform::descriptor_budget());
         let deadline = Instant::now() + DESCENDANT_CAPTURE_BUDGET;
         // The walk is in parent-first order, so a parent is accepted before its children.
-        let Some(tree) = platform::collect_descendant_pids(self.pid, deadline) else {
+        let Some((tree, complete)) = platform::collect_descendant_pids(self.pid, deadline) else {
             return Ok((handles, true));
         };
+        // An incomplete table still yields candidates; each passes the identity checks below.
+        unproven |= !complete;
         for pid in tree {
             if pid == self.pid {
                 continue;
@@ -1887,7 +1906,11 @@ impl RunnerProcessGuard {
             match parent_alive {
                 Ok(true) => {
                     owned.insert(pid, Some(handles.len()));
-                    handles.push(Descendant { pid, handle });
+                    handles.push(Descendant {
+                        pid,
+                        handle,
+                        in_group_at_capture: in_runner_group(pid, self.pid),
+                    });
                 }
                 _ => unproven = true,
             }
@@ -1901,11 +1924,14 @@ impl RunnerProcessGuard {
             discovery_or_incomplete(self.pid, self.capture_descendants());
         // Descendants are best effort: an error on one never skips the group's KILL escalation.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let term_covered = std::cell::RefCell::new(Vec::<bool>::new());
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let signal_descendants = |signal: i32| {
             let deadline = Instant::now() + Duration::from_secs(2);
-            for descendant in &descendants {
-                // The group TERM already reached members; a second one can cut a shutdown short.
-                if signal == libc::SIGTERM && in_runner_group(descendant.pid, self.pid) {
+            for (index, descendant) in descendants.iter().enumerate() {
+                // A second TERM can cut short a shutdown the group TERM already started.
+                let covered = term_covered.borrow().get(index).copied().unwrap_or(false);
+                if signal == libc::SIGTERM && covered {
                     continue;
                 }
                 let _ = descendant.handle.signal_owned(signal, deadline);
@@ -1920,6 +1946,16 @@ impl RunnerProcessGuard {
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let (signal_descendants, descendants_executing) = (|_: i32| (), || false);
         self.signal(libc::SIGTERM)?;
+        // Skip the direct TERM only for descendants the group TERM provably reached.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            *term_covered.borrow_mut() = descendants
+                .iter()
+                .map(|descendant| {
+                    descendant.in_group_at_capture && self.signal_covers(descendant.pid)
+                })
+                .collect();
+        }
         signal_descendants(libc::SIGTERM);
         let term_deadline = Instant::now() + grace;
         let kill_deadline = term_deadline + Duration::from_secs(5);
@@ -2850,17 +2886,23 @@ mod tests {
         });
         let ready_deadline = Instant::now() + Duration::from_secs(10);
         let (mut child, mut ready) = (None, false);
+        // Armed as soon as the pid is read, so a readiness timeout cannot leak the child.
+        let mut child_guard = None;
         while child.is_none() || !ready {
             let line = lines
                 .recv_timeout(ready_deadline.saturating_duration_since(Instant::now()))
                 .expect("runner output ended or timed out before ready");
             match line.trim() {
                 "ready" => ready = true,
-                pid => child = Some(pid.parse::<u32>().unwrap()),
+                pid => {
+                    let pid = pid.parse::<u32>().unwrap();
+                    child_guard = Some(KillOnDrop(pid));
+                    child = Some(pid);
+                }
             }
         }
         let child = child.unwrap();
-        let _child_guard = KillOnDrop(child);
+        let _child_guard = child_guard;
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let group = platform::process_group_id(child).unwrap();

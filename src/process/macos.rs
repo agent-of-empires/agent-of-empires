@@ -1867,12 +1867,15 @@ pub(super) fn build_children_map() -> HashMap<u32, Vec<u32>> {
 }
 
 /// `pid`'s descendants, or `None` when the process table could not be read.
-pub(super) fn collect_descendant_pids(pid: u32, deadline: std::time::Instant) -> Option<Vec<u32>> {
+pub(super) fn collect_descendant_pids(
+    pid: u32,
+    deadline: std::time::Instant,
+) -> Option<(Vec<u32>, bool)> {
     let remaining = deadline.saturating_duration_since(std::time::Instant::now());
     let children_map = try_children_map(remaining.min(std::time::Duration::from_secs(5)))?;
     let mut pids = vec![pid];
     super::collect_descendants_from_map(pid, &children_map, &mut pids);
-    Some(pids)
+    Some((pids, true))
 }
 
 /// One `ps -A -ww -E -o command=` fork deciding, for each candidate `i`,

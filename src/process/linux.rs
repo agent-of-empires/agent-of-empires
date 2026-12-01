@@ -2512,8 +2512,8 @@ pub(super) fn collect_pid_tree(pid: u32) -> Vec<u32> {
     pids
 }
 
-/// Every readable entry, and whether the whole table was read.
-fn read_children_map() -> Option<(HashMap<u32, Vec<u32>>, bool)> {
+/// Every readable entry, and whether the whole table was read before `deadline`.
+fn read_children_map(deadline: std::time::Instant) -> Option<(HashMap<u32, Vec<u32>>, bool)> {
     let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
     let mut complete = true;
     let proc_dir = Path::new("/proc");
@@ -2522,6 +2522,10 @@ fn read_children_map() -> Option<(HashMap<u32, Vec<u32>>, bool)> {
     };
 
     for entry in entries.flatten() {
+        if std::time::Instant::now() >= deadline {
+            complete = false;
+            break;
+        }
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
 
@@ -2573,18 +2577,21 @@ fn budget_from(soft: u64, open: Option<usize>) -> usize {
 }
 
 pub(super) fn build_children_map() -> HashMap<u32, Vec<u32>> {
-    read_children_map().map(|(map, _)| map).unwrap_or_default()
+    read_children_map(std::time::Instant::now() + std::time::Duration::from_secs(5))
+        .map(|(map, _)| map)
+        .unwrap_or_default()
 }
 
-/// `pid`'s descendants, or `None` when the process table could not be read.
-pub(super) fn collect_descendant_pids(pid: u32, _deadline: std::time::Instant) -> Option<Vec<u32>> {
-    let (children_map, complete) = read_children_map()?;
-    if !complete {
-        return None;
-    }
+/// `pid`'s descendants among the entries read, and whether the table was read completely;
+/// `None` when it could not be opened.
+pub(super) fn collect_descendant_pids(
+    pid: u32,
+    deadline: std::time::Instant,
+) -> Option<(Vec<u32>, bool)> {
+    let (children_map, complete) = read_children_map(deadline)?;
     let mut pids = vec![pid];
     super::collect_descendants_from_map(pid, &children_map, &mut pids);
-    Some(pids)
+    Some((pids, complete))
 }
 
 /// One `/proc` walk deciding, for each candidate `i`, whether a live process
@@ -3449,6 +3456,12 @@ mod tests {
                 gone
             );
         }
+    }
+
+    #[test]
+    fn an_expired_deadline_stops_the_proc_walk_as_incomplete() {
+        let (map, complete) = read_children_map(std::time::Instant::now()).unwrap();
+        assert!(map.is_empty() && !complete);
     }
 
     #[test]
