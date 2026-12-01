@@ -1861,6 +1861,7 @@ pub(crate) async fn stop_structured_with_commit(
 pub(crate) async fn resume_structured_stop(
     state: &Arc<AppState>,
     expected: Instance,
+    restart: Option<Arc<crate::daemon::RestartSessionBody>>,
 ) -> Result<Instance, axum::response::Response> {
     use crate::process::worker_registry::{self, ResumeAuthority};
     use crate::session::SessionStore;
@@ -1886,6 +1887,23 @@ pub(crate) async fn resume_structured_stop(
             .find(|row| row.id == probe_id)
             .ok_or(crate::session::SessionGone)?;
         row.ensure_startable()?;
+        // Before the stop is consumed: the early check ran on an unlocked row.
+        if let Some(body) = &restart {
+            let mut target_row = row.clone();
+            if let Some(target) = body
+                .profile
+                .as_deref()
+                .filter(|target| *target != row.source_profile)
+            {
+                target_row.source_profile = target.into();
+            }
+            if let Some(message) = host_only_refusal(&target_row, body) {
+                return Err(LifecycleTargetError::HostOnlyRefused(format!(
+                    "{message} Nothing changed."
+                ))
+                .into());
+            }
+        }
         anyhow::ensure!(row.is_structured(), LifecycleTargetError::NotStructured);
         if row.terminal_handoff.is_some()
             || matches!(row.status, Status::Creating | Status::Deleting)
@@ -3503,7 +3521,7 @@ async fn prepare_agent_session_inner(
         && matches!(restart_origin, RestartOrigin::Explicit)
         && (instance.status == Status::Stopped || instance.is_idle_dormant())
     {
-        instance = match resume_structured_stop(&state, instance).await {
+        instance = match resume_structured_stop(&state, instance, restart.clone()).await {
             Ok(instance) => instance,
             Err(response) => return response,
         };

@@ -161,7 +161,7 @@ pub async fn spawn_acp(
     }
 
     let instance =
-        match crate::server::api::sessions::resume_structured_stop(&state, instance).await {
+        match crate::server::api::sessions::resume_structured_stop(&state, instance, None).await {
             Ok(instance) => instance,
             Err(response) => return response,
         };
@@ -582,7 +582,7 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
             .into_response();
     }
     let instance =
-        match crate::server::api::sessions::resume_structured_stop(&state, instance).await {
+        match crate::server::api::sessions::resume_structured_stop(&state, instance, None).await {
             Ok(instance) => instance,
             Err(response) => return response,
         };
@@ -968,7 +968,7 @@ pub async fn switch_acp_agent(
         Err(resp) => return resp,
     };
     let instance =
-        match crate::server::api::sessions::resume_structured_stop(&state, instance).await {
+        match crate::server::api::sessions::resume_structured_stop(&state, instance, None).await {
             Ok(instance) => instance,
             Err(response) => return response,
         };
@@ -1251,7 +1251,7 @@ pub async fn switch_acp_provider(
         );
     }
     let instance =
-        match crate::server::api::sessions::resume_structured_stop(&state, instance).await {
+        match crate::server::api::sessions::resume_structured_stop(&state, instance, None).await {
             Ok(instance) => instance,
             Err(response) => return response,
         };
@@ -1653,9 +1653,10 @@ mod tests {
             assert!(stopped.lifecycle_reservation.is_none());
             assert_reconstructed_stop_does_not_resume(stopped.clone()).await;
 
-            let resumed = crate::server::api::sessions::resume_structured_stop(&state, stopped)
-                .await
-                .unwrap_or_else(|response| panic!("resume failed: {}", response.status()));
+            let resumed =
+                crate::server::api::sessions::resume_structured_stop(&state, stopped, None)
+                    .await
+                    .unwrap_or_else(|response| panic!("resume failed: {}", response.status()));
             assert_eq!(resumed.status, Status::Idle);
             assert!(!resumed.is_idle_dormant());
             let admission = crate::acp::supervisor::LaunchAdmission {
@@ -1811,7 +1812,7 @@ mod tests {
         let exclusion = crate::acp::sandbox::LaunchExclusion::acquire(state.clone(), &row.id, true)
             .await
             .unwrap();
-        let resumed = crate::server::api::sessions::resume_structured_stop(&state, stopped)
+        let resumed = crate::server::api::sessions::resume_structured_stop(&state, stopped, None)
             .await
             .unwrap_or_else(|response| panic!("resume failed: {}", response.status()));
         assert_eq!(resumed.status, Status::Idle);
@@ -1867,7 +1868,7 @@ mod tests {
             .unwrap()
             .remove(0);
         assert!(newer.lifecycle_generation > observed.lifecycle_generation);
-        let response = crate::server::api::sessions::resume_structured_stop(&state, observed)
+        let response = crate::server::api::sessions::resume_structured_stop(&state, observed, None)
             .await
             .expect_err("stale explicit resume must retain newer stop");
         assert_eq!(response.status(), StatusCode::CONFLICT);
@@ -1883,7 +1884,7 @@ mod tests {
             .unwrap()
             .join(format!("{}.stop", row.id));
         std::fs::write(&stop_path, b"undecodable stop intent").unwrap();
-        let response = crate::server::api::sessions::resume_structured_stop(&state, newer)
+        let response = crate::server::api::sessions::resume_structured_stop(&state, newer, None)
             .await
             .expect_err("undecodable intent cannot authorize resume");
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);

@@ -1033,13 +1033,14 @@ impl SessionService {
                     }
                 };
                 // No lifecycle/title flock crosses late-construction retirement.
-                let expected =
-                    match crate::server::api::sessions::resume_structured_stop(&state, expected)
-                        .await
-                    {
-                        Ok(expected) => expected,
-                        Err(_) => return PromptTouch::WorkerNotReady,
-                    };
+                let expected = match crate::server::api::sessions::resume_structured_stop(
+                    &state, expected, None,
+                )
+                .await
+                {
+                    Ok(expected) => expected,
+                    Err(_) => return PromptTouch::WorkerNotReady,
+                };
                 (
                     Some(native),
                     expected.id,
