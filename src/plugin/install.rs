@@ -3893,6 +3893,11 @@ mod tests {
             return;
         }
         install(input, true, false).await.unwrap();
+        let _installed = RestoreMode(vec![
+            final_dir.clone(),
+            final_dir.join("assets"),
+            final_dir.join("assets/nested"),
+        ]);
         assert_eq!(
             std::fs::metadata(final_dir.join("assets/nested"))
                 .unwrap()
