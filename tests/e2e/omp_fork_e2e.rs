@@ -156,15 +156,21 @@ fn omp_fork_captures_each_child_and_restarts_without_reforking() {
     let mut seen = BTreeSet::new();
     next_launch(&h, &mut seen);
     let mut child_transcripts = Vec::new();
-    for (title, id) in [("OmpChildA", CHILD_A_ID), ("OmpChildB", CHILD_B_ID)] {
-        h.run_cli_ok(&[
+    for (title, id, prompt) in [
+        ("OmpChildA", CHILD_A_ID, Some("start on the fork bug")),
+        ("OmpChildB", CHILD_B_ID, None),
+    ] {
+        let extra_args = prompt.map(|prompt| format!("--extra-args=--thinking low '{prompt}'"));
+        let mut add = vec![
             "add",
             project.to_str().unwrap(),
             "-t",
             title,
             "--fork-from",
             "OmpParent",
-        ]);
+        ];
+        add.extend(extra_args.as_deref());
+        h.run_cli_ok(&add);
         let sessions = h.read_sessions();
         let child = session_by_title(&sessions, title);
         assert_eq!(child["tool"], "omp");
@@ -179,6 +185,17 @@ fn omp_fork_captures_each_child_and_restarts_without_reforking() {
             "the fork must be pinned to the parent's session directory"
         );
         assert_eq!(flag_value(fork, "--resume"), None);
+        // The parent's conversation never received this turn, so the fork sends it.
+        if let Some(prompt) = prompt {
+            assert!(
+                fork.iter().any(|arg| arg == prompt),
+                "the first fork launch sends the new turn: {fork:?}"
+            );
+            assert!(
+                fork.windows(2).any(|pair| pair == ["--thinking", "low"]),
+                "flags survive the fork: {fork:?}"
+            );
+        }
 
         let child_transcript = wait_for_binding(&h, title, id);
         assert_ne!(child_transcript, parent_transcript);
@@ -197,6 +214,10 @@ fn omp_fork_captures_each_child_and_restarts_without_reforking() {
     let resume = &next_launch(&h, &mut seen);
     assert_eq!(flag_value(resume, "--resume"), Some(CHILD_A_ID));
     assert_eq!(flag_value(resume, "--fork"), None);
+    assert!(
+        !resume.iter().any(|arg| arg == "start on the fork bug"),
+        "the resumed child must not send its startup turn again: {resume:?}"
+    );
     assert_eq!(
         wait_for_binding(&h, "OmpChildA", CHILD_A_ID),
         child_transcripts[0]

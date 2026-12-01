@@ -884,6 +884,13 @@ pub struct Instance {
     #[serde(skip)]
     pub(crate) force_fresh_next_launch: bool,
 
+    /// Runtime-only, launch-scoped: a restart replaced `extra_args`, so their
+    /// positional words are input this launch still has to deliver, not a replay
+    /// of the startup prompt the conversation already received. Only the
+    /// restart handler sets it, on the row it launches; never serialized.
+    #[serde(skip)]
+    pub(crate) extra_args_replaced: bool,
+
     /// Runtime-only: which profile this instance was loaded from. Not persisted to disk.
     #[serde(default, skip_serializing)]
     pub source_profile: String,

@@ -81,6 +81,7 @@ impl Instance {
             resume_probe_failed_sid: None,
             resume_intent: ResumeIntent::Default,
             force_fresh_next_launch: false,
+            extra_args_replaced: false,
             source_profile: String::new(),
             notify_on_waiting: None,
             notify_on_idle: None,
