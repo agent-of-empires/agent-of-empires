@@ -1,5 +1,6 @@
-import { useMemo, useState } from "react";
-import { Command, defaultFilter } from "cmdk";
+import { useId, useMemo, useRef, useState } from "react";
+import { Command, defaultFilter, useCommandState } from "cmdk";
+import { Search, X } from "lucide-react";
 import type { SettingsFieldDescriptor } from "../../lib/types";
 import { buildSettingsSearchIndex, type SettingsSearchHit } from "./settingsSearchIndex";
 import type { SidebarItem } from "./settingsSidebar";
@@ -27,15 +28,71 @@ function filter(value: string, search: string, keywords?: string[]): number {
   return /^(page|row):/.test(key) && score < PAGE_AND_ROW_FLOOR ? 0 : score;
 }
 
+function noMatch(query: string): string {
+  return `No settings match “${query}”`;
+}
+
+/**
+ * The field's live count, the one status region: at zero it says what matched nothing, which tells more
+ * than "0 results", while the field still shows the number.
+ */
+function ResultCount({ id, query }: { id: string; query: string }) {
+  const count = useCommandState((state) => state.filtered.count);
+  const shown = `${count} ${count === 1 ? "result" : "results"}`;
+  return (
+    <span id={id} role="status" className="shrink-0 whitespace-nowrap text-[12px] text-text-muted">
+      {count === 0 ? (
+        <>
+          <span aria-hidden>{shown}</span>
+          <span className="sr-only">{noMatch(query)}</span>
+        </>
+      ) : (
+        shown
+      )}
+    </span>
+  );
+}
+
+/** What a query that matches nothing shows, with a way out. */
+function SearchEmpty({ query, onClear }: { query: string; onClear: () => void }) {
+  return (
+    <div data-testid="settings-search-empty" className="flex flex-col items-center px-6 py-8 text-center">
+      <Search className="size-7 text-text-muted" strokeWidth={1.25} aria-hidden />
+      <p className="mt-2.5 text-[16px] font-semibold text-text-bright">{noMatch(query)}</p>
+      <p className="mt-1.5 max-w-[440px] text-[13.5px] leading-normal text-text-muted">
+        Check the spelling, try a shorter word, or search by config key, like{" "}
+        <code className="rounded border border-surface-700 bg-surface-900 px-1 font-mono text-[12px] text-text-primary">
+          sandbox.default_image
+        </code>
+        .
+      </p>
+      <button
+        type="button"
+        onClick={onClear}
+        className="mt-4 inline-flex h-8 items-center rounded-md bg-surface-700 px-3 text-[13px] font-medium text-text-primary cursor-pointer"
+      >
+        Clear search
+      </button>
+    </div>
+  );
+}
+
 // Fuzzy settings search over pages, hand-written rows and schema fields; selecting a hit jumps to it.
 export function SettingsSearch({ schema, sidebar, loading, onJump }: Props) {
   const [query, setQuery] = useState("");
   const index = useMemo(() => buildSettingsSearchIndex(schema, sidebar), [schema, sidebar]);
   const open = query.trim().length > 0;
+  const countId = useId();
+  const input = useRef<HTMLInputElement>(null);
 
   const jump = (hit: SettingsSearchHit) => {
     onJump(hit);
     setQuery("");
+  };
+
+  const clear = () => {
+    setQuery("");
+    input.current?.focus();
   };
 
   return (
@@ -47,16 +104,35 @@ export function SettingsSearch({ schema, sidebar, loading, onJump }: Props) {
       // Let the click on a result fire before the list unmounts on blur.
       onClick={(e) => e.stopPropagation()}
     >
-      <Command.Input
-        value={query}
-        onValueChange={setQuery}
-        placeholder={loading ? "Loading settings..." : "Search settings..."}
-        disabled={loading}
-        className="w-full h-10 md:h-8 rounded-full float-control px-4 text-[15px] md:text-[13px] text-text-primary outline-none placeholder:text-text-dim focus:border-brand-500 disabled:opacity-50"
-      />
+      <div className="relative">
+        <Command.Input
+          ref={input}
+          value={query}
+          onValueChange={setQuery}
+          placeholder={loading ? "Loading settings..." : "Search settings..."}
+          disabled={loading}
+          aria-describedby={open ? countId : undefined}
+          className={`w-full h-10 md:h-8 rounded-full float-control px-4 text-[15px] md:text-[13px] text-text-primary outline-none placeholder:text-text-dim focus:border-brand-500 disabled:opacity-50 ${open ? "pr-28" : ""}`}
+        />
+        {open && (
+          <div className="absolute inset-y-0 right-1 flex items-center gap-1">
+            <ResultCount id={countId} query={query.trim()} />
+            <button
+              type="button"
+              onClick={clear}
+              aria-label="Clear search"
+              className="size-8 md:size-6 flex items-center justify-center rounded-full text-text-muted hover:text-text-bright cursor-pointer"
+            >
+              <X className="size-3.5" strokeWidth={1.75} aria-hidden />
+            </button>
+          </div>
+        )}
+      </div>
       {open && (
         <Command.List className="absolute left-0 right-0 top-full mt-1 z-20 max-h-[40vh] overflow-y-auto rounded-md border border-surface-700 bg-surface-800 p-1 shadow-2xl">
-          <Command.Empty className="px-3 py-4 text-center text-sm text-text-muted">No matching settings</Command.Empty>
+          <Command.Empty>
+            <SearchEmpty query={query.trim()} onClear={clear} />
+          </Command.Empty>
           {index.map((hit) => (
             <Command.Item
               key={hit.key}
