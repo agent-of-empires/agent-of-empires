@@ -57,7 +57,9 @@ describe("SwitchToolDialog", () => {
     expect(screen.queryByTestId("switch-tool-option-gemini")).toBeNull();
     expect((screen.getByTestId("switch-tool-option-claude") as HTMLInputElement).disabled).toBe(true);
     expect((screen.getByTestId("switch-tool-confirm") as HTMLButtonElement).disabled).toBe(true);
-    expect(screen.getByRole("dialog").textContent).toContain("resumes that agent's earlier one");
+    expect(screen.getByRole("dialog").textContent).toContain(
+      "It resumes that agent's earlier conversation when the agent supports it and AoE saved its context, and starts fresh otherwise.",
+    );
     expect(screen.getByRole("dialog").textContent).toContain(
       "Switching to another account of the same agent carries this conversation over when it can.",
     );
