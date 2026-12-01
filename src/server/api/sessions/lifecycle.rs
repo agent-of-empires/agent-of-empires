@@ -3367,7 +3367,12 @@ async fn prepare_agent_session_inner(
             .find(|row| row.id == id)
             .cloned();
         // Before the sandbox login admission, which can run the `before_start` hook.
-        if let Some(message) = row.as_ref().and_then(|row| host_only_refusal(row, body)) {
+        // A shelved row keeps its own refusal (#4116), decided further down.
+        if let Some(message) = row
+            .as_ref()
+            .filter(|row| row.ensure_startable().is_ok())
+            .and_then(|row| host_only_refusal(row, body))
+        {
             return crate::server::api::api_error_with_code_header(
                 crate::daemon::ApiErrorCode::HostOnlyAgentInSandbox,
                 format!("{message} Nothing changed."),
