@@ -1380,6 +1380,44 @@ describe("HighlightedBlock stale-content transitions (#3974)", () => {
     expect(container.textContent).not.toContain("theme A");
   });
 
+  it("keeps the second cached highlight while a third theme is pending", async () => {
+    const code = "fn main() {}";
+    const highlighted = (theme: string) => `<pre class="shiki" data-theme="${theme}">${code}</pre>`;
+    const cached = new Map([
+      ["dark-plus", highlighted("dark-plus")],
+      ["light-plus", highlighted("light-plus")],
+    ]);
+    vi.mocked(peekHighlight).mockImplementation((_code, { theme }) => cached.get(theme));
+
+    const { container, rerender } = render(readCard("/tmp/a.rs", code));
+    fireEvent.click(container.querySelector("button")!);
+    const renderedTheme = () => container.querySelector("pre.shiki")?.getAttribute("data-theme");
+    expect(renderedTheme()).toBe("dark-plus");
+
+    shikiThemeRef.current = { theme: "light-plus", appearance: "light" };
+    rerender(readCard("/tmp/a.rs", code));
+    expect(renderedTheme()).toBe("light-plus");
+
+    const pending = Promise.withResolvers<string | null>();
+    const started = Promise.withResolvers<void>();
+    vi.mocked(highlightSnippet).mockImplementationOnce(() => {
+      started.resolve();
+      return pending.promise;
+    });
+    shikiThemeRef.current = { theme: "github-dark", appearance: "dark" };
+    rerender(readCard("/tmp/a.rs", code));
+    await started.promise;
+    expect(highlightSnippet).toHaveBeenLastCalledWith(code, {
+      langHint: "rs",
+      theme: "github-dark",
+      appearance: "dark",
+    });
+    expect(renderedTheme()).toBe("light-plus");
+
+    pending.resolve(highlighted("github-dark"));
+    await waitFor(() => expect(renderedTheme()).toBe("github-dark"));
+  });
+
   it("clears highlighted output when a reused read card's file becomes extensionless", async () => {
     vi.mocked(highlightSnippet).mockResolvedValueOnce('<pre class="shiki">highlighted rust</pre>');
 
