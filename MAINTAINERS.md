@@ -18,9 +18,14 @@ teams; each auto-assigns one reviewer. Paths no area claims, such as
 
 A PR merges with green CI and a code-owner approval: one approval, from someone
 other than its author, from each team [CODEOWNERS](.github/CODEOWNERS) assigns
-to a path the PR changes. The `main` ruleset enforces this by requiring
+to a path the PR changes. The `main: review` ruleset enforces this by requiring
 code-owner review. The author or the approver squash-merges it. No PR needs
 @njbrake by default.
+
+@Seluj78 may self-merge a `fix:` PR without approval once the `Self-merge
+guard` check passes: CodeRabbit and Tessl have reviewed the head and no review
+thread is open. Re-run the check after resolving the last thread. The rulesets
+are versioned in [`.github/rulesets/`](.github/rulesets/).
 
 Protected and release paths are owned by the `protected` and `release` teams, so
 changes there need those teams' approval.

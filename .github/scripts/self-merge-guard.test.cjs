@@ -1,0 +1,75 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const guard = require('./self-merge-guard.cjs');
+
+const head = 'a'.repeat(40);
+const old = 'b'.repeat(40);
+const review = (login, state, sha = head, type = login.endsWith('[bot]') ? 'Bot' : 'User') =>
+  ({ user: { login, type }, state, commit_id: sha });
+const bots = [review('coderabbitai[bot]', 'COMMENTED'), review('tessl-reviewer[bot]', 'COMMENTED')];
+
+test('evaluate', () => {
+  const cases = [
+    { name: 'fix lane passes', facts: {}, failures: 0 },
+    { name: 'scoped fix passes', facts: { title: 'fix(web): x' }, failures: 0 },
+    { name: 'breaking fix fails', facts: { title: 'fix!: x' }, failures: 1 },
+    { name: 'non-fix type fails', facts: { title: 'feat: x' }, failures: 1 },
+    { name: 'prefix lookalike fails', facts: { title: 'fixup: x' }, failures: 1 },
+    { name: 'stale bot review fails', facts: { reviews: [bots[0], review('tessl-reviewer[bot]', 'COMMENTED', old)] }, failures: 1 },
+    { name: 'missing bots fail', facts: { reviews: [] }, failures: 2 },
+    { name: 'unresolved thread fails', facts: { unresolvedThreads: 2 }, failures: 1 },
+    { name: 'writer approval at head passes anything',
+      facts: { title: 'feat: x', reviews: [review('alice', 'APPROVED')], unresolvedThreads: 3 }, failures: 0 },
+    { name: 'approval on old head does not count',
+      facts: { title: 'feat: x', reviews: [...bots, review('alice', 'APPROVED', old)] }, failures: 1 },
+    { name: 'approval without write does not count',
+      facts: { title: 'feat: x', reviews: [...bots, review('bob', 'APPROVED')] }, failures: 1 },
+    { name: 'later changes requested overrides approval',
+      facts: { title: 'feat: x', reviews: [...bots, review('alice', 'APPROVED'), review('alice', 'CHANGES_REQUESTED')] }, failures: 1 },
+    { name: 'later comment keeps approval',
+      facts: { title: 'feat: x', reviews: [review('alice', 'APPROVED'), review('alice', 'COMMENTED')] }, failures: 0 },
+  ];
+  for (const { name, facts, failures } of cases) {
+    const result = guard.evaluate({
+      title: 'fix: x', headSha: head, reviews: bots, writers: new Set(['alice']),
+      unresolvedThreads: 0, ...facts,
+    });
+    assert.equal(result.length, failures, `${name}: ${result.join('; ')}`);
+  }
+});
+
+test('run gathers live facts', async () => {
+  const cases = [
+    { name: 'merge group', eventName: 'merge_group', fails: null },
+    { name: 'other author', author: 'someone', fails: null },
+    { name: 'writer approval', title: 'feat: x', reviews: [review('alice', 'APPROVED')], fails: null },
+    { name: 'reader approval', title: 'feat: x', reviews: [review('alice', 'APPROVED')], permission: 'read', fails: /title[\s\S]*coderabbitai/ },
+    { name: 'resolved threads', threads: [[{ isResolved: true }], []], fails: null },
+    { name: 'unresolved on page 2', threads: [[{ isResolved: true }], [{ isResolved: false }]], fails: /1 review thread/ },
+  ];
+  for (const { name, eventName = 'pull_request', author = 'Seluj78', title = 'fix: x', reviews = bots,
+    permission = 'write', threads = [[]], fails } of cases) {
+    let message = null;
+    const pages = [...threads];
+    const github = {
+      rest: {
+        pulls: {
+          get: async () => ({ data: { user: { login: author }, title, head: { sha: head } } }),
+          listReviews: () => {},
+        },
+        repos: { getCollaboratorPermissionLevel: async () => ({ data: { permission, role_name: permission } }) },
+      },
+      paginate: async () => reviews,
+      graphql: async () => {
+        const nodes = pages.shift();
+        return { repository: { pullRequest: { reviewThreads: {
+          nodes, pageInfo: { hasNextPage: pages.length > 0, endCursor: 'next' },
+        } } } };
+      },
+    };
+    const context = { eventName, repo: { owner: 'o', repo: 'r' }, payload: { pull_request: { number: 1 } } };
+    await guard({ github, context, core: { info() {}, setFailed: m => { message = m; } } });
+    if (fails) assert.match(message ?? '', fails, name);
+    else assert.equal(message, null, name);
+  }
+});
