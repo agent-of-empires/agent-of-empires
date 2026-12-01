@@ -2641,7 +2641,16 @@ mod tests {
                 .await
                 .expect("real Native EOF invalidates the installed connection");
                 state.runtime.publish(&state).await.unwrap();
-                let lost = receive_kind(&mut socket, "reduced_state").await;
+                let lost = tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        let frame = receive_kind(&mut socket, "reduced_state").await;
+                        if !frame["state"]["connection_unavailable"].is_null() {
+                            break frame;
+                        }
+                    }
+                })
+                .await
+                .expect("socket publishes qualified Native loss");
                 assert_eq!(
                     lost["seq"], frontier,
                     "qualification never fabricates a durable event"
