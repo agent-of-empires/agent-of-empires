@@ -69,6 +69,27 @@ describe("SwitchToolDialog", () => {
     expect(info).toHaveBeenCalled();
   });
 
+  it("lets Tab from Cancel reach an enabled agent when the current one is listed first", async () => {
+    stubApi(jsonResponse({}, 200));
+    render(
+      <SwitchToolDialog
+        sessionId="s1"
+        sessionTitle="work"
+        currentTool="claude"
+        isSandboxed={false}
+        profile="p"
+        onClose={vi.fn()}
+      />,
+    );
+    const codex = await screen.findByTestId("switch-tool-option-codex");
+    screen.getByRole("button", { name: "Cancel" }).focus();
+    // jsdom has no native Tab or Space: the trap's wrap is the Tab, a click stands in for Space.
+    expect(!fireEvent.keyDown(document.activeElement!, { key: "Tab" })).toBe(true);
+    expect(document.activeElement).toBe(codex);
+    fireEvent.click(codex);
+    expect((screen.getByTestId("switch-tool-confirm") as HTMLButtonElement).disabled).toBe(false);
+  });
+
   it("stays open and shows the server message on a refusal", async () => {
     const spy = stubApi(jsonResponse({ error: "start_failed", message: "codex is not installed" }, 500));
     const onClose = vi.fn();
