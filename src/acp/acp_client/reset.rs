@@ -649,12 +649,7 @@ done
             }
         );
         client
-            .resolve_elicitation(
-                elicitation.nonce.clone(),
-                ElicitationResolution::Accept {
-                    answers: Default::default(),
-                },
-            )
+            .resolve_elicitation(elicitation.nonce.clone(), ElicitationResolution::Open)
             .await
             .unwrap();
         let mut resolved = false;
