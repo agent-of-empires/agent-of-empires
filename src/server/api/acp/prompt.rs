@@ -783,7 +783,11 @@ pub async fn acp_prompt_diff_comments(
         .session_service
         .with_default_instructions(&id, &req.assembled_markdown, journaled, eligible)
         .await;
-    match state.acp_supervisor.send_prompt(&id, &text, &[]).await {
+    match state
+        .acp_supervisor
+        .send_prompt(&id, &text, &req.assembled_markdown, &[])
+        .await
+    {
         Ok(()) => StatusCode::ACCEPTED.into_response(),
         Err(SupervisorError::UnknownSession(_)) if needs_resume => worker_not_ready(),
         Err(e) => supervisor_error_response("prompt failed", &e),

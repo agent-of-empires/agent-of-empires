@@ -1471,12 +1471,12 @@ impl SessionService {
             match published.disposition {
                 crate::acp::supervisor::PromptDisposition::Forward => match &receiver {
                     Some((client, _, _)) => client
-                        .send_prompt(forwarded, attachments)
+                        .send_prompt_as(forwarded, text, attachments)
                         .await
                         .map_err(Into::into),
                     None => {
                         self.acp_supervisor
-                            .send_prompt(id, forwarded, attachments)
+                            .send_prompt(id, forwarded, text, attachments)
                             .await
                     }
                 },

@@ -519,7 +519,7 @@ impl AcpClient {
                     prompts
                         .lock()
                         .expect("prompt record mutex")
-                        .push(input.text());
+                        .push(steer::first_text_block(&input.blocks));
                     "prompt"
                 }
                 ClientCmd::Cancel => "cancel",
@@ -941,6 +941,17 @@ impl AcpClient {
         text: &str,
         attachments: &[AttachmentBlob],
     ) -> Result<(), AcpError> {
+        self.send_prompt_as(text, text, attachments).await
+    }
+
+    /// Sends `text` to the agent while a refusal hands back `original`, so
+    /// text added to the prompt never reaches the transcript or Retry.
+    pub async fn send_prompt_as(
+        &self,
+        text: &str,
+        original: &str,
+        attachments: &[AttachmentBlob],
+    ) -> Result<(), AcpError> {
         use base64::Engine as _;
         if self.cmd_tx.is_none() {
             return Err(AcpError::NotRunning);
@@ -968,6 +979,7 @@ impl AcpClient {
         self.send_cmd(ClientCmd::Prompt(PromptInput {
             blocks,
             attachments: attachments.iter().map(AttachmentBlob::to_ref).collect(),
+            original: (original != text).then(|| original.to_string()),
         }))
         .await
     }

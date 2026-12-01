@@ -715,11 +715,12 @@ mod tests {
         validate_patch(&settings, Scope::Global, true).expect("must validate");
 
         let bundle = CityHallBundle {
-            schema_version: SCHEMA_VERSION,
+            schema_version: BASE_SCHEMA_VERSION,
             meta: None,
             settings,
             projects: Vec::new(),
             git: None,
+            mcp_servers: Vec::new(),
         };
         let parsed = CityHallBundle::from_toml(&bundle.to_toml().unwrap()).unwrap();
         assert_eq!(parsed.settings, bundle.settings);
