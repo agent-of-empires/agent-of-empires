@@ -110,6 +110,15 @@ describe("SettingsSearch", () => {
     );
   });
 
+  it("mounts the status region empty before a query, so the first count is announced", () => {
+    const { input } = search("");
+    const status = screen.getByRole("status");
+    expect(status.textContent).toBe("");
+    fireEvent.change(input, { target: { value: "show_tool_durations" } });
+    expect(screen.getByRole("status")).toBe(status);
+    expect(status.textContent).toBe("1 result");
+  });
+
   it("counts what matches in the one status region, and says what matched nothing", () => {
     // What a screen reader hears from an element: its text without the aria-hidden parts.
     const spoken = (el: Element) => {
@@ -151,9 +160,25 @@ describe("SettingsSearch", () => {
       fireEvent.click(screen.getAllByRole("button", { name: "Clear search" })[which]);
       expect((input as HTMLInputElement).value, `button ${which}`).toBe("");
       expect(document.activeElement, `button ${which}`).toBe(input);
-      expect(screen.queryByRole("status"), `button ${which}`).toBeNull();
+      expect(screen.getByRole("status").textContent, `button ${which}`).toBe("");
       expect(screen.queryByRole("button", { name: "Clear search" }), `button ${which}`).toBeNull();
       expect(input.getAttribute("aria-describedby"), `button ${which}`).toBeNull();
+    }
+  });
+
+  it("leaves Enter on either clear to the button, not the highlighted hit", () => {
+    // (query, which Clear search): the field's icon with a hit highlighted, then the empty state's.
+    for (const [query, which] of [
+      ["tool-call", 0],
+      ["kubernetes", 1],
+    ] as const) {
+      const { onJump } = search(query);
+      const button = screen.getAllByRole("button", { name: "Clear search" })[which];
+      button.focus();
+      // A prevented keydown stops the browser activating the focused button.
+      expect(fireEvent.keyDown(button, { key: "Enter" }), query).toBe(true);
+      expect(onJump, query).not.toHaveBeenCalled();
+      cleanup();
     }
   });
 });

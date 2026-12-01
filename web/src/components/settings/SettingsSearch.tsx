@@ -1,4 +1,4 @@
-import { useId, useMemo, useRef, useState } from "react";
+import { useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { Command, defaultFilter, useCommandState } from "cmdk";
 import { Search, X } from "lucide-react";
 import type { SettingsFieldDescriptor } from "../../lib/types";
@@ -28,20 +28,26 @@ function filter(value: string, search: string, keywords?: string[]): number {
   return /^(page|row):/.test(key) && score < PAGE_AND_ROW_FLOOR ? 0 : score;
 }
 
+/** cmdk's root takes Enter for the highlighted hit and prevents the default, so a button inside it keeps Enter to itself. */
+function keepEnter(event: KeyboardEvent<HTMLButtonElement>) {
+  if (event.key === "Enter") event.stopPropagation();
+}
+
 function noMatch(query: string): string {
   return `No settings match “${query}”`;
 }
 
 /**
  * The field's live count, the one status region: at zero it says what matched nothing, which tells more
- * than "0 results", while the field still shows the number.
+ * than "0 results", while the field still shows the number. It stays mounted, empty without a query, so
+ * a screen reader hears the first count.
  */
 function ResultCount({ id, query }: { id: string; query: string }) {
   const count = useCommandState((state) => state.filtered.count);
   const shown = `${count} ${count === 1 ? "result" : "results"}`;
   return (
     <span id={id} role="status" className="shrink-0 whitespace-nowrap text-[12px] text-text-muted">
-      {count === 0 ? (
+      {!query ? null : count === 0 ? (
         <>
           <span aria-hidden>{shown}</span>
           <span className="sr-only">{noMatch(query)}</span>
@@ -69,7 +75,8 @@ function SearchEmpty({ query, onClear }: { query: string; onClear: () => void })
       <button
         type="button"
         onClick={onClear}
-        className="mt-4 inline-flex h-8 items-center rounded-md bg-surface-700 px-3 text-[13px] font-medium text-text-primary cursor-pointer"
+        onKeyDown={keepEnter}
+        className="mt-4 inline-flex h-11 md:h-8 items-center rounded-md bg-surface-700 px-3 text-[13px] font-medium text-text-primary cursor-pointer"
       >
         Clear search
       </button>
@@ -114,19 +121,20 @@ export function SettingsSearch({ schema, sidebar, loading, onJump }: Props) {
           aria-describedby={open ? countId : undefined}
           className={`w-full h-10 md:h-8 rounded-full float-control px-4 text-[15px] md:text-[13px] text-text-primary outline-none placeholder:text-text-dim focus:border-brand-500 disabled:opacity-50 ${open ? "pr-28" : ""}`}
         />
-        {open && (
-          <div className="absolute inset-y-0 right-1 flex items-center gap-1">
-            <ResultCount id={countId} query={query.trim()} />
+        <div className="absolute inset-y-0 right-1 flex items-center gap-1">
+          <ResultCount id={countId} query={query.trim()} />
+          {open && (
             <button
               type="button"
               onClick={clear}
+              onKeyDown={keepEnter}
               aria-label="Clear search"
               className="size-8 md:size-6 flex items-center justify-center rounded-full text-text-muted hover:text-text-bright cursor-pointer"
             >
               <X className="size-3.5" strokeWidth={1.75} aria-hidden />
             </button>
-          </div>
-        )}
+          )}
+        </div>
       </div>
       {open && (
         <Command.List className="absolute left-0 right-0 top-full mt-1 z-20 max-h-[40vh] overflow-y-auto rounded-md border border-surface-700 bg-surface-800 p-1 shadow-2xl">
