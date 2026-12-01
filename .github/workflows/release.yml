@@ -147,6 +147,17 @@ jobs:
           fi
           cat release-notes.md
 
+      # action-gh-release keeps an existing release's draft state on update, so
+      # a rebuild of a published tag must be re-drafted explicitly.
+      - name: Re-draft an already published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.version }}
+        run: |
+          if [ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null)" = "false" ]; then
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft
+          fi
+
       - name: Create Release
         uses: softprops/action-gh-release@v3.0.4
         with:
