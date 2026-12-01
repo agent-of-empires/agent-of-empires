@@ -40,5 +40,5 @@ test("Open link opens the URL in a new tab and accepts", async ({ page, context 
   const popup = context.waitForEvent("page");
   await openLink.click();
   expect((await popup).url()).toBe(LINK);
-  await expect.poll(() => accepts).toEqual([{ action: "accept", answers: {} }]);
+  await expect.poll(() => accepts).toEqual([{ action: "open" }]);
 });

@@ -54,7 +54,7 @@ describe("UrlElicitationCard", () => {
     const onResolve = renderCard();
     fireEvent.click(button("Open link"));
     expect(openSpy).toHaveBeenCalledWith(URL_, "_blank", "noopener,noreferrer");
-    await waitFor(() => expect(onResolve).toHaveBeenCalledWith({ action: "accept", answers: {} }));
+    await waitFor(() => expect(onResolve).toHaveBeenCalledWith({ action: "open" }));
   });
 
   it.each(["javascript:alert(1)", "file:///etc/passwd", "/relative/path"])("blocks %s", (url) => {

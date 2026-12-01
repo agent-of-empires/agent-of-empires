@@ -57,7 +57,7 @@ export function UrlElicitationCard({ elicitation, onResolve }: Props) {
       if (!url) return;
       // Synchronous from the click so popup blockers allow it.
       window.open(url.href, "_blank", "noopener,noreferrer");
-      void run({ action: "accept", answers: {} }, e.currentTarget);
+      void run({ action: "open" }, e.currentTarget);
     },
     [url, run],
   );
