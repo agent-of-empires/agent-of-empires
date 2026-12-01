@@ -550,6 +550,8 @@ impl Instance {
         {
             self.status = status;
             self.detection.pending = None;
+            // The screen isn't read, so no mode can be shown for it.
+            self.agent_mode = None;
             // The cached capture predates this status, so reusing it would keep
             // the owned verdict once the provider stops reporting (an
             // unsupported version, for example) and pane rules take over again.
@@ -1032,6 +1034,7 @@ impl Instance {
         let pane_content = captured.unwrap_or_default();
         let clean = tmux::utils::strip_ansi(&pane_content);
         let detection = plan.detect(&clean, &observation);
+        self.agent_mode = detection.mode.map(str::to_owned);
 
         let Some(candidate) = detection.status else {
             // The screen is an agent-owned viewer; the last known status

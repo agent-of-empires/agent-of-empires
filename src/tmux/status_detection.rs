@@ -83,6 +83,9 @@ impl<'a> DetectionPlan<'a> {
                 visible: true,
                 rule: "configured_status_rule",
                 diagnostic: None,
+                mode: self
+                    .detector
+                    .and_then(|detector| detector.mode_label(clean)),
             };
         }
         self.detector

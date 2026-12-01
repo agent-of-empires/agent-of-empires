@@ -106,6 +106,7 @@ impl Instance {
             ever_confirmed_present: false,
             unknown_since: None,
             detection: DetectionState::default(),
+            agent_mode: None,
             pending_host_env: Vec::new(),
             launch_admission: None,
             before_start_minted_for_launch: false,

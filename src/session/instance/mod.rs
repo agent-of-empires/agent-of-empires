@@ -1060,6 +1060,10 @@ pub struct Instance {
     /// arrives (#3642).
     #[serde(skip)]
     pub detection: DetectionState,
+    /// The agent's mode as the last capture read it from the mode line under its input box. Carried
+    /// with `detection`, but outside it, so a change reaches the projection fingerprint.
+    #[serde(skip)]
+    pub agent_mode: Option<String>,
 
     /// Runtime-only `KEY=VALUE` pairs minted by
     /// `host_hooks.before_session` for the host launch currently being

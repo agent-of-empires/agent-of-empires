@@ -2297,6 +2297,16 @@ sandbox = "unsupported"
             owned_status(&instance, false),
             Some((crate::session::Status::Unknown, false))
         );
+        // A poll the plugin owns reads no screen, so a mode read earlier is dropped.
+        let cache = crate::tmux::SessionCacheGuard::capture();
+        let name = crate::tmux::Session::generate_name(&instance.id, &instance.title);
+        cache.force_present(&[name.as_str()]);
+        let mut polled = instance.clone();
+        polled.agent_mode = Some("auto mode on".into());
+        polled.update_status_with_metadata(None, None);
+        assert_eq!(polled.detection.rule, Some(OWNED_UNAVAILABLE_RULE));
+        assert_eq!(polled.agent_mode, None);
+        drop(cache);
         let dir = dir_guard::open_instance_dir(&instance.id).unwrap();
         let mut report = snapshot();
         report.instance_id = instance.id.clone();

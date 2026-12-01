@@ -806,6 +806,7 @@ pub(super) struct PriorTickTracking {
     ever_confirmed_present: bool,
     unknown_since: Option<std::time::Instant>,
     detection: crate::session::DetectionState,
+    agent_mode: Option<String>,
     auxiliary_targets: Vec<crate::session::AuxiliaryTarget>,
 }
 
@@ -817,6 +818,7 @@ impl PriorTickTracking {
             ever_confirmed_present: inst.ever_confirmed_present,
             unknown_since: inst.unknown_since,
             detection: inst.detection,
+            agent_mode: inst.agent_mode.clone(),
             auxiliary_targets: inst
                 .auxiliary
                 .iter()
@@ -836,6 +838,7 @@ pub(super) fn seed_tick_tracking(
             inst.ever_confirmed_present = prior.ever_confirmed_present;
             inst.unknown_since = prior.unknown_since;
             inst.detection = prior.detection;
+            inst.agent_mode = prior.agent_mode.clone();
             inst.auxiliary = prior
                 .auxiliary_targets
                 .iter()
@@ -1550,6 +1553,7 @@ fn merge_supplementary_cache(
             row.ever_confirmed_present = tracking.ever_confirmed_present;
             row.unknown_since = tracking.unknown_since;
             row.detection = tracking.detection;
+            row.agent_mode = tracking.agent_mode.clone();
         }
         row.last_accessed_at = prior_accessed.max(row.last_accessed_at);
     }
@@ -4054,5 +4058,25 @@ mod tests {
             assert_eq!(row.detection.pending, reuse.then_some(Status::Waiting));
             assert_eq!(row.detection.captured_at, reuse.then_some(101));
         }
+    }
+
+    #[test]
+    fn an_agent_mode_change_moves_the_projection_fingerprint() {
+        let cache = RuntimeReadCache::default();
+        let row = Instance::new("moded", "/repo");
+        let base = projection_fingerprint(std::slice::from_ref(&row), &cache);
+        let mut moded = row.clone();
+        moded.agent_mode = Some("auto mode on".to_string());
+        assert_ne!(
+            projection_fingerprint(std::slice::from_ref(&moded), &cache),
+            base
+        );
+        // Detection proposals stay out of it, so the mode can't live in `detection`.
+        let mut proposed = row.clone();
+        proposed.detection.rule = Some("a_rule");
+        assert_eq!(
+            projection_fingerprint(std::slice::from_ref(&proposed), &cache),
+            base
+        );
     }
 }

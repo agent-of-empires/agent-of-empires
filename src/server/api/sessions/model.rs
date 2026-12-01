@@ -73,6 +73,7 @@ pub(super) fn session_response_from_instance_with_plan(
         sort_index: inst.sort_index,
         tool: row.tool.to_string(),
         detect_as: inst.detect_as.clone(),
+        agent_mode: inst.agent_mode.clone(),
         command: row.command.to_string(),
         extra_args: inst.extra_args.clone(),
         status: status.wire_str().to_string(),
