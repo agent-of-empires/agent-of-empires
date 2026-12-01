@@ -1,9 +1,11 @@
 //! Migration v002: seed the shared sandbox directories from the legacy named
 //! Docker volumes that used to hold agent auth. Files already present in a
 //! sandbox dir win, so a dir `sync_agent_config` has populated is safe. The
-//! volumes are left in place for the user to remove.
+//! volumes are left in place for the user to remove. A Docker probe that times
+//! out fails the migration so the next start retries it; a missing or stopped
+//! Docker has nothing to import and succeeds.
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -43,12 +45,17 @@ const VOLUME_MIGRATIONS: &[VolumeMigration] = &[
     },
 ];
 
-/// Check whether Docker is available and the daemon is running. A hung
-/// daemon counts as unavailable.
-fn docker_available(timeout: Duration) -> bool {
+/// Check whether Docker is available and the daemon is running. A missing
+/// binary or a failing `docker info` means there is nothing to import. A probe
+/// timeout is an error so the migration is retried on the next start.
+fn docker_available(timeout: Duration) -> Result<bool> {
     let mut cmd = Command::new("docker");
     cmd.arg("info").stdin(Stdio::null());
-    matches!(run_with_timeout(&mut cmd, timeout), Ok(Some(o)) if o.status.success())
+    match run_with_timeout(&mut cmd, timeout) {
+        Ok(Some(o)) => Ok(o.status.success()),
+        Ok(None) => bail!("`docker info` did not answer within {timeout:?}"),
+        Err(_) => Ok(false),
+    }
 }
 
 /// Check whether a named Docker volume exists.
@@ -161,7 +168,11 @@ fn merge_into(src: &Path, dest: &Path) -> Result<u32> {
 }
 
 pub fn run() -> Result<()> {
-    if !docker_available(DOCKER_PROBE_TIMEOUT) {
+    run_with_probe_timeout(DOCKER_PROBE_TIMEOUT)
+}
+
+fn run_with_probe_timeout(probe_timeout: Duration) -> Result<()> {
+    if !docker_available(probe_timeout)? {
         info!("Docker not available, skipping volume migration");
         return Ok(());
     }
@@ -276,33 +287,42 @@ mod tests {
         assert_eq!(merge_into(src.path(), dest.path()).unwrap(), 0);
     }
 
-    #[test]
-    #[serial]
-    fn docker_probe_is_bounded() {
+    /// Puts a fake `docker` running `body` first on PATH.
+    fn fake_docker(body: &str) -> (TempDir, EnvGuard) {
         let bin = TempDir::new().unwrap();
         let script = bin.path().join("docker");
-        let marker = bin.path().join("finished");
-        std::fs::write(
-            &script,
-            format!("#!/bin/sh\nsleep 5\ntouch '{}'\n", marker.display()),
-        )
-        .unwrap();
+        std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-
         let old_path = std::env::var_os("PATH").unwrap_or_default();
         let mut paths = vec![bin.path().to_path_buf()];
         paths.extend(std::env::split_paths(&old_path));
-        let _guard = EnvGuard::set(&[("PATH", std::env::join_paths(paths).unwrap())]);
+        let guard = EnvGuard::set(&[("PATH", std::env::join_paths(paths).unwrap())]);
+        (bin, guard)
+    }
+
+    #[test]
+    #[serial]
+    fn docker_probe_timeout_is_an_error_and_a_failing_probe_is_not() {
+        let (bin, _guard) = fake_docker(
+            "d=$(dirname \"$0\")\ntouch \"$d/started\"\nsleep 5\ntouch \"$d/finished\"",
+        );
+        let started = bin.path().join("started");
+        let finished = bin.path().join("finished");
 
         let start = Instant::now();
-        let available = docker_available(Duration::from_millis(300));
+        let probe = docker_available(Duration::from_millis(300));
         let elapsed = start.elapsed();
-
-        assert!(!available);
+        assert!(probe.is_err(), "a timeout must not read as unavailable");
         assert!(elapsed < Duration::from_secs(3), "probe took {elapsed:?}");
-        assert!(
-            !marker.exists(),
-            "probe waited for the fake docker to finish"
-        );
+        assert!(started.exists(), "the fake docker never ran");
+        assert!(!finished.exists(), "probe waited for the fake docker");
+
+        let start = Instant::now();
+        assert!(run_with_probe_timeout(Duration::from_millis(300)).is_err());
+        assert!(start.elapsed() < Duration::from_secs(3));
+
+        let (_bin, _guard) = fake_docker("exit 1");
+        assert!(!docker_available(Duration::from_secs(5)).unwrap());
+        run_with_probe_timeout(Duration::from_secs(5)).unwrap();
     }
 }
