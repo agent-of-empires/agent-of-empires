@@ -1351,7 +1351,8 @@ async fn handle_live_ws_inner(
             // A leftover pipe refuses the guarded arm until the pane next writes.
             #[cfg(unix)]
             if observer_retry_due(
-                observer_wanted && capture_vt.is_none() && capture_osc52.is_none(),
+                transport == LiveTransport::Snapshot,
+                capture_vt.is_none() && capture_osc52.is_none(),
                 last_observer_try.elapsed(),
             ) {
                 last_observer_try = Instant::now();
@@ -2397,10 +2398,11 @@ fn capture_due(observed: bool, dirty: bool, wake: Wake) -> bool {
     !observed || dirty || wake != Wake::Timeout
 }
 
-/// Whether a missing snapshot observer is due another arming attempt.
+/// Whether a missing observer is due another arming attempt. Only snapshot
+/// viewers retry; a Grid viewer must not claim a lease the TUI just released.
 #[cfg(unix)]
-fn observer_retry_due(missing: bool, since_last: Duration) -> bool {
-    missing && since_last >= OBSERVER_RETRY
+fn observer_retry_due(snapshot: bool, missing: bool, since_last: Duration) -> bool {
+    snapshot && missing && since_last >= OBSERVER_RETRY
 }
 
 /// The observer pipes pane 0 only, so only a single-pane window is skippable.
@@ -2629,15 +2631,16 @@ mod tests {
     #[test]
     fn observer_retry_waits_out_its_interval_and_stops_once_armed() {
         let cases = [
-            (true, OBSERVER_RETRY, true),
-            (true, OBSERVER_RETRY - Duration::from_millis(1), false),
-            (false, OBSERVER_RETRY * 2, false),
+            (true, true, OBSERVER_RETRY, true),
+            (true, true, OBSERVER_RETRY - Duration::from_millis(1), false),
+            (true, false, OBSERVER_RETRY * 2, false),
+            (false, true, OBSERVER_RETRY * 2, false),
         ];
-        for (missing, since_last, due) in cases {
+        for (snapshot, missing, since_last, due) in cases {
             assert_eq!(
-                observer_retry_due(missing, since_last),
+                observer_retry_due(snapshot, missing, since_last),
                 due,
-                "{missing} {since_last:?}"
+                "{snapshot} {missing} {since_last:?}"
             );
         }
     }
