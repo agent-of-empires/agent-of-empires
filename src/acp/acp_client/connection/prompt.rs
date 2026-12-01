@@ -14,6 +14,7 @@ use std::time::Duration;
 use tokio::time::{Instant, Sleep};
 use tracing::{debug, info, trace, warn};
 
+use super::command_loop::control_write_failed;
 use super::command_loop::Session;
 use super::notifications::now_ms;
 use super::CANCEL_ESCALATION_GRACE;
@@ -515,7 +516,7 @@ impl Session {
             }
             Some(ClientCmd::Cancel { expect, respond_to }) => {
                 if let Some(outcome) = self.shared.turns.begin_cancel(expect).refusal() {
-                    let _ = respond_to.send(outcome);
+                    let _ = respond_to.send(Ok(outcome));
                     return Ok(Flow::Continue);
                 }
                 let claimed = self.shared.turns.current();
@@ -527,9 +528,10 @@ impl Session {
                 }
                 if let Err(e) = self.send_cancel_for(expect).await {
                     self.shared.turns.release_cancel(claimed);
-                    return Err(e);
+                    let _ = respond_to.send(Err(control_write_failed(&e)));
+                    return Ok(Flow::Continue);
                 }
-                let _ = respond_to.send(CancelOutcome::Requested);
+                let _ = respond_to.send(Ok(CancelOutcome::Requested));
             }
             Some(ClientCmd::ForceStop) => {
                 warn!(

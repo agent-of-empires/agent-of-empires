@@ -217,6 +217,14 @@ impl<S: BroadcastSink> Supervisor<S> {
         client.test_park_approval(Nonce(nonce.to_string())).await
     }
 
+    /// A fake worker whose runner write fails for every named cancel.
+    pub(crate) async fn test_insert_worker_cancel_write_fails(&self, session_id: &str) {
+        let (client, _tx) =
+            AcpClient::fake_for_test_cancel_write_fails(AcpSessionId(format!("acp-{session_id}")));
+        self.test_install_handle(session_id, client, WorkerKind::Stdio, None)
+            .await;
+    }
+
     /// A fake worker whose command loop records every command it receives.
     pub(crate) async fn test_insert_worker_cmd_recording(
         &self,
