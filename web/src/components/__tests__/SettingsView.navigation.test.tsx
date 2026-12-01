@@ -65,7 +65,7 @@ function renderView(tab: string | null, field?: string) {
   );
   const { rerender } = render(view(tab));
   /** The route changing from outside, as browser Back does. */
-  const showTab = (t: string) => rerender(view(t));
+  const showTab = (t: string | null) => rerender(view(t));
   return { onSelectTab, onShowList, showTab };
 }
 
@@ -146,6 +146,65 @@ describe("SettingsView navigation", () => {
       await frames();
       expect(scroll.mock.contexts).not.toContain(heading);
       expect(heading.classList.contains("animate-settings-highlight")).toBe(false);
+    });
+  });
+
+  describe("a row hit chosen from the phone's section list while settings load", () => {
+    let resolveSettings: (settings: unknown) => void = () => {};
+    beforeEach(() => {
+      vi.mocked(api.fetchSettings).mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            resolveSettings = resolve;
+          }),
+      );
+      // The list keeps rendering the last tab, hidden, under it.
+      localStorage.setItem("aoe-settings-last-tab", "diff");
+    });
+    afterEach(() => {
+      vi.mocked(api.fetchSettings).mockImplementation(() => Promise.resolve({ sandbox: {}, updates: {} }));
+      vi.restoreAllMocks();
+    });
+    const anchor = () => document.querySelector('[data-settings-anchor="diff-split"]');
+    const frames = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const pickFromList = async (showTab: (t: string | null) => void) => {
+      fireEvent.change(await screen.findByPlaceholderText("Search settings..."), { target: { value: "side-by-side" } });
+      fireEvent.click(await screen.findByTestId("settings-search-hit-row-diff-split"));
+      // The jump's route arrives; Diff still waits on settings.
+      showTab("diff");
+      expect(anchor()).toBeNull();
+    };
+
+    it("is revealed when its page renders, having moved there from the list", async () => {
+      const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
+      const { showTab } = renderView(null);
+      await pickFromList(showTab);
+      resolveSettings({ sandbox: {}, updates: {} });
+      await waitFor(() => expect(scroll.mock.contexts).toContain(anchor()));
+      expect(anchor()!.classList.contains("animate-settings-highlight")).toBe(true);
+    });
+
+    it.each([
+      [
+        "its back button",
+        (showTab: (t: string | null) => void, onShowList: () => void) => {
+          fireEvent.click(screen.getByRole("button", { name: "All settings" }));
+          expect(onShowList).toHaveBeenCalled();
+          // The host routes back to the list.
+          showTab(null);
+        },
+      ],
+      ["a route change from outside", (showTab: (t: string | null) => void) => showTab(null)],
+    ] as const)("is dropped on returning to the list by %s, though Diff renders under it", async (_, back) => {
+      const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
+      const { showTab, onShowList } = renderView(null);
+      await pickFromList(showTab);
+      back(showTab, onShowList);
+      resolveSettings({ sandbox: {}, updates: {} });
+      await waitFor(() => expect(anchor()).not.toBeNull());
+      await frames();
+      expect(scroll.mock.contexts).not.toContain(anchor());
+      expect(anchor()!.classList.contains("animate-settings-highlight")).toBe(false);
     });
   });
 

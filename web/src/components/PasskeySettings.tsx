@@ -84,7 +84,7 @@ export function PasskeySettings() {
         </div>
       ))}
       {error && <p className="font-body text-[13px] text-status-error mt-2">{error}</p>}
-      {canAdd && passkeys !== null && (
+      {canAdd && (passkeys !== null || loadFailed) && (
         <div className="mt-4 flex items-center gap-2">
           <input
             type="text"

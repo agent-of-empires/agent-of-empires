@@ -393,11 +393,13 @@ export function SettingsView({
     },
     [selectTabRoute],
   );
-  // A tab change from outside (browser Back) drops a request for another tab.
-  const [revealTab, setRevealTab] = useState(activeTab);
-  if (revealTab !== activeTab) {
-    setRevealTab(activeTab);
-    if (anchorRequest && anchorRequest.tab !== activeTab) setAnchorRequest(null);
+  // A change of what's shown that bypasses onSelectTab (browser Back, a phone's back to the section list) drops a
+  // request for another page. The list is its own view: under it the last tab still renders, hidden.
+  const shownView = showList ? null : activeTab;
+  const [revealView, setRevealView] = useState(shownView);
+  if (revealView !== shownView) {
+    setRevealView(shownView);
+    if (anchorRequest && anchorRequest.tab !== shownView) setAnchorRequest(null);
   }
   const [profiles, setProfiles] = useState<ProfileInfo[]>([]);
   // Settings schema (single source of truth, #1692). The generic SchemaSection
