@@ -389,7 +389,7 @@ mod tests {
     #[tokio::test]
     async fn probe_path_version_times_out_on_a_hung_binary() {
         // `exec` so dropping the child kills the sleep itself.
-        let status = probe_script("exec /bin/sleep 30").await;
+        let status = probe_script("while :; do :; done").await;
         assert_eq!(status, ProbeStatus::TimedOut);
     }
 
