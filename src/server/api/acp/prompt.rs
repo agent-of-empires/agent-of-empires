@@ -763,7 +763,7 @@ pub async fn acp_prompt_diff_comments(
         )
             .into_response();
     }
-    state
+    let journaled = state
         .acp_supervisor
         .publish_user_diff_comments_prompt(
             &id,
@@ -781,7 +781,7 @@ pub async fn acp_prompt_diff_comments(
     );
     let text = state
         .session_service
-        .with_default_instructions(&id, &req.assembled_markdown, true, eligible)
+        .with_default_instructions(&id, &req.assembled_markdown, journaled, eligible)
         .await;
     match state.acp_supervisor.send_prompt(&id, &text, &[]).await {
         Ok(()) => StatusCode::ACCEPTED.into_response(),

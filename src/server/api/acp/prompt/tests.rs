@@ -1386,6 +1386,56 @@ async fn diff_comments_take_the_default_instructions_once() {
     )));
 }
 
+/// A first diff-comments message whose journal append fails goes out raw and
+/// still consumes the flag, so the next prompt is not prefixed either.
+#[tokio::test]
+#[serial_test::serial]
+async fn diff_comments_unjournaled_send_raw_and_consume_the_default_instructions() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    crate::session::config::update_config(|c| {
+        c.session.default_instructions = Some("Be terse.".into());
+    })
+    .unwrap();
+    let id = "sess-diff-unjournaled".to_string();
+    let state = structured_state(&id, true).await;
+    let prompts = state
+        .acp_supervisor
+        .test_insert_worker_prompt_recording(&id)
+        .await;
+    state
+        .acp_event_store
+        .hold_writer()
+        .execute_batch(
+            "CREATE TRIGGER refuse_prompts BEFORE INSERT ON acp_events
+             BEGIN SELECT RAISE(ABORT, 'journal down'); END",
+        )
+        .unwrap();
+
+    let response = acp_prompt_diff_comments(
+        State(Arc::clone(&state)),
+        Path(id.clone()),
+        diff_req("review this"),
+    )
+    .await
+    .into_response();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    state
+        .acp_event_store
+        .hold_writer()
+        .execute_batch("DROP TRIGGER refuse_prompts")
+        .unwrap();
+    assert_eq!(
+        state
+            .session_service
+            .with_default_instructions(&id, "two", true, true)
+            .await,
+        "two"
+    );
+
+    state.acp_supervisor.test_flush_worker_commands(&id).await;
+    assert_eq!(*prompts.lock().unwrap(), ["review this"]);
+}
+
 /// Seed the rate-limit state a resume acts on: prompt A interrupted by a limit
 /// whose park window has already elapsed, the state the install reads.
 /// Backdated an hour, under the redelivery cap. `busy` adds a running turn,

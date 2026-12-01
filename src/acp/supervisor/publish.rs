@@ -243,6 +243,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     /// Publish a "Send diff comments" submission; never treated as a clear command.
+    /// Returns whether the event was journaled.
     pub async fn publish_user_diff_comments_prompt(
         &self,
         session_id: &str,
@@ -251,9 +252,11 @@ impl<S: BroadcastSink> Supervisor<S> {
         is_multi_repo: bool,
         comments: Vec<crate::acp::state::DiffComment>,
         assembled_markdown: String,
-    ) {
+    ) -> bool {
         let _admission = super::lock_recover(&self.lifecycle).note_admission(session_id);
-        self.publish_next(
+        super::publish_next_persisted(
+            self.sink.as_ref(),
+            &self.next_seqs,
             session_id,
             &Event::UserDiffCommentsPrompt {
                 intro,
@@ -262,7 +265,8 @@ impl<S: BroadcastSink> Supervisor<S> {
                 comments,
                 assembled_markdown,
             },
-        );
+        )
+        .1
     }
 
     /// The session's agent profile, read from its worker or registry record. A session with
