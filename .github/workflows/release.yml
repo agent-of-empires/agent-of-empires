@@ -21,7 +21,7 @@ env:
 
 # One release pipeline per tag; a rerun waits instead of racing the first run.
 concurrency:
-  group: release-${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref }}
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
