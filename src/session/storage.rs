@@ -2273,7 +2273,7 @@ impl Storage {
                     &corrupt,
                     kind,
                     self.profile_files(policy).map(|files| &files.directory),
-                );
+                )?;
             }
             Ok(valid)
         })();
@@ -2284,12 +2284,13 @@ impl Storage {
 
     /// Merge the current corrupt set into the sidecar by exact line, so earlier
     /// quarantined rows survive and repeated recovery reads do not grow it.
+    /// Fails closed: the sidecar holds the only copy of the corrupt rows.
     fn write_corrupt_rows_quarantine(
         path: &Path,
         rows: &[serde_json::Value],
         row_kind: &str,
         directory: Option<&super::anchored_fs::AnchoredDir>,
-    ) {
+    ) -> Result<()> {
         let mut lines: Vec<Vec<u8>> = Vec::new();
         let mut known = std::collections::HashSet::new();
         let mut keep = |line: &[u8]| {
@@ -2301,17 +2302,12 @@ impl Storage {
         };
 
         let target = match directory {
-            Some(directory) => match path
-                .file_name()
-                .context("quarantine needs a leaf")
-                .and_then(|leaf| directory.resolve_file(leaf))
-            {
-                Ok(target) => Some(target),
-                Err(e) => {
-                    tracing::warn!(error = %e, path = %path.display(), row_kind = %row_kind, "failed to resolve quarantine file");
-                    return;
-                }
-            },
+            Some(directory) => Some(
+                path.file_name()
+                    .context("quarantine needs a leaf")
+                    .and_then(|leaf| directory.resolve_file(leaf))
+                    .with_context(|| format!("resolving {row_kind} quarantine file"))?,
+            ),
             None => None,
         };
         let existing = match &target {
@@ -2321,19 +2317,13 @@ impl Storage {
                 other => other.map(Some).map_err(anyhow::Error::from),
             },
         };
-        match existing {
-            Ok(bytes) => bytes
-                .iter()
-                .flat_map(|bytes| bytes.split(|b| *b == b'\n'))
-                .for_each(|line| {
-                    keep(line);
-                }),
-            Err(e) => {
-                // Writing now would drop the rows already preserved.
-                tracing::warn!(error = %e, path = %path.display(), row_kind = %row_kind, "failed to read quarantine file");
-                return;
-            }
-        }
+        existing
+            .with_context(|| format!("reading {row_kind} quarantine file {}", path.display()))?
+            .iter()
+            .flat_map(|bytes| bytes.split(|b| *b == b'\n'))
+            .for_each(|line| {
+                keep(line);
+            });
         let mut grew = false;
         for row in rows {
             match serde_json::to_string(row) {
@@ -2346,7 +2336,7 @@ impl Storage {
             }
         }
         if !grew {
-            return;
+            return Ok(());
         }
 
         let mut buf = Vec::new();
@@ -2359,14 +2349,7 @@ impl Storage {
             Some(target) => target.replace_preserving_permissions(&buf),
             None => atomic_write(path, &buf),
         };
-        if let Err(e) = written {
-            tracing::warn!(
-                error = %e,
-                path = %path.display(),
-                row_kind = %row_kind,
-                "failed to write quarantine file"
-            );
-        }
+        written.with_context(|| format!("writing {row_kind} quarantine file {}", path.display()))
     }
 
     pub fn load_with_groups(&self) -> Result<(Vec<Instance>, Vec<Group>)> {
@@ -5664,6 +5647,39 @@ mod tests {
         assert_eq!(fs::read_to_string(&quarantine)?, merged, "no duplicates");
         assert_eq!(storage.load()?.len(), healthy.len());
 
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn test_update_refuses_to_replace_store_when_quarantine_is_unreadable() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempdir()?;
+        let _guard = setup_test_home(temp.path());
+        let storage = Storage::new_unwatched("test-quarantine-unreadable")?;
+        seed_storage_rows(&storage, &[Instance::new("alpha", "/tmp/alpha")])?;
+        let quarantine = storage
+            .sessions_path
+            .with_file_name("sessions.corrupt.jsonl");
+        fs::write(&quarantine, "{\"title\":\"earlier\"}\n")?;
+        fs::set_permissions(&quarantine, fs::Permissions::from_mode(0o200))?;
+        if fs::read(&quarantine).is_ok() {
+            return Ok(()); // root ignores file modes
+        }
+
+        let mut rows: Vec<serde_json::Value> =
+            serde_json::from_str(&fs::read_to_string(&storage.sessions_path)?)?;
+        rows.push(serde_json::json!({ "title": "corrupt-new" }));
+        fs::write(&storage.sessions_path, serde_json::to_vec_pretty(&rows)?)?;
+        let before = fs::read(&storage.sessions_path)?;
+
+        let result = storage.update(|_, _| Ok(()));
+        fs::set_permissions(&quarantine, fs::Permissions::from_mode(0o600))?;
+
+        assert!(result.is_err(), "update must fail closed");
+        assert_eq!(fs::read(&storage.sessions_path)?, before);
         Ok(())
     }
 
