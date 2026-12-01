@@ -727,7 +727,7 @@ export interface SuggestionProject {
   origin: string | null;
 }
 
-/** `preview` and `reason` are provider text and untrusted; only `draft` seeds a prompt. */
+/** `preview`, `reason` and `author` are provider text and untrusted; only `draft` seeds a prompt. */
 export interface SuggestionItem {
   id: string;
   provider_id: string;
@@ -736,6 +736,8 @@ export interface SuggestionItem {
   source_url: string;
   source_ref: string;
   preview: string;
+  /** The provider's login for the item's author, such as a GitHub login. */
+  author?: string | null;
   project?: string | null;
   criterion: string;
   mapping_key?: string | null;

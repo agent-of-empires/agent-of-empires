@@ -1695,6 +1695,9 @@ impl SuggestionsView {
         if !(headed && item_group(item).is_some()) {
             parts.extend(named.or_else(|| (!headed).then(|| "No project".to_string())));
         }
+        if let Some(author) = item.author.as_deref().filter(|a| !a.trim().is_empty()) {
+            parts.push(format!("by {}", plain_line(author)));
+        }
         if let Some(s) = &item.started_session {
             parts.push(if s.archived {
                 "Archived: Enter opens".to_string()
@@ -1764,6 +1767,11 @@ impl SuggestionsView {
             )));
         }
         if detail.len() > 1 {
+            detail.push(Line::from(""));
+        }
+        if let Some(author) = item.author.as_deref().filter(|a| !a.trim().is_empty()) {
+            detail.push(Line::from(Span::styled("Author", bold)));
+            detail.extend(indented(&plain_line(author)));
             detail.push(Line::from(""));
         }
         detail.push(Line::from(Span::styled("Prompt", bold)));
@@ -2785,6 +2793,7 @@ mod tests {
             source_url: "https://example.test/x".into(),
             source_ref: format!("ref-{id}"),
             preview: "preview text".into(),
+            author: None,
             project: project.map(str::to_owned),
             dismissed,
             draft: Draft {
@@ -4073,6 +4082,24 @@ mod tests {
             assert!(text.contains(expected), "missing {expected:?}: {text}");
         }
         assert!(!text.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn the_item_author_shows_on_its_row_and_in_the_detail() {
+        let mut with_author = item("a", Some("repo"), false);
+        with_author.author = Some("athal7\u{1b}[31m".into());
+        let rig = view_with(vec![with_author], idle_worker());
+        let text = render_text(&rig);
+        assert!(
+            text.contains("reason · repo · by athal7\u{fffd}[31m"),
+            "{text}"
+        );
+        assert!(text.contains("Author"), "{text}");
+        assert!(!text.contains('\u{1b}'));
+
+        let plain_row = view_with(vec![item("a", Some("repo"), false)], idle_worker());
+        let text = render_text(&plain_row);
+        assert!(!text.contains("by ") && !text.contains("Author"), "{text}");
     }
 
     #[test]
