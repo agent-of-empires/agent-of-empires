@@ -77,7 +77,7 @@ jobs:
         leg: ${{ fromJSON(needs.changes.result == 'success' && needs.changes.outputs.legs || '["web-e2e","core-rest","bare-core"]') }}
     steps:
       # Routes actions/cache to the RunsOn S3 bucket (Magic Cache); no-op on GitHub-hosted runners.
-      - uses: runs-on/action@v2.6.0
+      - uses: runs-on/action@v2.7.1
       - uses: actions/checkout@v7.0.1
         with:
           # These jobs run repository-controlled build/test code after checkout
@@ -101,7 +101,7 @@ jobs:
       - uses: $/.github/actions/kache
         with:
           manifest-key: test-${{ matrix.leg }}
-      - uses: taiki-e/install-action@v2.88.0
+      - uses: taiki-e/install-action@v2.90.8
         if: matrix.leg == 'core-rest'
         with:
           tool: cargo-nextest
@@ -431,7 +431,7 @@ jobs:
           manifest-key: test-macos
       - name: Install tmux
         run: command -v tmux >/dev/null || brew install tmux
-      - uses: taiki-e/install-action@v2.88.0
+      - uses: taiki-e/install-action@v2.90.8
         with:
           tool: cargo-nextest
       - uses: actions/setup-node@v7.1.0
@@ -462,7 +462,7 @@ jobs:
     timeout-minutes: 15
     steps:
       # Routes actions/cache to the RunsOn S3 bucket (Magic Cache); no-op on GitHub-hosted runners.
-      - uses: runs-on/action@v2.6.0
+      - uses: runs-on/action@v2.7.1
       - uses: actions/checkout@v7.0.1
         with:
           # These jobs run repository-controlled build/test code after checkout
@@ -549,7 +549,7 @@ jobs:
     runs-on: ${{ (github.event.pull_request.head.repo.fork || vars.RUNS_ON_DISABLED == 'true') && 'ubuntu-latest' || format('runs-on={0}-bundle-analysis-{1}/runner=2cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64/volume=80gb:125mbs/extras=s3-cache', github.run_id, github.run_attempt) }}
     steps:
       # Routes actions/cache to the RunsOn S3 bucket (Magic Cache); no-op on GitHub-hosted runners.
-      - uses: runs-on/action@v2.6.0
+      - uses: runs-on/action@v2.7.1
       - uses: actions/checkout@v7.0.1
         with:
           # These jobs run repository-controlled build/test code after checkout
@@ -585,7 +585,7 @@ jobs:
     timeout-minutes: 20
     steps:
       # Routes actions/cache to the RunsOn S3 bucket (Magic Cache); no-op on GitHub-hosted runners.
-      - uses: runs-on/action@v2.6.0
+      - uses: runs-on/action@v2.7.1
       - uses: actions/checkout@v7.0.1
         with:
           # These jobs run repository-controlled build/test code after checkout
@@ -685,7 +685,7 @@ jobs:
       id-token: write
     steps:
       # Routes actions/cache to the RunsOn S3 bucket (Magic Cache); no-op on GitHub-hosted runners.
-      - uses: runs-on/action@v2.6.0
+      - uses: runs-on/action@v2.7.1
       - uses: actions/checkout@v7.0.1
         with:
           # These jobs run repository-controlled build/test code after checkout
