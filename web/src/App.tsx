@@ -44,6 +44,7 @@ import { useNeedsYouCount } from "./hooks/useNeedsYouCount";
 import { useStatusSounds } from "./hooks/useStatusSounds";
 import { onSoundBlocked } from "./lib/soundPlayer";
 import { useSessionStatusStream } from "./hooks/useSessionStatusStream";
+import { useLiveUpdatesStatus } from "./hooks/useLiveUpdatesStatus";
 import { useDashboardPresence } from "./hooks/useDashboardPresence";
 import { useWizardReopen } from "./hooks/app/useWizardReopen";
 import { useFocusMode, useFocusSession } from "./hooks/useFocusMode";
@@ -666,7 +667,8 @@ function AppContent({
     },
     [cancelCue, applyPushedStatus],
   );
-  useSessionStatusStream({ onStatus: onPushedStatus, onSoundDue, onResync: refreshSessions });
+  const statusStream = useSessionStatusStream({ onStatus: onPushedStatus, onSoundDue, onResync: refreshSessions });
+  const liveUpdates = useLiveUpdatesStatus(statusStream.closedSince);
   // Shown in focus mode too: the focused session's sounds are blocked like any other.
   useEffect(() => onSoundBlocked(() => toastBus.handler?.info("Click anywhere on this page to turn on sounds.")), []);
 
@@ -3194,6 +3196,9 @@ function AppContent({
         !!activeWorkspace &&
         !!activeSession &&
         !rightDockCollapsed
+      }
+      liveUpdatesDelayed={
+        liveUpdates.delayed ? { onReconnect: statusStream.reconnect, onDismiss: liveUpdates.dismiss } : undefined
       }
     />
   );
