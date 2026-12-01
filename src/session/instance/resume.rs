@@ -353,17 +353,19 @@ impl Instance {
         storage: &dyn crate::session::SessionStore,
     ) -> Result<()> {
         self.recovered_fork_child = None;
-        let was_fork = matches!(self.resume_intent, ResumeIntent::Fork { .. });
+        let awaited = self.conversation_state().awaits_fork_child();
         let captured = self
             .stop_and_flush_poller_lifecycle_locked(storage)
             .and_then(|()| self.capture_omp_before_restart(storage));
-        self.note_recovered_fork_child(was_fork);
+        self.note_recovered_fork_child(awaited);
         captured
     }
 
     /// Remember the child that settled a pending fork, so the resume policy keeps it.
-    fn note_recovered_fork_child(&mut self, was_fork: bool) {
-        if was_fork && self.resume_intent.is_default() {
+    /// `awaited` is whether the fork lacked a child before the capture; the
+    /// in-memory intent may still read Fork after a persisted settle.
+    fn note_recovered_fork_child(&mut self, awaited: bool) {
+        if awaited && self.agent_session_id.is_some() {
             self.recovered_fork_child.clone_from(&self.agent_session_id);
         }
     }
@@ -391,7 +393,6 @@ impl Instance {
             title_lock,
             lifecycle_lock,
         } = reservation;
-        self.recovered_fork_child = None;
         if restart {
             if let Err(error) = self.capture_before_restart_in(storage) {
                 self.fail_reserved_launch(storage, generation, &error, false);
@@ -442,9 +443,9 @@ impl Instance {
         storage: &dyn crate::session::SessionStore,
         resume_policy: ResumeAttemptPolicy,
     ) -> Option<String> {
-        let was_fork = matches!(self.resume_intent, ResumeIntent::Fork { .. });
+        let awaited = self.conversation_state().awaits_fork_child();
         self.capture_resume_launch_target_in(CaptureStorage::Scoped(storage));
-        self.note_recovered_fork_child(was_fork);
+        self.note_recovered_fork_child(awaited);
         let recovered_fork = self
             .recovered_fork_child
             .take()
@@ -2263,6 +2264,7 @@ mod tests {
         profile: &str,
         mut inst: Instance,
         published: Option<&str>,
+        daemon_style: bool,
     ) -> (Instance, Option<String>) {
         use crate::session::instance::test_helpers::{seed_disk_for_sidecar_test, write_sidecar};
         let (_hooks, _base, _hook_temp) = crate::hooks::test_support::BaseGuard::ready();
@@ -2294,8 +2296,23 @@ mod tests {
             title_lock: crate::session::acquire_session_title_lock(&inst.id).unwrap(),
             lifecycle_lock: storage.acquire_instance_lifecycle_lock(&inst.id).unwrap(),
         };
-        inst.prepare_reserved_launch_hooks(&storage, true, reservation)
-            .unwrap();
+        if daemon_style {
+            // Capture on the outgoing row, then launch a reloaded row that inherits it.
+            inst.capture_before_restart_in(&storage).unwrap();
+            let mut started = storage
+                .load()
+                .unwrap()
+                .into_iter()
+                .find(|row| row.id == inst.id)
+                .unwrap();
+            started.inherit_process_runtime(inst);
+            inst = started;
+            inst.prepare_reserved_launch_hooks(&storage, false, reservation)
+                .unwrap();
+        } else {
+            inst.prepare_reserved_launch_hooks(&storage, true, reservation)
+                .unwrap();
+        }
         inst.reconcile_from_store(&storage).unwrap();
         let skipped = inst.capture_then_apply_resume_policy(
             &storage,
@@ -2323,6 +2340,7 @@ mod tests {
             "recovered-fork-restart",
             inst,
             Some(SIDECAR_TEST_FRESH_UUID),
+            false,
         );
 
         assert_eq!(skipped, None);
@@ -2342,8 +2360,63 @@ mod tests {
         let mut inst = Instance::new("plain", "/tmp/x");
         inst.agent_session_id = Some("018f47a6-7b80-7cc3-98a2-37b5f486b2a1".to_string());
 
-        let (inst, _) = restart_with_auto_resume_off(temp.path(), "old-child-restart", inst, None);
+        let (inst, _) =
+            restart_with_auto_resume_off(temp.path(), "old-child-restart", inst, None, false);
 
         assert!(inst.force_fresh_next_launch);
+    }
+
+    #[test]
+    #[serial]
+    fn daemon_restart_keeps_a_child_recovered_on_the_outgoing_row() {
+        use crate::session::instance::test_helpers::SIDECAR_TEST_FRESH_UUID;
+        let temp = tempdir().unwrap();
+        let _home_guard = crate::session::test_support::isolate_home(temp.path());
+        let mut inst = Instance::new("fork", "/tmp/x");
+        inst.resume_intent = ResumeIntent::Fork {
+            from: "018f47a6-7b80-7cc3-98a2-37b5f486b2a1".to_string(),
+        };
+
+        let (inst, skipped) = restart_with_auto_resume_off(
+            temp.path(),
+            "daemon-recovered-fork",
+            inst,
+            Some(SIDECAR_TEST_FRESH_UUID),
+            true,
+        );
+
+        assert_eq!(skipped, None);
+        assert!(inst.resume_intent.is_default());
+        assert!(!inst.force_fresh_next_launch);
+        assert_eq!(
+            inst.agent_session_id.as_deref(),
+            Some(SIDECAR_TEST_FRESH_UUID)
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn failed_launch_drops_the_recovered_fork_marker() {
+        let temp = tempdir().unwrap();
+        let _home_guard = crate::session::test_support::isolate_home(temp.path());
+        let mut inst = Instance::new("fork", "/tmp/x");
+        inst.recovered_fork_child = Some("child".to_string());
+        crate::session::instance::test_helpers::seed_disk_for_sidecar_test("default", &inst);
+        let storage = crate::session::storage::Storage::new_unwatched("default").unwrap();
+        inst.acquire_lifecycle_reservation(
+            &storage,
+            LifecycleOperation::Launch,
+            Some(Status::Starting),
+        )
+        .unwrap();
+
+        inst.fail_reserved_launch(
+            &storage,
+            inst.lifecycle_generation,
+            &anyhow::anyhow!("boom"),
+            false,
+        );
+
+        assert_eq!(inst.recovered_fork_child, None);
     }
 }
