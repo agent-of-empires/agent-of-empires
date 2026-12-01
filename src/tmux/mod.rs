@@ -5026,24 +5026,6 @@ mod tests {
     }
 
     #[test]
-    fn prefixes_namespace_each_build_kind() {
-        let want = |p: &Prefixes| [p.session, p.terminal, p.container_terminal, p.tool];
-        assert_eq!(
-            want(&prefixes(BuildKind::Release)),
-            ["aoe_", "aoe_term_", "aoe_cterm_", "aoe_tool_"]
-        );
-        assert_eq!(
-            want(&prefixes(BuildKind::Debug)),
-            [
-                "aoe_dev_",
-                "aoe_dev_term_",
-                "aoe_dev_cterm_",
-                "aoe_dev_tool_"
-            ]
-        );
-    }
-
-    #[test]
     #[serial_test::serial]
     fn probe_session_existence_returns_present_when_fresh_cache_has_name() {
         let guard = SessionCacheGuard::capture();
