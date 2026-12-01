@@ -38,7 +38,7 @@ impl Drop for TmuxTestSession {
 pub(crate) fn settle_server() {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
-        let out = crate::tmux::tmux_command()
+        let out = crate::tmux::tmux_query_command()
             .args([
                 "show-options",
                 "-gv",
@@ -57,11 +57,8 @@ pub(crate) fn settle_server() {
             if lines.next() == Some("off") || lines.next().is_some() {
                 return;
             }
-        } else {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            if stderr.contains("no server running") || stderr.contains("error connecting") {
-                return;
-            }
+        } else if crate::tmux::tmux_no_server_running(&out.stderr) {
+            return;
         }
         assert!(
             std::time::Instant::now() < deadline,
