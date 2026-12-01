@@ -668,6 +668,35 @@ async fn cancel_body_is_optional_and_a_matching_token_passes_the_gate() {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
 
+/// A misspelled condition is refused, never downgraded to an unconditional
+/// cancel or stop of whichever turn is live.
+#[tokio::test]
+async fn a_misspelled_turn_condition_is_refused_and_leaves_the_turn_live() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-misspelled-condition".to_string();
+    let state = state_with_live_turn(&id).await;
+    let before = state.acp_event_store.highest_seq(&id);
+    let body = || axum::body::Bytes::from_static(br#"{"ifTurnSeq":2}"#);
+    let responses = [
+        acp_cancel(State(state.clone()), Path(id.clone()), body())
+            .await
+            .into_response(),
+        crate::server::api::stop_session(State(state.clone()), Path(id.clone()), body())
+            .await
+            .into_response(),
+    ];
+    for response in responses {
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    let uri: axum::http::Uri = "/acp?ifTurnSeq=2".parse().unwrap();
+    assert!(axum::extract::Query::<super::TurnCondition>::try_from_uri(&uri).is_err());
+    assert_eq!(state.acp_event_store.highest_seq(&id), before);
+    assert_eq!(
+        state.session_service.fold_control_state(&id).await.turn_seq,
+        Some(2)
+    );
+}
+
 /// #3859: both turn-starting handlers claim the submission guard before they
 /// wake the session (`last_accessed_at` is what the wake stamps).
 #[tokio::test]
