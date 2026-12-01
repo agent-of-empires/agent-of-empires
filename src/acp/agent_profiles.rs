@@ -235,23 +235,28 @@ impl AgentProfile {
         }
     }
 
-    /// A plugin's declaration. The reset, compact, YOLO and legacy-mode fields come from
-    /// `resolve(key)`, the profile the daemon executes with. Other fields a declaration cannot
-    /// carry keep the base values, so a plugin never inherits host-trust settings.
+    /// Take the fields the daemon executes with from `executed`: the reset, compact, YOLO and
+    /// legacy-mode fields, and the fullscreen probe a client row reports the setting from.
+    fn take_executed(&mut self, executed: &AgentProfile) {
+        self.clear_aliases = executed.clear_aliases.clone();
+        self.compact_aliases = executed.compact_aliases.clone();
+        self.clear_requires_driven_reset = executed.clear_requires_driven_reset;
+        self.yolo_mode_id = executed.yolo_mode_id.clone();
+        self.legacy_mode_fallback = executed.legacy_mode_fallback;
+        self.fullscreen_probe = executed.fullscreen_probe;
+    }
+
+    /// A plugin's declaration, with the fields in [`Self::take_executed`] from `resolve(key)`.
+    /// The other fields a declaration cannot carry keep the base values, so a plugin never
+    /// inherits host-trust settings.
     fn from_declaration(
         key: &str,
         decl: &aoe_plugin_api::agent_integration::AgentProfileDeclaration,
     ) -> Self {
         let cards = &decl.card_aliases;
         let titles = &decl.special_titles;
-        let executed = resolve(key);
-        Self {
+        let mut profile = Self {
             key: key.to_string(),
-            clear_aliases: executed.clear_aliases.clone(),
-            compact_aliases: executed.compact_aliases.clone(),
-            clear_requires_driven_reset: executed.clear_requires_driven_reset,
-            yolo_mode_id: executed.yolo_mode_id.clone(),
-            legacy_mode_fallback: executed.legacy_mode_fallback,
             parent_meta_namespaces: decl.parent_meta_namespaces.clone(),
             supports_exit_plan_mode: decl.supports_exit_plan_mode,
             supports_wakeup_tools: decl.supports_wakeup_tools,
@@ -283,7 +288,9 @@ impl AgentProfile {
             memory_path_regex: decl.memory_path_regex.clone(),
             mobile_monitor_only: decl.mobile_monitor_only,
             ..Self::base()
-        }
+        };
+        profile.take_executed(resolve(key));
+        profile
     }
 }
 

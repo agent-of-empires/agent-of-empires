@@ -4246,7 +4246,7 @@ command = "acme-omp-shim"
         assert_eq!(profile.mcp_prefixes, ["mcp__"]);
         assert!(profile.native_config_agent.is_none());
         assert!(!profile.expands_mcp_env_refs);
-        assert!(profile.fullscreen_probe.is_none() && profile.oneshot_gate.is_none());
+        assert!(profile.oneshot_gate.is_none() && profile.oneshot_strip_patterns.is_empty());
     }
 
     #[test]
@@ -4279,6 +4279,26 @@ command = "acme-omp-shim"
         assert_eq!(plugin.yolo_mode_id, core.yolo_mode_id);
         assert_eq!(plugin.legacy_mode_fallback, core.legacy_mode_fallback);
         assert_eq!(plugin.subagent_tool_names, ["Wipe"]);
+
+        let probes = crate::json_probe::Memo::default();
+        let wire_fullscreen = |key| {
+            let registry = registry.clone();
+            crate::acp::agent_profiles::wire_for(registry, key, std::iter::empty(), &probes)
+                .fullscreen
+        };
+        let executed = resolve("claude");
+        assert!(executed.fullscreen_probe.is_some());
+        assert_eq!(
+            resolve_for(registry.clone(), "claude", std::iter::empty())
+                .profile
+                .fullscreen_probe,
+            executed.fullscreen_probe
+        );
+        assert_eq!(
+            wire_fullscreen("claude"),
+            executed.probe_fullscreen(&probes)
+        );
+        assert!(!wire_fullscreen("fresh"));
 
         let fresh = wire("fresh");
         assert!(fresh.clear_aliases.is_empty() && fresh.compact_aliases.is_empty());
