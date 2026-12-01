@@ -307,6 +307,19 @@ impl AgentRegistry {
                         tracing::warn!(target: "plugin.agents", plugin = plugin.id(), %tool, agent = %acp.id, %error,
                             "plugin ACP agent cannot be resolved; ignoring it");
                     }
+                    // An approved takeover that refuses on failure must not fall back to the
+                    // bundled adapter it replaces.
+                    if acp.failure_policy
+                        == aoe_plugin_api::agent_integration::AcpFailurePolicy::Refuse
+                    {
+                        if let Some(bundled_row) = self.agents.get(*tool).cloned() {
+                            let row = ResolvedAcpAgent::refusing(bundled_row, plugin.id(), &error);
+                            for id in &replaced {
+                                self.agents.remove(id);
+                            }
+                            self.agents.insert(row.id.clone(), row);
+                        }
+                    }
                     continue;
                 }
             };
@@ -404,9 +417,12 @@ impl AgentRegistry {
                 })
             });
         }
-        Ok(self
-            .launched_row(name, session)
-            .map(|agent| from_registry(&agent.spec, agent.proxy.as_ref())))
+        match self.launched_row(name, session) {
+            Some(agent) if agent.unavailable.is_some() => {
+                Err(agent.unavailable.clone().unwrap_or_default())
+            }
+            row => Ok(row.map(|agent| from_registry(&agent.spec, agent.proxy.as_ref()))),
+        }
     }
 
     pub fn get(&self, name: &str) -> Option<&AgentSpec> {
@@ -795,6 +811,35 @@ mod tests {
         assert_eq!(registry.resolved("claude").unwrap().id, "claude");
         // The OMP row is refused for the name it does not own.
         assert_eq!(source("omp"), AcpAgentSource::Builtin);
+    }
+
+    #[test]
+    fn an_unresolvable_refusing_takeover_does_not_fall_back_to_the_bundled_adapter() {
+        use aoe_plugin_api::agent_integration::AcpFailurePolicy;
+        let temp = tempfile::tempdir().unwrap();
+        // The proxy binary is missing, so the declaration cannot resolve.
+        let empty = temp.path().join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let session = crate::session::config::SessionConfig::default();
+        for (policy, refused) in [
+            (AcpFailurePolicy::Refuse, true),
+            (AcpFailurePolicy::NeutralBoot, false),
+        ] {
+            let mut takeover = acp_plugin("aoe.claude", "claude", "claude", &[], &empty);
+            takeover.manifest.agent_integrations[0]
+                .acp
+                .as_mut()
+                .unwrap()
+                .failure_policy = policy;
+            let registry = registry_of(vec![takeover]);
+            for name in ["claude", "claude-code"] {
+                let got = registry.resolve_spec(name, &session);
+                assert_eq!(got.is_err(), refused, "{name} {policy:?}");
+                if refused {
+                    assert!(got.unwrap_err().contains("cannot launch"), "{name}");
+                }
+            }
+        }
     }
 
     #[test]
