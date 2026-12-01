@@ -150,11 +150,11 @@ For reply-enabled integrations, the provider report's `reply_keys` must contain 
 
 A custom agent the user configures with the same name as a plugin's tool shadows that tool, so the plugin's profile does not apply to it.
 
-The declaration replaces the client profile for the tool in full. A presentation field it omits takes the neutral default, not a value from the host's profile for that agent: lists are empty, flags are off, and an omitted or empty `mcp_prefixes` is `["mcp__"]`. A plugin that replaces a bundled fallback such as Claude therefore restates every presentation field it needs. The reset and compact aliases, driven reset, YOLO mode id, legacy mode fallback and fullscreen probe are never declared: clients get the host's own profile values for the agent id, the ones the daemon executes with.
+The declaration sets the client profile's presentation fields. One it omits takes the neutral default, not a value from the host's profile for that agent: lists are empty, flags are off, and an omitted or empty `mcp_prefixes` is `["mcp__"]`. A plugin that replaces a bundled fallback such as Claude therefore restates every presentation field it needs. Separately, the host-owned fields always come from the host's profile for the agent id, the one the daemon executes with: the reset and compact aliases (including a reset alias the session configures), driven reset, YOLO mode id, legacy mode fallback and fullscreen probe. They are never declared.
 
 A profile only changes the payload the web dashboard and TUI receive. The daemon keeps executing prompts (reset aliases, queue batching) with the host's own profile for the agent id, and a profile never makes an agent reviewed or affects approval-mode classification. A plugin profile gains that role once the resolved ACP implementation supplies provenance (#5319).
 
-Lists hold at most 32 unique, nonempty, printable strings of at most 128 bytes; `memory_path_regex` is at most 256 bytes. The agent key, fullscreen probe, one-shot capture patterns, native config agent, MCP env expansion and legacy mode fallback are not declarable; the fullscreen probe still comes from the host's profile.
+Lists hold at most 32 unique, nonempty, printable strings of at most 128 bytes; `memory_path_regex` is at most 256 bytes. The agent key, one-shot capture patterns, native config agent and MCP env expansion are daemon-only and not declarable, as are the host-owned fields above.
 
 ### Display name and icon (API 33)
 
