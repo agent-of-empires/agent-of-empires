@@ -7,17 +7,7 @@ use serial_test::serial;
 use std::fs;
 use std::path::Path;
 
-use crate::common::{setup_temp_home, EnvGuard, TestHome};
-
-/// A temp home whose PATH holds no `docker`: v002 probes it, and the real
-/// daemon must never be touched. Restored on drop.
-fn hermetic_home() -> TestHome {
-    let mut home = setup_temp_home();
-    let empty_bin = home.path().join("empty-bin");
-    fs::create_dir_all(&empty_bin).unwrap();
-    home.env.set("PATH", empty_bin);
-    home
-}
+use crate::common::{hermetic_home, EnvGuard};
 
 /// A fresh app dir, and one whose version file reads 0, both advance to the
 /// current schema version; a second run leaves the file untouched.

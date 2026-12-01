@@ -7,7 +7,7 @@ use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use crate::common::setup_temp_home;
+use crate::common::hermetic_home;
 
 const ROW: &str = "2929292929292929";
 
@@ -41,7 +41,7 @@ fn move_out(path: &Path, outside: &Path) -> Result<()> {
 fn migrations_on_hostile_layouts() -> Result<()> {
     let current = agent_of_empires::migrations::current_schema_version();
     let plain = {
-        let _home = setup_temp_home();
+        let _home = hermetic_home();
         let app = agent_of_empires::session::get_app_dir()?;
         seed(&app, &agent_of_empires::session::get_profile_dir("work")?)?;
         agent_of_empires::migrations::run_migrations()?;
@@ -147,7 +147,7 @@ fn migrations_on_hostile_layouts() -> Result<()> {
         if name.contains("read-only") && nix::unistd::geteuid().is_root() {
             continue;
         }
-        let temp = setup_temp_home();
+        let temp = hermetic_home();
         let app = agent_of_empires::session::get_app_dir()?;
         let profile = agent_of_empires::session::get_profile_dir("work")?;
         let outside = temp.path().join("outside");
