@@ -3892,12 +3892,20 @@ mod tests {
             }
             return;
         }
+        let backup = final_dir.with_file_name(format!("{id}.bak"));
+        let _installed = RestoreMode(
+            [&final_dir, &backup]
+                .iter()
+                .flat_map(|tree| {
+                    [
+                        tree.to_path_buf(),
+                        tree.join("assets"),
+                        tree.join("assets/nested"),
+                    ]
+                })
+                .collect(),
+        );
         install(input, true, false).await.unwrap();
-        let _installed = RestoreMode(vec![
-            final_dir.clone(),
-            final_dir.join("assets"),
-            final_dir.join("assets/nested"),
-        ]);
         assert_eq!(
             std::fs::metadata(final_dir.join("assets/nested"))
                 .unwrap()
