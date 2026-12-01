@@ -679,7 +679,11 @@ fn render_active(
     frame.render_widget(Paragraph::new(Line::from(header_spans)), header_inner);
 
     let url = active_url.url.as_str();
-    let notice = crate::cli::serve::funnel_notice(*funnel, crate::cli::serve::NoticeSurface::Tui);
+    let notice = crate::cli::serve::funnel_notice(
+        *funnel,
+        view.tailnet,
+        crate::cli::serve::NoticeSurface::Tui,
+    );
     let center = |line: Line<'static>| Paragraph::new(line).alignment(Alignment::Center);
     let labeled = |label: &'static str, value: String, style: Style| {
         center(Line::from(vec![
@@ -1390,8 +1394,11 @@ mod tests {
             for width in [60, 100] {
                 let buf = draw_at(&view, width);
                 let screen = text_in(&buf, buf.area);
-                let notice =
-                    crate::cli::serve::funnel_notice(reach, crate::cli::serve::NoticeSurface::Tui);
+                let notice = crate::cli::serve::funnel_notice(
+                    reach,
+                    false,
+                    crate::cli::serve::NoticeSurface::Tui,
+                );
                 if let Some(notice) = notice {
                     assert!(screen.contains(notice), "{reach:?} at {width}: {screen}");
                 }
@@ -1429,6 +1436,7 @@ mod tests {
         });
         let notice = crate::cli::serve::funnel_notice(
             FunnelReach::Tailnet,
+            false,
             crate::cli::serve::NoticeSurface::Tui,
         )
         .unwrap();
@@ -1439,6 +1447,51 @@ mod tests {
             assert!(screen.contains(url), "at {width}: {screen}");
             assert!(!screen.contains("via this machine only"), "{screen}");
             assert_eq!(draws_qr(&buf), cfg!(feature = "web"), "at {width}");
+        }
+    }
+
+    #[test]
+    fn a_tailnet_route_shows_no_notice_while_private_and_withdraws_when_public() {
+        use crate::server::tunnel::FunnelReach;
+        let url = "https://host.tailnet.ts.net/?token=t";
+        let loopback = "http://127.0.0.1:8080/?token=t";
+        // (state, URL on screen, a notice shows)
+        for (reach, shown, notice) in [
+            (FunnelReach::Tailnet, url, false),
+            (FunnelReach::Public, loopback, true),
+        ] {
+            let mut view = view(ServeViewState::Active {
+                mode: ServeMode::Tunnel,
+                transport: None,
+                urls: vec![ServeUrl {
+                    label: None,
+                    url: shown.to_string(),
+                }],
+                url_index: 0,
+                passphrase: Some("correct-horse".to_string()),
+                funnel: reach,
+                opened_at: Instant::now(),
+                log_offset: 0,
+            });
+            view.tailnet = true;
+            let text = crate::cli::serve::funnel_notice(
+                reach,
+                true,
+                crate::cli::serve::NoticeSurface::Tui,
+            );
+            assert_eq!(text.is_some(), notice, "{reach:?}");
+            let buf = draw_at(&view, 100);
+            let screen = text_in(&buf, buf.area);
+            if let Some(text) = text {
+                assert!(screen.contains(text), "{reach:?}: {screen}");
+            }
+            assert!(screen.contains(shown), "{reach:?}: {screen}");
+            assert!(!screen.contains("Funnel is off"), "{reach:?}: {screen}");
+            assert_eq!(
+                draws_qr(&buf),
+                !notice && cfg!(feature = "web"),
+                "{reach:?}"
+            );
         }
     }
 
@@ -1462,6 +1515,7 @@ mod tests {
         ));
         let notice = crate::cli::serve::funnel_notice(
             FunnelReach::Unknown,
+            false,
             crate::cli::serve::NoticeSurface::Tui,
         )
         .unwrap();
@@ -1569,6 +1623,56 @@ mod tests {
     }
 
     #[test]
+    fn a_tailnet_restart_never_promises_the_funnel_link_back() {
+        use super::super::{RestartProbe, TokenWindow};
+        use crate::server::tunnel::FunnelReach;
+        for (reach, url) in [
+            (FunnelReach::Tailnet, "https://host.tailnet.ts.net/?token=t"),
+            (FunnelReach::Public, "http://127.0.0.1:8080/?token=t"),
+        ] {
+            let mut view = view(ServeViewState::Active {
+                mode: ServeMode::Tunnel,
+                transport: None,
+                urls: vec![ServeUrl {
+                    label: None,
+                    url: url.to_string(),
+                }],
+                url_index: 0,
+                passphrase: Some("correct-horse".to_string()),
+                funnel: reach,
+                opened_at: Instant::now(),
+                log_offset: 0,
+            });
+            view.tailnet = true;
+            view.restart_probe = RestartProbe {
+                on_funnel: true,
+                tailnet: true,
+                persists: true,
+                local_token: TokenWindow::Reused,
+                ..RestartProbe::default()
+            };
+            view.pending_confirm = Some((PendingConfirm::Restart, Instant::now()));
+            let buf = draw_at(&view, 100);
+            let screen = text_in(&buf, buf.area);
+            assert!(
+                !screen.contains("Funnel link comes back"),
+                "{reach:?}: {screen}"
+            );
+            let ServeViewState::Active { urls, .. } = &view.state else {
+                unreachable!()
+            };
+            let help = restart_help(RestartEffect::of(
+                ServeMode::Tunnel,
+                urls,
+                reach,
+                &view.restart_probe,
+                view.running_persists,
+            ));
+            assert!(!help.contains("Funnel"), "{reach:?}: {help}");
+        }
+    }
+
+    #[test]
     fn restart_and_passphrase_copy_say_what_happens_to_devices() {
         use super::super::{RestartProbe, TokenWindow};
         use PendingConfirm::{NewPassphrase as G, Restart as R};
@@ -1602,6 +1706,7 @@ mod tests {
         let probe =
             |on_funnel, port, same_host: bool, local_passphrase, persists, renews| RestartProbe {
                 on_funnel,
+                tailnet: false,
                 persists,
                 port,
                 local_hosts: vec![

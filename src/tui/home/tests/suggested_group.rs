@@ -200,17 +200,21 @@ fn selecting_the_row_shows_the_list_in_the_preview_pane() {
     ] {
         assert!(text.contains(expected), "{expected:?}: {text}");
     }
+    assert!(
+        !text.contains("⇥  Browse"),
+        "Tab is not advertised twice: {text}"
+    );
     let row = env.view.cursor;
     env.view.handle_key(key(KeyCode::Char('k')), None);
     assert_ne!(env.view.cursor, row, "Home's list keeps the keys");
     assert!(!env.view.suggestions_pane_shown());
 }
 
-/// Enter or Right on the row moves the keys into the pane; Esc gives them back.
+/// Enter, Tab or Right on the row moves the keys into the pane; Esc gives them back.
 #[test]
 #[serial]
-fn enter_or_right_focuses_the_pane_and_esc_returns_to_the_row() {
-    for focus in [KeyCode::Enter, KeyCode::Right] {
+fn enter_tab_or_right_focuses_the_pane_and_esc_returns_to_the_row() {
+    for focus in [KeyCode::Enter, KeyCode::Tab, KeyCode::Right] {
         let mut env = create_test_env_with_sessions(1);
         env.view
             .suggestions_feed
@@ -1352,6 +1356,30 @@ fn an_undelivered_first_prompt_is_announced_once_per_failure() {
     let dialog = env.view.confirm_dialog.as_ref().expect("Copy is offered");
     assert_eq!(dialog.action(), "copy_undelivered_prompt");
     assert_eq!(env.view.undelivered_prompt.as_deref(), Some("fix the bug"));
+
+    // A suggestion's Session holds no turn locally, so its link's prompt is offered.
+    env.view.confirm_dialog = None;
+    env.view
+        .instances
+        .get_mut(&row.id)
+        .unwrap()
+        .pending_initial_turn = None;
+    let mut linked = snapshot(1, &[]);
+    linked["items"][0]["started_session"] = serde_json::json!({
+        "id": row.id, "status": "Idle", "started_via": "start",
+        "initial_prompt": "review the pull request"
+    });
+    env.view.suggestions_feed.set_snapshot_for_test(linked);
+    row.initial_prompt_error = None;
+    announce(&mut env, &row);
+    row.initial_prompt_error = Some("the agent was not ready".into());
+    announce(&mut env, &row);
+    let dialog = env.view.confirm_dialog.as_ref().expect("Copy is offered");
+    assert_eq!(dialog.action(), "copy_undelivered_prompt");
+    assert_eq!(
+        env.view.undelivered_prompt.as_deref(),
+        Some("review the pull request")
+    );
 }
 
 #[test]

@@ -123,6 +123,7 @@ export function DashboardSuggestions({
             title={item.title}
             sourceRef={snapshot.prefs.show_source_ref ? item.source_ref : undefined}
             reason={item.reason}
+            author={item.author}
             project={item.resolved_project?.name ?? item.project}
             session={liveSession(item.started_session, sessions)}
             stale={item.stale}

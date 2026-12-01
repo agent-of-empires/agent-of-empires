@@ -42,7 +42,7 @@ jobs:
       pull-requests: read
     steps:
       # Routes actions/cache to the RunsOn S3 bucket (Magic Cache); no-op on GitHub-hosted runners.
-      - uses: runs-on/action@v2.6.0
+      - uses: runs-on/action@v2.7.1
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
@@ -111,7 +111,7 @@ jobs:
           WINDOWS_CHECK: ${{ needs.daemon-client-windows.result }}
         run: test "$WINDOWS_CHECK" = success
       # Routes actions/cache to the RunsOn S3 bucket (Magic Cache); no-op on GitHub-hosted runners.
-      - uses: runs-on/action@v2.6.0
+      - uses: runs-on/action@v2.7.1
       - uses: actions/checkout@v7.0.1
       - uses: $/.github/actions/rust-toolchain
         with:
@@ -165,7 +165,7 @@ jobs:
       id-token: write
     steps:
       # Routes actions/cache to the RunsOn S3 bucket (Magic Cache); no-op on GitHub-hosted runners.
-      - uses: runs-on/action@v2.6.0
+      - uses: runs-on/action@v2.7.1
       - uses: actions/checkout@v7.0.1
       - name: Read rust-version
         id: msrv
@@ -197,7 +197,7 @@ jobs:
     runs-on: ${{ (github.event.pull_request.head.repo.fork || vars.RUNS_ON_DISABLED == 'true') && 'ubuntu-latest' || format('runs-on={0}-web-lint-{1}/runner=2cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64/volume=80gb:125mbs/extras=s3-cache', github.run_id, github.run_attempt) }}
     steps:
       # Routes actions/cache to the RunsOn S3 bucket (Magic Cache); no-op on GitHub-hosted runners.
-      - uses: runs-on/action@v2.6.0
+      - uses: runs-on/action@v2.7.1
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
@@ -230,7 +230,7 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/toolchain-editor"
           "$RUNNER_TEMP/toolchain-editor/bin/python" -m pip install --require-hashes -r .github/scripts/requirements-toolchain.txt
           "$RUNNER_TEMP/toolchain-editor/bin/python" .github/scripts/update-rust-toolchain.py --self-test
-      - uses: EmbarkStudios/cargo-deny-action@v2.1.1
+      - uses: EmbarkStudios/cargo-deny-action@v2.1.3
 
   docs:
     # Also the skill check: both build xtask.
@@ -243,7 +243,7 @@ jobs:
       id-token: write
     steps:
       # Routes actions/cache to the RunsOn S3 bucket (Magic Cache); no-op on GitHub-hosted runners.
-      - uses: runs-on/action@v2.6.0
+      - uses: runs-on/action@v2.7.1
       - uses: actions/checkout@v7.0.1
       - uses: $/.github/actions/rust-toolchain
       - uses: $/.github/actions/kache
@@ -422,54 +422,13 @@ jobs:
     # (see its `paths:` list), so wider breakage still surfaces there.
     steps:
       # Routes actions/cache to the RunsOn S3 bucket (Magic Cache); no-op on GitHub-hosted runners.
-      - uses: runs-on/action@v2.6.0
+      - uses: runs-on/action@v2.7.1
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - uses: $/.github/actions/install-nix
       - name: Build default package
-        shell: bash
-        run: |
-          sample() {
-            printf '\n[nix telemetry] %s\n' "$(date -u +%FT%TZ)"
-            free -m
-            df -h /nix/store "${RUNNER_TEMP:-/tmp}"
-            df -i /nix/store "${RUNNER_TEMP:-/tmp}"
-            grep '^oom_kill ' /proc/vmstat || true
-            for resource in cpu memory io; do
-              printf '%s pressure: ' "$resource"
-              cat "/proc/pressure/$resource" || true
-            done
-            ps -C nix,nix-daemon,cargo,rustc,cc,ld,lld,rust-lld \
-              -o pid,ppid,stat,etimes,time,rss,comm --sort=-rss | head -n 16 || true
-            local pid group
-            if pid=$(pgrep -n -x rustc) &&
-               group=$(awk -F: '$1 == 0 {print $3}' "/proc/$pid/cgroup") &&
-               [[ $group == /* && -r /sys/fs/cgroup$group/memory.events ]]; then
-              printf 'rustc cgroup memory events (PID %s):\n' "$pid"
-              cat "/sys/fs/cgroup$group/memory.events" || true
-            fi
-          }
-
-          sample || true
-          (
-            trap 'kill "$timer" 2>/dev/null || true; exit 0' TERM
-            timer=
-            while :; do
-              sleep 60 &
-              timer=$!
-              wait "$timer"
-              sample || true
-            done
-          ) &
-          sampler=$!
-          trap 'kill "$sampler" 2>/dev/null || true; wait "$sampler" 2>/dev/null || true' EXIT
-
-          status=0
-          nix build --no-link --print-out-paths -L .#packages.x86_64-linux.default || status=$?
-          printf '[nix telemetry] build exited with %s\n' "$status"
-          sample || true
-          exit "$status"
+        run: nix build --no-link --print-out-paths -L .#packages.x86_64-linux.default
 
   nix-build-web:
     name: Nix Build Web
@@ -481,7 +440,7 @@ jobs:
     # is offline. Path-gated so Rust-only PRs keep fast feedback.
     steps:
       # Routes actions/cache to the RunsOn S3 bucket (Magic Cache); no-op on GitHub-hosted runners.
-      - uses: runs-on/action@v2.6.0
+      - uses: runs-on/action@v2.7.1
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
@@ -501,7 +460,7 @@ jobs:
     runs-on: ${{ (github.event.pull_request.head.repo.fork || vars.RUNS_ON_DISABLED == 'true') && 'ubuntu-latest' || format('runs-on={0}-website-{1}/runner=2cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64/volume=80gb:125mbs/extras=s3-cache', github.run_id, github.run_attempt) }}
     steps:
       # Routes actions/cache to the RunsOn S3 bucket (Magic Cache); no-op on GitHub-hosted runners.
-      - uses: runs-on/action@v2.6.0
+      - uses: runs-on/action@v2.7.1
       - uses: actions/checkout@v7.0.1
       - uses: actions/setup-node@v7.1.0
         with:

@@ -7,6 +7,7 @@ pub(crate) mod clipboard;
 mod components;
 pub mod dialogs;
 pub mod diff;
+mod draw_rate;
 pub(crate) mod home;
 mod host_title;
 pub mod hyperlink;

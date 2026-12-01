@@ -3694,6 +3694,9 @@ impl HomeView {
                 }
             }
             ActionId::ActivateAlt => {
+                if self.focus_suggestions_pane() {
+                    return None;
+                }
                 let live_key = self.selected_session.as_deref().map(|id| self.live_key(id));
                 // Neither meaning has a pane to reach in a structured view, so the press
                 // takes the session's native view through the same activation as

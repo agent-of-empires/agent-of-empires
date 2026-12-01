@@ -1,6 +1,5 @@
 {
-  "$schema": "./coverage-matrix.schema.md",
-  "description": "Surface/flow coverage matrix for the agent-of-empires web dashboard. Every component file under web/src/components/** must appear in at least one entry's `components` list (covered, deferred, or out-of-scope), or in coverage-matrix.exempt.json. CI validates this on every PR via tests/validate-coverage-matrix.mjs.",
+  "description": "Surface/flow coverage matrix for the agent-of-empires web dashboard. Every component file under web/src/components/** must appear in at least one entry's `components` list (covered, deferred, or out-of-scope), or in coverage-matrix.exempt.json. Each surface's `id` is unique. CI validates this on every PR via tests/validate-coverage-matrix.mjs.",
   "surfaces": [
     {
       "id": "files.edit-eligibility-recovery",
@@ -138,7 +137,10 @@
         "tests/diff-scope.spec.ts",
         "src/components/diff/__tests__/DiffScopePicker.test.tsx",
         "src/hooks/useDiffFiles.test.ts",
-        "src/lib/__tests__/diffScope.test.ts"
+        "src/hooks/useDiffFilesRefetch.test.ts",
+        "src/hooks/useFileContents.test.ts",
+        "src/lib/__tests__/diffScope.test.ts",
+        "src/lib/__tests__/diffSelection.test.ts"
       ],
       "components": [
         "web/src/components/diff/DiffScopePicker.tsx",
@@ -5755,7 +5757,7 @@
       ]
     },
     {
-      "id": "acp.tool-output-media",
+      "id": "acp.tool-output-media.thread",
       "kind": "mocked-playwright",
       "risk": "medium",
       "specs": [
