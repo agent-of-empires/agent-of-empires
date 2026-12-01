@@ -1344,10 +1344,16 @@ async fn handle_live_ws_inner(
                 last_grid_resync = Instant::now();
             }
 
-            // An external layout change with no pane output is noticed at the next redraw.
+            // A dead observer is released so the retry below can re-arm it.
             #[cfg(unix)]
             if capture_osc52.as_ref().is_some_and(|ch| !ch.is_alive()) {
                 output_rx = None;
+                if let Some(dead) = capture_osc52.take() {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        dead.shutdown_with_deadline(&crate::tmux::TmuxCommandDeadline::new());
+                    })
+                    .await;
+                }
             }
             // A leftover pipe refuses the guarded arm until the pane next writes.
             #[cfg(unix)]
