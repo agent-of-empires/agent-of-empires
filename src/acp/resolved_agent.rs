@@ -36,6 +36,9 @@ pub struct ResolvedAcpAgent {
     pub adapter: Option<AcpAdapter>,
     /// The plugin proxy the runner launches ahead of `spec`.
     pub proxy: Option<ProxySpec>,
+    /// Why an approved takeover that declares `refuse` cannot launch; the row refuses every
+    /// spawn instead of falling back to the bundled adapter.
+    pub unavailable: Option<String>,
 }
 
 impl ResolvedAcpAgent {
@@ -76,7 +79,26 @@ impl ResolvedAcpAgent {
             failure_policy: ProxyFailurePolicy::Refuse,
             adapter: None,
             proxy: None,
+            unavailable: None,
         }
+    }
+
+    /// The row for an approved `refuse` takeover that failed to resolve: the bundled row,
+    /// owned by the plugin, that refuses to launch.
+    pub(super) fn refusing(
+        mut bundled: ResolvedAcpAgent,
+        plugin_id: &str,
+        error: &str,
+    ) -> ResolvedAcpAgent {
+        bundled.source = AcpAgentSource::Plugin {
+            plugin_id: plugin_id.to_string(),
+        };
+        bundled.failure_policy = ProxyFailurePolicy::Refuse;
+        bundled.unavailable = Some(format!(
+            "plugin `{plugin_id}` takes over `{}` and cannot launch ({error})",
+            bundled.id
+        ));
+        bundled
     }
 
     /// Resolve an approved plugin's `acp` part. `plugin_dir` is the install root the proxy
@@ -139,6 +161,7 @@ impl ResolvedAcpAgent {
                     .unwrap_or_default(),
                 adapter: adapter_compat,
             }),
+            unavailable: None,
         })
     }
 
