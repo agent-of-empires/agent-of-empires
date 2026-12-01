@@ -2928,6 +2928,13 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
             eprintln!("skipping the hookless pane: tmux not available");
             return;
         }
+        // Killing the server's last session makes it exit asynchronously, and a `new-session`
+        // racing that exit fails with "server exited unexpectedly". This session outlives every
+        // pane below, so their guards never leave the server empty.
+        let _server = spawn_pane(
+            &format!("aoe_test_keep_server_{}", std::process::id()),
+            "sleep 300",
+        );
         let home = crate::session::test_support::isolate_app_dir();
         let frame = home.path().join("idle.txt");
         std::fs::write(&frame, format!("{}turn over\n", "\n".repeat(150))).expect("write frame");
