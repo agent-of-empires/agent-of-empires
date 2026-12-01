@@ -213,7 +213,19 @@ pub(crate) fn acp_declaration_applies(
     if let Some(builtin) = reserved {
         warn_reserved(plugin.id(), &entry.tool, builtin, reason);
     }
-    reserved.is_none()
+    reserved.is_none() && takeover_keeps_builtin_id(entry)
+}
+
+/// A takeover of a bundled tool keeps the built-in id, because sessions, profiles and pins
+/// key on it. An `acp` table on any other tool is not a takeover.
+pub(crate) fn takeover_keeps_builtin_id(entry: &AgentIntegrationContribution) -> bool {
+    let id_differs = entry.acp.as_ref().is_some_and(|acp| acp.id != entry.tool);
+    let ok = !(super::bundled_agents::contains(&entry.tool) && id_differs);
+    if !ok {
+        tracing::warn!(target: "plugin.agents", tool = %entry.tool,
+            "a takeover of a bundled agent must use the tool name as its acp id; ignoring it");
+    }
+    ok
 }
 
 /// An active plugin-provided agent that does not collide with a built-in or custom agent.
@@ -576,7 +588,10 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
     if let Some(name) = &integration.display_name {
         lines.push(format!("  display name: {}", display_command(name)));
     }
-    let takes_over = (claims_bundled(integration) || integration.acp.is_some())
+    let acp_takeover = integration.acp.as_ref().is_some_and(|acp| {
+        super::bundled_agents::contains(&integration.tool) && acp.id == integration.tool
+    });
+    let takes_over = (claims_bundled(integration) || acp_takeover)
         && aoe_plugin_api::PluginId::new(plugin_id).is_ok_and(|id| id.is_reserved_namespace());
     if let Some(bundled) =
         super::bundled_agents::definition(&integration.tool).filter(|_| takes_over)
@@ -4054,7 +4069,7 @@ command = "acme-omp-shim"
             command: launch.then(|| format!("{tool}-next")),
             launch: launch.then(AgentLaunchDeclaration::default),
             acp: Some(AcpDeclaration {
-                id: format!("{tool}-acp"),
+                id: tool.into(),
                 aliases: Vec::new(),
                 display_name: tool.into(),
                 proxy: AcpProxy {
@@ -4080,6 +4095,13 @@ command = "acme-omp-shim"
         assert_eq!(count("aoe.x", &acp("claude", true)), 1);
         assert_eq!(count("acme.x", &acp("claude", false)), 0);
         assert_eq!(count("aoe.x", &acp("zeta", false)), 0);
+        // An id other than the tool is ignored at launch, so the approval does not promise it.
+        let mut renamed = acp("claude", false);
+        renamed.acp.as_mut().unwrap().id = "claude-next".into();
+        assert_eq!(count("aoe.x", &renamed), 0);
+        assert!(!consent_lines("aoe.x", &renamed)
+            .iter()
+            .any(|line| line.contains("kept from the bundled adapter")));
 
         // A takeover with no env table keeps the bundled adapter's, and says so.
         let inherited = |id: &str, tool: &str| {

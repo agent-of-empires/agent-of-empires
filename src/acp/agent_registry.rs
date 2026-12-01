@@ -281,14 +281,6 @@ impl AgentRegistry {
             } else {
                 Vec::new()
             };
-            // Sessions, profiles and pins key on the built-in id, so a takeover keeps it.
-            if !replaced.is_empty() && acp.id != *tool {
-                if first_warning(plugin.id(), &acp.id, "takeover-id") {
-                    tracing::warn!(target: "plugin.agents", plugin = plugin.id(), %tool, agent = %acp.id,
-                        "a takeover of a bundled agent must use the tool name as its acp id; ignoring it");
-                }
-                continue;
-            }
             let bundled = replaced
                 .iter()
                 .filter_map(|id| self.agents.get(id))
