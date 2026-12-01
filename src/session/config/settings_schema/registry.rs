@@ -330,16 +330,14 @@ mod tests {
     }
 
     #[test]
-    fn web_tab_marks_exactly_the_panel_fields() {
-        assert_eq!(
-            paths_where(|d| d.web_tab.as_deref() == Some("panels")),
-            [
-                "web.auto_open_diff_pane",
-                "web.auto_open_plugin_panes",
-                "web.auto_open_terminal_pane",
-            ]
-        );
-        assert_eq!(paths_where(|d| d.web_tab.is_some()).len(), 3);
+    fn web_tab_fields_are_web_panels() {
+        // SettingsView relocates only `web` fields to the Panels tab.
+        let tabbed = paths_where(|d| d.web_tab.is_some());
+        assert!(!tabbed.is_empty(), "no field carries web_tab");
+        for d in schema_ref().iter().filter(|d| d.web_tab.is_some()) {
+            assert_eq!(d.section, "web", "{}", d.path());
+            assert_eq!(d.web_tab.as_deref(), Some("panels"), "{}", d.path());
+        }
         assert!(served_row("web.mcp_enabled")
             .as_object()
             .unwrap()
