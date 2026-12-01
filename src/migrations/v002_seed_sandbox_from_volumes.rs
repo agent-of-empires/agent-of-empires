@@ -1,15 +1,14 @@
 //! Migration v002: seed the shared sandbox directories from the legacy named
 //! Docker volumes that used to hold agent auth. Files already present in a
 //! sandbox dir win, so a dir `sync_agent_config` has populated is safe. The
-//! volumes are left in place for the user to remove. A Docker probe that times
-//! out fails the migration so the next start retries it; a missing or stopped
-//! Docker has nothing to import and succeeds.
+//! volumes are left in place for the user to remove. A missing, stopped or slow
+//! Docker skips the import so it never blocks startup.
 
-use anyhow::{bail, Result};
+use anyhow::Result;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::process::run_with_timeout;
 
@@ -47,14 +46,20 @@ const VOLUME_MIGRATIONS: &[VolumeMigration] = &[
 
 /// Check whether Docker is available and the daemon is running. A missing
 /// binary or a failing `docker info` means there is nothing to import. A probe
-/// timeout is an error so the migration is retried on the next start.
-fn docker_available(timeout: Duration) -> Result<bool> {
+/// that does not answer within `timeout` skips the import with a warning.
+fn docker_available(timeout: Duration) -> bool {
     let mut cmd = Command::new("docker");
     cmd.arg("info").stdin(Stdio::null());
     match run_with_timeout(&mut cmd, timeout) {
-        Ok(Some(o)) => Ok(o.status.success()),
-        Ok(None) => bail!("`docker info` did not answer within {timeout:?}"),
-        Err(_) => Ok(false),
+        Ok(Some(o)) => o.status.success(),
+        Ok(None) => {
+            warn!(
+                target: "migrations",
+                "Skipped the legacy volume import: `docker info` did not answer within {timeout:?}"
+            );
+            false
+        }
+        Err(_) => false,
     }
 }
 
@@ -172,7 +177,7 @@ pub fn run() -> Result<()> {
 }
 
 fn run_with_probe_timeout(probe_timeout: Duration) -> Result<()> {
-    if !docker_available(probe_timeout)? {
+    if !docker_available(probe_timeout) {
         info!("Docker not available, skipping volume migration");
         return Ok(());
     }
@@ -302,7 +307,7 @@ mod tests {
 
     #[test]
     #[serial]
-    fn docker_probe_timeout_is_an_error_and_a_failing_probe_is_not() {
+    fn docker_probe_timeout_skips_the_import_and_a_failing_probe_does_too() {
         let (bin, _guard) = fake_docker(
             "d=$(dirname \"$0\")\ntouch \"$d/started\"\nsleep 5\ntouch \"$d/finished\"",
         );
@@ -310,19 +315,13 @@ mod tests {
         let finished = bin.path().join("finished");
 
         let start = Instant::now();
-        let probe = docker_available(Duration::from_millis(300));
+        run_with_probe_timeout(Duration::from_millis(300)).unwrap();
         let elapsed = start.elapsed();
-        assert!(probe.is_err(), "a timeout must not read as unavailable");
-        assert!(elapsed < Duration::from_secs(3), "probe took {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(3), "run took {elapsed:?}");
         assert!(started.exists(), "the fake docker never ran");
-        assert!(!finished.exists(), "probe waited for the fake docker");
-
-        let start = Instant::now();
-        assert!(run_with_probe_timeout(Duration::from_millis(300)).is_err());
-        assert!(start.elapsed() < Duration::from_secs(3));
+        assert!(!finished.exists(), "run waited for the fake docker");
 
         let (_bin, _guard) = fake_docker("exit 1");
-        assert!(!docker_available(Duration::from_secs(5)).unwrap());
         run_with_probe_timeout(Duration::from_secs(5)).unwrap();
     }
 }
