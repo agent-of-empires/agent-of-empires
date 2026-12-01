@@ -7,7 +7,17 @@ use serial_test::serial;
 use std::fs;
 use std::path::Path;
 
-use crate::common::setup_temp_home;
+use crate::common::{setup_temp_home, EnvGuard, TestHome};
+
+/// A temp home whose PATH holds no `docker`: v002 probes it, and the real
+/// daemon must never be touched. Restored on drop.
+fn hermetic_home() -> TestHome {
+    let mut home = setup_temp_home();
+    let empty_bin = home.path().join("empty-bin");
+    fs::create_dir_all(&empty_bin).unwrap();
+    home.env.set("PATH", empty_bin);
+    home
+}
 
 /// A fresh app dir, and one whose version file reads 0, both advance to the
 /// current schema version; a second run leaves the file untouched.
@@ -16,7 +26,7 @@ use crate::common::setup_temp_home;
 fn migrations_advance_to_current_version_once() -> Result<()> {
     let current = agent_of_empires::migrations::current_schema_version();
     for seed in [None, Some("0")] {
-        let _temp = setup_temp_home();
+        let _temp = hermetic_home();
         let version_path = agent_of_empires::session::get_app_dir()?.join(".schema_version");
         assert!(!version_path.exists());
         if let Some(seed) = seed {
@@ -33,10 +43,38 @@ fn migrations_advance_to_current_version_once() -> Result<()> {
     Ok(())
 }
 
+/// Runs the whole pipeline with a `docker` on the ambient PATH that records any call.
+#[cfg(unix)]
+#[test]
+#[serial]
+fn pipeline_never_runs_the_ambient_docker() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let ambient = tempfile::tempdir()?;
+    let called = ambient.path().join("called");
+    let script = ambient.path().join("docker");
+    fs::write(
+        &script,
+        format!("#!/bin/sh\ntouch '{}'\nexit 1\n", called.display()),
+    )?;
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+    let mut path = EnvGuard::new(&["PATH"]);
+    let mut dirs = vec![ambient.path().to_path_buf()];
+    dirs.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    path.set("PATH", std::env::join_paths(dirs)?);
+
+    let _temp = hermetic_home();
+    agent_of_empires::migrations::run_migrations()?;
+
+    assert!(!called.exists(), "the pipeline reached the ambient docker");
+    Ok(())
+}
+
 #[test]
 #[serial]
 fn post_v029_migrations_run_together_before_version_advances() -> Result<()> {
-    let _temp = setup_temp_home();
+    let _temp = hermetic_home();
     let app = agent_of_empires::session::get_app_dir()?;
     let profile = agent_of_empires::session::get_profile_dir("work")?.join("config.toml");
     let sessions = profile.with_file_name("sessions.json");
@@ -80,7 +118,7 @@ fn post_v029_migrations_run_together_before_version_advances() -> Result<()> {
 #[test]
 #[serial]
 fn schema_v30_runs_pr_conversation_migrations() -> Result<()> {
-    let _temp = setup_temp_home();
+    let _temp = hermetic_home();
     let app = agent_of_empires::session::get_app_dir()?;
     let sessions = app.join("sessions.json");
     fs::write(app.join(".schema_version"), "30")?;
@@ -174,7 +212,7 @@ fn files_under(dir: &Path) -> Result<Vec<std::path::PathBuf>> {
 #[test]
 #[serial]
 fn frozen_v1_26_0_app_dir_upgrades_to_current_schema() -> Result<()> {
-    let _temp = setup_temp_home();
+    let _temp = hermetic_home();
     let app = agent_of_empires::session::get_app_dir()?;
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/app-dirs/v1.26.0");
     copy_tree(&fixture, &app)?;
@@ -320,7 +358,7 @@ fn frozen_v1_26_0_app_dir_upgrades_to_current_schema() -> Result<()> {
 #[test]
 #[serial]
 fn missing_schema_marker_replays_safely_over_a_current_dir() -> Result<()> {
-    let _temp = setup_temp_home();
+    let _temp = hermetic_home();
     let app = agent_of_empires::session::get_app_dir()?;
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/app-dirs/v1.26.0");
     copy_tree(&fixture, &app)?;
