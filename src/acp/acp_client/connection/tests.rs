@@ -2622,3 +2622,120 @@ async fn carried_prompt_stop_leaves_the_rate_limit_last() {
     fx.agent.abort();
     fx.connection.abort();
 }
+
+/// A lost control channel leaves the carried prompts alone, acked or not: the
+/// supervisor may reattach, and a reattached client runs them from the lease.
+#[tokio::test]
+async fn a_lost_control_channel_leaves_carried_prompts_to_the_supervisor() {
+    use super::super::lifecycle::TerminalClaim;
+    use crate::acp::control_protocol::{self, ControlBody};
+    for (name, ack_ready) in [("ready acked", true), ("spawn pending", false)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let socket = crate::process::worker::control_socket_sibling(&tmp.path().join("s.sock"));
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let hello = ControlBody::Hello {
+            control_protocol_version: control_protocol::CONTROL_PROTOCOL_VERSION,
+            session_id: "s-lost".into(),
+        };
+        let peer = tokio::spawn(async move {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            control_protocol::write_frame(&mut peer, &hello)
+                .await
+                .unwrap();
+            while let Some(frame) = control_protocol::read_frame(&mut peer).await.unwrap() {
+                if matches!(frame, ControlBody::Initialize { .. }) {
+                    if !ack_ready {
+                        // Closes before the handshake answers: ready stays pending.
+                        return;
+                    }
+                    let result = serde_json::json!({
+                        "protocolVersion": 1,
+                        "agentCapabilities": {},
+                        "_meta": {"aoe": {"proxy": {
+                            "plugin_id": "p", "protocol_version": 1, "primitive_schema_version": 2
+                        }}},
+                    });
+                    control_protocol::write_frame(&mut peer, &ControlBody::Initialized { result })
+                        .await
+                        .unwrap();
+                    return;
+                }
+            }
+        });
+        let state = Arc::new(SessionState::default());
+        let prompt_in_flight = Arc::new(AtomicBool::new(false));
+        let (control, crate_side) = super::super::control::connect_runner_control_v3(
+            &socket,
+            "s-lost".into(),
+            Arc::new(TerminalClaim::new()),
+            prompt_in_flight.clone(),
+        )
+        .await
+        .unwrap();
+        let carried = CarriedPrompts::for_test(&["first"]);
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let (_cmd_tx, cmd_rx) = mpsc::channel::<ClientCmd>(1);
+        let (ready_tx, ready_rx) = oneshot::channel::<Result<(), AcpError>>();
+        let cwd = tmp.path().to_path_buf();
+        let params = ConnectionParams {
+            pre_assignment: Arc::new(PreAssignment::new(false)),
+            carried_prompts: carried.clone(),
+            claude_home: None,
+            event_tx,
+            cmd_rx,
+            child: None,
+            pending_responders: Arc::new(Mutex::new(HashMap::new())),
+            resources: SessionResources {
+                fs_policy: Arc::new(FsPolicy::new(vec![cwd.clone()])),
+                terminals: TerminalManager::new(),
+                cwd,
+                label: "s-lost".to_string(),
+                sandbox: None,
+            },
+            mode: ConnectMode::Fresh {
+                stored_acp_session_id: None,
+                seed_history_replay: false,
+                prior_conversation: false,
+                fork_from: None,
+            },
+            ready_tx,
+            profile: &crate::acp::agent_profiles::GEMINI,
+            expected_agent: ExpectedAgent::Gemini,
+            proxy: Some(proxy_spec(ProxyCompat::default())),
+            source_profile: None,
+            default_effort: None,
+            default_model_config: Default::default(),
+            default_mode: None,
+            default_model: None,
+            mcp_servers: Vec::new(),
+            runner: Some(RunnerLink {
+                control,
+                state,
+                prompt_in_flight,
+            }),
+            cancellation: tokio_util::sync::CancellationToken::new(),
+            shutdown: tokio_util::sync::CancellationToken::new(),
+        };
+        let (read, write) = tokio::io::split(crate_side);
+        let transport = ByteStreams::new(write.compat_write(), read.compat());
+        let connection = tokio::spawn(run_connection_task(transport, params));
+        let ready = ready_rx.await.unwrap();
+        assert_eq!(ready.is_ok(), ack_ready, "{name}: {ready:?}");
+        let mut events = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(event) = event_rx.recv().await {
+                events.push(event);
+            }
+        })
+        .await
+        .expect("the connection ends once the control channel closes");
+        connection.await.unwrap();
+        peer.await.unwrap();
+        let user_stopped = events
+            .iter()
+            .filter(|e| matches!(e, Event::Stopped { reason } if reason == "user_stopped"))
+            .count();
+        assert_eq!(user_stopped, 0, "{name}: {events:?}");
+        assert!(!carried.is_empty(), "{name}");
+    }
+}

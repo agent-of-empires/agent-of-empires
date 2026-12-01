@@ -25,6 +25,7 @@ use super::{
 use crate::acp::acp_client::{AcpClient, AcpError, ControlLoss, SpawnConfig};
 use crate::acp::runner_lifecycle::{
     InstallError, Lease, LifecycleTable, PrimeOwnership, ProcessControl, RunnerIdentity,
+    StopTerminal,
 };
 
 /// Bounds recovery of a live runner whose control channel closed.
@@ -516,7 +517,7 @@ impl<S: BroadcastSink> Drain<S> {
                 (recovery.loss, recovery.attempts)
             }
             Some(recovery) => {
-                self.report_control_loss(&client, recovery.loss);
+                self.report_control_loss(lease, &client, recovery.loss);
                 return None;
             }
             None => (observed?, 0),
@@ -530,13 +531,13 @@ impl<S: BroadcastSink> Drain<S> {
                 Some(inbound)
             }
             None => {
-                self.report_control_loss(&client, loss);
+                self.report_control_loss(lease, &client, loss);
                 None
             }
         }
     }
 
-    fn report_control_loss(&self, client: &AcpClient, loss: ControlLoss) {
+    fn report_control_loss(&self, lease: &Lease, client: &AcpClient, loss: ControlLoss) {
         if worker_registry::stop_requested(&self.session_id) {
             return;
         }
@@ -544,6 +545,23 @@ impl<S: BroadcastSink> Drain<S> {
         if client.claim_lost_turn(loss) {
             self.publish(Event::Stopped {
                 reason: "runner_control_lost".into(),
+            });
+        }
+        // No reattach is left to run the carried prompts, so they end here.
+        if let Some(carried) = lease.carried_prompts() {
+            carried.end_turns(|| {
+                let persisted = publish_next_persisted(
+                    self.sink.as_ref(),
+                    &self.next_seqs,
+                    &self.session_id,
+                    &Event::Stopped {
+                        reason: "user_stopped".into(),
+                    },
+                )
+                .1;
+                if !persisted {
+                    lease.owe_stop_completion_with(Some("user_stopped"), StopTerminal::Publish);
+                }
             });
         }
         // Nothing continues unproxied: the next respawn relaunches the proxy.
@@ -1902,7 +1920,14 @@ mod tests {
             let (client, _client_tx) = crate::acp::acp_client::AcpClient::fake_for_test(
                 crate::acp::state::AcpSessionId(id.into()),
             );
+            let lease = sup
+                .test_install_handle(id, client, WorkerKind::Attached, None)
+                .await;
+            let client = Arc::clone(&sup.workers.lock().await[id].client);
+            let carried = crate::acp::acp_client::CarriedPrompts::for_test(&["queued"]);
+            lease.set_carried_prompts(carried.clone());
             recovery_test_drain(&sup, id).report_control_loss(
+                &lease,
                 &client,
                 ControlLoss {
                     io_error: None,
@@ -1923,6 +1948,23 @@ mod tests {
                 .iter()
                 .any(|(_, _, ev)| matches!(ev, Event::AgentStartupError { .. }));
             assert_eq!((lost, startup), (proxy_exited, !proxy_exited), "{name}");
+            // The carried prompt ends once, ahead of the loss report.
+            let kinds: Vec<_> = frames
+                .iter()
+                .filter_map(|(_, _, ev)| match ev {
+                    Event::Stopped { reason } => Some(reason.as_str()),
+                    Event::IntegrationLost { .. } => Some("lost"),
+                    Event::AgentStartupError { .. } => Some("startup"),
+                    _ => None,
+                })
+                .collect();
+            let want: &[&str] = if proxy_exited {
+                &["user_stopped", "lost"]
+            } else {
+                &["user_stopped", "startup"]
+            };
+            assert_eq!(kinds, want, "{name}");
+            assert!(carried.is_empty(), "{name}");
         }
     }
 
@@ -4265,6 +4307,8 @@ mod tests {
         let lease = sup
             .test_install_handle(id, client, kind, Some(identity))
             .await;
+        let carried = crate::acp::acp_client::CarriedPrompts::for_test(&["queued"]);
+        lease.set_carried_prompts(carried.clone());
         let first = Arc::clone(&sup.workers.lock().await[id].client);
         // Launches register their client for retirement, as here.
         lease.retirement().record_client(&first, false);
@@ -4349,6 +4393,9 @@ mod tests {
             }
             // Observe silence beyond the idle grace after resume is committed.
             tokio::time::sleep(Duration::from_millis(400)).await;
+            // The reattached worker still owns the carried prompt.
+            assert!(!carried.is_empty());
+            assert!(stopped_reasons(&sink, id).is_empty());
             release_tx.send(()).unwrap();
             let deadline = std::time::Instant::now() + within;
             // Only the reattached runner's real completion carries this chunk.
@@ -4388,7 +4435,11 @@ mod tests {
                 1,
                 "fallback after recovery exhaustion"
             );
-            assert_eq!(stopped_reasons(&sink, id), ["runner_control_lost"]);
+            assert_eq!(
+                stopped_reasons(&sink, id),
+                ["runner_control_lost", "user_stopped"]
+            );
+            assert!(carried.is_empty());
             assert!(
                 sup.take_startup_failures().is_empty(),
                 "recovery owns the retry"
