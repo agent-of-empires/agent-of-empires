@@ -9,8 +9,8 @@ use std::{
 
 use anyhow::{bail, ensure, Context, Result};
 use aoe_plugin_api::agent_integration::{
-    AgentIntegrationContribution, AgentKeyDeclaration, AgentResumeDeclaration, AgentTrustValue,
-    AgentYoloDeclaration,
+    AgentIntegrationContribution, AgentKeyDeclaration, AgentProfileDeclaration,
+    AgentResumeDeclaration, AgentTrustValue, AgentYoloDeclaration,
 };
 use aoe_plugin_api::agent_integration::{
     AgentIntegrationPrompt, AgentIntegrationReply, AgentIntegrationResponse,
@@ -654,6 +654,9 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
             labels(&reply.deny)
         ));
     }
+    if let Some(profile) = &integration.profile {
+        lines.extend(profile_consent_lines(profile));
+    }
     if let Some(hooks) = &integration.hooks {
         let relocated = hooks.config_dir_env_var.as_ref().and_then(|var| {
             let file = std::path::Path::new(&hooks.settings_rel_path).file_name()?;
@@ -719,6 +722,67 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
             display_command(&trust.file),
             relocated,
             trust.sandbox
+        ));
+    }
+    lines
+}
+
+/// The declared client profile: capability flags and name lists the dashboard and TUI act on,
+/// and the memory path regex a browser runs.
+fn profile_consent_lines(profile: &AgentProfileDeclaration) -> Vec<String> {
+    let flags: Vec<&str> = [
+        ("exit plan mode", profile.supports_exit_plan_mode),
+        ("wakeup tools", profile.supports_wakeup_tools),
+        ("heartbeat keepalives", profile.emits_heartbeat_keepalives),
+        ("subagents", profile.supports_subagents),
+        ("todos", profile.todos),
+        ("skills", profile.skills),
+        ("mobile monitor only", profile.mobile_monitor_only),
+    ]
+    .into_iter()
+    .filter_map(|(name, on)| on.then_some(name))
+    .collect();
+    let cards = &profile.card_aliases;
+    let titles = &profile.special_titles;
+    let mut lines = vec![format!(
+        "  profile: {}",
+        if flags.is_empty() {
+            "no capabilities".to_string()
+        } else {
+            flags.join(", ")
+        }
+    )];
+    for (label, values) in [
+        ("parent meta namespaces", &profile.parent_meta_namespaces),
+        ("subagent tools", &profile.subagent_tool_names),
+        ("mcp prefixes", &profile.mcp_prefixes),
+        ("execute cards", &cards.execute),
+        ("read cards", &cards.read),
+        ("edit cards", &cards.edit),
+        ("delete cards", &cards.delete),
+        ("search cards", &cards.search),
+        ("fetch cards", &cards.fetch),
+        ("think cards", &cards.think),
+        ("skill titles", &titles.skill_names),
+        ("schedule titles", &titles.schedule_names),
+        ("harness titles", &titles.harness_names),
+        ("workflow titles", &titles.workflow_names),
+    ] {
+        if !values.is_empty() {
+            lines.push(format!(
+                "    {label}: {}",
+                values
+                    .iter()
+                    .map(|value| display_command(value))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+    }
+    if let Some(regex) = &profile.memory_path_regex {
+        lines.push(format!(
+            "    memory path regex (runs in the browser): {}",
+            display_command(regex)
         ));
     }
     lines
@@ -3427,6 +3491,38 @@ command = "acme-omp-shim"
                 .any(|line| line.contains("ready markers: ask anything")),
             "{lines:?}"
         );
+    }
+
+    /// A profile-only update re-prompts for consent, so the prompt must show the fields.
+    #[test]
+    fn consent_lines_disclose_the_declared_profile() {
+        let mut integration = AgentIntegrationContribution {
+            tool: "helper".into(),
+            command: Some("helper".into()),
+            ..Default::default()
+        };
+        let without = consent_lines("acme.helper", &integration);
+        assert!(!without.iter().any(|line| line.contains("profile")));
+
+        integration.profile = Some(AgentProfileDeclaration {
+            todos: true,
+            skills: true,
+            subagent_tool_names: vec!["Task".into()],
+            memory_path_regex: Some(r"/memory/.*\.md$".into()),
+            ..Default::default()
+        });
+        let lines = consent_lines("acme.helper", &integration);
+        for expected in [
+            "  profile: todos, skills",
+            "    subagent tools: Task",
+            "    memory path regex (runs in the browser):",
+        ] {
+            assert!(
+                lines.iter().any(|line| line.contains(expected)),
+                "{expected}: {lines:?}"
+            );
+        }
+        assert_eq!(&lines[..without.len()], &without[..]);
     }
 
     #[test]
