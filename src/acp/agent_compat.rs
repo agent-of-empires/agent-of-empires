@@ -972,7 +972,7 @@ mod tests {
     fn proxy_compat_accepts_v_prefixed_versions() {
         let compat = ProxyCompat {
             agent_names: Vec::new(),
-            version_req: Some(semver::VersionReq::parse(">=1.0.0").unwrap()),
+            min_version: Some(semver::Version::new(1, 0, 0)),
         };
         // (reported version, accepted)
         for (version, ok) in [
