@@ -79,3 +79,24 @@ test("search jumps to a field on another tab, highlights it, and opens its Advan
   await expect(page.getByRole("heading", { name: "Structured view" })).toBeVisible();
   await expect(page.locator('[data-settings-field="acp.silent_orphan_grace_secs"]')).toBeVisible();
 });
+
+test("search finds pages and hand-written rows by other words, and jumps to them", async ({ page }) => {
+  await installMocks(page);
+  await page.goto("/settings/sandbox");
+  await expect(page.getByText("Enabled by Default")).toBeVisible();
+
+  // Devices has no schema fields; a synonym reaches it and shows where it lives.
+  await page.getByPlaceholder("Search settings...").fill("phone");
+  const devices = page.getByTestId("settings-search-hit-page-devices");
+  await expect(devices).toContainText("Dashboard · Browsers and phones");
+  await devices.click();
+  await expect(page.getByRole("heading", { name: "Devices", level: 2 })).toBeVisible();
+
+  // A hand-written row opens its page and flashes the row.
+  await page.getByPlaceholder("Search settings...").fill("tree file");
+  await page.getByTestId("settings-search-hit-row-diff-tree").click();
+  await expect(page.getByRole("heading", { name: "Diff", level: 2 })).toBeVisible();
+  const row = page.locator('[data-settings-anchor="diff-tree"]');
+  await expect(row).toBeVisible();
+  await expect(row).toHaveClass(/animate-settings-highlight/);
+});

@@ -269,7 +269,14 @@ pub(super) async fn spawn_runner_detached(
     socket_path: &std::path::Path,
     session_id: String,
     session_sandbox: Option<&SessionSandbox>,
-) -> Result<(u32, Option<crate::session::ExecutionBinding>), AcpError> {
+) -> Result<
+    (
+        u32,
+        Option<crate::session::ExecutionBinding>,
+        tokio::sync::watch::Receiver<Option<String>>,
+    ),
+    AcpError,
+> {
     let current_exe =
         std::env::current_exe().map_err(|e| AcpError::Spawn(format!("current_exe: {e}")))?;
     ensure_runner_exe(&current_exe)?;
@@ -561,15 +568,11 @@ pub(super) async fn spawn_runner_detached(
 
     // The runner writes its own log file. Inheriting our stdio would put
     // per-session noise in debug.log and leave the runner reading EOF on its
-    // own stdin once the daemon dies. A scoped start sends stderr to that log
-    // so a failing `systemd-run` leaves its reason there.
-    let stderr = match &prefix {
-        Some(_) => append_to_log(&log_path),
-        None => std::process::Stdio::null(),
-    };
+    // own stdin once the daemon dies.
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(stderr);
+        .stderr(append_to_log(&log_path));
+    let (exited_tx, exited_rx) = tokio::sync::watch::channel(None);
 
     info!(
         target: "acp.protocol.spawn",
@@ -620,17 +623,22 @@ pub(super) async fn spawn_runner_detached(
                         .flatten()
                         .map(|identity| crate::process::process_birth_fingerprint(&identity)),
                 },
+                exited_tx,
             );
         } else {
             tokio::spawn(async move {
-                let _ = child.wait().await;
+                let status = child.wait().await.map_or_else(
+                    |error| format!("wait failed: {error}"),
+                    |status| status.to_string(),
+                );
+                let _ = exited_tx.send(Some(status));
             });
         }
         Ok(pid)
     })
     .await
     .map_err(|error| AcpError::Spawn(error.to_string()))?;
-    Ok((pid, native_store))
+    Ok((pid, native_store, exited_rx))
 }
 
 #[cfg(test)]
@@ -1170,6 +1178,43 @@ mod tests {
             refuse_unresolved_adapter(&config, Some(&Unresolved::NotFound), &[], None)
         );
         assert!(!msg.contains(hint("claude-agent-acp").unwrap()), "{msg}");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn spawn_reports_the_exit_status_of_a_runner_that_dies_early() {
+        let _guard = crate::session::test_support::isolate_app_dir();
+        let cwd = tempfile::tempdir().unwrap();
+        let mut lifecycle = crate::acp::runner_lifecycle::LifecycleTable::new(1);
+        let cases: &[bool] = if cfg!(target_os = "linux") {
+            &[false, true]
+        } else {
+            &[false]
+        };
+        for &leased in cases {
+            let session = format!("aoe-test-early-exit-{}-{leased}", std::process::id());
+            let mut config =
+                super::super::test_helpers::env_test_spawn_config(cwd.path().to_path_buf());
+            config.spec.command = "/bin/sh".into();
+            config.socket_path =
+                Some(crate::process::worker_registry::socket_path_for(&session).unwrap());
+            config.launch_lease = leased.then(|| {
+                lifecycle
+                    .admit(&session, crate::acp::runner_lifecycle::ResumeKind::Spawn)
+                    .unwrap()
+            });
+
+            let err =
+                super::super::AcpClient::spawn(config, crate::acp::state::AcpSessionId(session))
+                    .await
+                    .err()
+                    .expect("spawn must fail");
+            assert!(
+                matches!(&err, AcpError::Spawn(msg)
+                    if msg.contains("runner exited before attaching") && msg.contains("exit status")),
+                "leased={leased}: {err:?}"
+            );
+        }
     }
 
     /// #4576: the refusal leaves no Worker record, socket or log behind.

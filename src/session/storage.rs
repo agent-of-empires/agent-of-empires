@@ -645,6 +645,10 @@ impl LockedDataFile {
         }
     }
 
+    pub(crate) fn restrict_to_owner(&self) -> Result<()> {
+        self.target.restrict_to_owner()
+    }
+
     pub(crate) fn require_writable_existing(&self) -> Result<()> {
         self.target.require_writable_existing()
     }

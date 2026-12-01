@@ -479,7 +479,15 @@ mod tests {
         .unwrap();
         let publish_for = |id: &str, ids: &[&str]| {
             let items: Vec<_> = ids.iter().map(|i| item(i, "assigned")).collect();
-            set(&conn, "p", id, &spec(), &json!({ "items": items })).unwrap();
+            set(
+                &conn,
+                "p",
+                id,
+                &spec(),
+                aoe_plugin_api::API_VERSION,
+                &json!({ "items": items }),
+            )
+            .unwrap();
         };
         publish_for("acme.github", &["a1", "a2", "a3"]);
         publish_for("acme.other", &["b1"]);
@@ -561,6 +569,7 @@ mod tests {
             "p",
             "acme.github",
             &new().spec,
+            aoe_plugin_api::API_VERSION,
             &json!({ "items": [item("a", "assigned")] }),
         )
         .unwrap();
