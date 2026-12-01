@@ -142,16 +142,34 @@ fn render_choice_picker(
     let mut link_clipped = false;
     let context_rows = picker.context.as_deref().map_or(0, |context| {
         let style = Style::default().fg(theme.hint);
+        let mut texts = context.lines();
         let mut wrapped = Vec::new();
-        for text in context.lines() {
-            wrap_line_into(
-                Line::styled(text.to_string(), style),
-                body_width,
-                &mut wrapped,
-            );
+        // The URL leads the context; only its own rows decide whether it fits.
+        if is_url {
+            if let Some(url) = texts.next() {
+                wrap_line_into(
+                    Line::styled(url.to_string(), style),
+                    body_width,
+                    &mut wrapped,
+                );
+            }
         }
-        link_clipped = is_url && wrapped.len() > context_cap;
-        cap_rows(&mut wrapped, context_cap, style);
+        let url_rows = wrapped.len();
+        link_clipped = url_rows > context_cap;
+        if link_clipped {
+            cap_rows(&mut wrapped, context_cap, style);
+        } else {
+            let mut message = Vec::new();
+            for text in texts {
+                wrap_line_into(
+                    Line::styled(text.to_string(), style),
+                    body_width,
+                    &mut message,
+                );
+            }
+            cap_rows(&mut message, context_cap - url_rows, style);
+            wrapped.extend(message);
+        }
         if link_clipped && context_cap > 0 {
             wrapped.pop();
             wrapped.push(Line::styled(
@@ -4017,6 +4035,36 @@ mod tests {
         state.choice.as_mut().unwrap().selected = 0;
 
         render_dump(&state, 80, 40);
+        assert!(!super::super::open_withheld(&state));
+    }
+
+    #[test]
+    fn a_long_message_never_withholds_open_for_a_short_link() {
+        use super::super::state::{ChoicePicker, ChoicePurpose};
+        let url = "https://example.com/auth".to_string();
+        let message = (0..40)
+            .map(|i| format!("word{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut state = test_state();
+        state.choice = Some(ChoicePicker {
+            title: " Open this link? ".into(),
+            context: Some(format!("{url}\n{message}")),
+            options: vec![
+                ("open".into(), "Open link".into()),
+                ("decline".into(), "Decline".into()),
+            ],
+            details: Vec::new(),
+            selected: 0,
+            purpose: ChoicePurpose::ElicitationUrl {
+                nonce: "n-1".into(),
+                url: url.clone(),
+            },
+        });
+        let dump = render_dump(&state, 40, 12);
+        assert!(dump.contains(&url), "{dump}");
+        assert!(dump.contains('…'), "{dump}");
+        assert!(!dump.contains("Terminal too small"), "{dump}");
         assert!(!super::super::open_withheld(&state));
     }
 
