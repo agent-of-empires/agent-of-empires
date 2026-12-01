@@ -502,11 +502,13 @@ pub fn parse_elicitation(
             )
         }
         ElicitationMode::Url(url) => {
-            if !is_http_url(&url.url) {
-                return Err(ElicitationParseError::InvalidUrl);
-            }
+            let parsed = reqwest::Url::parse(&url.url)
+                .ok()
+                .filter(|u| matches!(u.scheme(), "http" | "https"))
+                .ok_or(ElicitationParseError::InvalidUrl)?;
+            // Normalized once so every client shows and opens the same string.
             let kind = ElicitationKind::Url {
-                url: url.url.clone(),
+                url: parsed.as_str().to_string(),
                 elicitation_id: url.elicitation_id.0.to_string(),
             };
             (kind, None, None)
@@ -1230,7 +1232,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_http_and_https_urls_keeping_the_original_string() {
+    fn parses_http_and_https_urls_to_their_canonical_form() {
         for url in [
             "https://example.com/auth?s=a%20b#x",
             "http://localhost:8080/cb",
@@ -1245,6 +1247,19 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn url_is_stored_without_embedded_whitespace() {
+        let e = parse_url(
+            ElicitationSessionScope::new("sess-1"),
+            "https://EXA\nMPLE.com/a\tb",
+        )
+        .unwrap();
+        let ElicitationKind::Url { url, .. } = e.kind else {
+            panic!("expected url");
+        };
+        assert_eq!(url, "https://example.com/ab");
     }
 
     #[test]
@@ -1324,7 +1339,7 @@ mod tests {
         let e = parse_url(ElicitationSessionScope::new("s"), "https://example.com").unwrap();
         let v = serde_json::to_value(&e).unwrap();
         assert_eq!(v["mode"], "url");
-        assert_eq!(v["url"], "https://example.com");
+        assert_eq!(v["url"], "https://example.com/");
         assert_eq!(v["elicitation_id"], "el-1");
         assert_eq!(v["questions"], serde_json::json!([]));
         let f = serde_json::to_value(sample_form()).unwrap();
