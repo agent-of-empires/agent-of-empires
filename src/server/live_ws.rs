@@ -169,8 +169,9 @@ const GRID_REARM_WINDOW: Duration = Duration::from_secs(crate::tmux::VT_OWNER_TT
 /// Gap between those arming attempts.
 #[cfg(unix)]
 const GRID_REARM_RETRY: Duration = Duration::from_millis(250);
-/// Gap between snapshot observer arming retries. Each attempt costs one guarded
-/// `if-shell`, so this interval bounds the tmux load.
+/// Gap between snapshot observer arming retries. A refused attempt runs five
+/// tmux commands (pane list, owner read, claim, guarded arm, release) and
+/// spawns and joins one reader thread, so this interval bounds that cost.
 #[cfg(unix)]
 const OBSERVER_RETRY: Duration = Duration::from_secs(2);
 
