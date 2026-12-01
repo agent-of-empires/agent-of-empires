@@ -728,6 +728,7 @@ pub(crate) struct ManagedControlSession {
     pub(crate) state: Arc<super::AppState>,
     pub(crate) sid: String,
     prompts: tokio::sync::mpsc::UnboundedReceiver<serde_json::Value>,
+    observed_mode: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 #[cfg(test)]
@@ -892,6 +893,8 @@ pub(crate) async fn managed_control_session_as(
     std::env::set_var("CLAUDE_CONFIG_DIR", &native_store);
     let sid = uuid::Uuid::new_v4().to_string();
     let response_sid = sid.clone();
+    let observed_mode = Arc::new(std::sync::Mutex::new(None));
+    let peer_mode = Arc::clone(&observed_mode);
     let (sent, prompts) = tokio::sync::mpsc::unbounded_channel();
     let mut config_options = options.unwrap_or_else(|| {
         serde_json::json!([{
@@ -937,6 +940,8 @@ pub(crate) async fn managed_control_session_as(
             }
             "session/set_mode" => {
                 modes["currentModeId"] = request["params"]["modeId"].clone();
+                *peer_mode.lock().unwrap() =
+                    request["params"]["modeId"].as_str().map(str::to_owned);
                 Some(serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":{}}))
             }
             "session/set_config_option" => {
@@ -1039,11 +1044,16 @@ pub(crate) async fn managed_control_session_as(
         state,
         sid,
         prompts,
+        observed_mode,
     }
 }
 
 #[cfg(test)]
 impl ManagedControlSession {
+    pub(crate) fn observed_mode(&self) -> Option<String> {
+        self.observed_mode.lock().unwrap().clone()
+    }
+
     pub(crate) async fn wait_control(
         &self,
         predicate: impl Fn(&crate::acp::state::AcpState) -> bool,
