@@ -50,9 +50,10 @@ afterEach(() => {
   localStorage.clear();
 });
 
-function renderView(tab: string | null, field?: string) {
+function renderView(tab: string | null, field?: string, historyKey?: string) {
   const onSelectTab = vi.fn();
   const onShowList = vi.fn();
+  let key = historyKey;
   const view = (t: string | null) => (
     <SettingsView
       onClose={() => {}}
@@ -61,11 +62,15 @@ function renderView(tab: string | null, field?: string) {
       onShowList={onShowList}
       onServerAboutRefresh={() => {}}
       field={field}
+      historyKey={key}
     />
   );
   const { rerender } = render(view(tab));
-  /** The route changing from outside, as browser Back does. */
-  const showTab = (t: string | null) => rerender(view(t));
+  /** The route changing from outside, as browser Back does; `entry` is the history entry it lands on. */
+  const showTab = (t: string | null, entry = key) => {
+    key = entry;
+    rerender(view(t));
+  };
   return { onSelectTab, onShowList, showTab };
 }
 
@@ -133,6 +138,24 @@ describe("SettingsView navigation", () => {
       expect(heading.classList.contains("animate-settings-highlight")).toBe(true);
     });
 
+    it("waits under the phone's section list for its page to show, though its anchor is already mounted", async () => {
+      // The list renders the last tab, hidden, under it: here Devices, with the Passkeys heading in it.
+      localStorage.setItem("aoe-settings-last-tab", "devices");
+      const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
+      const { onSelectTab, showTab } = renderView(null);
+      await search("passkey", "row-passkeys");
+      expect(onSelectTab).toHaveBeenCalledWith("devices");
+      const heading = document.querySelector('[data-settings-anchor="passkeys"]')!;
+      expect(heading).not.toBeNull();
+      await frames();
+      expect(scroll.mock.contexts).not.toContain(heading);
+      expect(heading.classList.contains("animate-settings-highlight")).toBe(false);
+      // The jump's route arrives late.
+      showTab("devices");
+      await waitFor(() => expect(scroll.mock.contexts).toContain(heading));
+      expect(heading.classList.contains("animate-settings-highlight")).toBe(true);
+    });
+
     it.each([
       ["a newer search hit", () => search("devices", "page-devices")],
       ["another tab opening from outside", (showTab: (t: string) => void) => showTab("theme")],
@@ -150,7 +173,7 @@ describe("SettingsView navigation", () => {
   });
 
   describe("a row hit chosen from the phone's section list while settings load", () => {
-    let resolveSettings: (settings: unknown) => void = () => {};
+    let resolveSettings: (settings: Awaited<ReturnType<typeof api.fetchSettings>>) => void = () => {};
     beforeEach(() => {
       vi.mocked(api.fetchSettings).mockImplementation(
         () =>
@@ -179,7 +202,7 @@ describe("SettingsView navigation", () => {
       const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
       const { showTab } = renderView(null);
       await pickFromList(showTab);
-      resolveSettings({ sandbox: {}, updates: {} });
+      resolveSettings({ sandbox: {}, updates: {} } as Awaited<ReturnType<typeof api.fetchSettings>>);
       await waitFor(() => expect(scroll.mock.contexts).toContain(anchor()));
       expect(anchor()!.classList.contains("animate-settings-highlight")).toBe(true);
     });
@@ -200,12 +223,41 @@ describe("SettingsView navigation", () => {
       const { showTab, onShowList } = renderView(null);
       await pickFromList(showTab);
       back(showTab, onShowList);
-      resolveSettings({ sandbox: {}, updates: {} });
+      resolveSettings({ sandbox: {}, updates: {} } as Awaited<ReturnType<typeof api.fetchSettings>>);
       await waitFor(() => expect(anchor()).not.toBeNull());
       await frames();
       expect(scroll.mock.contexts).not.toContain(anchor());
       expect(anchor()!.classList.contains("animate-settings-highlight")).toBe(false);
     });
+  });
+
+  it("a row hit is dropped on Back to an earlier entry of the same tab, its row still loading", async () => {
+    let resolveSettings: (settings: Awaited<ReturnType<typeof api.fetchSettings>>) => void = () => {};
+    vi.mocked(api.fetchSettings).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveSettings = resolve;
+        }),
+    );
+    const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
+    try {
+      const { onSelectTab, showTab } = renderView("diff", undefined, "entry-1");
+      fireEvent.change(await screen.findByPlaceholderText("Search settings..."), { target: { value: "side-by-side" } });
+      fireEvent.click(await screen.findByTestId("settings-search-hit-row-diff-split"));
+      expect(onSelectTab).toHaveBeenCalledWith("diff");
+      // The jump pushes a second Diff entry, then Back returns to the first: the tab never changes.
+      showTab("diff", "entry-2");
+      showTab("diff", "entry-1");
+      resolveSettings({ sandbox: {}, updates: {} } as Awaited<ReturnType<typeof api.fetchSettings>>);
+      const anchor = () => document.querySelector('[data-settings-anchor="diff-split"]');
+      await waitFor(() => expect(anchor()).not.toBeNull());
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      expect(scroll.mock.contexts).not.toContain(anchor());
+      expect(anchor()!.classList.contains("animate-settings-highlight")).toBe(false);
+    } finally {
+      vi.mocked(api.fetchSettings).mockImplementation(() => Promise.resolve({ sandbox: {}, updates: {} }));
+      scroll.mockRestore();
+    }
   });
 
   it("on a tab page, the header returns to the section list", () => {

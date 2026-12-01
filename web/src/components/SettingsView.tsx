@@ -252,6 +252,8 @@ interface Props {
   onOpenSuggestions?: (dismissed: boolean) => void;
   /** Opens Settings > Suggestions on one kind's preset editor. */
   presetFocus?: PresetFocus;
+  /** The history entry shown (the router location's key). A row hit's reveal belongs to the entry its jump opened. */
+  historyKey?: string;
 }
 
 const LAST_TAB_KEY = "aoe-settings-last-tab";
@@ -334,6 +336,7 @@ export function SettingsView({
   cityhall = false,
   onOpenSuggestions,
   presetFocus,
+  historyKey,
 }: Props) {
   const offline = useServerDown();
   const suggestions = useSuggestionsSnapshot();
@@ -385,6 +388,14 @@ export function SettingsView({
   // A hand-written row hit, revealed once its tab shows the row. Any later navigation drops it, so a row that renders
   // after its fetch can't be revealed over a newer choice.
   const [anchorRequest, setAnchorRequest] = useState<{ id: string; tab: TabId } | null>(null);
+  // Whether the jump's own history entry has opened; any entry after it, Back to the same tab included, drops it.
+  const [anchorEntryOpened, setAnchorEntryOpened] = useState(false);
+  const [seenHistoryKey, setSeenHistoryKey] = useState(historyKey);
+  if (seenHistoryKey !== historyKey) {
+    setSeenHistoryKey(historyKey);
+    if (anchorRequest && !anchorEntryOpened) setAnchorEntryOpened(true);
+    else if (anchorRequest) setAnchorRequest(null);
+  }
   const onSelectTab = useCallback(
     (next: TabId) => {
       setAnchorRequest(null);
@@ -435,11 +446,16 @@ export function SettingsView({
         setFocusRequest((prev) => ({ section: hit.section, field: hit.field, nonce: (prev?.nonce ?? 0) + 1 }));
       } else if (hit.kind === "row") {
         setAnchorRequest({ id: hit.anchor, tab: hit.tab });
+        setAnchorEntryOpened(false);
       }
     },
     [onSelectTab],
   );
-  useEffect(() => (anchorRequest ? revealSettingsAnchor(anchorRequest.id) : undefined), [anchorRequest]);
+  // Only on the displayed page: a phone's section list can sit over the tab while its anchor is already mounted.
+  useEffect(
+    () => (anchorRequest && anchorRequest.tab === shownView ? revealSettingsAnchor(anchorRequest.id) : undefined),
+    [anchorRequest, shownView],
+  );
 
   // Deep link: once the schema loads, focus the `?field=` row if it is on the open tab.
   const [deepLinked, setDeepLinked] = useState<string | null>(null);
