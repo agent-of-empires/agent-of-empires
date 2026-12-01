@@ -316,6 +316,13 @@ mod tests {
         );
         let started = bin.path().join("started");
         let finished = bin.path().join("finished");
+        let _diag = crate::test_diag::on_panic("docker probe timeout", || {
+            format!(
+                "started={} finished={}",
+                started.exists(),
+                finished.exists()
+            )
+        });
 
         let start = Instant::now();
         run_with_probe_timeout(Duration::from_secs(2)).unwrap();
