@@ -10,9 +10,12 @@ const BOT_REVIEWERS = ['coderabbitai[bot]', 'tessl-reviewer[bot]'];
 const LANE_TITLE = /^(fix|test|docs)(\([^()\s]+\))?: \S/;
 const WRITE_PERMISSIONS = new Set(['admin', 'maintain', 'write']);
 const LANE_EXCLUDED_TEAMS = ['@agent-of-empires/protected', '@agent-of-empires/release'];
-// Kept out of the lane even if CODEOWNERS stops covering them.
+// Kept out of the lane even if CODEOWNERS stops covering them. The bot
+// configs decide what the required bot reviews look at.
 const GUARDED_PATHS = ['.github/workflows/self-merge-guard', '.github/scripts/self-merge-guard',
-  '.github/rulesets/', '.github/CODEOWNERS'];
+  '.github/rulesets/', '.github/CODEOWNERS', '.coderabbit.yaml', '.tessl-code-review.yml'];
+const RERUN_DEADLINE_MS = 4 * 60 * 1000;
+const RERUN_POLL_MS = 10 * 1000;
 const DECISIONS = ['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'];
 
 function latestBy(reviews, keep) {
@@ -48,7 +51,8 @@ function ownersOf(codeowners, path) {
 }
 
 // Pure decision over gathered facts; returns the failed conditions.
-function evaluate({ author, title, headSha, reviews, writers, reviewDecision, unresolvedThreads, files, codeowners }) {
+function evaluate({ author, title, headSha, reviews, writers, reviewDecision, unresolvedThreads, files, listedFiles,
+  changedFiles, codeowners }) {
   const decisions = latestBy(reviews, r => DECISIONS.includes(r.state) && r.user?.type === 'User');
   const failures = decisions
     .filter(r => r.state === 'CHANGES_REQUESTED')
@@ -72,6 +76,10 @@ function evaluate({ author, title, headSha, reviews, writers, reviewDecision, un
   }
   if (unresolvedThreads > 0) {
     failures.push(`${unresolvedThreads} review thread(s) unresolved`);
+  }
+  // The files API stops at 3000 entries; an unseen path could be protected.
+  if (listedFiles < changedFiles) {
+    failures.push(`only ${listedFiles} of ${changedFiles} changed files could be listed`);
   }
   for (const path of files) {
     const team = GUARDED_PATHS.some(p => path.startsWith(p))
@@ -146,6 +154,8 @@ async function run({ github, context, core, codeowners = fs.readFileSync('.githu
     reviews,
     writers,
     files,
+    listedFiles: changed.length,
+    changedFiles: pr.changed_files,
     codeowners,
     ...await reviewState(github, context, number),
   });
@@ -158,7 +168,7 @@ async function run({ github, context, core, codeowners = fs.readFileSync('.githu
 
 // Re-runs the trusted guard job on the reviewed head. Same-named check runs
 // from other workflows are skipped by path and event.
-async function rerun({ github, context, core }) {
+async function rerun({ github, context, core, sleep = ms => new Promise(r => setTimeout(r, ms)), now = Date.now }) {
   const ref = context.payload.workflow_run.head_sha;
   const checks = await github.paginate(github.rest.checks.listForRef, {
     ...context.repo, ref, check_name: CHECK_NAME, filter: 'latest', per_page: 100,
@@ -169,9 +179,16 @@ async function rerun({ github, context, core }) {
     const { data: job } = await github.rest.actions.getJobForWorkflowRun({ ...context.repo, job_id: check.id });
     const { data: guardRun } = await github.rest.actions.getWorkflowRun({ ...context.repo, run_id: job.run_id });
     if (guardRun.path !== WORKFLOW_PATH || guardRun.event !== 'pull_request_target') continue;
-    if (job.status !== 'completed') {
-      core.info(`Guard job ${job.id} is still running; re-run it if it missed this review.`);
-      return;
+    // A running job may have read reviews before this one landed: wait, then re-run.
+    let current = job;
+    const deadline = now() + RERUN_DEADLINE_MS;
+    while (current.status !== 'completed') {
+      if (now() >= deadline) {
+        core.setFailed(`Guard job ${job.id} did not finish; re-run it by hand.`);
+        return;
+      }
+      await sleep(RERUN_POLL_MS);
+      ({ data: current } = await github.rest.actions.getJobForWorkflowRun({ ...context.repo, job_id: job.id }));
     }
     await github.rest.actions.reRunJobForWorkflowRun({ ...context.repo, job_id: job.id });
     core.info(`Re-ran guard job ${job.id} for ${ref}.`);

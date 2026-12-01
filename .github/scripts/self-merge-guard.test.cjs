@@ -59,6 +59,10 @@ test('evaluate', () => {
     { name: 'protected path fails', facts: { files: ['Cargo.toml', 'src/main.rs'] }, failures: 1 },
     { name: 'release path fails', facts: { files: ['.github/workflows/release.yml'] }, failures: 1 },
     { name: 'guard path fails without CODEOWNERS', facts: { files: ['.github/rulesets/x.json'], codeowners: '' }, failures: 1 },
+    { name: 'bot review config fails', facts: { files: ['.coderabbit.yaml'] }, failures: 1 },
+    { name: 'truncated file list fails', facts: { listedFiles: 3000, changedFiles: 3001 }, failures: 1 },
+    { name: 'approval passes a truncated file list',
+      facts: { ...approval, listedFiles: 3000, changedFiles: 3001 }, failures: 0 },
     { name: 'approval passes non-lane title, threads and protected paths',
       facts: { ...approval, title: 'feat: x', unresolvedThreads: 3, files: ['Cargo.toml'] }, failures: 0 },
     { name: 'approval needs the ruleset decision', facts: { ...approval, title: 'feat: x', reviewDecision: 'REVIEW_REQUIRED' }, failures: 3 },
@@ -78,7 +82,8 @@ test('evaluate', () => {
   for (const { name, facts, failures } of cases) {
     const result = guard.evaluate({
       author: 'Seluj78', title: 'fix: x', headSha: head, reviews: bots, writers: new Set(['alice']),
-      reviewDecision: 'REVIEW_REQUIRED', unresolvedThreads: 0, files: ['src/main.rs'], codeowners, ...facts,
+      reviewDecision: 'REVIEW_REQUIRED', unresolvedThreads: 0, files: ['src/main.rs'], listedFiles: 1, changedFiles: 1,
+      codeowners, ...facts,
     });
     assert.equal(result.length, failures, `${name}: ${result.join('; ')}`);
   }
@@ -108,19 +113,20 @@ test('run gathers live facts', async () => {
     { name: 'writer approval', title: 'feat: x', ...approved, fails: null },
     { name: 'reader approval', title: 'feat: x', ...approved, permission: 'read', fails: /title[\s\S]*coderabbitai/ },
     { name: 'renamed out of a protected path', files: [{ filename: 'src/x.rs', previous_filename: 'Cargo.toml' }], fails: /Cargo.toml/ },
+    { name: 'file list shorter than changed_files', changedFiles: 2, fails: /only 1 of 2/ },
     { name: 'resolved threads', threads: [[{ isResolved: true }], []], fails: null },
     { name: 'unresolved on page 2', threads: [[{ isResolved: true }], [{ isResolved: false }]], fails: /1 review thread/ },
   ];
   const queueRef = `refs/heads/gh-readonly-queue/main/pr-1-${'d'.repeat(40)}`;
   for (const { name, eventName = 'pull_request_target', headRef = queueRef, author = 'Seluj78', title = 'fix: x',
     reviews = bots, decision = 'REVIEW_REQUIRED', permission = 'write', threads = [[]],
-    files = [{ filename: 'src/main.rs' }], fails } of cases) {
+    files = [{ filename: 'src/main.rs' }], changedFiles = files.length, fails } of cases) {
     let message = null;
     const pages = [...threads];
     const github = {
       rest: {
         pulls: {
-          get: async ({ pull_number }) => assert.equal(pull_number, 1) ?? ({ data: { user: { login: author }, title, head: { sha: head } } }),
+          get: async ({ pull_number }) => assert.equal(pull_number, 1) ?? ({ data: { user: { login: author }, title, head: { sha: head }, changed_files: changedFiles } }),
           listReviews: () => {},
           listFiles: () => {},
         },
@@ -152,18 +158,27 @@ test('rerun picks only the trusted guard job', async () => {
   const cases = [
     { name: 'skips spoof, reruns trusted', checks: [{ id: 10, run: 1 }, { id: 20, run: 2 }], rerun: [20] },
     { name: 'skips PR-run copy of the guard', checks: [{ id: 30, run: 3 }], rerun: [] },
-    { name: 'still running', checks: [{ id: 20, run: 2, status: 'in_progress' }], rerun: [] },
+    { name: 'waits for a running job', checks: [{ id: 20, run: 2, status: 'in_progress', finishes: 2 }], rerun: [20], polls: 2 },
+    { name: 'gives up after the deadline', checks: [{ id: 20, run: 2, status: 'in_progress', finishes: 99 }], rerun: [], failed: true },
     { name: 'other app', checks: [{ id: 20, run: 2, app: 'evil' }], rerun: [] },
     { name: 'none', checks: [], rerun: [] },
   ];
-  for (const { name, checks, rerun } of cases) {
+  for (const { name, checks, rerun, polls = 0, failed = false } of cases) {
     const rerunJobs = [];
-    const jobs = Object.fromEntries(checks.map(c => [c.id, { id: c.id, run_id: c.run, status: c.status ?? 'completed' }]));
+    let clock = 0;
+    let slept = 0;
+    let message = null;
+    const reads = {};
+    const job = c => {
+      reads[c.id] = (reads[c.id] ?? 0) + 1;
+      const done = !c.status || reads[c.id] > c.finishes;
+      return { id: c.id, run_id: c.run, status: done ? 'completed' : c.status };
+    };
     const github = {
       rest: {
         checks: { listForRef: () => {} },
         actions: {
-          getJobForWorkflowRun: async ({ job_id }) => ({ data: jobs[job_id] }),
+          getJobForWorkflowRun: async ({ job_id }) => ({ data: job(checks.find(c => c.id === job_id)) }),
           getWorkflowRun: async ({ run_id }) => ({ data: runs[run_id] }),
           reRunJobForWorkflowRun: async ({ job_id }) => { rerunJobs.push(job_id); },
         },
@@ -175,7 +190,12 @@ test('rerun picks only the trusted guard job', async () => {
       },
     };
     const context = { repo: { owner: 'o', repo: 'r' }, payload: { workflow_run: { head_sha: head } } };
-    await guard.rerun({ github, context, core: { info() {} } });
+    await guard.rerun({
+      github, context, core: { info() {}, setFailed: m => { message = m; } },
+      sleep: async ms => { slept++; clock += ms; }, now: () => clock,
+    });
     assert.deepEqual(rerunJobs, rerun, name);
+    assert.equal(message !== null, failed, name);
+    if (!failed) assert.equal(slept, polls, name);
   }
 });
