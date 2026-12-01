@@ -14,7 +14,7 @@ use super::publish::collect_resumable_background_agent_launches;
 use super::{
     lock_recover, BroadcastSink, PendingContextReset, RestartRequestGuard, ResumeKind,
     ResumeReservation, ResumeReservationOutcome, SpawnRequest, Supervisor, SupervisorError,
-    WorkerHandle, WorkerKind,
+    WorkerHandle, WorkerKind, WorkerPhase,
 };
 use crate::acp::acp_client::{AcpClient, AcpError, ProxyFailurePolicy, SpawnConfig};
 use crate::acp::agent_policy::AgentPolicy;
@@ -176,6 +176,10 @@ impl<S: BroadcastSink> Supervisor<S> {
         } else {
             None
         };
+        // The prior turns' `Stopped` lands before the replacement's first event.
+        if lock_recover(&self.lifecycle).phase(session_id) == WorkerPhase::Absent {
+            self.settle_orphan_stop(session_id);
+        }
         let mut table = lock_recover(&self.lifecycle);
         if authority == crate::process::worker_registry::ResumeAuthority::Explicit {
             table.forget_stale_cancel(session_id);

@@ -1130,10 +1130,10 @@ impl<S: BroadcastSink> Supervisor<S> {
         .await;
     }
 
-    /// Publishes a `Stopped` owed with no lease. A lease that appeared since
-    /// belongs to a replacement whose turns the old ones cannot reach, so the
-    /// entry is dropped.
-    fn settle_orphan_stop(&self, session_id: &str) {
+    /// Publishes a `Stopped` owed with no lease. Admission settles it before
+    /// installing a replacement, so a lease found here is one that predates
+    /// the entry and the entry is dropped. The caller holds the worker gate.
+    pub(super) fn settle_orphan_stop(&self, session_id: &str) {
         let claimed = lock_recover(&self.orphan_stops)
             .get_mut(session_id)
             .is_some_and(|in_flight| !std::mem::replace(in_flight, true));
@@ -2287,6 +2287,113 @@ mod tests {
             .replay_from(id, 0)
             .iter()
             .any(|(_, event)| matches!(event, Event::Stopped { .. })));
+    }
+
+    async fn admit_replacement(
+        sup: &Supervisor<impl BroadcastSink>,
+        id: &str,
+    ) -> super::super::ResumeReservation {
+        match sup
+            .begin_resume(
+                id,
+                ResumeKind::Spawn,
+                crate::process::worker_registry::ResumeAuthority::Automatic,
+            )
+            .await
+        {
+            Ok(ResumeReservationOutcome::Reserved(reservation)) => reservation,
+            other => panic!("expected an admission, got {:?}", other.map(|_| ())),
+        }
+    }
+
+    fn stopped_count(store: &crate::acp::event_store::EventStore, id: &str) -> usize {
+        store
+            .replay_from(id, 0)
+            .into_iter()
+            .filter(|(_, event)| matches!(event, Event::Stopped { .. }))
+            .count()
+    }
+
+    /// An idle replacement still gets the old turns' `Stopped` ahead of its
+    /// own first event, once, whether or not the drain runs afterwards.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn admitting_a_replacement_settles_the_orphaned_stopped_first() {
+        let _home = isolate_home();
+        let (inner, store, _rx, _store_tmp) = channel_sink();
+        let sup = Supervisor::new(inner);
+        let id = "orphan-admit";
+        lock_recover(&sup.orphan_stops).insert(id.into(), false);
+        let _reservation = admit_replacement(&sup, id).await;
+        assert!(lock_recover(&sup.orphan_stops).is_empty());
+        sup.publish_next(id, &crate::acp::state::test_support::prompt("first turn"));
+        sup.retry_pending_teardowns().await;
+        let kinds: Vec<_> = store
+            .replay_from(id, 0)
+            .into_iter()
+            .map(|(_, event)| matches!(event, Event::Stopped { .. }))
+            .collect();
+        assert_eq!(kinds.first(), Some(&true), "{kinds:?}");
+        assert_eq!(stopped_count(&store, id), 1);
+    }
+
+    /// Admission and the drain contend for one gate: whichever wins, the
+    /// `Stopped` is published once.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn admission_racing_the_orphan_drain_publishes_one_stopped() {
+        let _home = isolate_home();
+        for drain_first in [true, false] {
+            let (inner, store, _rx, _store_tmp) = channel_sink();
+            let sup = Arc::new(Supervisor::new(inner));
+            let id = "orphan-race";
+            lock_recover(&sup.orphan_stops).insert(id.into(), false);
+            let gate = sup.workers.lock().await;
+            let drain = {
+                let sup = Arc::clone(&sup);
+                async move { sup.retry_pending_teardowns().await }
+            };
+            let admit = {
+                let sup = Arc::clone(&sup);
+                async move { admit_replacement(&*sup, id).await }
+            };
+            let (drain, admit) = if drain_first {
+                let drain = tokio::spawn(drain);
+                tokio::task::yield_now().await;
+                (drain, tokio::spawn(admit))
+            } else {
+                let admit = tokio::spawn(admit);
+                tokio::task::yield_now().await;
+                (tokio::spawn(drain), admit)
+            };
+            tokio::task::yield_now().await;
+            drop(gate);
+            let (drained, reservation) = tokio::join!(drain, admit);
+            drained.unwrap();
+            let _reservation = reservation.unwrap();
+            assert_eq!(stopped_count(&store, id), 1, "drain_first: {drain_first}");
+            assert!(lock_recover(&sup.orphan_stops).is_empty());
+        }
+    }
+
+    /// A failed append at admission leaves the entry owed and admission goes on.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_failed_stopped_write_at_admission_keeps_the_entry_owed() {
+        let _home = isolate_home();
+        let (inner, store, _rx, _store_tmp) = channel_sink();
+        let sink = Arc::new(CompletionAppendFailure {
+            inner,
+            fail_stopped: true,
+            failed: std::sync::atomic::AtomicBool::new(false),
+        });
+        let sup = Supervisor::new(sink.clone());
+        let id = "orphan-admit-failure";
+        lock_recover(&sup.orphan_stops).insert(id.into(), false);
+        let _reservation = admit_replacement(&sup, id).await;
+        assert!(sink.failed.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(lock_recover(&sup.orphan_stops).get(id), Some(&false));
+        assert_eq!(stopped_count(&store, id), 0);
     }
 
     /// The winner's claim is reopened for the retry when its write fails.
