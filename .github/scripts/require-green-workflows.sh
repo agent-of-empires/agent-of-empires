@@ -11,20 +11,22 @@ SHA="${1:?usage: $0 <sha>}"
 TIMEOUT="${WAIT_TIMEOUT_SECONDS:-1800}"
 POLL="${POLL_SECONDS:-30}"
 
-# Summarize the runs for the exact SHA as `state [detail] url`: success if any run
-# succeeded, running while one is unfinished, else the newest conclusion, else missing.
+# Judge the runs for the exact SHA per workflow as `state [detail] url`. Cancelled
+# runs are ignored; the newest other run decides: running while unfinished, else its
+# conclusion. Only cancelled runs give cancelled, none at all gives missing.
 # Events: push, workflow_dispatch, and merge_group (the queue commit lands on main).
 # Retries so a transient API error does not fail the gate.
 latest_run() {
   for _ in 1 2 3; do
     # shellcheck disable=SC2016 # jq program, not shell
     gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$1/runs?head_sha=$SHA&per_page=50" \
-      --jq '[.workflow_runs[] | select(.head_sha == "'"$SHA"'" and (.event | IN("push", "workflow_dispatch", "merge_group")))]
-            | sort_by(.created_at, .run_attempt) as $r
-            | if ($r | length) == 0 then "missing"
-              elif any($r[]; .conclusion == "success") then "success \(first($r[] | select(.conclusion == "success")).html_url)"
-              elif any($r[]; .status != "completed") then "running \(first($r[] | select(.status != "completed")).status) \(first($r[] | select(.status != "completed")).html_url)"
-              else "\($r | last | .conclusion // "none") \($r | last | .html_url)" end' && return 0
+      --jq '[.workflow_runs[] | select(.head_sha == "'"$SHA"'" and (.event | IN("push", "workflow_dispatch", "merge_group")))] as $all
+            | ($all | map(select(.conclusion != "cancelled")) | sort_by(.created_at, .run_attempt)) as $r
+            | if ($all | length) == 0 then "missing"
+              elif ($r | length) == 0 then "cancelled \($all | last | .html_url)"
+              else ($r | last) as $n
+                | if $n.status != "completed" then "running \($n.status) \($n.html_url)"
+                  else "\($n.conclusion // "none") \($n.html_url)" end end' && return 0
     sleep 5
   done
   return 1
