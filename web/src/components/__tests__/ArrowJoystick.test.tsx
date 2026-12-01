@@ -7,9 +7,13 @@ import {
   JOYSTICK_FAST_REPEAT_MS,
   JOYSTICK_FIRST_REPEAT_MS,
   JOYSTICK_FULL_SPEED_PX,
+  JOYSTICK_LONG_PRESS_MS,
   JOYSTICK_SLOW_REPEAT_MS,
   joystickDirection,
   joystickRepeatMs,
+  parseJoystickSpot,
+  placeJoystick,
+  snapJoystickSpot,
 } from "../../lib/arrowJoystick";
 
 const RIGHT = "\x1b[C";
@@ -18,6 +22,8 @@ const UP = "\x1b[A";
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
+  vi.unstubAllGlobals();
+  localStorage.clear();
 });
 
 function mount() {
@@ -53,6 +59,38 @@ describe("joystick math", () => {
     [20, 20, "down"],
   ])("(%i, %i) points %s", (dx, dy, expected) => {
     expect(joystickDirection(dx, dy)).toBe(expected);
+  });
+
+  it.each([
+    ["left half", { x: 100, y: 300 }, { side: "left", bottom: 176 }],
+    ["exact middle", { x: 195, y: 300 }, { side: "right", bottom: 176 }],
+    ["right half, below its floor", { x: 300, y: 476 }, { side: "right", bottom: 60 }],
+    ["left half, below the area", { x: 100, y: 700 }, { side: "left", bottom: 8 }],
+    ["left half, above the area", { x: 100, y: -50 }, { side: "left", bottom: 444 }],
+  ])("snaps a drop on the %s to that side at its height", (_label, center, expected) => {
+    expect(snapJoystickSpot(center, { width: 390, height: 500 })).toEqual(expected);
+  });
+
+  it.each([
+    ["left, at its floor", { side: "left", bottom: 0 }, 500, { left: 8, top: 444 }],
+    ["right, above the corner button", { side: "right", bottom: 0 }, 500, { left: 334, top: 392 }],
+    ["above the top gap", { side: "left", bottom: 900 }, 500, { left: 8, top: 8 }],
+    ["in a box too short for both", { side: "right", bottom: 30 }, 80, { left: 334, top: -28 }],
+  ] as const)("places a spot %s", (_label, spot, height, expected) => {
+    expect(placeJoystick(spot, { width: 390, height })).toEqual(expected);
+  });
+
+  it.each([
+    ['{"side":"left","bottom":120}', { side: "left", bottom: 120 }],
+    [null, null],
+    ["not json", null],
+    ["null", null],
+    ['{"side":"up","bottom":120}', null],
+    ['{"side":"left","bottom":-1}', null],
+    ['{"side":"left"}', null],
+    ['{"side":"left","bottom":"120"}', null],
+  ])("reads %s as a stored spot", (raw, expected) => {
+    expect(parseJoystickSpot(raw)).toEqual(expected);
   });
 
   it("repeats faster with distance, clamped at both ends", () => {
@@ -222,5 +260,113 @@ describe("ArrowJoystick", () => {
     window.removeEventListener("touchstart", onWindowTouch);
     window.removeEventListener("touchmove", onWindowTouch);
     expect(j.onArrow).not.toHaveBeenCalled();
+  });
+});
+
+describe("ArrowJoystick placement", () => {
+  const AREA = { width: 390, height: 500 };
+  const KEY = "aoe-arrow-joystick-spot";
+
+  function mountPlaced(stored?: string) {
+    if (stored !== undefined) localStorage.setItem(KEY, stored);
+    vi.useFakeTimers();
+    let resize: (height: number) => void = () => {};
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        cb: ResizeObserverCallback;
+        constructor(cb: ResizeObserverCallback) {
+          this.cb = cb;
+        }
+        observe() {
+          resize = (height) =>
+            this.cb([{ contentRect: { width: AREA.width, height } } as ResizeObserverEntry], this as never);
+          resize(AREA.height);
+        }
+        disconnect() {}
+      },
+    );
+    const onArrow = vi.fn<(sequence: string) => void>();
+    const { container } = render(<ArrowJoystick onArrow={onArrow} />);
+    container.getBoundingClientRect = () => ({ left: 0, top: 0, ...AREA }) as DOMRect;
+    const pad = screen.getByRole("group", { name: "Arrow keys joystick" });
+    const place = () => ({ left: parseFloat(pad.style.left), top: parseFloat(pad.style.top) });
+    pad.getBoundingClientRect = () => ({ ...place(), width: 48, height: 48 }) as DOMRect;
+    const at = (x: number, y: number) => ({ pointerId: 1, isPrimary: true, clientX: x, clientY: y });
+    const centre = () => ({ x: place().left + 24, y: place().top + 24 });
+    return {
+      pad,
+      place,
+      onArrow,
+      down: () => fireEvent.pointerDown(pad, at(centre().x, centre().y)),
+      move: (x: number, y: number) => fireEvent.pointerMove(pad, at(x, y)),
+      up: (x: number, y: number) => fireEvent.pointerUp(pad, at(x, y)),
+      wait: (ms: number) => act(() => vi.advanceTimersByTime(ms)),
+      resize: (height: number) => act(() => resize(height)),
+    };
+  }
+
+  it("a long-press picks the pad up, and it then moves without sending arrows", () => {
+    const j = mountPlaced();
+    expect(j.place()).toEqual({ left: 334, top: 392 });
+    j.down();
+    j.wait(JOYSTICK_LONG_PRESS_MS - 1);
+    expect(j.pad.dataset.moving).toBeUndefined();
+    j.wait(1);
+    expect(j.pad.dataset.moving).toBe("true");
+    j.move(60, 200);
+    j.wait(2000);
+    expect(j.place()).toEqual({ left: 36, top: 176 });
+    expect(j.onArrow).not.toHaveBeenCalled();
+  });
+
+  it("on release it snaps to the nearer side at the dropped height, and remembers it", () => {
+    const j = mountPlaced();
+    j.down();
+    j.wait(JOYSTICK_LONG_PRESS_MS);
+    j.move(60, 200);
+    j.up(60, 200);
+    expect(j.pad.dataset.moving).toBeUndefined();
+    expect(j.place()).toEqual({ left: 8, top: 176 });
+    expect(JSON.parse(localStorage.getItem(KEY)!)).toEqual({ side: "left", bottom: 276 });
+  });
+
+  it("a drag past the dead zone before the long-press sends arrows and never picks the pad up", () => {
+    const j = mountPlaced();
+    j.down();
+    j.move(358 + 30, 416);
+    j.wait(JOYSTICK_LONG_PRESS_MS * 2);
+    expect(j.pad.dataset.moving).toBeUndefined();
+    expect(j.onArrow.mock.calls[0]).toEqual([RIGHT]);
+    j.up(358 + 30, 416);
+    expect(j.place()).toEqual({ left: 334, top: 392 });
+    expect(localStorage.getItem(KEY)).toBeNull();
+  });
+
+  it.each([
+    ["a stored spot", '{"side":"left","bottom":200}', { left: 8, top: 252 }],
+    ["the default for a broken one", "{broken", { left: 334, top: 392 }],
+  ])("starts at %s", (_label, stored, expected) => {
+    expect(mountPlaced(stored).place()).toEqual(expected);
+  });
+
+  it("a move that ends without a release still snaps", () => {
+    const j = mountPlaced();
+    j.down();
+    j.wait(JOYSTICK_LONG_PRESS_MS);
+    j.move(60, 200);
+    act(() => void fireEvent(window, new Event("blur")));
+    expect(j.pad.dataset.moving).toBeUndefined();
+    expect(j.place()).toEqual({ left: 8, top: 176 });
+  });
+
+  it("stays inside a shrinking terminal area and returns when there is room, keeping the stored spot", () => {
+    const j = mountPlaced('{"side":"left","bottom":400}');
+    expect(j.place()).toEqual({ left: 8, top: 52 });
+    j.resize(300);
+    expect(j.place()).toEqual({ left: 8, top: 8 });
+    j.resize(500);
+    expect(j.place()).toEqual({ left: 8, top: 52 });
+    expect(localStorage.getItem(KEY)).toBe('{"side":"left","bottom":400}');
   });
 });
