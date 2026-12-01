@@ -23,9 +23,9 @@ PREFIX=("$@")
 TMP="$(mktemp -d /tmp/aoe-smoke.XXXXXX)"
 export HOME="$TMP/home"
 export AOE_TMUX_SOCKET="$TMP/tmux.sock"
-mkdir -p "$HOME" "$TMP/pkg" "$TMP/bin"
-# The daemon only recognizes its own process when the executable is named `aoe`.
-BIN="$TMP/bin/aoe"
+mkdir -p "$HOME" "$TMP/pkg"
+# Run the binary under its shipped name, as users do (see #6113).
+BIN="$TMP/pkg/$NAME"
 STARTED=0
 DEADLINE_SECONDS="${SMOKE_DEADLINE_SECONDS:-30}"
 
@@ -62,7 +62,6 @@ fail() { echo "::error::smoke test: $*" >&2; exit 1; }
 echo "== extract $TARBALL"
 tar -xzf "$TARBALL" -C "$TMP/pkg"
 [ -f "$TMP/pkg/$NAME" ] || fail "binary $NAME missing from tarball"
-cp "$TMP/pkg/$NAME" "$BIN"
 chmod +x "$BIN"
 [ -f "$TMP/pkg/LICENSE" ] || fail "LICENSE missing from tarball"
 
@@ -79,12 +78,12 @@ PORT="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0))
 
 echo "== serve --daemon on 127.0.0.1:$PORT"
 STARTED=1
-aoe serve --daemon --host 127.0.0.1 --port "$PORT"
+aoe serve --daemon --host 127.0.0.1 --port "$PORT" || fail "$NAME serve --daemon failed or timed out; may be the #6113 renamed-binary daemon bug"
 
 # `aoe url` succeeds once the daemon wrote its URL file; `--status` exits non-zero until it is up.
 END=$((SECONDS + DEADLINE_SECONDS))
 until aoe serve --status >/dev/null 2>&1; do
-  [ "$SECONDS" -lt "$END" ] || fail "daemon not up after ${DEADLINE_SECONDS}s"
+  [ "$SECONDS" -lt "$END" ] || fail "$NAME daemon not up after ${DEADLINE_SECONDS}s; may be the #6113 renamed-binary daemon bug"
   sleep 1
 done
 aoe serve --status | sed "s/token=.*/token=<redacted>/"
