@@ -1793,7 +1793,11 @@ fn apply_group_move(
 
 #[derive(Clone, Copy)]
 enum ReadPolicy<'a> {
+    /// Quarantines corrupt rows and fails if they cannot be preserved, so a write never
+    /// replaces the store without a copy.
     Recover,
+    /// `Recover` for plain reads: a quarantine failure is logged and the healthy rows returned.
+    RecoverRead,
     ReadOnly,
     Complete(&'a ProfileFiles),
 }
@@ -2086,7 +2090,7 @@ impl Storage {
     }
 
     pub fn load(&self) -> Result<Vec<Instance>> {
-        self.load_instances(ReadPolicy::Recover)
+        self.load_instances(ReadPolicy::RecoverRead)
     }
 
     /// Read valid session rows without quarantine, repair, or writes.
@@ -2179,7 +2183,9 @@ impl Storage {
 
     fn profile_files<'a>(&'a self, policy: ReadPolicy<'a>) -> Option<&'a ProfileFiles> {
         match policy {
-            ReadPolicy::Recover | ReadPolicy::ReadOnly => self.files.as_deref(),
+            ReadPolicy::Recover | ReadPolicy::RecoverRead | ReadPolicy::ReadOnly => {
+                self.files.as_deref()
+            }
             ReadPolicy::Complete(files) => Some(files),
         }
     }
@@ -2266,14 +2272,22 @@ impl Storage {
                     }
                 }
             }
-            if !corrupt.is_empty() && matches!(policy, ReadPolicy::Recover) {
+            if !corrupt.is_empty()
+                && matches!(policy, ReadPolicy::Recover | ReadPolicy::RecoverRead)
+            {
                 let quarantine = path.with_file_name(format!("{kind}s.corrupt.jsonl"));
-                Self::write_corrupt_rows_quarantine(
+                let preserved = Self::write_corrupt_rows_quarantine(
                     &quarantine,
                     &corrupt,
                     kind,
                     self.profile_files(policy).map(|files| &files.directory),
-                )?;
+                );
+                match (preserved, policy) {
+                    (Err(error), ReadPolicy::RecoverRead) => {
+                        tracing::warn!(target: "session.store", profile = %self.profile, %kind, %error, "could not preserve corrupt rows; returning the healthy rows");
+                    }
+                    (preserved, _) => preserved?,
+                }
             }
             Ok(valid)
         })();
@@ -2358,7 +2372,7 @@ impl Storage {
     }
 
     pub fn load_with_groups(&self) -> Result<(Vec<Instance>, Vec<Group>)> {
-        self.load_bundle(ReadPolicy::Recover)
+        self.load_bundle(ReadPolicy::RecoverRead)
     }
 
     pub(crate) fn load_complete_with_groups(&self) -> Result<(Vec<Instance>, Vec<Group>)> {
@@ -5685,6 +5699,38 @@ mod tests {
 
         assert!(result.is_err(), "update must fail closed");
         assert_eq!(fs::read(&storage.sessions_path)?, before);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn test_plain_reads_return_healthy_rows_when_quarantine_is_unreadable() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempdir()?;
+        let _guard = setup_test_home(temp.path());
+        let storage = Storage::new_unwatched("test-quarantine-plain-read")?;
+        seed_storage_rows(&storage, &[Instance::new("alpha", "/tmp/alpha")])?;
+        let quarantine = storage
+            .sessions_path
+            .with_file_name("sessions.corrupt.jsonl");
+        fs::write(&quarantine, "{\"title\":\"earlier\"}\n")?;
+        fs::set_permissions(&quarantine, fs::Permissions::from_mode(0o200))?;
+        if fs::read(&quarantine).is_ok() {
+            return Ok(()); // root ignores file modes
+        }
+        let mut rows: Vec<serde_json::Value> =
+            serde_json::from_str(&fs::read_to_string(&storage.sessions_path)?)?;
+        rows.push(serde_json::json!({ "title": "corrupt-new" }));
+        fs::write(&storage.sessions_path, serde_json::to_vec_pretty(&rows)?)?;
+
+        let loaded = storage.load();
+        let bundle = storage.load_with_groups();
+        fs::set_permissions(&quarantine, fs::Permissions::from_mode(0o600))?;
+
+        assert_eq!(loaded?.len(), 1);
+        assert_eq!(bundle?.0.len(), 1);
         Ok(())
     }
 
