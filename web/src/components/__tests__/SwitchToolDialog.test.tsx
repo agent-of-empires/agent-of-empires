@@ -120,33 +120,37 @@ describe("SwitchToolDialog", () => {
     expect(screen.getByRole("dialog").textContent).not.toContain("(current)");
   });
 
-  it("keeps the current agent locked and drops the warning on a refusal that changed nothing", async () => {
-    stubApi(
-      new Response(JSON.stringify({ error: "host_only", message: "That agent only runs on the host." }), {
-        status: 409,
-        headers: { "Content-Type": "application/json", "AoE-Error-Code": "host_only_agent_in_sandbox" },
-      }),
-    );
-    render(
-      <SwitchToolDialog
-        sessionId="s1"
-        sessionTitle="work"
-        currentTool="claude"
-        isSandboxed={false}
-        hasWorktree={false}
-        profile="p"
-        onClose={vi.fn()}
-      />,
-    );
+  it.each(["host_only_agent_in_sandbox", "session_archived", "session_trashed"])(
+    "keeps the current agent locked and drops the warning on a %s refusal that changed nothing",
+    async (code) => {
+      stubApi(
+        new Response(JSON.stringify({ error: "host_only", message: "That agent only runs on the host." }), {
+          status: 409,
+          headers: { "Content-Type": "application/json", "AoE-Error-Code": code },
+        }),
+      );
+      render(
+        <SwitchToolDialog
+          sessionId="s1"
+          sessionTitle="work"
+          currentTool="claude"
+          isSandboxed={false}
+          hasWorktree={false}
+          profile="p"
+          onClose={vi.fn()}
+        />,
+      );
 
-    fireEvent.click(await screen.findByTestId("switch-tool-option-codex"));
-    fireEvent.click(screen.getByTestId("switch-tool-confirm"));
-    expect((await screen.findByRole("alert")).textContent).toBe(
-      "Couldn't switch the agent: That agent only runs on the host.",
-    );
-    expect((screen.getByTestId("switch-tool-option-claude") as HTMLInputElement).disabled).toBe(true);
-    expect(screen.getByRole("dialog").textContent).toContain("(current)");
-  });
+      fireEvent.click(await screen.findByTestId("switch-tool-option-codex"));
+      fireEvent.click(screen.getByTestId("switch-tool-confirm"));
+      expect((await screen.findByRole("alert")).textContent).toBe(
+        "Couldn't switch the agent: That agent only runs on the host.",
+      );
+      expect((screen.getByTestId("switch-tool-option-claude") as HTMLInputElement).disabled).toBe(true);
+      expect(screen.getByRole("dialog").textContent).toContain("(current)");
+      expect(screen.getByRole("dialog").textContent).not.toContain("may already have applied");
+    },
+  );
 
   it("lists the agents of the session's profile", async () => {
     const spy = stubApi(jsonResponse({}, 200));

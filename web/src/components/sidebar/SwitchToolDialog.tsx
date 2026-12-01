@@ -11,7 +11,12 @@ import { useConfirmKeys, useDialogFocus } from "../dialogHooks";
 const MAY_HAVE_APPLIED = "The switch may already have applied.";
 
 // Daemon refusals that changed nothing, so the switch cannot have applied.
-const NOTHING_CHANGED = new Set(["host_only_agent_in_sandbox", "lifecycle_locked"]);
+const NOTHING_CHANGED = new Set([
+  "host_only_agent_in_sandbox",
+  "lifecycle_locked",
+  "session_archived",
+  "session_trashed",
+]);
 
 /** Restarts a terminal session on another installed tool; it stays open on a refusal. */
 export function SwitchToolDialog({
