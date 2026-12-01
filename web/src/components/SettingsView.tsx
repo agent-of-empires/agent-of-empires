@@ -382,13 +382,23 @@ export function SettingsView({
   const lastTab = safeGetItem(LAST_TAB_KEY);
   const activeTab: TabId = allowedTab(tab) ? tab : allowedTab(lastTab) ? lastTab : "theme";
   const showList = !allowedTab(tab);
+  // A hand-written row hit, revealed once its tab shows the row. Any later navigation drops it, so a row that renders
+  // after its fetch can't be revealed over a newer choice.
+  const [anchorRequest, setAnchorRequest] = useState<{ id: string; tab: TabId } | null>(null);
   const onSelectTab = useCallback(
     (next: TabId) => {
+      setAnchorRequest(null);
       safeSetItem(LAST_TAB_KEY, next);
       selectTabRoute(next);
     },
     [selectTabRoute],
   );
+  // A tab change from outside (browser Back) drops a request for another tab.
+  const [revealTab, setRevealTab] = useState(activeTab);
+  if (revealTab !== activeTab) {
+    setRevealTab(activeTab);
+    if (anchorRequest && anchorRequest.tab !== activeTab) setAnchorRequest(null);
+  }
   const [profiles, setProfiles] = useState<ProfileInfo[]>([]);
   // Settings schema (single source of truth, #1692). The generic SchemaSection
   // renderer builds sandbox/worktree from this; empty until the one-shot fetch
@@ -416,16 +426,14 @@ export function SettingsView({
   // an advanced field on the current tab) re-triggers the scroll and reopens
   // the Advanced fold via the content-subtree remount key.
   const [focusRequest, setFocusRequest] = useState<{ section: string; field: string; nonce: number } | null>(null);
-  // A hand-written row hit scrolls to its anchor instead; the nonce re-reveals a row chosen twice.
-  const [anchorRequest, setAnchorRequest] = useState<{ id: string; nonce: number } | null>(null);
   const handleSearchJump = useCallback(
     (hit: SettingsSearchHit) => {
+      onSelectTab(hit.tab);
       if (hit.kind === "setting") {
         setFocusRequest((prev) => ({ section: hit.section, field: hit.field, nonce: (prev?.nonce ?? 0) + 1 }));
       } else if (hit.kind === "row") {
-        setAnchorRequest((prev) => ({ id: hit.anchor, nonce: (prev?.nonce ?? 0) + 1 }));
+        setAnchorRequest({ id: hit.anchor, tab: hit.tab });
       }
-      onSelectTab(hit.tab);
     },
     [onSelectTab],
   );

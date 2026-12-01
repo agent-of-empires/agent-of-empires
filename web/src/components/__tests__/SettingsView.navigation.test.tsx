@@ -3,6 +3,7 @@
 import { afterEach, describe, expect, it, vi, beforeEach } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { SettingsView } from "../SettingsView";
+import * as api from "../../lib/api";
 
 const SCHEMA = [
   ["sandbox", "enabled_by_default", true],
@@ -32,7 +33,17 @@ vi.mock("../../lib/api", () => ({
   updateProfileSettings: vi.fn(() => Promise.resolve("committed" as const)),
   updateSettings: vi.fn(() => Promise.resolve("committed" as const)),
   setDefaultProfile: vi.fn(() => Promise.resolve(true)),
+  fetchPasskeys: vi.fn(() => Promise.resolve([])),
+  passkeysSupported: vi.fn(() => true),
+  registerPasskey: vi.fn(),
+  removePasskey: vi.fn(),
+  fetchDevices: vi.fn(() => Promise.resolve([])),
+  revokeDevice: vi.fn(),
+  signOutAllDevices: vi.fn(),
 }));
+
+// Search offers the Passkeys row only where the browser can add one.
+vi.mock("../../lib/passkeySupport", () => ({ passkeysSupported: () => true }));
 
 afterEach(() => {
   cleanup();
@@ -42,17 +53,20 @@ afterEach(() => {
 function renderView(tab: string | null, field?: string) {
   const onSelectTab = vi.fn();
   const onShowList = vi.fn();
-  render(
+  const view = (t: string | null) => (
     <SettingsView
       onClose={() => {}}
-      tab={tab}
+      tab={t}
       onSelectTab={onSelectTab}
       onShowList={onShowList}
       onServerAboutRefresh={() => {}}
       field={field}
-    />,
+    />
   );
-  return { onSelectTab, onShowList };
+  const { rerender } = render(view(tab));
+  /** The route changing from outside, as browser Back does. */
+  const showTab = (t: string) => rerender(view(t));
+  return { onSelectTab, onShowList, showTab };
 }
 
 import { resetSettingsStore } from "../../lib/settingsStore";
@@ -89,6 +103,50 @@ describe("SettingsView navigation", () => {
     await waitFor(() => expect(scroll.mock.contexts).toContain(row));
     expect(row.classList.contains("animate-settings-highlight")).toBe(true);
     scroll.mockRestore();
+  });
+
+  describe("a row hit whose page is not open yet", () => {
+    // Passkeys stays loading throughout: its section must already carry the anchor.
+    beforeEach(() => {
+      vi.mocked(api.fetchPasskeys).mockImplementation(() => new Promise(() => {}));
+    });
+    afterEach(() => {
+      vi.mocked(api.fetchPasskeys).mockImplementation(() => Promise.resolve([]));
+      vi.restoreAllMocks();
+    });
+    const search = async (query: string, hit: string) => {
+      fireEvent.change(await screen.findByPlaceholderText("Search settings..."), { target: { value: query } });
+      fireEvent.click(await screen.findByTestId(`settings-search-hit-${hit}`));
+    };
+    // Two frames: the observer reveals on insertion, and the scroll waits one frame.
+    const frames = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+    it("is revealed when its page arrives, on the loading section's heading", async () => {
+      const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
+      const { onSelectTab, showTab } = renderView("diff");
+      await search("passkey", "row-passkeys");
+      expect(onSelectTab).toHaveBeenCalledWith("devices");
+      expect(document.querySelector('[data-settings-anchor="passkeys"]')).toBeNull();
+      showTab("devices");
+      const heading = await screen.findByRole("heading", { name: "Passkeys" });
+      await waitFor(() => expect(scroll.mock.contexts).toContain(heading));
+      expect(heading.classList.contains("animate-settings-highlight")).toBe(true);
+    });
+
+    it.each([
+      ["a newer search hit", () => search("devices", "page-devices")],
+      ["another tab opening from outside", (showTab: (t: string) => void) => showTab("theme")],
+    ] as const)("is dropped after %s", async (_, supersede) => {
+      const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
+      const { showTab } = renderView("diff");
+      await search("passkey", "row-passkeys");
+      await supersede(showTab);
+      showTab("devices");
+      const heading = await screen.findByRole("heading", { name: "Passkeys" });
+      await frames();
+      expect(scroll.mock.contexts).not.toContain(heading);
+      expect(heading.classList.contains("animate-settings-highlight")).toBe(false);
+    });
   });
 
   it("on a tab page, the header returns to the section list", () => {

@@ -33,6 +33,21 @@ const SCHEMA = [
     widget: { kind: "number", min: 0 },
     advanced: true,
   },
+  // A prefix of the key below, listed first so a fuzzy tie would rank it ahead.
+  {
+    section: "acp",
+    field: "default_agent_args",
+    label: "Default agent arguments",
+    widget: { kind: "toggle" },
+    advanced: false,
+  },
+  {
+    section: "acp",
+    field: "default_agent",
+    label: "Default agent",
+    widget: { kind: "toggle" },
+    advanced: false,
+  },
 ].map((d) => ({
   category: d.section,
   description: "",
@@ -99,4 +114,21 @@ test("search finds pages and hand-written rows by other words, and jumps to them
   const row = page.locator('[data-settings-anchor="diff-tree"]');
   await expect(row).toBeVisible();
   await expect(row).toHaveClass(/animate-settings-highlight/);
+});
+
+test("a pasted key and Enter jump to that exact setting, not one it prefixes", async ({ page }) => {
+  await installMocks(page);
+  await page.goto("/settings/sandbox");
+  await expect(page.getByText("Enabled by Default")).toBeVisible();
+
+  const box = page.getByPlaceholder("Search settings...");
+  await box.fill("acp.default_agent");
+  await expect(page.getByTestId("settings-search-hit-acp-default_agent")).toHaveAttribute("data-selected", "true");
+  await box.press("Enter");
+
+  await expect(page.getByRole("heading", { name: "Structured view", level: 2 })).toBeVisible();
+  await expect(page.locator('[data-settings-field="acp.default_agent"]')).toHaveClass(/animate-settings-highlight/);
+  await expect(page.locator('[data-settings-field="acp.default_agent_args"]')).not.toHaveClass(
+    /animate-settings-highlight/,
+  );
 });

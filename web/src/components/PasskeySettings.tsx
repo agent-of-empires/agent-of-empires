@@ -24,7 +24,9 @@ export function PasskeySettings() {
   }, [load]);
 
   const canAdd = passkeysSupported();
-  if (!loadFailed && (passkeys === null || (passkeys.length === 0 && !canAdd))) return null;
+  // Hidden only when this browser can't add one and there are none. While loading, a browser that can shows the
+  // heading, so a search jump to Passkeys has its anchor from the start.
+  if (!loadFailed && !canAdd && (passkeys === null || passkeys.length === 0)) return null;
 
   const onAdd = async () => {
     setBusy(true);
@@ -61,6 +63,7 @@ export function PasskeySettings() {
           </button>
         </div>
       )}
+      {passkeys === null && !loadFailed && <p className="font-mono text-[11px] text-text-muted">Loading...</p>}
       {passkeys?.map((p) => (
         <div key={p.credential_id} className="flex items-center justify-between gap-3 py-3 border-b border-surface-700">
           <div className="min-w-0">
@@ -81,7 +84,7 @@ export function PasskeySettings() {
         </div>
       ))}
       {error && <p className="font-body text-[13px] text-status-error mt-2">{error}</p>}
-      {canAdd && (
+      {canAdd && passkeys !== null && (
         <div className="mt-4 flex items-center gap-2">
           <input
             type="text"
