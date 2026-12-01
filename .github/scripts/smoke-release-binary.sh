@@ -72,7 +72,8 @@ echo "$OUT"
 [ "${OUT##* }" = "$EXPECTED" ] || fail "version '$OUT' does not end with expected '$EXPECTED'"
 
 echo "== completion bash"
-[ -n "$(aoe completion bash)" ] || fail "completion bash printed nothing"
+COMPLETION="$(aoe completion bash)" || fail "completion bash exited nonzero"
+[ -n "$COMPLETION" ] || fail "completion bash printed nothing"
 
 PORT="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
 
