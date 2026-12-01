@@ -537,7 +537,8 @@ pub fn resolve_with_config(
 }
 
 /// The profile clients are shown: [`resolve_for`] with the session's custom agents, where a
-/// custom agent takes the reset alias `session` declares for it.
+/// custom agent takes the reset alias `session` declares for it. A plugin profile takes its
+/// executed fields from [`resolve_with_config`], so a reset alias the daemon honors is shown.
 pub fn client_profile(
     registry: Arc<crate::plugin::PluginRegistry>,
     key: &str,
@@ -545,7 +546,9 @@ pub fn client_profile(
 ) -> Arc<AgentProfile> {
     let resolved = resolve_for(registry, key, custom_agent_names(session));
     if matches!(resolved.source, ProfileSource::Plugin) {
-        return resolved.profile;
+        let mut profile = (*resolved.profile).clone();
+        profile.take_executed(resolve_with_config(key, session));
+        return Arc::new(profile);
     }
     match session.clear_alias_profile(key) {
         Some(alias) => Arc::new(alias.clone()),

@@ -4235,6 +4235,28 @@ command = "acme-omp-shim"
     }
 
     #[test]
+    fn a_plugin_client_profile_advertises_the_configured_reset_alias() {
+        use crate::acp::agent_profiles::client_profile;
+        let registry = test_registry(&[(
+            profile_manifest("acme.new", "fresh", "todos = true\n"),
+            true,
+        )]);
+        let mut session = crate::session::config::SessionConfig::default();
+        let bare = client_profile(registry.clone(), "fresh", &session);
+        assert!(bare.clear_aliases.is_empty() && !bare.clear_requires_driven_reset);
+
+        session
+            .agent_acp_cmd
+            .insert("fresh".into(), "fresh-bridge acp".into());
+        session
+            .agent_clear_alias
+            .insert("fresh".into(), "/new".into());
+        let configured = client_profile(registry, "fresh", &session);
+        assert_eq!(configured.clear_aliases, ["/new"]);
+        assert!(configured.clear_requires_driven_reset && configured.todos);
+    }
+
+    #[test]
     fn a_plugin_profile_keeps_no_host_trust_fields() {
         use crate::acp::agent_profiles::resolve_for;
         let registry = test_registry(&[(
