@@ -1886,6 +1886,7 @@ mod tests {
             state.apply_event(seq, event).unwrap();
         }
         assert_eq!(state.workflow_runs.len(), MAX_FINISHED_BACKGROUND_TASKS);
+        assert!(state.background_tasks.iter().any(|t| t.task_id == "shell"));
         assert!(store.replay_from("s-1", 0).iter().any(|(_, e)| matches!(
             e,
             Event::BackgroundTaskStarted { task_id, .. } if task_id == "shell"
