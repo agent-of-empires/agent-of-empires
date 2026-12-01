@@ -26,9 +26,11 @@ impl TmuxTestSession {
 
 impl Drop for TmuxTestSession {
     fn drop(&mut self) {
-        let _ = crate::tmux::tmux_command()
-            .args(["kill-session", "-t", &self.name])
-            .output();
+        let _ = crate::tmux::run_tmux_command_with_timeout(crate::tmux::tmux_command().args([
+            "kill-session",
+            "-t",
+            &self.name,
+        ]));
     }
 }
 
