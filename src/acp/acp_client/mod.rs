@@ -966,7 +966,10 @@ impl AcpClient {
                     lease.cancellation().child_token()
                 }),
             state: spec.state.clone(),
-            carried_prompts: CarriedPrompts::default(),
+            carried_prompts: launch_lease
+                .as_ref()
+                .and_then(|lease| lease.carried_prompts())
+                .unwrap_or_default(),
         };
         let mut client =
             Self::connect_via_socket(spec.socket_path.clone(), launch, deadline, None).await?;

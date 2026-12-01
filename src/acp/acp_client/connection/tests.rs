@@ -2739,3 +2739,159 @@ async fn a_lost_control_channel_leaves_carried_prompts_to_the_supervisor() {
         assert!(!carried.is_empty(), "{name}");
     }
 }
+
+/// A reattached worker that was established and then fails with a non-control
+/// error settles the carried prompts it never ran, once: no drain recovery
+/// follows to do it.
+#[tokio::test]
+async fn an_established_reattach_ending_in_a_non_control_error_settles_the_carrier() {
+    use super::super::lifecycle::TerminalClaim;
+    use crate::acp::control_protocol::{self, ControlBody};
+    use std::future::Future;
+
+    /// Reads until `kill` fires, then fails like a broken transport.
+    struct FailableRead {
+        inner: tokio::io::ReadHalf<tokio::io::DuplexStream>,
+        kill: oneshot::Receiver<()>,
+    }
+    impl tokio::io::AsyncRead for FailableRead {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            if std::pin::Pin::new(&mut self.kill).poll(cx).is_ready() {
+                return std::task::Poll::Ready(Err(std::io::Error::other("transport failed")));
+            }
+            std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let socket = crate::process::worker::control_socket_sibling(&tmp.path().join("s.sock"));
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let hello = ControlBody::Hello {
+        control_protocol_version: control_protocol::CONTROL_PROTOCOL_VERSION,
+        session_id: "s-reattached".into(),
+    };
+    let (started_tx, started_rx) = oneshot::channel::<()>();
+    let (done_tx, done_rx) = oneshot::channel::<()>();
+    let peer = tokio::spawn(async move {
+        let (mut peer, _) = listener.accept().await.unwrap();
+        control_protocol::write_frame(&mut peer, &hello)
+            .await
+            .unwrap();
+        let mut started_tx = Some(started_tx);
+        while let Some(frame) = control_protocol::read_frame(&mut peer).await.unwrap() {
+            let reply = match frame {
+                ControlBody::Initialize { .. } => ControlBody::Initialized {
+                    result: serde_json::json!({
+                        "protocolVersion": 1,
+                        "agentCapabilities": {},
+                        "_meta": {"aoe": {"proxy": {
+                            "plugin_id": "p", "protocol_version": 1, "primitive_schema_version": 2
+                        }}},
+                    }),
+                },
+                ControlBody::ResumeSession => ControlBody::SessionReady {
+                    acp_session_id: "native".into(),
+                    result: serde_json::json!({}),
+                    adapter_frames: 0,
+                },
+                ControlBody::Prompt { .. } => {
+                    if let Some(tx) = started_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    ControlBody::PromptStarted { prompt_req_id: 1 }
+                }
+                _ => continue,
+            };
+            control_protocol::write_frame(&mut peer, &reply)
+                .await
+                .unwrap();
+        }
+        // Held open: the control channel never closes before the connection ends.
+        let _ = done_rx.await;
+    });
+    let prompt_in_flight = Arc::new(AtomicBool::new(false));
+    let (control, crate_side) = super::super::control::connect_runner_control_v3(
+        &socket,
+        "s-reattached".into(),
+        Arc::new(TerminalClaim::new()),
+        prompt_in_flight.clone(),
+    )
+    .await
+    .unwrap();
+    let carried = CarriedPrompts::for_test(&["a", "b"]);
+    let (event_tx, mut event_rx) = mpsc::channel(256);
+    let (_cmd_tx, cmd_rx) = mpsc::channel::<ClientCmd>(4);
+    let (ready_tx, ready_rx) = oneshot::channel::<Result<(), AcpError>>();
+    let cwd = tmp.path().to_path_buf();
+    let params = ConnectionParams {
+        pre_assignment: Arc::new(PreAssignment::new(false)),
+        carried_prompts: carried.clone(),
+        claude_home: None,
+        event_tx,
+        cmd_rx,
+        child: None,
+        pending_responders: Arc::new(Mutex::new(HashMap::new())),
+        resources: SessionResources {
+            fs_policy: Arc::new(FsPolicy::new(vec![cwd.clone()])),
+            terminals: TerminalManager::new(),
+            cwd,
+            label: "s-reattached".to_string(),
+            sandbox: None,
+        },
+        mode: ConnectMode::Resume {
+            acp_session_id: "native".into(),
+            in_flight_turn: false,
+            live_recovery: Some(tokio::time::Instant::now() + Duration::from_secs(30)),
+        },
+        ready_tx,
+        profile: &crate::acp::agent_profiles::GEMINI,
+        expected_agent: ExpectedAgent::Gemini,
+        proxy: Some(proxy_spec(ProxyCompat::default())),
+        source_profile: None,
+        default_effort: None,
+        default_model_config: Default::default(),
+        default_mode: None,
+        default_model: None,
+        mcp_servers: Vec::new(),
+        runner: Some(RunnerLink {
+            control,
+            state: Arc::new(SessionState::default()),
+            prompt_in_flight,
+        }),
+        cancellation: tokio_util::sync::CancellationToken::new(),
+        shutdown: tokio_util::sync::CancellationToken::new(),
+    };
+    let (kill_tx, kill) = oneshot::channel();
+    let (read, write) = tokio::io::split(crate_side);
+    let read = FailableRead { inner: read, kill };
+    let transport = ByteStreams::new(write.compat_write(), read.compat());
+    let connection = tokio::spawn(run_connection_task(transport, params));
+    ready_rx.await.unwrap().expect("handshake ok");
+    // The first carried prompt is popped and running; the second waits.
+    tokio::time::timeout(Duration::from_secs(10), started_rx)
+        .await
+        .expect("the reattached worker runs the first carried prompt")
+        .unwrap();
+    kill_tx.send(()).unwrap();
+    let mut events = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(event) = event_rx.recv().await {
+            events.push(event);
+        }
+    })
+    .await
+    .expect("the connection ends on the transport failure");
+    connection.await.unwrap();
+    let _ = done_tx.send(());
+    peer.await.unwrap();
+    let user_stopped = events
+        .iter()
+        .filter(|e| matches!(e, Event::Stopped { reason } if reason == "user_stopped"))
+        .count();
+    assert_eq!(user_stopped, 1, "{events:?}");
+    assert!(carried.is_empty());
+}

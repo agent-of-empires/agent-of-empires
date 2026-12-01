@@ -4133,6 +4133,8 @@ mod tests {
             }),
         };
         let accepts = Arc::new(AtomicUsize::new(0));
+        // Carried prompts the runner received, by control connection.
+        let carried_sent = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
         let (started_tx, started_rx) = oneshot::channel();
         let (sever_tx, sever_rx) = oneshot::channel::<()>();
         let (withheld_tx, withheld_rx) = oneshot::channel();
@@ -4141,6 +4143,7 @@ mod tests {
         let (release_tx, release_rx) = oneshot::channel::<()>();
         let peer = tokio::spawn({
             let accepts = Arc::clone(&accepts);
+            let carried_sent = Arc::clone(&carried_sent);
             async move {
                 let mut started_tx = Some(started_tx);
                 let mut sever_rx = Some(sever_rx);
@@ -4234,8 +4237,16 @@ mod tests {
                             (ControlBody::ServerError { call_id: 1, error }, 2) => {
                                 assert_eq!(error.code, -32602);
                                 stream.write_all(&write(ready())).await.unwrap();
+                            }
+                            // The reattached worker sends the carried prompt once its
+                            // session is confirmed; this connection is then severed.
+                            (ControlBody::Prompt { .. }, 2) => {
+                                carried_sent[0].fetch_add(1, Ordering::SeqCst);
                                 sever_again_rx.take().unwrap().await.unwrap();
                                 break;
+                            }
+                            (ControlBody::Prompt { .. }, 3) => {
+                                carried_sent[1].fetch_add(1, Ordering::SeqCst);
                             }
                             (ControlBody::ResumeSession, 3) => {
                                 stream.write_all(&write(ready())).await.unwrap();
@@ -4376,6 +4387,15 @@ mod tests {
                     .map(|n| format!("progress {n}"))
                     .collect::<Vec<_>>()
             );
+            let deadline = std::time::Instant::now() + within;
+            while carried_sent[0].load(Ordering::SeqCst) == 0 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the reattached worker never sent the carried prompt: {}",
+                    progress()
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
             sever_again_tx.send(()).unwrap();
             tokio::time::timeout(within, resumed_rx)
                 .await
@@ -4393,8 +4413,11 @@ mod tests {
             }
             // Observe silence beyond the idle grace after resume is committed.
             tokio::time::sleep(Duration::from_millis(400)).await;
-            // The reattached worker still owns the carried prompt.
-            assert!(!carried.is_empty());
+            // The carried prompt reached the runner once, before the second
+            // loss; the third connection does not resend it.
+            assert!(carried.is_empty());
+            assert_eq!(carried_sent[0].load(Ordering::SeqCst), 1);
+            assert_eq!(carried_sent[1].load(Ordering::SeqCst), 0);
             assert!(stopped_reasons(&sink, id).is_empty());
             release_tx.send(()).unwrap();
             let deadline = std::time::Instant::now() + within;

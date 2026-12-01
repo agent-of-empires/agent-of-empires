@@ -426,6 +426,13 @@ pub(super) async fn run_connection_task<W, R>(
     );
 
     let control_for_report = control.clone();
+    let reattaching = matches!(
+        &mode,
+        ConnectMode::Resume {
+            live_recovery: Some(_),
+            ..
+        }
+    );
     let establish_ctx = establish::EstablishCtx {
         shared: shared.clone(),
         control: control.clone(),
@@ -469,13 +476,19 @@ pub(super) async fn run_connection_task<W, R>(
         )
         .await;
 
-    let control_lost = control_for_report.is_some_and(|control| control.lost());
+    let control_lost = control_for_report
+        .as_ref()
+        .is_some_and(|control| control.lost());
+    // The drain retries a reattach attempt that never established, so the
+    // shared prompts stay for it; once established, nothing else settles them.
+    let reattach_retried = reattaching && shared.ingress.current().is_none();
     if let Err(e) = &result {
         let spawn_pending = ready_tx.lock().await.is_some();
-        // A failed spawn is the restart handler's to report. Otherwise the
-        // prompts this worker never ran end their turn here, once, before the
-        // error's own Stopped so that one stays last.
-        if !spawn_pending && !control_lost && carried_prompts.clear() {
+        // A failed spawn is the restart handler's to report, and an
+        // unestablished reattach attempt leaves the shared prompts to the
+        // drain. Otherwise the prompts this worker never ran end their turn
+        // here, once, before the error's own Stopped so that one stays last.
+        if !spawn_pending && !control_lost && !reattach_retried && carried_prompts.clear() {
             let _ = shared
                 .event_tx
                 .send(Event::Stopped {
