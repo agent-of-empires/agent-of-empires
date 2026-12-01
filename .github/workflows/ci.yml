@@ -125,8 +125,8 @@ jobs:
     needs: [daemon-client-windows, changes]
     # Clippy is required on main. A failed Windows check must fail it, not skip it.
     # A job skipped by this `if` still reports the `Clippy` context as skipped, which
-    # satisfies the required check, as the release-PR skip already relies on.
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || !startsWith(github.head_ref, 'release-plz-')) && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true') }}
+    # satisfies the required check, so a failed Windows check must keep Clippy running.
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || !startsWith(github.head_ref, 'release-plz-')) && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true' || needs.daemon-client-windows.result != 'success') }}
     runs-on: ${{ (github.event.pull_request.head.repo.fork || vars.RUNS_ON_DISABLED == 'true') && 'ubuntu-latest' || format('runs-on={0}-clippy-{1}/runner=4cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64/volume=80gb:125mbs/extras=s3-cache', github.run_id, github.run_attempt) }}
     timeout-minutes: 20
     permissions:
