@@ -1450,9 +1450,7 @@ impl SessionService {
             None => true,
         };
         let outcome = if !receiver_ready {
-            Err(crate::acp::supervisor::SupervisorError::SpawnCancelled(
-                id.into(),
-            ))
+            Err(crate::acp::supervisor::SupervisorError::spawn_cancelled(id))
         } else {
             match published.disposition {
                 crate::acp::supervisor::PromptDisposition::Forward => match &receiver {
