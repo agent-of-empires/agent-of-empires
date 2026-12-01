@@ -639,7 +639,7 @@ esac
     #[tokio::test]
     #[serial_test::serial]
     #[serial_test::serial(hook_base)]
-    async fn a_stopped_container_whose_root_changed_is_recreated() {
+    async fn a_stopped_container_whose_root_changed_is_kept() {
         let _app = crate::session::test_support::isolate_app_dir();
         crate::session::config::update_config(|config| {
             config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
@@ -663,12 +663,14 @@ esac
         instance.sandbox_info.as_mut().unwrap().container_id = Some("stale-root".into());
         let (_state, store) = native(&instance).await;
         let (built, _container, created) = construct_for_test(store, instance).await;
-        assert!(created, "a changed root recreates the stopped container");
+        assert!(!created, "an ordinary launch never removes the container");
+        let sandbox = built.sandbox_info.unwrap();
+        assert_eq!(sandbox.container_id.as_deref(), Some("stale-root"));
         assert_eq!(
-            built.sandbox_info.unwrap().container_id.as_deref(),
-            Some("built-original")
+            sandbox.workspace_root_identity,
+            Some(crate::session::DirectoryIdentity { dev: 7, ino: 42 })
         );
-        assert!(!resource.exists());
+        assert!(resource.exists());
     }
 
     #[cfg(unix)]
