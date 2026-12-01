@@ -1444,7 +1444,7 @@ for line in sys.stdin:
                                 assert_eq!(
                                     (
                                         *original,
-                                        crate::process::process_birth_fingerprint(&original_birth)
+                                        crate::process::process_birth_fingerprint(original_birth)
                                     ),
                                     (pid, fingerprint),
                                     "the native actor was replaced"
@@ -1538,11 +1538,11 @@ for line in sys.stdin:
         let native = {
             let native = self.native.lock().unwrap();
             native.as_ref().map(|(pid, birth, process)| {
-                if original_process_present(*pid, crate::process::process_birth_fingerprint(&birth))
+                if original_process_present(*pid, crate::process::process_birth_fingerprint(birth))
                 {
                     let _ = process.signal(libc::SIGKILL);
                 }
-                (*pid, crate::process::process_birth_fingerprint(&birth))
+                (*pid, crate::process::process_birth_fingerprint(birth))
             })
         };
         if let Some((pid, birth)) = native {
