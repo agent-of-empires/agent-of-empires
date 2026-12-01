@@ -6,7 +6,7 @@ What to do when an upgrade stops at a schema or Daemon check, how to back up bef
 
 A schema upgrade refuses to run while a daemon is still writing the old data layout. The TUI and ordinary commands stop before migration and tell you how to continue. With the new binary installed, run `aoe serve --restart` to retain the managed daemon's launch settings and authentication, stop its original process, migrate under exclusion, and start its replacement. Alternatively, run `aoe serve --stop`, then reopen the TUI. Stop a service-supervised daemon through its service manager before migrating and restart it there afterwards. Do not remove PID files or schema markers to bypass this gate.
 
-If Docker does not answer within 10 seconds, the import of agent logins from the old `aoe-*-auth` Docker volumes is deferred. The next 3 daemon starts retry it; after that, run `aoe migrate` once Docker responds.
+If Docker does not answer within 10 seconds, the import of agent logins from the old `aoe-*-auth` Docker volumes is deferred. The next 2 daemon starts retry it (3 attempts counting the first); after that, run `aoe migrate` once Docker responds.
 
 A daemon from an older build may not expose the local Unix runtime transport, even when a previous attempt already advanced the schema marker. The TUI asks you to restart that daemon rather than trying to use an incompatible transport. Stop and restart capture the original process incarnation before signaling; an exited but unreaped daemon does not require unsafe PID-based escalation.
 
