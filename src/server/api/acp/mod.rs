@@ -62,6 +62,7 @@ pub(crate) fn structured_spawn_error_message(err: &SupervisorError, agent: &str)
 /// Optional JSON body of a turn-conditioned cancel or stop: act only if the
 /// turn that began at `if_turn_seq` is still the live one.
 #[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TurnCondition {
     pub if_turn_seq: Option<u64>,
 }
