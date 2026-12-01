@@ -756,6 +756,10 @@ fn pending_handoff_honours(
     conversation.is_none_or(|asked| asked == outcome)
 }
 
+async fn sandbox_stopped(id: &str, instance: &Instance) -> bool {
+    instance.is_sandboxed() && !super::install::container_running(id).await
+}
+
 async fn terminal_plan(
     state: &Arc<AppState>,
     id: &str,
@@ -766,10 +770,7 @@ async fn terminal_plan(
     let mut plan = agent_terminal_plan(state, id, instance, agent, source_event_seq).await?;
     // A stopped container's store can't be read, so starting fresh could drop a conversation
     // that exists inside it.
-    if matches!(plan, TerminalPlan::StartsFresh(_))
-        && instance.is_sandboxed()
-        && !super::install::container_running(id).await
-    {
+    if matches!(plan, TerminalPlan::StartsFresh(_)) && sandbox_stopped(id, instance).await {
         plan = TerminalPlan::Blocked(TerminalSwitchReason::Sandboxed);
     }
     Ok(match plan {
@@ -1522,6 +1523,13 @@ async fn terminal_handoff_request(
         };
         if expected.is_some_and(|expected| expected != plan.summary()) {
             return terminal_refusal(TerminalSwitchReason::PlanChanged, &agent);
+        }
+        // `fresh` over a conversation the plan keeps would discard what a stopped sandbox holds.
+        if conversation == Some(TerminalConversation::Fresh)
+            && !matches!(plan, TerminalPlan::Blocked(_))
+            && sandbox_stopped(&id, &instance).await
+        {
+            return terminal_refusal(TerminalSwitchReason::Sandboxed, &agent);
         }
         let recorded = recorded_outcome(&plan, conversation);
         let context = match handoff_context(plan, conversation) {
@@ -4927,6 +4935,54 @@ mod tests {
                 assert!(stored.terminal_handoff.is_none());
             }
         }
+        Ok(())
+    }
+
+    /// `fresh` from a stopped sandbox is refused even when the plan keeps an earlier conversation;
+    /// the other choices behave as before.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn switch_refuses_fresh_from_a_stopped_sandbox_that_resumes_earlier() -> anyhow::Result<()>
+    {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir()?;
+        let path = project.path().to_str().unwrap();
+        let mut row = structured_claude_row("earlier", path, None);
+        row.resume_intent = ResumeIntent::Use("sid-earlier".into());
+        row.resume_binding = Some(asserted_claude_binding("sid-earlier", path));
+        row.sandbox_info = Some(crate::session::SandboxInfo {
+            provider: None,
+            enabled: true,
+            container_id: None,
+            image: "alpine".into(),
+            container_name: "stopped-sandbox-resumes-earlier".into(),
+            extra_env: None,
+            custom_instruction: None,
+            before_start_env: Vec::new(),
+            before_start_hook_env: Vec::new(),
+            container_workdir: None,
+        });
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+        let checked = acp_terminal_check(State(state.clone()), Path(row.id.clone())).await;
+        assert_eq!(response_json(checked).await?.1["context"], "continues");
+
+        let response = acp_disable(
+            State(state.clone()),
+            Path(row.id.clone()),
+            axum::body::Bytes::from_static(br#"{"conversation":"fresh"}"#),
+        )
+        .await
+        .into_response();
+        let (status, json) = response_json(response).await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{json}");
+        assert_eq!(json["error"], "sandboxed");
+        let stored = crate::session::Storage::open_unwatched("default")?.load()?;
+        let stored = stored.iter().find(|r| r.id == row.id).unwrap();
+        assert_eq!(stored.view, View::Structured);
+        assert!(stored.terminal_handoff.is_none());
         Ok(())
     }
 
