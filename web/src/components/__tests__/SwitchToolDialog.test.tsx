@@ -58,6 +58,9 @@ describe("SwitchToolDialog", () => {
     expect((screen.getByTestId("switch-tool-option-claude") as HTMLInputElement).disabled).toBe(true);
     expect((screen.getByTestId("switch-tool-confirm") as HTMLButtonElement).disabled).toBe(true);
     expect(screen.getByRole("dialog").textContent).toContain("resumes that agent's earlier one");
+    expect(screen.getByRole("dialog").textContent).toContain(
+      "Switching to another account of the same agent carries this conversation over when it can.",
+    );
 
     fireEvent.click(screen.getByTestId("switch-tool-option-codex"));
     fireEvent.click(screen.getByTestId("switch-tool-confirm"));
