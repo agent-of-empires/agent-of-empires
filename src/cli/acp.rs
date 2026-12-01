@@ -1191,7 +1191,6 @@ async fn status(session: &str, json: bool) -> Result<()> {
             "session_id": session,
             "highest_seq": probe.highest_seq,
             "lowest_seq": probe.lowest_seq,
-            "lost": probe.lost,
             "daemon_source": format!("{:?}", endpoint.source),
         });
         println!("{}", serde_json::to_string_pretty(&blob)?);
