@@ -100,7 +100,8 @@ When adding macOS-specific code or tests outside its covered paths, extend the s
 macOS when its PR already passed it on the same head, label or not.
 
 On pull requests the `Change gate` job in tests.yml skips jobs a change cannot
-affect ([change-gate.cjs](.github/scripts/change-gate.cjs)). Markdown, `docs/`
+affect ([change-gate.cjs](.github/scripts/change-gate.cjs)). A rename counts
+under both its old and new path. Markdown, `docs/`
 and `website/` files are docs, except Markdown under `.github/`, `web/src/`
 and `web/tests/helpers/`, which counts as code, and under `acp-worker/`, which
 counts as a web change. Docs-only PRs skip
