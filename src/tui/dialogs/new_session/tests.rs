@@ -2910,4 +2910,10 @@ fn an_opted_out_yolo_survives_the_agent_the_form_picks() {
     assert_eq!(yolo(&dialog), (true, true), "the lock");
     structured(&mut dialog);
     assert_eq!(yolo(&dialog), (false, false), "the lock lifted");
+
+    // Reselecting the current agent keeps the opt-out through the lock.
+    dialog.set_tool("own-pi");
+    structured(&mut dialog);
+    structured(&mut dialog);
+    assert_eq!(yolo(&dialog), (false, false), "a reselected agent");
 }

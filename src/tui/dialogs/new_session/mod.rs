@@ -808,18 +808,25 @@ impl NewSessionDialog {
     }
 
     /// Choose a tool the caller owns, so later path picks leave it alone. Yolo starts over
-    /// from the default for it.
+    /// from the default for a different tool.
     fn pick_tool(&mut self, index: usize) {
         self.tool_dirty = true;
-        self.yolo_choice = None;
+        if self.switches_tool(index) {
+            self.yolo_choice = None;
+        }
         self.select_tool_index(index);
+    }
+
+    /// Whether selecting `index` changes the tool. A structured fork runs its parent's agent:
+    /// the daemon refuses another.
+    fn switches_tool(&self, index: usize) -> bool {
+        index != self.tool_index && !self.structured_fork()
     }
 
     /// Switch tools and reset the per-tool YOLO, sandbox and Ctrl+P fields; YOLO keeps a choice
     /// made on its row. Reselecting the current tool keeps the user's edits.
     fn select_tool_index(&mut self, index: usize) {
-        // A structured fork runs its parent's agent: the daemon refuses another.
-        if index == self.tool_index || self.structured_fork() {
+        if !self.switches_tool(index) {
             return;
         }
         self.tool_index = index;
