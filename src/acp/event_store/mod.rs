@@ -1071,4 +1071,39 @@ mod tests {
             assert!(!kept.contains(&2), "{name}: retention never ran: {kept:?}");
         }
     }
+
+    #[test]
+    fn legacy_rows_without_discriminant_keep_pinned_events_through_retention() {
+        let (_tmp, store) = open_store(3);
+        let table = store.schema.events_table().to_owned();
+        let modes = serde_json::to_string(&pinned_event("ModesAvailable")).unwrap();
+        let cleared = serde_json::to_string(&Event::SessionCleared).unwrap();
+        let thinking = serde_json::to_string(&Event::ThinkingStarted).unwrap();
+        {
+            let conn = store.conn();
+            let insert = |seq: i64, json: &str| {
+                conn.execute(
+                    &format!(
+                        "INSERT INTO {table} (session_id, seq, event_json, created_at, discriminant)
+                         VALUES ('s-1', ?1, ?2, 0, NULL)"
+                    ),
+                    rusqlite::params![seq, json],
+                )
+                .unwrap();
+            };
+            insert(1, &modes);
+            insert(2, &cleared);
+            for seq in 3..=10 {
+                insert(seq, &thinking);
+            }
+        }
+        store.record("s-1", 11, &Event::ThinkingStarted).unwrap();
+        let kept = seqs(&store.replay_from("s-1", 0));
+        assert!(kept.contains(&1), "ModesAvailable was pruned: {kept:?}");
+        assert!(kept.contains(&2), "SessionCleared was pruned: {kept:?}");
+        assert!(
+            !kept.contains(&3),
+            "non-pinned NULL rows survived: {kept:?}"
+        );
+    }
 }
