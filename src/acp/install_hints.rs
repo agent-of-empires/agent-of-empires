@@ -161,4 +161,29 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn env_allowlist_keeps_required_keys_per_binary() {
+        let required: [(&str, &[&str]); 4] = [
+            (
+                "claude-agent-acp",
+                &["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"],
+            ),
+            (
+                "codex-acp",
+                &["CODEX_API_KEY", "OPENAI_API_KEY", "OPENAI_BASE_URL"],
+            ),
+            ("opencode", &["ANTHROPIC_API_KEY", "OPENAI_API_KEY"]),
+            (
+                AOE_AGENT_BINARY,
+                &["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENAI_BASE_URL"],
+            ),
+        ];
+        for (binary, keys) in required {
+            let allowed = env_allowlist_for(binary);
+            for key in keys {
+                assert!(allowed.contains(key), "{binary} must forward {key}");
+            }
+        }
+    }
 }

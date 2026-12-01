@@ -1,0 +1,28 @@
+name: Self-merge guard rerun
+
+on:
+  # Default-branch code only; reads no artifacts or PR code.
+  workflow_run: # zizmor: ignore[dangerous-triggers]
+    workflows: [Self-merge guard relay]
+    types: [completed]
+
+permissions:
+  contents: read
+  actions: write
+  checks: read
+
+jobs:
+  rerun:
+    name: Re-run self-merge guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - uses: actions/github-script@v9.0.0
+        with:
+          script: |
+            const { rerun } = require('./.github/scripts/self-merge-guard.cjs');
+            await rerun({ github, context, core });

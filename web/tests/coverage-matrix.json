@@ -1203,6 +1203,7 @@
         "web/src/components/settings/SettingsSearch.tsx",
         "web/src/components/SettingsView.tsx",
         "web/src/components/settings/SchemaSection.tsx",
+        "web/src/components/settings/DiffSettings.tsx",
         "web/src/index.css"
       ]
     },
@@ -1216,7 +1217,9 @@
       ],
       "components": [
         "web/src/components/settings/SettingsSearch.tsx",
-        "web/src/components/settings/settingsSearchIndex.ts"
+        "web/src/components/settings/settingsSearchIndex.ts",
+        "web/src/components/settings/settingsSearchRows.ts",
+        "web/src/components/settings/settingsSidebar.ts"
       ],
       "notes": "A row is found by its label, the summary it shows, its section and its field, not by the developer description. #5838."
     },
@@ -6783,14 +6786,6 @@
         "web/src/components/profiles/ProfilesSection.tsx",
         "web/src/components/sidebar/SessionRowMenu.tsx"
       ]
-    },
-    {
-      "id": "terminal-switch-refusal-text",
-      "kind": "deferred",
-      "issue": "https://github.com/agent-of-empires/agent-of-empires/issues/5651",
-      "risk": "low",
-      "reason": "Copy-only: a refused switch to Terminal view still toasts the server's plain-text message, now reworded; the server pins the text in acp::view tests. The web dialog in the next #5651 PR brings the tested flow.",
-      "components": ["web/src/lib/api.ts", "web/src/App.tsx"]
     },
     {
       "id": "settings-restart-web-only-flags",

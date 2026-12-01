@@ -1980,16 +1980,6 @@ mod tests {
         assert_eq!(inst.live_status_baseline, Some(Status::Idle));
     }
 
-    struct KillTmuxOnDrop(String);
-
-    impl Drop for KillTmuxOnDrop {
-        fn drop(&mut self) {
-            let _ = crate::tmux::tmux_command()
-                .args(["kill-session", "-t", &self.0])
-                .output();
-        }
-    }
-
     fn tmux_available() -> bool {
         crate::tmux::tmux_command()
             .arg("-V")
@@ -2003,8 +1993,8 @@ mod tests {
     }
 
     /// Start a detached 120x40 tmux session running `launch`; killed when the guard drops.
-    fn spawn_pane(name: &str, launch: &str) -> KillTmuxOnDrop {
-        let guard = KillTmuxOnDrop(name.to_string());
+    fn spawn_pane(name: &str, launch: &str) -> crate::tmux::test_helpers::TmuxTestSession {
+        let guard = crate::tmux::test_helpers::TmuxTestSession::from_name(name);
         let mut args = [
             "new-session",
             "-d",
@@ -2020,6 +2010,9 @@ mod tests {
         .map(str::to_owned)
         .collect();
         tmux::utils::append_pane_base_index_args(&mut args, name);
+        let _diag =
+            crate::test_diag::on_panic("spawn_pane", crate::tmux::test_helpers::server_state);
+        crate::tmux::test_helpers::settle_server();
         let created = crate::tmux::tmux_command()
             .args(args)
             .output()

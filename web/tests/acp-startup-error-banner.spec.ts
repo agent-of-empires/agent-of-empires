@@ -20,6 +20,9 @@ async function openFailedSession(page: Page) {
     disables.push(r.request().url());
     return r.fulfill({ json: {} });
   });
+  await page.route("**/api/sessions/*/acp/terminal-check", (r) =>
+    r.fulfill({ json: { context: "continues", reason: null, agent: "claude", container: null } }),
+  );
   await page.route("**/api/sessions/*/acp/install-info", (r) =>
     r.fulfill({
       json: {
@@ -52,7 +55,7 @@ test("Use Terminal view confirms through the switch-view dialog, in keyboard ord
   await page.keyboard.press("Enter");
   const dialog = page.getByTestId("switch-view-dialog");
   await expect(dialog).toBeVisible();
-  await expect(dialog).toContainText("Switch this session back to a tmux terminal?");
+  await expect(dialog).toContainText("The conversation continues in the terminal");
   // The banner only opens the confirmation; the switch waits for it.
   expect(disables).toEqual([]);
   const capture = testInfo.outputPath("runtime-startup-refusal-terminal-confirmation.png");
