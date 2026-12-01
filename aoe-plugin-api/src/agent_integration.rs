@@ -9,6 +9,14 @@ use serde::{Deserialize, Serialize};
 #[serde(deny_unknown_fields)]
 pub struct AgentIntegrationContribution {
     pub tool: String,
+    /// Requires API 33: how the TUI tool cycler, push titles, the dashboard's
+    /// agent names and `/api/agents` name the agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    /// Requires API 33: a lucide icon name, reported by `/api/agents`. No host
+    /// surface renders it yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
     /// Alternative semver requirements for provider-native status reporting.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub provider_versions: Vec<String>,
@@ -55,6 +63,7 @@ pub const AGENT_HOOK_EVENTS_MAX: usize = 32;
 pub const AGENT_HOOK_PATH_MAX: usize = 256;
 pub const AGENT_HOOK_STRING_MAX: usize = 256;
 pub const AGENT_TRUST_POINTER_SEGMENTS_MAX: usize = 8;
+pub const AGENT_DISPLAY_NAME_MAX: usize = 40;
 
 /// Status hooks installed into the agent's JSON settings file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -271,6 +280,11 @@ pub struct AgentLaunchDeclaration {
     /// for an agent whose composer reads a fast burst as a paste and drops it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub send_keys_enter_delay_ms: Option<u64>,
+    /// Case-insensitive screen substrings that show the agent's input box is
+    /// up; any one match means a prompt can be typed. Empty means readiness
+    /// cannot be told from a dialog, so a prompt is refused.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ready_markers: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume: Option<AgentResumeDeclaration>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

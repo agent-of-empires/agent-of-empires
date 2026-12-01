@@ -169,7 +169,8 @@ pub async fn resolve_mcp_conflict(
             Json(serde_json::json!({"status": "stale"})),
         )
             .into_response(),
-        _ => internal_error(),
+        Ok(Err(e)) => refusal_or_internal(e),
+        Err(_) => internal_error(),
     }
 }
 
@@ -208,7 +209,8 @@ pub async fn keep_mcp_server(
             Json(serde_json::json!({"status": "not_found"})),
         )
             .into_response(),
-        _ => internal_error(),
+        Ok(Err(e)) => refusal_or_internal(e),
+        Err(_) => internal_error(),
     }
 }
 
@@ -377,6 +379,14 @@ fn bad_body() -> axum::response::Response {
         Json(serde_json::json!({"error": "invalid_body"})),
     )
         .into_response()
+}
+
+/// A bundle-owned name is refused with 403; any other failure is an opaque 500.
+fn refusal_or_internal(error: anyhow::Error) -> axum::response::Response {
+    match error.downcast::<McpWriteError>() {
+        Ok(refused @ McpWriteError::ReadOnly(_)) => write_error(refused),
+        _ => internal_error(),
+    }
 }
 
 fn internal_error() -> axum::response::Response {

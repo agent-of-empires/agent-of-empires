@@ -72,6 +72,31 @@ describe("useDiffFiles", () => {
     expect(mockReportSeen).not.toHaveBeenCalled();
   });
 
+  it("reports diff_panel as soon as the panel opens, without waiting for a poll", async () => {
+    mockGetFiles.mockResolvedValue(resp());
+    const { rerender } = renderHook(({ on }) => useDiffFiles("s1", on), { initialProps: { on: false } });
+    await waitFor(() => expect(mockGetFiles).toHaveBeenCalledTimes(1));
+    await act(async () => {});
+    expect(mockReportSeen).not.toHaveBeenCalled();
+
+    rerender({ on: true });
+    await waitFor(() => expect(mockReportSeen.mock.calls).toEqual([["diff_panel"]]));
+    expect(mockGetFiles).toHaveBeenCalledTimes(2);
+  });
+
+  it("lets a load already in flight report when the panel opens, instead of superseding it", async () => {
+    let finish: (r: RichDiffFilesResponse) => void = () => {};
+    mockGetFiles.mockReturnValueOnce(new Promise((r) => (finish = r)));
+    const { rerender, result } = renderHook(({ on }) => useDiffFiles("s1", on), { initialProps: { on: false } });
+    await waitFor(() => expect(mockGetFiles).toHaveBeenCalledTimes(1));
+
+    rerender({ on: true });
+    await act(async () => finish(resp()));
+    await waitFor(() => expect(result.current.revision).toBe(1));
+    expect(mockGetFiles).toHaveBeenCalledTimes(1);
+    expect(mockReportSeen.mock.calls).toEqual([["diff_panel"]]);
+  });
+
   it("keeps revision 0 on a null response, but counts an empty list", async () => {
     mockGetFiles.mockResolvedValue(null);
     const { result } = renderHook(() => useDiffFiles("s1", true));
@@ -82,7 +107,7 @@ describe("useDiffFiles", () => {
     await mountLoaded(resp({ files: [] }));
   });
 
-  it("bumps revision only when the fingerprint changes (#3329)", async () => {
+  it("bumps revision for bases, warning and scope but not for a list-only change (#3329)", async () => {
     const files = [file("same.ts")];
     const { result, refetch } = await mountLoaded(resp({ files }));
 
@@ -102,8 +127,20 @@ describe("useDiffFiles", () => {
     expect(result.current.warning).toBe("api: no merge base");
 
     await refetch(resp({ files: [file("two.ts")], per_repo_bases: [override], warning: "api: no merge base" }));
-    expect(result.current.revision).toBe(4);
+    expect(result.current.revision).toBe(3);
     expect(result.current.files[0]!.path).toBe("two.ts");
+  });
+
+  it("does not bump revision when only another file's entry changes", async () => {
+    const a = file("a.ts");
+    const b = file("b.ts");
+    const { result, refetch } = await mountLoaded(resp({ files: [a, b] }));
+
+    for (let n = 2; n < 7; n++) {
+      await refetch(resp({ files: [{ ...a, additions: n }, b] }));
+    }
+    expect(result.current.files[0]!.additions).toBe(6);
+    expect(result.current.revision).toBe(1);
   });
 
   it("polls every 10s while enabled and stops once disabled", async () => {

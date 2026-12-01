@@ -1,4 +1,4 @@
-import { useLayoutEffect, useReducer, useRef, useState, type ReactNode } from "react";
+import { useLayoutEffect, useMemo, useReducer, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import {
   attachSessionProject,
@@ -67,7 +67,7 @@ export function SessionActionProvider({
   const pending = useRef(new Map<string, PendingSetting>());
   const tails = useRef(new Map<string, Promise<void>>());
   const accepted = useRef(new Set<PendingSetting>());
-  const [, changed] = useReducer((value: number) => value + 1, 0);
+  const [version, changed] = useReducer((value: number) => value + 1, 0);
   const [attach, setAttach] = useState<{
     target: SessionActionTarget;
     title: string;
@@ -138,90 +138,95 @@ export function SessionActionProvider({
       return null;
     return record;
   };
-  const owner: SessionActionsOwner = {
-    openAttach: (session) => {
-      const target = sessionActionTarget(session, authority.current.runtimeEpoch);
-      if (!canSubmit(target)) return reportError("That session changed or is unavailable. Please try again.");
-      attachWork.current = { target, invalidated: false, finished: false };
-      setAttach({ target, title: session.title });
-    },
-    value: (kind, targets, server) => {
-      const record = active(kind, targets, server);
-      return (record ? record.value : server) as typeof server;
-    },
-    set: (kind, selected, next, server) => {
-      if (selected.length === 0 || !selected.every(canSubmit)) {
-        reportError("That session changed or is unavailable. No setting was submitted.");
-        return;
-      }
-      const previous = active(kind, selected, server);
-      if (Object.is(next, previous ? previous.value : server)) return;
-      const targets = selected.map((target) => ({ ...target }));
-      const key = batchKey(kind, targets);
-      const sent = [...(previous?.sent ?? [])];
-      if (!sent.some((value) => Object.is(value, next))) sent.push(next);
-      const record: PendingSetting = {
-        kind,
-        targets,
-        value: next,
-        from: previous ? previous.from : server,
-        sent,
-        receipts: null,
-        invalidated: false,
-        surrendered: false,
-      };
-      pending.current.set(key, record);
-      accepted.current.add(record);
-      changed();
-      const lanes = targets.map((target) => `${kind}:${targetKey(target)}`);
-      const before = lanes.map((lane) => tails.current.get(lane) ?? Promise.resolve());
-      const task = Promise.all(before)
-        .then(async () => {
-          const results = await Promise.all(
-            targets.map(async (target): Promise<SessionSettingOutcome> => {
-              if (record.invalidated || !sameIdentity(target)) return { outcome: "uncertain" };
-              if (authority.current.readOnly) return { outcome: "rejected" };
-              const result = await setSessionNotifications(target.id, next, target.epoch);
-              if (record.invalidated || !sameIdentity(target)) return { outcome: "uncertain" };
-              if (result.outcome === "committed") authority.current.onSessionMutation(result.mutation);
-              return result;
-            }),
-          );
-          if (!alive.current || pending.current.get(key) !== record) return;
-          if (
-            results.every(
-              (result): result is Extract<SessionSettingOutcome, { outcome: "committed" }> =>
-                result.outcome === "committed",
-            )
-          ) {
-            record.receipts = results.map((result) => ({
-              id: result.mutation.session.id,
-              cursor: result.mutation.cursor,
-            }));
-          } else {
-            pending.current.delete(key);
-            reportError(
-              results.some((result) => result.outcome === "uncertain")
-                ? "The setting outcome is unconfirmed. Check canonical state before retrying."
-                : "Could not change notifications. Please try again.",
+  const owner = useMemo<SessionActionsOwner>(
+    () => ({
+      openAttach: (session) => {
+        const target = sessionActionTarget(session, authority.current.runtimeEpoch);
+        if (!canSubmit(target)) return reportError("That session changed or is unavailable. Please try again.");
+        attachWork.current = { target, invalidated: false, finished: false };
+        setAttach({ target, title: session.title });
+      },
+      value: (kind, targets, server) => {
+        const record = active(kind, targets, server);
+        return (record ? record.value : server) as typeof server;
+      },
+      set: (kind, selected, next, server) => {
+        if (selected.length === 0 || !selected.every(canSubmit)) {
+          reportError("That session changed or is unavailable. No setting was submitted.");
+          return;
+        }
+        const previous = active(kind, selected, server);
+        if (Object.is(next, previous ? previous.value : server)) return;
+        const targets = selected.map((target) => ({ ...target }));
+        const key = batchKey(kind, targets);
+        const sent = [...(previous?.sent ?? [])];
+        if (!sent.some((value) => Object.is(value, next))) sent.push(next);
+        const record: PendingSetting = {
+          kind,
+          targets,
+          value: next,
+          from: previous ? previous.from : server,
+          sent,
+          receipts: null,
+          invalidated: false,
+          surrendered: false,
+        };
+        pending.current.set(key, record);
+        accepted.current.add(record);
+        changed();
+        const lanes = targets.map((target) => `${kind}:${targetKey(target)}`);
+        const before = lanes.map((lane) => tails.current.get(lane) ?? Promise.resolve());
+        const task = Promise.all(before)
+          .then(async () => {
+            const results = await Promise.all(
+              targets.map(async (target): Promise<SessionSettingOutcome> => {
+                if (record.invalidated || !sameIdentity(target)) return { outcome: "uncertain" };
+                if (authority.current.readOnly) return { outcome: "rejected" };
+                const result = await setSessionNotifications(target.id, next, target.epoch);
+                if (record.invalidated || !sameIdentity(target)) return { outcome: "uncertain" };
+                if (result.outcome === "committed") authority.current.onSessionMutation(result.mutation);
+                return result;
+              }),
             );
-          }
-          changed();
-        })
-        .catch(() => {
-          if (alive.current && pending.current.get(key) === record) {
-            pending.current.delete(key);
-            reportError("The setting outcome is unconfirmed. Check canonical state before retrying.");
+            if (!alive.current || pending.current.get(key) !== record) return;
+            if (
+              results.every(
+                (result): result is Extract<SessionSettingOutcome, { outcome: "committed" }> =>
+                  result.outcome === "committed",
+              )
+            ) {
+              record.receipts = results.map((result) => ({
+                id: result.mutation.session.id,
+                cursor: result.mutation.cursor,
+              }));
+            } else {
+              pending.current.delete(key);
+              reportError(
+                results.some((result) => result.outcome === "uncertain")
+                  ? "The setting outcome is unconfirmed. Check canonical state before retrying."
+                  : "Could not change notifications. Please try again.",
+              );
+            }
             changed();
-          }
+          })
+          .catch(() => {
+            if (alive.current && pending.current.get(key) === record) {
+              pending.current.delete(key);
+              reportError("The setting outcome is unconfirmed. Check canonical state before retrying.");
+              changed();
+            }
+          });
+        for (const lane of lanes) tails.current.set(lane, task);
+        void task.finally(() => {
+          accepted.current.delete(record);
+          for (const lane of lanes) if (tails.current.get(lane) === task) tails.current.delete(lane);
         });
-      for (const lane of lanes) tails.current.set(lane, task);
-      void task.finally(() => {
-        accepted.current.delete(record);
-        for (const lane of lanes) if (tails.current.get(lane) === task) tails.current.delete(lane);
-      });
-    },
-  };
+      },
+    }),
+    // The methods read refs only, so the owner changes identity just when a pending setting does (`changed`).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [version],
+  );
   return (
     <SessionActionContext.Provider value={owner}>
       {children}

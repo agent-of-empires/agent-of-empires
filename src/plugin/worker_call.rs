@@ -6,7 +6,7 @@ use futures_util::future::BoxFuture;
 use serde_json::Value;
 
 use crate::plugin::host::PluginHost;
-use crate::plugin::worker_requests::{CallTicket, WorkerRef, WorkerRequestError};
+use crate::plugin::worker_requests::{CallTicket, WorkerInput, WorkerRef, WorkerRequestError};
 
 pub trait WorkerCall: Send + Sync {
     fn call<'a>(
@@ -87,7 +87,9 @@ impl WorkerCall for PluginHost {
         let line = serde_json::json!({ "jsonrpc": "2.0", "method": method, "params": params })
             .to_string()
             + "\n";
-        let sent = ticket.queued_to().is_some_and(|tx| tx.send(line).is_ok());
+        let sent = ticket
+            .queued_to()
+            .is_some_and(|tx| tx.send(WorkerInput::Reliable(line)).is_ok());
         Box::pin(async move { sent })
     }
 

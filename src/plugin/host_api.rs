@@ -178,7 +178,7 @@ impl HostApiState {
             + 1
     }
 
-    fn settings_revision(&self) -> u64 {
+    pub(super) fn settings_revision(&self) -> u64 {
         self.settings_revision
             .load(std::sync::atomic::Ordering::Acquire)
     }
@@ -197,6 +197,22 @@ impl HostApiState {
 
     pub fn ui_revision(&self, plugin_id: &str, session_id: Option<&str>) -> u64 {
         self.ui.revision(plugin_id, session_id)
+    }
+
+    /// Publishes session-scoped UI entries as one live worker generation of the plugin would.
+    #[cfg(test)]
+    pub fn set_ui_entries_for_test(
+        &self,
+        plugin_id: &str,
+        session_id: &str,
+        entries: &[(UiSlot, &str, Value)],
+    ) {
+        let generation = self.ui.begin_generation(plugin_id);
+        for (slot, id, payload) in entries {
+            self.ui
+                .set(plugin_id, generation, *slot, id, Some(session_id), payload)
+                .expect("a valid UI entry");
+        }
     }
 
     pub fn notify_host(
@@ -292,8 +308,9 @@ pub fn dispatch(
         "suggestions.set" => {
             ctx.require(CAP_WORKER)?;
             let spec = suggestions_spec(ctx)?;
+            let api_version = plugin_api_version(ctx);
             let stored = state.with_suggestions_db_as(ctx, |conn, profile| {
-                suggestions::set(conn, profile, &ctx.plugin_id, &spec, params)
+                suggestions::set(conn, profile, &ctx.plugin_id, &spec, api_version, params)
             });
             if stored.is_ok() {
                 state.record_publish(&ctx.plugin_id);
@@ -400,6 +417,15 @@ pub fn dispatch(
         }
         other => Err(DispatchError::method_not_found(other)),
     }
+}
+
+/// The `api_version` of the plugin's manifest, which gates payload fields a
+/// worker may publish.
+fn plugin_api_version(ctx: &PluginRpcContext) -> u32 {
+    crate::plugin::registry()
+        .get(&ctx.plugin_id)
+        .filter(|p| p.active())
+        .map_or(0, |p| p.manifest.api_version)
 }
 
 /// The spec the worker launched with, refused once the installed manifest has moved on.
@@ -1669,6 +1695,7 @@ mod tests {
                 branch_preexisting: false,
                 base_branch: None,
                 base_branch_override: None,
+                diff_base_generation: 0,
             };
             i.workspace_info = Some(crate::session::WorkspaceInfo {
                 branch: "feat/x".into(),

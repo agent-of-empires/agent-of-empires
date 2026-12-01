@@ -395,22 +395,15 @@ fn trash_system_health_releases_reader_keyboard() {
     assert_eq!(env.view.selected_session.as_deref(), Some(id.as_str()));
 }
 
-/// Footer discoverability hints track where each key actually does something.
-/// Snooze works on a session row in every sort; Archive is Attention-only.
-/// Fav follows its keybind's own gate (`Context::FavoritesUsable`): usable in
-/// Attention, or in any sort order while `favorites_first` is on. The
-/// underlying keybinds are unchanged; only the footer adapts so it doesn't
-/// waste width on a shortcut that would not visibly do anything.
+/// The footer advertises Pin and Snooze for a selected session, and no Archive.
 #[test]
 #[serial]
-fn footer_hides_attention_workflow_hints_outside_attention_sort() {
-    use crate::session::config::SortOrder;
+fn footer_advertises_pin_and_snooze_but_not_archive() {
     use crate::tui::styles::load_theme;
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
 
     let mut env = create_test_env_with_sessions(1);
-    let original = crate::session::favorites_first();
     let theme = load_theme("empire");
 
     let render_footer = |env: &mut TestEnv| -> String {
@@ -433,57 +426,20 @@ fn footer_hides_attention_workflow_hints_outside_attention_sort() {
         out
     };
 
-    // Newest sort with favorites-first OFF: no attention-workflow shortcuts,
-    // Fav excluded, because `f` is inert here.
-    crate::session::set_favorites_first(false);
-    env.view.sort_order = SortOrder::Newest;
-    let newest_off = render_footer(&mut env);
-    assert!(
-        newest_off.contains("Snooze"),
-        "Snooze hint should appear in Newest sort; its key works there.\n{newest_off}"
-    );
-    for hint in ["Fav", "Archive"] {
-        assert!(
-            !newest_off.contains(hint),
-            "{hint} hint should be hidden in Newest sort with favorites-first off.\n{newest_off}"
-        );
+    let footer = render_footer(&mut env);
+    for hint in ["Pin", "Snooze"] {
+        assert!(footer.contains(hint), "{hint}\n{footer}");
     }
-
-    // Newest sort with favorites-first ON: Fav is advertised because `f` pins
-    // here, but Archive stays Attention-only.
-    crate::session::set_favorites_first(true);
-    let newest_on = render_footer(&mut env);
-    for hint in ["Snooze", "Fav"] {
-        assert!(
-            newest_on.contains(hint),
-            "{hint} hint should appear in Newest sort with favorites-first on.\n{newest_on}"
-        );
-    }
-    assert!(
-        !newest_on.contains("Archive"),
-        "Archive hint should stay hidden outside Attention sort.\n{newest_on}"
-    );
-
-    // Attention sort: footer advertises all three regardless of the flag.
-    env.view.sort_order = SortOrder::Attention;
-    let attention_out = render_footer(&mut env);
-    for hint in ["Snooze", "Fav", "Archive"] {
-        assert!(
-            attention_out.contains(hint),
-            "{hint} hint should appear in Attention sort.\n{attention_out}"
-        );
-    }
-
-    crate::session::set_favorites_first(original);
+    assert!(!footer.contains("Archive"), "{footer}");
 }
 
 #[test]
 #[serial]
-fn favorite_without_runtime_cannot_change_local_state() {
+fn pin_without_runtime_cannot_change_local_state() {
     let mut env = create_test_env_with_sessions(1);
     env.view.selected_session = Some(env.view.instance_at(0).id.clone());
-    assert!(env.view.toggle_favorite_at_cursor().is_err());
-    assert!(!env.view.instance_at(0).is_favorited());
+    assert!(env.view.toggle_pin_at_cursor().is_err());
+    assert!(!env.view.instance_at(0).is_pinned());
 }
 
 /// Trashing a session hides it from the active list and surfaces it under
@@ -1664,7 +1620,7 @@ fn w_skips_snoozed_waiting_session() {
 #[test]
 #[serial]
 fn w_skips_snoozed_idle_session_in_fallback() {
-    let (mut env, running, idle) = attention_env_running_then_idle();
+    let (mut env, running, idle) = env_running_then_idle();
     let running_id = match env.view.flat_items.get(running) {
         Some(Item::Session { id, .. }) => id.clone(),
         _ => panic!("expected the running row to be a session item"),
@@ -1759,7 +1715,7 @@ fn w_skips_archived_waiting_session() {
 #[test]
 #[serial]
 fn w_skips_archived_idle_session_in_fallback() {
-    let (mut env, running, idle) = attention_env_running_then_idle();
+    let (mut env, running, idle) = env_running_then_idle();
     let running_id = match env.view.flat_items.get(running) {
         Some(Item::Session { id, .. }) => id.clone(),
         _ => panic!("expected the running row to be a session item"),

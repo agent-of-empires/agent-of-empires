@@ -555,6 +555,47 @@ impl HttpClient {
         Ok(())
     }
 
+    /// `POST /api/plugins/{id}/provider-calls/{name}`: the plugin worker's reply to its declared
+    /// `provider.<name>` method.
+    pub async fn call_plugin_provider(
+        &self,
+        plugin_id: &str,
+        name: &str,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, HttpError> {
+        let path = format!(
+            "/api/plugins/{}/provider-calls/{}",
+            path_segment(plugin_id)?,
+            path_segment(name)?
+        );
+        // The daemon enforces the declared timeout; this only outlasts the longest one.
+        let transport =
+            std::time::Duration::from_millis(aoe_plugin_api::PROVIDER_CALL_MAX_TIMEOUT_MS)
+                + std::time::Duration::from_secs(10);
+        let url = format!("{}{path}", self.endpoint.base_url);
+        let res = self
+            .execute(self.http.post(&url).json(params).timeout(transport))
+            .await?;
+        if !res.status().is_success() {
+            let error = status_error(&res, None, false);
+            let code = match &error {
+                HttpError::Server { body, .. } if !body.is_empty() => Some(body.clone()),
+                _ => None,
+            };
+            return Err(match (brief_server_error(error, res).await, code) {
+                (HttpError::Server { status, body }, Some(code)) if body != code => {
+                    HttpError::Server {
+                        status,
+                        body: format!("{code}: {body}"),
+                    }
+                }
+                (error, _) => error,
+            });
+        }
+        let text = res.text().await?;
+        serde_json::from_str(&text).map_err(|_| HttpError::Transport)
+    }
+
     /// `POST /api/plugins/{id}/worker/restart`: the daemon reloads plugins from
     /// disk and replaces this plugin's worker after its tree changed.
     pub async fn restart_plugin_worker(&self, plugin_id: &str) -> Result<(), HttpError> {
@@ -725,7 +766,7 @@ impl HttpClient {
             path_segment(session_id)?
         );
         let timeout =
-            crate::session::smart_rename::RENAME_DEADLINE + std::time::Duration::from_secs(15);
+            crate::daemon::deadlines::RENAME_DEADLINE + std::time::Duration::from_secs(15);
         let res = self.execute(self.http.post(&url).timeout(timeout)).await?;
         check_status(res, session_id)?;
         Ok(())
@@ -937,8 +978,8 @@ impl HttpClient {
         force_session: bool,
     ) -> Result<crate::daemon::DaemonClient, HttpError> {
         let base_url = &self.endpoint.base_url;
-        if let Some(path) = self.endpoint.unix_path() {
-            return Ok(crate::daemon::DaemonClient::new_unix(path)?);
+        if let Some(unix) = self.endpoint.unix_transport() {
+            return Ok(crate::daemon::DaemonClient::new_unix(unix.clone())?);
         }
         match self.credential(force_session) {
             Credential::Bearer => Ok(crate::daemon::DaemonClient::new(
@@ -1207,10 +1248,10 @@ impl HttpClient {
         force_session: bool,
     ) -> Result<reqwest::Response, HttpError> {
         self.attach_credential(&mut request, force_session).await?;
-        Ok(
-            crate::daemon::transport::execute(&self.http, self.endpoint.unix_path(), request)
-                .await?,
-        )
+        if let Some(unix) = self.endpoint.unix_transport() {
+            return Ok(unix.execute(request, None).await?);
+        }
+        Ok(crate::daemon::transport::execute(&self.http, request).await?)
     }
 
     fn credential(&self, force_session: bool) -> Credential {
@@ -1929,6 +1970,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn plugin_provider_call_error_keeps_the_error_code_and_message() {
+        use axum::{http::StatusCode, routing::post, Router};
+        let app = Router::new().route(
+            "/api/plugins/{id}/provider-calls/{name}",
+            post(|| async {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    [(crate::daemon::ERROR_CODE_HEADER, "provider_worker_gone")],
+                    axum::Json(serde_json::json!({"message": "worker exited"})),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = HttpClient::new(endpoint(
+            &format!("http://{}", listener.local_addr().unwrap()),
+            Some("fixture-token"),
+        ))
+        .unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let error = client
+            .call_plugin_provider("acme.gate", "status", &serde_json::json!({}))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, HttpError::Server { status, body }
+                if *status == StatusCode::BAD_GATEWAY
+                    && body == "provider_worker_gone: worker exited"),
+            "{error:?}"
+        );
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
     async fn retained_replay_rejects_content_changes_during_pagination() {
         use crate::acp::{protocol::ReplayQuery, state::Event};
         use axum::{
@@ -2326,7 +2401,7 @@ mod tests {
                     let (stream, _) = listener.accept().await.unwrap();
                     serve_stalled_replay(stream, r#"{"frames":["#).await;
                 });
-                (DaemonEndpoint::local_unix(path, None), server)
+                (crate::daemon::local_unix_endpoint(path, None), server)
             } else {
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let address = listener.local_addr().unwrap();
@@ -2348,13 +2423,21 @@ mod tests {
                             "{}/api/sessions/test/acp/replay?since=0",
                             client.endpoint.base_url
                         ))
-                        .timeout(Duration::from_millis(100)),
+                        .timeout(Duration::from_secs(30)),
                 )
                 .await
                 .unwrap();
-            let result = tokio::time::timeout(Duration::from_secs(2), decode_replay(response))
-                .await
-                .expect("the original request deadline bounds replay");
+            // Start the body deadline once the headers have arrived, so load
+            // during connect and accept cannot spend it.
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                decode_replay_until(
+                    response,
+                    tokio::time::Instant::now() + Duration::from_millis(100),
+                ),
+            )
+            .await
+            .expect("the deadline bounds replay");
             assert!(matches!(
                 result,
                 Err(HttpError::Daemon(crate::daemon::DaemonClientError::Timeout))
@@ -2802,7 +2885,7 @@ mod tests {
         let token = "b".repeat(64);
         let _phrase =
             crate::session::test_support::EnvGuard::set(&[("AOE_DAEMON_PASSPHRASE", phrase)]);
-        let mut row = crate::session::Instance::new("Original", "/tmp/isolated-favorite");
+        let mut row = crate::session::Instance::new("Original", "/tmp/isolated-pin");
         row.source_profile = "main".into();
         let storage = crate::session::Storage::new_unwatched("main").unwrap();
         storage
@@ -2852,29 +2935,29 @@ mod tests {
             "one login, then the cached session"
         );
         client.passphrase_session.invalidate(&client.endpoint);
-        use crate::daemon::{DaemonClientError, SessionLookupError, UpdateFavoriteBody};
+        use crate::daemon::{DaemonClientError, SessionLookupError, UpdatePinBody};
         let (daemon, _, before) = client.runtime_mutation_client().await.unwrap();
-        let selection = |selector: &str, select_favorited| UpdateFavoriteBody::Scoped {
+        let selection = |selector: &str, select_pinned| UpdatePinBody::Scoped {
             profile: "main".into(),
             selector: selector.into(),
-            select_favorited,
+            select_pinned,
         };
         assert!(matches!(
             daemon
-                .set_favorite_by_selector(&selection("Original", true), &before)
+                .set_pin_by_selector(&selection("Original", true), &before)
                 .await,
-            Err(DaemonClientError::FavoriteSelection(
+            Err(DaemonClientError::PinSelection(
                 SessionLookupError::NotFound
             ))
         ));
-        for favorited in [true, false, false] {
+        for pinned in [true, false, false] {
             let (_, before) = daemon.runtime_info_with_cursor().await.unwrap();
             let outcome = daemon
-                .set_favorite_by_selector(&selection("Renamed on disk", favorited), &before)
+                .set_pin_by_selector(&selection("Renamed on disk", pinned), &before)
                 .await
                 .unwrap();
             assert_eq!(outcome.title, "Renamed on disk");
-            assert_eq!(storage.load().unwrap()[0].is_favorited(), favorited);
+            assert_eq!(storage.load().unwrap()[0].is_pinned(), pinned);
         }
         state.shutdown.cancel();
         server.await.unwrap();

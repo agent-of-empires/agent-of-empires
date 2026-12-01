@@ -327,7 +327,7 @@ Explicit and environment-selected endpoints never fall back to local storage or 
 
 Covered reads still run the monolithic CLI's local startup preflight, including schema migrations, before contacting the Daemon. A local schema or migration failure can therefore block a read even with an explicit or environment-selected remote URL. Selecting an endpoint does not bypass this preflight.
 
-CLI commands that still write storage directly, such as `session archive`, `session snooze` and `rm`, can finish before the Daemon adopts their changes. Covered reads are eventually consistent with those writes, including when the Daemon was already running: a successful write does not guarantee immediate visibility in the next `list`, `session show` or `session list-trash`. Automation must wait for the expected state rather than assume read-after-write consistency; no fixed adoption deadline is guaranteed. The remaining writer cutover is tracked by [#4467](https://github.com/agent-of-empires/agent-of-empires/issues/4467), following [ADR 0004](adr/0004-cli-writes-through-the-daemon.md).
+CLI commands that still write storage directly can finish before the Daemon adopts their changes. Covered reads are eventually consistent with those writes, including when the Daemon was already running: a successful write does not guarantee immediate visibility in the next `list`, `session show` or `session list-trash`. Automation must wait for the expected state rather than assume read-after-write consistency; no fixed adoption deadline is guaranteed. The remaining writer cutover is tracked by [#4467](https://github.com/agent-of-empires/agent-of-empires/issues/4467), following [ADR 0004](adr/0004-cli-writes-through-the-daemon.md).
 
 After upgrading the CLI, a `protocol_mismatch` means the target daemon uses a different protocol version. On that daemon's host, run `aoe serve --restart` for a detached daemon; otherwise restart the foreground daemon or its service through the service manager. Update that host's installation if needed. A missing runtime-read route can also indicate an older daemon, but first check the selected URL and proxy routing.
 
@@ -351,7 +351,7 @@ Loopback HTTP does not verify the listener's OS user. If another local user bind
 
 Runtime snapshots include stored launch commands on both transports to preserve CLI output. Commands may contain inline secrets; treat clients allowed to read snapshots as trusted, and do not expose `--auth none` to untrusted peers. Human output from served reads strips C0/C1 control characters from daemon-provided fields; JSON retains the original values.
 
-Wire protocol **version 4** sends a `Hello` followed by a `Snapshot`. Profiles carry `name`, `listed` and `aliases`; aliases select the same physical store while preserving the requested spelling. Alias-only external stores are available through scoped reads but excluded from ordinary profile inventories and all-profile lists.
+Wire protocol **version 6** sends a `Hello` followed by a `Snapshot`. Sessions and their workspace repos carry `base_branch_override` and `diff_base_generation`. Profiles carry `name`, `listed` and `aliases`; aliases select the same physical store while preserving the requested spelling. Alias-only external stores are available through scoped reads but excluded from ordinary profile inventories and all-profile lists.
 
 Eligible verified-local CLI JSON listings include the display-only scope glob
 `aoe-session-<escaped-id>-*.scope` when local systemd scopes are enabled and
@@ -416,6 +416,69 @@ Display-update failures must not fail the migration.
 Use canonical snapshots and mutation receipts to settle the original operation;
 a disconnect does not cancel admitted work or authorize replay.
 
+## PATCH /api/sidebar-view
+
+Change the one sidebar grouping and sort the Daemon owns. The body is
+
+```json
+{
+  "group_by": "project" | "group",
+  "sort": "custom" | "newest" | "name",
+  "client": "tui" | "web",
+  "web_plugin_sort": "Cost" | null
+}
+```
+
+An omitted field keeps its value; unknown fields are refused with 422. The
+response is the whole value, with the mutation receipt headers, and every Client
+receives it as `sidebar_view` in the runtime snapshot and shows it. Refused under
+`--read-only` and in CityHall mode.
+
+- `client` names the sending Client's kind. When the patch changes the grouping
+  or the sort, the Daemon records it as `changed_by`; a patch that changes
+  neither keeps the previous `changed_by`. A Client uses `changed_by` to say why
+  its list moved, and stays silent when it names its own kind.
+- `web_plugin_sort` is the label (1 to 64 characters, else 400) of a plugin sort
+  a web dashboard applies in place of `sort`. Plugin sorts run only in browsers,
+  so other Clients keep `sort` and may say a plugin sort is on. `null` clears
+  it, and so does a patch with `"client": "web"` that sets `sort` without
+  `web_plugin_sort`; an explicit `web_plugin_sort` in the same patch wins. The Daemon
+  keeps it in memory only, so a restart clears it; the browser that set it
+  clears it when its page unloads, or on its next load if that clear was lost.
+  With several browsers the marker is the last one set, and any of them can clear it.
+
+The value as published:
+
+```json
+{ "group_by": "project", "sort": "custom", "changed_by": "web", "web_plugin_sort": "Cost" }
+```
+
+`changed_by` and `web_plugin_sort` are omitted while unset.
+
+## POST /api/groups
+
+Create a Group. The body is
+
+```json
+{ "profile": "default", "path": "work/api", "sessions": ["<session id>"] }
+```
+
+With `sessions`, the Group is created and those Sessions, all in `profile`, move
+into it in one commit, so it never exists empty. Duplicates are ignored. The
+response is `201 {"ok": true}` with the mutation receipt headers.
+
+| Status | `AoE-Error-Code` | Meaning |
+| --- | --- | --- |
+| `400` | `group_sessions_required` | `sessions` is present but empty. |
+| `403` | `read_only` | The Daemon runs `--read-only`. |
+| `403` | | CityHall mode and a named Session is not in Structured view. |
+| `404` | | The profile, or a named Session in it, does not exist. |
+| `409` | `session_trashed` | A named Session is in the Trash. |
+| `409` | | The Group already exists, or a named Session is being created or deleted. |
+
+Nothing is written when a request is refused. Without `sessions`, an empty Group
+is created; `aoe group create` does this.
+
 ## GET /api/sessions
 
 List sessions. Returns every session by default, including trashed and
@@ -428,6 +491,9 @@ The response is an object, not a bare array:
 {
   "sessions": [ { "id": "…", "status": "Running" } ],
   "workspace_ordering": ["/path/to/repo::main"],
+  "repository_order": ["/path/to/repo"],
+  "sidebar_view": { "group_by": "project", "sort": "custom" },
+  "group_order": { "default": ["work", "work/api"] },
   "trashed_count": 0
 }
 ```
@@ -436,11 +502,32 @@ The response is an object, not a bare array:
 - `trashed_count`: the trashed rows in the whole snapshot, whatever `state`
   filtered out, so a client that lists without the trash can still show its
   size.
-- `workspace_ordering`: the user's persisted manual workspace order, so a
-  client can render workspaces in place without a second request. Unknown
-  workspaces (present in `sessions`, absent from this list) follow the
-  list, newest first. A client that never issues
-  `PUT /api/workspace-ordering` always receives an empty array.
+- `workspace_ordering`: the shared Custom order of workspaces, so a client can
+  render them in place without a second request. Workspaces never moved come
+  first, newest first, then the persisted order. Each row's `sort_index` is its
+  workspace's position in this list.
+- `repository_order`: repository paths in the shared Custom order of the
+  Repository headers; headers not listed come first, newest first.
+- `sidebar_view`: the grouping and sort every Client shows, with who changed
+  them last and any web plugin sort (see `PATCH /api/sidebar-view`).
+- `group_order`: each profile's Group paths, nested ones included, in the
+  Custom order of its Group headers (its `groups.json` order). Siblings keep
+  their relative order in the list; `POST /api/reorder` moves one a slot, after
+  arranging its siblings as an optional `siblings` list gives them.
+
+`PUT /api/workspace-ordering` takes `{"order": [...], "repositories": [...]}`;
+an omitted list keeps its value and an empty one clears it. An optional
+`"base": {"order": [...], "repositories": [...]}` names the stored orders the
+write was built from; when either no longer matches, the write is refused with
+409. Take `base.order` from the runtime snapshot's `placed_workspaces` and
+`base.repositories` from its `repository_order`, not from `workspace_ordering`,
+which also lists workspaces never placed. An optional `base_sort` and
+`base_groups` (profile to Group paths) are refused alike once the sort differs
+or the paths both name stand among their siblings in another order.
+`PATCH /api/sidebar-view` takes the same `base_sort`, and a Group move on
+`POST /api/reorder` an optional `base` list of its profile's Group paths and
+`base_sort`, which it answers `stale` on. The response holds the merged `order`
+and the stored `repositories`, so its `order` is not the next write's base.
 
 Clients written against the historical bare-array response must be updated to
 read `sessions`; the array is never returned unwrapped.
@@ -486,6 +573,10 @@ capability gates, card aliases, the daemon-evaluated `fullscreen` setting).
 removed (read `agent_profile.clear_aliases` and `agent_profile.compact_aliases`).
 `claude_fullscreen` is deprecated in favor of `agent_profile.fullscreen` and is
 removed in the next minor release.
+
+Each row also carries `detect_as`, the session's persisted `detect_as` alias (empty
+when unset). A client that reads the session's prompt footer resolves the tool's
+detection manifest from `tool`, then from `detect_as`.
 
 **Example**
 
@@ -728,16 +819,21 @@ remain sanitized rather than exposing their internal causes.
 agent is ready. Structured sessions deliver it once the worker is live and
 retry until it lands. A terminal session running an agent with a ready marker
 waits up to 60 seconds for that marker, then types it. A terminal session that has not been launched (`aoe add` without
-`--launch`, status `stopped`) keeps its prompt until the agent starts. A shell, a
-command-override session or an agent without a ready marker is refused
+`--launch`, status `stopped`) keeps its prompt until the agent starts. An agent
+without a ready marker has none to wait for: it gets a full 5 seconds to start,
+then is typed into. Its status rules are still read before typing, so a dialog
+they report holds the prompt back, and a markerless agent with no status rules
+gets no dialog check. A shell or a command-override session is refused
 immediately and surfaces `initial_prompt_error`. On timeout nothing is typed;
 a send error can leave partial input in the pane. Either way the session row
 carries `initial_prompt_error`. Claude Code's first-run folder-trust dialog and
 its one-time Bypass Permissions screen stop the wait within about a second;
 nothing is typed and neither screen is ever accepted for the user. The row
 then also carries `initial_prompt_error_code`: `agent_folder_not_trusted`
-(turn on `session.pre_trust_agent_folders`, or trust the folder once) or
-`agent_bypass_not_accepted` (open the session once and accept it). Text a
+(turn on `session.pre_trust_agent_folders`, or trust the folder once),
+`agent_bypass_not_accepted` (open the session once and accept it), or
+`agent_waiting` (a markerless agent is waiting on a dialog: answer it in the
+session). Text a
 person typed into Claude Code's input box and has not sent keeps the wait
 going; if it is still there at the end, nothing is typed and the code is
 `input_line_busy`. The code is
@@ -745,6 +841,11 @@ absent for every other failure, which has only the message. A failed terminal pr
 persisting the error fails: the error then lives only in memory and a daemon
 restart retries the prompt. A consumed turn whose clear cannot be persisted is suppressed until a daemon restart, which can retype it. A crash between delivery and bookkeeping can
 deliver it twice. A blank or over-64 KiB (65536 bytes) value returns `400`.
+
+`issue_text` is optional. When not blank, it is appended to `initial_prompt` inside an
+`<issue_text>` block, and a literal `</issue_text>` in it is escaped. The 64 KiB
+limit applies to the composed prompt: one over the limit returns `400`, never
+truncated. A blank `issue_text` is ignored.
 
 **Worktree fields**
 
@@ -944,7 +1045,7 @@ Clients must not wait for `Idle` as an additional attachment grant.
 
 ## GET and PUT /api/sessions/{id}/file
 
-GET accepts `?path=<relative-or-absolute-path>` and returns `content`, `is_binary`, `truncated`, `version`, and `edit_disabled_reason`. Add `editing=true` to request a version and edit-eligibility checks. `version_only=true` requests those checks without the content payload or an atomic-exchange probe. Reads may include out-of-project files proven by the Session's transcript; that provenance never grants writes.
+GET accepts `?path=<relative-or-absolute-path>` and returns `content`, `is_binary`, `truncated`, `version`, and `edit_disabled_reason`. Add `editing=true` to request a version and edit-eligibility checks. `version_only=true` requests those checks without the content payload or an atomic-exchange probe. Reads may include out-of-project files proven by the Session's transcript; that provenance never grants writes. `version_only` polls may be served from a short-lived server cache, while PUT always rechecks content and Sandbox policy.
 
 PUT accepts `{ "path", "version", "content" }` for an existing project UTF-8 text file up to 5 MB. Send the opened GET version. A successful verified atomic exchange returns 204.
 
@@ -1219,6 +1320,18 @@ unverified checkout stays visible in Trash until those checks can settle it.
 UI requests capture their original profile, generation, and runtime epoch;
 replacement state requires fresh consent.
 
+
+## PATCH /api/sessions/{id}/diff-base
+
+Set or clear the diff base override of a session or one of its workspace repos. JSON fields:
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `base_branch` | `null` | The ref to diff against. `null` or an empty string clears the override. |
+| `repo` | omitted | Workspace repo name. Optional for a session without workspace repos or with exactly one; required otherwise. |
+| `expected_generation` | omitted | Require the target's `diff_base_generation`; a mismatch returns `409 diff_base_superseded` without mutation. Omitted writes unconditionally. |
+
+Read the override and its generation as `base_branch_override` and `diff_base_generation` in the session response, and in each `workspace_repos` entry. `aoe session show --json` returns the same fields. The generation belongs to the target: the top-level value for a session without workspace repos, the repo's value for a workspace session. It starts at 0 and increases on every accepted write, including a clear and a repeat of the current value, so a client holding a token cannot overwrite a change that was made and reverted. `aoe session set-base --expected-generation <n>` applies the same rule, and both paths bump the same counter. A session in trash refuses the write with `409 session_trashed`.
 
 ## Explicit structured worker stop
 

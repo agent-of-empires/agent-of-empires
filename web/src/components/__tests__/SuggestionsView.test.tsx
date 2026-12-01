@@ -399,6 +399,7 @@ describe("SuggestionsView", () => {
         source_ref: "example/1",
         project: { name: "aoe", path: "/work/aoe" },
         tool: "opencode",
+        customized: true,
         view: "terminal",
         yolo: true,
         sandbox: false,
@@ -414,6 +415,7 @@ describe("SuggestionsView", () => {
           title: "Fix lifecycle",
           url: "https://example.test/issues/1",
           kindLabel: "Assigned issues",
+          text: "UNTRUSTED BODY",
         },
         template: { providerId: "github", criterion: "assigned" },
         title: "Fix lifecycle",
@@ -429,6 +431,7 @@ describe("SuggestionsView", () => {
       }),
     );
     expect(startSuggestion).not.toHaveBeenCalled();
+    expect(onPrepare.mock.calls[0][0].initialPrompt).not.toContain("UNTRUSTED BODY");
   });
 
   it("a Start that loses the link to another start turns the row into Open", async () => {
@@ -676,6 +679,12 @@ describe("SuggestionsView", () => {
     expect(meta.textContent).toBe("example/1 · Assigned to you");
     expect(meta.textContent).not.toContain("GitHub");
     expect(meta.firstElementChild?.className).toContain("font-mono");
+  });
+
+  it("names the author after the reason when the item carries one", async () => {
+    await open(snapshot({ items: [{ ...item, author: "athal7" }] }));
+    const row = (await screen.findByText("Fix lifecycle")).closest("li") as HTMLElement;
+    expect(row.querySelector("p:nth-of-type(2)")?.textContent).toBe("example/1 · Assigned to you · by athal7");
   });
 
   it("shows #N in a repo group instead of owner/repo#N", async () => {

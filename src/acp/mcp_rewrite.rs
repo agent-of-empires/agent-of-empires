@@ -805,6 +805,7 @@ pub(crate) mod test_support {
                     branch_preexisting: false,
                     base_branch: None,
                     base_branch_override: None,
+                    diff_base_generation: 0,
                 })
                 .collect(),
             created_at: crate::time::Timestamp::now(),
