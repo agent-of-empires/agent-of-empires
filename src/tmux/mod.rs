@@ -127,7 +127,7 @@ fn tmux_socket() -> Option<TmuxSocket> {
                         .into_os_string(),
                 )
             });
-            resolve_socket(env, BUILD_KIND, debug_app_dir, configured_socket_name())
+            resolve_socket(env, BUILD_KIND, debug_app_dir, configured_socket_name)
         })
         .clone()
 }
@@ -147,13 +147,13 @@ const BUILD_KIND: BuildKind = if cfg!(debug_assertions) {
 
 /// The pure resolution behind [`tmux_socket`]: `env_socket` is the
 /// `AOE_TMUX_SOCKET` value, `app_dir` yields the debug build's app directory
-/// (`None` if unavailable; only called when it is needed) and `configured_name`
-/// is the `tmux.socket_name` setting.
+/// (`None` if unavailable) and `configured_name` yields the `tmux.socket_name`
+/// setting. Each provider is called only when no higher-priority socket wins.
 fn resolve_socket(
     env_socket: Option<OsString>,
     kind: BuildKind,
     app_dir: impl FnOnce() -> Option<PathBuf>,
-    configured_name: Option<String>,
+    configured_name: impl FnOnce() -> Option<String>,
 ) -> Option<TmuxSocket> {
     if let Some(explicit) = env_socket.filter(|v| !v.is_empty()) {
         return Some(TmuxSocket::Path(PathBuf::from(explicit)));
@@ -163,7 +163,7 @@ fn resolve_socket(
             return Some(TmuxSocket::Path(dir.join("tmux.sock")));
         }
     }
-    socket_from_config_name(configured_name)
+    socket_from_config_name(configured_name())
 }
 
 /// The app directory a debug build isolates its tmux socket in. `None` for
@@ -4977,7 +4977,9 @@ mod tests {
             ("debug without anything", None, Debug, None, None, None),
         ] {
             let env_wins = env_socket.as_ref().is_some_and(|v| !v.is_empty());
+            let app_dir_wins = kind == Debug && app_dir.is_some();
             let app_dir_calls = std::cell::Cell::new(0);
+            let configured_calls = std::cell::Cell::new(0);
             let got = resolve_socket(
                 env_socket,
                 kind,
@@ -4985,11 +4987,17 @@ mod tests {
                     app_dir_calls.set(app_dir_calls.get() + 1);
                     app_dir
                 },
-                configured,
+                || {
+                    configured_calls.set(configured_calls.get() + 1);
+                    configured
+                },
             );
             assert_eq!(got, want, "{label}");
             if env_wins || kind == Release {
                 assert_eq!(app_dir_calls.get(), 0, "{label}: app dir not needed");
+            }
+            if env_wins || app_dir_wins {
+                assert_eq!(configured_calls.get(), 0, "{label}: config not needed");
             }
         }
     }
