@@ -583,8 +583,8 @@ fn blocked_markers_require_api_32_and_reject_unusable_text() {
         "{errors:?}"
     );
 
-    // A blocked marker is the same kind of value as a ready marker -- on-screen
-    // text compared against a capture -- so it holds to the same rules.
+    // A blocked marker is the same kind of value as a ready marker: on-screen
+    // text compared against a capture. It holds to the same rules.
     for marker in ["\"\"", "\"  \"", "\"blocked\\u001b[2J\""] {
         let errors = invalid(32, &declaration.replace("\"reached the limit\"", marker));
         assert!(

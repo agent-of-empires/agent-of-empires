@@ -1160,9 +1160,9 @@ fn validate_agent_declaration(
                 format!("agent_integrations[{i}].launch.container_env[{key:?}] is invalid"),
             );
         }
-        // Ready and blocked markers are the same kind of value -- on-screen
-        // text compared case-insensitively against a capture -- so they hold to
-        // one set of rules.
+        // Ready and blocked markers are the same kind of value: on-screen text
+        // compared case-insensitively against a capture. Both hold to one set
+        // of rules.
         for (field, markers) in [
             ("ready_markers", &launch.ready_markers),
             ("blocked_markers", &launch.blocked_markers),
