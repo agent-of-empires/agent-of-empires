@@ -2780,6 +2780,9 @@ impl VtChannel {
         );
         let input = tmux_supports_pipe_pane_input(deadline);
         let flags = if input { "-IO" } else { "-O" };
+        // The grid needs the pipe, so it replaces any existing pipe-pane. Release closes
+        // it only when the recorded pid matches, so the replaced pipe is not restored.
+        // The observer can poll instead, so it refuses to arm over one.
         let armed = session
             .arm_vt_pipe_if_owner_with_deadline(&owner, &target, flags, &pipe_cmd, false, deadline);
         if !armed {
