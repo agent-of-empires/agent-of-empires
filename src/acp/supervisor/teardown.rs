@@ -1133,16 +1133,20 @@ impl<S: BroadcastSink> Supervisor<S> {
     /// Publishes a `Stopped` owed with no lease. Admission settles it before
     /// installing a replacement, so a lease found here is one that predates
     /// the entry and the entry is dropped. The caller holds the worker gate.
-    pub(super) fn settle_orphan_stop(&self, session_id: &str) {
-        let claimed = lock_recover(&self.orphan_stops)
-            .get_mut(session_id)
-            .is_some_and(|in_flight| !std::mem::replace(in_flight, true));
+    /// Returns false while the entry is still owed: a failed write, or a
+    /// settle in flight elsewhere that may yet fail.
+    pub(super) fn settle_orphan_stop(&self, session_id: &str) -> bool {
+        let claimed = match lock_recover(&self.orphan_stops).get_mut(session_id) {
+            None => return true,
+            Some(in_flight) => !std::mem::replace(in_flight, true),
+        };
         if !claimed {
-            return;
+            return false;
         }
         let replaced = lock_recover(&self.lifecycle).phase(session_id) != WorkerPhase::Absent;
         let settled = replaced || self.publish_user_stopped(session_id);
         self.finish_orphan_stop(session_id, settled);
+        settled
     }
 
     /// Ends a claimed settle. A failed one re-parks only an entry a forget has
@@ -2376,24 +2380,62 @@ mod tests {
         }
     }
 
-    /// A failed append at admission leaves the entry owed and admission goes on.
+    /// Admission is refused, retryably, while the old `Stopped` is unsettled:
+    /// its write failed, or another settle holds the claim and may still
+    /// fail. No lease is installed and the entry stays owed. Once settled, a
+    /// retry admits and exactly one `Stopped` precedes the replacement.
     #[tokio::test]
     #[serial_test::serial]
-    async fn a_failed_stopped_write_at_admission_keeps_the_entry_owed() {
+    async fn admission_is_refused_until_the_orphaned_stopped_is_settled() {
         let _home = isolate_home();
-        let (inner, store, _rx, _store_tmp) = channel_sink();
-        let sink = Arc::new(CompletionAppendFailure {
-            inner,
-            fail_stopped: true,
-            failed: std::sync::atomic::AtomicBool::new(false),
-        });
-        let sup = Supervisor::new(sink.clone());
-        let id = "orphan-admit-failure";
-        lock_recover(&sup.orphan_stops).insert(id.into(), false);
-        let _reservation = admit_replacement(&sup, id).await;
-        assert!(sink.failed.load(std::sync::atomic::Ordering::SeqCst));
-        assert_eq!(lock_recover(&sup.orphan_stops).get(id), Some(&false));
-        assert_eq!(stopped_count(&store, id), 0);
+        for claim_held in [false, true] {
+            let (inner, store, _rx, _store_tmp) = channel_sink();
+            let sink = Arc::new(CompletionAppendFailure {
+                inner,
+                fail_stopped: !claim_held,
+                failed: std::sync::atomic::AtomicBool::new(false),
+            });
+            let sup = Supervisor::new(sink.clone());
+            let id = "orphan-admit-refused";
+            lock_recover(&sup.orphan_stops).insert(id.into(), claim_held);
+            let refused = sup
+                .begin_resume(
+                    id,
+                    ResumeKind::Spawn,
+                    crate::process::worker_registry::ResumeAuthority::Automatic,
+                )
+                .await;
+            assert!(
+                matches!(refused, Err(SupervisorError::TeardownPending(_))),
+                "claim_held: {claim_held}"
+            );
+            assert_eq!(
+                sink.failed.load(std::sync::atomic::Ordering::SeqCst),
+                !claim_held
+            );
+            assert!(lock_recover(&sup.lifecycle).current_lease(id).is_none());
+            assert_eq!(
+                lock_recover(&sup.orphan_stops).get(id),
+                Some(&claim_held),
+                "claim_held: {claim_held}"
+            );
+            assert_eq!(stopped_count(&store, id), 0);
+            if claim_held {
+                // The holder's write failed and re-parked the entry.
+                sup.finish_orphan_stop(id, false);
+            }
+            let _reservation = admit_replacement(&sup, id).await;
+            sup.publish_next(id, &crate::acp::state::test_support::prompt("first turn"));
+            sup.retry_pending_teardowns().await;
+            let kinds: Vec<_> = store
+                .replay_from(id, 0)
+                .into_iter()
+                .map(|(_, event)| matches!(event, Event::Stopped { .. }))
+                .collect();
+            assert_eq!(kinds.first(), Some(&true), "{kinds:?}");
+            assert_eq!(stopped_count(&store, id), 1, "claim_held: {claim_held}");
+            assert!(lock_recover(&sup.orphan_stops).is_empty());
+        }
     }
 
     /// The winner's claim is reopened for the retry when its write fails.

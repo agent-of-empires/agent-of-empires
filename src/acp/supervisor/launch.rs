@@ -177,8 +177,11 @@ impl<S: BroadcastSink> Supervisor<S> {
             None
         };
         // The prior turns' `Stopped` lands before the replacement's first event.
-        if lock_recover(&self.lifecycle).phase(session_id) == WorkerPhase::Absent {
-            self.settle_orphan_stop(session_id);
+        // Admission waits until it lands, so the drain keeps the entry owed.
+        if lock_recover(&self.lifecycle).phase(session_id) == WorkerPhase::Absent
+            && !self.settle_orphan_stop(session_id)
+        {
+            return Err(SupervisorError::TeardownPending(session_id.to_string()));
         }
         let mut table = lock_recover(&self.lifecycle);
         if authority == crate::process::worker_registry::ResumeAuthority::Explicit {

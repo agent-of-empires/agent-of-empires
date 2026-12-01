@@ -1626,6 +1626,7 @@ mod runner_exit_tests {
             claude_home: None,
             cancellation: tokio_util::sync::CancellationToken::new(),
             state: Arc::new(SessionState::default()),
+            carried_prompts: CarriedPrompts::default(),
         };
         let (tx, rx) = tokio::sync::watch::channel(None);
         tx.send(Some("exit status: 101".into())).unwrap();
