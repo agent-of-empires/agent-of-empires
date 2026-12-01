@@ -405,7 +405,7 @@ impl Shared {
     /// exact position without blocking SDK ingress on initial establishment.
     pub(super) async fn apply_replay(&self, replay: Vec<PendingIngress>) {
         for entry in replay {
-            self.apply_ingress(entry).await;
+            Box::pin(self.apply_ingress(entry)).await;
         }
     }
 
