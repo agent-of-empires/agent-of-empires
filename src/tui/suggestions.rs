@@ -888,12 +888,14 @@ impl SuggestionsView {
         }
         let pos = Position::from((col, row));
         if self.detail_area.get().contains(pos) {
+            let max = self.detail_scroll_max.get();
+            // Paging can leave the offset past the current limit; normalise it so a
+            // downward tick never moves the text up.
+            let from = self.detail_scroll.min(max);
             let target = if down {
-                self.detail_scroll
-                    .saturating_add(STEP)
-                    .min(self.detail_scroll_max.get())
+                from.saturating_add(STEP).min(max)
             } else {
-                self.detail_scroll.saturating_sub(STEP)
+                from.saturating_sub(STEP)
             };
             if target != self.detail_scroll {
                 self.detail_scroll = target;
@@ -1461,11 +1463,12 @@ impl SuggestionsView {
             (body, footer_area, list_area, detail_area)
         };
         let detail_rows: usize = detail.iter().map(|l| wrapped_line_count(l, width)).sum();
-        let visible = split(&units).3.height.saturating_sub(1) as usize;
+        let visible_before_hints = split(&units).3.height.saturating_sub(1) as usize;
         if focused && !self.help && self.detail_scroll > 0 {
             units.insert(units.len() - 2, "PgUp back".to_string());
         }
-        if focused && !self.help && detail_rows > visible + self.detail_scroll as usize {
+        if focused && !self.help && detail_rows > visible_before_hints + self.detail_scroll as usize
+        {
             units.insert(units.len() - 2, "PgDn more".to_string());
         }
         // `?` lists Esc too, so it goes first when the key line would wrap.
@@ -1475,6 +1478,8 @@ impl SuggestionsView {
         let (body, footer_area, list_area, detail_area) = split(&units);
         self.list_area.set(list_area);
         self.detail_area.set(detail_area);
+        // The hints above can add a footer row, so the limit follows the final viewport.
+        let visible = detail_area.height.saturating_sub(1) as usize;
         self.detail_scroll_max
             .set(detail_rows.saturating_sub(visible) as u16);
 
@@ -1833,6 +1838,17 @@ impl SuggestionsView {
     #[cfg(test)]
     pub(super) fn idle_for_test() -> Self {
         Self::empty()
+    }
+
+    /// The areas the last render recorded and the detail's scroll state.
+    #[cfg(test)]
+    pub(super) fn wheel_state_for_test(&self) -> (Rect, Rect, u16, u16) {
+        (
+            self.list_area.get(),
+            self.detail_area.get(),
+            self.detail_scroll,
+            self.detail_scroll_max.get(),
+        )
     }
 }
 
@@ -3090,17 +3106,49 @@ mod tests {
 
     #[test]
     fn the_wheel_scrolls_the_detail_and_moves_the_selection() {
-        let mut rig = view_with(
-            vec![item("a", None, false), item("b", None, false)],
-            idle_worker(),
-        );
-        render_text(&rig);
+        let mut long = item("a", None, false);
+        long.preview = (0..40)
+            .map(|i| format!("preview line {i}"))
+            .chain(["last preview line".to_string()])
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut rig = view_with(vec![long, item("b", None, false)], idle_worker());
+        render_sized(&rig, None, 76, 23);
         let list = rig.view.list_area.get();
         let detail = rig.view.detail_area.get();
         assert!(
             list.height > 0 && detail.height > 0,
             "the render records both areas"
         );
+        // Focused, so the paging hints are added after the first split; the limit
+        // still has to reach the last detail row.
+        let max = rig.view.detail_scroll_max.get();
+        assert!(max > 0, "a long detail scrolls");
+        rig.view.detail_scroll = max;
+        let text = render_sized(&rig, None, 76, 23);
+        assert!(text.contains("last preview line"), "{text}");
+        rig.view.detail_scroll = 0;
+
+        let detail_cell = (detail.x + 1, detail.y + 1);
+        assert!(rig.view.handle_wheel(true, detail_cell.0, detail_cell.1));
+        assert_eq!(rig.view.detail_scroll, 3);
+        assert_eq!(
+            rig.view.selected, 0,
+            "scrolling the detail leaves the selection"
+        );
+        assert!(rig.view.handle_wheel(false, detail_cell.0, detail_cell.1));
+        assert_eq!(rig.view.detail_scroll, 0);
+
+        // Paging can overshoot; the wheel then steps from the clamped end, not the
+        // invalid offset.
+        rig.view.detail_scroll = max + 8;
+        assert!(rig.view.handle_wheel(false, detail_cell.0, detail_cell.1));
+        assert_eq!(
+            rig.view.detail_scroll,
+            max.saturating_sub(3),
+            "an overshot offset clamps to the end before stepping up"
+        );
+        rig.view.detail_scroll = 0;
 
         let list_cell = (list.x + 1, list.y + 1);
         assert!(rig.view.handle_wheel(true, list_cell.0, list_cell.1));
@@ -3112,14 +3160,8 @@ mod tests {
             !rig.view.handle_wheel(true, list_cell.0, list_cell.1),
             "the last item stops the selection"
         );
-
-        rig.view.detail_scroll_max.set(9);
-        assert!(rig.view.handle_wheel(true, detail.x + 1, detail.y + 1));
-        assert_eq!(rig.view.detail_scroll, 3);
-        assert_eq!(
-            rig.view.selected, 1,
-            "scrolling the detail leaves the selection"
-        );
+        assert!(rig.view.handle_wheel(false, list_cell.0, list_cell.1));
+        assert_eq!(rig.view.selected, 0, "and back up");
     }
 
     #[test]
