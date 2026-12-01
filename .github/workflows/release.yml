@@ -154,8 +154,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.version.outputs.version }}
         run: |
-          if [ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null)" = "false" ]; then
-            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft
+          if out="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>&1)"; then
+            if [ "$out" = "false" ]; then
+              gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft
+            fi
+          elif [ "$out" != "release not found" ]; then
+            echo "::error::Could not look up release $TAG: $out"
+            exit 1
           fi
 
       - name: Create Release
