@@ -1646,12 +1646,24 @@ impl AcpState {
                     task.exit_code = exit_code;
                     task.ended_at = ended_at;
                 }
-                let running = |t: &BackgroundTaskRecord| t.status == BackgroundTaskStatus::Running;
-                let finished = self.background_tasks.iter().filter(|t| !running(t)).count();
-                for _ in MAX_FINISHED_BACKGROUND_TASKS..finished {
-                    if let Some(i) = self.background_tasks.iter().position(|t| !running(t)) {
-                        self.background_tasks.remove(i);
-                    }
+                // Workflows are capped apart from shells so they cannot evict one.
+                for workflow in [false, true] {
+                    let finished = |t: &BackgroundTaskRecord| {
+                        t.workflow == workflow && t.status != BackgroundTaskStatus::Running
+                    };
+                    let excess = self
+                        .background_tasks
+                        .iter()
+                        .filter(|t| finished(t))
+                        .count()
+                        .saturating_sub(MAX_FINISHED_BACKGROUND_TASKS);
+                    let mut drop = excess;
+                    self.background_tasks.retain(|t| {
+                        !(finished(t) && drop > 0 && {
+                            drop -= 1;
+                            true
+                        })
+                    });
                 }
             }
             Event::WorkflowRunStarted { run_id, started_at } => {

@@ -849,10 +849,13 @@ export interface BackgroundTask {
   workflow?: boolean;
 }
 
-/** Drops the oldest finished tasks beyond the cap. */
+/** Drops the oldest finished tasks beyond the cap, shells and workflows counted apart. */
 function capFinishedTasks(tasks: BackgroundTask[]): BackgroundTask[] {
-  let drop = tasks.filter((t) => t.status !== "running").length - MAX_FINISHED_BACKGROUND_TASKS;
-  return drop > 0 ? tasks.filter((t) => !(t.status !== "running" && drop-- > 0)) : tasks;
+  const finished = (t: BackgroundTask, workflow: boolean) => !!t.workflow === workflow && t.status !== "running";
+  const excess = [false, true].map((w) => tasks.filter((t) => finished(t, w)).length - MAX_FINISHED_BACKGROUND_TASKS);
+  return excess.some((n) => n > 0)
+    ? tasks.filter((t) => !([false, true] as const).some((w, i) => finished(t, w) && excess[i]-- > 0))
+    : tasks;
 }
 
 /** The shell commands among the tasks. */
