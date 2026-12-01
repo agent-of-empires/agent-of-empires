@@ -619,9 +619,21 @@ describe("applyEvent / background tasks", () => {
       state = ev(state, ++seq, start(`t${i}`));
       state = ev(state, ++seq, end(`t${i}`));
     }
-    expect(state.backgroundTasks).toHaveLength(MAX_FINISHED_BACKGROUND_TASKS + 1);
+    const shells = shellTasks(state.backgroundTasks);
+    expect(shells).toHaveLength(MAX_FINISHED_BACKGROUND_TASKS + 1);
     expect(runningIds(state)).toEqual(["open"]);
-    expect(state.backgroundTasks[1]!.taskId).toBe("t3");
+    expect(shells[1]!.taskId).toBe("t3");
+  });
+
+  it("keeps finished workflows from evicting a finished shell", () => {
+    let seq = 0;
+    let state = [start("shell"), end("shell")].reduce((s, e) => ev(s, ++seq, e), emptyAcpState());
+    for (let i = 0; i < MAX_FINISHED_BACKGROUND_TASKS + 3; i++) {
+      state = ev(state, ++seq, start(`wf${i}`, { run_id: `wf_${i}`, name: "drafts" }));
+      state = ev(state, ++seq, end(`wf${i}`));
+    }
+    expect(shellTasks(state.backgroundTasks).map((t) => t.taskId)).toEqual(["shell"]);
+    expect(state.backgroundTasks.filter((t) => t.workflow)).toHaveLength(MAX_FINISHED_BACKGROUND_TASKS);
   });
 
   it("hides workflow tasks from the shell list", () => {
