@@ -47,7 +47,6 @@ impl Instance {
         self.pending_host_env = prior.pending_host_env;
         self.launch_admission = prior.launch_admission;
         self.before_start_minted_for_launch = prior.before_start_minted_for_launch;
-        self.terminal_destination_preflight = prior.terminal_destination_preflight;
         self.pi_extension_launched = prior.pi_extension_launched;
         self.identity_publisher_launched = prior.identity_publisher_launched;
         self.file_watch = self.file_watch.take().or(prior.file_watch);
