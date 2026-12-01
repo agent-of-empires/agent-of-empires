@@ -148,7 +148,7 @@ Settings expose Theme without color-mode or idle-decay controls, field-filtered 
 A bundle configures a locked-down client with one TOML document:
 
 ```toml
-schema_version = 1
+schema_version = 2
 
 [settings.acp]
 default_agent = "claude-code"
@@ -157,13 +157,20 @@ default_agent = "claude-code"
 name = "cityhall"
 remote = "https://github.com/agent-of-empires/cityhall.git"
 default_base_branch = "main"
+
+[[mcp_servers]]
+name = "docs"
+url = "https://mcp.example.com/mcp"
+headers = { Authorization = "Bearer <token>" }
 ```
 
 Projects use git remotes, not the administrator's paths; `apply` clones into `<app_dir>/repos/<name>` and registers them. Settings are sparse section/field patches, validated like `PATCH /api/settings`.
 
 Export with `aoe cityhall export --out cityhall.toml` or **Settings > CityHall**. Exports omit host-specific/local-only fields and all credentials. Apply with `aoe cityhall apply cityhall.toml`. Application is idempotent: existing checkouts and uncommitted work stay untouched, registrations are not duplicated, and one failed clone does not stop others. Bundles set values but cannot unset them.
 
-`AOE_CITYHALL_BUNDLE_URL` fetches a bundle before config loading; `AOE_CITYHALL_BUNDLE_TOKEN` supplies its bearer token. Without a cached bundle, fetch failure aborts startup. After a successful application, later fetch failure warns and uses the cache. Malformed bundles or unknown settings remain fatal.
+`[[mcp_servers]]` entries (HTTP only) are written into the global `<app_dir>/mcp.json` at mode 0600, and the cached bundle is owner-only too. Servers the bundle added are replaced or removed on each apply; servers you added yourself are never touched, and a name clash with one fails the whole MCP section while other sections still apply. Exports never include MCP servers. A bundle with MCP servers needs `schema_version = 2` because an older aoe refuses it. A v1 bundle leaves bundle-added servers alone, and a v2 bundle with an empty list removes them all.
+
+`AOE_CITYHALL_BUNDLE_URL` fetches a bundle before config loading; `AOE_CITYHALL_BUNDLE_TOKEN` supplies its bearer token. Without a cached bundle, fetch failure aborts startup. Once a bundle has been applied (even with failed project clones), later fetch failure warns and uses the cache. Malformed bundles or unknown settings remain fatal.
 
 The serving host can compose a per-user `[git]` identity and credential for clone, pull and push. Export never writes that section.
 
