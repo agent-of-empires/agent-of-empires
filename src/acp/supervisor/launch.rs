@@ -175,7 +175,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             .as_ref()
             .is_some_and(CancellationToken::is_cancelled)
         {
-            return Err(SupervisorError::SpawnCancelled(session_id.to_string()));
+            return Err(SupervisorError::spawn_cancelled(session_id));
         }
         let admission_error = request_state.admission_error(session_id, restart.is_some());
         if let Some(error) = admission_error {
@@ -194,7 +194,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         });
         if (restart_in_progress || restart.is_some()) && !restart_authorized {
             if restart.is_some_and(|claim| claim.session_id == session_id && claim.is_cancelled()) {
-                return Err(SupervisorError::SpawnCancelled(session_id.to_string()));
+                return Err(SupervisorError::spawn_cancelled(session_id));
             }
             return Err(SupervisorError::RestartInProgress(session_id.to_string()));
         }
@@ -256,7 +256,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             Err(AdmitError::Cancelled(_reason)) => {
                 drop(table);
                 drop(_workers);
-                return Err(SupervisorError::SpawnCancelled(session_id.to_string()));
+                return Err(SupervisorError::spawn_cancelled(session_id));
             }
         };
         // A stop may have installed its fence while durable admission was
@@ -266,7 +266,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             .as_ref()
             .is_some_and(CancellationToken::is_cancelled)
         {
-            Some(SupervisorError::SpawnCancelled(session_id.to_string()))
+            Some(SupervisorError::spawn_cancelled(session_id))
         } else {
             request_state.admission_error(session_id, restart.is_some())
         };
@@ -531,10 +531,17 @@ impl<S: BroadcastSink> Supervisor<S> {
         Ok(())
     }
 
-    async fn cancelled_spawn(&self, lease: &Lease) -> SupervisorError {
-        let session_id = lease.session_id();
-        self.reap_failed_launch(lease).await;
-        SupervisorError::SpawnCancelled(session_id.to_string())
+    #[track_caller]
+    fn cancelled_spawn<'a>(
+        &'a self,
+        lease: &'a Lease,
+    ) -> impl std::future::Future<Output = SupervisorError> + 'a {
+        let site = std::panic::Location::caller();
+        async move {
+            let session_id = lease.session_id();
+            self.reap_failed_launch(lease).await;
+            SupervisorError::spawn_cancelled_at(session_id, site)
+        }
     }
 
     /// Serializes an agent's spawns until its first one finishes.
@@ -938,31 +945,35 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     /// Tear down a built worker whose install the lifecycle table refused.
-    async fn retire_refused_install(
-        &self,
-        lease: &Lease,
+    #[track_caller]
+    fn retire_refused_install<'a>(
+        &'a self,
+        lease: &'a Lease,
         refusal: InstallError,
-    ) -> SupervisorError {
-        let session_id = lease.session_id();
-        if lease.is_borrowed_attach() {
-            return SupervisorError::SpawnCancelled(session_id.to_string());
-        }
-        match refusal {
-            InstallError::Cancelled { reason } => {
-                debug!(target: "acp.supervisor", session = %session_id, %reason,
-                        "resume cancelled by a concurrent shutdown; retiring matching construction");
+    ) -> impl std::future::Future<Output = SupervisorError> + 'a {
+        let site = std::panic::Location::caller();
+        async move {
+            let session_id = lease.session_id();
+            if lease.is_borrowed_attach() {
+                return SupervisorError::spawn_cancelled_at(session_id, site);
             }
-            InstallError::Stale => {
-                warn!(target: "acp.supervisor", session = %session_id,
-                        "resume completed under a stale lease; retiring its frozen runner only");
-                lock_recover(&self.lifecycle).convert_to_stopping(lease);
-                lock_recover(&self.lifecycle).owe_sweep(lease);
+            match refusal {
+                InstallError::Cancelled { reason } => {
+                    debug!(target: "acp.supervisor", session = %session_id, %reason,
+                            "resume cancelled by a concurrent shutdown; retiring matching construction");
+                }
+                InstallError::Stale => {
+                    warn!(target: "acp.supervisor", session = %session_id,
+                            "resume completed under a stale lease; retiring its frozen runner only");
+                    lock_recover(&self.lifecycle).convert_to_stopping(lease);
+                    lock_recover(&self.lifecycle).owe_sweep(lease);
+                }
             }
+            let settlement =
+                super::teardown::tear_down_lease(&*self.process_control, lease, false).await;
+            self.settle_sweeping_if_owed(lease, settlement).await;
+            SupervisorError::spawn_cancelled_at(session_id, site)
         }
-        let settlement =
-            super::teardown::tear_down_lease(&*self.process_control, lease, false).await;
-        self.settle_sweeping_if_owed(lease, settlement).await;
-        SupervisorError::SpawnCancelled(session_id.to_string())
     }
 
     /// Reattach to a runner left by a previous daemon by dialing its socket.
@@ -1396,13 +1407,14 @@ fn stop_refusal(
     }
 }
 
+#[track_caller]
 fn admission_error(error: anyhow::Error, session_id: &str) -> SupervisorError {
     if let Some(blocked) = error.downcast_ref::<crate::session::StartBlocked>() {
         SupervisorError::Blocked(*blocked)
     } else if error.is::<crate::session::SessionGone>() {
         SupervisorError::SessionGone(session_id.to_owned())
     } else if error.is::<crate::session::LifecycleReservationError>() {
-        SupervisorError::SpawnCancelled(session_id.to_owned())
+        SupervisorError::spawn_cancelled(session_id)
     } else if error.is::<crate::session::NativeStoreUnavailable>() {
         SupervisorError::NativeStoreUnavailable
     } else {
@@ -1500,7 +1512,12 @@ pub(crate) async fn with_durable_launch<T: Send + 'static>(
                     || row.status == crate::session::Status::Stopped
                     || row.is_idle_dormant()
                 {
-                    return Err(SupervisorError::SpawnCancelled(session_id));
+                    warn!(target: "acp.supervisor", session = %session_id,
+                        stored_generation = row.lifecycle_generation,
+                        captured_generation = admission.generation,
+                        status = ?row.status, dormant = row.is_idle_dormant(),
+                        "durable launch row no longer matches admission");
+                    return Err(SupervisorError::spawn_cancelled(session_id));
                 }
                 if row.terminal_handoff.is_some()
                     || !row.is_structured()

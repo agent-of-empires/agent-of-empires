@@ -1,0 +1,198 @@
+name: Featured pins
+
+# Pins released featured plugins on `main` in their own PR, so a nightly carries
+# a new pin without waiting for the next stable release. The pinned source trees
+# are what a reviewer approves; see docs/development/releases.md.
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    # Plugin releases do not move `main`, so the schedule is the trigger that
+    # notices them; keep it well inside the nightly cadence.
+    - cron: '23 */3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Held from generation through publication: a run whose `pin` finishes late
+# must not force-push an older pin set over a newer one. Never cancel, since a
+# cancelled run can leave the pin PR branch half-pushed.
+concurrency:
+  group: featured-pins
+  cancel-in-progress: false
+
+jobs:
+  pin:
+    name: Pin featured plugin releases
+    if: github.repository == 'agent-of-empires/agent-of-empires' && github.ref == 'refs/heads/main'
+    runs-on: ${{ vars.RUNS_ON_DISABLED == 'true' && 'ubuntu-latest' || format('runs-on={0}-featured-pins-{1}/runner=2cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64/volume=80gb:125mbs/extras=s3-cache', github.run_id, github.run_attempt) }}
+    permissions:
+      contents: read
+      # The kache build cache.
+      id-token: write
+    steps:
+      # Routes actions/cache to the RunsOn S3 bucket (Magic Cache); no-op on GitHub-hosted runners.
+      - uses: runs-on/action@v2.7.1
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: $/.github/actions/rust-toolchain
+
+      - uses: $/.github/actions/kache
+        with:
+          manifest-key: featured-pins
+
+      # This job compiles a dependency tree, so it runs no git or `gh` write and
+      # holds no write credential. Public release lists need no write scope.
+      - name: Pin featured plugin releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/pin"
+          rm -rf "$OUT"
+          mkdir -p "$OUT"
+          STATUS=0
+          cargo run --locked -p aoe-featured-pins -- --summary "$OUT/pins.md" || STATUS=$?
+          # The summary is this run's explicit result: without it the command
+          # failed before pinning anything, so a nonzero status is never a
+          # partial result.
+          if [ ! -f "$OUT/pins.md" ]; then
+            echo "::error title=Featured pins::The pin command produced no result."
+            exit 1
+          fi
+          # One unpinnable upstream release must not hold back the others' pins.
+          if [ "$STATUS" -ne 0 ]; then
+            echo "::warning title=Featured pins::Pinned every release that could be hashed; the rest is retried on the next run."
+          fi
+          cp plugins/featured.toml "$OUT/featured.toml"
+
+      # Only the pinned file and its summary cross to the job that publishes:
+      # no build workspace, and no state a dependency's build script could have
+      # left behind, reaches the job holding the write credential.
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: featured-pin
+          # Named individually: the directory could also hold a file a
+          # dependency's build script left there.
+          path: |
+            ${{ runner.temp }}/pin/featured.toml
+            ${{ runner.temp }}/pin/pins.md
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Open or update the pin pull request
+    needs: pin
+    if: github.repository == 'agent-of-empires/agent-of-empires' && github.ref == 'refs/heads/main'
+    runs-on: ${{ vars.RUNS_ON_DISABLED == 'true' && 'ubuntu-latest' || format('runs-on={0}-featured-pins-publish-{1}/runner=2cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64/volume=80gb:125mbs/extras=s3-cache', github.run_id, github.run_attempt) }}
+    permissions:
+      contents: read
+    steps:
+      - uses: runs-on/action@v2.7.1
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: featured-pin
+          path: ${{ runner.temp }}/pin
+
+      - name: Open or update the pin pull request
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          BRANCH: featured-pins
+          PIN: ${{ runner.temp }}/pin
+        run: |
+          set -euo pipefail
+          cp "$PIN/featured.toml" plugins/featured.toml
+          if git diff --quiet -- plugins/featured.toml; then
+            exit 0
+          fi
+
+          # `gh pr view <branch>` also matches merged and closed PRs, and `--head`
+          # matches a fork's branch of the same name, so ask for an open PR from
+          # this repository into `main` explicitly. No `--limit`, which would keep
+          # only the newest match before the fork filter could drop it.
+          OPEN_PR="$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$BRANCH" --base main \
+            --state open --json number,isCrossRepository \
+            --jq '[.[] | select(.isCrossRepository == false)] | .[0].number // empty')"
+
+          # A run that adds nothing new must not restart the open PR's CI, but it
+          # still has to publish: a push can land and its PR creation fail, and
+          # the retry carries the same pin set.
+          if git fetch -q --depth=1 origin "$BRANCH" 2>/dev/null &&
+            git diff --quiet FETCH_HEAD -- plugins/featured.toml; then
+            echo "::notice::The pin branch already carries this pin set."
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git switch -c "$BRANCH"
+            git add plugins/featured.toml
+            # A hash is not reviewable, so the commit body names each pinned
+            # release's source tree for the reviewer who approves this PR.
+            {
+              echo "chore(plugins): pin featured plugin releases"
+              echo
+              echo "Source tree of each added pin:"
+              echo
+              cat "$PIN/pins.md"
+            } > "$RUNNER_TEMP/message.txt"
+            git commit -F "$RUNNER_TEMP/message.txt"
+            # The write credential rides this one push, not the checkout.
+            git -c 'credential.helper=!f() { echo username=x-access-token; echo password=$TOKEN; }; f' \
+              push --force origin "HEAD:$BRANCH"
+          fi
+
+          {
+            echo "## Description"
+            echo
+            echo "Pins the featured plugin releases below on \`main\`, so a nightly carries"
+            echo "a new pin without waiting for the next stable release."
+            echo
+            echo "Each line names the tagged source tree that was hashed. Read those trees,"
+            echo "diffed against that plugin's previously pinned release, before approving:"
+            echo
+            cat "$PIN/pins.md"
+            echo
+            echo "## PR Type"
+            echo
+            echo "- [x] Infrastructure / CI"
+            echo
+            echo "## Checklist"
+            echo
+            echo "- [x] New and existing tests pass"
+            echo "- [x] Documentation was updated where necessary"
+            echo
+            echo "## Test Coverage Analysis"
+            echo
+            echo "N/A: this PR changes only \`plugins/featured.toml\`, and the pinned trees"
+            echo "named above are its review subject. CI runs on this PR as usual."
+            echo
+            echo "## AI Usage"
+            echo
+            echo "- [x] AI was used"
+            echo
+            echo "**AI Model/Tool used:** the \`Featured pins\` workflow, which runs"
+            echo "\`cargo run -p aoe-featured-pins\` and opens this PR."
+          } > "$RUNNER_TEMP/body.md"
+
+          if [ -n "$OPEN_PR" ]; then
+            # The body is the review surface, so it must list the pins on the
+            # branch, including one only a later refresh added.
+            if [ "$(gh pr view "$OPEN_PR" --repo "$GITHUB_REPOSITORY" --json body --jq .body)" \
+              != "$(cat "$RUNNER_TEMP/body.md")" ]; then
+              gh pr edit "$OPEN_PR" --repo "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/body.md"
+            fi
+            echo "::notice::Updated the open pin pull request."
+            exit 0
+          fi
+          gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$BRANCH" \
+            --title "chore(plugins): pin featured plugin releases" \
+            --body-file "$RUNNER_TEMP/body.md"

@@ -668,6 +668,24 @@ mod tests {
         )
     }
 
+    #[test]
+    fn a_cityhall_managed_http_server_follows_the_capability_filter() {
+        let servers = to_acp(
+            r#"{ "mcpServers": { "managed": {
+                "type": "http", "url": "https://e/mcp",
+                "headers": { "Authorization": "Bearer x" },
+                "_aoe": { "managed_by": "cityhall" }
+            } } }"#,
+        );
+        let http = McpCapabilities::new().http(true);
+        assert_eq!(
+            names(&filter_for_capabilities(servers.clone(), &http, "t")),
+            vec!["managed"]
+        );
+        let none = McpCapabilities::new();
+        assert!(filter_for_capabilities(servers, &none, "t").is_empty());
+    }
+
     fn new_session_request(
         json: &str,
         provenance: McpProvenance,

@@ -7,7 +7,7 @@ mod dialogs;
 #[cfg(test)]
 mod file_watch_tests;
 pub(crate) use icons::get_indent;
-mod icons;
+pub(in crate::tui) mod icons;
 mod input;
 pub(crate) mod keybinds;
 mod last_prompt;

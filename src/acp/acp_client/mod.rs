@@ -288,6 +288,20 @@ struct Launch {
     state: Arc<SessionState>,
 }
 
+async fn runner_exited(exit: Option<tokio::sync::watch::Receiver<Option<String>>>) -> String {
+    let Some(mut exit) = exit else {
+        return std::future::pending().await;
+    };
+    let status = exit
+        .wait_for(Option::is_some)
+        .await
+        .map(|status| status.clone().unwrap_or_default());
+    match status {
+        Ok(status) => status,
+        Err(_) => std::future::pending().await,
+    }
+}
+
 impl Launch {
     /// Spawns the connection task in an `acp_session` span, which the
     /// per-session log tee routes by (#1864), and returns the client half.
@@ -672,7 +686,7 @@ impl AcpClient {
                 return Err(AcpError::Spawn("launch cancelled before spawning".into()));
             }
             let runner_sandbox = sandbox.as_ref().map(|(handle, _)| handle);
-            let (runner_identity, native_store) =
+            let (runner_identity, native_store, runner_exit) =
                 spawn_runner_detached(&config, &socket_path, session_id.0.clone(), runner_sandbox)
                     .await?;
             let launch = launch(sandbox, &native_store);
@@ -689,8 +703,14 @@ impl AcpClient {
                 degraded: config.degraded.is_some(),
                 state: launch.state.clone(),
             };
-            let mut client =
-                Self::connect_via_socket(socket_path, launch, None, runner_identity).await?;
+            let mut client = Self::connect_via_socket(
+                socket_path,
+                launch,
+                None,
+                runner_identity,
+                Some(runner_exit),
+            )
+            .await?;
             client.runner_pid = Some(runner_identity.pid);
             client.native_store = native_store;
             client.reattach = Some(Box::new(reattach));
@@ -740,6 +760,7 @@ impl AcpClient {
         launch: Launch,
         deadline: Option<tokio::time::Instant>,
         expected_owner: crate::acp::runner_lifecycle::RunnerIdentity,
+        runner_exit: Option<tokio::sync::watch::Receiver<Option<String>>>,
     ) -> Result<Self, AcpError> {
         let control_path = crate::process::worker::control_socket_sibling(&socket_path);
         let newborn = matches!(launch.mode, ConnectMode::Fresh { .. });
@@ -778,6 +799,12 @@ impl AcpClient {
             biased;
             _ = launch.cancellation.cancelled() => {
                 return Err(AcpError::Spawn("runner construction cancelled".into()));
+            }
+            status = runner_exited(runner_exit) => {
+                return Err(AcpError::Spawn(format!(
+                    "runner exited before attaching control socket {} ({status}); see the session log for its stderr",
+                    control_path.display()
+                )));
             }
             connected = async {
                 wait_runner_registration(&label, expected_owner, newborn, deadline).await?;
@@ -926,6 +953,7 @@ impl AcpClient {
             launch,
             deadline,
             spec.expected_owner,
+            None,
         )
         .await?;
         client.reattach = Some(Box::new(spec));
@@ -1491,5 +1519,78 @@ mod fs_roots_tests {
         let text =
             crate::acp::fs_handler::handle_read(&resources.fs_policy, "s", &root.join("f.txt"));
         assert_eq!(text.unwrap(), "in");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod runner_exit_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn runner_exited_reports_status_only_once_a_watch_sends_one() {
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        let mut exited = Box::pin(runner_exited(Some(rx)));
+        assert!(futures_util::poll!(&mut exited).is_pending());
+        tx.send(Some("exit status: 3".into())).unwrap();
+        assert_eq!(exited.await, "exit status: 3");
+
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        drop(tx);
+        assert!(futures_util::poll!(Box::pin(runner_exited(Some(rx)))).is_pending());
+        assert!(futures_util::poll!(Box::pin(runner_exited(None))).is_pending());
+    }
+
+    #[tokio::test]
+    async fn connect_fails_fast_with_exit_status_when_runner_dies_before_its_socket() {
+        let temp = tempfile::tempdir().unwrap();
+        let launch = Launch {
+            session_id: AcpSessionId("early-exit".into()),
+            mode: ConnectMode::Fresh {
+                stored_acp_session_id: None,
+                seed_history_replay: false,
+                fork_from: None,
+                prior_conversation: false,
+            },
+            cwd: temp.path().to_path_buf(),
+            additional_dirs: Vec::new(),
+            sandbox: None,
+            profile: launch_profile("claude-code", false),
+            install_binary: String::new(),
+            proxy: None,
+            source_profile: None,
+            default_effort: None,
+            default_model_config: Default::default(),
+            default_mode: None,
+            default_model: None,
+            mcp_servers: Vec::new(),
+            claude_home: None,
+            cancellation: tokio_util::sync::CancellationToken::new(),
+            state: Arc::new(SessionState::default()),
+        };
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        tx.send(Some("exit status: 101".into())).unwrap();
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            AcpClient::connect_via_socket(
+                temp.path().join("runner.sock"),
+                launch,
+                None,
+                crate::acp::runner_lifecycle::RunnerIdentity::unattested(std::process::id(), 1),
+                Some(rx),
+            ),
+        )
+        .await
+        .expect("must not wait for the control socket deadline");
+
+        let Err(AcpError::Spawn(message)) = result else {
+            panic!("expected a spawn error");
+        };
+        assert!(
+            message.contains("runner exited before attaching"),
+            "{message}"
+        );
+        assert!(message.contains("exit status: 101"), "{message}");
     }
 }
