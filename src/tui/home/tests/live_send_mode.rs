@@ -1552,6 +1552,9 @@ fn a_refused_send_keeps_its_text() {
         GoneWhilePreparing,
         /// A dialog the person didn't open is on screen while the pane is still preparing.
         InfoDialogShowing,
+        /// "Reload Failed" is on screen when the send is refused, then clears itself on
+        /// recovery; another session's send is refused meanwhile.
+        ReloadFailedShowing,
     }
     for (case, refused, refusal) in [
         (
@@ -1617,6 +1620,11 @@ fn a_refused_send_keeps_its_text() {
             Refused::InfoDialogShowing,
             "An unrelated error",
         ),
+        (
+            "reload-failed-showing",
+            Refused::ReloadFailedShowing,
+            NATIVE_UNAVAILABLE,
+        ),
     ] {
         let preparing = matches!(
             refused,
@@ -1627,9 +1635,15 @@ fn a_refused_send_keeps_its_text() {
                 | Refused::SelectedTrashedWhilePreparing
                 | Refused::GoneWhilePreparing
                 | Refused::InfoDialogShowing
+                | Refused::ReloadFailedShowing
         );
         if preparing {
-            let (mut env, native, ids) = a_pending_send(1, "hello");
+            let sessions = if matches!(refused, Refused::ReloadFailedShowing) {
+                2
+            } else {
+                1
+            };
+            let (mut env, native, ids) = a_pending_send(sessions, "hello");
             let id = ids[0].clone();
             let trashed = |row: &mut Instance| row.trashed_at = Some(crate::time::Timestamp::now());
             match refused {
@@ -1662,6 +1676,39 @@ fn a_refused_send_keeps_its_text() {
                 Refused::InfoDialogShowing => {
                     env.view.info_dialog = Some(InfoDialog::new("Error", refusal));
                     assert!(env.view.take_native_attachment().is_none(), "{case}");
+                }
+                Refused::ReloadFailedShowing => {
+                    let other = ids[1].clone();
+                    env.view.info_dialog = Some(InfoDialog::new(
+                        super::super::watchers::RELOAD_FAILED_TITLE,
+                        "x",
+                    ));
+                    env.view.session_feed.suspend_for_dashboard();
+                    assert!(env.view.take_native_attachment().is_none(), "{case}");
+                    // A second refusal replaces the first one waiting under the dialog.
+                    env.view
+                        .refuse_send(&other, LiveSendTarget::Agent, "two", "second", refusal);
+                    assert!(env.view.try_clear_recovered_reload_dialog(), "{case}");
+                    assert!(env.view.info_dialog.is_none(), "{case}");
+                    assert!(env.view.send_message_dialog.is_none(), "{case}");
+                    assert!(
+                        env.view.refused_send.is_none(),
+                        "{case}: nothing waits to reopen later"
+                    );
+                    assert!(
+                        env.view
+                            .status_flash_text()
+                            .is_some_and(|text| text.contains("wasn't sent")),
+                        "{case}: the flash says the send failed"
+                    );
+                    for (session, text) in [(&id, "hello"), (&other, "second")] {
+                        assert_eq!(
+                            send_from_dialog(&mut env, session, ""),
+                            Some(Action::SendMessage(session.clone(), text.into())),
+                            "{case}: both refused texts are their sessions' drafts"
+                        );
+                    }
+                    continue;
                 }
                 _ => unreachable!(),
             }
@@ -1776,6 +1823,10 @@ fn assert_refusal_is_the_end(env: &mut TestEnv, case: &str, refusal: &str) {
         "{case}: no send dialog reopens for a read-only row"
     );
     assert!(env.view.refused_send.is_none(), "{case}");
+    assert!(
+        env.view.send_drafts.is_empty(),
+        "{case}: a read-only row keeps no draft"
+    );
 }
 
 /// The refusal shows over a waiting send dialog, and dismissing it reopens the dialog with

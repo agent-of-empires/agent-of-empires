@@ -103,7 +103,8 @@ impl HomeView {
     }
 
     /// Shows why a send was refused before or at delivery, keeping its text for the dialog that
-    /// reopens. A dialog already on screen stays, and dismissing it reopens the send.
+    /// reopens and as the session's draft. A dialog already on screen stays, and dismissing it
+    /// reopens the send.
     pub(super) fn refuse_send(
         &mut self,
         session_id: &str,
@@ -114,6 +115,14 @@ impl HomeView {
     ) {
         if self.info_dialog.is_none() {
             self.info_dialog = Some(InfoDialog::sized_to_fit("Send Failed", refusal));
+        }
+        // The draft keeps the text if this refusal is never dismissed or another replaces it.
+        if !self
+            .get_instance(session_id)
+            .is_some_and(|inst| inst.is_trashed())
+        {
+            self.send_drafts
+                .insert((session_id.to_owned(), target.clone()), message.to_owned());
         }
         self.refused_send = Some((
             session_id.to_owned(),
