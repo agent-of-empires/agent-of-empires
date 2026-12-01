@@ -1137,6 +1137,7 @@
         "web/src/components/settings/SettingsSearch.tsx",
         "web/src/components/SettingsView.tsx",
         "web/src/components/settings/SchemaSection.tsx",
+        "web/src/components/settings/DiffSettings.tsx",
         "web/src/index.css"
       ]
     },
@@ -1150,7 +1151,9 @@
       ],
       "components": [
         "web/src/components/settings/SettingsSearch.tsx",
-        "web/src/components/settings/settingsSearchIndex.ts"
+        "web/src/components/settings/settingsSearchIndex.ts",
+        "web/src/components/settings/settingsSearchRows.ts",
+        "web/src/components/settings/settingsSidebar.ts"
       ],
       "notes": "A row is found by its label, the summary it shows, its section and its field, not by the developer description. #5838."
     },

@@ -140,6 +140,9 @@ test("Settings, its tabs, and settings search are curated to the CityHall subset
   const search = page.getByPlaceholder("Search settings...");
   await search.fill("yolo");
   await expect(page.getByTestId("settings-search-hit-sandbox-yolo_mode")).toHaveCount(0);
+  // Pages are curated too: the page that holds the field is not offered.
+  await expect(page.getByTestId("settings-search-hit-page-sandbox")).toHaveCount(0);
+  await search.fill("qqzx");
   await expect(page.getByText("No matching settings")).toBeVisible();
   await search.fill("idle");
   await expect(page.getByTestId("settings-search-hit-session-idle_auto_stop")).toHaveCount(0);
