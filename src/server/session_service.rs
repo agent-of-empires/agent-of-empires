@@ -6693,7 +6693,8 @@ ready_markers = ["ask anything"]
         assert!(inst.launches_agent_itself());
         assert_eq!(inst.ready_markers(), ["ask anything"]);
 
-        let _pane = start_terminal_pane(&inst, "echo 'ask anything'; exec sh", false);
+        let pane = start_terminal_pane(&inst, "echo 'ask anything'; exec sh", false);
+        wait_for_pane(&pane, |screen| screen.contains("ask anything"));
         assert!(
             crate::server::api::sessions::ready_agent_session_for_automatic_input(&inst)
                 .unwrap()
