@@ -997,40 +997,50 @@ fn has_nested_quantifier(pattern: &str) -> bool {
     false
 }
 
-/// Number of quantifiers (`*`, `+`, `?`, `{n}`, `{n,}`, `{n,m}`) in the pattern. A `?` that
-/// makes a quantifier lazy, and the `?` of `(?:`, do not count. Sequential overlapping
-/// quantifiers backtrack polynomially in the browser's regex engine.
-fn quantifier_count(pattern: &str) -> usize {
+/// Number of quantifiers (`*`, `+`, `?`, `{n}`, `{n,}`, `{n,m}`) in the pattern, and whether
+/// any atom carries a second one (`a+*`, `a{2}+`). A `?` that makes a quantifier lazy, and the
+/// `?` of `(?:`, do not count. Sequential overlapping quantifiers backtrack polynomially in
+/// the browser's regex engine, and a browser rejects a stacked quantifier.
+fn quantifier_stats(pattern: &str) -> (usize, bool) {
     let chars: Vec<char> = pattern.chars().collect();
     let mut count = 0;
+    let mut stacked = false;
     let mut in_class = false;
     let mut after_quantifier = false;
+    let mut after_lazy = false;
     let mut i = 0;
     while i < chars.len() {
         let mut quantifier = false;
+        let mut lazy = false;
         match chars[i] {
             '\\' => i += 1,
             _ if in_class => in_class = chars[i] != ']',
             '[' => in_class = true,
             '(' => i += usize::from(chars.get(i + 1) == Some(&'?')),
-            '?' if after_quantifier => {}
+            '?' if after_quantifier => lazy = true,
             '*' | '+' | '?' => {
                 count += 1;
+                stacked |= after_lazy;
                 quantifier = true;
             }
             '{' => {
                 if let Some(end) = brace_quantifier(&chars, i) {
                     count += 1;
+                    stacked |= after_lazy;
                     quantifier = true;
                     i = end;
                 }
             }
             _ => {}
         }
+        if quantifier && after_quantifier {
+            stacked = true;
+        }
         after_quantifier = quantifier;
+        after_lazy = lazy;
         i += 1;
     }
-    count
+    (count, stacked)
 }
 
 /// True when the pattern uses syntax the Rust `regex` crate accepts but a browser's
@@ -1158,8 +1168,16 @@ fn validate_agent_profile(
                      holds a quantifier or an alternation"
                 ),
             );
+            let (quantifiers, stacked) = quantifier_stats(pattern);
             check(
-                quantifier_count(pattern) <= AGENT_PROFILE_REGEX_QUANTIFIER_MAX,
+                !stacked,
+                format!(
+                    "agent_integrations[{i}].profile.memory_path_regex must not stack a second \
+                     quantifier on one atom (`a+*`, `a{{2}}+`)"
+                ),
+            );
+            check(
+                quantifiers <= AGENT_PROFILE_REGEX_QUANTIFIER_MAX,
                 format!(
                     "agent_integrations[{i}].profile.memory_path_regex must have at most \
                      {AGENT_PROFILE_REGEX_QUANTIFIER_MAX} quantifiers (`*`, `+`, `?`, `{{n}}`, `{{n,}}`, \
