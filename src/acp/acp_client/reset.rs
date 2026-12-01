@@ -549,7 +549,9 @@ done
             &script,
             source.replace(
                 r#"    *'"method":"session/prompt"'*)"#,
-                &format!("    *'\"method\":\"session/prompt\"'*)\n{injected}"),
+                &format!(
+                    "    *'\"method\":\"session/prompt\"'*)\n      if [ -z \"${{callbacks_sent:-}}\" ]; then\n        callbacks_sent=1\n{injected}      fi"
+                ),
             ),
         )
         .unwrap();
