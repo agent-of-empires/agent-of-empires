@@ -36,10 +36,12 @@ impl Drop for TmuxTestSession {
 /// `new-session` can't reach a server that is exiting after its last session was killed: tmux can
 /// accept that connection and then drop it ("server exited unexpectedly").
 pub(crate) fn settle_server() {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    // One budget for the probes and the retries, so a server that never answers fails here too.
+    let deadline =
+        crate::tmux::TmuxCommandDeadline::with_timeout(std::time::Duration::from_secs(5));
     loop {
-        let out = crate::tmux::tmux_query_command()
-            .args([
+        let out = deadline
+            .run(crate::tmux::tmux_query_command().args([
                 "show-options",
                 "-gv",
                 "exit-empty",
@@ -47,9 +49,8 @@ pub(crate) fn settle_server() {
                 "list-sessions",
                 "-F",
                 "x",
-            ])
-            .output()
-            .expect("run tmux");
+            ]))
+            .unwrap_or_else(|error| panic!("tmux server never settled: {error}"));
         if out.status.success() {
             // An empty server exits once this client leaves, unless exit-empty is off.
             let stdout = String::from_utf8_lossy(&out.stdout);
@@ -61,7 +62,7 @@ pub(crate) fn settle_server() {
             return;
         }
         assert!(
-            std::time::Instant::now() < deadline,
+            !deadline.remaining().is_zero(),
             "tmux server never settled: {out:?}"
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
