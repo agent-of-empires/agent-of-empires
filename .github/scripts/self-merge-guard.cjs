@@ -2,7 +2,7 @@
 // approval, so this required check decides when that is allowed.
 const SELF_MERGER = 'Seluj78';
 const BOT_REVIEWERS = ['coderabbitai[bot]', 'tessl-reviewer[bot]'];
-const FIX_TITLE = /^fix(\([^()\s]+\))?: \S/;
+const LANE_TITLE = /^(fix|test|docs)(\([^()\s]+\))?: \S/;
 const WRITE_PERMISSIONS = new Set(['admin', 'maintain', 'write']);
 
 function latestDecisions(reviews) {
@@ -23,8 +23,8 @@ function evaluate({ title, headSha, reviews, writers, unresolvedThreads }) {
   if (approved) return [];
 
   const failures = [];
-  if (!FIX_TITLE.test(title)) {
-    failures.push(`title "${title}" is not a fix: or fix(scope): conventional title`);
+  if (!LANE_TITLE.test(title)) {
+    failures.push(`title "${title}" is not a fix, test or docs conventional title`);
   }
   for (const bot of BOT_REVIEWERS) {
     if (!reviews.some(r => r.user?.login === bot && r.commit_id === headSha)) {
