@@ -830,6 +830,22 @@ impl Instance {
         Ok((container, created))
     }
 
+    /// The mount that covers the workdir (the longest container path), with the
+    /// workdir relative to it.
+    fn workspace_mount(
+        config: &crate::containers::ContainerConfig,
+    ) -> Option<(&crate::containers::container_interface::VolumeMount, &Path)> {
+        let workdir = Path::new(&config.working_dir);
+        config
+            .volumes
+            .iter()
+            .filter_map(|volume| {
+                let relative = workdir.strip_prefix(&volume.container_path).ok()?;
+                Some((volume, relative))
+            })
+            .max_by_key(|(volume, _)| volume.container_path.len())
+    }
+
     /// The workdir as the container config mounts it, with its identity: the mount
     /// source walked to the workdir, so the mount and the identity share one
     /// resolution. A root ACP does not pin then fails its check; `None` only when
@@ -840,15 +856,7 @@ impl Instance {
         crate::session::AnchoredDir,
         crate::session::DirectoryIdentity,
     )> {
-        let workdir = Path::new(&config.working_dir);
-        let (volume, relative) = config
-            .volumes
-            .iter()
-            .filter_map(|volume| {
-                let relative = workdir.strip_prefix(&volume.container_path).ok()?;
-                Some((volume, relative))
-            })
-            .max_by_key(|(volume, _)| volume.container_path.len())?;
+        let (volume, relative) = Self::workspace_mount(config)?;
         let source = Path::new(&volume.host_path);
         let mount = crate::session::AnchoredDir::open_traversal(source).ok()?;
         let dir = if relative.as_os_str().is_empty() {
@@ -1638,7 +1646,7 @@ impl Instance {
             None
         };
 
-        container_config::build_container_config(
+        let built = container_config::build_container_config(
             &self.project_path,
             sandbox,
             container_config::ContainerAgentSelection::new(
@@ -1653,7 +1661,38 @@ impl Instance {
             &self.id,
             self.workspace_info.as_ref(),
             config,
-        )
+        )?;
+        self.ensure_workspace_mount_not_overridden(&built)?;
+        Ok(built)
+    }
+
+    /// An `extra_volumes` entry can replace the workspace mount. ACP still opens the
+    /// project directory, so that launch can never match; recreating the container
+    /// with the same configuration would fail again, so name the override instead.
+    fn ensure_workspace_mount_not_overridden(
+        &self,
+        config: &crate::containers::ContainerConfig,
+    ) -> Result<()> {
+        let Some((volume, relative)) = Self::workspace_mount(config) else {
+            return Ok(());
+        };
+        let mounted = Path::new(&volume.host_path).join(relative);
+        let (Ok(mounted), Ok(project)) = (
+            mounted.canonicalize(),
+            Path::new(&self.project_path).canonicalize(),
+        ) else {
+            return Ok(());
+        };
+        if mounted != project {
+            anyhow::bail!(
+                "the workspace mount {} -> {} is overridden to {} (check `extra_volumes`); \
+                 correct it before using Recreate container, which would fail the same way",
+                project.display(),
+                volume.container_path,
+                mounted.display(),
+            );
+        }
+        Ok(())
     }
 
     fn container_transition_lock(&self) -> Result<Option<crate::session::storage::StorageFlock>> {
@@ -4300,6 +4339,37 @@ mod tests {
             .directory_identity()
             .unwrap();
         assert_eq!(identity, expected);
+    }
+
+    #[test]
+    fn an_overridden_workspace_mount_is_a_configuration_conflict() {
+        use crate::containers::container_interface::VolumeMount;
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let (project, other) = (base.join("project"), base.join("other"));
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let config = |source: &Path| crate::containers::ContainerConfig {
+            working_dir: "/workspace/project".into(),
+            volumes: vec![VolumeMount {
+                host_path: source.to_str().unwrap().into(),
+                container_path: "/workspace/project".into(),
+                read_only: false,
+            }],
+            ..Default::default()
+        };
+        let inst = Instance::new("t", project.to_str().unwrap());
+
+        inst.ensure_workspace_mount_not_overridden(&config(&project))
+            .unwrap();
+        let error = inst
+            .ensure_workspace_mount_not_overridden(&config(&other))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("extra_volumes") && error.contains("correct it"),
+            "{error}"
+        );
     }
 
     #[test]
