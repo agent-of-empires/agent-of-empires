@@ -4,10 +4,11 @@
 //! untrusted: it is shown as plain text, control characters stripped, and the
 //! prompt Enter will send is visible before it.
 
+use std::cell::Cell;
 use std::sync::mpsc::TryRecvError;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
@@ -732,6 +733,14 @@ pub(super) struct SuggestionsView {
     prepared: Option<Start>,
     selected: usize,
     detail_scroll: u16,
+    /// The list and detail rects from the last render, so the wheel can tell
+    /// which one the pointer is over. Interior-mutable: the render borrows the
+    /// view immutably.
+    list_area: Cell<Rect>,
+    detail_area: Cell<Rect>,
+    /// The detail's maximum scroll offset from the last render, so a wheel step
+    /// stops at its end.
+    detail_scroll_max: Cell<u16>,
     show_dismissed: bool,
     /// The `?` key list replaces the list and detail.
     help: bool,
@@ -764,6 +773,9 @@ impl SuggestionsView {
             prepared: None,
             selected: 0,
             detail_scroll: 0,
+            list_area: Cell::new(Rect::default()),
+            detail_area: Cell::new(Rect::default()),
+            detail_scroll_max: Cell::new(0),
             show_dismissed: false,
             help: false,
             preparing: None,
@@ -864,6 +876,45 @@ impl SuggestionsView {
     fn select(&mut self, index: usize) {
         self.selected = index.min(self.order.len().saturating_sub(1));
         self.detail_scroll = 0;
+    }
+
+    /// Routes a wheel tick with the pointer at `(col, row)`: the detail scrolls
+    /// under it, and anywhere else in the pane moves the selection, like Home's
+    /// list. At the detail's ends the tick carries on into the selection.
+    pub(super) fn handle_wheel(&mut self, down: bool, col: u16, row: u16) -> bool {
+        const STEP: u16 = 3;
+        if self.help {
+            return false;
+        }
+        let pos = Position::from((col, row));
+        if self.detail_area.get().contains(pos) {
+            let max = self.detail_scroll_max.get();
+            // Paging can leave the offset past the current limit; normalise it so a
+            // downward tick never moves the text up.
+            let from = self.detail_scroll.min(max);
+            let target = if down {
+                from.saturating_add(STEP).min(max)
+            } else {
+                from.saturating_sub(STEP)
+            };
+            if target != self.detail_scroll {
+                self.detail_scroll = target;
+                return true;
+            }
+        }
+        if self.order.is_empty() {
+            return false;
+        }
+        let next = if down {
+            (self.selected + 1).min(self.order.len() - 1)
+        } else {
+            self.selected.saturating_sub(1)
+        };
+        if next == self.selected {
+            return false;
+        }
+        self.select(next);
+        true
     }
 
     /// `block` says why the daemon refuses mutations, or `None` when it allows them.
@@ -1412,11 +1463,12 @@ impl SuggestionsView {
             (body, footer_area, list_area, detail_area)
         };
         let detail_rows: usize = detail.iter().map(|l| wrapped_line_count(l, width)).sum();
-        let visible = split(&units).3.height.saturating_sub(1) as usize;
+        let visible_before_hints = split(&units).3.height.saturating_sub(1) as usize;
         if focused && !self.help && self.detail_scroll > 0 {
             units.insert(units.len() - 2, "PgUp back".to_string());
         }
-        if focused && !self.help && detail_rows > visible + self.detail_scroll as usize {
+        if focused && !self.help && detail_rows > visible_before_hints + self.detail_scroll as usize
+        {
             units.insert(units.len() - 2, "PgDn more".to_string());
         }
         // `?` lists Esc too, so it goes first when the key line would wrap.
@@ -1424,6 +1476,18 @@ impl SuggestionsView {
             units.retain(|unit| unit != "Esc back");
         }
         let (body, footer_area, list_area, detail_area) = split(&units);
+        // The divider row is drawn above the text, so only the rect below it holds
+        // the detail and counts as the detail for the wheel.
+        let detail_text = Rect {
+            y: detail_area.y + 1,
+            height: detail_area.height.saturating_sub(1),
+            ..detail_area
+        };
+        self.list_area.set(list_area);
+        self.detail_area.set(detail_text);
+        // The hints above can add a footer row, so the limit follows the final viewport.
+        self.detail_scroll_max
+            .set(detail_rows.saturating_sub(detail_text.height as usize) as u16);
 
         if self.help {
             let key_width = self
@@ -1477,11 +1541,7 @@ impl SuggestionsView {
                 Paragraph::new(detail)
                     .wrap(Wrap { trim: false })
                     .scroll((self.detail_scroll, 0)),
-                Rect {
-                    y: detail_area.y + 1,
-                    height: detail_area.height.saturating_sub(1),
-                    ..detail_area
-                },
+                detail_text,
             );
         }
         footer.insert(0, Line::from(""));
@@ -1788,6 +1848,17 @@ impl SuggestionsView {
     #[cfg(test)]
     pub(super) fn idle_for_test() -> Self {
         Self::empty()
+    }
+
+    /// The areas the last render recorded and the detail's scroll state.
+    #[cfg(test)]
+    pub(super) fn wheel_state_for_test(&self) -> (Rect, Rect, u16, u16) {
+        (
+            self.list_area.get(),
+            self.detail_area.get(),
+            self.detail_scroll,
+            self.detail_scroll_max.get(),
+        )
     }
 }
 
@@ -3042,6 +3113,78 @@ mod tests {
         });
         rig.view.sync(&rig.store);
         assert_eq!(rig.view.selected_key().unwrap().1, "b");
+    }
+
+    #[test]
+    fn the_wheel_scrolls_the_detail_and_moves_the_selection() {
+        let mut long = item("a", None, false);
+        long.preview = (0..40)
+            .map(|i| format!("preview line {i}"))
+            .chain(["last preview line".to_string()])
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut rig = view_with(vec![long, item("b", None, false)], idle_worker());
+        render_sized(&rig, None, 76, 23);
+        let list = rig.view.list_area.get();
+        let detail = rig.view.detail_area.get();
+        assert!(
+            list.height > 0 && detail.height > 0,
+            "the render records both areas"
+        );
+        assert_eq!(
+            detail.y,
+            list.y + list.height + 1,
+            "the divider row above the text is not the detail"
+        );
+        // Focused, so the paging hints are added after the first split; the limit
+        // still has to reach the last detail row.
+        let max = rig.view.detail_scroll_max.get();
+        assert!(max > 0, "a long detail scrolls");
+        rig.view.detail_scroll = max;
+        let text = render_sized(&rig, None, 76, 23);
+        assert!(text.contains("last preview line"), "{text}");
+        rig.view.detail_scroll = 0;
+
+        let detail_cell = (detail.x + 1, detail.y + 1);
+        assert!(rig.view.handle_wheel(true, detail_cell.0, detail_cell.1));
+        assert_eq!(rig.view.detail_scroll, 3);
+        assert_eq!(
+            rig.view.selected, 0,
+            "scrolling the detail leaves the selection"
+        );
+        assert!(rig.view.handle_wheel(false, detail_cell.0, detail_cell.1));
+        assert_eq!(rig.view.detail_scroll, 0);
+
+        // Paging can overshoot; the wheel then steps from the clamped end, not the
+        // invalid offset.
+        rig.view.detail_scroll = max + 8;
+        assert!(rig.view.handle_wheel(false, detail_cell.0, detail_cell.1));
+        assert_eq!(
+            rig.view.detail_scroll,
+            max.saturating_sub(3),
+            "an overshot offset clamps to the end before stepping up"
+        );
+        rig.view.detail_scroll = 0;
+
+        let list_cell = (list.x + 1, list.y + 1);
+        assert!(rig.view.handle_wheel(true, list_cell.0, list_cell.1));
+        assert_eq!(
+            rig.view.selected, 1,
+            "the wheel over the list moves the selection"
+        );
+        assert!(
+            !rig.view.handle_wheel(true, list_cell.0, list_cell.1),
+            "the last item stops the selection"
+        );
+        assert!(rig.view.handle_wheel(false, list_cell.0, list_cell.1));
+        assert_eq!(rig.view.selected, 0, "and back up");
+
+        assert!(rig.view.handle_wheel(true, detail.x + 1, detail.y - 1));
+        assert_eq!(
+            rig.view.selected, 1,
+            "the divider row above the text moves the selection"
+        );
+        assert_eq!(rig.view.detail_scroll, 0);
     }
 
     #[test]
