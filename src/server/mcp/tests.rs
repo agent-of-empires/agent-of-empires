@@ -2351,85 +2351,136 @@ async fn send_to_parent_is_listed_and_delivers_only_for_a_live_parent() {
 #[tokio::test]
 #[serial_test::serial]
 async fn mcp_send_attributes_the_authenticated_calling_session() {
-    let _guard = crate::session::test_support::isolate_app_dir();
-    let parent = structured_session("mcp-attr-parent");
-    let mut child = structured_session("mcp-attr-child");
-    child.parent_session_id = Some(parent.id.clone());
-    let peer = structured_session("mcp-attr-peer");
-    let other = structured_session("mcp-attr-other");
-    let (parent_id, child_id) = (parent.id.clone(), child.id.clone());
-    let (peer_id, other_id) = (peer.id.clone(), other.id.clone());
-    let (app, state, secret) =
-        seeded_app_with_secret(vec![parent, child, peer, other], false).await;
-    // A turn in flight queues the next send, so each case targets its own session.
-    let mut _cmds = Vec::new();
-    for id in [&parent_id, &peer_id, &other_id] {
-        _cmds.push(
-            state
-                .acp_supervisor
-                .test_insert_worker_cmd_recording(id)
-                .await,
-        );
-    }
-    let forged = json!({"origin_session": "forged", "sender": "forged"});
-    let with_forged = |mut args: Value| {
-        args.as_object_mut()
-            .unwrap()
-            .extend(forged.as_object().unwrap().clone());
-        args
-    };
+    use crate::acp::supervisor::test_support::managed::with_managed_configuration;
 
-    // (text, tool, arguments, target, caller, expected sender)
-    let cases = [
-        (
-            "via send",
-            "send",
-            json!({"session_id": peer_id, "message": "via send"}),
-            &peer_id,
-            Some(&child_id),
-            Some(child_id.clone()),
-        ),
-        (
-            "via parent",
-            "send_to_parent",
-            json!({"message": "via parent"}),
-            &parent_id,
-            Some(&child_id),
-            Some(child_id.clone()),
-        ),
-        (
-            "no caller",
-            "send",
-            json!({"session_id": other_id, "message": "no caller"}),
-            &other_id,
-            None,
-            None,
-        ),
-    ];
-    for (text, tool, arguments, target, caller, expected) in cases {
-        let arguments = with_forged(arguments);
-        let sent = match caller {
-            Some(caller) => {
-                let result = rpc_as(&app, &secret, caller, tools_call(3, tool, arguments)).await;
-                assert_ne!(result["isError"], json!(true), "{text}: {result}");
-                result["structuredContent"].clone()
-            }
-            None => call(&app, tool, arguments).await,
-        };
-        assert!(sent["seq"].is_u64(), "{text}: {sent}");
-        let origin_session = state
-            .acp_event_store
-            .replay_from(target, 0)
-            .unwrap()
-            .into_iter()
-            .find_map(|stored| match stored.event.as_ref() {
-                crate::acp::Event::UserPromptSent {
-                    text: t,
-                    origin_session,
-                    ..
-                } if t == text => Some(origin_session.clone()),
-                _ => None,
-            });
-        assert_eq!(origin_session, Some(expected), "{text}");
-    }
+    let directory = tempfile::tempdir().unwrap();
+    let secret = std::sync::Arc::new(
+        crate::server::session_credential::McpSessionSecret::load_or_generate(
+            &directory.path().join("mcp_session_secret"),
+        )
+        .unwrap(),
+    );
+    let configured_secret = secret.clone();
+    with_managed_configuration(
+        move |state| {
+            state.web_config.mcp_enabled = true;
+            state.allowed_hosts = vec!["localhost".into()];
+            state.allowed_origins.clear();
+            state.token_manager = std::sync::Arc::new(crate::server::TokenManager::new(
+                Some(TOKEN.into()),
+                std::time::Duration::from_secs(3600),
+            ));
+            state.mcp_session_secret = Some(configured_secret);
+        },
+        |scope| {
+            Box::pin(async move {
+                let mut parent =
+                    test_support::managed_control_session(scope, "attr-parent", "claude", None)
+                        .await;
+                let mut peer =
+                    test_support::managed_control_session(scope, "attr-peer", "claude", None).await;
+                let mut other =
+                    test_support::managed_control_session(scope, "attr-other", "claude", None)
+                        .await;
+                let parent_id = parent.id().to_owned();
+                let peer_id = peer.id().to_owned();
+                let other_id = other.id().to_owned();
+                let state = parent.state.clone();
+                let mut child = structured_session("mcp-attr-child");
+                child.parent_session_id = Some(parent_id.clone());
+                child.source_profile = state
+                    .instances
+                    .read()
+                    .await
+                    .iter()
+                    .find(|row| row.id == parent_id)
+                    .unwrap()
+                    .source_profile
+                    .clone();
+                let child_id = child.id.clone();
+                crate::session::Storage::open_reference(&child.source_profile)
+                    .unwrap()
+                    .update(|rows, _| {
+                        rows.push(child.clone());
+                        Ok(())
+                    })
+                    .unwrap();
+                state.instances.write().await.push(child);
+                test_support::refresh_canonical_metadata_for_test(&state).await;
+                let app = test_support::build_router_for_test(state.clone());
+                let forged = json!({"origin_session": "forged", "sender": "forged"});
+                let with_forged = |mut args: Value| {
+                    args.as_object_mut()
+                        .unwrap()
+                        .extend(forged.as_object().unwrap().clone());
+                    args
+                };
+
+                // (text, tool, arguments, target, caller, expected sender)
+                let cases = [
+                    (
+                        "via send",
+                        "send",
+                        json!({"session_id": peer_id, "message": "via send"}),
+                        &peer_id,
+                        Some(&child_id),
+                        Some(child_id.clone()),
+                    ),
+                    (
+                        "via parent",
+                        "send_to_parent",
+                        json!({"message": "via parent"}),
+                        &parent_id,
+                        Some(&child_id),
+                        Some(child_id.clone()),
+                    ),
+                    (
+                        "no caller",
+                        "send",
+                        json!({"session_id": other_id, "message": "no caller"}),
+                        &other_id,
+                        None,
+                        None,
+                    ),
+                ];
+                for (text, tool, arguments, target, caller, expected) in cases {
+                    let arguments = with_forged(arguments);
+                    let sent = match caller {
+                        Some(caller) => {
+                            let result =
+                                rpc_as(&app, &secret, caller, tools_call(3, tool, arguments)).await;
+                            assert_ne!(result["isError"], json!(true), "{text}: {result}");
+                            result["structuredContent"].clone()
+                        }
+                        None => call(&app, tool, arguments).await,
+                    };
+                    assert!(sent["seq"].is_u64(), "{text}: {sent}");
+                    let receiver = match text {
+                        "via send" => &mut peer,
+                        "via parent" => &mut parent,
+                        _ => &mut other,
+                    };
+                    assert_eq!(
+                        receiver.next_prompt().await["params"]["prompt"][0]["text"],
+                        text
+                    );
+                    let origin_session = state
+                        .acp_event_store
+                        .replay_from(target, 0)
+                        .unwrap()
+                        .into_iter()
+                        .find_map(|stored| match stored.event.as_ref() {
+                            crate::acp::Event::UserPromptSent {
+                                text: t,
+                                origin_session,
+                                ..
+                            } if t == text => Some(origin_session.clone()),
+                            _ => None,
+                        });
+                    assert_eq!(origin_session, Some(expected), "{text}");
+                }
+            })
+        },
+    )
+    .await;
 }

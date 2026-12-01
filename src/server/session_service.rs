@@ -9419,89 +9419,86 @@ ready_markers = ["ask anything"]
     #[tokio::test]
     #[serial_test::serial]
     async fn session_sender_is_recorded_on_immediate_and_drained_prompts() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let sent = |service: &Arc<SessionService>, id: &str| {
-            service
-                .acp_event_store
-                .replay_from(id, 0)
-                .unwrap()
-                .into_iter()
-                .find_map(|stored| match stored.event.as_ref() {
-                    crate::acp::Event::UserPromptSent {
-                        origin_plugin,
-                        origin_session,
-                        ..
-                    } => Some((origin_plugin.clone(), origin_session.clone())),
-                    _ => None,
-                })
-        };
-        let expected = (None, Some("peer-1".to_string()));
+        use crate::acp::supervisor::test_support::managed::with_managed;
+        use crate::server::test_support::managed_control_session;
+        with_managed(|scope| {
+            Box::pin(async move {
+                let sent = |service: &Arc<SessionService>, id: &str| {
+                    service
+                        .acp_event_store
+                        .replay_from(id, 0)
+                        .unwrap()
+                        .into_iter()
+                        .find_map(|stored| match stored.event.as_ref() {
+                            crate::acp::Event::UserPromptSent {
+                                origin_plugin,
+                                origin_session,
+                                ..
+                            } => Some((origin_plugin.clone(), origin_session.clone())),
+                            _ => None,
+                        })
+                };
+                let expected = (None, Some("peer-1".to_string()));
+                let mut live =
+                    managed_control_session(scope, "sender-immediate", "claude", None).await;
+                let id = live.id().to_owned();
+                let service = live.state.session_service.clone();
+                let caller = SessionCaller::Session {
+                    session_id: "peer-1".into(),
+                };
+                service
+                    .send_turn(
+                        &caller,
+                        &id,
+                        SendTurnRequest {
+                            resume_authority:
+                                crate::process::worker_registry::ResumeAuthority::Explicit,
+                            resume_reservation: None,
+                            text: "hello",
+                            attachments: &[],
+                            woke_idle_dormant: false,
+                            prompt_ids: Vec::new(),
+                            synthesized: false,
+                            origin_session: None,
+                            no_revive: false,
+                            origin: crate::daemon::PromptOrigin::Mcp,
+                        },
+                    )
+                    .await
+                    .unwrap_or_else(|e| panic!("{e}"));
+                assert_eq!(sent(&service, &id), Some(expected.clone()));
+                assert_eq!(
+                    live.next_prompt().await["params"]["prompt"][0]["text"],
+                    "hello"
+                );
 
-        let id = "session-sender-immediate";
-        let service = crate::server::test_support::build_test_app_state(vec![structured_idle_row(
-            id, "claude",
-        )])
-        .session_service
-        .clone();
-        let _recorded = service
-            .acp_supervisor
-            .test_insert_worker_cmd_recording(id)
-            .await;
-        let _live = save_agent_record(id, "claude", true);
-        let caller = SessionCaller::Session {
-            session_id: "peer-1".into(),
-        };
-        service
-            .send_turn(
-                &caller,
-                id,
-                SendTurnRequest {
-                    resume_authority: crate::process::worker_registry::ResumeAuthority::Explicit,
-                    resume_reservation: None,
-                    text: "hello",
-                    attachments: &[],
-                    woke_idle_dormant: false,
-                    prompt_ids: Vec::new(),
-                    synthesized: false,
-                    origin_session: None,
-                    no_revive: false,
-                    origin: crate::daemon::PromptOrigin::Mcp,
-                },
-            )
-            .await
-            .unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(sent(&service, id), Some(expected.clone()));
-        crate::process::worker_registry::delete(id).ok();
-
-        let id = "session-sender-drain";
-        let service = crate::server::test_support::build_test_app_state(vec![structured_idle_row(
-            id, "claude",
-        )])
-        .session_service
-        .clone();
-        let _recorded = service
-            .acp_supervisor
-            .test_insert_worker_cmd_recording(id)
-            .await;
-        let _live = save_agent_record(id, "claude", true);
-        service
-            .enqueue_prompt(
-                id,
-                "a".into(),
-                "queued".into(),
-                vec![],
-                None,
-                QueueSender {
-                    plugin: None,
-                    session: Some("peer-1".into()),
-                    origin: crate::daemon::PromptOrigin::Mcp,
-                },
-            )
-            .await
-            .unwrap();
-        service.drain_queued_prompts_once(id).await;
-        assert_eq!(sent(&service, id), Some(expected));
-        crate::process::worker_registry::delete(id).ok();
+                let mut live = managed_control_session(scope, "sender-drain", "claude", None).await;
+                let id = live.id().to_owned();
+                let service = live.state.session_service.clone();
+                service
+                    .enqueue_prompt(
+                        &id,
+                        "a".into(),
+                        "queued".into(),
+                        vec![],
+                        None,
+                        QueueSender {
+                            plugin: None,
+                            session: Some("peer-1".into()),
+                            origin: crate::daemon::PromptOrigin::Mcp,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                service.drain_queued_prompts_once(&id).await;
+                assert_eq!(sent(&service, &id), Some(expected));
+                assert_eq!(
+                    live.next_prompt().await["params"]["prompt"][0]["text"],
+                    "queued"
+                );
+            })
+        })
+        .await;
     }
 
     /// A session-sent row drained on a plugin-created session keeps the creator's caller (mode
@@ -9509,49 +9506,65 @@ ready_markers = ["ask anything"]
     #[tokio::test]
     #[serial_test::serial]
     async fn draining_a_session_row_keeps_the_creator_caller() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let id = "session-sender-plugin-drain";
-        let mut row = structured_idle_row(id, "claude");
-        row.created_by_plugin = Some("cron".into());
-        row.acp_mode_id = Some("plan".into());
-        let service = crate::server::test_support::build_test_app_state(vec![row])
-            .session_service
-            .clone();
-        let cmds = service
-            .acp_supervisor
-            .test_insert_worker_cmd_recording(id)
-            .await;
-        let _live = save_agent_record(id, "claude", true);
-        service
-            .enqueue_prompt(
-                id,
-                "a".into(),
-                "queued".into(),
-                vec![],
-                None,
-                QueueSender {
-                    plugin: None,
-                    session: Some("peer-1".into()),
-                    origin: crate::daemon::PromptOrigin::Mcp,
-                },
-            )
-            .await
-            .unwrap();
-        service.drain_queued_prompts_once(id).await;
-        assert!(cmds.lock().unwrap().contains(&"set_mode"));
-        let sender = service
-            .acp_event_store
-            .replay_from(id, 0)
-            .unwrap()
-            .into_iter()
-            .find_map(|stored| match stored.event.as_ref() {
-                crate::acp::Event::UserPromptSent { origin_session, .. } => {
-                    Some(origin_session.clone())
-                }
-                _ => None,
-            });
-        assert_eq!(sender, Some(Some("peer-1".to_string())));
-        crate::process::worker_registry::delete(id).ok();
+        use crate::acp::supervisor::test_support::managed::with_managed;
+        use crate::server::test_support::managed_control_session;
+        with_managed(|scope| {
+            Box::pin(async move {
+                let mut live =
+                    managed_control_session(scope, "sender-plugin", "claude", None).await;
+                let id = live.id().to_owned();
+                let service = live.state.session_service.clone();
+                let configure = |row: &mut Instance| {
+                    row.created_by_plugin = Some("cron".into());
+                    row.acp_mode_id = Some("plan".into());
+                };
+                let mut instances = live.state.instances.write().await;
+                let row = instances.iter_mut().find(|row| row.id == id).unwrap();
+                crate::session::Storage::open_reference(&row.source_profile)
+                    .unwrap()
+                    .update(|rows, _| {
+                        configure(rows.iter_mut().find(|stored| stored.id == id).unwrap());
+                        Ok(())
+                    })
+                    .unwrap();
+                configure(row);
+                drop(instances);
+                service
+                    .enqueue_prompt(
+                        &id,
+                        "a".into(),
+                        "queued".into(),
+                        vec![],
+                        None,
+                        QueueSender {
+                            plugin: None,
+                            session: Some("peer-1".into()),
+                            origin: crate::daemon::PromptOrigin::Mcp,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                service.drain_queued_prompts_once(&id).await;
+                assert_eq!(
+                    live.next_prompt().await["params"]["prompt"][0]["text"],
+                    "queued"
+                );
+                assert_eq!(live.observed_mode().as_deref(), Some("plan"));
+                let sender = service
+                    .acp_event_store
+                    .replay_from(&id, 0)
+                    .unwrap()
+                    .into_iter()
+                    .find_map(|stored| match stored.event.as_ref() {
+                        crate::acp::Event::UserPromptSent { origin_session, .. } => {
+                            Some(origin_session.clone())
+                        }
+                        _ => None,
+                    });
+                assert_eq!(sender, Some(Some("peer-1".to_string())));
+            })
+        })
+        .await;
     }
 
     #[test]
