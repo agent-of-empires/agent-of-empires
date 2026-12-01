@@ -1216,6 +1216,7 @@ async fn handle_live_ws_inner(
         // produces no pane output.
         #[cfg(unix)]
         let mut pane_size: Option<(u16, u16)> = None;
+        let mut pane_history: Option<u32> = None;
         // Pane count of the window, re-probed at most once per PANE_COUNT_PROBE_INTERVAL
         // while the grid path or the snapshot observer is in use.
         #[cfg(unix)]
@@ -1435,10 +1436,11 @@ async fn handle_live_ws_inner(
                     // A moved pane keeps its id and stays capturable, so the cached
                     // target and the observer are rebound when pane 0 changes.
                     if let Some(probe) = probed {
-                        if size_changed(pane_size, probe.size) {
+                        if changed(pane_size, probe.size) || changed(pane_history, probe.history) {
                             dirty = true;
                         }
                         pane_size = Some(probe.size);
+                        pane_history = Some(probe.history);
                         if pane0.as_deref().is_some_and(|p| p != probe.pane0) {
                             pane0 = None;
                             dirty = true;
@@ -2343,7 +2345,7 @@ fn window_pane_probe(tmux_name: &str) -> Option<PaneProbe> {
         "-t",
         &target,
         "-F",
-        "#{pane_index} #{pane_id} #{pane_width} #{pane_height}",
+        "#{pane_index} #{pane_id} #{pane_width} #{pane_height} #{history_size}",
     ]);
     let deadline = crate::tmux::TmuxCommandDeadline::new();
     let out = deadline.run(&mut command).ok()?;
@@ -2354,38 +2356,42 @@ fn window_pane_probe(tmux_name: &str) -> Option<PaneProbe> {
 }
 
 /// The session's first window: its pane count, the id of its lowest pane and
-/// that pane's (width, height).
+/// that pane's (width, height) and scrollback line count. A resize or a
+/// `clear-history` changes a capture with no pane output, so both are probed.
 #[cfg(unix)]
 #[derive(Debug, PartialEq, Eq)]
 struct PaneProbe {
     count: u16,
     pane0: String,
     size: (u16, u16),
+    history: u32,
 }
 
-/// A size differing from a previously probed one means a resize happened.
+/// A value differing from a previously probed one means the pane changed.
 #[cfg(unix)]
-fn size_changed(previous: Option<(u16, u16)>, now: (u16, u16)) -> bool {
+fn changed<T: PartialEq>(previous: Option<T>, now: T) -> bool {
     previous.is_some_and(|p| p != now)
 }
 
 #[cfg(unix)]
 fn parse_pane_probe(stdout: &str) -> Option<PaneProbe> {
-    let panes: Vec<(u32, &str, (u16, u16))> = stdout
+    let panes: Vec<(u32, &str, (u16, u16), u32)> = stdout
         .lines()
         .filter_map(|line| {
             let mut fields = line.split_whitespace();
             let index = fields.next()?.parse().ok()?;
             let id = fields.next().filter(|id| id.starts_with('%'))?;
             let size = (fields.next()?.parse().ok()?, fields.next()?.parse().ok()?);
-            Some((index, id, size))
+            let history = fields.next()?.parse().ok()?;
+            Some((index, id, size, history))
         })
         .collect();
-    let (_, pane0, size) = panes.iter().min_by_key(|(index, ..)| *index)?;
+    let (_, pane0, size, history) = panes.iter().min_by_key(|(index, ..)| *index)?;
     Some(PaneProbe {
         count: u16::try_from(panes.len()).ok()?,
         pane0: (*pane0).to_string(),
         size: *size,
+        history: *history,
     })
 }
 
@@ -3093,28 +3099,33 @@ mod tests {
     #[test]
     fn parse_pane_probe_picks_the_lowest_pane_index() {
         assert_eq!(
-            parse_pane_probe("2 %9 40 12\n0 %4 80 24\n1 %7 40 12\n"),
+            parse_pane_probe("2 %9 40 12 0\n0 %4 80 24 7\n1 %7 40 12 0\n"),
             Some(PaneProbe {
                 count: 3,
                 pane0: "%4".into(),
                 size: (80, 24),
+                history: 7,
             })
         );
         assert_eq!(parse_pane_probe(""), None);
-        // A line without a full geometry is skipped.
+        // A line without a full geometry or history size is skipped.
         assert_eq!(parse_pane_probe("0 %4 80\n"), None);
+        assert_eq!(parse_pane_probe("0 %4 80 24\n"), None);
     }
 
     #[cfg(unix)]
     #[test]
-    fn size_changed_needs_a_previous_probe_and_a_different_size() {
+    fn changed_needs_a_previous_probe_and_a_different_value() {
         for (previous, now, want) in [
             (None, (80, 24), false),
             (Some((80, 24)), (80, 24), false),
             (Some((80, 24)), (100, 24), true),
             (Some((80, 24)), (80, 30), true),
         ] {
-            assert_eq!(size_changed(previous, now), want, "{previous:?} {now:?}");
+            assert_eq!(changed(previous, now), want, "{previous:?} {now:?}");
+        }
+        for (previous, now, want) in [(None, 0, false), (Some(5), 5, false), (Some(5), 0, true)] {
+            assert_eq!(changed(previous, now), want, "{previous:?} {now:?}");
         }
     }
 
@@ -3192,6 +3203,59 @@ mod tests {
         assert_eq!(probe.count, 1);
         // The old pane still answers, which is why the cache alone cannot notice.
         run(&["capture-pane", "-p", "-t", &first]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn probe_sees_clear_history_on_an_idle_pane() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        if crate::tmux::tmux_command().arg("-V").output().is_err() {
+            eprintln!("Skipping test: tmux unavailable");
+            return;
+        }
+        let session = crate::tmux::test_helpers::TmuxTestSession::new("aoe_test_ws_history");
+        let name = session.name().to_string();
+        let mut args: Vec<String> = [
+            "new-session",
+            "-d",
+            "-s",
+            &name,
+            "-x",
+            "80",
+            "-y",
+            "24",
+            "i=0; while [ $i -lt 100 ]; do echo $i; i=$((i+1)); done; exec sleep 30",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        crate::tmux::utils::append_pane_base_index_args(&mut args, &name);
+        assert!(crate::tmux::tmux_command()
+            .args(&args)
+            .output()
+            .expect("new-session")
+            .status
+            .success());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let filled = loop {
+            let probe = window_pane_probe(&name).expect("probe");
+            if probe.history > 0 {
+                break probe;
+            }
+            assert!(Instant::now() < deadline, "no history accumulated");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let out = crate::tmux::tmux_command()
+            .args(["clear-history", "-t", &filled.pane0])
+            .output()
+            .expect("clear-history");
+        assert!(out.status.success());
+
+        let cleared = window_pane_probe(&name).expect("probe after clear");
+        assert_eq!(cleared.history, 0);
+        assert!(changed(Some(filled.history), cleared.history));
+        assert_eq!(cleared.size, filled.size);
     }
 
     #[cfg(unix)]
