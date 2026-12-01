@@ -3423,6 +3423,12 @@ impl Instance {
         })
     }
 
+    /// Whether this launch can adopt a captured conversation at all, so the
+    /// capture is worth probing for.
+    pub(super) fn can_recover_launch_child(&self) -> bool {
+        self.resume_intent.is_default() || self.conversation_state().awaits_fork_child()
+    }
+
     /// Whether an unattended capture may adopt `sid` as this launch's
     /// conversation: always under `Default`, and under a pending fork only for
     /// its child, never the parent.

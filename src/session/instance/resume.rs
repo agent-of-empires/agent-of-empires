@@ -395,6 +395,9 @@ impl Instance {
     }
 
     pub(super) fn capture_resume_launch_target_in(&mut self, stores: CaptureStorage<'_>) {
+        if !self.can_recover_launch_child() {
+            return;
+        }
         if let Some(observation) = self.capture_freshest_conversation_in(stores) {
             if self.recovers_launch_child(Some(&observation.sid)) {
                 self.apply_conversation_observation(&observation);
