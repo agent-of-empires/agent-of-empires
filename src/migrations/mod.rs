@@ -559,6 +559,10 @@ fn run_migrations_inner(
             info!(target: "migrations", version, name, duration_ms = start.elapsed().as_millis() as u64, "migration completed");
         }
     }
+    // A run that just executed v002 already probed Docker.
+    if current >= 2 {
+        v002_seed_sandbox_from_volumes::retry(announce)?;
+    }
     if announce {
         run_explicit_recovery(transaction, serve)?;
     }

@@ -1,12 +1,12 @@
 //! Migration v002: seed the shared sandbox directories from the legacy named
 //! Docker volumes that used to hold agent auth. Files already present in a
 //! sandbox dir win, so a dir `sync_agent_config` has populated is safe. The
-//! volumes are left in place for the user to remove. A missing, stopped or slow
-//! Docker skips the import so it never blocks startup. A probe that does not
-//! answer in time skips the import for good: the runner stamps v002 and does
-//! not retry on later starts, so the volumes stay for a manual import.
+//! volumes are left in place for the user to remove. A missing or stopped
+//! Docker skips the import and drops a pending one, as on the first run. A probe that does not answer in time records
+//! `PENDING_FILE` instead of blocking startup; [`retry`] repeats the import on
+//! later starts up to `STARTUP_RETRIES` timeouts, then only on `aoe migrate`.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -15,6 +15,9 @@ use tracing::{info, warn};
 use crate::process::run_with_timeout;
 
 const DOCKER_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Holds the number of timed-out probes for an import still owed.
+const PENDING_FILE: &str = ".v002_volume_import_pending";
+const STARTUP_RETRIES: u32 = 3;
 
 /// Mapping from legacy named volume to the host-relative sandbox directory.
 struct VolumeMigration {
@@ -46,23 +49,21 @@ const VOLUME_MIGRATIONS: &[VolumeMigration] = &[
     },
 ];
 
-/// Check whether Docker is available and the daemon is running. A missing
-/// binary or a failing `docker info` means there is nothing to import. A probe
-/// that does not answer within `timeout` skips the import with a warning. The
-/// runner then stamps v002, so the import is not retried on later starts.
-fn docker_available(timeout: Duration) -> bool {
+enum Docker {
+    Running,
+    /// Missing binary or failing `docker info`: nothing to import.
+    Unavailable,
+    TimedOut,
+}
+
+/// Probe Docker with `docker info`, bounded by `timeout`.
+fn probe_docker(timeout: Duration) -> Docker {
     let mut cmd = Command::new("docker");
     cmd.arg("info").stdin(Stdio::null());
     match run_with_timeout(&mut cmd, timeout) {
-        Ok(Some(o)) => o.status.success(),
-        Ok(None) => {
-            warn!(
-                target: "migrations",
-                "Skipped the legacy volume import: `docker info` did not answer within {timeout:?}"
-            );
-            false
-        }
-        Err(_) => false,
+        Ok(Some(o)) if o.status.success() => Docker::Running,
+        Ok(None) => Docker::TimedOut,
+        _ => Docker::Unavailable,
     }
 }
 
@@ -176,15 +177,66 @@ fn merge_into(src: &Path, dest: &Path) -> Result<u32> {
 }
 
 pub fn run() -> Result<()> {
-    run_with_probe_timeout(DOCKER_PROBE_TIMEOUT)
+    run_in(&crate::session::get_app_dir()?, DOCKER_PROBE_TIMEOUT)
 }
 
-fn run_with_probe_timeout(probe_timeout: Duration) -> Result<()> {
-    if !docker_available(probe_timeout) {
-        info!("Docker not available, skipping volume migration");
+/// Retry an import a slow Docker deferred. Startup gives up after
+/// `STARTUP_RETRIES` timeouts; an `explicit` run (`aoe migrate`) always tries.
+pub(super) fn retry(explicit: bool) -> Result<()> {
+    retry_in(
+        &crate::session::get_app_dir()?,
+        explicit,
+        DOCKER_PROBE_TIMEOUT,
+    )
+}
+
+fn retry_in(app_dir: &Path, explicit: bool, probe_timeout: Duration) -> Result<()> {
+    let Some(attempts) = pending_attempts(app_dir)? else {
+        return Ok(());
+    };
+    if !explicit && attempts >= STARTUP_RETRIES {
+        warn!(
+            target: "migrations",
+            "The legacy Docker volume import timed out {attempts} times; run `aoe migrate` to retry it"
+        );
         return Ok(());
     }
+    run_in(app_dir, probe_timeout)
+}
 
+fn pending_attempts(app_dir: &Path) -> Result<Option<u32>> {
+    let path = app_dir.join(PENDING_FILE);
+    match std::fs::read_to_string(&path) {
+        Ok(content) => Ok(Some(content.trim().parse().unwrap_or(0))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("Failed to read {}", path.display())),
+    }
+}
+
+fn run_in(app_dir: &Path, probe_timeout: Duration) -> Result<()> {
+    let pending = app_dir.join(PENDING_FILE);
+    match probe_docker(probe_timeout) {
+        Docker::TimedOut => {
+            let attempts = pending_attempts(app_dir)?.unwrap_or(0) + 1;
+            crate::session::atomic_write(&pending, attempts.to_string().as_bytes())?;
+            warn!(
+                target: "migrations",
+                "Deferred the legacy volume import: `docker info` did not answer within {probe_timeout:?}; a later start retries it"
+            );
+            return Ok(());
+        }
+        Docker::Unavailable => info!("Docker not available, skipping volume migration"),
+        Docker::Running => import()?,
+    }
+    match std::fs::remove_file(&pending) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(error).with_context(|| format!("Failed to remove {}", pending.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn import() -> Result<()> {
     let Some(home) = dirs::home_dir() else {
         info!("Cannot determine home directory, skipping volume migration");
         return Ok(());
@@ -308,30 +360,78 @@ mod tests {
         (bin, guard)
     }
 
+    fn marker(app: &Path) -> Option<String> {
+        std::fs::read_to_string(app.join(PENDING_FILE)).ok()
+    }
+
     #[test]
     #[serial]
-    fn docker_probe_timeout_skips_the_import_and_a_failing_probe_does_too() {
-        let (bin, _guard) = fake_docker(
+    fn a_timed_out_probe_defers_the_import_to_a_later_start() {
+        let app = TempDir::new().unwrap();
+        let (bin, guard) = fake_docker(
             "d=$(dirname \"$0\")\ntouch \"$d/started\"\nsleep 20\ntouch \"$d/finished\"",
         );
         let started = bin.path().join("started");
         let finished = bin.path().join("finished");
         let _diag = crate::test_diag::on_panic("docker probe timeout", || {
             format!(
-                "started={} finished={}",
+                "started={} finished={} marker={:?}",
                 started.exists(),
-                finished.exists()
+                finished.exists(),
+                marker(app.path())
             )
         });
 
         let start = Instant::now();
-        run_with_probe_timeout(Duration::from_secs(2)).unwrap();
+        run_in(app.path(), Duration::from_secs(2)).unwrap();
         let elapsed = start.elapsed();
         assert!(elapsed < Duration::from_secs(10), "run took {elapsed:?}");
         assert!(started.exists(), "the fake docker never ran");
         assert!(!finished.exists(), "run waited for the fake docker");
+        assert_eq!(marker(app.path()).as_deref(), Some("1"));
 
+        retry_in(app.path(), false, Duration::from_secs(2)).unwrap();
+        assert_eq!(marker(app.path()).as_deref(), Some("2"));
+        drop(guard);
+
+        // `docker info` answers, no volume exists, and alpine is local.
+        let (_bin, _guard) = fake_docker(
+            "case \"$1\" in info) exit 0;; image) [ \"$3\" = alpine ];; *) exit 1;; esac",
+        );
+        retry_in(app.path(), false, Duration::from_secs(5)).unwrap();
+        assert_eq!(marker(app.path()), None);
+    }
+
+    #[test]
+    #[serial]
+    fn an_unavailable_docker_skips_the_import_and_drops_a_pending_one() {
+        let app = TempDir::new().unwrap();
         let (_bin, _guard) = fake_docker("exit 1");
-        run_with_probe_timeout(Duration::from_secs(5)).unwrap();
+        run_in(app.path(), Duration::from_secs(5)).unwrap();
+        assert_eq!(marker(app.path()), None);
+
+        std::fs::write(app.path().join(PENDING_FILE), "1").unwrap();
+        retry_in(app.path(), false, Duration::from_secs(5)).unwrap();
+        assert_eq!(marker(app.path()), None);
+    }
+
+    #[test]
+    #[serial]
+    fn startup_retries_need_a_marker_and_stop_at_the_cap() {
+        let app = TempDir::new().unwrap();
+        let (bin, _guard) = fake_docker("touch \"$(dirname \"$0\")/called\"\nexit 1");
+        let called = bin.path().join("called");
+
+        retry_in(app.path(), false, Duration::from_secs(5)).unwrap();
+        assert!(!called.exists(), "retried without a marker");
+
+        std::fs::write(app.path().join(PENDING_FILE), STARTUP_RETRIES.to_string()).unwrap();
+        retry_in(app.path(), false, Duration::from_secs(5)).unwrap();
+        assert!(!called.exists(), "startup retried past the cap");
+        assert_eq!(marker(app.path()), Some(STARTUP_RETRIES.to_string()));
+
+        retry_in(app.path(), true, Duration::from_secs(5)).unwrap();
+        assert!(called.exists(), "`aoe migrate` did not retry");
+        assert_eq!(marker(app.path()), None);
     }
 }
