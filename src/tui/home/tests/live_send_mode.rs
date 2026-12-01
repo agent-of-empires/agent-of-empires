@@ -1845,7 +1845,7 @@ fn assert_reopens_with_hello(
 }
 
 /// A send the person's own action supersedes keeps its text without a dialog: the next send
-/// dialog for that session opens with it, or the one already open for it receives it.
+/// dialog for that session opens with it, and one already open for it receives it too.
 #[test]
 #[serial]
 fn a_superseded_send_keeps_its_text_as_a_draft() {
@@ -1861,6 +1861,7 @@ fn a_superseded_send_keeps_its_text_as_a_draft() {
         OpeningTheSendDialogAgain,
         TypingInTheSendDialogAgain,
         TypingAfterAMultiLineSend,
+        TypingThenMovingTheCursor,
     }
     for (case, by, sent_text) in [
         ("select-another-row", By::SelectingAnotherRow, "hello"),
@@ -1887,10 +1888,18 @@ fn a_superseded_send_keeps_its_text_as_a_draft() {
             By::TypingAfterAMultiLineSend,
             "hello\nworld\nmore!",
         ),
+        // The cursor stays inside the typing, not just at its end.
+        (
+            "send-dialog-again-cursor-inside-typing",
+            By::TypingThenMovingTheCursor,
+            "hello\nmo!re",
+        ),
     ] {
         let typed = matches!(
             by,
-            By::TypingInTheSendDialogAgain | By::TypingAfterAMultiLineSend
+            By::TypingInTheSendDialogAgain
+                | By::TypingAfterAMultiLineSend
+                | By::TypingThenMovingTheCursor
         );
         let old = if matches!(by, By::TypingAfterAMultiLineSend) {
             "hello\nworld"
@@ -1916,12 +1925,18 @@ fn a_superseded_send_keeps_its_text_as_a_draft() {
             }
             By::OpeningTheSendDialogAgain
             | By::TypingInTheSendDialogAgain
-            | By::TypingAfterAMultiLineSend => {
+            | By::TypingAfterAMultiLineSend
+            | By::TypingThenMovingTheCursor => {
                 env.view
                     .open_send_dialog_for(id.clone(), &id, LiveSendTarget::Agent, None);
                 if typed {
                     let dialog = env.view.send_message_dialog.as_mut().expect("open");
                     dialog.handle_paste("more");
+                    if matches!(by, By::TypingThenMovingTheCursor) {
+                        for _ in 0..2 {
+                            let _ = dialog.handle_key(key(KeyCode::Left));
+                        }
+                    }
                 }
             }
         }
@@ -1931,13 +1946,30 @@ fn a_superseded_send_keeps_its_text_as_a_draft() {
             "{case}: a superseded send shows nothing"
         );
         let sent = if typed || matches!(by, By::OpeningTheSendDialogAgain) {
-            assert!(
-                env.view.send_drafts.is_empty(),
-                "{case}: the open dialog took the text"
+            assert_eq!(
+                env.view
+                    .send_drafts
+                    .get(&(id.clone(), LiveSendTarget::Agent))
+                    .map(String::as_str),
+                Some(old),
+                "{case}: the open dialog took the text, and it is the draft too"
             );
             if typed {
                 let dialog = env.view.send_message_dialog.as_mut().expect("open");
                 dialog.handle_paste("!");
+            } else {
+                assert!(
+                    env.view
+                        .send_message_dialog
+                        .as_ref()
+                        .is_some_and(|dialog| !dialog.is_empty()),
+                    "{case}: the open dialog holds the text"
+                );
+                // Esc closes the dialog; the draft brings the text back.
+                let _ = env.view.handle_key(key(KeyCode::Esc), None);
+                assert!(env.view.send_message_dialog.is_none(), "{case}");
+                env.view
+                    .open_send_dialog_for(id.clone(), &id, LiveSendTarget::Agent, None);
             }
             env.view.handle_key(key(KeyCode::Enter), None)
         } else {
@@ -1960,8 +1992,8 @@ fn a_superseded_send_keeps_its_text_as_a_draft() {
 
 /// A session's send draft is its own: another session's dialog opens without it, a submitted
 /// send takes it (so a delivered one leaves none, and a superseded one puts it back once), and
-/// it goes when the row is trashed or purged. A paste that opens the dialog goes on the line
-/// after the draft.
+/// it goes when the row is trashed or purged, not when another profile is shown. A paste that
+/// opens the dialog goes on the line after the draft.
 #[test]
 #[serial]
 fn a_send_draft_belongs_to_its_session_until_sent() {
@@ -1973,6 +2005,7 @@ fn a_send_draft_belongs_to_its_session_until_sent() {
         "paste-opener",
         "row-trashed",
         "row-purged",
+        "row-in-another-profile",
     ] {
         let (mut env, mut native, ids) = a_pending_send(2, "hello");
         let (id, other) = (ids[0].clone(), ids[1].clone());
@@ -2038,11 +2071,21 @@ fn a_send_draft_belongs_to_its_session_until_sent() {
                 );
             }
             "paste-opener" => {
-                env.view.open_send_dialog_for(
-                    id.clone(),
-                    &id,
-                    LiveSendTarget::Agent,
-                    Some("status?"),
+                // Terminal view: an Agent paste needs a live tmux pane to resolve a target,
+                // and unit tests have none. The draft is the terminal pane's.
+                env.view.view_mode = ViewMode::Terminal;
+                env.view.select_session_by_id(&id);
+                env.view
+                    .send_drafts
+                    .insert((id.clone(), LiveSendTarget::Terminal), "hello".into());
+                env.view.handle_paste("status?");
+                assert_eq!(
+                    (
+                        env.view.pending_send_session.as_deref(),
+                        &env.view.pending_send_target
+                    ),
+                    (Some(id.as_str()), &LiveSendTarget::Terminal),
+                    "{case}: the paste opens the selected session's dialog"
                 );
                 let sent = env.view.handle_key(key(KeyCode::Enter), None);
                 assert!(
@@ -2074,6 +2117,51 @@ fn a_send_draft_belongs_to_its_session_until_sent() {
                 );
                 let sent = send_from_dialog(&mut env, &id, "x");
                 assert!(typed_only(&sent, &id), "{case}: {sent:?}");
+            }
+            "row-in-another-profile" => {
+                let SessionFeedResult::Snapshot(mut snapshot) =
+                    super::session_feed_tests::daemon_snapshot(&env.view, &id, "Idle")
+                else {
+                    unreachable!()
+                };
+                let rows = snapshot.contents.sessions.clone();
+                let next = std::sync::Arc::make_mut(&mut snapshot);
+                next.contents.sessions[0].profile = "elsewhere".into();
+                env.view.active_profile = Some(next.contents.sessions[1].profile.clone());
+                env.view
+                    .session_feed
+                    .publish_for_test(SessionFeedResult::Snapshot(snapshot));
+                env.view.apply_session_feed();
+                assert!(
+                    env.view.get_instance(&id).is_none() && env.view.get_instance(&other).is_some(),
+                    "{case}: the snapshot applied and left the row out of this profile"
+                );
+                assert_eq!(
+                    env.view.send_drafts.get(&draft_key).map(String::as_str),
+                    Some("hello"),
+                    "{case}: the draft stays with its live row"
+                );
+                // Back in the row's profile, a newer snapshot shows it again and the draft sends.
+                env.view.active_profile = Some(rows[0].profile.clone());
+                let back = super::fixture_snapshot(
+                    rows,
+                    "test",
+                    "test",
+                    env.view.session_feed.next_revision_for_test(),
+                );
+                env.view
+                    .session_feed
+                    .publish_for_test(SessionFeedResult::Snapshot(std::sync::Arc::new(back)));
+                env.view.apply_session_feed();
+                assert!(
+                    env.view.get_instance(&id).is_some(),
+                    "{case}: the row is back"
+                );
+                let sent = send_from_dialog(&mut env, &id, "");
+                assert!(
+                    matches!(&sent, Some(Action::SendMessage(session, message)) if *session == id && message == "hello"),
+                    "{case}: {sent:?}"
+                );
             }
             _ => unreachable!(),
         }

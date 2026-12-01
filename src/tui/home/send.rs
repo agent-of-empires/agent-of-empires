@@ -124,9 +124,9 @@ impl HomeView {
     }
 
     /// Keeps the text of a send dropped before delivery: a refusal reopens its dialog, and a
-    /// superseded send goes into the send dialog already open for it, or else becomes the
-    /// session's draft for that target. An open dialog that already holds typed text gets the
-    /// old text on the line above it, so neither is lost and the cursor stays put.
+    /// superseded send becomes the session's draft for that target, and also goes into the send
+    /// dialog already open for it. An open dialog that already holds typed text gets the old
+    /// text on the line above it, so neither is lost and the cursor stays put.
     pub(super) fn keep_unsent(
         &mut self,
         session_id: &str,
@@ -147,11 +147,11 @@ impl HomeView {
                         dialog.handle_paste(message)
                     }
                     Some(dialog) if open_for_it => dialog.prepend_line(message),
-                    _ => {
-                        self.send_drafts
-                            .insert((session_id.to_owned(), target), message.to_owned());
-                    }
+                    _ => {}
                 }
+                // The draft outlives the open dialog, so closing it with Esc keeps the text.
+                self.send_drafts
+                    .insert((session_id.to_owned(), target), message.to_owned());
             }
         }
     }

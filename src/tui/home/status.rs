@@ -894,10 +894,17 @@ impl HomeView {
                                     self.instances.keys().map(String::as_str).collect();
                                 self.structured_pending_approvals
                                     .retain(|id, _| ids.contains(id.as_str()));
-                                let instances = &self.instances;
-                                self.send_drafts.retain(|(id, _), _| {
-                                    instances.get(id).is_some_and(|inst| !inst.is_trashed())
-                                });
+                                // Every profile's rows, not just the shown ones: a draft
+                                // goes only with its row.
+                                let live: std::collections::HashSet<_> = snapshot
+                                    .contents
+                                    .sessions
+                                    .iter()
+                                    .filter(|row| row.trashed_at.is_none())
+                                    .map(|row| row.id.as_str())
+                                    .collect();
+                                self.send_drafts
+                                    .retain(|(id, _), _| live.contains(id.as_str()));
                                 self.repository_order
                                     .clone_from(&snapshot.contents.repository_order);
                                 self.refresh_projection_presentation();
