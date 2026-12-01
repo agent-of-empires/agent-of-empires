@@ -33,8 +33,8 @@
         "primitive_schema_version": {
           "type": "integer",
           "format": "uint32",
-          "minimum": 2,
-          "maximum": 2
+          "minimum": 3,
+          "maximum": 3
         }
       },
       "additionalProperties": false,
@@ -51,8 +51,8 @@
         "v": {
           "type": "integer",
           "format": "uint32",
-          "minimum": 2,
-          "maximum": 2
+          "minimum": 3,
+          "maximum": 3
         },
         "key": {
           "type": "string",
@@ -308,7 +308,7 @@
       ]
     },
     "BackgroundTask": {
-      "description": "A background task. `started` is also the renewal and holds a task lease for\n`ttl_ms`; `ended` releases it and takes no `ttl_ms`.",
+      "description": "A background task. `started` is also the renewal and holds a task lease for\n`ttl_ms`; `ended` releases it, takes no `ttl_ms` and may carry the outcome.",
       "type": "object",
       "properties": {
         "id": {
@@ -326,6 +326,23 @@
           "format": "uint64",
           "minimum": 1,
           "maximum": 3600000
+        },
+        "status": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskOutcome"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "exit_code": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int32"
         }
       },
       "additionalProperties": false,
@@ -340,6 +357,16 @@
       "enum": [
         "started",
         "ended"
+      ]
+    },
+    "TaskOutcome": {
+      "description": "How an ended background task finished.",
+      "type": "string",
+      "enum": [
+        "completed",
+        "failed",
+        "stopped",
+        "killed"
       ]
     },
     "WorkflowRun": {
