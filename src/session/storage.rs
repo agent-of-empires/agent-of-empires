@@ -2312,9 +2312,14 @@ impl Storage {
         };
         let existing = match &target {
             Some(target) => target.read_recovery_bytes(),
-            None => match fs::read(path) {
+            None => match fs::metadata(path) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                other => other.map(Some).map_err(anyhow::Error::from),
+                Err(e) => Err(e.into()),
+                // A FIFO would block the read forever.
+                Ok(metadata) if !metadata.is_file() => {
+                    Err(anyhow::anyhow!("quarantine file is not a regular file"))
+                }
+                Ok(_) => fs::read(path).map(Some).map_err(anyhow::Error::from),
             },
         };
         existing
@@ -5680,6 +5685,36 @@ mod tests {
 
         assert!(result.is_err(), "update must fail closed");
         assert_eq!(fs::read(&storage.sessions_path)?, before);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn test_update_fails_instead_of_blocking_on_fifo_quarantine() -> Result<()> {
+        let temp = tempdir()?;
+        let _guard = setup_test_home(temp.path());
+        let storage = Storage::new_unwatched("test-quarantine-fifo")?;
+        seed_storage_rows(&storage, &[Instance::new("alpha", "/tmp/alpha")])?;
+        nix::unistd::mkfifo(
+            &storage
+                .sessions_path
+                .with_file_name("sessions.corrupt.jsonl"),
+            nix::sys::stat::Mode::S_IRWXU,
+        )?;
+        let mut rows: Vec<serde_json::Value> =
+            serde_json::from_str(&fs::read_to_string(&storage.sessions_path)?)?;
+        rows.push(serde_json::json!({ "title": "corrupt-new" }));
+        fs::write(&storage.sessions_path, serde_json::to_vec_pretty(&rows)?)?;
+
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(storage.update(|_, _| Ok(())).is_err());
+        });
+        let failed = finished
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("update blocked on the FIFO");
+        assert!(failed, "a FIFO sidecar must be refused");
         Ok(())
     }
 
