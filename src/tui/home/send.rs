@@ -103,8 +103,8 @@ impl HomeView {
     }
 
     /// Shows why a send was refused before or at delivery, keeping its text for the dialog that
-    /// reopens and as the session's draft. A dialog already on screen stays, and dismissing it
-    /// reopens the send.
+    /// reopens, in a send dialog already open for the session, and as the session's draft. A
+    /// dialog already on screen stays, and dismissing it reopens the send.
     pub(super) fn refuse_send(
         &mut self,
         session_id: &str,
@@ -121,6 +121,7 @@ impl HomeView {
             .get_instance(session_id)
             .is_some_and(|inst| inst.is_trashed())
         {
+            self.merge_into_open_send_dialog(session_id, &target, message);
             self.send_drafts
                 .insert((session_id.to_owned(), target.clone()), message.to_owned());
         }
@@ -149,19 +150,28 @@ impl HomeView {
                 self.refuse_send(session_id, target, &title, message, refusal);
             }
             Dropped::Superseded => {
-                let open_for_it = self.pending_send_session.as_deref() == Some(session_id)
-                    && self.pending_send_target == target;
-                match self.send_message_dialog.as_mut() {
-                    Some(dialog) if open_for_it && dialog.is_empty() => {
-                        dialog.handle_paste(message)
-                    }
-                    Some(dialog) if open_for_it => dialog.prepend_line(message),
-                    _ => {}
-                }
+                self.merge_into_open_send_dialog(session_id, &target, message);
                 // The draft outlives the open dialog, so closing it with Esc keeps the text.
                 self.send_drafts
                     .insert((session_id.to_owned(), target), message.to_owned());
             }
+        }
+    }
+
+    /// Puts `message` into the send dialog open for this session and target, if any. An empty
+    /// dialog takes it; typed text gets it on the line above, with the cursor kept.
+    fn merge_into_open_send_dialog(
+        &mut self,
+        session_id: &str,
+        target: &live_send::LiveSendTarget,
+        message: &str,
+    ) {
+        let open_for_it = self.pending_send_session.as_deref() == Some(session_id)
+            && &self.pending_send_target == target;
+        match self.send_message_dialog.as_mut() {
+            Some(dialog) if open_for_it && dialog.is_empty() => dialog.handle_paste(message),
+            Some(dialog) if open_for_it => dialog.prepend_line(message),
+            _ => {}
         }
     }
 
@@ -203,7 +213,8 @@ impl HomeView {
                 return;
             }
             if self.send_message_dialog.is_some() {
-                // A dialog opened for this session since the refusal already holds the draft.
+                // A dialog open for this session already holds the text: the refusal put it into
+                // one open before it, and one opened since is pre-filled from the draft.
                 let for_it = self.pending_send_session.as_deref() == Some(session_id.as_str())
                     && self.pending_send_target == target;
                 if !for_it {

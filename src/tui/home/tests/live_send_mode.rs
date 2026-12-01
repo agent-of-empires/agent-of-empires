@@ -1559,6 +1559,9 @@ fn a_refused_send_keeps_its_text() {
         SendDialogOpenedBehind,
         /// Another session's send dialog is opened behind the refusal.
         OtherSendDialogOpenedBehind,
+        /// A paste opens this session's send dialog while the pane prepares, and the native
+        /// grant changes before the next reconcile, so the send is refused under that dialog.
+        SendDialogOpenedBefore,
     }
     for (case, refused, refusal) in [
         (
@@ -1639,6 +1642,11 @@ fn a_refused_send_keeps_its_text() {
             Refused::OtherSendDialogOpenedBehind,
             NATIVE_UNAVAILABLE,
         ),
+        (
+            "send-dialog-opened-before-the-refusal",
+            Refused::SendDialogOpenedBefore,
+            NATIVE_UNAVAILABLE,
+        ),
     ] {
         let preparing = matches!(
             refused,
@@ -1652,6 +1660,7 @@ fn a_refused_send_keeps_its_text() {
                 | Refused::ReloadFailedShowing
                 | Refused::SendDialogOpenedBehind
                 | Refused::OtherSendDialogOpenedBehind
+                | Refused::SendDialogOpenedBefore
         );
         if preparing {
             let sessions = if matches!(
@@ -1696,22 +1705,34 @@ fn a_refused_send_keeps_its_text() {
                     env.view.info_dialog = Some(InfoDialog::new("Error", refusal));
                     assert!(env.view.take_native_attachment().is_none(), "{case}");
                 }
-                Refused::SendDialogOpenedBehind | Refused::OtherSendDialogOpenedBehind => {
+                Refused::SendDialogOpenedBehind
+                | Refused::OtherSendDialogOpenedBehind
+                | Refused::SendDialogOpenedBefore => {
+                    // handle_paste isn't gated on the info dialog and doesn't reconcile; its
+                    // Agent route needs a live pane, so open the dialog the way it would.
+                    let (owner, paste) = match refused {
+                        Refused::OtherSendDialogOpenedBehind => (ids[1].clone(), "x"),
+                        _ => (id.clone(), "more"),
+                    };
+                    let open = |env: &mut TestEnv| {
+                        env.view.open_send_dialog_for(
+                            owner.clone(),
+                            &owner,
+                            LiveSendTarget::Agent,
+                            Some(paste),
+                        )
+                    };
+                    let before = matches!(refused, Refused::SendDialogOpenedBefore);
+                    if before {
+                        open(&mut env);
+                    }
+                    // The revoke is checked before the open dialog would supersede the send.
                     env.view.session_feed.suspend_for_dashboard();
                     assert!(env.view.take_native_attachment().is_none(), "{case}");
                     assert!(env.view.info_dialog.is_some(), "{case}: the refusal shows");
-                    // handle_paste isn't gated on the info dialog; its Agent route needs a
-                    // live pane, so open the dialog the way it would, with the pasted text.
-                    let (owner, paste) = match refused {
-                        Refused::SendDialogOpenedBehind => (id.clone(), "more"),
-                        _ => (ids[1].clone(), "x"),
-                    };
-                    env.view.open_send_dialog_for(
-                        owner.clone(),
-                        &owner,
-                        LiveSendTarget::Agent,
-                        Some(paste),
-                    );
+                    if !before {
+                        open(&mut env);
+                    }
                     let _ = env.view.handle_key(key(KeyCode::Enter), None);
                     assert!(
                         env.view.info_dialog.is_none(),
