@@ -5488,6 +5488,10 @@ mod tests {
                 !tools.is_empty() && !suppress
             );
             assert!(
+                app.home.telemetry_consent_dialog.is_none(),
+                "first run asks about telemetry inside the welcome, never before it"
+            );
+            assert!(
                 !Config::load_or_warn().app_state.has_seen_welcome,
                 "answering the welcome marks it seen, not opening it"
             );

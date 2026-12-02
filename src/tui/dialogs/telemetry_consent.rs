@@ -82,7 +82,7 @@ impl TelemetryConsentDialog {
         let dnt = crate::telemetry::do_not_track();
         let block = super::toned_dialog_block(" Usage telemetry ", theme.accent, theme.accent);
         let (_, inner) =
-            super::render_dialog_frame(frame, area, 76, if dnt { 13 } else { 17 }, block);
+            super::render_dialog_frame(frame, area, 74, if dnt { 7 } else { 9 }, block);
 
         if dnt {
             let chunks = Layout::default()
@@ -103,35 +103,16 @@ impl TelemetryConsentDialog {
                 Constraint::Length(1),
                 Constraint::Length(1),
                 Constraint::Length(1),
-                Constraint::Length(1),
             ])
             .split(inner);
 
         let body = Paragraph::new(vec![
             Line::from(Span::styled(
-                "Help improve aoe with anonymous usage telemetry?",
+                "Share anonymous usage counts to help improve aoe?",
                 Style::default().fg(theme.title).bold(),
             )),
-            Line::from(""),
             Line::from(Span::styled(
-                "It shows us how aoe is actually used, so we can prioritize the",
-                Style::default().fg(theme.text),
-            )),
-            Line::from(Span::styled(
-                "features that matter most. Off by default.",
-                Style::default().fg(theme.text),
-            )),
-            Line::from(""),
-            Line::from(Span::styled(
-                "When on, aoe sends anonymous counts only: sessions, agents and",
-                Style::default().fg(theme.text),
-            )),
-            Line::from(Span::styled(
-                "models, your aoe version, and OS. Never prompts, paths, names,",
-                Style::default().fg(theme.text),
-            )),
-            Line::from(Span::styled(
-                "branch names, or commands.",
+                "Counts only: sessions, agents, version, OS. Never prompts or paths.",
                 Style::default().fg(theme.text),
             )),
         ])
@@ -141,21 +122,13 @@ impl TelemetryConsentDialog {
         // chunks[1] is a one-row gap between the body and the buttons.
         self.render_buttons(frame, chunks[2], theme);
 
-        // With no default focus, say how to choose, or the inert Enter is a
-        // dead end.
+        // With no default focus, say how to choose, or the inert Enter is a dead end.
         let keys = Paragraph::new(Span::styled(
-            "←/→ or Tab to choose, then Enter to confirm",
+            "←/→ choose · Enter confirm · change later with `aoe telemetry`",
             Style::default().fg(theme.hint).italic(),
         ))
         .alignment(Alignment::Center);
         frame.render_widget(keys, chunks[3]);
-
-        let hint = Paragraph::new(Span::styled(
-            "Change it any time under Settings, or with `aoe telemetry`.",
-            Style::default().fg(theme.dimmed),
-        ))
-        .alignment(Alignment::Center);
-        frame.render_widget(hint, chunks[4]);
     }
 
     fn render_dnt(&mut self, frame: &mut Frame, body_area: Rect, footer: Rect, theme: &Theme) {
@@ -164,19 +137,13 @@ impl TelemetryConsentDialog {
         self.decline_button_area = Rect::default();
         let body = Paragraph::new(vec![
             Line::from(Span::styled(
-                "DO_NOT_TRACK is set in your environment.",
-                Style::default().fg(theme.accent).bold(),
-            )),
-            Line::from(""),
-            Line::from(Span::styled(
-                "Telemetry stays off and no install id is generated. You can",
-                Style::default().fg(theme.text),
+                "DO_NOT_TRACK is set, so telemetry stays off.",
+                Style::default().fg(theme.title).bold(),
             )),
             Line::from(Span::styled(
-                "unset DO_NOT_TRACK and opt in under Settings if you change",
+                "Unset it and opt in under Settings if you change your mind.",
                 Style::default().fg(theme.text),
             )),
-            Line::from(Span::styled("your mind.", Style::default().fg(theme.text))),
         ])
         .wrap(Wrap { trim: false });
         frame.render_widget(body, body_area);
