@@ -3,9 +3,9 @@
 // with a fix, test or docs title) needs this check to stand in for review.
 // Outside the lane the check passes and the ordinary code-owner review rule
 // applies, except when SELF_MERGER enqueues the PR, the PR changes CI or the
-// guard, or its file list is truncated: the merge_group run executes the PR's own workflow files and the
-// bypass would let it merge unapproved, so the approval is required. Inside
-// the lane, the check lists what is missing.
+// guard, or its file list is truncated: the merge_group run executes the PR's
+// own workflow files and the bypass would let it merge unapproved, so the
+// approval is required. Inside the lane, the check lists what is missing.
 const fs = require('node:fs');
 
 const SELF_MERGER = 'Seluj78';
