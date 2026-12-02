@@ -58,6 +58,7 @@ test('path and cfg rules', async () => {
     ['added macOS cfg', [{ filename: 'src/a.rs', patch: '@@\n+#[cfg(target_os = "macos")]' }], 'true'],
     ['cfg only in context', [{ filename: 'src/a.rs', patch: '@@\n #[cfg(target_os = "macos")]\n+x' }], 'false'],
     ['Rust file without a patch', [{ filename: 'src/big.rs' }], 'true'],
+    ['Rust file renamed to a non-Rust name without a patch', [{ filename: 'docs/a.md', previous_filename: 'src/a.rs' }], 'true'],
     ['daemon client Unix transport', [{ filename: 'aoe-daemon-client/src/transport.rs', patch: '+x' }], 'true'],
     ['daemon client peer fixture', [{ filename: 'aoe-daemon-client/src/tests.rs', patch: '+x' }], 'true'],
     ['daemon client Unix clients', [{ filename: 'aoe-daemon-client/src/lib.rs', patch: '+x' }], 'true'],

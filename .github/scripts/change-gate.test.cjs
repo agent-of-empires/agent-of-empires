@@ -24,30 +24,31 @@ const ALL = '["web-e2e","core-rest","bare-core"]';
 
 test('changed paths pick the jobs', async () => {
   const cases = [
-    ['docs only', ['docs/a.md', 'website/x.mjs', 'README.md'], 'false', 'false', '[]'],
-    ['web outside what Rust reads', ['web/tests/a.spec.ts', 'web/package.json', 'web/AGENTS.md'], 'true', 'true', '["web-e2e"]'],
-    ['web/src, which Rust tests scan', ['web/src/a.ts'], 'true', 'true', ALL],
-    ['fake ACP agent', ['web/tests/helpers/fakeAcpAgent.mjs'], 'true', 'true', ALL],
-    ['adapter', ['acp-worker/aoe-agent/package.json'], 'true', 'true', ALL],
-    ['Rust only', ['src/a.rs'], 'false', 'true', ALL],
-    ['workflow edit', ['.github/workflows/tests.yml'], 'true', 'true', ALL],
-    ['rename out of web', [{ filename: 'src/a.rs', previous_filename: 'web/tests/a.ts' }], 'true', 'true', ALL],
-    ['rename into docs', [{ filename: 'docs/a.md', previous_filename: 'src/a.rs' }], 'false', 'true', ALL],
+    ['docs only', ['docs/a.md', 'website/x.mjs', 'README.md'], 'false', 'false', '[]', 'false'],
+    ['web outside what Rust reads', ['web/tests/a.spec.ts', 'web/package.json', 'web/AGENTS.md'], 'true', 'true', '["web-e2e"]', 'false'],
+    ['web/src, which Rust tests scan', ['web/src/a.ts'], 'true', 'true', ALL, 'true'],
+    ['fake ACP agent', ['web/tests/helpers/fakeAcpAgent.mjs'], 'true', 'true', ALL, 'true'],
+    ['adapter', ['acp-worker/aoe-agent/package.json'], 'true', 'true', ALL, 'true'],
+    ['Rust only', ['src/a.rs'], 'false', 'true', ALL, 'true'],
+    ['workflow edit', ['.github/workflows/tests.yml'], 'true', 'true', ALL, 'true'],
+    ['rename out of web', [{ filename: 'src/a.rs', previous_filename: 'web/tests/a.ts' }], 'true', 'true', ALL, 'true'],
+    ['rename into docs', [{ filename: 'docs/a.md', previous_filename: 'src/a.rs' }], 'false', 'true', ALL, 'true'],
   ];
-  for (const [name, files, web, live, legs] of cases) {
+  for (const [name, files, web, live, legs, code] of cases) {
     const out = await decide({ files });
-    assert.deepEqual([out.web, out.live, out.legs], [web, live, legs], name);
+    assert.deepEqual([out.web, out.live, out.legs, out.code], [web, live, legs, code], name);
     const skipped = JSON.parse(out.skipped_legs);
     assert.deepEqual([...JSON.parse(legs), ...skipped].sort(), JSON.parse(ALL).sort(), `${name}: legs partition`);
   }
 });
 
 test('a release PR reports every leg as skipped without listing files', async () => {
-  assert.equal((await decide({ files: ['src/a.rs'], release: true })).skipped_legs, ALL);
+  const out = await decide({ files: ['src/a.rs'], release: true });
+  assert.deepEqual([out.skipped_legs, out.code], [ALL, 'false']);
 });
 
 test('a diff too large to list runs everything', async () => {
   const files = Array.from({ length: 300 }, (_, i) => `docs/${i}.md`);
   const out = await decide({ files });
-  assert.deepEqual([out.web, out.live, out.legs], ['true', 'true', ALL]);
+  assert.deepEqual([out.web, out.live, out.legs, out.code], ['true', 'true', ALL, 'true']);
 });
