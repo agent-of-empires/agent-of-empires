@@ -406,7 +406,7 @@ jobs:
     runs-on: ${{ ((github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || github.actor == 'dependabot[bot]' || github.event.pull_request.user.login == 'dependabot[bot]')) || (github.event_name == 'merge_group' && needs.macos-runner.outputs.runner != 'aoe-mini') || vars.AOE_MINI_DISABLED == 'true') && 'macos-latest' || fromJSON('["self-hosted","macOS","ARM64","aoe-mini"]') }}
     permissions:
       contents: read
-    # Allow cold compilation and both test stages within a bounded job.
+    # Cold hosted builds can spend up to 80 minutes compiling before tests run.
     timeout-minutes: 120
     env:
       # The crate compiles twice (lib and lib tests); skipping debug info

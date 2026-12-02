@@ -208,7 +208,9 @@ A direct-start indeterminate refusal releases only its captured, still-owned Lau
 
 An explicit pin or fork that migration left unqualified resumes against the store current configuration resolves. Agents that resolve their store or transcript before that check still refuse, for the reasons listed in [Supported managed contexts](#supported-managed-contexts). An armed pin is the exception to the rule above: no capture qualifies the binding it names.
 
-An agent that publishes its own conversation spends the pin at launch; its recorded binding remains unqualified until a capture qualifies it. A spent pin follows the `Default` failed-probe policy above and needs a new assertion to retry the same target. An agent without such a publisher keeps its persistent `Use` pin armed, including after a failed probe; an explicit manual retry can use that exact target without another assertion. Each retry still validates the resolved execution context and any qualified binding. Automatic recovery and send-driven revival do not retry a failed pin. A dispatched fork is always spent, whether or not it resumes. `set-session-id` is the only way to assert a store without launching:
+An agent that publishes its own conversation spends the pin at launch; its recorded binding remains unqualified until a capture qualifies it. A spent pin follows the `Default` failed-probe policy above and needs a new assertion to retry the same target. An agent without such a publisher keeps its persistent `Use` pin armed, including after a failed probe; an explicit manual retry can use that exact target without another assertion. Each retry still validates the resolved execution context and any qualified binding. Automatic recovery and send-driven revival do not retry a failed pin.
+
+A dispatched fork is spent whether or not it resumes. If the agent mints the child, the fork stays pending until AoE captures it. A retried start forks the parent again while it is pending. `set-session-id` is the only way to assert a store without launching:
 
 For Claude, `--store` selects its configuration directory:
 
