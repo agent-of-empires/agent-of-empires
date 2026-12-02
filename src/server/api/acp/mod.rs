@@ -930,14 +930,23 @@ mod tests {
             .await
             .expect("the rollback finishes");
             listener.abort();
-            let errors = state
+            let messages: Vec<String> = state
                 .acp_event_store
                 .replay_from(&id, 0)
                 .into_iter()
-                .filter(|(_, event)| {
-                    matches!(event, crate::acp::Event::AgentStartupError { message, .. }
-                        if message.starts_with("Failed to prepare the sandbox"))
+                .filter_map(|(_, event)| match event {
+                    crate::acp::Event::AgentStartupError { message, .. } => Some(message),
+                    _ => None,
                 })
+                .collect();
+            let preparation = |m: &String| m.starts_with("Failed to prepare the sandbox");
+            if prepare == "fail" {
+                assert!(messages.iter().all(preparation), "{case}: {messages:?}");
+            }
+            // A parked launch goes on past its preparation, which other tests cover.
+            let errors = messages
+                .iter()
+                .filter(|m| prepare != "park" || preparation(m))
                 .count();
             assert_eq!(
                 (
