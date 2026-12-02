@@ -36,6 +36,7 @@ import { clearDeviceBindingSecret, getOrCreateDeviceBindingSecret } from "./devi
 import { INLINE_ELEVATION_HEADER } from "./fetchInterceptor";
 import { scopeParam, type DiffScope } from "./diffScope";
 import { notifySuggestionsChanged } from "./suggestionEvents";
+import { newRandomId } from "./randomId";
 
 type Payload = Record<string, unknown>;
 
@@ -680,7 +681,7 @@ export type SaveOutcome = "committed" | "rejected" | "uncertain";
 const POST_PERSIST_ERRORS = new Set(["partially_saved", "load_failed"]);
 
 // Stamps each settings PATCH so the server can drop one that commits after a newer edit of the same field.
-const writeTab = globalThis.crypto?.randomUUID?.() ?? Math.random().toString(36).slice(2);
+const writeTab = newRandomId();
 let writeSeq = 0;
 
 function saveOutcome({ ok, status, payload }: Reply): SaveOutcome {

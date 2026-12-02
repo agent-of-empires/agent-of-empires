@@ -1,5 +1,6 @@
 import { isServerDown } from "./connectionState";
 import { getOrCreateDeviceBindingSecret } from "./deviceBinding";
+import { newRandomId } from "./randomId";
 import { reportError } from "./toastBus";
 import { clearToken, getToken, saveToken } from "./token";
 
@@ -80,7 +81,7 @@ export function installFetchErrorToasts(): void {
     let patchedInit = attachAuthHeader(sameOrigin, sentToken, init);
     if (sameOrigin && isApi) {
       try {
-        const requestId = crypto.randomUUID();
+        const requestId = newRandomId();
         const h = new Headers(patchedInit?.headers ?? init?.headers);
         if (!h.has("X-Request-Id")) {
           h.set("X-Request-Id", requestId);
