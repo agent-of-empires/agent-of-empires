@@ -1463,13 +1463,23 @@ impl NativeLaunchInputs {
     }
 }
 
+/// A launch with an id reads `session_id.<id>`, the leaf its writer names: the execution's, else
+/// the id a sandboxed launch without one exported as its marker. The plain leaf answers only when
+/// that one is missing; a launch clears the plain leaf before it starts, so an older hook wrote it.
 pub(super) fn hook_session_observation(
     instance_id: &str,
     active_execution: Option<&ActiveExecution>,
+    sandbox_launch: Option<&SandboxLaunch>,
     max_age: Option<std::time::Duration>,
 ) -> Option<crate::session::poller::SessionIdObservation> {
     let Some(active) = active_execution else {
-        return crate::hooks::read_hook_session_id_within(instance_id, "session_id", max_age)
+        let launch_leaf = sandbox_launch
+            .and_then(|launch| crate::hooks::session_id_leaf(Some(&launch.launch_id)).ok());
+        return launch_leaf
+            .and_then(|leaf| crate::hooks::read_hook_session_id_within(instance_id, &leaf, max_age))
+            .or_else(|| {
+                crate::hooks::read_hook_session_id_within(instance_id, "session_id", max_age)
+            })
             .map(|sid| crate::session::poller::SessionIdObservation::instance_sidecar(sid, None));
     };
     let CaptureContext::Hooks(source) = active.capture.as_ref()? else {

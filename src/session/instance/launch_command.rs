@@ -3573,7 +3573,8 @@ sandbox = "unsupported"
         assert!(matches!(&child.resume_intent, ResumeIntent::Fork { from } if from == parent_sid));
     }
 
-    /// The container's SessionStart writer must publish the leaf a sandboxed launch reads (#5960).
+    /// The container's SessionStart writer must publish the leaf a sandboxed launch reads (#5960),
+    /// with or without an execution, and a launch's own leaf outranks a plain one.
     #[test]
     #[serial_test::serial]
     fn sandboxed_claude_sidecar_reaches_its_launch() {
@@ -3654,28 +3655,91 @@ sandbox = "unsupported"
             crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER,
             host_base.to_str().unwrap(),
         );
+        let write = |source: Option<&str>, sid: &str| {
+            let mut command = std::process::Command::new("sh");
+            command
+                .args(["-c", &writer])
+                .env("AOE_INSTANCE_ID", &inst.id)
+                .env_remove(crate::hooks::SESSION_SOURCE_ENV)
+                .env_remove("AOE_AGENT_BIN")
+                .stdin(std::process::Stdio::piped());
+            if let Some(source) = source {
+                command.env(crate::hooks::SESSION_SOURCE_ENV, source);
+            }
+            let mut child = command.spawn().unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(format!(r#"{{"session_id":"{sid}"}}"#).as_bytes())
+                .unwrap();
+            assert!(child.wait().unwrap().success());
+        };
+        let leaves = || {
+            let mut leaves: Vec<String> = std::fs::read_dir(host_base.join(&inst.id))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            leaves.sort();
+            leaves
+        };
+        // A launch without an execution exports an id of its own as #5858's restart marker.
+        let launch = super::super::SandboxLaunch {
+            launch_id: "5f0e1d2c-3b4a-4968-8776-655443322110".into(),
+            container: execution.inputs.container.clone().unwrap(),
+        };
+        let marker = launch.launch_id.as_str();
         let minted = "22222222-2222-4222-8222-222222222222";
-        let mut child = std::process::Command::new("sh")
-            .args(["-c", &writer])
-            .env("AOE_INSTANCE_ID", &inst.id)
-            .env(crate::hooks::SESSION_SOURCE_ENV, &source)
-            .env_remove("AOE_AGENT_BIN")
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(format!(r#"{{"session_id":"{minted}"}}"#).as_bytes())
-            .unwrap();
-        assert!(child.wait().unwrap().success());
-        let observed =
-            super::super::execution::hook_session_observation(&inst.id, Some(&active), None);
-        assert_eq!(
-            observed.map(|observation| observation.sid).as_deref(),
-            Some(minted)
-        );
+        let older = "33333333-3333-4333-8333-333333333333";
+        // (case, the writes in order as (source, id), the leaves left, the row's records, what it reads)
+        for (case, writes, want_leaves, (row_execution, row_launch), want) in [
+            (
+                "execution",
+                vec![(Some(source.as_str()), minted)],
+                vec![format!("session_id.{source}")],
+                (Some(&active), None),
+                minted,
+            ),
+            (
+                "execution-less",
+                vec![(Some(marker), minted)],
+                vec![format!("session_id.{marker}")],
+                (None, Some(&launch)),
+                minted,
+            ),
+            // A pane whose hook predates the launch leaf still writes the plain one.
+            (
+                "plain-fallback",
+                vec![(None, minted)],
+                vec!["session_id".to_owned()],
+                (None, Some(&launch)),
+                minted,
+            ),
+            (
+                "launch-leaf-wins",
+                vec![(None, older), (Some(marker), minted)],
+                vec!["session_id".to_owned(), format!("session_id.{marker}")],
+                (None, Some(&launch)),
+                minted,
+            ),
+        ] {
+            let _ = std::fs::remove_dir_all(host_base.join(&inst.id));
+            for (source, sid) in writes {
+                write(source, sid);
+            }
+            assert_eq!(leaves(), want_leaves, "{case}");
+            let observed = super::super::execution::hook_session_observation(
+                &inst.id,
+                row_execution,
+                row_launch,
+                None,
+            );
+            assert_eq!(
+                observed.map(|observation| observation.sid).as_deref(),
+                Some(want),
+                "{case}"
+            );
+        }
         crate::hooks::cleanup_hook_status_dir(&inst.id);
     }
 

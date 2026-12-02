@@ -574,6 +574,7 @@ impl Instance {
             _ if self.capture_reads_hook_sidecar() => super::execution::hook_session_observation(
                 &self.id,
                 self.active_execution.as_ref(),
+                self.sandbox_launch.as_ref(),
                 None,
             )?,
             SessionCaptureBackend::Pi => self.pi_published_conversation(false)?,

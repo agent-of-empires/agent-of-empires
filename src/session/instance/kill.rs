@@ -112,6 +112,7 @@ impl Instance {
             super::execution::hook_session_observation(
                 &self.id,
                 self.active_execution.as_ref(),
+                self.sandbox_launch.as_ref(),
                 None,
             )
         } else if self.uses_pi_session_sidecar() {
