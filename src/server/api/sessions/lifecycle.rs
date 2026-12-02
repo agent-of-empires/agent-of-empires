@@ -1526,6 +1526,9 @@ pub(super) enum LifecycleTargetError {
     /// A sandboxed restart onto an agent that only runs on the host.
     #[error("{0}")]
     HostOnlyRefused(String),
+    /// The same refusal, found after a structured worker was stopped.
+    #[error("{0}")]
+    HostOnlyRefusedAfterStop(String),
     /// An archived or trashed session refuses to launch or resume (#4116).
     #[error(transparent)]
     Blocked(#[from] crate::session::StartBlocked),
@@ -1562,6 +1565,12 @@ pub(crate) fn lifecycle_rejection(
         Some(LifecycleTargetError::HostOnlyRefused(message)) => {
             return Some(crate::server::api::api_error_with_code_header(
                 crate::daemon::ApiErrorCode::HostOnlyAgentInSandbox,
+                message.clone(),
+            ))
+        }
+        Some(LifecycleTargetError::HostOnlyRefusedAfterStop(message)) => {
+            return Some(crate::server::api::api_error_with_code_header(
+                crate::daemon::ApiErrorCode::HostOnlyAgentWorkerStopped,
                 message.clone(),
             ))
         }
@@ -3736,14 +3745,11 @@ async fn prepare_agent_session_inner(
                     .map_err(LifecycleTargetError::Blocked)?;
                 if let Some(message) = host_only_refusal(&probe, body) {
                     // A structured worker was stopped before this check.
-                    let effect = if instance.is_structured() {
-                        "The session's agent worker was stopped; restart the session to resume it."
+                    return Err(if instance.is_structured() {
+                        LifecycleTargetError::HostOnlyRefusedAfterStop(message)
                     } else {
-                        "Nothing changed."
-                    };
-                    return Err(LifecycleTargetError::HostOnlyRefused(format!(
-                        "{message} {effect}"
-                    ))
+                        LifecycleTargetError::HostOnlyRefused(format!("{message} Nothing changed."))
+                    }
                     .into());
                 }
             }

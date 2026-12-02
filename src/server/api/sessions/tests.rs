@@ -18578,10 +18578,8 @@ host_only = true
         .await
         .unwrap();
     let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(body["error"], "host_only_agent_in_sandbox");
-    assert_eq!(body["error"], "host_only_agent_in_sandbox");
+    assert_eq!(body["error"], "host_only_agent_worker_stopped");
     let message = body["message"].as_str().unwrap();
-    assert!(message.contains("worker was stopped"), "{message}");
     assert!(!message.contains("Nothing changed"), "{message}");
     assert_ne!(
         state.acp_supervisor.worker_state(&row.id).await,

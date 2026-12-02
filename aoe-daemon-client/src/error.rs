@@ -60,6 +60,8 @@ pub enum ApiErrorCode {
     AccountSwapUnavailable,
     /// A sandboxed Session cannot switch to an agent that only runs on the host.
     HostOnlyAgentInSandbox,
+    /// The same refusal, found after the Session's structured worker was already stopped.
+    HostOnlyAgentWorkerStopped,
     ModelPinned,
     UnknownAgent,
     ProviderPluginInactive,
@@ -128,6 +130,7 @@ impl ApiErrorCode {
             Self::DiffBaseSuperseded => "diff_base_superseded",
             Self::AccountSwapUnavailable => "account_swap_unavailable",
             Self::HostOnlyAgentInSandbox => "host_only_agent_in_sandbox",
+            Self::HostOnlyAgentWorkerStopped => "host_only_agent_worker_stopped",
             Self::ModelPinned => "model_pinned",
             Self::UnknownAgent => "unknown_agent",
             Self::ProviderPluginInactive => "provider_plugin_inactive",
@@ -180,6 +183,7 @@ impl ApiErrorCode {
             | Self::DiffBaseSuperseded
             | Self::AccountSwapUnavailable
             | Self::HostOnlyAgentInSandbox
+            | Self::HostOnlyAgentWorkerStopped
             | Self::ModelPinned
             | Self::WorktreeRestoreFailed => StatusCode::CONFLICT,
             Self::PendingTargetGone => StatusCode::NOT_FOUND,
@@ -285,6 +289,7 @@ impl ApiErrorCode {
             b"diff_base_superseded" => Self::DiffBaseSuperseded,
             b"account_swap_unavailable" => Self::AccountSwapUnavailable,
             b"host_only_agent_in_sandbox" => Self::HostOnlyAgentInSandbox,
+            b"host_only_agent_worker_stopped" => Self::HostOnlyAgentWorkerStopped,
             b"model_pinned" => Self::ModelPinned,
             b"unknown_agent" => Self::UnknownAgent,
             b"provider_plugin_inactive" => Self::ProviderPluginInactive,
@@ -671,6 +676,12 @@ mod tests {
                 "host_only_agent_in_sandbox",
                 false,
                 Some(ApiErrorCode::HostOnlyAgentInSandbox),
+            ),
+            (
+                StatusCode::CONFLICT,
+                "host_only_agent_worker_stopped",
+                false,
+                Some(ApiErrorCode::HostOnlyAgentWorkerStopped),
             ),
             (
                 StatusCode::CONFLICT,
