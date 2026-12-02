@@ -208,8 +208,19 @@ test('needsGuard', () => {
 
 test('a dismissal after the guard started makes the result stale', () => {
   const node = { number: 1, isDraft: false, headRefOid: head, commits: { nodes: [] },
-    reviews: { nodes: [{ submittedAt: '2026-12-02T01:00:00Z' }] },
+    latestReviews: { nodes: [{ submittedAt: '2026-12-02T01:00:00Z' }] },
     timelineItems: { nodes: [{ createdAt: '2026-12-02T03:00:00Z' }] } };
+  const facts = guard.guardFacts(node);
+  assert.equal(facts.latestReviewAt, '2026-12-02T03:00:00Z');
+  const guardRuns = [{ status: 'COMPLETED', startedAt: '2026-12-02T02:00:00Z', headSha: head,
+    path: '.github/workflows/self-merge-guard.yml', event: 'pull_request_target' }];
+  assert.equal(guard.needsGuard({ ...facts, guardRuns }), 'stale');
+});
+
+test('the newest review time counts even when it is not the last node', () => {
+  const node = { number: 1, isDraft: false, headRefOid: head, commits: { nodes: [] },
+    latestReviews: { nodes: [{ submittedAt: '2026-12-02T03:00:00Z' }, { submittedAt: '2026-12-02T01:00:00Z' }] },
+    timelineItems: { nodes: [] } };
   const facts = guard.guardFacts(node);
   assert.equal(facts.latestReviewAt, '2026-12-02T03:00:00Z');
   const guardRuns = [{ status: 'COMPLETED', startedAt: '2026-12-02T02:00:00Z', headSha: head,
@@ -272,7 +283,7 @@ test('rerun keeps a trusted guard result on the head', async () => {
     };
     const prNode = {
       number: 1, isDraft: draft, headRefOid: prHead,
-      reviews: { nodes: latestReviewAt ? [{ submittedAt: latestReviewAt }] : [] },
+      latestReviews: { nodes: latestReviewAt ? [{ submittedAt: latestReviewAt }] : [] },
       timelineItems: { nodes: [] },
       commits: { nodes: [{ commit: { oid: prHead, checkSuites: { nodes: checks.filter(c => !c.app).map(c => ({
         workflowRun: c.run ? { event: runs[c.run].event, file: { path: runs[c.run].path } } : null,
