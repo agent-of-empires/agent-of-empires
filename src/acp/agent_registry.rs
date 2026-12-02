@@ -244,6 +244,12 @@ impl AgentRegistry {
                 })
                 .count()
         };
+        let collision = |id: &String, aliases: &[String], replaced: &[String]| {
+            std::iter::once(id)
+                .chain(aliases)
+                .find(|name| reserved.contains(*name) && !replaced.contains(name))
+                .cloned()
+        };
         for (index, (plugin, tool, acp)) in candidates.iter().enumerate() {
             let ambiguous = std::iter::once(&acp.id)
                 .chain(&acp.aliases)
@@ -295,6 +301,13 @@ impl AgentRegistry {
             ) {
                 Ok(agent) => agent,
                 Err(error) => {
+                    if let Some(name) = collision(&acp.id, &acp.aliases, &replaced) {
+                        if first_warning(plugin.id(), &acp.id, &format!("collides:{name}")) {
+                            tracing::warn!(target: "plugin.agents", plugin = plugin.id(), agent = %acp.id, existing = %name,
+                                "plugin ACP agent collides with a built-in name; preserving it");
+                        }
+                        continue;
+                    }
                     if first_warning(plugin.id(), &acp.id, &error) {
                         tracing::warn!(target: "plugin.agents", plugin = plugin.id(), %tool, agent = %acp.id, %error,
                             "plugin ACP agent cannot be resolved; ignoring it");
@@ -315,10 +328,7 @@ impl AgentRegistry {
                     continue;
                 }
             };
-            let taken = std::iter::once(&agent.id)
-                .chain(&agent.aliases)
-                .find(|name| reserved.contains(*name) && !replaced.contains(name));
-            if let Some(name) = taken {
+            if let Some(name) = collision(&agent.id, &agent.aliases, &replaced) {
                 if first_warning(plugin.id(), &agent.id, &format!("collides:{name}")) {
                     tracing::warn!(target: "plugin.agents", plugin = plugin.id(), agent = %agent.id, existing = %name,
                         "plugin ACP agent collides with a built-in name; preserving it");
@@ -831,6 +841,27 @@ mod tests {
                     assert!(got.unwrap_err().contains("cannot launch"), "{name}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn an_invalid_refusing_takeover_leaves_the_bundled_row_intact() {
+        let temp = tempfile::tempdir().unwrap();
+        let resolvable = plugin_dir(temp.path(), "ok");
+        let empty = temp.path().join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let session = crate::session::config::SessionConfig::default();
+        for (dir, case) in [(&resolvable, "resolves"), (&empty, "unresolvable")] {
+            let registry = registry_of(vec![acp_plugin(
+                "aoe.claude",
+                "claude",
+                "claude",
+                &["codex"],
+                dir,
+            )]);
+            let claude = registry.resolved("claude").unwrap();
+            assert_eq!(claude.source, AcpAgentSource::Builtin, "{case}");
+            assert!(registry.resolve_spec("claude", &session).is_ok(), "{case}");
         }
     }
 
