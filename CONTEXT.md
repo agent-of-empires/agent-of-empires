@@ -113,6 +113,10 @@ _Avoid_: Docker (as the generic word)
 A named, isolated set of Sessions, Projects and setting overrides. One Profile is the default.
 _Avoid_: workspace, separate workspace
 
+**MCP access level**:
+How far a Session's own `aoe` tools reach over `/mcp`: `tree` (itself, the Sessions it started and its siblings), `profile` (every live Session in its Profile) or `full`. Set by the `mcp.access` setting at global, Profile, Project and Session level, `inherit` deferring upward.
+_Avoid_: permission level, scope (for the setting), role
+
 **Substrate**:
 The kind of place a Session runs: local, worktree, workspace, sandbox or scratch.
 _Avoid_: substrate for tmux vs acp (that axis is Terminal view vs Structured view)

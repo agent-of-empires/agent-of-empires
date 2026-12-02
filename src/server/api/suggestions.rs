@@ -1093,6 +1093,8 @@ pub async fn start_suggestion(
             initial_turn: None,
             prompt_origin: crate::daemon::PromptOrigin::Unknown,
             via: crate::plugin::suggestions::StartedVia::Start(sent),
+            level_elevated: true,
+            level_check: None,
         },
     )
     .await;

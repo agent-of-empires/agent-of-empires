@@ -142,6 +142,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             patch(api::update_session_group).layer(read_only.clone()),
         )
         .route(
+            "/api/sessions/{id}/mcp-access",
+            patch(api::update_session_mcp_access).layer(read_only.clone()),
+        )
+        .route(
             "/api/sessions/{id}/diff/files",
             get(api::session_diff_files),
         )
