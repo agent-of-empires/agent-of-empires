@@ -8,10 +8,7 @@ const head = 'a'.repeat(40);
 const old = 'b'.repeat(40);
 const review = (login, state, sha = head, type = login.endsWith('[bot]') ? 'Bot' : 'User') =>
   ({ user: { login, type }, state, commit_id: sha });
-const bots = [review('coderabbitai[bot]', 'COMMENTED'), review('tessl-reviewer[bot]', 'COMMENTED')];
-const tesslDone = 'Tessl Reviewer completed an advisory review';
-const tesslRun = (title, { sha = head, slug = 'tessl-reviewer', id = 1 } = {}) =>
-  ({ id, name: 'Tessl Reviewer', app: { slug }, head_sha: sha, status: 'completed', output: { title } });
+const bots = [review('coderabbitai[bot]', 'COMMENTED')];
 const summary = (sha = head, editor = 'coderabbitai[bot]') => ({
   author: 'coderabbitai[bot]', editor, lastEditedAt: '2026-12-02T09:36:02Z',
   body: `<!-- final_review_risk_coverage:{"sourceCommitId":"${sha}","coveredCommitId":"${sha}","kind":"reviewed"} -->`,
@@ -69,38 +66,20 @@ test('evaluate', () => {
       failures: 0 },
     { name: 'unlabeled PR enqueued by the self-merger needs approval',
       facts: { labels: [], reviews: [], enqueuer: 'Seluj78' }, failures: 1, message: /code-owner approval/ },
-    { name: 'lane PR missing a bot review fails with the bot named',
-      facts: { reviews: [bots[0]] }, failures: 1, message: /tessl-reviewer\[bot\] has no standing review/ },
-    { name: 'stale bot review fails', facts: { reviews: [bots[0], review('tessl-reviewer[bot]', 'COMMENTED', old)] }, failures: 1 },
-    { name: 'dismissed bot review fails', facts: { reviews: [bots[0], review('tessl-reviewer[bot]', 'DISMISSED')] }, failures: 1 },
-    { name: 'bot changes requested fails', facts: { reviews: [bots[0], bots[1], review('tessl-reviewer[bot]', 'CHANGES_REQUESTED')] }, failures: 1 },
-    { name: 'missing bots fail', facts: { reviews: [] }, failures: 2 },
-    { name: 'coderabbit summary naming head stands in for its review',
-      facts: { reviews: [bots[1]], comments: [summary()] }, failures: 0 },
-    { name: 'coderabbit summary naming an older sha fails',
-      facts: { reviews: [bots[1]], comments: [summary(old)] }, failures: 1,
+    { name: 'missing coderabbit review fails with how to ask', facts: { reviews: [] }, failures: 1,
       message: /coderabbitai\[bot\] has no standing review of head a+; comment `@coderabbitai review`/ },
+    { name: 'stale coderabbit review fails', facts: { reviews: [review('coderabbitai[bot]', 'COMMENTED', old)] }, failures: 1 },
+    { name: 'dismissed coderabbit review fails', facts: { reviews: [review('coderabbitai[bot]', 'DISMISSED')] }, failures: 1 },
+    { name: 'coderabbit changes requested fails',
+      facts: { reviews: [bots[0], review('coderabbitai[bot]', 'CHANGES_REQUESTED')] }, failures: 1 },
+    { name: 'tessl is advisory', facts: { reviews: [...bots, review('tessl-reviewer[bot]', 'CHANGES_REQUESTED')] }, failures: 0 },
+    { name: 'coderabbit summary naming head stands in for its review',
+      facts: { reviews: [], comments: [summary()] }, failures: 0 },
+    { name: 'coderabbit summary naming an older sha fails', facts: { reviews: [], comments: [summary(old)] }, failures: 1 },
     { name: 'coderabbit summary edited by a human fails',
-      facts: { reviews: [bots[1]], comments: [summary(head, 'mallory')] }, failures: 1 },
-    { name: 'no coderabbit summary fails', facts: { reviews: [bots[1]], comments: [] }, failures: 1 },
+      facts: { reviews: [], comments: [summary(head, 'mallory')] }, failures: 1 },
     { name: 'coderabbit summary does not override its changes request on head',
-      facts: { reviews: [bots[1], review('coderabbitai[bot]', 'CHANGES_REQUESTED')], comments: [summary()] }, failures: 1 },
-    { name: 'summary does not stand in for tessl',
-      facts: { reviews: [bots[0]], comments: [summary()] }, failures: 1, message: /tessl-reviewer/ },
-    { name: 'tessl check run reviewing head stands in for its review',
-      facts: { reviews: [bots[0]], checkRuns: [tesslRun(tesslDone)] }, failures: 0 },
-    { name: 'tessl check run that has not read head fails with how to ask',
-      facts: { reviews: [bots[0]], checkRuns: [tesslRun('Tessl Reviewer has not read this commit')] }, failures: 1,
-      message: /tessl-reviewer\[bot\] has no standing review of head a+; comment `@tessl-reviewer`/ },
-    { name: 'tessl review carried forward fails',
-      facts: { reviews: [bots[0]], checkRuns: [tesslRun('Tessl Reviewer carried forward')] }, failures: 1 },
-    { name: 'tessl check run on an older sha fails',
-      facts: { reviews: [bots[0]], checkRuns: [tesslRun(tesslDone, { sha: old })] }, failures: 1 },
-    { name: 'tessl title from another app fails',
-      facts: { reviews: [bots[0]], checkRuns: [tesslRun(tesslDone, { slug: 'mallory' })] }, failures: 1 },
-    { name: 'newest tessl check run counts',
-      facts: { reviews: [bots[0]], checkRuns: [tesslRun(tesslDone),
-        tesslRun('Tessl Reviewer has not read this commit', { id: 2 })] }, failures: 1 },
+      facts: { reviews: [review('coderabbitai[bot]', 'CHANGES_REQUESTED')], comments: [summary()] }, failures: 1 },
     { name: 'unresolved thread fails', facts: { unresolvedThreads: 2 }, failures: 1 },
     { name: 'human changes requested fails', facts: { reviews: [...bots, review('carol', 'CHANGES_REQUESTED', old)] }, failures: 1 },
     { name: 'dismissed changes request clears', facts: { reviews: [...bots, review('carol', 'CHANGES_REQUESTED'), review('carol', 'DISMISSED')] }, failures: 0 },
@@ -118,11 +97,11 @@ test('evaluate', () => {
       facts: { ...approval, listedFiles: 3000, changedFiles: 3001 }, failures: 0 },
     { name: 'approval passes threads and protected paths',
       facts: { ...approval, unresolvedThreads: 3, files: ['Cargo.toml'] }, failures: 0 },
-    { name: 'approval needs the ruleset decision', facts: { ...approval, reviewDecision: 'REVIEW_REQUIRED' }, failures: 2 },
+    { name: 'approval needs the ruleset decision', facts: { ...approval, reviewDecision: 'REVIEW_REQUIRED' }, failures: 1 },
     { name: 'approval on old head does not count',
-      facts: { reviewDecision: 'APPROVED', reviews: [review('alice', 'APPROVED', old)] }, failures: 2 },
+      facts: { reviewDecision: 'APPROVED', reviews: [review('alice', 'APPROVED', old)] }, failures: 1 },
     { name: 'approval without write does not count',
-      facts: { reviewDecision: 'APPROVED', reviews: [review('bob', 'APPROVED')] }, failures: 2 },
+      facts: { reviewDecision: 'APPROVED', reviews: [review('bob', 'APPROVED')] }, failures: 1 },
     { name: 'later changes requested overrides approval',
       facts: { reviews: [...bots, review('alice', 'APPROVED'), review('alice', 'CHANGES_REQUESTED')] }, failures: 1 },
     { name: 'later comment keeps approval',
@@ -158,7 +137,7 @@ test('evaluate', () => {
   ];
   for (const { name, facts, failures, message } of cases) {
     const result = guard.evaluate({
-      author: 'Seluj78', title: 'fix: x', labels: ['self-merge'], headSha: head, reviews: bots, comments: [], checkRuns: [], writers: new Set(['alice']),
+      author: 'Seluj78', title: 'fix: x', labels: ['self-merge'], headSha: head, reviews: bots, comments: [], writers: new Set(['alice']),
       reviewDecision: 'REVIEW_REQUIRED', unresolvedThreads: 0, files: ['src/main.rs'], listedFiles: 1, changedFiles: 1,
       codeowners, ...facts,
     });
@@ -197,11 +176,10 @@ test('run gathers live facts', async () => {
     { name: 'file list shorter than changed_files', changedFiles: 2, fails: /only 1 of 2/ },
     { name: 'resolved threads', threads: [[{ isResolved: true }], []], fails: null },
     { name: 'unresolved on page 2', threads: [[{ isResolved: true }], [{ isResolved: false }]], fails: /1 review thread/ },
-    { name: 'tessl check run on head', reviews: [bots[0]], checkRuns: [tesslRun(tesslDone)], fails: null },
-    { name: 'bot-edited coderabbit summary', reviews: [bots[1]], summaries: [coderabbitNode('coderabbitai')], fails: null },
-    { name: 'coderabbit summary edited by a user of the same name', reviews: [bots[1]],
+    { name: 'bot-edited coderabbit summary', reviews: [], summaries: [coderabbitNode('coderabbitai')], fails: null },
+    { name: 'coderabbit summary edited by a user of the same name', reviews: [],
       summaries: [coderabbitNode('coderabbitai', 'User')], fails: /coderabbitai\[bot\] has no standing/ },
-    { name: 'coderabbit summary edited by a deleted account', reviews: [bots[1]],
+    { name: 'coderabbit summary edited by a deleted account', reviews: [],
       summaries: [coderabbitNode(null)], fails: /coderabbitai\[bot\] has no standing/ },
   ];
   const queueRef = `refs/heads/gh-readonly-queue/main/pr-1-${'d'.repeat(40)}`;
@@ -211,7 +189,7 @@ test('run gathers live facts', async () => {
   }
   for (const { name, eventName = 'pull_request_target', actor, headRef = queueRef, author = 'Seluj78', title = 'fix: x',
     labels = ['self-merge'],
-    reviews = bots, summaries = [], checkRuns = [], decision = 'REVIEW_REQUIRED', permission = 'write', threads = [[]],
+    reviews = bots, summaries = [], decision = 'REVIEW_REQUIRED', permission = 'write', threads = [[]],
     files = [{ filename: 'src/main.rs' }], changedFiles = files.length, fails, info } of cases) {
     let message = null;
     let note = '';
@@ -225,13 +203,8 @@ test('run gathers live facts', async () => {
           listFiles: () => {},
         },
         repos: { getCollaboratorPermissionLevel: async () => ({ data: { permission, role_name: permission } }) },
-        checks: { listForRef: () => {} },
       },
-      paginate: async (fn, args) => {
-        if (fn !== github.rest.checks.listForRef) return fn === github.rest.pulls.listFiles ? files : reviews;
-        assert.deepEqual([args.ref, args.check_name], [head, 'Tessl Reviewer']);
-        return checkRuns;
-      },
+      paginate: async fn => (fn === github.rest.pulls.listFiles ? files : reviews),
       graphql: async query => {
         if (query.includes('body')) {
           return { repository: { pullRequest: { comments: { nodes: summaries, pageInfo: { hasNextPage: false } } } } };
@@ -272,7 +245,10 @@ test('needsGuard', () => {
     ['no reviews', { latestReviewAt: null, guardRuns: [run('COMPLETED', at(1))] }, null],
     ['result older than the guard code', { codeChangedAt: at(2), guardRuns: [run('COMPLETED', at(1))] }, 'outdated'],
     ['result newer than the guard code', { codeChangedAt: at(1), guardRuns: [run('COMPLETED', at(2))] }, null],
-    ['running guard is left alone', { latestReviewAt: at(2), guardRuns: [run('IN_PROGRESS', at(1))] }, null],
+    ['guard running since before the review', { latestReviewAt: at(2), guardRuns: [run('IN_PROGRESS', at(1))] }, 'stale'],
+    ['guard running since after the review', { latestReviewAt: at(1), guardRuns: [run('IN_PROGRESS', at(2))] }, null],
+    ['queued guard has read nothing yet', { latestReviewAt: at(2),
+      guardRuns: [run('COMPLETED', at(1)), run('QUEUED', null)] }, null],
     ['draft', { isDraft: true, guardRuns: [] }, null],
   ]) assert.equal(guard.needsGuard({ isDraft: false, headRefOid: head, latestReviewAt: null, ...facts }), reason, name);
 });
@@ -339,7 +315,7 @@ test('rerun keeps a trusted guard result on the head', async () => {
     { name: 'waits for a newer attempt', ...relay, checks: [{ id: 20, run: 2, attemptBehind: 1 }], rerun: [20], polls: 1 },
     { name: 'retries a superseded attempt', ...relay, checks: [{ id: 20, run: 2, refuse: 1 }], rerun: [20], polls: 1 },
     { name: 'posts when a re-run is refused for good', ...relay, checks: [{ id: 20, run: 2, final: true }], posted: ['failure'] },
-    { name: 'gives up after the deadline', ...relay, checks: [{ id: 20, run: 2, busy: 99 }], warned: true },
+    { name: 'fails after the deadline', ...relay, checks: [{ id: 20, run: 2, busy: 99 }], failed: /did not settle/ },
     { name: 'no PR at the head', ...relay, prHead: old, checks: [{ id: 20, run: 2 }] },
     { name: 'CI refreshes a stale head', ...ci, ...stale, checks: [{ id: 20, run: 2 }], rerun: [20] },
     { name: 'CI leaves a current head', ...ci, ...fresh, checks: [{ id: 20, run: 2 }] },
@@ -358,24 +334,36 @@ test('rerun keeps a trusted guard result on the head', async () => {
       commentPages: [[], [summaryAt('2026-12-01T00:00:00Z')]], checks: [{ id: 20, run: 2 }] },
     { name: 'sweep skips drafts', ...sweep, draft: true, checks: [] },
     { name: 'sweep does not wait on a busy run', ...sweep, ...stale, checks: [{ id: 20, run: 2, refuse: 1 }] },
-    { name: 'finished Tessl check re-checks its head', event: 'check_run', ...fresh, checks: [{ id: 20, run: 2 }], rerun: [20] },
-    { name: 'manual dispatch sweeps', event: 'workflow_dispatch', ...stale, checks: [{ id: 20, run: 2 }], rerun: [20] },
+    { name: 'manual dispatch sweeps', event: 'workflow_dispatch', ...stale, author: 'dave', checks: [{ id: 20, run: 2 }],
+      rerun: [20] },
+    { name: 'manual dispatch skips a current non-lane PR', event: 'workflow_dispatch', ...fresh, labels: [],
+      checks: [{ id: 20, run: 2 }] },
+    { name: 'manual dispatch refreshes a current lane PR', event: 'workflow_dispatch', ...fresh,
+      checks: [{ id: 20, run: 2 }], rerun: [20] },
+    { name: 'manual dispatch waits for a busy lane PR', event: 'workflow_dispatch', ...fresh,
+      checks: [{ id: 20, run: 2, refuse: 1 }], rerun: [20], polls: 1 },
+    { name: 'manual dispatch reports a lane PR that never settles', event: 'workflow_dispatch', ...fresh,
+      checks: [{ id: 20, run: 2, busy: 99 }], failed: /#1: guard run 2 for #1 did not settle/ },
+    { name: 'manual dispatch skips a lane draft', event: 'workflow_dispatch', ...stale, draft: true, checks: [] },
+    { name: 'sweep leaves a current lane PR', ...sweep, ...fresh, checks: [{ id: 20, run: 2 }] },
     { name: 'CodeRabbit comment re-checks a stale lane PR', ...comment, ...stale, checks: [{ id: 20, run: 2 }], rerun: [20] },
-    { name: 'CodeRabbit comment waits for a busy guard', ...comment, ...stale,
+    { name: 'CodeRabbit comment waits for a guard running since before it', ...comment, ...stale,
       checks: [{ id: 20, run: 2, busy: 1 }], rerun: [20], polls: 1 },
+    { name: 'CodeRabbit comment leaves a guard running since after it', ...comment, ...fresh,
+      checks: [{ id: 20, run: 2, busy: 1 }] },
     { name: 'CodeRabbit comment leaves a current lane PR', ...comment, ...fresh, checks: [{ id: 20, run: 2 }] },
     { name: 'CodeRabbit comment skips an unlabeled PR', ...comment, ...stale, labels: [], checks: [{ id: 20, run: 2 }] },
     { name: 'CodeRabbit comment skips a closed PR', ...comment, ...stale, state: 'closed', checks: [{ id: 20, run: 2 }] },
   ];
   for (const { name, event, workflow, checks, prHead = head, draft = false, approved = false,
     latestReviewAt = null, startedAt = '2026-12-02T01:00:00Z', rerun = [], posted = [], polls = 0,
-    warned = false, movesAfter = Infinity, codeChangedAt = '2026-12-01T00:00:00Z', commentPages = [[]],
-    labels = ['self-merge'], state = 'open' } of cases) {
+    failed = null, movesAfter = Infinity, codeChangedAt = '2026-12-01T00:00:00Z', commentPages = [[]],
+    author = 'Seluj78', labels = ['self-merge'], state = 'open' } of cases) {
     const rerunJobs = [];
     const posts = [];
     let clock = 0;
     let slept = 0;
-    let warning = null;
+    let failure = null;
     const reads = { pr: 0 };
     const refusals = {};
     const byJob = id => checks.find(c => c.id === id);
@@ -387,13 +375,13 @@ test('rerun keeps a trusted guard result on the head', async () => {
       return { id: runId, ...runs[runId], status: done ? 'completed' : 'in_progress', run_attempt: attempt };
     };
     const prNode = {
-      number: 1, isDraft: draft, headRefOid: prHead,
+      number: 1, isDraft: draft, headRefOid: prHead, author: { login: author }, labels: { nodes: labels.map(l => ({ name: l })) },
       latestReviews: { nodes: latestReviewAt ? [{ submittedAt: latestReviewAt }] : [] },
       comments: { nodes: commentPages[0], pageInfo: { hasNextPage: commentPages.length > 1, endCursor: 'p1' } },
       timelineItems: { nodes: [] },
       commits: { nodes: [{ commit: { oid: prHead, checkSuites: { nodes: checks.filter(c => !c.app).map(c => ({
         workflowRun: c.run ? { event: runs[c.run].event, file: { path: runs[c.run].path } } : null,
-        checkRuns: { nodes: [{ status: 'COMPLETED', startedAt, externalId: c.posted ? 'self-merge-guard-posted' : null }] },
+        checkRuns: { nodes: [{ status: c.busy ? 'IN_PROGRESS' : 'COMPLETED', startedAt, externalId: c.posted ? 'self-merge-guard-posted' : null }] },
       })) } } }] },
     };
     const github = {
@@ -443,7 +431,6 @@ test('rerun keeps a trusted guard result on the head', async () => {
         if (fn === github.rest.pulls.listFiles) return [{ filename: 'src/main.rs' }];
         if (fn === github.rest.pulls.listReviews) return approved ? [review('alice', 'APPROVED')] : [];
         assert.equal(args.ref, head);
-        if (args.check_name === 'Tessl Reviewer') return [];
         assert.equal(args.check_name, 'Self-merge guard');
         assert.equal(args.filter, 'all');
         return checks.map(c => ({ id: c.id, app: { slug: c.app ?? 'github-actions' },
@@ -469,18 +456,18 @@ test('rerun keeps a trusted guard result on the head', async () => {
     const context = { eventName: event, sha: main, repo: { owner: 'o', repo: 'r' },
       payload: {
         workflow_run: workflow && { head_sha: head, name: workflow },
-        check_run: event === 'check_run' ? { head_sha: head, name: 'Tessl Reviewer' } : undefined,
         issue: event === 'issue_comment' ? { number: 1, state, user: { login: 'Seluj78' }, pull_request: {},
           labels: labels.map(l => ({ name: l })) } : undefined,
       } };
     await guard.rerun({
       github, context, codeowners,
-      core: { info() {}, warning: m => { warning = m; }, setFailed: m => assert.fail(m) },
+      core: { info() {}, setFailed: m => { failure = m; } },
       sleep: async ms => { slept++; clock += ms; }, now: () => clock,
-    });
+    }).catch(error => { failure = error.message; });
     assert.deepEqual(rerunJobs, rerun, name);
     assert.deepEqual(posts, posted, name);
-    assert.equal(warning !== null, warned, name);
-    if (!warned) assert.equal(slept, polls, name);
+    if (failed) assert.match(failure ?? '', failed, name);
+    else assert.equal(failure, null, name);
+    if (!failed) assert.equal(slept, polls, name);
   }
 });
