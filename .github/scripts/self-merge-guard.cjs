@@ -106,7 +106,8 @@ function evaluate({ author, title, labels, headSha, reviews, comments, writers, 
     r.state === 'APPROVED' && r.commit_id === headSha && r.user.login !== author &&
     writers.has(r.user.login));
   if (approved) return failures;
-  failures.push(...gated.map(p => `${p} changes CI or the guard and needs approval`));
+  failures.push(...gated.map(p =>
+    `${p} changes CI or the guard, which always needs a code-owner approval, with or without the \`${LANE_LABEL}\` label`));
   if (truncated) failures.push(`only ${listedFiles} of ${changedFiles} changed files could be listed`);
   if (!lane) return [...failures, `needs a code-owner approval from a writer on head ${headSha}`];
 
@@ -429,13 +430,28 @@ async function guardChangedAt(github, context) {
 }
 
 // Entry point of self-merge-guard-rerun.yml. A relay run means a review
-// changed, so its head is always refreshed; a CI run or the sweep refreshes
-// only heads `needsGuard` selects.
+// changed, so its head is always refreshed; a CI run, a CodeRabbit comment or
+// the sweep refreshes only heads `needsGuard` selects.
 async function rerun({ github, context, core, codeowners = readCodeowners(),
   sleep = ms => new Promise(r => setTimeout(r, ms)), now = Date.now }) {
   const opts = { github, context, core, codeowners, sleep, now };
+  const { issue } = context.payload;
+  // Only the lane reads CodeRabbit's summary.
+  if (issue && (issue.state !== 'open' || !inLane(issue.user.login, issue.labels.map(l => l.name)))) {
+    core.info(`#${issue.number} is not an open self-merge lane PR.`);
+    return;
+  }
   const codeChangedAt = await guardChangedAt(github, context);
-  if (context.eventName === 'schedule') {
+  if (issue) {
+    const facts = await prFacts(github, context, issue.number);
+    if (!needsGuard({ ...facts, codeChangedAt })) {
+      core.info(`#${issue.number} has a current guard result at ${facts.headRefOid}.`);
+      return;
+    }
+    await refresh({ ...opts, number: issue.number, sha: facts.headRefOid, wait: true });
+    return;
+  }
+  if (context.eventName === 'schedule' || context.eventName === 'workflow_dispatch') {
     const errors = [];
     for (const facts of await openPrFacts(github, context)) {
       const reason = needsGuard({ ...facts, codeChangedAt });

@@ -1,18 +1,23 @@
 name: Self-merge guard rerun
 
 # Keeps a current Self-merge guard result on every open PR head; see rerun()
-# in .github/scripts/self-merge-guard.cjs. The sweep covers events that never
-# reach the relay, such as reviews on a PR whose test merge commit predates
-# the relay workflow.
+# in .github/scripts/self-merge-guard.cjs. CodeRabbit often finishes by only
+# editing its summary comment, so its comments refresh a lane PR too. The
+# sweep covers events that never reach the relay; GitHub drops most of its
+# scheduled runs, so it can also be started by hand or an external timer.
 
 on:
   # Default-branch code only; reads no artifacts or PR code.
   workflow_run: # zizmor: ignore[dangerous-triggers]
     workflows: [Self-merge guard relay, CI]
     types: [completed]
+  # Default-branch code only, like workflow_run.
+  issue_comment:
+    types: [created, edited]
   schedule:
     # Off the top of the hour, when GitHub drops the most scheduled runs.
     - cron: '7,27,47 * * * *'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -25,13 +30,20 @@ jobs:
     name: Re-run self-merge guard
     if: >-
       github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
+        github.event.comment.user.login == 'coderabbitai[bot]' &&
+        github.event.sender.login == 'coderabbitai[bot]') ||
       github.event.workflow_run.event == 'pull_request' ||
       github.event.workflow_run.event == 'pull_request_review'
-    # One run at a time, so two posts or re-runs cannot race. Job level, so
-    # runs that skip the job never cancel a pending one. The queue keeps one
-    # pending run; the next sweep recovers a dropped one's head.
+    # One run per PR or head, so events on different PRs never displace each
+    # other's pending run, and one for the sweep. Job level, so runs that skip
+    # the job never cancel a pending one. A run on the same head in another
+    # group finds the guard run busy, and refresh() waits for it.
     concurrency:
-      group: self-merge-guard-rerun
+      group: >-
+        self-merge-guard-rerun-${{ github.event.issue.number ||
+        github.event.workflow_run.head_sha || 'sweep' }}
       cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 10

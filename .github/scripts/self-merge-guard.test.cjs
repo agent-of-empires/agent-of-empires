@@ -90,7 +90,7 @@ test('evaluate', () => {
     { name: 'release path fails', facts: { files: ['.github/release.yml'], codeowners: '/.github/  @agent-of-empires/release' },
       failures: 1, message: /belongs to @agent-of-empires\/release/ },
     { name: 'lane workflow change fails once', facts: { files: ['.github/workflows/ci.yml'] }, failures: 1,
-      message: /ci\.yml changes CI or the guard/ },
+      message: /ci\.yml changes CI or the guard, which always needs a code-owner approval, with or without the `self-merge` label/ },
     { name: 'guard path fails without CODEOWNERS', facts: { files: ['.github/rulesets/x.json'], codeowners: '' }, failures: 1 },
     { name: 'root dependency files fail without protected owner',
       facts: { files: ['Cargo.toml', 'Cargo.lock', 'flake.lock', 'web/package.json'], codeowners: '' }, failures: 3 },
@@ -298,6 +298,7 @@ test('rerun keeps a trusted guard result on the head', async () => {
   const relay = { event: 'workflow_run', workflow: 'Self-merge guard relay' };
   const ci = { event: 'workflow_run', workflow: 'CI' };
   const sweep = { event: 'schedule' };
+  const comment = { event: 'issue_comment' };
   const main = 'e'.repeat(40);
   const outdated = { codeChangedAt: '2026-12-02T03:00:00Z' };
   const summaryAt = at => ({ author: { __typename: 'Bot', login: 'coderabbitai' }, createdAt: at, lastEditedAt: at });
@@ -333,10 +334,18 @@ test('rerun keeps a trusted guard result on the head', async () => {
       commentPages: [[], [summaryAt('2026-12-01T00:00:00Z')]], checks: [{ id: 20, run: 2 }] },
     { name: 'sweep skips drafts', ...sweep, draft: true, checks: [] },
     { name: 'sweep does not wait on a busy run', ...sweep, ...stale, checks: [{ id: 20, run: 2, refuse: 1 }] },
+    { name: 'manual dispatch sweeps', event: 'workflow_dispatch', ...stale, checks: [{ id: 20, run: 2 }], rerun: [20] },
+    { name: 'CodeRabbit comment re-checks a stale lane PR', ...comment, ...stale, checks: [{ id: 20, run: 2 }], rerun: [20] },
+    { name: 'CodeRabbit comment waits for a busy guard', ...comment, ...stale,
+      checks: [{ id: 20, run: 2, busy: 1 }], rerun: [20], polls: 1 },
+    { name: 'CodeRabbit comment leaves a current lane PR', ...comment, ...fresh, checks: [{ id: 20, run: 2 }] },
+    { name: 'CodeRabbit comment skips an unlabeled PR', ...comment, ...stale, labels: [], checks: [{ id: 20, run: 2 }] },
+    { name: 'CodeRabbit comment skips a closed PR', ...comment, ...stale, state: 'closed', checks: [{ id: 20, run: 2 }] },
   ];
   for (const { name, event, workflow, checks, prHead = head, draft = false, approved = false,
     latestReviewAt = null, startedAt = '2026-12-02T01:00:00Z', rerun = [], posted = [], polls = 0,
-    warned = false, movesAfter = Infinity, codeChangedAt = '2026-12-01T00:00:00Z', commentPages = [[]] } of cases) {
+    warned = false, movesAfter = Infinity, codeChangedAt = '2026-12-01T00:00:00Z', commentPages = [[]],
+    labels = ['self-merge'], state = 'open' } of cases) {
     const rerunJobs = [];
     const posts = [];
     let clock = 0;
@@ -432,7 +441,11 @@ test('rerun keeps a trusted guard result on the head', async () => {
       },
     };
     const context = { eventName: event, sha: main, repo: { owner: 'o', repo: 'r' },
-      payload: event === 'schedule' ? {} : { workflow_run: { head_sha: head, name: workflow } } };
+      payload: {
+        workflow_run: workflow && { head_sha: head, name: workflow },
+        issue: event === 'issue_comment' ? { number: 1, state, user: { login: 'Seluj78' }, pull_request: {},
+          labels: labels.map(l => ({ name: l })) } : undefined,
+      } };
     await guard.rerun({
       github, context, codeowners,
       core: { info() {}, warning: m => { warning = m; }, setFailed: m => assert.fail(m) },

@@ -38,8 +38,8 @@ that changes workflows or the guard (the merge queue runs the PR's own workflow
 files), and a PR whose changed-file list is truncated. An unlabeled PR that
 @Seluj78 enqueues passes at PR level, and the merge queue rejects it without
 that approval. Resolving a thread fires no event, so after resolving the last
-one, edit the PR or submit a review to refresh the check. The
-rulesets are versioned in [`.github/rulesets/`](.github/rulesets/). Required
+one, edit the PR, submit a review or run the `Self-merge guard rerun`
+workflow by hand to refresh the check. The rulesets are versioned in [`.github/rulesets/`](.github/rulesets/). Required
 checks live in `main-ci-and-queue.json` because @Seluj78 bypasses
 `main-review.json`, so checks there would be bypassed too.
 
