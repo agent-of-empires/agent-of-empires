@@ -737,7 +737,14 @@ esac
         preflight(instance.clone(), store.clone(), false)
             .await
             .unwrap();
-        let error = preflight(instance, store, true)
+        let error = preflight(instance.clone(), store.clone(), true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("extra_volumes"), "{error}");
+        // A container built for another tool is replaced by the launch.
+        std::fs::write(runtime.path().join("resources/old/agent"), "another-tool").unwrap();
+        let error = preflight(instance, store, false)
             .await
             .unwrap_err()
             .to_string();
