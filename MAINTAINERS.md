@@ -27,7 +27,9 @@ never with `!`) without approval once the `Self-merge guard` check passes:
 CodeRabbit and Tessl have reviewed the head, no review thread is open, no human
 has requested changes, and no changed path belongs to the `protected` or
 `release` team or configures CodeRabbit. For a PR in that lane the check lists
-what is missing. For every other PR the check passes and says nothing about
+what is missing. CodeRabbit posts no review when an incremental review finds
+nothing, so its own summary comment naming the head counts as its review; past
+its follow-up commit cap, comment `@coderabbitai review`. For every other PR the check passes and says nothing about
 review: the code-owner rule above applies, whoever merges it. Two exceptions
 fail the check at PR level until a code owner approves: a PR that changes
 workflows or the guard (the merge queue runs the PR's own workflow files), and

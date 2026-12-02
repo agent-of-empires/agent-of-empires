@@ -9,6 +9,10 @@ const old = 'b'.repeat(40);
 const review = (login, state, sha = head, type = login.endsWith('[bot]') ? 'Bot' : 'User') =>
   ({ user: { login, type }, state, commit_id: sha });
 const bots = [review('coderabbitai[bot]', 'COMMENTED'), review('tessl-reviewer[bot]', 'COMMENTED')];
+const summary = (sha = head, editor = 'coderabbitai[bot]') => ({
+  author: 'coderabbitai[bot]', editor, lastEditedAt: '2026-12-02T09:36:02Z',
+  body: `<!-- final_review_risk_coverage:{"sourceCommitId":"${sha}","coveredCommitId":"${sha}","kind":"reviewed"} -->`,
+});
 const codeowners = [
   '*  @agent-of-empires/maintainers',
   '/web/  @agent-of-empires/web',
@@ -58,6 +62,17 @@ test('evaluate', () => {
     { name: 'dismissed bot review fails', facts: { reviews: [bots[0], review('tessl-reviewer[bot]', 'DISMISSED')] }, failures: 1 },
     { name: 'bot changes requested fails', facts: { reviews: [bots[0], bots[1], review('tessl-reviewer[bot]', 'CHANGES_REQUESTED')] }, failures: 1 },
     { name: 'missing bots fail', facts: { reviews: [] }, failures: 2 },
+    { name: 'coderabbit summary naming head stands in for its review',
+      facts: { reviews: [bots[1]], comments: [summary()] }, failures: 0 },
+    { name: 'coderabbit summary naming an older sha fails',
+      facts: { reviews: [bots[1]], comments: [summary(old)] }, failures: 1, message: /coderabbitai\[bot\] has no standing/ },
+    { name: 'coderabbit summary edited by a human fails',
+      facts: { reviews: [bots[1]], comments: [summary(head, 'mallory')] }, failures: 1 },
+    { name: 'no coderabbit summary fails', facts: { reviews: [bots[1]], comments: [] }, failures: 1 },
+    { name: 'coderabbit summary does not override its changes request on head',
+      facts: { reviews: [bots[1], review('coderabbitai[bot]', 'CHANGES_REQUESTED')], comments: [summary()] }, failures: 1 },
+    { name: 'summary does not stand in for tessl',
+      facts: { reviews: [bots[0]], comments: [summary()] }, failures: 1, message: /tessl-reviewer/ },
     { name: 'unresolved thread fails', facts: { unresolvedThreads: 2 }, failures: 1 },
     { name: 'human changes requested fails', facts: { reviews: [...bots, review('carol', 'CHANGES_REQUESTED', old)] }, failures: 1 },
     { name: 'dismissed changes request clears', facts: { reviews: [...bots, review('carol', 'CHANGES_REQUESTED'), review('carol', 'DISMISSED')] }, failures: 0 },
@@ -110,7 +125,7 @@ test('evaluate', () => {
   ];
   for (const { name, facts, failures, message } of cases) {
     const result = guard.evaluate({
-      author: 'Seluj78', title: 'fix: x', headSha: head, reviews: bots, writers: new Set(['alice']),
+      author: 'Seluj78', title: 'fix: x', headSha: head, reviews: bots, comments: [], writers: new Set(['alice']),
       reviewDecision: 'REVIEW_REQUIRED', unresolvedThreads: 0, files: ['src/main.rs'], listedFiles: 1, changedFiles: 1,
       codeowners, ...facts,
     });
@@ -148,10 +163,19 @@ test('run gathers live facts', async () => {
     { name: 'file list shorter than changed_files', changedFiles: 2, fails: /only 1 of 2/ },
     { name: 'resolved threads', threads: [[{ isResolved: true }], []], fails: null },
     { name: 'unresolved on page 2', threads: [[{ isResolved: true }], [{ isResolved: false }]], fails: /1 review thread/ },
+    { name: 'bot-edited coderabbit summary', reviews: [bots[1]], summaries: [coderabbitNode('coderabbitai')], fails: null },
+    { name: 'coderabbit summary edited by a user of the same name', reviews: [bots[1]],
+      summaries: [coderabbitNode('coderabbitai', 'User')], fails: /coderabbitai\[bot\] has no standing/ },
+    { name: 'coderabbit summary edited by a deleted account', reviews: [bots[1]],
+      summaries: [coderabbitNode(null)], fails: /coderabbitai\[bot\] has no standing/ },
   ];
   const queueRef = `refs/heads/gh-readonly-queue/main/pr-1-${'d'.repeat(40)}`;
+  function coderabbitNode(editor, type = 'Bot') {
+    return { ...summary(), author: { __typename: 'Bot', login: 'coderabbitai' },
+      editor: editor && { __typename: type, login: editor } };
+  }
   for (const { name, eventName = 'pull_request_target', actor, headRef = queueRef, author = 'Seluj78', title = 'fix: x',
-    reviews = bots, decision = 'REVIEW_REQUIRED', permission = 'write', threads = [[]],
+    reviews = bots, summaries = [], decision = 'REVIEW_REQUIRED', permission = 'write', threads = [[]],
     files = [{ filename: 'src/main.rs' }], changedFiles = files.length, fails, info } of cases) {
     let message = null;
     let note = '';
@@ -166,7 +190,10 @@ test('run gathers live facts', async () => {
         repos: { getCollaboratorPermissionLevel: async () => ({ data: { permission, role_name: permission } }) },
       },
       paginate: async fn => (fn === github.rest.pulls.listFiles ? files : reviews),
-      graphql: async () => {
+      graphql: async query => {
+        if (query.includes('body')) {
+          return { repository: { pullRequest: { comments: { nodes: summaries, pageInfo: { hasNextPage: false } } } } };
+        }
         const nodes = pages.shift();
         return { repository: { pullRequest: { reviewDecision: decision, reviewThreads: {
           nodes, pageInfo: { hasNextPage: pages.length > 0, endCursor: 'next' },
@@ -208,7 +235,7 @@ test('needsGuard', () => {
 
 test('a dismissal after the guard started makes the result stale', () => {
   const node = { number: 1, isDraft: false, headRefOid: head, commits: { nodes: [] },
-    latestReviews: { nodes: [{ submittedAt: '2026-12-02T01:00:00Z' }] },
+    latestReviews: { nodes: [{ submittedAt: '2026-12-02T01:00:00Z' }] }, comments: { nodes: [] },
     timelineItems: { nodes: [{ createdAt: '2026-12-02T03:00:00Z' }] } };
   const facts = guard.guardFacts(node);
   assert.equal(facts.latestReviewAt, '2026-12-02T03:00:00Z');
@@ -220,12 +247,23 @@ test('a dismissal after the guard started makes the result stale', () => {
 test('the newest review time counts even when it is not the last node', () => {
   const node = { number: 1, isDraft: false, headRefOid: head, commits: { nodes: [] },
     latestReviews: { nodes: [{ submittedAt: '2026-12-02T03:00:00Z' }, { submittedAt: '2026-12-02T01:00:00Z' }] },
-    timelineItems: { nodes: [] } };
+    comments: { nodes: [] }, timelineItems: { nodes: [] } };
   const facts = guard.guardFacts(node);
   assert.equal(facts.latestReviewAt, '2026-12-02T03:00:00Z');
   const guardRuns = [{ status: 'COMPLETED', startedAt: '2026-12-02T02:00:00Z', headSha: head,
     path: '.github/workflows/self-merge-guard.yml', event: 'pull_request_target' }];
   assert.equal(guard.needsGuard({ ...facts, guardRuns }), 'stale');
+});
+
+test('a coderabbit summary edit after the guard started makes the result stale', () => {
+  const bot = { __typename: 'Bot', login: 'coderabbitai' };
+  const node = { number: 1, isDraft: false, headRefOid: head, commits: { nodes: [] }, timelineItems: { nodes: [] },
+    latestReviews: { nodes: [{ submittedAt: '2026-12-02T01:00:00Z' }] },
+    comments: { nodes: [
+      { author: bot, createdAt: '2026-12-01T00:00:00Z', lastEditedAt: '2026-12-02T03:00:00Z' },
+      { author: { __typename: 'User', login: 'coderabbitai' }, createdAt: '2026-12-02T04:00:00Z', lastEditedAt: null },
+    ] } };
+  assert.equal(guard.guardFacts(node).latestReviewAt, '2026-12-02T03:00:00Z');
 });
 
 test('rerun keeps a trusted guard result on the head', async () => {
@@ -284,7 +322,7 @@ test('rerun keeps a trusted guard result on the head', async () => {
     const prNode = {
       number: 1, isDraft: draft, headRefOid: prHead,
       latestReviews: { nodes: latestReviewAt ? [{ submittedAt: latestReviewAt }] : [] },
-      timelineItems: { nodes: [] },
+      comments: { nodes: [] }, timelineItems: { nodes: [] },
       commits: { nodes: [{ commit: { oid: prHead, checkSuites: { nodes: checks.filter(c => !c.app).map(c => ({
         workflowRun: c.run ? { event: runs[c.run].event, file: { path: runs[c.run].path } } : null,
         checkRuns: { nodes: [{ status: 'COMPLETED', startedAt, externalId: c.posted ? 'self-merge-guard-posted' : null }] },
@@ -336,6 +374,9 @@ test('rerun keeps a trusted guard result on the head', async () => {
           external_id: c.posted ? 'self-merge-guard-posted' : 'job' }));
       },
       graphql: async query => {
+        if (query.includes('body')) {
+          return { repository: { pullRequest: { comments: { nodes: [], pageInfo: { hasNextPage: false } } } } };
+        }
         if (query.includes('reviewThreads')) {
           return { repository: { pullRequest: { reviewDecision: approved ? 'APPROVED' : 'REVIEW_REQUIRED',
             reviewThreads: { nodes: [], pageInfo: { hasNextPage: false } } } } };

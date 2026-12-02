@@ -6,12 +6,18 @@
 // guard, or its file list is truncated: the merge_group run executes the PR's
 // own workflow files and the bypass would let it merge unapproved, so the
 // approval is required. Inside the lane, the check lists what is missing.
+// CodeRabbit posts no review when an incremental review finds nothing, so its
+// own summary comment naming the head also counts; past its follow-up commit
+// cap, the author comments `@coderabbitai review`.
 const fs = require('node:fs');
 
 const SELF_MERGER = 'Seluj78';
 const CHECK_NAME = 'Self-merge guard';
 const WORKFLOW_PATH = '.github/workflows/self-merge-guard.yml';
-const BOT_REVIEWERS = ['coderabbitai[bot]', 'tessl-reviewer[bot]'];
+const CODERABBIT = 'coderabbitai[bot]';
+const BOT_REVIEWERS = [CODERABBIT, 'tessl-reviewer[bot]'];
+// The commit CodeRabbit's summary comment says it reviewed.
+const COVERAGE = /<!-- final_review_risk_coverage:(\{.*\}) -->/;
 const LANE_TITLE = /^(fix|test|docs)(\([^()\s]+\))?: \S/;
 const WRITE_PERMISSIONS = new Set(['admin', 'maintain', 'write']);
 const LANE_EXCLUDED_TEAMS = ['@agent-of-empires/protected', '@agent-of-empires/release'];
@@ -61,9 +67,25 @@ function ownersOf(codeowners, path) {
 
 const inLane = (author, title) => author === SELF_MERGER && LANE_TITLE.test(title);
 
+// GraphQL drops the `[bot]` suffix that REST logins carry.
+const actor = a => a && (a.__typename === 'Bot' ? `${a.login}[bot]` : a.login);
+
+// Any writer can edit a comment, so one edited by anyone else does not count.
+function summaryReviewed(comments, headSha) {
+  return comments.some(c => {
+    if (c.author !== CODERABBIT || (c.lastEditedAt && c.editor !== CODERABBIT)) return false;
+    try {
+      const { kind, coveredCommitId } = JSON.parse(COVERAGE.exec(c.body)?.[1] ?? 'null') ?? {};
+      return kind === 'reviewed' && coveredCommitId === headSha;
+    } catch {
+      return false;
+    }
+  });
+}
+
 // Pure decision over gathered facts; returns the failed conditions.
-function evaluate({ author, title, headSha, reviews, writers, reviewDecision, unresolvedThreads, files, listedFiles,
-  changedFiles, codeowners, enqueuer }) {
+function evaluate({ author, title, headSha, reviews, comments, writers, reviewDecision, unresolvedThreads, files,
+  listedFiles, changedFiles, codeowners, enqueuer }) {
   const lane = inLane(author, title);
   // The files API stops at 3000 entries; an unseen path could be protected.
   const truncated = listedFiles < changedFiles;
@@ -87,7 +109,10 @@ function evaluate({ author, title, headSha, reviews, writers, reviewDecision, un
 
   for (const bot of BOT_REVIEWERS) {
     const [latest] = latestBy(reviews, r => r.user?.login === bot && r.commit_id === headSha);
-    if (!['COMMENTED', 'APPROVED'].includes(latest?.state)) {
+    const standing = latest
+      ? ['COMMENTED', 'APPROVED'].includes(latest.state)
+      : bot === CODERABBIT && summaryReviewed(comments, headSha);
+    if (!standing) {
       failures.push(`${bot} has no standing review of head ${headSha}`);
     }
   }
@@ -137,6 +162,28 @@ async function reviewState(github, context, number) {
   return { reviewDecision, unresolvedThreads };
 }
 
+async function issueComments(github, context, number) {
+  const comments = [];
+  let cursor = null;
+  do {
+    const { repository } = await github.graphql(`
+      query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
+        repository(owner: $owner, name: $repo) {
+          pullRequest(number: $number) {
+            comments(first: 100, after: $cursor) {
+              nodes { body lastEditedAt author { __typename login } editor { __typename login } }
+              pageInfo { hasNextPage endCursor }
+            }
+          }
+        }
+      }`, { ...context.repo, number, cursor });
+    const { nodes, pageInfo } = repository.pullRequest.comments;
+    comments.push(...nodes.map(c => ({ ...c, author: actor(c.author), editor: actor(c.editor) })));
+    cursor = pageInfo.hasNextPage ? pageInfo.endCursor : null;
+  } while (cursor);
+  return comments;
+}
+
 // Evaluates PR `number` from live state; a re-run reuses the original payload.
 async function check(github, context, number, codeowners, enqueuer) {
   const params = { ...context.repo, pull_number: number, per_page: 100 };
@@ -160,6 +207,7 @@ async function check(github, context, number, codeowners, enqueuer) {
     title: pr.title,
     headSha: pr.head.sha,
     reviews,
+    comments: await issueComments(github, context, number),
     writers,
     files,
     listedFiles: changed.length,
@@ -199,8 +247,8 @@ const trusted = ({ externalId, path, event }) =>
   externalId === POSTED_ID || (path === WORKFLOW_PATH && event === 'pull_request_target');
 
 // Whether an open PR needs a fresh guard result: no trusted one on its head,
-// or every one started before its latest review. A running guard will be
-// revisited.
+// or every one started before its latest review or CodeRabbit summary edit. A
+// running guard will be revisited.
 function needsGuard({ isDraft, headRefOid, latestReviewAt, guardRuns }) {
   if (isDraft) return null;
   const runs = guardRuns.filter(r => r.headSha === headRefOid && trusted(r));
@@ -213,6 +261,7 @@ function needsGuard({ isDraft, headRefOid, latestReviewAt, guardRuns }) {
 const PR_FIELDS = `
   number isDraft headRefOid
   latestReviews(first: 100) { nodes { submittedAt } }
+  comments(first: 100) { nodes { createdAt lastEditedAt author { __typename login } } }
   timelineItems(last: 1, itemTypes: [REVIEW_DISMISSED_EVENT]) { nodes { ... on ReviewDismissedEvent { createdAt } } }
   commits(last: 1) { nodes { commit { oid
     checkSuites(first: 50, filterBy: { appId: ${ACTIONS_APP_ID} }) { nodes {
@@ -227,7 +276,8 @@ function guardFacts(node) {
     number: node.number,
     isDraft: node.isDraft,
     headRefOid: node.headRefOid,
-    latestReviewAt: [...node.latestReviews.nodes.map(n => n.submittedAt), node.timelineItems.nodes[0]?.createdAt]
+    latestReviewAt: [...node.latestReviews.nodes.map(n => n.submittedAt), node.timelineItems.nodes[0]?.createdAt,
+      ...node.comments.nodes.filter(c => actor(c.author) === CODERABBIT).map(c => c.lastEditedAt ?? c.createdAt)]
       .filter(Boolean).sort((a, b) => Date.parse(b) - Date.parse(a))[0] ?? null,
     guardRuns: (commit?.checkSuites.nodes ?? []).flatMap(s => s.checkRuns.nodes.map(r => ({
       ...r, headSha: commit.oid, event: s.workflowRun?.event, path: s.workflowRun?.file?.path,
