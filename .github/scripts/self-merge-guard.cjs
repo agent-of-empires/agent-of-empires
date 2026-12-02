@@ -178,11 +178,17 @@ async function run({ github, context, core, codeowners = readCodeowners() }) {
   }
 }
 
-// Whether an open PR needs a fresh guard result: none on its head, or every
-// one started before its latest review. A running guard will be revisited.
+// A guard result this workflow trusts: one `post` wrote, or a
+// pull_request_target job of the guard workflow.
+const trusted = ({ externalId, path, event }) =>
+  externalId === POSTED_ID || (path === WORKFLOW_PATH && event === 'pull_request_target');
+
+// Whether an open PR needs a fresh guard result: no trusted one on its head,
+// or every one started before its latest review. A running guard will be
+// revisited.
 function needsGuard({ isDraft, headRefOid, latestReviewAt, guardRuns }) {
   if (isDraft) return null;
-  const runs = guardRuns.filter(r => r.headSha === headRefOid);
+  const runs = guardRuns.filter(r => r.headSha === headRefOid && trusted(r));
   if (!runs.length) return 'missing';
   if (runs.some(r => r.status !== 'COMPLETED')) return null;
   const started = Math.max(...runs.map(r => Date.parse(r.startedAt)));
@@ -194,7 +200,8 @@ const PR_FIELDS = `
   reviews(last: 1) { nodes { submittedAt } }
   commits(last: 1) { nodes { commit { oid
     checkSuites(first: 50, filterBy: { appId: ${ACTIONS_APP_ID} }) { nodes {
-      checkRuns(last: 1, filterBy: { checkName: "${CHECK_NAME}" }) { nodes { status startedAt } }
+      workflowRun { event file { path } }
+      checkRuns(last: 1, filterBy: { checkName: "${CHECK_NAME}" }) { nodes { status startedAt externalId } }
     } }
   } } }`;
 
@@ -205,8 +212,9 @@ function guardFacts(node) {
     isDraft: node.isDraft,
     headRefOid: node.headRefOid,
     latestReviewAt: node.reviews.nodes[0]?.submittedAt ?? null,
-    guardRuns: (commit?.checkSuites.nodes ?? []).flatMap(s => s.checkRuns.nodes)
-      .map(r => ({ ...r, headSha: commit.oid })),
+    guardRuns: (commit?.checkSuites.nodes ?? []).flatMap(s => s.checkRuns.nodes.map(r => ({
+      ...r, headSha: commit.oid, event: s.workflowRun?.event, path: s.workflowRun?.file?.path,
+    }))),
   };
 }
 
@@ -230,16 +238,14 @@ async function openPrFacts(github, context) {
   return facts;
 }
 
-// The newest guard result on `sha` this workflow trusts: a pull_request_target
-// job of the guard workflow, or a result `post` wrote. Same-named runs from
-// other workflows are skipped.
+// The newest `trusted` guard result on `sha`.
 async function trustedGuard(github, context, sha) {
   const checks = await github.paginate(github.rest.checks.listForRef, {
     ...context.repo, ref: sha, check_name: CHECK_NAME, filter: 'all', per_page: 100,
   });
   for (const check of checks.sort((a, b) => b.id - a.id)) {
     if (check.app?.slug !== 'github-actions') continue;
-    if (check.external_id === POSTED_ID) return { posted: check };
+    if (trusted({ externalId: check.external_id })) return { posted: check };
     // An Actions job's id is its check run's id.
     let job;
     try {
@@ -249,7 +255,7 @@ async function trustedGuard(github, context, sha) {
       throw error;
     }
     const { data: run } = await github.rest.actions.getWorkflowRun({ ...context.repo, run_id: job.run_id });
-    if (run.path === WORKFLOW_PATH && run.event === 'pull_request_target') return { job, run };
+    if (trusted(run)) return { job, run };
   }
   return {};
 }

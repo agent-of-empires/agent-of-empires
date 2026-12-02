@@ -151,9 +151,16 @@ test('run gathers live facts', async () => {
 
 test('needsGuard', () => {
   const at = t => `2026-12-02T0${t}:00:00Z`;
-  const run = (status, startedAt, headSha = head) => ({ status, startedAt, headSha });
+  const run = (status, startedAt, headSha = head, trust = { path: '.github/workflows/self-merge-guard.yml',
+    event: 'pull_request_target' }) => ({ status, startedAt, headSha, ...trust });
   for (const [name, facts, reason] of [
     ['no guard on head', { guardRuns: [] }, 'missing'],
+    ['only untrusted guards on head', { latestReviewAt: at(1), guardRuns: [
+      run('COMPLETED', at(2), head, { path: '.github/workflows/self-merge-guard.yml', event: 'pull_request' }),
+      run('IN_PROGRESS', at(2), head, { path: '.github/workflows/spoof.yml', event: 'pull_request_target' }),
+    ] }, 'missing'],
+    ['posted result counts', { latestReviewAt: at(1),
+      guardRuns: [run('COMPLETED', at(2), head, { externalId: 'self-merge-guard-posted' })] }, null],
     ['guard only on an old head', { guardRuns: [run('COMPLETED', at(1), old)] }, 'missing'],
     ['review after the guard started', { latestReviewAt: at(2), guardRuns: [run('COMPLETED', at(1))] }, 'stale'],
     ['guard started after the review', { latestReviewAt: at(1), guardRuns: [run('COMPLETED', at(2))] }, null],
@@ -193,6 +200,7 @@ test('rerun keeps a trusted guard result on the head', async () => {
     { name: 'CI refreshes a stale head', ...ci, ...stale, checks: [{ id: 20, run: 2 }], rerun: [20] },
     { name: 'CI leaves a current head', ...ci, ...fresh, checks: [{ id: 20, run: 2 }] },
     { name: 'CI posts for a head without a guard', ...ci, ...fresh, checks: [], posted: ['failure'] },
+    { name: 'CI posts over a current untrusted guard', ...ci, ...fresh, checks: [{ id: 30, run: 3 }], posted: ['failure'] },
     { name: 'sweep refreshes a stale head', ...sweep, ...stale, checks: [{ id: 20, run: 2 }], rerun: [20] },
     { name: 'sweep skips drafts', ...sweep, draft: true, checks: [] },
     { name: 'sweep does not wait on a busy run', ...sweep, ...stale, checks: [{ id: 20, run: 2, refuse: 1 }] },
@@ -218,8 +226,10 @@ test('rerun keeps a trusted guard result on the head', async () => {
     const prNode = {
       number: 1, isDraft: draft, headRefOid: prHead,
       reviews: { nodes: latestReviewAt ? [{ submittedAt: latestReviewAt }] : [] },
-      commits: { nodes: [{ commit: { oid: prHead, checkSuites: { nodes: checks.length
-        ? [{ checkRuns: { nodes: [{ status: 'COMPLETED', startedAt }] } }] : [] } } }] },
+      commits: { nodes: [{ commit: { oid: prHead, checkSuites: { nodes: checks.filter(c => !c.app).map(c => ({
+        workflowRun: c.run ? { event: runs[c.run].event, file: { path: runs[c.run].path } } : null,
+        checkRuns: { nodes: [{ status: 'COMPLETED', startedAt, externalId: c.posted ? 'self-merge-guard-posted' : null }] },
+      })) } } }] },
     };
     const github = {
       rest: {
