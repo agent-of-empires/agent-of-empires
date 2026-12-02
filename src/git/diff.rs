@@ -804,6 +804,7 @@ pub fn get_default_base_ref(repo_path: &Path) -> Result<String> {
 type CheckoutPathStamp = ((u64, u64), Option<std::time::SystemTime>);
 
 pub(crate) struct CheckoutProof {
+    common_dir: (PathBuf, Option<CheckoutPathStamp>),
     paths: [(PathBuf, Option<CheckoutPathStamp>); 6],
 }
 
@@ -828,10 +829,23 @@ impl CheckoutProof {
         Ok((path, stamp))
     }
 
-    pub(crate) fn still_current(&self) -> bool {
-        self.paths
-            .iter()
+    fn still_current(&self) -> bool {
+        std::iter::once(&self.common_dir)
+            .chain(&self.paths)
             .all(|(path, before)| Self::stamp(path).is_ok_and(|after| after == *before))
+    }
+
+    /// `None` means the checkout changed, rather than the ref going missing.
+    pub(crate) fn recheck_ref(&self, repo_path: &Path, reference: &str) -> Option<bool> {
+        if !self.still_current() {
+            return None;
+        }
+        let repo = git2::Repository::open(repo_path).ok()?;
+        if repo.commondir() != self.common_dir.0 {
+            return None;
+        }
+        let resolves = get_commit_from_ref(&repo, reference).is_ok();
+        self.still_current().then_some(resolves)
     }
 }
 
@@ -847,11 +861,12 @@ pub(crate) fn validate_ref(
     let gitfile = CheckoutProof::observe(repo_path.join(".git"))?;
     let repo = git2::Repository::open(repo_path)?;
     let proof = CheckoutProof {
+        common_dir: CheckoutProof::observe(repo.commondir().to_owned())?,
         paths: [
             checkout,
             gitfile,
             CheckoutProof::observe(repo.path().to_owned())?,
-            CheckoutProof::observe(repo.commondir().to_owned())?,
+            CheckoutProof::observe(repo.path().join("commondir"))?,
             CheckoutProof::observe(repo.path().join("HEAD"))?,
             CheckoutProof::observe(repo.path().join("gitdir"))?,
         ],
@@ -888,11 +903,6 @@ pub(crate) fn validate_ref(
     }
     get_commit_from_ref(&repo, reference)?;
     Ok(proof)
-}
-
-pub(crate) fn ref_resolves(repo_path: &Path, reference: &str) -> bool {
-    git2::Repository::open(repo_path)
-        .is_ok_and(|repo| get_commit_from_ref(&repo, reference).is_ok())
 }
 
 #[cfg(test)]
@@ -1401,6 +1411,15 @@ mod tests {
         fs::copy(linked.join(".git"), misplaced.join(".git"))?;
         assert!(validate_ref(&misplaced, "HEAD", None, false).is_err());
         assert!(validate_ref(dir.path(), "HEAD", Some(dir.path()), true).is_err());
+
+        let proof = validate_ref(&linked, "HEAD", None, false)?;
+        assert_eq!(proof.recheck_ref(&linked, "HEAD"), Some(true));
+        let linked_repo = git2::Repository::open(&linked)?;
+        let pointer = linked_repo.path().join("commondir");
+        let replacement = linked_repo.path().join("commondir.new");
+        fs::copy(&pointer, &replacement)?;
+        fs::rename(replacement, pointer)?;
+        assert_eq!(proof.recheck_ref(&linked, "HEAD"), None);
         Ok(())
     }
 

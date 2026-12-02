@@ -161,7 +161,7 @@ where
     F: FnOnce(&mut Vec<Instance>) -> Result<R, axum::response::Response> + Send + 'static,
     R: Send + 'static,
 {
-    commit_profile_update_with_store(state, profile, label, mutate, status_id, None).await
+    commit_profile_update_with_store(state, profile, label, mutate, status_id, None, ()).await
 }
 
 async fn commit_profile_update_with_store<F, R>(
@@ -171,6 +171,7 @@ async fn commit_profile_update_with_store<F, R>(
     mutate: F,
     status_id: Option<String>,
     store: Option<crate::server::session_store::NativeSessionStore>,
+    exclusion: impl Send + 'static,
 ) -> Result<R, axum::response::Response>
 where
     F: FnOnce(&mut Vec<Instance>) -> Result<R, axum::response::Response> + Send + 'static,
@@ -182,6 +183,7 @@ where
     let commit_state = state.clone();
     let commit_profile = profile.clone();
     let persisted = tokio::task::spawn_blocking(move || {
+        let _exclusion = exclusion;
         let store = match store {
             Some(store) => store,
             None => match crate::server::session_store::NativeSessionStore::open(
@@ -501,10 +503,15 @@ pub async fn select_session_diff_base(
     )
 }
 
+#[cfg(test)]
+#[derive(Clone)]
+pub struct AfterSetBaseValidation(Arc<dyn Fn() + Send + Sync>);
+
 pub async fn set_session_diff_base(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     headers: axum::http::HeaderMap,
+    #[cfg(test)] after_validation: Option<axum::Extension<AfterSetBaseValidation>>,
     body: Result<Json<crate::daemon::SetBaseBody>, axum::extract::rejection::JsonRejection>,
 ) -> axum::response::Response {
     use crate::daemon::{ApiErrorCode, SetBaseOutcome, RUNTIME_EPOCH_HEADER};
@@ -584,7 +591,7 @@ pub async fn set_session_diff_base(
             let store =
                 crate::server::session_store::NativeSessionStore::open(read_state, &profile, None)
                     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE.into_response())?;
-            let _lifecycle = try_set_base_lifecycle_lock(store.storage(), &id)?;
+            let lifecycle = try_set_base_lifecycle_lock(store.storage(), &id)?;
             let target = select(
                 &store
                     .load()
@@ -593,36 +600,55 @@ pub async fn set_session_diff_base(
                 repo.as_deref(),
                 selected.as_deref(),
             )?;
+            drop(lifecycle);
             drop(namespace);
-            let proof = crate::git::diff::validate_ref(
-                std::path::Path::new(&target.validate_path),
-                &reference,
-                target.main_repo_path.as_deref().map(std::path::Path::new),
-                target.managed,
-            )
-            .map_err(|_| set_base_branch_not_found())?;
-            Ok((target, proof, reference, store))
+            Ok::<_, axum::response::Response>((target, store))
         })
         .await;
         match checked {
-            Ok(Ok(prepared)) => Some(prepared),
+            Ok(Ok((target, store))) => {
+                let main_repo_path = target.main_repo_path.clone();
+                let managed = target.managed;
+                let probe_ref = reference.clone();
+                let proof = run_set_base_probe(target.validate_path.clone(), 5, move |path| {
+                    crate::git::diff::validate_ref(
+                        path,
+                        &probe_ref,
+                        main_repo_path.as_deref().map(std::path::Path::new),
+                        managed,
+                    )
+                })
+                .await;
+                match proof {
+                    Ok(Ok(proof)) => Some((target, proof, reference, store)),
+                    Ok(Err(_)) => return set_base_branch_not_found(),
+                    Err(response) => return response,
+                }
+            }
             Ok(Err(response)) => return response,
             Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         }
     } else {
         None
     };
+    #[cfg(test)]
+    if let Some(axum::Extension(hook)) = after_validation.filter(|_| prepared.is_some()) {
+        (hook.0)();
+    }
 
     let (namespace, guard) = if prepared.is_some() {
-        let Ok(namespace) = state.profile_namespace.try_read() else {
+        let Ok(namespace) = state.profile_namespace.clone().try_read_owned() else {
             return set_base_lifecycle_busy();
         };
-        let Ok(guard) = lock.try_lock() else {
+        let Ok(guard) = lock.try_lock_owned() else {
             return set_base_lifecycle_busy();
         };
         (namespace, guard)
     } else {
-        (state.profile_namespace.read().await, lock.lock().await)
+        (
+            state.profile_namespace.clone().read_owned().await,
+            lock.lock_owned().await,
+        )
     };
     if let Err(response) = check_set_base_profile(&state, &id, &profile).await {
         return response;
@@ -631,18 +657,22 @@ pub async fn set_session_diff_base(
         if let Some((target, proof, reference, store)) = prepared {
             let id = id.clone();
             match tokio::task::spawn_blocking(move || {
-                let guards = lock_set_base_checkout(store.storage(), &id, &proof)?;
+                let guards = lock_set_base_checkout(store.storage(), &id)?;
                 Ok((target, store, guards))
             })
             .await
             {
                 Ok(Ok((target, store, guards))) => {
-                    if let Err(response) =
-                        recheck_set_base_ref(target.validate_path.clone(), reference).await
-                    {
-                        return response;
+                    let result = run_set_base_probe(target.validate_path.clone(), 1, move |path| {
+                        proof.recheck_ref(path, &reference)
+                    })
+                    .await;
+                    match result {
+                        Ok(Some(true)) => (Some(target), Some(store), Some(guards)),
+                        Ok(Some(false)) => return set_base_branch_not_found(),
+                        Ok(None) => return strict_diff_base_refusal(SetBaseRefusal::TargetChanged),
+                        Err(response) => return response,
                     }
-                    (Some(target), Some(store), Some(guards))
                 }
                 Ok(Err(response)) => return response,
                 Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
@@ -689,11 +719,9 @@ pub async fn set_session_diff_base(
         },
         None,
         store,
+        (checkout_guards, guard, namespace),
     )
     .await;
-    drop(checkout_guards);
-    drop(guard);
-    drop(namespace);
     let outcome = match committed {
         Ok(outcome) => outcome,
         Err(response) => return response,
@@ -726,20 +754,15 @@ async fn check_set_base_profile(
 fn lock_set_base_checkout(
     storage: &Storage,
     id: &str,
-    proof: &crate::git::diff::CheckoutProof,
 ) -> Result<(crate::session::StorageFlock, crate::session::StorageFlock), axum::response::Response>
 {
     use crate::session::try_acquire_session_identity_lock;
 
     // A shared checkout can move under another session's lifecycle lock.
-    // Fence identity writers only during the proof check and commit, not Git.
     let identity = try_acquire_session_identity_lock()
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE.into_response())?
         .ok_or_else(set_base_lifecycle_busy)?;
     let lifecycle = try_set_base_lifecycle_lock(storage, id)?;
-    if !proof.still_current() {
-        return Err(strict_diff_base_refusal(SetBaseRefusal::TargetChanged));
-    }
     Ok((lifecycle, identity))
 }
 
@@ -750,28 +773,85 @@ fn set_base_branch_not_found() -> axum::response::Response {
     )
 }
 
-async fn recheck_set_base_ref(
-    path: String,
-    reference: String,
-) -> Result<(), axum::response::Response> {
-    use std::time::Duration;
+struct SetBaseProbe(String);
 
-    // The caller owns the fences. A stalled worker cannot hold them past the deadline
-    // or accumulate with later probes.
-    static FINAL_PROBE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
-    let permit = FINAL_PROBE
-        .try_acquire()
-        .map_err(|_| set_base_lifecycle_busy())?;
-    let probe = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        crate::git::diff::ref_resolves(std::path::Path::new(&path), &reference)
-    });
-    match tokio::time::timeout(Duration::from_secs(1), probe).await {
-        Ok(Ok(true)) => Ok(()),
-        Ok(Ok(false)) => Err(set_base_branch_not_found()),
-        Ok(Err(_)) => Err(StatusCode::INTERNAL_SERVER_ERROR.into_response()),
-        Err(_) => Err(StatusCode::SERVICE_UNAVAILABLE.into_response()),
+static SET_BASE_PROBES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+impl SetBaseProbe {
+    fn admit(path: String) -> Result<Self, axum::response::Response> {
+        const MAX_PROBES: usize = 8;
+        let mut active = SET_BASE_PROBES.lock().unwrap();
+        if active.contains(&path) {
+            return Err(set_base_lifecycle_busy());
+        }
+        if active.len() == MAX_PROBES {
+            return Err(StatusCode::SERVICE_UNAVAILABLE.into_response());
+        }
+        active.push(path.clone());
+        Ok(Self(path))
     }
+}
+
+impl Drop for SetBaseProbe {
+    fn drop(&mut self) {
+        let mut active = SET_BASE_PROBES.lock().unwrap();
+        let index = active.iter().position(|path| path == &self.0).unwrap();
+        active.swap_remove(index);
+    }
+}
+
+async fn run_set_base_probe<R: Send + 'static>(
+    path: String,
+    seconds: u64,
+    probe: impl FnOnce(&std::path::Path) -> R + Send + 'static,
+) -> Result<R, axum::response::Response> {
+    // Charge a timed-out probe to its checkout until the worker actually exits.
+    let admission = SetBaseProbe::admit(path)?;
+    let mut worker = tokio::task::spawn_blocking(move || probe(std::path::Path::new(&admission.0)));
+    match tokio::time::timeout(std::time::Duration::from_secs(seconds), &mut worker).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(_)) => Err(StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        Err(_) => {
+            worker.abort();
+            Err(StatusCode::SERVICE_UNAVAILABLE.into_response())
+        }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn set_base_stalled_probe_does_not_block_another_checkout() {
+    let (entered, running) = tokio::sync::oneshot::channel();
+    let (resume, wait) = std::sync::mpsc::channel();
+    let probe = tokio::spawn(run_set_base_probe(
+        "/stalled-checkout".into(),
+        1,
+        move |_| {
+            entered.send(()).unwrap();
+            let _ = wait.recv();
+        },
+    ));
+    running.await.unwrap();
+    tokio::time::advance(std::time::Duration::from_secs(2)).await;
+    assert_eq!(
+        probe.await.unwrap().unwrap_err().status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+    );
+    let busy = run_set_base_probe("/stalled-checkout".into(), 1, |_| ())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        busy.headers()[crate::daemon::ERROR_CODE_HEADER],
+        crate::daemon::ApiErrorCode::LifecycleLocked.as_str(),
+    );
+    let (ran, observed) = tokio::sync::oneshot::channel();
+    run_set_base_probe("/healthy-checkout".into(), 1, move |_| {
+        ran.send(()).unwrap()
+    })
+    .await
+    .unwrap();
+    observed.await.unwrap();
+    resume.send(()).unwrap();
 }
 
 fn try_set_base_lifecycle_lock(
@@ -1019,7 +1099,7 @@ mod set_base_target_tests {
             app.clone()
                 .oneshot(request.body(axum::body::Body::empty()).unwrap())
         };
-        let request = |epoch: Option<&str>, body: serde_json::Value| {
+        let request_with_hook = |epoch: Option<&str>, body: serde_json::Value, hook| {
             let mut builder = axum::http::Request::builder()
                 .method("POST")
                 .uri(format!("/api/sessions/{id}/diff-base"))
@@ -1033,12 +1113,16 @@ mod set_base_target_tests {
             if let Some(epoch) = epoch {
                 builder = builder.header(RUNTIME_EPOCH_HEADER, epoch);
             }
+            if let Some(hook) = hook {
+                builder = builder.extension(hook);
+            }
             app.clone().oneshot(
                 builder
                     .body(axum::body::Body::from(body.to_string()))
                     .unwrap(),
             )
         };
+        let request = |epoch, body| request_with_hook(epoch, body, None);
         let body = |repo: &str, reference: Option<&str>, generation| {
             serde_json::json!({
                 "profile": "default", "identifier": id, "selected_repo": repo, "repo": repo,
@@ -1160,37 +1244,42 @@ mod set_base_target_tests {
                 actual: 1
             }
         );
-        let proof = crate::git::diff::validate_ref(&checkout, "HEAD", Some(dir.path()), false)?;
         let before = std::fs::read(storage.sessions_path())?;
-        let mut disappearing =
-            git.branch("vanishing-base", &git.head()?.peel_to_commit()?, false)?;
-        let ref_proof =
-            crate::git::diff::validate_ref(&checkout, "vanishing-base", Some(dir.path()), false)?;
-        {
-            let _owner_edit = crate::session::acquire_session_identity_lock()?;
-            disappearing.rename("renamed-base", false)?;
-        }
-        let guards =
-            super::lock_set_base_checkout(&storage, &id, &ref_proof).map_err(|response| {
-                anyhow::anyhow!("unexpected checkout refusal: {}", response.status())
-            })?;
-        let missing =
-            super::recheck_set_base_ref(checkout.to_str().unwrap().into(), "vanishing-base".into())
-                .await
-                .expect_err("the base ref was renamed in the common repo");
+        git.branch("vanishing-base", &git.head()?.peel_to_commit()?, false)?;
+        let main = dir.path().to_owned();
+        let rename = super::AfterSetBaseValidation(std::sync::Arc::new(move || {
+            let _identity = crate::session::acquire_session_identity_lock().unwrap();
+            git2::Repository::open(&main)
+                .unwrap()
+                .find_branch("vanishing-base", git2::BranchType::Local)
+                .unwrap()
+                .rename("renamed-base", false)
+                .unwrap();
+        }));
+        let missing = request_with_hook(
+            Some(&epoch),
+            body("api", Some("vanishing-base"), 1),
+            Some(rename),
+        )
+        .await?;
         assert_eq!(
             missing.headers()[crate::daemon::ERROR_CODE_HEADER],
             ApiErrorCode::BranchNotFound.as_str()
         );
-        drop(guards);
         assert_eq!(std::fs::read(storage.sessions_path())?, before);
-        drop(disappearing);
-        let owner_edit = crate::session::acquire_session_identity_lock()?;
-        std::fs::rename(&checkout, checkouts.path().join("moved"))?;
-        drop(owner_edit);
-        let changed = super::lock_set_base_checkout(&storage, &id, &proof)
-            .err()
-            .expect("checkout moved after Git validation");
+
+        let from = checkout.clone();
+        let to = checkouts.path().join("moved");
+        let move_checkout = super::AfterSetBaseValidation(std::sync::Arc::new(move || {
+            let _identity = crate::session::acquire_session_identity_lock().unwrap();
+            std::fs::rename(&from, &to).unwrap();
+        }));
+        let changed = request_with_hook(
+            Some(&epoch),
+            body("api", Some("HEAD"), 1),
+            Some(move_checkout),
+        )
+        .await?;
         assert_eq!(changed.status(), 409);
         assert_eq!(route_refusal(changed).await?, SetBaseRefusal::TargetChanged);
         assert_eq!(std::fs::read(storage.sessions_path())?, before);
@@ -1243,6 +1332,7 @@ mod set_base_target_tests {
             },
             None,
             Some(bound),
+            (),
         )
         .await
         .unwrap_err();
