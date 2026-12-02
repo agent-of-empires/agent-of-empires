@@ -19,12 +19,6 @@ permissions:
   checks: write
   pull-requests: read
 
-# One run at a time, so two posts or re-runs cannot race. The queue keeps one
-# pending run; the next sweep recovers a dropped one's head.
-concurrency:
-  group: self-merge-guard-rerun
-  cancel-in-progress: false
-
 jobs:
   rerun:
     name: Re-run self-merge guard
@@ -32,6 +26,12 @@ jobs:
       github.event_name == 'schedule' ||
       github.event.workflow_run.event == 'pull_request' ||
       github.event.workflow_run.event == 'pull_request_review'
+    # One run at a time, so two posts or re-runs cannot race. Job level, so
+    # runs that skip the job never cancel a pending one. The queue keeps one
+    # pending run; the next sweep recovers a dropped one's head.
+    concurrency:
+      group: self-merge-guard-rerun
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
