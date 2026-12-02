@@ -188,7 +188,12 @@ impl<S: BroadcastSink> Drain<S> {
             }
             // Recovery belongs to this connection and cannot carry into a new lease.
             self.recovery = None;
+            // Without a replacement the prompts end silently: the stop already closed the turn.
+            let carried = lease.carried_prompts();
             let Some(config) = self.approve_respawn(&lease).await else {
+                if let Some(carried) = carried {
+                    carried.clear();
+                }
                 return;
             };
             match self.respawn(&lease, config).await {
@@ -196,7 +201,12 @@ impl<S: BroadcastSink> Drain<S> {
                     lease = next_lease;
                     inbound = next_inbound;
                 }
-                None => return,
+                None => {
+                    if let Some(carried) = carried {
+                        carried.clear();
+                    }
+                    return;
+                }
             }
         }
     }
@@ -858,6 +868,10 @@ impl<S: BroadcastSink> Drain<S> {
             );
             return None;
         };
+        // The replacement connects with the prompts the old worker never ran.
+        if let Some(carried) = lease.carried_prompts() {
+            respawn_lease.set_carried_prompts(carried);
+        }
         let reservation = self.reservation_for_lease(respawn_lease.clone());
         config.generation = respawn_lease.epoch();
         config.launch_lease = Some(respawn_lease.clone());
@@ -2171,6 +2185,29 @@ mod tests {
             .collect();
         assert_eq!(kinds, ["loss report", "stopped", "replacement"]);
         assert!(lock_recover(&sup.orphan_stops).is_empty());
+    }
+
+    /// A respawn after an unresponsive end hands the old lease's carried prompts
+    /// to the replacement, and writes no `Stopped` of its own.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_unresponsive_end_carries_prompts_to_the_respawn() {
+        let (_home, _tmp) = isolate_home();
+        let id = "s-unresponsive-carried";
+        let (sink, store, _rx, _store_tmp) = channel_sink();
+        let (sup, config) = respawn_fixture(sink, id).await;
+        let lease = install_respawn_lease(&sup, &config, id).await;
+        let carried = crate::acp::acp_client::CarriedPrompts::for_test(&["queued"]);
+        lease.set_carried_prompts(carried.clone());
+        let (replacement, _inbound) = recovery_test_drain(&sup, id)
+            .respawn(&lease, config)
+            .await
+            .expect("respawn installs a replacement");
+        let moved = replacement.carried_prompts().expect("carrier moved");
+        assert!(!moved.is_empty());
+        assert_eq!(moved.take().len(), 1);
+        assert!(carried.is_empty(), "same shared list");
+        assert_eq!(stopped_count(&store, id), 0);
     }
 
     /// The teardown pass, before the respawn or during its append, neither
