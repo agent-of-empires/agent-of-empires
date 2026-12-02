@@ -59,7 +59,11 @@ function webPaths(): { paths: Set<string>; unresolved: Set<string> } {
       }
     }
     // queuePath nests a template literal that the scan above cannot follow.
-    if (/queue\$\{\w+ === undefined/.test(source)) paths.add("/api/sessions/{}/queue/{}");
+    if (/queue\$\{\w+ === undefined/.test(source)) {
+      const suffix = source.match(/queue\$\{\w+ === undefined \? "" : `([^`]*)`\}`/)?.[1];
+      if (suffix === undefined) unresolved.add("/api/sessions/{}/queue{act}");
+      else paths.add("/api/sessions/{}/queue" + suffix.replace(/\$\{[^}]*\}/g, "{}"));
+    }
     for (const [call, prefix] of HELPER_CALLS) {
       for (const [, tail] of source.matchAll(call)) {
         paths.add(prefix + tail.replace(/\$\{[^}]*\}/g, "{}"));
