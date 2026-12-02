@@ -52,10 +52,9 @@ function webPaths(): { paths: Set<string>; unresolved: Set<string> } {
           .replace(/\$\{([^}]*)\}/g, (_, expr: string) => (/^(action|path|wsPath)$|["']/.test(expr) ? "{act}" : "{}"))
           .replace(/([^/])\{act\}/g, "$1")
           .replace(/\?.*$/, "")
-          .replace(/([^/])\{\}$/, "$1")
-          .replace(/\/$/, "");
+          .replace(/([^/])\{\}$/, "$1");
         if (path.includes("{act}")) unresolved.add(path);
-        else if (path !== "/api") paths.add(path);
+        else if (path !== "/api" && path !== "/api/") paths.add(path);
       }
     }
     // queuePath nests a template literal that the scan above cannot follow.
