@@ -11,7 +11,7 @@ export default defineConfig({
   use: {
     headless: true,
     screenshot: "only-on-failure",
-    trace: "retain-on-failure",
+    trace: process.env.AOE_DEBUG_RERUN ? "on" : "retain-on-failure",
   },
   reporter: process.env.CI
     ? [

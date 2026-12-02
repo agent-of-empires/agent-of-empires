@@ -51,6 +51,7 @@
 /build.rs                               @agent-of-empires/runtime
 /build_git_watch.rs                     @agent-of-empires/runtime
 /xtask/                                 @agent-of-empires/runtime
+/aoe-featured-pins/                     @agent-of-empires/runtime
 
 # Hooks, agent integrations, OMP and tmux
 /src/hooks/                             @agent-of-empires/integrations

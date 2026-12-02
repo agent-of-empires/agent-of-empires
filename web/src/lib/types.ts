@@ -250,6 +250,10 @@ export interface RichDiffFile {
   deletions: number;
   /** Omitted for single-repo sessions. */
   repo_name?: string;
+  /** Size and mtime of the working file; omitted when it is missing. */
+  content_token?: string;
+  /** Blob id of the comparison base; omitted for added files. */
+  base_token?: string;
 }
 
 export interface RepoBase {
@@ -400,6 +404,8 @@ export interface ProjectOverrides {
   worktree_enabled?: boolean;
   smart_rename?: boolean;
   sandbox_enabled?: boolean;
+  /** The agent new sessions in this project start on, over `session.default_tool`. */
+  default_tool?: string;
   /** Values of plugin settings declared `per_project`, by plugin id then setting key. */
   plugin_settings?: Record<string, Record<string, unknown>>;
 }
@@ -725,7 +731,7 @@ export interface SuggestionProject {
   origin: string | null;
 }
 
-/** `preview` and `reason` are provider text and untrusted; only `draft` seeds a prompt. */
+/** `preview`, `reason` and `author` are provider text and untrusted; only `draft` seeds a prompt. */
 export interface SuggestionItem {
   id: string;
   provider_id: string;
@@ -734,6 +740,8 @@ export interface SuggestionItem {
   source_url: string;
   source_ref: string;
   preview: string;
+  /** The provider's login for the item's author, such as a GitHub login. */
+  author?: string | null;
   project?: string | null;
   criterion: string;
   mapping_key?: string | null;
@@ -769,6 +777,8 @@ export interface SuggestionPrepared {
   source_ref: string;
   project: { name: string; path: string } | null;
   tool: string;
+  /** True when a saved preset supplied these values; otherwise `tool` is only the fallback. */
+  customized: boolean;
   /** The view a new session opens in, resolved like the wizard's default. */
   view: "structured" | "terminal";
   yolo: boolean;

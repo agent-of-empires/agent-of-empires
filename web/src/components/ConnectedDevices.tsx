@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { CAPTION } from "../lib/surfaces";
+import { CONNECTED_DEVICES_ROW } from "./settings/settingsSearchRows";
 
 import { fetchDevices, revokeDevice, signOutAllDevices, type DeviceSession } from "../lib/api";
 
@@ -47,7 +48,11 @@ function isInactive(iso: string): boolean {
   return Date.now() - new Date(iso).getTime() > 3_600_000;
 }
 
-const Heading = () => <h3 className={CAPTION}>Connected devices</h3>;
+const Heading = () => (
+  <h3 className={CAPTION} data-settings-anchor={CONNECTED_DEVICES_ROW.id}>
+    {CONNECTED_DEVICES_ROW.label}
+  </h3>
+);
 
 export function ConnectedDevices() {
   const [devices, setDevices] = useState<DeviceSession[] | null>(null);

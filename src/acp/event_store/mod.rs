@@ -25,7 +25,7 @@ pub use attachments::AttachmentBlob;
 pub use rate_limit::{RateLimitPark, ResetProvenance};
 pub use replay::ReplayPage;
 pub use search::ContentHit;
-pub use turns::{TerminalRepairProbe, UnresolvedBackgroundAgentLaunch};
+pub use turns::{CompletedTurn, TerminalRepairProbe, UnresolvedBackgroundAgentLaunch};
 
 /// Lifecycle and metadata events that do not count as session activity. All
 /// of them are also retention-pinned.
@@ -781,6 +781,45 @@ mod tests {
                 RETENTION_PINNED_EVENT_DISCRIMINANTS.contains(name),
                 "{name}"
             );
+        }
+    }
+
+    #[test]
+    fn retention_keeps_every_pinned_event_in_both_serde_shapes() {
+        let schema = events::Schema::new("acp").unwrap();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let conn = events::open(&tmp.path().join("acp.db"), &schema).unwrap();
+        for name in RETENTION_PINNED_EVENT_DISCRIMINANTS {
+            for (shape, json) in [
+                ("unit", format!("\"{name}\"")),
+                ("struct", format!("{{\"{name}\":{{}}}}")),
+            ] {
+                let topic = format!("{name}-{shape}");
+                events::insert_event(&conn, &schema, &topic, 1, &json, 1).unwrap();
+                for seq in 2..=5u64 {
+                    let filler = "{\"AgentMessageChunk\":{}}";
+                    events::insert_event(&conn, &schema, &topic, seq, filler, 1).unwrap();
+                }
+                events::prune_retention(
+                    &conn,
+                    &schema,
+                    &topic,
+                    2,
+                    RETENTION_PINNED_EVENT_DISCRIMINANTS,
+                );
+                let kept: Vec<u64> = events::scan(
+                    &conn,
+                    &schema,
+                    &topic,
+                    events::SeqBound::After(0),
+                    events::Order::Asc,
+                    None,
+                )
+                .into_iter()
+                .map(|(s, _)| s)
+                .collect();
+                assert_eq!(kept, vec![1, 4, 5], "{name} ({shape})");
+            }
         }
     }
 

@@ -72,6 +72,10 @@ pub enum ApiErrorCode {
     ProviderMethodNotFound,
     ProviderRejected,
     ProviderQueueFull,
+    /// Restore could not recreate the session's worktree.
+    WorktreeRestoreFailed,
+    /// The profile's default snooze duration is out of range.
+    InvalidSnoozeDuration,
     TerminalSwitchRefused(TerminalSwitchReason),
 }
 
@@ -136,6 +140,8 @@ impl ApiErrorCode {
             Self::ProviderMethodNotFound => "provider_method_not_found",
             Self::ProviderRejected => "provider_rejected",
             Self::ProviderQueueFull => "provider_queue_full",
+            Self::WorktreeRestoreFailed => "worktree_restore_failed",
+            Self::InvalidSnoozeDuration => "invalid_snooze_duration",
             Self::TerminalSwitchRefused(reason) => reason.as_str(),
         }
     }
@@ -173,7 +179,8 @@ impl ApiErrorCode {
             | Self::SessionTrashed
             | Self::DiffBaseSuperseded
             | Self::AccountSwapUnavailable
-            | Self::ModelPinned => StatusCode::CONFLICT,
+            | Self::ModelPinned
+            | Self::WorktreeRestoreFailed => StatusCode::CONFLICT,
             Self::PendingTargetGone => StatusCode::NOT_FOUND,
             Self::ProviderPluginInactive | Self::ProviderCallUndeclared => StatusCode::NOT_FOUND,
             Self::ProviderRequestTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
@@ -189,7 +196,8 @@ impl ApiErrorCode {
             | Self::WorkingDirMissing
             | Self::BranchNotFound
             | Self::GroupSessionsRequired
-            | Self::UnknownAgent => StatusCode::BAD_REQUEST,
+            | Self::UnknownAgent
+            | Self::InvalidSnoozeDuration => StatusCode::BAD_REQUEST,
             Self::SmartRenameSkipped => StatusCode::CONFLICT,
             Self::SmartRenameFailed | Self::PluginPreviewFailed => StatusCode::BAD_GATEWAY,
             Self::SmartRenameTimeout => StatusCode::GATEWAY_TIMEOUT,
@@ -289,6 +297,8 @@ impl ApiErrorCode {
             b"provider_method_not_found" => Self::ProviderMethodNotFound,
             b"provider_rejected" => Self::ProviderRejected,
             b"provider_queue_full" => Self::ProviderQueueFull,
+            b"worktree_restore_failed" => Self::WorktreeRestoreFailed,
+            b"invalid_snooze_duration" => Self::InvalidSnoozeDuration,
             other => Self::TerminalSwitchRefused(
                 TerminalSwitchReason::ALL
                     .into_iter()
@@ -444,6 +454,8 @@ pub enum TerminalSwitchReason {
     ContextUnconfirmed,
     /// Refusal only: the Session changed during the switch.
     SessionChanged,
+    /// Refusal only: the switch would no longer do what the request expected.
+    PlanChanged,
     /// Check only: the Session isn't in Structured view.
     NotStructured,
     /// With `command_decides`: the launch command carries a native session selector.
@@ -454,7 +466,7 @@ pub enum TerminalSwitchReason {
 }
 
 impl TerminalSwitchReason {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::AgentNotResumable,
         Self::NoConversationYet,
         Self::EarlierConversation,
@@ -464,6 +476,7 @@ impl TerminalSwitchReason {
         Self::NoTerminalTool,
         Self::ContextUnconfirmed,
         Self::SessionChanged,
+        Self::PlanChanged,
         Self::NotStructured,
         Self::CommandSelectsConversation,
         Self::CommandSelectorConflict,
@@ -480,6 +493,7 @@ impl TerminalSwitchReason {
             Self::NoTerminalTool => "no_terminal_tool",
             Self::ContextUnconfirmed => "context_unconfirmed",
             Self::SessionChanged => "session_changed",
+            Self::PlanChanged => "plan_changed",
             Self::NotStructured => "not_structured",
             Self::CommandSelectsConversation => "command_selects_conversation",
             Self::CommandSelectorConflict => "command_selector_conflict",
@@ -659,6 +673,12 @@ mod tests {
             ),
             (
                 StatusCode::CONFLICT,
+                "worktree_restore_failed",
+                false,
+                Some(ApiErrorCode::WorktreeRestoreFailed),
+            ),
+            (
+                StatusCode::CONFLICT,
                 "model_pinned",
                 false,
                 Some(ApiErrorCode::ModelPinned),
@@ -671,6 +691,13 @@ mod tests {
                 Some(ApiErrorCode::UnknownAgent),
             ),
             (StatusCode::CONFLICT, "unknown_agent", false, None),
+            (
+                StatusCode::BAD_REQUEST,
+                "invalid_snooze_duration",
+                false,
+                Some(ApiErrorCode::InvalidSnoozeDuration),
+            ),
+            (StatusCode::CONFLICT, "invalid_snooze_duration", false, None),
         ] {
             let mut headers = HeaderMap::new();
             headers.insert(ERROR_CODE_HEADER, HeaderValue::from_static(value));
@@ -711,6 +738,7 @@ mod tests {
                 NoTerminalTool => ("no_terminal_tool", StatusCode::CONFLICT),
                 ContextUnconfirmed => ("context_unconfirmed", StatusCode::SERVICE_UNAVAILABLE),
                 SessionChanged => ("session_changed", StatusCode::CONFLICT),
+                PlanChanged => ("plan_changed", StatusCode::CONFLICT),
                 NotStructured => ("not_structured", StatusCode::CONFLICT),
                 CommandSelectsConversation => {
                     ("command_selects_conversation", StatusCode::CONFLICT)
