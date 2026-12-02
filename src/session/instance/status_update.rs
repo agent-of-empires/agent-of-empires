@@ -395,11 +395,24 @@ impl Instance {
         )
     }
 
+    /// Carries a mode observed on an earlier copy of this row, unless the row is one a poll never
+    /// reads the screen for.
+    pub(crate) fn carry_agent_mode(&mut self, mode: Option<String>) {
+        let unread = matches!(
+            self.status,
+            Status::Stopped | Status::Deleting | Status::Creating
+        ) || self.is_archived()
+            || self.is_structured();
+        self.agent_mode = if unread { None } else { mode };
+    }
+
     pub(super) fn update_status_with_metadata_inner(
         &mut self,
         metadata: Option<&tmux::PaneMetadata>,
         resolved_name: Option<&str>,
     ) {
+        // Only the manifest path reads the screen, so every other return leaves no mode.
+        let prior_mode = self.agent_mode.take();
         if matches!(
             self.status,
             Status::Stopped | Status::Deleting | Status::Creating
@@ -550,8 +563,6 @@ impl Instance {
         {
             self.status = status;
             self.detection.pending = None;
-            // The screen isn't read, so no mode can be shown for it.
-            self.agent_mode = None;
             // The cached capture predates this status, so reusing it would keep
             // the owned verdict once the provider stops reporting (an
             // unsupported version, for example) and pane rules take over again.
@@ -612,6 +623,8 @@ impl Instance {
             // mutates.
             let agent = hook_tool.to_string();
             let rules_tool = pane_tool.to_string();
+            // Kept on an unchanged screen, replaced by a fresh read.
+            self.agent_mode = prior_mode;
             self.update_status_from_manifest(
                 &session,
                 metadata,
@@ -1062,6 +1075,10 @@ impl Instance {
             } else {
                 self.pane_is_stale_shell(metadata, session)
             };
+        if shell_stale {
+            // A footer above a shell prompt is the exited agent's, not a live mode.
+            self.agent_mode = None;
+        }
         let candidate = resolve_detected_status(
             candidate,
             is_dead,
@@ -1315,6 +1332,90 @@ mod tests {
                 bounds
             ),
             "detector changed"
+        );
+    }
+
+    /// A mode is only shown for a screen a poll read; every other return clears it.
+    #[test]
+    #[serial_test::serial]
+    fn a_poll_that_reads_no_screen_clears_the_agent_mode() {
+        let temp = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let manifest: aoe_plugin_api::PluginManifest = toml::from_str(
+            r#"
+id = "acme.modeowner"
+name = "Mode owner"
+version = "1.0.0"
+api_version = 31
+capabilities = ["session.integration"]
+[[agent_integrations]]
+tool = "modeowner"
+command = "modeowner"
+provider_versions = ["^18"]
+"#,
+        )
+        .unwrap();
+        let _registry =
+            crate::plugin::install_test_registry(vec![crate::plugin::registry::LoadedPlugin {
+                manifest,
+                enabled: true,
+                trust: aoe_plugin_api::TrustLevel::Community,
+                validation: crate::plugin::registry::ValidationState::Local,
+                source: None,
+                dir: None,
+                manifest_hash: String::new(),
+                granted: true,
+            }]);
+        let cache = crate::tmux::SessionCacheGuard::capture();
+        let row = |edit: fn(&mut Instance)| {
+            let mut inst = Instance::new("aoe_test_mode_unread", "/tmp");
+            inst.status = Status::Running;
+            inst.agent_mode = Some("auto mode on".into());
+            edit(&mut inst);
+            inst
+        };
+        for (case, edit) in [
+            (
+                "stopped",
+                (|inst| inst.status = Status::Stopped) as fn(&mut Instance),
+            ),
+            ("deleting", |inst| inst.status = Status::Deleting),
+            ("creating", |inst| inst.status = Status::Creating),
+            ("archived", |inst| inst.archived_at = Some(Timestamp::now())),
+            ("structured", |inst| {
+                inst.view = crate::session::View::Structured
+            }),
+        ] {
+            let mut inst = row(edit);
+            inst.update_status_with_metadata_inner(None, None);
+            assert_eq!(inst.agent_mode, None, "{case}");
+            // A reload carrying the mode onto such a row drops it too.
+            inst.carry_agent_mode(Some("auto mode on".into()));
+            assert_eq!(inst.agent_mode, None, "{case}, carried");
+        }
+        let mut owned = row(|inst| inst.tool = "modeowner".into());
+        let name = tmux::Session::generate_name(&owned.id, &owned.title);
+        cache.force_present(&[name.as_str()]);
+        // A dead pane makes the plugin path skip its report read, so no hook base is involved.
+        let dead = tmux::PaneMetadata {
+            pane_dead: true,
+            ..agent_pane_metadata("modeowner", None)
+        };
+        owned.update_status_with_metadata_inner(Some(&dead), Some(&name));
+        assert_eq!(
+            (owned.detection.rule, owned.agent_mode.as_deref()),
+            (
+                Some(crate::plugin::agent_integration::OWNED_UNAVAILABLE_RULE),
+                None
+            ),
+            "plugin-owned"
+        );
+        let mut live = row(|_| {});
+        live.carry_agent_mode(Some("plan mode on".into()));
+        assert_eq!(
+            live.agent_mode.as_deref(),
+            Some("plan mode on"),
+            "a live row keeps it"
         );
     }
 
@@ -3287,6 +3388,19 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
             "a repeating poller holds an unwitnessed Idle for the poll that agrees"
         );
         assert_eq!(polled.detection.pending, Some(Status::Idle));
+        assert_eq!(polled.agent_mode.as_deref(), Some("auto mode on"));
+
+        // The same screen once Claude has exited to a shell: the footer is history.
+        let mut exited = Instance::new("aoe_test_3712_exited", "/tmp");
+        exited.tool = "claude".into();
+        exited.view = crate::session::View::Terminal;
+        exited.status = Status::Running;
+        exited.agent_mode = Some("auto mode on".into());
+        let mut shell = live_pane_metadata(&session_name, "bash", None);
+        shell.pane_start_command_is_protected = false;
+        cache.force_present(&[session_name.as_str()]);
+        exited.update_status_with_metadata(Some(&shell), Some(&session_name));
+        assert_eq!(exited.agent_mode, None, "a stale shell shows no mode");
 
         // A one-shot reader starts from a bare disk load: no proposal on
         // record, and none it can ever meet.

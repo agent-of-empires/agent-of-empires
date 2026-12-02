@@ -541,14 +541,20 @@ impl Manifest {
             .filter_map(|rule| rule.max_age)
     }
 
-    /// The agent's mode, read from the rows below its live input box: the last line matching the
-    /// box's prompt, so a mode line left in the scrollback is not read.
+    /// The agent's mode, read below the live input box's closing rule. The box is the last line
+    /// matching its prompt, so a mode line in the scrollback is not read, and the rule bounds a
+    /// multiline draft, so a draft line is not read either.
     pub(super) fn mode_label<'a>(&self, screen: &'a str) -> Option<&'a str> {
         let mode = self.mode.as_ref()?;
         let prompt = &self.input_box.as_ref()?.prompt;
         let lines: Vec<&str> = screen.lines().collect();
         let box_row = lines.iter().rposition(|line| prompt.is_match(line))?;
-        lines[box_row + 1..].iter().find_map(|line| {
+        let rule_row = box_row
+            + 1
+            + lines[box_row + 1..]
+                .iter()
+                .position(|line| super::region::line_is_horizontal_rule(line.trim()))?;
+        lines[rule_row + 1..].iter().find_map(|line| {
             let label = mode.captures(line.trim())?.name("label")?.as_str().trim();
             (!label.is_empty()).then_some(label)
         })
@@ -931,6 +937,16 @@ not = [{ region = "evidence(secondary)", contains = ["cancel"] }]
         let scrollback_only =
             format!("❯ old\n{rule}\n  ⏵⏵ auto mode on\n● later output\n{rule}\n❯ \n{rule}");
         assert_eq!(manifest.mode_label(&scrollback_only), None);
+        // A multiline draft line shaped like a footer sits inside the box, above its closing rule.
+        let draft = format!(
+            "{rule}\n❯ Explain this footer:\n  ⏵⏵ bypass permissions on\n{rule}\n  ⏸ manual mode on"
+        );
+        assert_eq!(manifest.mode_label(&draft), Some("manual mode on"));
+        assert_eq!(
+            manifest.mode_label(&format!("{rule}\n❯ \n  ⏵⏵ auto mode on")),
+            None,
+            "no closing rule under the box"
+        );
         assert_eq!(
             manifest.mode_label("  ⏵⏵ auto mode on"),
             None,

@@ -838,7 +838,7 @@ pub(super) fn seed_tick_tracking(
             inst.ever_confirmed_present = prior.ever_confirmed_present;
             inst.unknown_since = prior.unknown_since;
             inst.detection = prior.detection;
-            inst.agent_mode = prior.agent_mode.clone();
+            inst.carry_agent_mode(prior.agent_mode.clone());
             inst.auxiliary = prior
                 .auxiliary_targets
                 .iter()
@@ -1553,7 +1553,7 @@ fn merge_supplementary_cache(
             row.ever_confirmed_present = tracking.ever_confirmed_present;
             row.unknown_since = tracking.unknown_since;
             row.detection = tracking.detection;
-            row.agent_mode = tracking.agent_mode.clone();
+            row.carry_agent_mode(tracking.agent_mode.clone());
         }
         row.last_accessed_at = prior_accessed.max(row.last_accessed_at);
     }
