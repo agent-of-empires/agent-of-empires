@@ -208,6 +208,10 @@ test("a newer adapter says to update AoE, and Use Terminal view confirms through
     disables.push(r.request().url());
     return r.fulfill({ json: {} });
   });
+  // The switch-view dialog asks what a switch does before it opens (#6211).
+  await page.route("**/api/sessions/*/acp/terminal-check", (r) =>
+    r.fulfill({ json: { context: "continues", reason: null, agent: "claude", container: null } }),
+  );
   // Requests are routed in the order the page sends them, so once this one answers, any disable sent
   // before it has been recorded.
   await page.route("**/api/__barrier", (r) => r.fulfill({ json: {} }));
