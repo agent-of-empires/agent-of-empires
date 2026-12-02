@@ -16,9 +16,11 @@ function productionSources(dir = WEB_SRC): string[] {
   });
 }
 
-/** `"/a/" + id + "/b"` becomes `"/a/${id}/b"` so one literal pass covers both styles. */
+/** `"/a/" + id + "/b"` and `"/a/" + id` become template literals so one pass covers both styles. */
 const sources = productionSources().map((path) =>
-  readFileSync(path, "utf8").replace(/["'`]\s*\+\s*[\w.$]+(?:\([^()]*\))?\s*\+\s*["'`]/g, "${}"),
+  readFileSync(path, "utf8")
+    .replace(/["'`]\s*\+\s*[\w.$]+(?:\([^()]*\))?\s*\+\s*["'`]/g, "${}")
+    .replace(/["'`]\s*\+\s*[\w.$]+(?:\([^()]*\))?(?=\s*[,)])/g, '${}"'),
 );
 
 /** Segment lists with `{}` for any interpolation, query strings dropped. */
@@ -28,7 +30,8 @@ function webPaths(): Set<string> {
   for (const source of sources) {
     for (const [, raw] of source.matchAll(literal)) {
       const path = raw
-        .replace(/\$\{[^}]*\}/g, "{}")
+        .replace(/\$\{([^}]*)\}/g, (_, expr: string) => (/^(action|path|wsPath)$|["']/.test(expr) ? "{act}" : "{}"))
+        .replace(/([^/])\{act\}/g, "$1")
         .replace(/\?.*$/, "")
         .replace(/([^/])\{\}$/, "$1")
         .replace(/\/$/, "");
@@ -43,7 +46,10 @@ function routeTemplates(): string[] {
   return [...router.matchAll(/\.route\(\s*"(\/[^"]*)"/g)].map((m) => m[1]);
 }
 
-/** A web `{}` is an interpolated id, or the action name when it ends the path. */
+/**
+ * A web `{}` is an interpolated id and `{act}` an interpolated action name. Static extraction
+ * cannot tell which action a call passes, so `{act}` only proves a route of that shape exists.
+ */
 function matches(template: string, path: string): boolean {
   const t = template.split("/");
   const p = path.split("/");
@@ -51,7 +57,7 @@ function matches(template: string, path: string): boolean {
     if (t[i].startsWith("{*")) return p.length > i;
     if (i >= p.length) return false;
     const param = t[i].startsWith("{");
-    if (p[i] === "{}" ? param || i === p.length - 1 : !param && t[i] === p[i]) continue;
+    if (p[i] === "{act}" || (p[i] === "{}" ? param : !param && t[i] === p[i])) continue;
     return false;
   }
   return t.length === p.length;

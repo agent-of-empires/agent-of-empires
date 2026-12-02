@@ -902,7 +902,7 @@ mod tests {
                 };
                 let name = rest.trim_start_matches(char::is_alphanumeric);
                 rest.starts_with(char::is_uppercase)
-                    && matches!(name.chars().next(), Some(',' | '('))
+                    && matches!(name.chars().next(), Some(',' | '(' | ' '))
             })
             .count();
         // TerminalSwitchRefused is one declared variant carrying every reason.
