@@ -999,8 +999,14 @@ pub(crate) struct RetryStartingGuard {
     attempt: u64,
     epoch: Option<u64>,
     origin: RetryOrigin,
-    failure: Option<String>,
+    failure: Option<RetryFailure>,
     armed: bool,
+}
+
+/// A resumed stop's launch failure, published as the Agent's startup error.
+struct RetryFailure {
+    message: String,
+    cause: Option<crate::acp::state::StartupCause>,
 }
 
 impl RetryStartingGuard {
@@ -1115,10 +1121,22 @@ impl RetryStartingGuard {
     }
 
     /// The sandbox preparation failed with `error`: for a resumed stop, the Agent's startup error.
+    /// Not a refusal the handler answers itself: a superseded or gone row, a blocked start, or a
+    /// required sandbox login, whose response already tells the waiting Client what to do.
     pub(crate) fn fail_preparation(mut self, agent: &str, error: &anyhow::Error) {
-        self.failure = Some(format!(
-            "Failed to prepare the sandbox for structured view agent {agent:?}: {error:#}"
-        ));
+        if error.is::<crate::session::LifecycleReservationError>()
+            || error.is::<crate::session::SessionGone>()
+            || error.is::<crate::session::StartBlocked>()
+            || error.is::<crate::session::SandboxLoginRequired>()
+        {
+            return;
+        }
+        self.failure = Some(RetryFailure {
+            message: format!(
+                "Failed to prepare the sandbox for structured view agent {agent:?}: {error:#}"
+            ),
+            cause: crate::session::SandboxLoginUnsupported::cause_of(error),
+        });
     }
 
     /// The launch failed with `error`. A cancelled launch or one another worker won is not the
@@ -1133,9 +1151,10 @@ impl RetryStartingGuard {
                 | SupervisorError::SpawnCancelled(_)
                 | SupervisorError::Acp(AcpError::RateLimited(_) | AcpError::IncompatibleAgent(_))
         ) {
-            self.failure = Some(format!(
-                "Failed to start structured view agent {agent:?}: {error}"
-            ));
+            self.failure = Some(RetryFailure {
+                message: format!("Failed to start structured view agent {agent:?}: {error}"),
+                cause: None,
+            });
         }
     }
 
@@ -1177,7 +1196,7 @@ async fn revert_retry_starting(
     attempt: u64,
     epoch: Option<u64>,
     origin: RetryOrigin,
-    failure: Option<String>,
+    failure: Option<RetryFailure>,
 ) {
     #[cfg(test)]
     retry_test_gate::RevertGate::wait(id).await;
@@ -1212,7 +1231,7 @@ async fn revert_retry_starting(
         .iter_mut()
         .find(|i| i.id == id && i.status == Status::Starting)
     {
-        if let Some(message) = failure {
+        if let Some(RetryFailure { message, cause }) = failure {
             tracing::info!(
                 target: "acp.retry_starting",
                 session = %id,
@@ -1227,7 +1246,7 @@ async fn revert_retry_starting(
             };
             if let Some(persisted) = state
                 .acp_supervisor
-                .queue_startup_error_for(id, message, claim)
+                .queue_startup_error_for(id, message, cause, claim)
             {
                 persisted.wait();
             }
@@ -1683,21 +1702,22 @@ pub(crate) fn status_policy(event: &crate::acp::Event) -> Option<StatusPolicy> {
 pub(crate) mod retry_test_gate {
     use tokio::sync::oneshot;
 
-    static PREPARATION_FAULTS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    type Fault = fn() -> anyhow::Error;
+    static PREPARATION_FAULTS: std::sync::Mutex<Vec<(String, Fault)>> =
+        std::sync::Mutex::new(Vec::new());
 
-    /// Test-only: `id`'s next sandbox preparation fails.
-    pub(crate) fn fail_next_preparation(id: &str) {
+    /// Test-only: `id`'s next sandbox preparation fails with `fault()`.
+    pub(crate) fn fail_next_preparation(id: &str, fault: Fault) {
         PREPARATION_FAULTS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push(id.to_owned());
+            .push((id.to_owned(), fault));
     }
 
     pub(crate) fn take_preparation_fault(id: &str) -> Option<anyhow::Error> {
         let mut faults = PREPARATION_FAULTS.lock().unwrap_or_else(|e| e.into_inner());
-        let at = faults.iter().position(|fault| fault == id)?;
-        faults.remove(at);
-        Some(anyhow::anyhow!("injected preparation failure"))
+        let at = faults.iter().position(|(fault, _)| fault == id)?;
+        Some(faults.remove(at).1())
     }
 
     type Gate = (Option<oneshot::Sender<()>>, Option<oneshot::Receiver<()>>);
