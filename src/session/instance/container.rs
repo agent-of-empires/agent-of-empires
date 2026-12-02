@@ -1680,7 +1680,7 @@ impl Instance {
     /// points elsewhere can never match, and recreating with the same configuration
     /// fails the same way. Checked before any container is touched, from the mounts of
     /// a container that will be reused, or else the config a create or replacement would
-    /// use (`replacing`, a changed store generation or credential mounts), by path: an
+    /// use (`replacing`, another agent's tool, a changed store generation or credential mounts), by path: an
     /// override whose source is absent or unreadable still counts. An unknown mount
     /// (a legacy or unlabeled container) is not a conflict.
     pub(crate) fn ensure_workspace_mount_is_project(
@@ -1709,9 +1709,12 @@ impl Instance {
         // A replacement discards the old container, so its planned mount decides.
         let replaced = replacing
             || (exists
-                && !container.is_running()?
-                && (container.sandbox_store_generation_matches()? == Some(false)
-                    || container.shared_credential_mounts_match(prospective()?)? == Some(false)));
+                && (container.agent_tool_matches(&self.container_agent_identity()?)?
+                    == Some(false)
+                    || (!container.is_running()?
+                        && (container.sandbox_store_generation_matches()? == Some(false)
+                            || container.shared_credential_mounts_match(prospective()?)?
+                                == Some(false)))));
         let inspected = if exists && !replaced {
             container.inspect()?
         } else {
