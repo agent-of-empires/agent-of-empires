@@ -1678,11 +1678,16 @@ impl Instance {
 
     /// ACP opens the project directory, so a workspace mount that `extra_volumes`
     /// points elsewhere can never match, and recreating with the same configuration
-    /// fails the same way. Checked before any container is touched, from the existing
-    /// container's actual mounts or else the config a create would use, by path: an
+    /// fails the same way. Checked before any container is touched, from the mounts of
+    /// a container that will be reused, or else the config a create or replacement would
+    /// use (`replacing`, a changed store generation or credential mounts), by path: an
     /// override whose source is absent or unreadable still counts. An unknown mount
     /// (a legacy or unlabeled container) is not a conflict.
-    pub(crate) fn ensure_workspace_mount_is_project(&self, store: &dyn SessionStore) -> Result<()> {
+    pub(crate) fn ensure_workspace_mount_is_project(
+        &self,
+        store: &dyn SessionStore,
+        replacing: bool,
+    ) -> Result<()> {
         let launch_config = store.launch_configuration(self.repo_config_path())?;
         let sandbox = self
             .sandbox_info
@@ -1693,7 +1698,21 @@ impl Instance {
             &sandbox.image,
             launch_config.global.sandbox.container_runtime.into(),
         );
-        let inspected = if container.exists()? {
+        let exists = container.exists()?;
+        let config = std::cell::OnceCell::new();
+        let prospective = || -> Result<_> {
+            if config.get().is_none() {
+                let _ = config.set(self.build_container_config(&launch_config)?);
+            }
+            Ok(config.get().expect("set above"))
+        };
+        // A replacement discards the old container, so its planned mount decides.
+        let replaced = replacing
+            || (exists
+                && !container.is_running()?
+                && (container.sandbox_store_generation_matches()? == Some(false)
+                    || container.shared_credential_mounts_match(prospective()?)? == Some(false)));
+        let inspected = if exists && !replaced {
             container.inspect()?
         } else {
             None
@@ -1703,7 +1722,7 @@ impl Instance {
                 Self::workspace_mount_source(&inspected.bind_mounts, &self.container_workdir())
             }
             None => {
-                let config = self.build_container_config(&launch_config)?;
+                let config = prospective()?;
                 Self::workspace_mount_source(&config.volumes, &config.working_dir)
             }
         };
