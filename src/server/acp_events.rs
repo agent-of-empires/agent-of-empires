@@ -1121,16 +1121,17 @@ impl RetryStartingGuard {
         ));
     }
 
-    /// The launch failed with `error`. A cancelled launch, one another worker won, or one a rate
-    /// limit rejected is not the Agent failing, as for the reconciler's `report_spawn_failure`:
-    /// the supervisor already parked a rate-limited session, and a startup error would bury it.
+    /// The launch failed with `error`. A cancelled launch or one another worker won is not the
+    /// Agent failing, as for the reconciler's `report_spawn_failure`. Nor is one the supervisor
+    /// already reported: it parks a rate-limited session, and publishes an incompatible Agent's own
+    /// startup error, which a second one would bury or repeat.
     pub(crate) fn fail(mut self, agent: &str, error: &crate::acp::supervisor::SupervisorError) {
         use crate::acp::{acp_client::AcpError, supervisor::SupervisorError};
         if !matches!(
             error,
             SupervisorError::AlreadyRunning(_)
                 | SupervisorError::SpawnCancelled(_)
-                | SupervisorError::Acp(AcpError::RateLimited(_))
+                | SupervisorError::Acp(AcpError::RateLimited(_) | AcpError::IncompatibleAgent(_))
         ) {
             self.failure = Some(format!(
                 "Failed to start structured view agent {agent:?}: {error}"
@@ -3200,7 +3201,7 @@ mod tests {
     }
 
     /// #5977: a failed Retry from a resumed stop publishes the Agent's startup error, and a
-    /// launch that was cancelled, that another worker won or that a rate limit rejected
+    /// launch that was cancelled, that another worker won, or that the supervisor already reported
     /// publishes nothing and puts back the `Idle` the resume saved, as a rollback.
     #[tokio::test]
     #[serial_test::serial]
@@ -3221,6 +3222,15 @@ mod tests {
                     kind: "usage".into(),
                 },
             ))),
+            // The supervisor already published its startup error, which settles the row.
+            SupervisorError::Acp(crate::acp::acp_client::AcpError::IncompatibleAgent(
+                Box::new(crate::acp::acp_client::IncompatibleAgentError {
+                    detail: crate::acp::state::StartupErrorDetail::InvalidProxyHello {
+                        reason: "no hello".into(),
+                    },
+                    message: "incompatible".into(),
+                }),
+            )),
         ] {
             let mut inst = stopped_structured_instance();
             inst.status = Status::Idle;
@@ -3252,6 +3262,7 @@ mod tests {
             got,
             [
                 (1, Status::Starting, false),
+                (0, Status::Idle, true),
                 (0, Status::Idle, true),
                 (0, Status::Idle, true),
                 (0, Status::Idle, true)
@@ -3455,10 +3466,14 @@ mod tests {
                                 break;
                             }
                         }
+                        // The listener sends the change before it forgets the owner, both under the
+                        // rows' write lock, so a read lock waits for the forget.
+                        let rows = state.instances.read().await;
                         assert!(
                             !state.retry_starting.lock().unwrap().contains_key(&id),
                             "{case}: the settle forgets the owner"
                         );
+                        drop(rows);
                         None
                     };
                     gate.release();
