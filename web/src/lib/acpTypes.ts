@@ -293,6 +293,8 @@ export type IncompatibleAgentDetail =
       kind: "unsupported_protocol_version";
       expected: string;
       received: string;
+      /** Only for an adapter older than AoE's protocol; absent from an older Daemon. */
+      install_command?: string | null;
     }
   | {
       kind: "invalid_proxy_hello";

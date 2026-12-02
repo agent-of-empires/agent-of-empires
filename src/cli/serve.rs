@@ -263,7 +263,10 @@ impl ServeArgs {
             if requested.is_none() {
                 self.fill_tunnel(crate::session::config::ServeConfig::load()?);
             }
-            self.resolve_port()?;
+            self.resolve_port(|| match requested {
+                None => crate::acp::client::autostart::load_or_generate_port(),
+                Some(_) => crate::session::config::DEFAULT_SERVE_PORT,
+            })?;
             self.resolve_funnel_port()?;
         }
         self.cityhall = self.cityhall || std::env::var_os("AOE_CITYHALL_MODE").is_some();
@@ -286,18 +289,16 @@ impl ServeArgs {
         self.tunnel_url = non_blank(configured.tunnel_url);
     }
 
-    /// Resolve the port: explicit `--port` wins; otherwise the build default
-    /// (8081 in debug builds, 8080 in release). Fresh launches fill `port` from
-    /// `AOE_SERVE_PORT` and `[serve] port` first, in `resolve_launch`.
+    /// Returns the selected port or the build default (8081 in debug, 8080 in release).
     pub fn resolved_port(&self) -> u16 {
         self.port
             .unwrap_or(crate::session::config::DEFAULT_SERVE_PORT)
     }
 
-    /// Fill a missing TCP port from `AOE_SERVE_PORT`, then `[serve] port`.
-    fn resolve_port(&mut self) -> Result<()> {
+    /// Fills a missing TCP port from `AOE_SERVE_PORT`, `[serve] port`, or the fallback.
+    fn resolve_port(&mut self, fallback: impl FnOnce() -> u16) -> Result<()> {
         self.fill_port(std::env::var_os("AOE_SERVE_PORT"), || {
-            Ok(crate::session::config::ServeConfig::load()?.port)
+            crate::session::config::ServeConfig::load_port(fallback)
         })
     }
 
@@ -2594,7 +2595,7 @@ async fn replay_managed_launch(
         override_args,
         predecessor_passphrase.as_deref(),
         |args| {
-            args.resolve_port()?;
+            args.resolve_port(|| crate::session::config::DEFAULT_SERVE_PORT)?;
             args.resolve_funnel_port()
         },
     )?;
@@ -5013,7 +5014,7 @@ mod tests {
     mod autostart_tunnel_settings {
         use super::super::{validate_launch_args, ServeArgs};
         use crate::cli::{Cli, Commands};
-        use crate::session::config::{FunnelPort, ServeConfig};
+        use crate::session::config::{FunnelPort, ServeConfig, DEFAULT_SERVE_PORT};
         use clap::Parser;
         use serial_test::serial;
 
@@ -5113,11 +5114,18 @@ mod tests {
         fn only_a_fresh_web_autostart_reads_the_tunnel_settings() {
             let _guard = crate::session::test_support::isolate_app_dir();
             write_config(CONFIG);
-            let _env = crate::session::test_support::EnvGuard::unset(&["AOE_SERVE_PASSPHRASE"]);
+            let _env = crate::session::test_support::EnvGuard::unset(&[
+                "AOE_SERVE_PASSPHRASE",
+                "AOE_SERVE_PORT",
+            ]);
+            let saved_port = 49152;
+            let app_dir = crate::session::get_app_dir().unwrap();
+            std::fs::write(app_dir.join("serve.last_port"), saved_port.to_string()).unwrap();
 
             let mut fresh = serve_args(&["aoe", "serve", "--daemon"]);
             fresh.resolve_launch(None).unwrap();
             assert!(!fresh.core_only && fresh.remote && fresh.no_tailscale);
+            assert_eq!(fresh.port, Some(saved_port));
 
             for requested in [
                 super::super::LaunchMode::Tcp,
@@ -5126,6 +5134,7 @@ mod tests {
                 let mut explicit = serve_args(&["aoe", "serve", "--daemon"]);
                 explicit.resolve_launch(Some(requested)).unwrap();
                 assert!(!explicit.remote && !explicit.no_tailscale);
+                assert_eq!(explicit.resolved_port(), DEFAULT_SERVE_PORT);
             }
 
             write_config("[serve]\nremote = true\n");
