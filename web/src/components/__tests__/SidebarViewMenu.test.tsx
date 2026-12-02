@@ -65,7 +65,7 @@ describe("SidebarViewMenu", () => {
     for (const [overrides, sort, dot] of [
       [{ sort: "newest" }, "newest", true],
       [{}, "custom", false],
-      [{ filterActive: true }, "custom", true],
+      [{ filterOpen: true }, "custom", true],
     ] as const) {
       setup(overrides);
       const trigger = screen.getByTestId("sidebar-view-toggle");

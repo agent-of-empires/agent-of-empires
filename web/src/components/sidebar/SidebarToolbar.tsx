@@ -24,7 +24,6 @@ export function SidebarToolbar({
   newGroupDisabled,
   newGroupLocked,
   filterOpen,
-  filterActive,
   onToggleFilter,
   headingAnchored = false,
   phoneMenu,
@@ -44,8 +43,6 @@ export function SidebarToolbar({
   newGroupDisabled: boolean;
   newGroupLocked: boolean;
   filterOpen: boolean;
-  /** A filter applies while its panel is closed, such as Needs you. */
-  filterActive: boolean;
   onToggleFilter: () => void;
   /** The title carries the tour's sidebar step, for a list that fills the screen. */
   headingAnchored?: boolean;
@@ -99,7 +96,6 @@ export function SidebarToolbar({
             newGroupDisabled={newGroupDisabled}
             newGroupLocked={newGroupLocked}
             filterOpen={filterOpen}
-            filterActive={filterActive}
             onToggleFilter={onToggleFilter}
           />
           {phoneMenu && <div className="md:hidden ml-2">{phoneMenu}</div>}

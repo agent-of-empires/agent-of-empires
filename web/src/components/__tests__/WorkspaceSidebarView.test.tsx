@@ -288,7 +288,7 @@ describe("the Filter menu", () => {
     expect(titles()).toHaveLength(3);
   });
 
-  it("clears every pick and facet when the bar closes, so nothing stays hidden out of sight", () => {
+  it("clears every pick, facet and Needs you when the bar closes, so nothing stays hidden out of sight", () => {
     plugin.entries = facet;
     renderSidebar([ws("alpha"), ws("beta", { status: "Running" })]);
     toggleFilter();
@@ -296,9 +296,11 @@ describe("the Filter menu", () => {
     check("sidebar-filter-option-status-Idle");
     check("sidebar-facet-option-by-lane-a");
     expect(titles()).toHaveLength(1);
+    fireEvent.click(screen.getByTestId("sidebar-filter-needs-you"));
     toggleFilter();
     expect(titles()).toHaveLength(2);
     toggleFilter();
+    expect(screen.getByTestId("sidebar-filter-needs-you").getAttribute("aria-pressed")).toBe("false");
     expect(chips()).toEqual([]);
     expect(menuButton().getAttribute("aria-label")).toBe("Filter");
     expect(screen.queryByTestId("sidebar-filter-result")).toBeNull();

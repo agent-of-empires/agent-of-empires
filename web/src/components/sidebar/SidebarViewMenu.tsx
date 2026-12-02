@@ -70,7 +70,6 @@ export function SidebarViewMenu({
   newGroupDisabled = false,
   newGroupLocked = false,
   filterOpen,
-  filterActive = false,
   onToggleFilter,
 }: {
   groupBy: SidebarGroupBy;
@@ -89,8 +88,6 @@ export function SidebarViewMenu({
   /** Refused by a read-only Daemon: reachable and described by the lock reason, like the choices. */
   newGroupLocked?: boolean;
   filterOpen: boolean;
-  /** A filter applies while its panel is closed, such as Needs you. */
-  filterActive?: boolean;
   onToggleFilter: () => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -106,11 +103,7 @@ export function SidebarViewMenu({
     ? pluginSorts.find((s) => s.pluginId === pluginSortRef.pluginId && s.entryId === pluginSortRef.entryId)
     : undefined;
   const customized =
-    groupBy !== DEFAULT_SIDEBAR_VIEW.group_by ||
-    sort !== DEFAULT_SIDEBAR_VIEW.sort ||
-    !!activePlugin ||
-    filterOpen ||
-    filterActive;
+    groupBy !== DEFAULT_SIDEBAR_VIEW.group_by || sort !== DEFAULT_SIDEBAR_VIEW.sort || !!activePlugin || filterOpen;
   // A keyboard choice hands focus back to the trigger, where a pointer's would only raise its tooltip; a
   // choice that opens the filter then moves it there.
   const choose = (keyboard: boolean, fn: () => void) => {
@@ -231,7 +224,7 @@ export function SidebarViewMenu({
             role="menuitemcheckbox"
             checked={filterOpen}
             testId="sidebar-filter-toggle"
-            label={filterActive && !filterOpen ? "Filter sessions · active" : "Filter sessions"}
+            label="Filter sessions"
             onSelect={(k) => choose(k, onToggleFilter)}
           />
         </DropdownMenu>

@@ -430,7 +430,6 @@ export function WorkspaceSidebar(props: Props) {
               pluginSortRef={props.pluginSortRef}
               onPluginSortChange={props.onPluginSortChange}
               filterOpen={filterOpen}
-              filterActive={activeNeedsYou}
               onToggleFilter={toggleFilter}
               headingAnchored={!!props.drawer}
               onHome={props.onHome}
