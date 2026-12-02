@@ -2,7 +2,7 @@
 //! Anthropic-style SSE stub and checks one prompt streams back and stops.
 //!
 //! Skipped when Node cannot run the TypeScript sources or the adapter's
-//! dependencies are not installed.
+//! dependencies are not installed, unless `AOE_REQUIRE_AOE_AGENT_TESTS` is set.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -114,6 +114,10 @@ async fn serve(mut stream: TcpStream) {
 #[serial_test::parallel]
 async fn aoe_agent_streams_stub_reply_and_stops() {
     if let Err(reason) = ready() {
+        assert!(
+            std::env::var_os("AOE_REQUIRE_AOE_AGENT_TESTS").is_none(),
+            "aoe-agent coverage required but unavailable: {reason}"
+        );
         eprintln!("skipping: {reason}");
         return;
     }
