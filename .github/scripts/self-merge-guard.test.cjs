@@ -9,6 +9,9 @@ const old = 'b'.repeat(40);
 const review = (login, state, sha = head, type = login.endsWith('[bot]') ? 'Bot' : 'User') =>
   ({ user: { login, type }, state, commit_id: sha });
 const bots = [review('coderabbitai[bot]', 'COMMENTED'), review('tessl-reviewer[bot]', 'COMMENTED')];
+const tesslDone = 'Tessl Reviewer completed an advisory review';
+const tesslRun = (title, { sha = head, slug = 'tessl-reviewer', id = 1 } = {}) =>
+  ({ id, name: 'Tessl Reviewer', app: { slug }, head_sha: sha, status: 'completed', output: { title } });
 const summary = (sha = head, editor = 'coderabbitai[bot]') => ({
   author: 'coderabbitai[bot]', editor, lastEditedAt: '2026-12-02T09:36:02Z',
   body: `<!-- final_review_risk_coverage:{"sourceCommitId":"${sha}","coveredCommitId":"${sha}","kind":"reviewed"} -->`,
@@ -75,7 +78,8 @@ test('evaluate', () => {
     { name: 'coderabbit summary naming head stands in for its review',
       facts: { reviews: [bots[1]], comments: [summary()] }, failures: 0 },
     { name: 'coderabbit summary naming an older sha fails',
-      facts: { reviews: [bots[1]], comments: [summary(old)] }, failures: 1, message: /coderabbitai\[bot\] has no standing/ },
+      facts: { reviews: [bots[1]], comments: [summary(old)] }, failures: 1,
+      message: /coderabbitai\[bot\] has no standing review of head a+; comment `@coderabbitai review`/ },
     { name: 'coderabbit summary edited by a human fails',
       facts: { reviews: [bots[1]], comments: [summary(head, 'mallory')] }, failures: 1 },
     { name: 'no coderabbit summary fails', facts: { reviews: [bots[1]], comments: [] }, failures: 1 },
@@ -83,6 +87,20 @@ test('evaluate', () => {
       facts: { reviews: [bots[1], review('coderabbitai[bot]', 'CHANGES_REQUESTED')], comments: [summary()] }, failures: 1 },
     { name: 'summary does not stand in for tessl',
       facts: { reviews: [bots[0]], comments: [summary()] }, failures: 1, message: /tessl-reviewer/ },
+    { name: 'tessl check run reviewing head stands in for its review',
+      facts: { reviews: [bots[0]], checkRuns: [tesslRun(tesslDone)] }, failures: 0 },
+    { name: 'tessl check run that has not read head fails with how to ask',
+      facts: { reviews: [bots[0]], checkRuns: [tesslRun('Tessl Reviewer has not read this commit')] }, failures: 1,
+      message: /tessl-reviewer\[bot\] has no standing review of head a+; comment `@tessl-reviewer`/ },
+    { name: 'tessl review carried forward fails',
+      facts: { reviews: [bots[0]], checkRuns: [tesslRun('Tessl Reviewer carried forward')] }, failures: 1 },
+    { name: 'tessl check run on an older sha fails',
+      facts: { reviews: [bots[0]], checkRuns: [tesslRun(tesslDone, { sha: old })] }, failures: 1 },
+    { name: 'tessl title from another app fails',
+      facts: { reviews: [bots[0]], checkRuns: [tesslRun(tesslDone, { slug: 'mallory' })] }, failures: 1 },
+    { name: 'newest tessl check run counts',
+      facts: { reviews: [bots[0]], checkRuns: [tesslRun(tesslDone),
+        tesslRun('Tessl Reviewer has not read this commit', { id: 2 })] }, failures: 1 },
     { name: 'unresolved thread fails', facts: { unresolvedThreads: 2 }, failures: 1 },
     { name: 'human changes requested fails', facts: { reviews: [...bots, review('carol', 'CHANGES_REQUESTED', old)] }, failures: 1 },
     { name: 'dismissed changes request clears', facts: { reviews: [...bots, review('carol', 'CHANGES_REQUESTED'), review('carol', 'DISMISSED')] }, failures: 0 },
@@ -140,7 +158,7 @@ test('evaluate', () => {
   ];
   for (const { name, facts, failures, message } of cases) {
     const result = guard.evaluate({
-      author: 'Seluj78', title: 'fix: x', labels: ['self-merge'], headSha: head, reviews: bots, comments: [], writers: new Set(['alice']),
+      author: 'Seluj78', title: 'fix: x', labels: ['self-merge'], headSha: head, reviews: bots, comments: [], checkRuns: [], writers: new Set(['alice']),
       reviewDecision: 'REVIEW_REQUIRED', unresolvedThreads: 0, files: ['src/main.rs'], listedFiles: 1, changedFiles: 1,
       codeowners, ...facts,
     });
@@ -179,6 +197,7 @@ test('run gathers live facts', async () => {
     { name: 'file list shorter than changed_files', changedFiles: 2, fails: /only 1 of 2/ },
     { name: 'resolved threads', threads: [[{ isResolved: true }], []], fails: null },
     { name: 'unresolved on page 2', threads: [[{ isResolved: true }], [{ isResolved: false }]], fails: /1 review thread/ },
+    { name: 'tessl check run on head', reviews: [bots[0]], checkRuns: [tesslRun(tesslDone)], fails: null },
     { name: 'bot-edited coderabbit summary', reviews: [bots[1]], summaries: [coderabbitNode('coderabbitai')], fails: null },
     { name: 'coderabbit summary edited by a user of the same name', reviews: [bots[1]],
       summaries: [coderabbitNode('coderabbitai', 'User')], fails: /coderabbitai\[bot\] has no standing/ },
@@ -192,7 +211,7 @@ test('run gathers live facts', async () => {
   }
   for (const { name, eventName = 'pull_request_target', actor, headRef = queueRef, author = 'Seluj78', title = 'fix: x',
     labels = ['self-merge'],
-    reviews = bots, summaries = [], decision = 'REVIEW_REQUIRED', permission = 'write', threads = [[]],
+    reviews = bots, summaries = [], checkRuns = [], decision = 'REVIEW_REQUIRED', permission = 'write', threads = [[]],
     files = [{ filename: 'src/main.rs' }], changedFiles = files.length, fails, info } of cases) {
     let message = null;
     let note = '';
@@ -206,8 +225,13 @@ test('run gathers live facts', async () => {
           listFiles: () => {},
         },
         repos: { getCollaboratorPermissionLevel: async () => ({ data: { permission, role_name: permission } }) },
+        checks: { listForRef: () => {} },
       },
-      paginate: async fn => (fn === github.rest.pulls.listFiles ? files : reviews),
+      paginate: async (fn, args) => {
+        if (fn !== github.rest.checks.listForRef) return fn === github.rest.pulls.listFiles ? files : reviews;
+        assert.deepEqual([args.ref, args.check_name], [head, 'Tessl Reviewer']);
+        return checkRuns;
+      },
       graphql: async query => {
         if (query.includes('body')) {
           return { repository: { pullRequest: { comments: { nodes: summaries, pageInfo: { hasNextPage: false } } } } };
@@ -334,6 +358,7 @@ test('rerun keeps a trusted guard result on the head', async () => {
       commentPages: [[], [summaryAt('2026-12-01T00:00:00Z')]], checks: [{ id: 20, run: 2 }] },
     { name: 'sweep skips drafts', ...sweep, draft: true, checks: [] },
     { name: 'sweep does not wait on a busy run', ...sweep, ...stale, checks: [{ id: 20, run: 2, refuse: 1 }] },
+    { name: 'finished Tessl check re-checks its head', event: 'check_run', ...fresh, checks: [{ id: 20, run: 2 }], rerun: [20] },
     { name: 'manual dispatch sweeps', event: 'workflow_dispatch', ...stale, checks: [{ id: 20, run: 2 }], rerun: [20] },
     { name: 'CodeRabbit comment re-checks a stale lane PR', ...comment, ...stale, checks: [{ id: 20, run: 2 }], rerun: [20] },
     { name: 'CodeRabbit comment waits for a busy guard', ...comment, ...stale,
@@ -418,6 +443,7 @@ test('rerun keeps a trusted guard result on the head', async () => {
         if (fn === github.rest.pulls.listFiles) return [{ filename: 'src/main.rs' }];
         if (fn === github.rest.pulls.listReviews) return approved ? [review('alice', 'APPROVED')] : [];
         assert.equal(args.ref, head);
+        if (args.check_name === 'Tessl Reviewer') return [];
         assert.equal(args.check_name, 'Self-merge guard');
         assert.equal(args.filter, 'all');
         return checks.map(c => ({ id: c.id, app: { slug: c.app ?? 'github-actions' },
@@ -443,6 +469,7 @@ test('rerun keeps a trusted guard result on the head', async () => {
     const context = { eventName: event, sha: main, repo: { owner: 'o', repo: 'r' },
       payload: {
         workflow_run: workflow && { head_sha: head, name: workflow },
+        check_run: event === 'check_run' ? { head_sha: head, name: 'Tessl Reviewer' } : undefined,
         issue: event === 'issue_comment' ? { number: 1, state, user: { login: 'Seluj78' }, pull_request: {},
           labels: labels.map(l => ({ name: l })) } : undefined,
       } };

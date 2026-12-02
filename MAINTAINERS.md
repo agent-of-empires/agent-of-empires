@@ -31,9 +31,10 @@ changed path belongs to the `protected` or `release` team, is the root
 review bot. For a labeled PR the check lists what is missing.
 CodeRabbit posts no review when an incremental review finds nothing, so its own
 summary comment naming the head counts as its review; past its follow-up commit
-cap, comment `@coderabbitai review`. For every other PR the check passes and
-says nothing about review: the code-owner rule above applies, whoever merges
-it. Two exceptions fail the check at PR level until a code owner approves: a PR
+cap, comment `@coderabbitai review`. Tessl does not review new pushes: comment
+`@tessl-reviewer`; its completed check run on the head counts as its review.
+For every other PR the check passes and says nothing about review: the
+code-owner rule above applies, whoever merges it. Two exceptions fail the check at PR level until a code owner approves: a PR
 that changes workflows or the guard (the merge queue runs the PR's own workflow
 files), and a PR whose changed-file list is truncated. An unlabeled PR that
 @Seluj78 enqueues passes at PR level, and the merge queue rejects it without
