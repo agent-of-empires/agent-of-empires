@@ -28,7 +28,14 @@ import {
 } from "../../lib/api";
 import { VolumeIgnoresGlobDialog } from "./VolumeIgnoresGlobDialog";
 import { HooksTrustDialog } from "./HooksTrustDialog";
-import { acpAdapterMissing, isAcpCapable, isAcpEligible, structuredAvailable } from "../../lib/acpCapableTools";
+import { StructuredViewReason } from "./StructuredViewReason";
+import {
+  acpAdapterMissing,
+  isAcpCapable,
+  isAcpEligible,
+  structuredAvailable,
+  structuredBlock,
+} from "../../lib/acpCapableTools";
 import { safeGetItem, safeSetItem } from "../../lib/safeStorage";
 import { toastBus } from "../../lib/toastBus";
 import { normalizeProjectPathKey, overridesForPath } from "../../lib/registeredProjects";
@@ -263,8 +270,8 @@ interface Props {
   onClose: () => void;
   /** The element focused before the wizard opened, when something above a lazy boundary captured it. */
   opener?: HTMLElement | null;
-  /** Opens a Settings tab in the app; the wizard closes first. */
-  onOpenSettingsTab: (tab: string) => void;
+  /** Opens a Settings tab in the app, on `field` when given; the wizard closes first. */
+  onOpenSettingsTab: (tab: string, field?: string) => void;
   onCreated: (session?: SessionResponse) => void;
   /** A create the user sent to the background finished; the wizard is already closed. */
   onCreatedInBackground?: (session?: SessionResponse) => void;
@@ -278,6 +285,8 @@ interface Props {
   onRetryServedProfile?: () => Promise<void>;
   /** CityHall client mode: only a title is asked; the server derives the rest. */
   nameOnly?: boolean;
+  /** Offers the fix for an unavailable Structured view; off on read-only and CityHall dashboards. */
+  canFixStructuredView?: boolean;
   /** Opens the preset that produced the prefilled fields for editing. */
   onEditPreset?: (preset: NonNullable<WizardPrefill["template"]>) => void;
 }
@@ -319,6 +328,7 @@ export function SessionWizard({
   servedProfile,
   onRetryServedProfile,
   nameOnly = false,
+  canFixStructuredView = false,
   onEditPreset,
 }: Props) {
   // The form is seeded once, so a later prefill (a slow Start with changes) must not swap its provenance.
@@ -1078,6 +1088,7 @@ export function SessionWizard({
   // `agents` is the list loaded for the selected Profile and project, whose hooks `acp_create_ready` counts.
   const adapterMissing = acpCapable && acpAdapterMissing(selectedAgent, d);
   const structuredOn = acpCapable && !adapterMissing && d.useStructuredView;
+  const structuredBlocked = structuredBlock(selectedAgent, acpCapable, adapterMissing);
   const isHostOnly = selectedAgent?.host_only ?? false;
   const hostOnlyReason = `${d.tool} runs on the host only`;
   const worktreeBlocked = d.scratch
@@ -1248,22 +1259,31 @@ export function SessionWizard({
                 value: "structured",
                 label: "Structured",
                 name: "Structured view",
-                disabled: !acpCapable || adapterMissing,
+                disabled: !!structuredBlocked,
               },
               { value: "terminal", label: "Terminal", name: "Terminal view" },
             ]}
             summary={
-              !acpCapable
-                ? selectedAgent?.acp_allowed === false
-                  ? "not on the allowed agents list"
-                  : selectedAgent?.kind === "custom"
-                    ? "needs agent_acp_cmd"
-                    : "no ACP adapter, terminal only"
-                : adapterMissing
-                  ? "ACP adapter not installed"
-                  : d.useStructuredView
-                    ? "plan, tool calls and diffs as cards"
-                    : "the Agent's own terminal UI"
+              structuredBlocked
+                ? "Terminal view only"
+                : d.useStructuredView
+                  ? "plan, tool calls and diffs as cards"
+                  : "the Agent's own terminal UI"
+            }
+            note={
+              structuredBlocked && (
+                <StructuredViewReason
+                  key={d.tool}
+                  block={structuredBlocked}
+                  name={selectedAgent?.display_name ?? d.tool}
+                  installCommand={selectedAgent?.acp_install_command}
+                  canFix={canFixStructuredView}
+                  onOpenSettings={() => {
+                    onClose();
+                    onOpenSettingsTab("structured-view", "acp.allowed_agents");
+                  }}
+                />
+              )
             }
           />
         )}
