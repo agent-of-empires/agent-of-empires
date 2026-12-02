@@ -812,6 +812,7 @@ mod tests {
     #[serial_test::serial]
     fn prime_cleanup_failure_still_tears_down_the_pane_and_retains_ownership() {
         if crate::tmux::tmux_command().arg("-V").output().is_err() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let root = tempfile::tempdir().unwrap();

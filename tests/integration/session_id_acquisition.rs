@@ -336,6 +336,7 @@ fn restart_surfaces_a_pinned_fresh_launch_that_dies() {
 #[serial]
 fn fork_child_publication_confirms_preallocated_identity() {
     if !tmux_available() {
+        agent_of_empires::test_require::skip_or_fail("tmux not available");
         return;
     }
     let temp = IsolatedHome::new();

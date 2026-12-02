@@ -4097,6 +4097,7 @@ mod tests {
     #[serial_test::serial]
     fn missing_transport_target_never_sends_to_a_prefix_sibling() {
         if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let missing = TmuxTestSession::new("aoe_test_exact_transport");
@@ -6912,6 +6913,7 @@ mod tests {
             return;
         }
         if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let directory = tempfile::tempdir().unwrap();
@@ -6952,6 +6954,7 @@ mod tests {
     #[test]
     fn wait_until_ready_in_reads_its_pane_and_stops_when_it_dies() {
         if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let budget = std::time::Duration::from_secs(5);

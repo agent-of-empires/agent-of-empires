@@ -772,6 +772,7 @@ mod tests {
     fn fresh_publication_keeps_the_durable_cas_baseline() {
         use crate::session::instance::test_helpers::write_sidecar;
         if !crate::tmux::test_helpers::tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let temp = tempdir().unwrap();
@@ -867,6 +868,7 @@ mod tests {
             only_pane_id, pane_field, wait_for_pane_command, TmuxTestSession,
         };
         if !crate::tmux::test_helpers::tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let temp = tempdir().unwrap();
@@ -955,6 +957,7 @@ mod tests {
             only_pane_id, pane_field, tmux_available, wait_for_pane_command, TmuxTestSession,
         };
         if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let temp = tempdir().unwrap();
@@ -1921,6 +1924,7 @@ mod tests {
     #[serial]
     fn fresh_after_failed_resume_requires_durable_conversation_publication() {
         if !crate::tmux::test_helpers::tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let temp = tempdir().unwrap();

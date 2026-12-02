@@ -5519,6 +5519,7 @@ mod tests {
     #[serial_test::serial]
     fn session_exists_does_not_accept_a_sibling_name_prefix() {
         if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let guard = SessionCacheGuard::capture();
