@@ -56,6 +56,13 @@ jobs:
           fi
           echo "✓ Versions match"
 
+  deny-advisories:
+    name: Deny Advisories
+    needs: validate
+    permissions:
+      contents: read
+    uses: ./.github/workflows/deny-advisories.yml
+
   build:
     needs: validate
     permissions:
@@ -67,7 +74,7 @@ jobs:
 
   release:
     name: Create Release
-    needs: build
+    needs: [build, deny-advisories]
     runs-on: ubuntu-latest
     permissions:
       contents: write
