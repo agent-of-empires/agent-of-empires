@@ -33,7 +33,7 @@ fn heartbeat_frame() -> String {
     r#"{"kind":"heartbeat"}"#.to_string()
 }
 
-/// First frame on a native socket: the peer's acknowledgement of the protocol it speaks.
+/// First frame on every socket: the peer's acknowledgement of the protocol it speaks.
 fn protocol_frame() -> String {
     serde_json::json!({ "kind": "protocol", "version": RUNTIME_PROTOCOL_VERSION }).to_string()
 }
@@ -130,11 +130,10 @@ async fn handle(
     // browser tab decides to disconnect.
     let shutdown = state.shutdown.clone();
 
-    if projection != SnapshotProjection::Web
-        && socket
-            .send(Message::Text(protocol_frame().into()))
-            .await
-            .is_err()
+    if socket
+        .send(Message::Text(protocol_frame().into()))
+        .await
+        .is_err()
     {
         return;
     }
@@ -1408,17 +1407,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn native_socket_opens_with_the_protocol_hello_and_web_does_not() {
+    async fn every_socket_opens_with_the_protocol_hello() {
         let _home = crate::session::test_support::isolate_app_dir();
-        for (projection, hello) in [("", true), ("&projection=web", false)] {
+        for projection in ["", "&projection=web"] {
             let state = crate::server::test_support::build_test_app_state(Vec::new());
             let (mut socket, server) =
                 connect_test_socket_query(state, &format!("since=0{projection}")).await;
             let first = next_text_frame(&mut socket).await;
-            assert_eq!(first["kind"] == "protocol", hello, "{projection}: {first}");
-            if hello {
-                assert_eq!(first["version"], RUNTIME_PROTOCOL_VERSION);
-            }
+            assert_eq!(first["kind"], "protocol", "{projection}: {first}");
+            assert_eq!(first["version"], RUNTIME_PROTOCOL_VERSION);
             server.abort();
         }
     }
