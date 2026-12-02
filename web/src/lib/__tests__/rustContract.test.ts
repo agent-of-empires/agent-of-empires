@@ -2,7 +2,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
-const WEB_SRC = join(__dirname, "..", "..");
+const WEB_SRC = join(import.meta.dirname, "..", "..");
 const REPO = join(WEB_SRC, "..", "..");
 const rust = (path: string) => readFileSync(join(REPO, path), "utf8");
 
@@ -32,23 +32,31 @@ const HELPER_CALLS: [RegExp, string][] = [
   [/wsPath: "([^"]+)"/g, "/sessions/{}/"],
   [/container \? "([^"]+)" : "[^"]+"/g, "/api/sessions/{}/"],
   [/container \? "[^"]+" : "([^"]+)"/g, "/api/sessions/{}/"],
-  [/(?<=\/api\/suggestions\/)\$\{[^}?]*\?\s*"([^"]+)"\s*:\s*"[^"]+"\}/g, "/api/suggestions/"],
-  [/(?<=\/api\/suggestions\/)\$\{[^}?]*\?\s*"[^"]+"\s*:\s*"([^"]+)"\}/g, "/api/suggestions/"],
 ];
 
+/** `${cond ? "a" : "b"}` yields one path per branch. */
+function expandTernary(raw: string): string[] {
+  const m = raw.match(/\$\{[^}?]*\?\s*"([^"]+)"\s*:\s*"([^"]+)"\}/);
+  return m ? [m[1], m[2]].flatMap((branch) => expandTernary(raw.replace(m[0], branch))) : [raw];
+}
+
 /** Segment lists with `{}` for any interpolation, query strings dropped. */
-function webPaths(): Set<string> {
+function webPaths(): { paths: Set<string>; unresolved: Set<string> } {
   const paths = new Set<string>();
+  const unresolved = new Set<string>();
   const literal = /(?<=[`"'}])(\/(?:api|sessions)\/(?:\$\{[^}]*\}|[^`"'\s$])*)/g;
   for (const source of sources) {
-    for (const [, raw] of source.matchAll(literal)) {
-      const path = raw
-        .replace(/\$\{([^}]*)\}/g, (_, expr: string) => (/^(action|path|wsPath)$|["']/.test(expr) ? "{act}" : "{}"))
-        .replace(/([^/])\{act\}/g, "$1")
-        .replace(/\?.*$/, "")
-        .replace(/([^/])\{\}$/, "$1")
-        .replace(/\/$/, "");
-      if (path !== "/api" && !path.includes("{act}")) paths.add(path);
+    for (const [, text] of source.matchAll(literal)) {
+      for (const raw of expandTernary(text)) {
+        const path = raw
+          .replace(/\$\{([^}]*)\}/g, (_, expr: string) => (/^(action|path|wsPath)$|["']/.test(expr) ? "{act}" : "{}"))
+          .replace(/([^/])\{act\}/g, "$1")
+          .replace(/\?.*$/, "")
+          .replace(/([^/])\{\}$/, "$1")
+          .replace(/\/$/, "");
+        if (path.includes("{act}")) unresolved.add(path);
+        else if (path !== "/api") paths.add(path);
+      }
     }
     // queuePath nests a template literal that the scan above cannot follow.
     if (/queue\$\{\w+ === undefined/.test(source)) paths.add("/api/sessions/{}/queue/{}");
@@ -58,7 +66,7 @@ function webPaths(): Set<string> {
       }
     }
   }
-  return paths;
+  return { paths, unresolved };
 }
 
 function routeTemplates(): string[] {
@@ -84,8 +92,17 @@ describe("Rust contracts the dashboard hand-mirrors", () => {
   it("every /api and /sessions path the dashboard calls matches a router.rs route", () => {
     const templates = routeTemplates();
     expect(templates.length).toBeGreaterThan(100);
-    expect(webPaths().size).toBeGreaterThan(100);
-    const unmatched = [...webPaths()].filter((path) => !templates.some((t) => matches(t, path)));
+    const { paths, unresolved } = webPaths();
+    expect(paths.size).toBeGreaterThan(100);
+    // Each is a helper whose action argument HELPER_CALLS resolves; a new one needs an entry there.
+    expect([...unresolved].sort()).toEqual([
+      "/api/mcp/servers/{}/{act}",
+      "/api/push/{act}",
+      "/api/sessions/{}/acp/{act}",
+      "/api/sessions/{}/{act}",
+      "/sessions/{}/{act}",
+    ]);
+    const unmatched = [...paths].filter((path) => !templates.some((t) => matches(t, path)));
     expect(unmatched).toEqual([]);
   });
 
