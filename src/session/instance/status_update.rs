@@ -783,13 +783,19 @@ impl Instance {
     }
 
     /// What the agent's input box in `pane` holds, read through its detection manifest. A pane
-    /// that cannot be captured, or an agent with no `[input_line]` table, is `Unknown`.
-    pub(crate) fn input_line_in(&self, session: &tmux::Session, pane: &str) -> tmux::InputLine {
+    /// that cannot be captured within `deadline`, or an agent with no `[input_line]` table, is
+    /// `Unknown`.
+    pub(crate) fn input_line_in(
+        &self,
+        session: &tmux::Session,
+        pane: &str,
+        deadline: &tmux::TmuxCommandDeadline,
+    ) -> tmux::InputLine {
         let tool = self.input_line_tool();
         if !tmux::detect::has_input_line(&tool) {
             return tmux::InputLine::Unknown;
         }
-        let Ok(capture) = session.try_capture_pane_in(pane, 0) else {
+        let Ok(capture) = session.try_capture_pane_in_with(pane, 0, deadline) else {
             return tmux::InputLine::Unknown;
         };
         #[cfg(test)]
@@ -829,8 +835,10 @@ impl Instance {
         #[cfg(test)]
         tmux::test_helpers::record_input_wait_deadline(pane, deadline);
         let mut drafted = false;
+        // The first read always gets a full command timeout, so a zero budget still reads once.
+        let mut read = tmux::TmuxCommandDeadline::new();
         loop {
-            match self.input_line_in(session, pane) {
+            match self.input_line_in(session, pane, &read) {
                 tmux::InputLine::Empty => return !drafted || std::time::Instant::now() < deadline,
                 tmux::InputLine::Unknown if !drafted => return true,
                 tmux::InputLine::Unknown => {}
@@ -850,6 +858,7 @@ impl Instance {
             if std::time::Instant::now() >= deadline {
                 return false;
             }
+            read = tmux::TmuxCommandDeadline::until(deadline);
         }
     }
 

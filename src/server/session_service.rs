@@ -6476,6 +6476,8 @@ mod tests {
             ("unknown-first", "claude", 3_000, Then::KillFirst, true),
             ("initial-empty", "claude", 0, Then::ClearFirst, true),
             ("initial-unknown", "claude", 0, Then::KillFirst, true),
+            // A zero budget still reads once, so a draft refuses rather than reading as unknown.
+            ("zero-budget-draft", "claude", 0, Then::Leave, false),
         ] {
             let mut inst = terminal_turn_instance(&format!("sess-wait-{name}"), name, "unused");
             inst.tool = tool.into();
@@ -6538,7 +6540,8 @@ mod tests {
                 }
             }
             // A first read loads the detection manifest; the budget measures only the wait.
-            let _ = inst.input_line_in(&session, &pane_id);
+            let _ =
+                inst.input_line_in(&session, &pane_id, &crate::tmux::TmuxCommandDeadline::new());
             let got = inst.wait_for_input_line(
                 &session,
                 &pane_id,

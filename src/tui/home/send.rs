@@ -32,7 +32,10 @@ fn deliver_to_live_pane(
         .live_pane_target_with_deadline(&crate::tmux::TmuxCommandDeadline::new())
         .map_err(failed)?;
     // Checked once: a wait here would freeze the TUI, and the person can see the pane.
-    if check_draft && inst.input_line_in(tmux, &pane) == crate::tmux::InputLine::Draft {
+    if check_draft
+        && inst.input_line_in(tmux, &pane, &crate::tmux::TmuxCommandDeadline::new())
+            == crate::tmux::InputLine::Draft
+    {
         return Err(crate::tmux::InputLine::BUSY_MESSAGE.to_string());
     }
     #[cfg(test)]
