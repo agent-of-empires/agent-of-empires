@@ -58,16 +58,17 @@ export function visibleSubgroups(groups: NestedSidebarGroup[], expandAll: boolea
 }
 
 /** Footer order: archived rows newest archived first, then snoozed rows soonest wake first, then the rest newest
- *  accessed first. A snooze time is when it wakes, so it never competes with an archive time. */
+ *  accessed first. Trashed sessions do not contribute to the order. */
 function sinkRank(ws: Workspace): [bucket: number, key: number] {
+  const sessions = ws.sessions.filter((s) => s.trashed_at == null);
   const times = (pick: (s: Workspace["sessions"][number]) => string | null | undefined) =>
-    ws.sessions.flatMap((s) => {
+    sessions.flatMap((s) => {
       const ms = Date.parse(pick(s) ?? "");
       return Number.isFinite(ms) ? [ms] : [];
     });
   // An empty list gives -Infinity from max and Infinity from min, so an unparsable time sorts last.
-  if (ws.sessions.some((s) => s.archived_at != null)) return [0, -Math.max(...times((s) => s.archived_at))];
-  if (ws.sessions.some((s) => s.snoozed_until != null)) return [1, Math.min(...times((s) => s.snoozed_until))];
+  if (sessions.some((s) => s.archived_at != null)) return [0, -Math.max(...times((s) => s.archived_at))];
+  if (sessions.some((s) => s.snoozed_until != null)) return [1, Math.min(...times((s) => s.snoozed_until))];
   return [2, -Math.max(...times((s) => s.last_accessed_at))];
 }
 

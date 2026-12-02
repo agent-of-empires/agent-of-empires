@@ -819,3 +819,54 @@ describe("StartupErrorScreen", () => {
     expect(screen.querySelectorAll(".text-text-subtle").length).toBeGreaterThan(0);
   });
 });
+
+describe("a protocol mismatch's install command", () => {
+  const older = (install_command?: string): IncompatibleAgentDetail => ({
+    kind: "unsupported_protocol_version",
+    expected: "2",
+    received: "1",
+    ...(install_command === undefined ? {} : { install_command }),
+  });
+  it.each<[string, IncompatibleAgentDetail, AgentInstallInfo, string | null]>([
+    ["the Daemon's, for an older adapter", older(CLAUDE_NPM), info(), CLAUDE_NPM],
+    ["the container's, in a sandbox", older(CLAUDE_NPM), info(sandbox), IN_CONTAINER],
+    ["none from a Daemon that sends none", older(), info(sandbox), null],
+  ])("%s", async (_label, detail, answer, command) => {
+    const { queryByTestId } = await renderScreen(detail, answer);
+    expect(queryByTestId("startup-error-install-command")?.textContent ?? null).toBe(command);
+  });
+  const HOST = "Run this where the Daemon runs:";
+  const CONTAINER = "Run this inside this Session's container:";
+  const bare = { sandboxed: true, container_install_command: null } as const;
+  // `answer` "loading" never resolves: the screen renders before install-info answers.
+  it.each<[string, AgentInstallInfo | null | "loading", boolean, string, string]>([
+    ["on the host", info(), false, HOST, CLAUDE_NPM],
+    ["the container's exec command, run by the Daemon", info(sandbox), true, HOST, IN_CONTAINER],
+    ["sandboxed without a container command", info(bare), true, CONTAINER, CLAUDE_NPM],
+    ["sandboxed while install-info is loading", "loading", true, CONTAINER, CLAUDE_NPM],
+    ["sandboxed when install-info doesn't answer", null, true, CONTAINER, CLAUDE_NPM],
+  ])("says where it runs: %s", async (_label, answer, isSandboxed, where, command) => {
+    const loading = async () => {
+      fetchAgentInstallInfo.mockReturnValue(new Promise(() => {}));
+      const rendered = render(
+        <StartupErrorScreen detail={older(CLAUDE_NPM)} sessionId="s1" isSandboxed={isSandboxed} />,
+      );
+      await waitFor(() => expect(fetchAgentInstallInfo).toHaveBeenCalledWith("s1"));
+      return rendered;
+    };
+    const view =
+      answer === "loading" ? await loading() : await renderScreen(older(CLAUDE_NPM), answer, { isSandboxed });
+    expect(view.getByTestId("startup-error-install-where").textContent).toBe(where);
+    expect(view.getByTestId("startup-error-install-command").textContent).toBe(command);
+  });
+
+  it("starts a stopped container before its command", async () => {
+    const stopped = info({ ...sandbox, install_allowed: false, install_blocked: "container_not_running" });
+    const { getByTestId } = await renderScreen(older(CLAUDE_NPM), stopped);
+    expect(stepTitles(getByTestId)[0]).toBe("Click Check again to start the container");
+    expect(getByTestId("startup-error-install-where").textContent).toBe(
+      "Once it's running, run this where the Daemon runs:",
+    );
+    expect(getByTestId("startup-error-step-3").textContent).toContain("Click Check again");
+  });
+});
