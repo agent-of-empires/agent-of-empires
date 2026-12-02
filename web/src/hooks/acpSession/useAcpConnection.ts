@@ -42,6 +42,7 @@ type ServerMessage =
   | AcpFrame
   | { kind: "lagged"; skipped?: number }
   | { kind: "heartbeat" }
+  | { kind: "protocol"; version?: number }
   | {
       kind: "reduced_state";
       state?: ReducedState;
@@ -344,19 +345,16 @@ export function useAcpConnection(
         wsRef.current = ws;
         let opened = false;
         const handshakeTimer = setTimeout(() => {
-          if (!isCurrentDial() || ws.readyState !== WebSocket.CONNECTING) return;
+          if (!isCurrentDial() || opened) return;
           ws.onclose = null;
           closeQuietly(ws);
           wsRef.current = null;
           setStatus("closed");
           scheduleReconnect();
         }, ACP_DIAL_TIMEOUT_MS);
-        ws.onopen = () => {
+        // The socket counts as open only once the daemon's hello names this bundle's protocol.
+        const markOpen = () => {
           clearTimeout(handshakeTimer);
-          if (!isCurrentDial()) {
-            closeQuietly(ws);
-            return;
-          }
           opened = true;
           clearProtocolReloadGuard();
           setStatus("open");
@@ -366,6 +364,9 @@ export function useAcpConnection(
           retryCountRef.current = 0;
           setReconnecting(false);
           setRetryCount(0);
+        };
+        ws.onopen = () => {
+          if (!isCurrentDial()) closeQuietly(ws);
         };
         ws.onerror = () => {
           if (isCurrentDial()) setStatus("error");
@@ -380,9 +381,16 @@ export function useAcpConnection(
         };
         ws.onmessage = (ev) => {
           if (!isCurrentDial()) return;
-          lastServerMsgRef.current = Date.now();
           try {
-            handleMessage(JSON.parse(ev.data) as ServerMessage);
+            const data = JSON.parse(ev.data) as ServerMessage;
+            if (!opened) {
+              // A peer that sends anything but a matching hello is a different protocol; the close probes it.
+              if ("kind" in data && data.kind === "protocol" && data.version === RUNTIME_PROTOCOL_VERSION) markOpen();
+              else closeQuietly(ws);
+              return;
+            }
+            lastServerMsgRef.current = Date.now();
+            handleMessage(data);
           } catch {
             // Ignore malformed frames.
           }
