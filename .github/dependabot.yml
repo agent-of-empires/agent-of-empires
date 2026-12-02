@@ -1,6 +1,6 @@
 version: 2
 # Each entry groups minor and patch updates into one PR and majors into
-# another, runs monthly, and caps open version-update PRs.
+# another, and caps open version-update PRs.
 updates:
   # cargo
   - package-ecosystem: "cargo"
@@ -174,14 +174,16 @@ updates:
 
   # npm: acp-worker/adapters/* (one pinned ACP adapter per directory).
   # These pins are what `aoe acp doctor --fix` installs, so without
-  # dependabot the bundled adapter version rots by design (#1017).
+  # dependabot the bundled adapter version rots by design (#1017). Kept
+  # weekly, unlike the monthly entries, so users get upstream agent fixes.
   - package-ecosystem: "npm"
     directories:
       - "/acp-worker/adapters/claude-agent-acp"
       - "/acp-worker/adapters/codex-acp"
       - "/acp-worker/adapters/pi-acp"
     schedule:
-      interval: "monthly"
+      interval: "weekly"
+      day: "monday"
       time: "06:00"
       timezone: "Etc/UTC"
     open-pull-requests-limit: 3
