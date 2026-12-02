@@ -36,7 +36,7 @@ import {
 import type { NavigateOptions, To } from "react-router-dom";
 import { Navigate, useLocation, useMatch, useNavigate, useSearchParams } from "react-router-dom";
 import { IDLE_DECAY_WINDOW_MS } from "./lib/session";
-import { diffSelectionStale } from "./lib/diffSelection";
+import { diffSelectionStale, selectedFileRevision } from "./lib/diffSelection";
 import { lazyView, withOpener } from "./lib/lazyView";
 import { CloseOnEscape } from "./components/diff/comments/CloseOnEscape";
 import { useSessions } from "./hooks/useSessions";
@@ -115,7 +115,6 @@ import {
   stopSession,
   startSession,
   acpEnable,
-  acpDisable,
   fetchAbout,
   fetchSettings,
   reportTelemetrySeen,
@@ -1053,6 +1052,10 @@ function AppContent({
     refresh: refreshDiffFiles,
     scope: diffScope,
   } = useDiffFiles(activeSessionId, diffPanelActive, requestedDiffScope);
+  const openFileRevision = useMemo(
+    () => selectedFileRevision(revision, selectedFile, diffFiles, perRepoBases[0]?.repo_name),
+    [revision, selectedFile, diffFiles, perRepoBases],
+  );
   const diffScopeState = useMemo<DiffScopeState>(
     () => ({ scope: diffScope, onChange: pickDiffScope }),
     [diffScope, pickDiffScope],
@@ -1610,26 +1613,23 @@ function AppContent({
 
   const handleConfirmSwitchView = useCallback(async () => {
     if (!switchViewTarget) return;
-    const { sessionId, toStructured } = switchViewTarget;
     // Keep the dialog mounted through the request so its "Switching..." spinner
     // shows; close it once the switch resolves.
-    if (toStructured) {
-      const enabled = await acpEnable(sessionId);
-      setSwitchViewTarget(null);
-      if (!enabled) {
-        toastBus.handler?.error("Failed to switch to structured view");
-        return;
-      }
-    } else {
-      const disabled = await acpDisable(sessionId);
-      setSwitchViewTarget(null);
-      if (!disabled.ok) {
-        toastBus.handler?.error(disabled.message ?? "Failed to switch to terminal");
-        return;
-      }
+    const enabled = await acpEnable(switchViewTarget.sessionId);
+    setSwitchViewTarget(null);
+    if (!enabled) {
+      toastBus.handler?.error("Failed to switch to structured view");
+      return;
     }
-    toastBus.handler?.info(`Switched to ${toStructured ? "structured view" : "terminal"}`);
+    toastBus.handler?.info("Switched to structured view");
   }, [switchViewTarget]);
+
+  // The dialog runs the switch to terminal itself and stays open on a refusal.
+  // A stale dialog's late success must not close a dialog retargeted to another session.
+  const handleSwitchedToTerminal = useCallback((sessionId: string) => {
+    setSwitchViewTarget((t) => (t?.sessionId === sessionId ? null : t));
+    toastBus.handler?.info("Switched to terminal");
+  }, []);
 
   const handleStartSession = useCallback(
     async (sessionId: string) => {
@@ -2387,7 +2387,11 @@ function AppContent({
     (href: string) => (focusNavigation(focusSessionId) === "new-window" ? window.open(href, "_blank") : navigate(href)),
     [navigate, focusSessionId],
   );
-  const openSettingsTab = useCallback((tab: string) => openSettings(`/settings/${tab}`), [openSettings]);
+  const openSettingsTab = useCallback(
+    (tab: string, field?: string) =>
+      openSettings(`/settings/${tab}${field ? `?field=${encodeURIComponent(field)}` : ""}`),
+    [openSettings],
+  );
   const settingsCommands = useSettingsCommands({
     open: showPalette,
     readOnly: caps.readOnly,
@@ -2609,7 +2613,7 @@ function AppContent({
                         filePath={selectedFilePath}
                         repoName={selectedRepoName}
                         targetLine={selectedFileLine}
-                        revision={revision}
+                        revision={openFileRevision}
                         onClose={handleCloseFile}
                         commentsEnabled={commentsEnabled}
                         commentsStore={diffComments}
@@ -2887,7 +2891,7 @@ function AppContent({
           selectedFileExternal={selectedFileExternal}
           selectedRepoName={selectedRepoName}
           selectedFileLine={selectedFileLine}
-          revision={revision}
+          revision={openFileRevision}
           diffFiles={diffFiles}
           perRepoBases={perRepoBases}
           warning={warning}
@@ -3397,6 +3401,7 @@ function AppContent({
                 }}
                 prefill={wizardPrefill}
                 nameOnly={caps.nameOnlyWizard}
+                canFixStructuredView={!caps.readOnly && !caps.cityhall}
                 onEditPreset={
                   caps.canManageSuggestions
                     ? ({ providerId, criterion }) => {
@@ -3487,10 +3492,19 @@ function AppContent({
 
             {switchViewTarget && switchViewSession && (
               <SwitchViewDialog
+                key={switchViewTarget.sessionId}
+                {...(switchViewTarget.toStructured
+                  ? {
+                      toStructured: true as const,
+                      keepsContext: switchViewSession.keeps_context ?? false,
+                      onConfirm: handleConfirmSwitchView,
+                    }
+                  : {
+                      toStructured: false as const,
+                      sessionId: switchViewTarget.sessionId,
+                      onSwitched: () => handleSwitchedToTerminal(switchViewTarget.sessionId),
+                    })}
                 sessionTitle={switchViewSession.title}
-                toStructured={switchViewTarget.toStructured}
-                keepsContext={switchViewSession.keeps_context ?? false}
-                onConfirm={handleConfirmSwitchView}
                 onCancel={() => setSwitchViewTarget(null)}
               />
             )}
