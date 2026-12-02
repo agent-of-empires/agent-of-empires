@@ -392,7 +392,7 @@ export function QueuedPromptsStrip({
       </ul>
       {/* Touch shows no tooltip, so the strip says how to edit. */}
       <p data-testid="queued-strip-edit-hint" className="mt-1.5 text-[11px] leading-4 text-text-subtle">
-        Click the message to edit, or press ↑ in an empty composer. Enter saves, Esc cancels.
+        Click a queued prompt to edit it, or press ↑ in an empty composer. Enter saves, Esc cancels.
       </p>
       {layout.toggleLabel && (
         <button
@@ -483,7 +483,7 @@ function QueuedPromptRow({
                 e.stopPropagation();
                 setRowExpanded((v) => !v);
               }}
-              className="mt-0.5 text-[11px] font-medium text-status-unread hover:text-text-primary"
+              className={`${ROW_CONTROL} text-[11px] font-medium text-status-unread hover:text-text-primary`}
               aria-label={rowExpanded ? "Collapse queued message" : "Show full queued message"}
             >
               {rowExpanded ? "Show less" : "…"}

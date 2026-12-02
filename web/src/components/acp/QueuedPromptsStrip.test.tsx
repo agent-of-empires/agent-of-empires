@@ -53,10 +53,10 @@ function renderWithProfile(
 }
 
 describe("QueuedPromptsStrip", () => {
-  it("says how to edit a queued message under the rows", () => {
+  it("says how to edit a queued prompt under the rows", () => {
     renderWithProfile("claude", [mk("a", "hello")]);
     expect(screen.getByTestId("queued-strip-edit-hint").textContent).toBe(
-      "Click the message to edit, or press ↑ in an empty composer. Enter saves, Esc cancels.",
+      "Click a queued prompt to edit it, or press ↑ in an empty composer. Enter saves, Esc cancels.",
     );
     // The tooltip stays for a pointer.
     expect(screen.getByRole("button", { name: "hello" }).getAttribute("title")).toBe("Click to edit");
@@ -80,14 +80,27 @@ describe("QueuedPromptsStrip", () => {
       ["Start and send", { reason: reason("startAndSend"), onStartAndSend: () => {} }],
       ["Send now, unavailable", { canSendNow: false }],
       ["Stop and send, unavailable", { reason: reason("stopAndSend"), onStopTurn: () => {}, canSendNow: false }],
-      ["Start and send, blocked", { reason: reason("startAndSend"), onStartAndSend: () => {}, blockedReason: "why" }],
+      // A blocked row renders the unavailable control, whatever its action would be.
+      [
+        "any row while blocked (the unavailable control)",
+        { reason: reason("startAndSend"), onStartAndSend: () => {}, blockedReason: "why" },
+      ],
     ];
     for (const [label, opts] of cases) {
       renderWithProfile("claude", [mk("a", "hello")], opts);
       const drop = screen.getByTitle("Drop this queued message");
       expect([label, box(screen.getByTestId("queued-send-now")), box(drop)]).toEqual([label, true, true]);
+      if (opts?.blockedReason)
+        expect(screen.getByTestId("queued-send-now").textContent).not.toContain("Start and send");
       cleanup();
     }
+    renderWithProfile("claude", [mk("a", "lorem ipsum ".repeat(20))]);
+    fireEvent.click(screen.getByRole("button", { name: "Show full queued message" }));
+    expect(box(screen.getByRole("button", { name: "Collapse queued message" }))).toBe(true);
+    cleanup();
+    renderWithProfile("claude", [mk("a", "lorem ipsum ".repeat(20))]);
+    expect(box(screen.getByRole("button", { name: "Show full queued message" }))).toBe(true);
+    cleanup();
     renderWithProfile("claude", [mk("a", "hello")]);
     fireEvent.click(screen.getByRole("button", { name: "hello" }));
     expect(box(screen.getByTitle("Save (Enter)"))).toBe(true);
