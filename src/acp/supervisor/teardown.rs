@@ -1131,33 +1131,27 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     /// Publishes a `Stopped` owed with no lease. Admission settles it before
-    /// installing a replacement, so a lease found here is one that predates
-    /// the entry and the entry is dropped. The caller holds the worker gate.
+    /// installing a replacement, so an entry met under a live lease belongs to
+    /// that lease's drain, which settles it before an in-place respawn: it
+    /// stays owed here. The caller holds the worker gate.
     /// Returns false while the entry is still owed: a failed write, or a
     /// settle in flight elsewhere that may yet fail.
     pub(super) fn settle_orphan_stop(&self, session_id: &str) -> bool {
-        let claimed = match lock_recover(&self.orphan_stops).get_mut(session_id) {
-            None => return true,
-            Some(in_flight) => !std::mem::replace(in_flight, true),
-        };
-        if !claimed {
+        let owed = lock_recover(&self.orphan_stops).contains_key(session_id);
+        if owed && lock_recover(&self.lifecycle).phase(session_id) != WorkerPhase::Absent {
             return false;
         }
-        let replaced = lock_recover(&self.lifecycle).phase(session_id) != WorkerPhase::Absent;
-        let settled = replaced || self.publish_user_stopped(session_id);
-        self.finish_orphan_stop(session_id, settled);
-        settled
+        settle_orphan_entry(
+            &self.orphan_stops,
+            self.sink.as_ref(),
+            &self.next_seqs,
+            session_id,
+        )
     }
 
-    /// Ends a claimed settle. A failed one re-parks only an entry a forget has
-    /// not removed meanwhile.
+    #[cfg(test)]
     fn finish_orphan_stop(&self, session_id: &str, settled: bool) {
-        let mut orphans = lock_recover(&self.orphan_stops);
-        if settled {
-            orphans.remove(session_id);
-        } else if let Some(in_flight) = orphans.get_mut(session_id) {
-            *in_flight = false;
-        }
+        finish_orphan_entry(&self.orphan_stops, session_id, settled);
     }
 
     /// Drive every parked teardown once more.
@@ -1746,6 +1740,49 @@ pub(super) async fn settle_sweeping_if_owed<S: BroadcastSink>(
     notify.notify_waiters();
 }
 
+/// Claims and publishes the `Stopped` owed in `orphans` for `session_id`.
+/// False while it is still owed: a failed write, or a claim held elsewhere.
+pub(super) fn settle_orphan_entry<S: BroadcastSink + ?Sized>(
+    orphans: &std::sync::Mutex<std::collections::HashMap<String, bool>>,
+    sink: &S,
+    seqs: &super::SeqMap,
+    session_id: &str,
+) -> bool {
+    let claimed = match lock_recover(orphans).get_mut(session_id) {
+        None => return true,
+        Some(in_flight) => !std::mem::replace(in_flight, true),
+    };
+    if !claimed {
+        return false;
+    }
+    let settled = super::publish_next_persisted(
+        sink,
+        seqs,
+        session_id,
+        &Event::Stopped {
+            reason: "user_stopped".into(),
+        },
+    )
+    .1;
+    finish_orphan_entry(orphans, session_id, settled);
+    settled
+}
+
+/// Ends a claimed settle. A failed one re-parks only an entry a forget has
+/// not removed meanwhile.
+fn finish_orphan_entry(
+    orphans: &std::sync::Mutex<std::collections::HashMap<String, bool>>,
+    session_id: &str,
+    settled: bool,
+) {
+    let mut orphans = lock_recover(orphans);
+    if settled {
+        orphans.remove(session_id);
+    } else if let Some(in_flight) = orphans.get_mut(session_id) {
+        *in_flight = false;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::test_support::*;
@@ -2226,26 +2263,23 @@ mod tests {
         assert!(store.replay_from(id, 0).is_empty());
     }
 
-    /// A replacement lease's live turn never receives the old turns' Stopped.
+    /// An entry met under a live lease stays owed for that lease's drain: the
+    /// pass neither publishes it nor drops it.
     #[tokio::test]
     #[serial_test::serial]
-    async fn an_orphaned_stopped_is_dropped_once_a_new_lease_exists() {
+    async fn the_teardown_pass_leaves_an_orphan_owed_under_a_live_lease() {
         let _home = isolate_home();
         let (inner, store, _rx, _store_tmp) = channel_sink();
         let sup = Supervisor::new(inner);
-        let id = "orphan-replaced";
+        let id = "orphan-live-lease";
         lock_recover(&sup.orphan_stops).insert(id.into(), false);
         let (client, _client_tx) =
             crate::acp::acp_client::AcpClient::fake_for_test(AcpSessionId(id.into()));
         sup.test_install_handle(id, client, WorkerKind::Attached, None)
             .await;
-        sup.publish_next(id, &crate::acp::state::test_support::prompt("live turn"));
         sup.retry_pending_teardowns().await;
-        assert!(lock_recover(&sup.orphan_stops).is_empty());
-        assert!(!store
-            .replay_from(id, 0)
-            .iter()
-            .any(|(_, event)| matches!(event, Event::Stopped { .. })));
+        assert_eq!(lock_recover(&sup.orphan_stops).get(id), Some(&false));
+        assert!(store.replay_from(id, 0).is_empty());
     }
 
     async fn admit_replacement(

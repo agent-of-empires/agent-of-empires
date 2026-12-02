@@ -819,6 +819,23 @@ impl<S: BroadcastSink> Drain<S> {
             {
                 return None;
             }
+            // The respawn replaces the lease's Construction; an owed Stopped lands first.
+            if !super::teardown::settle_orphan_entry(
+                &self.orphan_stops,
+                self.sink.as_ref(),
+                &self.next_seqs,
+                session_id,
+            ) {
+                drop(workers);
+                info!(
+                    target: "acp.supervisor",
+                    session = %session_id,
+                    "the owed Stopped is not written; leaving the fresh spawn to the reconciler"
+                );
+                lock_recover(&self.startup_failures).insert(session_id.clone());
+                self.drop_handle(lease, None).await;
+                return None;
+            }
             let begun = lock_recover(&self.lifecycle).begin_respawn(lease);
             if let Ok((next, _)) = &begun {
                 workers
@@ -2048,6 +2065,156 @@ mod tests {
             })
             .collect();
         assert_eq!(kinds, ["loss report", "stopped", "replacement"]);
+        assert!(lock_recover(&sup.orphan_stops).is_empty());
+    }
+
+    /// A supervisor whose launcher succeeds, and the config of its runner worker.
+    async fn respawn_fixture<S: BroadcastSink>(
+        sink: Arc<S>,
+        id: &str,
+    ) -> (Supervisor<S>, SpawnConfig) {
+        let control =
+            Arc::new(crate::acp::runner_lifecycle::test_support::FakeProcessControl::default());
+        control.alive(4343);
+        let launcher: Launcher = Arc::new(move |config: SpawnConfig, session_id: AcpSessionId| {
+            Box::pin(async move {
+                let lease = config.launch_lease.clone().expect("respawn lease");
+                lease.record_scope(worker_registry::ScopeOwnership::Unscoped);
+                assert!(lease.record_runner(attested_test_identity(4343, config.generation)));
+                save_attested_test_record(&session_id.0, 4343, config.generation);
+                let (client, _tx) = AcpClient::fake_for_test(session_id);
+                Ok(client.with_runner_pid(4343))
+            })
+        });
+        let sup = Supervisor::new(sink)
+            .with_process_control(control)
+            .with_launcher(launcher);
+        let config = runner_config(worker_registry::socket_path_for(id).unwrap());
+        (sup, config)
+    }
+
+    async fn install_respawn_lease<S: BroadcastSink>(
+        sup: &Supervisor<S>,
+        config: &SpawnConfig,
+        id: &str,
+    ) -> Lease {
+        save_attested_test_record(id, 4343, 0);
+        sup.test_install_runner(id, config.clone(), Some(attested_test_identity(4343, 0)))
+            .await
+    }
+
+    fn stopped_count(store: &crate::acp::event_store::EventStore, id: &str) -> usize {
+        store
+            .replay_from(id, 0)
+            .into_iter()
+            .filter(|(_, event)| matches!(event, Event::Stopped { .. }))
+            .count()
+    }
+
+    /// An in-place respawn replaces the lease's Construction, so it waits for
+    /// the owed `Stopped`: deferred while the write fails, then one `Stopped`
+    /// precedes the replacement's first event.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_in_place_respawn_settles_the_owed_stopped_first() {
+        let (_home, _tmp) = isolate_home();
+        let id = "s-respawn-owed";
+        let (inner, store, _rx, _store_tmp) = channel_sink();
+        let noop: Box<dyn FnOnce() + Send> = Box::new(|| {});
+        let sink = Arc::new(StoppedHook {
+            inner,
+            hook: std::sync::Mutex::new(Some(noop)),
+            fail_hooked_write: true,
+        });
+        let (sup, config) = respawn_fixture(sink.clone(), id).await;
+        let lease = install_respawn_lease(&sup, &config, id).await;
+        let client = Arc::clone(&sup.workers.lock().await[id].client);
+        lease.set_carried_prompts(crate::acp::acp_client::CarriedPrompts::for_test(&[
+            "queued",
+        ]));
+        let driver = recovery_test_drain(&sup, id);
+        driver.report_control_loss(
+            &lease,
+            &client,
+            ControlLoss {
+                io_error: None,
+                turn_in_flight: false,
+                proxied: false,
+            },
+        );
+        assert_eq!(lock_recover(&sup.orphan_stops).get(id), Some(&false));
+        // The write fails again: the respawn is deferred and the entry stays owed.
+        *sink.hook.lock().unwrap() = Some(Box::new(|| {}));
+        assert!(driver.respawn(&lease, config.clone()).await.is_none());
+        assert!(sup.take_startup_failures().contains(&id.to_string()));
+        assert_eq!(lock_recover(&sup.orphan_stops).get(id), Some(&false));
+        assert_eq!(stopped_count(&store, id), 0);
+        // After recovery the respawn goes ahead.
+        let lease = install_respawn_lease(&sup, &config, id).await;
+        let replacement = recovery_test_drain(&sup, id).respawn(&lease, config).await;
+        assert!(replacement.is_some());
+        sup.publish_next(id, &crate::acp::state::test_support::prompt("first turn"));
+        sup.retry_pending_teardowns().await;
+        let kinds: Vec<_> = store
+            .replay_from(id, 0)
+            .into_iter()
+            .map(|(_, event)| match event {
+                Event::Stopped { .. } => "stopped",
+                Event::AgentStartupError { .. } => "loss report",
+                _ => "replacement",
+            })
+            .collect();
+        assert_eq!(kinds, ["loss report", "stopped", "replacement"]);
+        assert!(lock_recover(&sup.orphan_stops).is_empty());
+    }
+
+    /// The teardown pass, before the respawn or during its append, neither
+    /// drops the entry nor publishes a second `Stopped`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn the_teardown_pass_cannot_take_the_owed_stopped_from_an_in_place_respawn() {
+        let (_home, _tmp) = isolate_home();
+        let id = "s-respawn-race";
+        let (inner, store, _rx, _store_tmp) = channel_sink();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let sink = Arc::new(StoppedHook {
+            inner,
+            hook: std::sync::Mutex::new(Some(Box::new(move || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            }))),
+            fail_hooked_write: false,
+        });
+        let (sup, config) = respawn_fixture(sink, id).await;
+        let sup = Arc::new(sup);
+        let lease = install_respawn_lease(&sup, &config, id).await;
+        lock_recover(&sup.orphan_stops).insert(id.into(), false);
+        // Before the respawn: the live lease keeps the entry.
+        sup.retry_pending_teardowns().await;
+        assert_eq!(lock_recover(&sup.orphan_stops).get(id), Some(&false));
+        let respawn = {
+            let sup = Arc::clone(&sup);
+            tokio::spawn(async move {
+                recovery_test_drain(&sup, id)
+                    .respawn(&lease, config)
+                    .await
+                    .is_some()
+            })
+        };
+        tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+            .await
+            .unwrap();
+        // During the append: the pass waits for the worker gate, then finds nothing.
+        let pass = {
+            let sup = Arc::clone(&sup);
+            tokio::spawn(async move { sup.retry_pending_teardowns().await })
+        };
+        tokio::task::yield_now().await;
+        release_tx.send(()).unwrap();
+        assert!(respawn.await.unwrap());
+        pass.await.unwrap();
+        assert_eq!(stopped_count(&store, id), 1);
         assert!(lock_recover(&sup.orphan_stops).is_empty());
     }
 
