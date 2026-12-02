@@ -73,7 +73,10 @@ function webPaths(): { paths: Set<string>; unresolved: Set<string> } {
 }
 
 function routeTemplates(): string[] {
-  const router = rust("src/server/router.rs").split("#[cfg(test)]")[0];
+  const router = rust("src/server/router.rs")
+    .split("#[cfg(test)]")[0]
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/\/\/.*$/gm, "");
   return [...router.matchAll(/\.route\(\s*"(\/[^"]*)"/g)].map((m) => m[1]);
 }
 
