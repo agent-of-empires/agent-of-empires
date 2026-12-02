@@ -41,7 +41,7 @@
         "web/src/components/settings/PluginUpdateConsentModal.tsx",
         "web/src/components/settings/agentIntegrationDetails.ts"
       ],
-      "notes": "Install and update consent expose agent launch, detection and reply declarations as text with control and format characters made visible, including the declared Enter delay so a timing-only change is visible."
+      "notes": "Install and update consent expose agent launch, detection and reply declarations as text with control and format characters made visible, including the declared Enter delay so a timing-only change is visible. A declared agent profile (capabilities, name lists, card aliases, titles, memory regex, mobile_monitor_only) is listed too, so a profile-only update is visible; acp.agent-profile covers how the served profile then drives the dashboard."
     },
     {
       "id": "settings.plugin-agent-consent-browser",
@@ -4755,7 +4755,7 @@
         "web/src/lib/agentProfileContext.tsx",
         "web/src/lib/memoryClassify.ts"
       ],
-      "notes": "tests/mobile-keyboard.spec.ts opens a session whose profile has an unsupported version and mobile_monitor_only set, and asserts the keyboard proxy takes focus after both sidebar (workspace) and in-app (session) selection."
+      "notes": "memoryClassify runs a profile regex over the last 1024 characters of a path, which keeps a long valid built-in path and bounds a plugin regex. tests/mobile-keyboard.spec.ts opens a session whose profile has an unsupported version and mobile_monitor_only set, and asserts the keyboard proxy takes focus after both sidebar (workspace) and in-app (session) selection."
     },
     {
       "id": "acp.compaction-reminder-banner",
