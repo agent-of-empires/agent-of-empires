@@ -19,9 +19,10 @@ permissions:
   checks: write
   pull-requests: read
 
-# One run per head at a time, so two re-runs cannot race for one attempt.
+# One run at a time, so two posts or re-runs cannot race. The queue keeps one
+# pending run; the next sweep recovers a dropped one's head.
 concurrency:
-  group: self-merge-guard-rerun-${{ github.event.workflow_run.head_sha || 'sweep' }}
+  group: self-merge-guard-rerun
   cancel-in-progress: false
 
 jobs:

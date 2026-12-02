@@ -233,6 +233,7 @@ test('rerun keeps a trusted guard result on the head', async () => {
           create: async args => {
             assert.equal(args.head_sha, head);
             assert.equal(args.external_id, 'self-merge-guard-posted');
+            assert.ok(Date.parse(args.started_at) <= Date.now(), 'started_at');
             posts.push(args.conclusion);
           },
         },

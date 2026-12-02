@@ -257,6 +257,8 @@ async function trustedGuard(github, context, sha) {
 // Publishes a trusted result for a head no guard job has run on, such as a
 // PR opened before the guard existed or one whose events run stale workflows.
 async function post(github, context, core, number, sha, codeowners) {
+  // Before the reads, so a review landing mid-check makes the result stale.
+  const startedAt = new Date().toISOString();
   const { pr, failures } = await check(github, context, number, codeowners);
   if (pr.head.sha !== sha) {
     core.info(`PR #${number} moved past ${sha}; its push runs the guard.`);
@@ -267,6 +269,7 @@ async function post(github, context, core, number, sha, codeowners) {
     name: CHECK_NAME,
     head_sha: sha,
     external_id: POSTED_ID,
+    started_at: startedAt,
     status: 'completed',
     conclusion: failures.length ? 'failure' : 'success',
     output: failures.length
