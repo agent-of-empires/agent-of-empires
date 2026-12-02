@@ -10,6 +10,7 @@ pub(super) struct LaunchCommandParts {
     omp_capture_plan: Option<OmpCapturePlan>,
     launch_env: LaunchEnvironment,
     fork_mints_child: bool,
+    fork_child_capturable: bool,
     sandbox_launch: Option<super::SandboxLaunch>,
 }
 
@@ -24,6 +25,8 @@ pub(super) struct PreparedLaunch {
     pub(super) is_existing: bool,
     pub(super) omp_capture_plan: Option<OmpCapturePlan>,
     pub(super) fork_mints_child: bool,
+    /// Whether a minted child can be captured; if not, the launch spends the fork.
+    pub(super) fork_child_capturable: bool,
     pub(super) launch_env: LaunchEnvironment,
     pub(super) expected_conversation: ConversationState,
     pub(super) sandbox_context_reset: Option<(String, Vec<String>)>,
@@ -1210,6 +1213,7 @@ impl Instance {
                 omp_capture_plan,
                 mut launch_env,
                 fork_mints_child,
+                fork_child_capturable,
                 sandbox_launch,
             },
             mut execution,
@@ -1248,6 +1252,7 @@ impl Instance {
             omp_capture_plan,
             launch_env,
             fork_mints_child,
+            fork_child_capturable,
             expected_conversation,
             canonical_conversation,
             expected_prior_omp_generation,
@@ -1474,6 +1479,8 @@ impl Instance {
             );
             let fork_mints_child =
                 prepared_fork_mints_child(agent, &self.resume_intent, launch_context);
+            let fork_child_capturable =
+                agent.is_some_and(|agent| agent.captures_minted_child_in(true));
             let yolo = self
                 .is_yolo_mode()
                 .then(|| agent.and_then(|agent| resolved_yolo(agent, launch_context)))
@@ -1619,6 +1626,7 @@ impl Instance {
                 is_existing,
                 omp_capture_plan,
                 fork_mints_child,
+                fork_child_capturable,
                 launch_env: LaunchEnvironment {
                     pane: Vec::new(),
                     container: fallback_environment
@@ -1732,6 +1740,8 @@ impl Instance {
             &super::execution::AgentLaunchContext::host(agent, host_command.as_ref());
         let fork_mints_child =
             prepared_fork_mints_child(agent, &self.resume_intent, launch_context);
+        let fork_child_capturable =
+            agent.is_some_and(|agent| agent.captures_minted_child_in(false));
         let yolo = self
             .is_yolo_mode()
             .then(|| {
@@ -1872,6 +1882,7 @@ impl Instance {
                         is_existing,
                         omp_capture_plan,
                         fork_mints_child,
+                        fork_child_capturable,
                         launch_env: LaunchEnvironment::default(),
                         sandbox_launch: None,
                     })
@@ -1881,6 +1892,7 @@ impl Instance {
                     is_existing: false,
                     omp_capture_plan,
                     fork_mints_child,
+                    fork_child_capturable,
                     launch_env: LaunchEnvironment::default(),
                     sandbox_launch: None,
                 }),
@@ -1972,6 +1984,7 @@ impl Instance {
                 is_existing,
                 omp_capture_plan,
                 fork_mints_child,
+                fork_child_capturable,
                 launch_env: LaunchEnvironment::default(),
                 sandbox_launch: None,
             })
