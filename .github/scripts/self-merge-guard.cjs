@@ -2,8 +2,8 @@
 // skip approval as the merging user, so the self-merge lane (a SELF_MERGER PR
 // with a fix, test or docs title) needs this check to stand in for review.
 // Outside the lane the check passes and the ordinary code-owner review rule
-// applies, except when SELF_MERGER enqueues the PR or the PR changes CI or the
-// guard: the merge_group run executes the PR's own workflow files and the
+// applies, except when SELF_MERGER enqueues the PR, the PR changes CI or the
+// guard, or its file list is truncated: the merge_group run executes the PR's own workflow files and the
 // bypass would let it merge unapproved, so the approval is required. Inside
 // the lane, the check lists what is missing.
 const fs = require('node:fs');
@@ -65,9 +65,11 @@ const inLane = (author, title) => author === SELF_MERGER && LANE_TITLE.test(titl
 function evaluate({ author, title, headSha, reviews, writers, reviewDecision, unresolvedThreads, files, listedFiles,
   changedFiles, codeowners, enqueuer }) {
   const lane = inLane(author, title);
+  // The files API stops at 3000 entries; an unseen path could be protected.
+  const truncated = listedFiles < changedFiles;
   const gatePath = lane ? undefined : files.find(p =>
     p.startsWith('.github/workflows/') || GUARDED_PATHS.some(g => p.startsWith(g)));
-  if (!lane && enqueuer !== SELF_MERGER && !gatePath) return [];
+  if (!lane && enqueuer !== SELF_MERGER && !gatePath && !truncated) return [];
   const decisions = latestBy(reviews, r => DECISIONS.includes(r.state) && r.user?.type === 'User');
   const failures = decisions
     .filter(r => r.state === 'CHANGES_REQUESTED')
@@ -79,6 +81,7 @@ function evaluate({ author, title, headSha, reviews, writers, reviewDecision, un
   if (!lane) {
     return [...failures,
       ...gatePath ? [`${gatePath} changes CI or the guard and needs a code-owner approval`] : [],
+      ...truncated ? [`only ${listedFiles} of ${changedFiles} changed files could be listed`] : [],
       `needs a code-owner approval from a writer on head ${headSha}`];
   }
 
@@ -91,8 +94,7 @@ function evaluate({ author, title, headSha, reviews, writers, reviewDecision, un
   if (unresolvedThreads > 0) {
     failures.push(`${unresolvedThreads} review thread(s) unresolved`);
   }
-  // The files API stops at 3000 entries; an unseen path could be protected.
-  if (listedFiles < changedFiles) {
+  if (truncated) {
     failures.push(`only ${listedFiles} of ${changedFiles} changed files could be listed`);
   }
   for (const path of files) {

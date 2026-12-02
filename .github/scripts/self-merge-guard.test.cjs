@@ -100,6 +100,11 @@ test('evaluate', () => {
     { name: 'non-lane guard script change needs approval',
       facts: { author: 'dave', reviews: [], files: ['.github/scripts/self-merge-guard.cjs'] }, failures: 2,
       message: /self-merge-guard\.cjs changes CI or the guard/ },
+    { name: 'non-lane PR with a truncated file list needs approval',
+      facts: { author: 'dave', reviews: [], listedFiles: 3000, changedFiles: 3001 }, failures: 2,
+      message: /only 3000 of 3001 changed files/ },
+    { name: 'approved non-lane PR with a truncated file list passes',
+      facts: { ...approval, author: 'dave', listedFiles: 3000, changedFiles: 3001 }, failures: 0 },
     { name: 'enqueued non-lane workflow change reports one approval line',
       facts: { author: 'dave', reviews: [], enqueuer: 'Seluj78', files: ['.github/workflows/ci.yml'] }, failures: 2 },
   ];
