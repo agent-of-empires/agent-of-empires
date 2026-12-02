@@ -170,7 +170,7 @@ jobs:
         if: matrix.leg == 'web-e2e'
         run: cargo test --features web,e2e-tests --test e2e --test integration --lib --no-run
       - name: Cargo test (web, e2e only)
-        if: matrix.leg == 'web-e2e'
+        if: matrix.leg == 'web-e2e' && github.event_name != 'push'
         env:
           AOE_REQUIRE_LOCAL_NETWORK_TESTS: '1'
           E2E_THREADS: ${{ (github.event.pull_request.head.repo.fork || vars.RUNS_ON_DISABLED == 'true') && '3' || '6' }}
@@ -178,7 +178,7 @@ jobs:
           cargo test --features web,e2e-tests --test e2e -- \
             --test-threads="$E2E_THREADS" --skip live_vt_revocation_e2e::stale_pending_vt_arm_is_fenced_after_disconnect
       - name: Test VT revocation with tmux 3.8
-        if: matrix.leg == 'web-e2e'
+        if: matrix.leg == 'web-e2e' && github.event_name != 'push'
         run: |
           export PATH="$RUNNER_TEMP/tmux-vt/bin:$PATH"
           test "$(tmux -V)" = 'tmux 3.8'
@@ -188,7 +188,7 @@ jobs:
       # this leg's artifacts, and filter library tests instead of rerunning
       # the full suite.
       - name: Cargo test (web-gated test blocks)
-        if: matrix.leg == 'web-e2e'
+        if: matrix.leg == 'web-e2e' && github.event_name != 'push'
         run: |
           cargo test --features web,e2e-tests \
             --test integration -- daemon_core_web_optional plugin_install
@@ -223,21 +223,32 @@ jobs:
       # skipped here while every non-e2e test binary stays auto-discovered.
       # nextest runs one process per test and the test binaries concurrently,
       # so no test can pass on state an earlier one left behind.
-      - name: Build tests (default features)
+      # A default build must ship the daemon without invoking Node (#3619).
+      # Failing node/npm/npx stubs on PATH for this step only (the ACP shim
+      # needs real node at test time) make a `web`-gate regression in build.rs
+      # fail here instead of silently reintroducing the toolchain requirement.
+      - name: Build tests (default features, without a Node toolchain)
         if: matrix.leg == 'core-rest'
-        run: cargo nextest run --no-run
+        run: |
+          mkdir -p "$RUNNER_TEMP/no-node"
+          for stub in node npm npx; do
+            printf '#!/bin/sh\necho "$0 must not be invoked by a default cargo build" >&2\nexit 1\n' \
+              > "$RUNNER_TEMP/no-node/$stub"
+            chmod +x "$RUNNER_TEMP/no-node/$stub"
+          done
+          PATH="$RUNNER_TEMP/no-node:$PATH" cargo nextest run --no-run
       - name: Cargo test (default features, everything except e2e)
-        if: matrix.leg == 'core-rest'
+        if: matrix.leg == 'core-rest' && github.event_name != 'push'
         # Echo the temp root so a silently-dropped TMPDIR is visible in the log
         # rather than passing as a green run with the guard gone.
         run: |
           echo "TMPDIR=${TMPDIR:-unset}"
           cargo nextest run --no-fail-fast
       - name: Exercise bounded plugin staging
-        if: matrix.leg == 'core-rest'
+        if: matrix.leg == 'core-rest' && github.event_name != 'push'
         run: cargo nextest run --run-ignored only --no-tests=fail -E 'test(staging_volume_) | test(startup_reclaims)'
       - name: Require scoped cancellation coverage
-        if: matrix.leg == 'core-rest'
+        if: matrix.leg == 'core-rest' && github.event_name != 'push'
         env:
           AOE_REQUIRE_SCOPED_TESTS: '1'
         run: |
@@ -270,24 +281,10 @@ jobs:
         if: matrix.leg == 'bare-core'
         run: cargo test --no-default-features --features vendored,e2e-tests --test e2e --no-run
       - name: Cargo test (bare core, selected e2e)
-        if: matrix.leg == 'bare-core'
+        if: matrix.leg == 'bare-core' && github.event_name != 'push'
         run: |
           cargo test --no-default-features --features vendored,e2e-tests --test e2e -- \
             --test-threads=3 cli:: new_session::
-      # A default `cargo build` must ship the daemon without invoking Node
-      # (#3619). Shadow node and npm with failing stubs so a `web`-gate
-      # regression in build.rs fails here rather than silently reintroducing
-      # the toolchain requirement for every source build.
-      - name: Cargo build without a Node toolchain
-        if: matrix.leg == 'bare-core'
-        run: |
-          mkdir -p "$RUNNER_TEMP/no-node"
-          for stub in node npm npx; do
-            printf '#!/bin/sh\necho "$0 must not be invoked by a default cargo build" >&2\nexit 1\n' \
-              > "$RUNNER_TEMP/no-node/$stub"
-            chmod +x "$RUNNER_TEMP/no-node/$stub"
-          done
-          PATH="$RUNNER_TEMP/no-node:$PATH" cargo build
       # Folded in from a former standalone `hook-privdrop` job. That job existed
       # only to build a lib test binary it could re-run under sudo, which meant a
       # third full compile of the crate at a third feature set (~1.7 min) plus
@@ -298,7 +295,7 @@ jobs:
       # The privileged step is safe only on a disposable runner (GitHub-hosted
       # or single-job RunsOn). Do not move this leg to a persistent machine.
       - name: Exercise alien uid guards (privdrop)
-        if: matrix.leg == 'core-rest'
+        if: matrix.leg == 'core-rest' && github.event_name != 'push'
         shell: bash
         run: |
           set -euo pipefail

@@ -2388,7 +2388,11 @@ function AppContent({
     (href: string) => (focusNavigation(focusSessionId) === "new-window" ? window.open(href, "_blank") : navigate(href)),
     [navigate, focusSessionId],
   );
-  const openSettingsTab = useCallback((tab: string) => openSettings(`/settings/${tab}`), [openSettings]);
+  const openSettingsTab = useCallback(
+    (tab: string, field?: string) =>
+      openSettings(`/settings/${tab}${field ? `?field=${encodeURIComponent(field)}` : ""}`),
+    [openSettings],
+  );
   const settingsCommands = useSettingsCommands({
     open: showPalette,
     readOnly: caps.readOnly,
@@ -3401,6 +3405,7 @@ function AppContent({
                   }}
                   prefill={wizardPrefill}
                   nameOnly={caps.nameOnlyWizard}
+                  canFixStructuredView={!caps.readOnly && !caps.cityhall}
                   onEditPreset={
                     caps.canManageSuggestions
                       ? ({ providerId, criterion }) => {
