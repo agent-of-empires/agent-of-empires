@@ -16,12 +16,11 @@
 import { test as base, expect, type Page } from "@playwright/test";
 import { startCoverage, stopAndWriteCoverage } from "./coverageCapture";
 
-export const test = base.extend<{ allowUnmockedApi: boolean; allowPageErrors: boolean }>({
+export const test = base.extend<{ allowUnmockedApi: boolean }>({
   // Opt out per spec with `test.use({ allowUnmockedApi: true })` when /api calls are deliberately left unmocked.
   allowUnmockedApi: [false, { option: true }],
   // Opt out per spec with a comment naming the app bug behind the page error.
-  allowPageErrors: [false, { option: true }],
-  page: async ({ page, allowUnmockedApi, allowPageErrors }, use, testInfo) => {
+  page: async ({ page, allowUnmockedApi }, use, testInfo) => {
     const pageErrors: string[] = [];
     page.on("pageerror", (error) => pageErrors.push(error.stack ?? error.message));
     const unmocked: string[] = [];
@@ -169,7 +168,7 @@ export const test = base.extend<{ allowUnmockedApi: boolean; allowPageErrors: bo
     const started = await startCoverage(page);
     await use(page);
     await stopAndWriteCoverage(page, testInfo.titlePath.join(" > "), started);
-    if (!allowPageErrors) expect(pageErrors, "uncaught page errors").toEqual([]);
+    expect(pageErrors, "uncaught page errors").toEqual([]);
     if (!allowUnmockedApi) expect(unmocked, "unmocked /api requests").toEqual([]);
   },
 });
