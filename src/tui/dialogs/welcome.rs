@@ -432,7 +432,7 @@ impl WelcomeDialog {
             frame.render_widget(
                 Paragraph::new(Line::from(vec![
                     Span::styled(format!("{check} "), heading(self.focus == Field::Hooks)),
-                    Span::styled("Let aoe add status hooks to your agents' settings ", text),
+                    Span::styled("Let aoe add status hooks to agent settings ", text),
                     Span::styled("(aoe hooks status)", dim),
                 ])),
                 rect,
