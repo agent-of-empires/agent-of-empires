@@ -6816,6 +6816,14 @@
       "specs": ["tests/settings-search.spec.ts"],
       "components": ["web/src/components/settings/SettingsSearch.tsx"],
       "notes": "While there's a query the field shows the result count and a clear button; the count is the one status region and, at zero, says what matched nothing. No match shows the empty state in the search panel, whose Clear search empties the field and keeps focus. #6413."
+    },
+    {
+      "id": "acp.queued-strip-edit-hint",
+      "kind": "mocked-playwright",
+      "risk": "low",
+      "specs": ["tests/acp-queued-strip-controls.spec.ts", "src/components/acp/QueuedPromptsStrip.test.tsx"],
+      "components": ["web/src/components/acp/PromptStrips.tsx"],
+      "notes": "Under the queued rows the strip says how to edit one (click it, or ↑ in an empty composer; Enter saves, Esc cancels), since touch shows no tooltip; the row text keeps its Click to edit tooltip. Send now in every form (icon, Stop and send, Start and send, unavailable or blocked), Drop and the editor's Save are at least 32px square around an unchanged icon or label, measured at 1280px and 375px, where the hint wraps without horizontal scroll. #6403."
     }
   ]
 }
