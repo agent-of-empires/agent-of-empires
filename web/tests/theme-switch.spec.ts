@@ -158,6 +158,9 @@ test("a theme picked in one window repaints another open window without navigati
   await stubTheme(other, { dracula: dracula() }, zinc("#1c1c20"));
   await other.goto("/");
   await expect.poll(() => readCssVar(other, "--color-surface-850")).toBe("#1c1c20");
+  // The other window's mount fetch persisted its payload, which reaches this window as an async storage event. Wait for
+  // that repaint too, so it cannot bump the applied sequence past the pick's response.
+  await expect.poll(() => readCssVar(page, "--color-surface-850")).toBe("#1c1c20");
 
   await page.evaluate(() =>
     window.dispatchEvent(new CustomEvent("aoe:theme-picker-changed", { detail: { name: "dracula" } })),
