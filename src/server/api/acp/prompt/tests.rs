@@ -565,6 +565,65 @@ async fn a_conditional_stop_cancels_nothing_when_its_turn_ends_during_the_submis
     );
 }
 
+/// A conditional stop queued for the submission guard has not claimed its turn,
+/// so a named cancel of that turn is not answered `cancelling` by a stop that
+/// may yet be refused, and the refused stop restores the phase it found.
+#[tokio::test]
+async fn a_conditional_stop_claims_its_turn_only_under_the_submission_guard() {
+    use crate::acp::acp_client::CancelClaim;
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-stop-claim-order".to_string();
+    let state = structured_state(&id, false).await;
+    state.acp_supervisor.test_insert_worker(&id).await;
+    let turns = state.acp_supervisor.test_turns(&id).await;
+    let live = turns.begin_for_test();
+    state
+        .acp_event_store
+        .record_at(
+            &id,
+            1,
+            &Event::TurnStarted {
+                generation: live.generation,
+                ordinal: live.ordinal,
+            },
+            crate::time::Timestamp::now().as_millis(),
+        )
+        .unwrap();
+    let submission = state
+        .session_service
+        .prompt_submission_for_session(&id)
+        .await
+        .expect("seeded session must admit a submission");
+    let mut claims = state.session_service.watch_submission_claims();
+
+    let stop = tokio::spawn(shutdown_acp(
+        State(state.clone()),
+        Path(id.clone()),
+        axum::extract::Query(super::TurnCondition {
+            if_turn_seq: Some(1),
+        }),
+    ));
+    let reached = tokio::time::timeout(Duration::from_secs(10), claims.recv())
+        .await
+        .expect("the stop reaches the submission claim");
+    assert_eq!(reached.as_deref(), Some(id.as_str()));
+    // The cancel that holds the guard is not shadowed by the queued stop.
+    assert_eq!(turns.begin_cancel(Some(live)), CancelClaim::Proceed);
+    drop(submission);
+
+    // The fake worker has no lease, so the capture refuses the stop.
+    let response = tokio::time::timeout(Duration::from_secs(10), stop)
+        .await
+        .expect("the stop finishes once the guard drops")
+        .unwrap()
+        .into_response();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert!(
+        turns.is_cancelling(live),
+        "a refused stop restores the phase the cancel left, not Stopping"
+    );
+}
+
 /// A turn the claim accepts but the captured worker does not own is refused at
 /// the capture, and the stop has cancelled no pending restart by then.
 #[tokio::test]
