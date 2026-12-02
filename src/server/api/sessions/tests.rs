@@ -822,6 +822,7 @@ async fn committed_structured_purge_releases_admission_exclusion_before_retireme
 #[serial_test::serial]
 async fn create_receipts_include_published_rows_and_idempotent_retries() -> anyhow::Result<()> {
     if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
         return Ok(());
     }
     let _home = crate::session::test_support::isolate_app_dir();
@@ -909,6 +910,7 @@ async fn create_receipts_include_published_rows_and_idempotent_retries() -> anyh
 #[serial_test::serial]
 async fn an_always_yolo_agent_records_yolo_mode_whatever_the_request_says() -> anyhow::Result<()> {
     if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
         return Ok(());
     }
     let _home = crate::session::test_support::isolate_app_dir();
@@ -1002,6 +1004,7 @@ async fn an_always_yolo_agent_records_yolo_mode_whatever_the_request_says() -> a
 #[serial_test::serial]
 async fn a_workspace_keeps_its_launch_repo_agent_detect_as() -> anyhow::Result<()> {
     if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
         return Ok(());
     }
     let _home = crate::session::test_support::isolate_app_dir();
@@ -1389,6 +1392,7 @@ async fn trash_preserves_idempotency_and_rejects_stale_generations_or_profiles(
 #[serial_test::serial]
 async fn trash_teardown_failure_allows_explicit_restore_and_purge() -> anyhow::Result<()> {
     if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
         return Ok(());
     }
     for restore_first in [false, true] {
@@ -1462,6 +1466,7 @@ async fn trash_teardown_failure_allows_explicit_restore_and_purge() -> anyhow::R
 #[serial_test::serial]
 async fn startup_reconcile_keeps_worktree_after_failed_trash_teardown() -> anyhow::Result<()> {
     if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
         return Ok(());
     }
     let _home = crate::session::test_support::isolate_app_dir();
@@ -2248,6 +2253,7 @@ async fn running_restart_respawns_while_start_remains_idempotent() -> anyhow::Re
     use crate::tmux::test_helpers::{pane_field, TmuxTestSession};
     use std::time::Duration;
     if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
         return Ok(());
     }
     let _home = crate::session::test_support::isolate_app_dir();
@@ -2874,6 +2880,7 @@ async fn access_refuses_a_trashed_row_with_its_own_code() -> anyhow::Result<()> 
 async fn archive_and_trash_receipts_discard_killed_auxiliary_observations() -> anyhow::Result<()> {
     use crate::session::{AuxiliaryTarget, PanePresence};
     if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
         return Ok(());
     }
     for archive in [true, false] {

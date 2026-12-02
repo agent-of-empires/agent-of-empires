@@ -828,6 +828,7 @@ mod tests {
     #[test]
     fn sandbox_session_id_command_extracts_top_level_id() {
         if !jq_available() {
+            crate::test_require::skip_or_fail("jq not available");
             return;
         }
         let uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
@@ -888,6 +889,7 @@ mod tests {
     #[test]
     fn sandbox_session_id_command_writes_the_plain_leaf_whatever_the_session_source() {
         if !jq_available() {
+            crate::test_require::skip_or_fail("jq not available");
             return;
         }
         let uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
@@ -919,7 +921,11 @@ mod tests {
 
     #[test]
     fn sandbox_session_id_command_skips_nested_agent() {
-        if !jq_available() || !Path::new("/proc/self/cmdline").exists() {
+        if !jq_available() {
+            crate::test_require::skip_or_fail("jq not available");
+            return;
+        }
+        if !Path::new("/proc/self/cmdline").exists() {
             return;
         }
         let tmp = TempDir::new().unwrap();
@@ -958,6 +964,7 @@ mod tests {
     #[test]
     fn sandbox_session_id_command_skips_a_different_agents_publisher() {
         if !jq_available() {
+            crate::test_require::skip_or_fail("jq not available");
             return;
         }
         let tmp = TempDir::new().unwrap();

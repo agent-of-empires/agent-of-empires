@@ -2107,6 +2107,7 @@ mod tests {
             socket.as_os_str(),
         )]);
         if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return Ok(());
         }
         struct PrivateServer<'a>(&'a std::path::Path);

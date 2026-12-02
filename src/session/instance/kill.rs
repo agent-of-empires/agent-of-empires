@@ -1306,6 +1306,7 @@ mod tests {
     fn a_failed_agent_kill_still_reaps_ancillary_sessions() {
         use std::os::unix::fs::PermissionsExt;
         let Ok(real_tmux) = which::which("tmux") else {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         };
         let _env_read = crate::session::test_support::EnvGuard::read_lock();
