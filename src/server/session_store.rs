@@ -420,7 +420,7 @@ impl NativeSessionStore {
     fn commit_canonical(
         &self,
         mutation: &mut SessionMutation<'_>,
-        status: super::reload::StatusCommit,
+        status: Option<super::reload::StatusCommit>,
         validate_launch: bool,
     ) -> Result<()> {
         if validate_launch {
@@ -477,7 +477,7 @@ impl NativeSessionStore {
             .block_on(super::reload::adopt_committed_profiles(
                 &self.state,
                 [(self.storage.profile(), rows, groups)],
-                |id| (self.status_id.as_deref() == Some(id)).then_some(status),
+                |id| status.filter(|_| self.status_id.as_deref() == Some(id)),
                 &reload,
                 &publication,
             ))
@@ -675,11 +675,19 @@ impl SessionStore for NativeSessionStore {
     }
 
     fn commit(&self, mutation: &mut SessionMutation<'_>) -> Result<()> {
-        self.commit_canonical(mutation, super::reload::StatusCommit::Lifecycle, true)
+        self.commit_canonical(mutation, Some(super::reload::StatusCommit::Lifecycle), true)
+    }
+
+    fn commit_launch_metadata(&self, mutation: &mut SessionMutation<'_>) -> Result<()> {
+        self.commit_canonical(mutation, None, true)
     }
 
     fn commit_launch_ready(&self, mutation: &mut SessionMutation<'_>) -> Result<()> {
-        self.commit_canonical(mutation, super::reload::StatusCommit::LaunchReady, true)
+        self.commit_canonical(
+            mutation,
+            Some(super::reload::StatusCommit::LaunchReady),
+            true,
+        )
     }
 
     fn commit_metadata_checkpoint(&self, mutation: &mut SessionMutation<'_>) -> Result<()> {
@@ -690,7 +698,11 @@ impl SessionStore for NativeSessionStore {
             .profile_namespace
             .try_read()
             .map_err(|_| anyhow::anyhow!("native metadata namespace is busy"))?;
-        self.commit_canonical(mutation, super::reload::StatusCommit::Lifecycle, false)
+        self.commit_canonical(
+            mutation,
+            Some(super::reload::StatusCommit::Lifecycle),
+            false,
+        )
     }
     fn migrate_sandbox_store(
         &self,

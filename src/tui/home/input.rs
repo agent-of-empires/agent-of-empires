@@ -22,8 +22,8 @@ use crate::tui::dialogs::{
     DeleteDialogConfig, DialogResult, GroupDeleteOptions, GroupDeleteOptionsDialog,
     HooksInstallDialog, InfoDialog, IntroOutcome, NewSessionData, NewSessionDialog, NoAgentsAction,
     PaletteAction, PaletteCommand, PaletteGroup, Pick, ProfilePickerAction, ProjectsDialog,
-    RenameDialog, RenameMode, RepoTrustAction, RestartDialog, SendMessageDialog, TipsDialog,
-    TipsOutcome, UnifiedDeleteDialog, WorktreeNameDialog,
+    RenameDialog, RenameMode, RepoTrustAction, RestartDialog, TipsDialog, TipsOutcome,
+    UnifiedDeleteDialog, WorktreeNameDialog,
 };
 use crate::tui::dialogs::{DashboardLaunch, ServeAction, ServeView};
 use crate::tui::diff::{DiffAction, DiffView};
@@ -644,7 +644,7 @@ impl HomeView {
             return;
         }
         self.exit_live_send_if_active();
-        self.cancel_native_attachment();
+        self.drop_native_attachment(super::send::Dropped::Refused(super::send::TRASH_READ_ONLY));
         if self.preview_capture_target.is_some() {
             self.sync_preview_capture_worker(None);
         }
@@ -7419,12 +7419,7 @@ impl HomeView {
         // session is runnable, else stash it in pending_paste for the next dialog open.
         // Losing dictation is worse than silently catching it.
         if let Some((id, title, target)) = self.resolve_send_target() {
-            let label = live_send::format_target_label(&title, &target);
-            self.pending_message = Some(MessageIntent::Send(id));
-            self.pending_send_target = target;
-            let mut dialog = SendMessageDialog::new(&label);
-            dialog.handle_paste(text);
-            self.send_message_dialog = Some(dialog);
+            self.open_send_dialog_for(id, &title, target, Some(text));
             return;
         }
 
@@ -8148,16 +8143,8 @@ impl HomeView {
         let Some((id, title, target)) = self.resolve_send_target() else {
             return;
         };
-        let label = live_send::format_target_label(&title, &target);
-        self.pending_message = Some(MessageIntent::Send(id));
-        self.pending_send_target = target;
-        let mut dialog = SendMessageDialog::new(&label);
-        if let Some(buf) = self.pending_paste.take() {
-            if !buf.is_empty() {
-                dialog.handle_paste(&buf);
-            }
-        }
-        self.send_message_dialog = Some(dialog);
+        let paste = self.pending_paste.take();
+        self.open_send_dialog_for(id, &title, target, paste.as_deref());
     }
 
     fn open_operation_retry_dialog(&mut self) {
@@ -8172,7 +8159,7 @@ impl HomeView {
         let Some(inst) = self.get_instance(id) else {
             return;
         };
-        let dialog = SendMessageDialog::new(&inst.title);
+        let dialog = crate::tui::dialogs::SendMessageDialog::new(&inst.title);
         self.pending_message = Some(MessageIntent::RetryExisting {
             id: id.to_owned(),
             expected,
@@ -8266,12 +8253,7 @@ impl HomeView {
         }
 
         if let Some((id, title, target)) = self.resolve_send_target() {
-            let label = live_send::format_target_label(&title, &target);
-            self.pending_message = Some(MessageIntent::Send(id));
-            self.pending_send_target = target;
-            let mut dialog = SendMessageDialog::new(&label);
-            dialog.handle_paste(&s);
-            self.send_message_dialog = Some(dialog);
+            self.open_send_dialog_for(id, &title, target, Some(&s));
             return;
         }
 

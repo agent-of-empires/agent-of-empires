@@ -357,7 +357,7 @@ impl LiveTakeover {
 
 /// Which paired tmux pane a live-send dispatch targets: the agent pane is the historical
 /// default, and the host and container terminal panes reuse the same machinery.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub(in crate::tui) enum LiveSendTarget {
     /// The agent's tmux pane (default, pre-existing behavior).
     #[default]

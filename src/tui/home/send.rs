@@ -2,6 +2,25 @@
 
 use super::*;
 
+/// Why a send is refused when native interaction ends before delivery.
+pub(super) const NATIVE_UNAVAILABLE: &str = "Native interaction is unavailable.";
+/// Why a send is refused when its row is gone before delivery.
+pub(super) const SESSION_GONE: &str = "Session disappeared before the message could be sent.";
+/// Why a send is refused when its row is trashed before delivery.
+pub(super) const TRASH_READ_ONLY: &str = "Trash sessions are read-only";
+/// Why a send is refused when a dialog the person didn't open takes the screen. That dialog
+/// stays, so this only shows if it was already gone.
+pub(super) const SEND_INTERRUPTED: &str = "The send was interrupted before delivery.";
+
+/// Why a pending native preparation is dropped. A send that the person's own action superseded
+/// (another row, view, mode, profile or dialog, Esc, or another action) keeps its text as that
+/// session's draft, which the next send dialog for it pre-fills, and nothing is shown. Only a
+/// refusal reopens the send dialog.
+pub(super) enum Dropped {
+    Superseded,
+    Refused(&'static str),
+}
+
 /// Map a decision to its agent-defined keystroke sequence. Pure and
 /// tmux-free so the choice-to-field mapping is unit-testable without a
 /// real pane; `execute_permission_response` is the only caller.
@@ -100,7 +119,8 @@ impl HomeView {
     }
 
     /// Shows why a send was refused before or at delivery, keeping its text for the dialog that
-    /// reopens.
+    /// reopens, in a send dialog already open for the session, and as the session's draft. A
+    /// dialog already on screen stays, and dismissing it reopens the send.
     pub(super) fn refuse_send(
         &mut self,
         session_id: &str,
@@ -109,19 +129,122 @@ impl HomeView {
         message: &str,
         refusal: &str,
     ) {
-        self.info_dialog = Some(InfoDialog::sized_to_fit("Send Failed", refusal));
+        if self.info_dialog.is_none() {
+            self.info_dialog = Some(InfoDialog::sized_to_fit("Send Failed", refusal));
+        }
+        // The draft keeps the text if this refusal is never dismissed or another replaces it. A
+        // trashed row keeps none, nor does one purged since; the snapshot holds a live row the
+        // profile filter hides.
+        let live = match self.get_instance(session_id) {
+            Some(inst) => !inst.is_trashed(),
+            None => self
+                .session_feed
+                .applied_session(session_id)
+                .is_some_and(|row| row.trashed_at.is_none()),
+        };
+        if live {
+            self.merge_into_open_send_dialog(session_id, &target, message);
+            self.send_drafts
+                .insert((session_id.to_owned(), target.clone()), message.to_owned());
+        }
         self.refused_send = Some((
             session_id.to_owned(),
             target,
             title.to_owned(),
             message.to_owned(),
+            refusal.to_owned(),
         ));
     }
 
-    /// Closes the info dialog, then reopens a send it refused at delivery with the same text.
+    /// Keeps the text of a send dropped before delivery: a refusal reopens its dialog, and a
+    /// superseded send becomes the session's draft for that target, and also goes into the send
+    /// dialog already open for it. An open dialog that already holds typed text gets the old
+    /// text on the line above it, so neither is lost and the cursor stays put.
+    pub(super) fn keep_unsent(
+        &mut self,
+        session_id: &str,
+        target: live_send::LiveSendTarget,
+        message: &str,
+        why: Dropped,
+    ) {
+        match why {
+            Dropped::Refused(refusal) => {
+                let title = self.send_title(session_id);
+                self.refuse_send(session_id, target, &title, message, refusal);
+            }
+            Dropped::Superseded => {
+                self.merge_into_open_send_dialog(session_id, &target, message);
+                // The draft outlives the open dialog, so closing it with Esc keeps the text.
+                self.send_drafts
+                    .insert((session_id.to_owned(), target), message.to_owned());
+            }
+        }
+    }
+
+    /// Puts `message` into the send dialog open for this session and target, if any. An empty
+    /// dialog takes it; typed text gets it on the line above, with the cursor kept.
+    fn merge_into_open_send_dialog(
+        &mut self,
+        session_id: &str,
+        target: &live_send::LiveSendTarget,
+        message: &str,
+    ) {
+        let open_for_it = matches!(&self.pending_message, Some(MessageIntent::Send(id)) if id == session_id)
+            && &self.pending_send_target == target;
+        match self.send_message_dialog.as_mut() {
+            Some(dialog) if open_for_it && dialog.is_empty() => dialog.handle_paste(message),
+            Some(dialog) if open_for_it => dialog.prepend_line(message),
+            _ => {}
+        }
+    }
+
+    /// Opens the send dialog for a session, pre-filled with its draft for `target` and then, on
+    /// the next line, `paste`.
+    pub(super) fn open_send_dialog_for(
+        &mut self,
+        session_id: String,
+        title: &str,
+        target: live_send::LiveSendTarget,
+        paste: Option<&str>,
+    ) {
+        let label = live_send::format_target_label(title, &target);
+        let mut dialog = crate::tui::dialogs::SendMessageDialog::new(&label);
+        let draft = self.send_drafts.get(&(session_id.clone(), target.clone()));
+        let text = match (draft, paste.filter(|text| !text.is_empty())) {
+            (Some(draft), Some(paste)) => format!("{draft}\n{paste}"),
+            (Some(draft), None) => draft.clone(),
+            (None, paste) => paste.unwrap_or_default().to_owned(),
+        };
+        if !text.is_empty() {
+            dialog.handle_paste(&text);
+        }
+        self.pending_message = Some(MessageIntent::Send(session_id));
+        self.pending_send_target = target;
+        self.send_message_dialog = Some(dialog);
+    }
+
+    /// Closes the info dialog, then reopens a send it refused at delivery with the same text,
+    /// unless its row is trashed: that row is read-only, so the refusal is the end. A send
+    /// dialog opened behind the refusal stays as it is; the refused text is the session's draft.
     pub(super) fn dismiss_info_dialog(&mut self) {
         self.info_dialog = None;
-        if let Some((session_id, target, title, message)) = self.refused_send.take() {
+        if let Some((session_id, target, title, message, _)) = self.refused_send.take() {
+            if self
+                .get_instance(&session_id)
+                .is_some_and(|inst| inst.is_trashed())
+            {
+                return;
+            }
+            if self.send_message_dialog.is_some() {
+                // A dialog open for this session already holds the text: the refusal put it into
+                // one open before it, and one opened since is pre-filled from the draft.
+                let for_it = matches!(&self.pending_message, Some(MessageIntent::Send(id)) if id == &session_id)
+                    && self.pending_send_target == target;
+                if !for_it {
+                    self.flash_status(format!("Kept your message as a draft for {title}."));
+                }
+                return;
+            }
             let label = live_send::format_target_label(&title, &target);
             self.pending_message = Some(MessageIntent::Send(session_id));
             self.pending_send_target = target;
@@ -140,14 +263,13 @@ impl HomeView {
         message: &str,
         lease: &crate::tui::session_feed::NativeLease,
     ) {
-        if !lease.is_valid() {
-            return;
-        }
-        if !self.session_feed.native_interaction_available() {
-            self.info_dialog = Some(InfoDialog::new(
-                "Send Failed",
-                "Native interaction is unavailable.",
-            ));
+        if !lease.is_valid() || !self.session_feed.native_interaction_available() {
+            let why = if lease.is_valid() || lease.revoked() {
+                Dropped::Refused(NATIVE_UNAVAILABLE)
+            } else {
+                Dropped::Superseded
+            };
+            self.keep_unsent(session_id, target, message, why);
             return;
         }
         // An archived or trashed agent takes no input, even with a live pane
@@ -163,13 +285,7 @@ impl HomeView {
         }
         let Some(inst) = self.get_instance(session_id).cloned() else {
             let title = self.send_title(session_id);
-            self.refuse_send(
-                session_id,
-                target,
-                &title,
-                message,
-                "Session disappeared before the message could be sent.",
-            );
+            self.refuse_send(session_id, target, &title, message, SESSION_GONE);
             return;
         };
         let agent = matches!(target, live_send::LiveSendTarget::Agent);

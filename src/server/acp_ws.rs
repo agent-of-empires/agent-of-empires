@@ -2604,6 +2604,7 @@ mod tests {
                     &state.instance_locks,
                     state.file_watch.clone(),
                     &state.status_tx,
+                    &state.retry_starting,
                 )
                 .await;
                 assert_eq!(marked, 0);
