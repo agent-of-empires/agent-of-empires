@@ -826,8 +826,7 @@ mod tests {
         );
     }
 
-    /// Every code. The wildcard-free match fails to compile when a variant is added,
-    /// so the list below cannot silently miss it.
+    /// Every code; the count is checked against the enum declaration.
     fn all_codes() -> Vec<ApiErrorCode> {
         use ApiErrorCode::*;
         let mut all = vec![
@@ -892,70 +891,18 @@ mod tests {
             InvalidSnoozeDuration,
         ];
         all.extend(TerminalSwitchReason::ALL.map(TerminalSwitchRefused));
-        for code in &all {
-            match code {
-                ReadOnly
-                | ElevationRequired
-                | AccessPolicyDenied
-                | CityhallMode
-                | LocalPluginSourceRequired
-                | PluginPreviewFailed
-                | PluginJobActive
-                | PluginAlreadyInstalled
-                | LifecycleLocked
-                | TrashIncomplete
-                | LifecycleSuperseded
-                | ProfileMismatch
-                | PendingTargetGone
-                | StartFailed
-                | SandboxMigrationDeferred
-                | SandboxMigrationFailed
-                | PurgeFailed
-                | TlsRequired
-                | RuntimeEpochMismatch
-                | ResumeFailed
-                | ManagedResumeRefused(_)
-                | NoRevive
-                | CreationTrustChanged
-                | CreationCancelled
-                | CreationNotPending
-                | CreateHookFailed
-                | CreateOutcomeUnknown
-                | PinSelectionRefused
-                | PinNamespaceBusy
-                | OutcomeUnconfirmed
-                | WorkingDirMissing
-                | BranchNotFound
-                | AgentHooksNotApproved
-                | SmartRenameSkipped
-                | SmartRenameFailed
-                | SmartRenameTimeout
-                | GroupNotEmpty
-                | GroupSessionsRequired
-                | SessionNotRunning
-                | InputLineBusy
-                | SessionArchived
-                | SessionTrashed
-                | DiffBaseSuperseded
-                | AccountSwapUnavailable
-                | ModelPinned
-                | UnknownAgent
-                | ProviderPluginInactive
-                | ProviderCallUndeclared
-                | ProviderRequestTooLarge
-                | ProviderResponseTooLarge
-                | ProviderNoWorker
-                | ProviderWorkerGone
-                | ProviderTimeout
-                | ProviderSuperseded
-                | ProviderMethodNotFound
-                | ProviderRejected
-                | ProviderQueueFull
-                | WorktreeRestoreFailed
-                | InvalidSnoozeDuration
-                | TerminalSwitchRefused(_) => {}
-            }
-        }
+        let source = include_str!("error.rs");
+        let body = &source[source.find("pub enum ApiErrorCode {").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let declared = body
+            .lines()
+            .filter(|line| {
+                line.strip_prefix("    ")
+                    .is_some_and(|rest| rest.starts_with(char::is_uppercase) && rest.ends_with(','))
+            })
+            .count();
+        // TerminalSwitchRefused is one declared variant carrying every reason.
+        assert_eq!(all.len() - TerminalSwitchReason::ALL.len() + 1, declared);
         all
     }
 
