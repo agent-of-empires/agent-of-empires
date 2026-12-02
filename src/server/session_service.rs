@@ -80,8 +80,8 @@ enum IdempotentMatch {
     /// No session carries this plugin/key pair.
     None,
 }
-
-/// Restores an instance when its mutation did not reach disk.
+/// Runs when a mutation did not reach disk: restores the instance, or records a retry.
+type Undo = Box<dyn FnOnce(&mut crate::session::Instance) + Send>;
 type Undo = Box<dyn FnOnce(&mut crate::session::Instance) + Send>;
 
 /// The `Instance` fields `mutate_instance_persisted` copies from memory to
@@ -2168,7 +2168,8 @@ impl SessionService {
 
     /// [`Self::mutate_instance_persisted`] for a mutation that can be undone. Also reports
     /// whether the write reached disk. When it did not, the `Undo` the closure returned
-    /// runs before the persist lock is released, so memory matches the durable state.
+    /// runs before the persist lock is released, so memory matches the durable state (or the
+    /// hook records why it does not).
     /// `clear_pending_turn_on_disk` drops `pending_initial_turn` from the disk row in the
     /// same write, regardless of what memory held.
     async fn mutate_instance_persisted_with<T, F>(
