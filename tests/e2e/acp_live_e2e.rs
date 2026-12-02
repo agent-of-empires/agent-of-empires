@@ -79,6 +79,26 @@ fn tui_acp_renders_compact_edit_summary_with_live_daemon() {
     );
 }
 
+// A snapshot can revoke admission between rendering a shortcut and handling it.
+// Retry only a key the TUI explicitly refused before sending a request.
+fn send_approval_key(h: &TuiTestHarness, key: &str, ready: impl Fn(&str) -> bool) {
+    const REFUSED: &str = "native input readiness is unconfirmed";
+    let wait_ready = || {
+        wait_until(Duration::from_secs(10), Duration::from_millis(100), || {
+            let screen = h.capture_screen();
+            (ready(&screen) && !screen.contains(REFUSED))
+                .then_some(())
+                .ok_or(screen)
+        });
+    };
+    wait_ready();
+    h.send_keys(key);
+    if h.capture_screen().contains(REFUSED) {
+        wait_ready();
+        h.send_keys(key);
+    }
+}
+
 /// A pending approval grabs focus on its own, ignores non-decision keys, and
 /// `a` resolves it without leaking either key into the composer.
 #[test]
@@ -97,7 +117,7 @@ fn tui_acp_modal_approval_with_live_daemon() {
     h.assert_screen_not_contains("Allowed once · Edit a file");
     h.assert_screen_contains("Approval 1/1 · Edit a file");
 
-    h.send_keys("a");
+    send_approval_key(&h, "a", |screen| screen.contains("a allow once"));
     let after_input = h.capture_screen();
     wait_until(Duration::from_secs(10), Duration::from_millis(100), || {
         let screen = h.capture_screen();
@@ -155,14 +175,16 @@ fn tui_acp_answers_an_option_list_approval_with_live_daemon() {
     h.wait_for("a answer");
     h.assert_screen_not_contains("A always");
 
-    h.send_keys("a");
+    send_approval_key(&h, "a", |screen| screen.contains("a answer"));
     h.wait_for("Option Alpha");
     h.assert_screen_contains("Option Delta");
 
     // Charlie, not the first option, which the old behavior sent.
     h.send_keys("j");
     h.send_keys("j");
-    h.send_keys("Enter");
+    send_approval_key(&h, "Enter", |screen| {
+        screen.contains("Enter=pick") && !screen.contains("Native input not ready")
+    });
 
     h.wait_for("permission_option=choice-2");
     h.wait_for_absent("Approval 1/1 · Pick an option", Duration::from_secs(10));

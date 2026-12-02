@@ -453,6 +453,16 @@ impl TmuxCommandDeadline {
             budget: None,
         }
     }
+
+    /// [`Self::new`] cut short at `at`, for a command inside a caller's own polling budget.
+    pub(crate) fn until(at: Instant) -> Self {
+        Self {
+            deadline: at.min(Instant::now() + TMUX_COMMAND_TIMEOUT),
+            #[cfg(test)]
+            budget: None,
+        }
+    }
+
     #[cfg(test)]
     fn with_timeout(timeout: Duration) -> Self {
         Self {
