@@ -23,6 +23,19 @@ const sources = productionSources().map((path) =>
     .replace(/["'`]\s*\+\s*[\w.$]+(?:\([^()]*\))?(?=\s*[,)])/g, '${}"'),
 );
 
+/** Helpers that take the last path segments as arguments, resolved from their call sites. */
+const HELPER_CALLS: [RegExp, string][] = [
+  [/sessionUpdate\(\s*\w+,\s*"([^"]+)"/g, "/api/sessions/{}/"],
+  [/acpUrl\(\s*\w+,\s*["`]([^"`]+)["`]/g, "/api/sessions/{}/acp/"],
+  [/mcpPath\(\s*\w+,\s*"([^"]+)"/g, "/api/mcp/servers/{}/"],
+  [/postPush\(\s*"([^"]+)"/g, "/api/push/"],
+  [/wsPath: "([^"]+)"/g, "/sessions/{}/"],
+  [/container \? "([^"]+)" : "[^"]+"/g, "/api/sessions/{}/"],
+  [/container \? "[^"]+" : "([^"]+)"/g, "/api/sessions/{}/"],
+  [/(?<=\/api\/suggestions\/)\$\{[^}?]*\?\s*"([^"]+)"\s*:\s*"[^"]+"\}/g, "/api/suggestions/"],
+  [/(?<=\/api\/suggestions\/)\$\{[^}?]*\?\s*"[^"]+"\s*:\s*"([^"]+)"\}/g, "/api/suggestions/"],
+];
+
 /** Segment lists with `{}` for any interpolation, query strings dropped. */
 function webPaths(): Set<string> {
   const paths = new Set<string>();
@@ -35,7 +48,14 @@ function webPaths(): Set<string> {
         .replace(/\?.*$/, "")
         .replace(/([^/])\{\}$/, "$1")
         .replace(/\/$/, "");
-      if (path !== "/api") paths.add(path);
+      if (path !== "/api" && !path.includes("{act}")) paths.add(path);
+    }
+    // queuePath nests a template literal that the scan above cannot follow.
+    if (/queue\$\{\w+ === undefined/.test(source)) paths.add("/api/sessions/{}/queue/{}");
+    for (const [call, prefix] of HELPER_CALLS) {
+      for (const [, tail] of source.matchAll(call)) {
+        paths.add(prefix + tail.replace(/\$\{[^}]*\}/g, "{}"));
+      }
     }
   }
   return paths;
@@ -46,10 +66,7 @@ function routeTemplates(): string[] {
   return [...router.matchAll(/\.route\(\s*"(\/[^"]*)"/g)].map((m) => m[1]);
 }
 
-/**
- * A web `{}` is an interpolated id and `{act}` an interpolated action name. Static extraction
- * cannot tell which action a call passes, so `{act}` only proves a route of that shape exists.
- */
+/** A web `{}` is an interpolated id. */
 function matches(template: string, path: string): boolean {
   const t = template.split("/");
   const p = path.split("/");
@@ -57,7 +74,7 @@ function matches(template: string, path: string): boolean {
     if (t[i].startsWith("{*")) return p.length > i;
     if (i >= p.length) return false;
     const param = t[i].startsWith("{");
-    if (p[i] === "{act}" || (p[i] === "{}" ? param : !param && t[i] === p[i])) continue;
+    if (p[i] === "{}" ? param : !param && t[i] === p[i]) continue;
     return false;
   }
   return t.length === p.length;
