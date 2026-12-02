@@ -80,7 +80,8 @@ export async function fetchReplay(
 
 /**
  * Drop state tied to a cursor the server no longer retains, then reload the tail and adopt its head as the
- * cursor. Not recursive: a second lost report ends the attempt. Resolves whether the tail was applied.
+ * cursor. Not recursive: a second lost report ends the attempt. Resolves whether the tail was applied;
+ * `onCommitted` fires as soon as it is, before the optional handshake backfill.
  */
 export async function recoverFromLostCursor(
   sid: string,
@@ -88,11 +89,12 @@ export async function recoverFromLostCursor(
   dispatch: Dispatch,
   setHasMoreOlder: (value: boolean) => void,
   signal: AbortSignal,
+  onCommitted?: () => void,
 ): Promise<boolean> {
   dispatch({ kind: "reset" });
   lastSeq.current = 0;
   try {
-    return await fetchTail(sid, lastSeq, null, dispatch, setHasMoreOlder, signal);
+    return await fetchTail(sid, lastSeq, null, dispatch, setHasMoreOlder, signal, onCommitted);
   } catch {
     return false; // Best effort; the next dial opens cold from cursor 0.
   }
@@ -108,6 +110,7 @@ async function fetchTail(
   dispatch: Dispatch,
   setHasMoreOlder: (value: boolean) => void,
   signal: AbortSignal,
+  onCommitted?: () => void,
 ): Promise<boolean> {
   const applyFrames = catchUp === null;
   const [tailRes, tailRowsRes] = await getReplayPair(sid, `before=${TAIL_BEFORE}&limit=${REPLAY_PAGE_SIZE}`, signal);
@@ -155,6 +158,7 @@ async function fetchTail(
   if (reached !== null && reached > lastSeq.current) lastSeq.current = reached;
   setHasMoreOlder(hasMore);
   if (applyFrames && tail.highest_seq > lastSeq.current) lastSeq.current = tail.highest_seq;
+  onCommitted?.();
   if (needsHandshake) {
     try {
       const hsRes = await getReplay(sid, `since=0&limit=${HANDSHAKE_PREFIX_SIZE}`, signal);
