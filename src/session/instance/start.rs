@@ -393,12 +393,7 @@ impl Instance {
 
     fn normalized_handoff_launch_state(&self, launch: &TerminalHandoffLaunch) -> ConversationState {
         let mut desired = launch.launched.clone();
-        if matches!(
-            desired.intent,
-            ResumeIntent::Cleared | ResumeIntent::Fork { .. }
-        ) || (matches!(desired.intent, ResumeIntent::Use(_))
-            && self.launch_has_session_publisher())
-        {
+        if desired.promotes_on_launch(self.launch_has_session_publisher()) {
             desired.intent = ResumeIntent::Default;
             desired.resume_binding = None;
         }
@@ -1116,12 +1111,7 @@ impl Instance {
 
     fn published_launch_conversation(&self) -> ConversationState {
         let mut desired = self.conversation_state();
-        if matches!(
-            desired.intent,
-            ResumeIntent::Cleared | ResumeIntent::Fork { .. }
-        ) || (matches!(desired.intent, ResumeIntent::Use(_))
-            && self.launch_has_session_publisher())
-        {
+        if desired.promotes_on_launch(self.launch_has_session_publisher()) {
             desired.intent = ResumeIntent::Default;
             desired.resume_binding = None;
         }
@@ -1154,8 +1144,18 @@ impl Instance {
                 container: execution.inputs.container,
             });
 
+            debug_assert!(
+                prepared.fork_mints_child
+                    || !matches!(self.resume_intent, ResumeIntent::Fork { .. })
+                    || self.agent_session_id.is_some(),
+                "a non-minting fork must be seeded with its child"
+            );
             if prepared.fork_mints_child {
                 self.set_agent_conversation(None, None, None);
+                if !prepared.fork_child_capturable {
+                    self.resume_intent = ResumeIntent::Default;
+                    self.resume_binding = None;
+                }
             } else if let Some(sid) = self.agent_session_id.clone() {
                 let existing = self.agent_session_binding.as_ref().filter(|binding| {
                     binding.session_id == sid
@@ -1514,6 +1514,7 @@ mod tests {
                 is_existing: false,
                 omp_capture_plan: None,
                 fork_mints_child: false,
+                fork_child_capturable: false,
                 launch_env: Default::default(),
                 expected_conversation: inst.conversation_state(),
                 sandbox_context_reset: None,
@@ -1527,6 +1528,82 @@ mod tests {
             assert_eq!(inst.sandbox_launch, want, "{launched:?}");
             assert!(inst.active_execution.is_none());
         }
+    }
+
+    /// Legacy OpenCode's `--fork` mints a child no capture path records, so the
+    /// launch spends the fork in memory and on disk, and a restart does not
+    /// fork the parent again.
+    #[test]
+    #[serial_test::serial]
+    fn an_uncapturable_minting_fork_is_spent_on_launch() {
+        use crate::session::instance::test_helpers::{seed_disk_for_sidecar_test, tool_instance};
+        const PARENT: &str = "ses_1111111111111111111111111111aaaa";
+        let directory = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_home(directory.path());
+        crate::agents::forget_agent_help_for_test();
+        let _path = crate::session::test_support::install_login_shell_path_command(
+            directory.path(),
+            "opencode",
+            "#!/bin/sh\n[ \"$1\" = --version ] && echo 1.18.0 && exit 0\necho '  --fork  fork a session'\n",
+        );
+        let project = directory.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let project = project.canonicalize().unwrap();
+        let profile = "uncapturable-fork";
+        let config =
+            crate::session::config::profile_config::get_profile_config_path(profile).unwrap();
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        let database = directory.path().join("opencode.db");
+        rusqlite::Connection::open(&database)
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TABLE session (id TEXT PRIMARY KEY, workspace_id TEXT, directory TEXT NOT NULL); \
+                 INSERT INTO session VALUES ('{PARENT}', NULL, '{}')",
+                project.display()
+            ))
+            .unwrap();
+        std::fs::write(
+            config,
+            format!(
+                "environment=[\"OPENCODE_DB={}\"]\n[session]\nopencode_preassign_session_id=false\n",
+                database.display()
+            ),
+        )
+        .unwrap();
+        let mut inst = tool_instance("opencode", project.to_str().unwrap());
+        inst.source_profile = profile.into();
+        inst.resume_binding = Some(inst.asserted_resume_binding(PARENT, None).unwrap());
+        inst.resume_intent = ResumeIntent::Fork {
+            from: PARENT.into(),
+        };
+        seed_disk_for_sidecar_test(profile, &inst);
+
+        let mut prepared = inst
+            .prepare_launch_command(inst.conversation_state())
+            .unwrap();
+        let command = prepared.command.clone().unwrap();
+        assert!(
+            command.contains(&format!(r#""--session","{PARENT}","--fork""#)),
+            "{command}"
+        );
+        assert!(prepared.fork_mints_child && !prepared.fork_child_capturable);
+        inst.apply_prepared_launch_state(&mut prepared, None);
+        let storage = crate::session::storage::Storage::new_unwatched(profile).unwrap();
+        let _ = inst.persist_session_id_with_storage(&storage, &prepared.expected_conversation);
+
+        let disk = storage.load().unwrap().remove(0);
+        for state in [inst.conversation_state(), disk.conversation_state()] {
+            assert_eq!(state.intent, ResumeIntent::Default);
+            assert!(!state.awaits_fork_child());
+            assert_eq!(state.session_id, None);
+        }
+        let restarted = disk
+            .clone()
+            .prepare_launch_command(disk.conversation_state())
+            .unwrap();
+        let command = restarted.command.unwrap();
+        assert!(!command.contains(r#""--fork""#), "{command}");
+        assert!(!command.contains(PARENT), "{command}");
     }
 
     #[cfg(unix)]
