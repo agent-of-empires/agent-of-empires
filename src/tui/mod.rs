@@ -18,10 +18,13 @@ pub(crate) mod plugin_ui;
 pub(crate) mod plugin_ui_poller;
 
 pub(crate) mod remote_home;
+mod remote_terminal;
 pub(crate) mod responsive;
 mod sandbox_login_poller;
 mod session_feed;
 pub mod settings;
+#[cfg(unix)]
+mod ssh_remote;
 pub(crate) mod structured_view;
 pub(crate) mod styles;
 mod suggestions;
@@ -29,6 +32,16 @@ mod telemetry;
 mod worker;
 
 pub use app::*;
+
+pub async fn run_ssh_remote(host: &str, socket: Option<&std::path::Path>) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    return ssh_remote::run(host, socket).await;
+    #[cfg(not(unix))]
+    {
+        let _ = (host, socket);
+        anyhow::bail!("SSH remote access currently requires Linux or macOS")
+    }
+}
 
 /// Re-enter one libtest case in a private, killable process. Output stays off
 /// the terminal, including OSC52 sequences emitted by clipboard tests.

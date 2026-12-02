@@ -2547,6 +2547,16 @@ fn encode_named_key(name: &str, app_cursor: bool) -> Vec<u8> {
     }
 }
 
+#[cfg(unix)]
+pub(in crate::tui) fn terminal_key_bytes(key: KeyEvent) -> Vec<u8> {
+    match translate(key) {
+        LiveDispatch::Send(TmuxKey::Literal(text)) => text.into_bytes(),
+        LiveDispatch::Send(TmuxKey::Named(name)) => encode_named_key(&name, false),
+        LiveDispatch::Send(TmuxKey::HexBytes(bytes)) => bytes,
+        _ => Vec::new(),
+    }
+}
+
 #[cfg(all(test, unix))]
 mod vt_input_encode_tests {
     use super::*;

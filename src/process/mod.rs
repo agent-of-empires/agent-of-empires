@@ -117,6 +117,14 @@ mod platform {
         )
     }
 }
+
+/// Read a PNG only after an explicit paste gesture in the local client.
+pub(crate) fn read_clipboard_png() -> anyhow::Result<Option<Vec<u8>>> {
+    #[cfg(target_os = "linux")]
+    return linux::read_clipboard_png();
+    #[cfg(not(target_os = "linux"))]
+    anyhow::bail!("clipboard image paste currently needs Linux with wl-paste or xclip")
+}
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn metadata_identity(metadata: &std::fs::Metadata) -> (u64, u64) {
     platform::metadata_identity(metadata)

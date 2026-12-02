@@ -108,6 +108,20 @@ fn main() -> Result<()> {
     };
 
     cli.command = cli.command.map(Commands::resolve_daemon_alias);
+    if let Some(host) = &cli.remote {
+        anyhow::ensure!(
+            cli.command.is_none(),
+            "--remote opens the interactive session picker; do not combine it with a command"
+        );
+        anyhow::ensure!(
+            std::env::var_os("AOE_DAEMON_URL").is_none(),
+            "--remote conflicts with AOE_DAEMON_URL; unset it to select the SSH host"
+        );
+        return tokio::runtime::Runtime::new()?.block_on(agent_of_empires::tui::run_ssh_remote(
+            host,
+            cli.remote_socket.as_deref(),
+        ));
+    }
     if let Some(Commands::PrimeRunner(args)) = cli.command {
         return tokio::runtime::Runtime::new()?
             .block_on(agent_of_empires::process::prime::run(args));

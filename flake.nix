@@ -70,10 +70,22 @@
           # Build only workspace dependencies first (for caching)
           cargoArtifacts = craneLib.buildDepsOnly commonArgs;
 
+          remoteClientTools = [ pkgs.openssh ] ++ pkgs.lib.optionals pkgs.stdenv.isLinux [
+            pkgs.wl-clipboard
+            pkgs.xclip
+            pkgs.xsel
+          ];
+          wrapRemoteClient = ''
+            wrapProgram $out/bin/aoe \
+              --suffix PATH : ${pkgs.lib.makeBinPath remoteClientTools}
+          '';
+
           aoe = craneLib.buildPackage (commonArgs // {
             inherit cargoArtifacts;
+            nativeBuildInputs = nativeBuildInputs ++ [ pkgs.makeWrapper ];
             cargoExtraArgs = "--package agent-of-empires";
             doCheck = false;
+            postFixup = wrapRemoteClient;
             postInstall = ''
               installShellCompletion --cmd aoe \
                 --bash <($out/bin/aoe completion bash) \
@@ -130,7 +142,9 @@
 
           aoeWithWeb = craneLib.buildPackage (commonArgsWithWeb // {
             cargoArtifacts = cargoArtifactsWithWeb;
+            nativeBuildInputs = nativeBuildInputs ++ [ pkgs.makeWrapper ];
             doCheck = false;
+            postFixup = wrapRemoteClient;
             # Point build.rs at the pre-built frontend; it will copy dist/ into
             # place and skip running npm entirely (see build.rs AOE_WEB_DIST handling).
             AOE_WEB_DIST = "${webFrontend}/dist";

@@ -1,4 +1,4 @@
-//! Remote home screen for cross-machine structured-session attach.
+//! Remote session picker using only the selected Daemon's APIs.
 //!
 //! Each session row carries its daemon-derived context-resume state.
 mod render;
@@ -25,6 +25,7 @@ pub struct RemoteSession {
     pub project_path: String,
     pub status: String,
     pub context_resume: Option<ContextResumeAvailability>,
+    pub view: crate::session::View,
 }
 
 pub struct RemoteHomeState {
@@ -113,14 +114,6 @@ impl RemoteHomeState {
 /// Set up alternate-screen terminal, run the remote home loop, tear it
 /// down. Invoked from `tui::run` when `AOE_DAEMON_URL` is set.
 pub async fn run_standalone(endpoint: DaemonEndpoint) -> Result<()> {
-    use crossterm::event::{
-        DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-        KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
-    };
-    use crossterm::execute;
-    use crossterm::terminal::{
-        disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
-    };
     use std::io;
     use std::io::IsTerminal;
 
@@ -128,23 +121,9 @@ pub async fn run_standalone(endpoint: DaemonEndpoint) -> Result<()> {
         anyhow::bail!("stdin is not a terminal; `aoe` needs an interactive TTY");
     }
 
-    enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    execute!(
-        stdout,
-        EnterAlternateScreen,
-        EnableBracketedPaste,
-        EnableMouseCapture
-    )?;
-    // Push the kitty enhancement stack so the remote picker and the
-    // structured-view it hands off to see `Shift+Enter` as a distinct
-    // KeyEvent (#2362). Best-effort like `TerminalGuard::enter`; the
-    // `AOE_DAEMON_URL` flow never enters via `TerminalGuard`.
-    #[cfg(unix)]
-    let _ = execute!(
-        stdout,
-        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES),
-    );
+    // The SSH supervisor can cancel this future when its transport dies.
+    let _terminal_guard = super::TerminalGuard::enter(true, false)?;
+    let stdout = io::stdout();
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
     let mut event_stream = EventStream::new();
@@ -152,19 +131,7 @@ pub async fn run_standalone(endpoint: DaemonEndpoint) -> Result<()> {
     let palette_mode = resolve_theme_palette_mode();
     let theme = crate::tui::styles::load_theme_with_mode(&theme_name, palette_mode);
 
-    let result = run(&mut terminal, &mut event_stream, &theme, endpoint).await;
-
-    #[cfg(unix)]
-    let _ = execute!(terminal.backend_mut(), PopKeyboardEnhancementFlags);
-    disable_raw_mode()?;
-    execute!(
-        terminal.backend_mut(),
-        LeaveAlternateScreen,
-        DisableBracketedPaste,
-        DisableMouseCapture
-    )?;
-    terminal.show_cursor()?;
-    result
+    run(&mut terminal, &mut event_stream, &theme, endpoint).await
 }
 
 async fn run(
@@ -207,14 +174,27 @@ async fn run(
             KeyCode::Enter => {
                 if let Some(session) = state.sessions.get(state.cursor).cloned() {
                     let endpoint = state.endpoint.clone();
-                    super::structured_view::run_for_endpoint(
-                        terminal,
-                        event_stream,
-                        theme,
-                        endpoint,
-                        &session.id,
-                    )
-                    .await?;
+                    if session.view == crate::session::View::Terminal {
+                        if let Err(error) = super::remote_terminal::run(
+                            terminal,
+                            event_stream,
+                            endpoint,
+                            &session.id,
+                        )
+                        .await
+                        {
+                            state.last_error = Some(error.to_string());
+                        }
+                    } else {
+                        super::structured_view::run_for_endpoint(
+                            terminal,
+                            event_stream,
+                            theme,
+                            endpoint,
+                            &session.id,
+                        )
+                        .await?;
+                    }
                     // Avoid a cursor query that races the live event stream.
                     crate::tui::clear_terminal(terminal)?;
                 }
@@ -229,13 +209,13 @@ async fn run(
 fn sessions_from_snapshot(wire_sessions: Vec<SessionResponse>) -> Vec<RemoteSession> {
     let mut sessions: Vec<_> = wire_sessions
         .into_iter()
-        .filter(|session| session.view == crate::session::View::Structured)
         .map(|session| RemoteSession {
             id: session.id,
             title: session.title,
             project_path: session.project_path,
             status: session.status,
             context_resume: session.context_resume,
+            view: session.view,
         })
         .collect();
     sessions.sort_by(|a, b| a.title.cmp(&b.title));
@@ -293,6 +273,7 @@ mod tests {
             project_path: format!("/tmp/{id}"),
             status: "Stopped".to_string(),
             context_resume: Some(ContextResumeAvailability::Available),
+            view: crate::session::View::Structured,
         }
     }
 
@@ -389,7 +370,7 @@ mod tests {
     }
 
     #[test]
-    fn successful_snapshot_restores_sorted_structured_scope() {
+    fn successful_snapshot_includes_terminal_and_structured_sessions() {
         let sessions = sessions_from_snapshot(vec![
             wire("second", crate::session::View::Structured),
             wire("terminal", crate::session::View::Terminal),
@@ -404,7 +385,7 @@ mod tests {
                 .iter()
                 .map(|session| session.id.as_str())
                 .collect::<Vec<_>>(),
-            ["first", "second"]
+            ["first", "second", "terminal"]
         );
     }
 

@@ -69,6 +69,16 @@ pub struct Cli {
     #[arg(long, global = true, value_parser = parse_daemon_url)]
     pub daemon_url: Option<String>,
 
+    /// Open the remote session picker through an SSH host alias. The client
+    /// keeps clipboard access local and never starts or exposes a remote daemon.
+    #[arg(long, value_parser = parse_remote_host, conflicts_with_all = ["daemon_url", "profile"])]
+    pub remote: Option<String>,
+
+    /// Absolute daemon Unix socket on the SSH host. By default, discover the
+    /// standard Linux socket using the remote user's XDG_CONFIG_HOME or HOME.
+    #[arg(long, requires = "remote")]
+    pub remote_socket: Option<std::path::PathBuf>,
+
     /// Fail instead of starting a local daemon when none is running
     ///
     /// Also read from `AOE_NO_AUTOSTART=1`. Has no effect with `--daemon-url`
@@ -88,6 +98,18 @@ pub struct Cli {
 fn parse_daemon_url(value: &str) -> Result<String, &'static str> {
     if value.trim().is_empty() {
         return Err("invalid_endpoint: daemon endpoint must not be empty");
+    }
+    Ok(value.to_owned())
+}
+
+fn parse_remote_host(value: &str) -> Result<String, &'static str> {
+    if value.is_empty()
+        || value.starts_with('-')
+        || !value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-._@[]:%".contains(&c))
+    {
+        return Err("use an SSH host alias or user@host, not SSH options or a command");
     }
     Ok(value.to_owned())
 }
@@ -426,6 +448,18 @@ pub fn command_name(command: &Commands) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ssh_remote_accepts_a_host_and_refuses_ambiguous_endpoints() {
+        use clap::Parser;
+        assert!(super::Cli::try_parse_from(["aoe", "--remote", "devbox"]).is_ok());
+        for args in [
+            vec!["aoe", "--remote", "-bad"],
+            vec!["aoe", "--remote", "host;command"],
+            vec!["aoe", "--remote", "devbox", "--daemon-url", "https://other"],
+        ] {
+            assert!(super::Cli::try_parse_from(args).is_err());
+        }
+    }
     use super::*;
     use clap::Parser;
 

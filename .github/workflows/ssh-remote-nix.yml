@@ -1,0 +1,31 @@
+name: SSH remote Nix client
+
+on:
+  push:
+    branches: [feature/ssh-remote-clipboard]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  nix-client:
+    if: github.repository == 'tidley/agent-of-empires'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/install-nix
+      - name: Build the laptop package
+        run: nix build .#default --max-jobs 1 --cores 2 --print-build-logs
+      - name: Check remote support and packaged runtime tools
+        run: |
+          set -euo pipefail
+          env PATH= ./result/bin/aoe --help | grep -F -- --remote
+          for tool in openssh wl-clipboard xclip xsel; do
+            grep -F "$tool" ./result/bin/aoe
+          done
+      - name: Exercise the packaged client in an isolated terminal
+        run: python3 scripts/test-ssh-remote-client.py ./result/bin/aoe

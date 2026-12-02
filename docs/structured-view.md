@@ -269,7 +269,7 @@ AOE_DAEMON_URL=https://aoe.example.com AOE_DAEMON_TOKEN=… aoe   # remote sessi
 aoe acp attach <session_id> --daemon-url https://aoe.example.com
 ```
 
-`AOE_DAEMON_URL` selects that Daemon for the TUI, `aoe serve --status` and Daemon-backed ACP commands. The TUI shows a remote session picker; tmux attach, `aoe stop`, file editing and worker recovery still need the original machine or SSH. Unset the variable to select the local endpoint again.
+`AOE_DAEMON_URL` selects that Daemon for the TUI, `aoe serve --status` and Daemon-backed ACP commands. The TUI shows a remote session picker with terminal and structured views; full tmux attach, file editing and worker recovery still need the original machine or SSH. Unset the variable to select the local endpoint again. For a private SSH connection with laptop-side clipboard access, see the [SSH remote client](guides/ssh-remote.md).
 
 The remote picker uses bearer authentication only. Credentials require HTTPS outside loopback; an authenticated plaintext remote HTTP endpoint is refused. Runtime CLI reads alone permit non-loopback HTTP without credentials, and pin `localhost` to loopback without DNS. See [runtime CLI reads](api.md#runtime-cli-reads) for endpoint and fallback rules.
 

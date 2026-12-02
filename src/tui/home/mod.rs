@@ -14,6 +14,8 @@ mod last_prompt;
 mod layout;
 mod lifecycle;
 mod live_send;
+#[cfg(unix)]
+pub(in crate::tui) use live_send::terminal_key_bytes;
 mod live_send_prep;
 mod operations;
 mod overlays;

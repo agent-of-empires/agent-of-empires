@@ -11,6 +11,103 @@ pub(super) use super::unix::{
     restore_environment_value, terminate_process_group, try_wait_status_hook,
 };
 
+pub(super) fn read_clipboard_png() -> anyhow::Result<Option<Vec<u8>>> {
+    let helpers: &[(&str, &[&str])] = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        &[
+            ("wl-paste", &["--no-newline", "--type", "image/png"]),
+            (
+                "xclip",
+                &["-selection", "clipboard", "-t", "image/png", "-o"],
+            ),
+        ]
+    } else {
+        &[(
+            "xclip",
+            &["-selection", "clipboard", "-t", "image/png", "-o"],
+        )]
+    };
+    let mut available = false;
+    for (program, args) in helpers {
+        let mut command = Command::new(program);
+        command
+            .args(*args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        configure_process_group(&mut command);
+        let mut child = match command.spawn() {
+            Ok(child) => {
+                available = true;
+                child
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let result = bounded_clipboard_output(&mut child);
+        kill_process_group(&child);
+        let _ = child.kill();
+        let _ = child.wait();
+        let Some(bytes) = result? else {
+            continue;
+        };
+        if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Ok(Some(bytes));
+        }
+    }
+    anyhow::ensure!(
+        available,
+        "install wl-clipboard or xclip on the computer running this client"
+    );
+    Ok(None)
+}
+
+fn bounded_clipboard_output(child: &mut std::process::Child) -> anyhow::Result<Option<Vec<u8>>> {
+    use nix::fcntl::{fcntl, FcntlArg, OFlag};
+    use nix::poll::{poll, PollFd, PollFlags};
+    use std::io::Read;
+    use std::os::fd::AsFd;
+    let mut output = child.stdout.take().expect("clipboard stdout is piped");
+    fcntl(&output, FcntlArg::F_SETFL(OFlag::O_NONBLOCK))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut bytes = Vec::new();
+    let mut buffer = [0; 16 * 1024];
+    loop {
+        anyhow::ensure!(
+            std::time::Instant::now() < deadline,
+            "clipboard helper timed out"
+        );
+        match output.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => {
+                anyhow::ensure!(
+                    bytes.len() + count <= 5 * 1024 * 1024,
+                    "clipboard image exceeds the 5 MiB upload limit"
+                );
+                bytes.extend_from_slice(&buffer[..count]);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                let remaining = deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .as_millis()
+                    .min(2000) as u16;
+                poll(
+                    &mut [PollFd::new(output.as_fd(), PollFlags::POLLIN)],
+                    remaining,
+                )?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let status = super::wait_with_timeout(
+        child,
+        deadline.saturating_duration_since(std::time::Instant::now()),
+    )?;
+    Ok(status
+        .is_some_and(|status| status.success())
+        .then_some(bytes))
+}
+
 /// Mount points of this mount namespace; an error when `/proc` is unavailable.
 pub(crate) fn mount_points() -> std::io::Result<std::collections::HashSet<std::path::PathBuf>> {
     read_mount_points(Path::new("/proc/self/mountinfo"))
@@ -3367,6 +3464,38 @@ impl super::SleepInhibit for SystemdInhibitor {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[serial_test::serial]
+    fn clipboard_image_reader_uses_only_explicit_bounded_png_output() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = tempfile::tempdir().unwrap();
+        let helper = fixture.path().join("wl-paste");
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("PATH", fixture.path().to_str().unwrap()),
+            ("WAYLAND_DISPLAY", "fixture"),
+        ]);
+        std::fs::write(
+            &helper,
+            "#!/bin/sh\nprintf '\\211PNG\\r\\n\\032\\nfixture'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(super::read_clipboard_png()
+            .unwrap()
+            .unwrap()
+            .starts_with(b"\x89PNG\r\n\x1a\n"));
+        std::fs::write(&helper, "#!/bin/sh\nexit 1\n").unwrap();
+        assert_eq!(super::read_clipboard_png().unwrap(), None);
+        std::fs::write(
+            &helper,
+            "#!/bin/sh\n/bin/dd if=/dev/zero bs=1048576 count=6 2>/dev/null\n",
+        )
+        .unwrap();
+        assert!(super::read_clipboard_png()
+            .unwrap_err()
+            .to_string()
+            .contains("5 MiB"));
+    }
     use super::*;
 
     #[test]

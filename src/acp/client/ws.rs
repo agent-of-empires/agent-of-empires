@@ -188,7 +188,7 @@ where
 /// session), or if a bearer token alone was refused and a passphrase resolves (a
 /// daemon that also requires the second factor). A first-ever login failure is
 /// not retried: the passphrase itself is wrong, not merely stale.
-async fn connect_session(
+pub(crate) async fn connect_session(
     endpoint: &DaemonEndpoint,
     path: &str,
     query: &str,
