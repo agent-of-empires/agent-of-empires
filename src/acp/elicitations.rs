@@ -502,10 +502,7 @@ pub fn parse_elicitation(
             )
         }
         ElicitationMode::Url(url) => {
-            let parsed = reqwest::Url::parse(&url.url)
-                .ok()
-                .filter(|u| matches!(u.scheme(), "http" | "https"))
-                .ok_or(ElicitationParseError::InvalidUrl)?;
+            let parsed = parse_http_url(&url.url).ok_or(ElicitationParseError::InvalidUrl)?;
             // Normalized once so every client shows and opens the same string.
             let kind = ElicitationKind::Url {
                 url: parsed.as_str().to_string(),
@@ -527,9 +524,16 @@ pub fn parse_elicitation(
     })
 }
 
+/// Parses `raw`, accepting only http(s).
+fn parse_http_url(raw: &str) -> Option<reqwest::Url> {
+    reqwest::Url::parse(raw)
+        .ok()
+        .filter(|u| matches!(u.scheme(), "http" | "https"))
+}
+
 /// Only http(s) may be opened or shown as a link.
 pub fn is_http_url(raw: &str) -> bool {
-    reqwest::Url::parse(raw).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
+    parse_http_url(raw).is_some()
 }
 
 /// The string to store for a free-text or single-select answer; `None`
