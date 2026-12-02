@@ -42,6 +42,7 @@ export function SystemNotices({
   const daemonDown = useConnectionBanner() === "down";
   const down = status !== "open";
   const [slow, setSlow] = useState(false);
+  // eslint-disable-next-line react-you-might-not-need-an-effect/no-reset-all-state-on-prop-change -- the cleanup cancels the grace timer and its flag; a key remount would restart the timer on every non-open status change
   useEffect(() => {
     if (!down || !hasEverOpened) return;
     const timer = setTimeout(() => setSlow(true), RECONNECTING_GRACE_MS);
