@@ -2582,7 +2582,7 @@
       "risk": "low",
       "specs": ["src/components/sidebar/filterGroups.test.ts"],
       "components": ["web/src/components/sidebar/filterGroups.ts"],
-      "notes": "The Snoozed & archived footer lists archived Workspaces newest archived_at first, then snoozed ones soonest snoozed_until first, across every group whatever the sidebar sort; Shift+click ranges follow that order; ties keep group order."
+      "notes": "The Snoozed & archived footer lists archived Workspaces newest archived_at first, then snoozed ones soonest snoozed_until first, across every group regardless of the sidebar sort. Trashed sessions do not affect the order. Shift+click ranges follow that order, and ties keep group order."
     },
     {
       "id": "sidebar.group-reorder",
