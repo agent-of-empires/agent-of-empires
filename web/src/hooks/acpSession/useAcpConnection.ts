@@ -283,7 +283,9 @@ export function useAcpConnection(
     let fallback: Action | null = null;
     let held: Action[] = [];
     let recoveryGen = 0;
+    let tailTimer: ReturnType<typeof setTimeout> | undefined;
     const clearRecovery = () => {
+      clearTimeout(tailTimer);
       recoveryGen += 1;
       recovering = false;
       awaitingSnapshot = false;
@@ -315,18 +317,34 @@ export function useAcpConnection(
           const gen = recoveryGen;
           recovering = true;
           awaitingSnapshot = true;
-          void recoverFromLostCursor(sessionId, lastSeqRef, resetAware, setHasMoreOlder, controller.signal).then(
-            (applied) => {
-              if (cancelled || gen !== recoveryGen) return;
-              recovering = false;
-              tailApplied = applied;
-              if (!applied && fallback) dispatch(fallback);
-              fallback = null;
-              const queued = held;
-              held = [];
-              queued.forEach(dispatch);
-            },
-          );
+          let committed = false;
+          // Held live actions replay in order once recovery ends, with the tail or else the snapshot fallback first.
+          const finish = () => {
+            if (cancelled || gen !== recoveryGen) return;
+            clearTimeout(tailTimer);
+            recovering = false;
+            if (!committed && fallback) dispatch(fallback);
+            fallback = null;
+            const queued = held;
+            held = [];
+            queued.forEach(dispatch);
+          };
+          // A stalled tail request must not hold the transcript; aborting it lets the snapshot fallback apply.
+          tailTimer = setTimeout(() => controller.abort(), ACP_DIAL_TIMEOUT_MS);
+          const onCommitted = () => {
+            if (cancelled || gen !== recoveryGen) return;
+            committed = true;
+            tailApplied = true;
+            finish();
+          };
+          void recoverFromLostCursor(
+            sessionId,
+            lastSeqRef,
+            resetAware,
+            setHasMoreOlder,
+            controller.signal,
+            onCommitted,
+          ).then(finish);
           return;
         }
         case "reduced_state": {
@@ -458,6 +476,7 @@ export function useAcpConnection(
 
     return () => {
       cancelled = true;
+      clearTimeout(tailTimer);
       dialGenRef.current += 1;
       replayAbortRef.current?.abort();
       replayAbortRef.current = null;

@@ -827,6 +827,87 @@ describe("recent-first cold open + loadOlder (#2236)", () => {
     });
   });
 
+  describe("lost-cursor recovery stalls", () => {
+    const row = (id: string) => ({ id, kind: "user_prompt", at: "t", text: id });
+    const ids = (r: { current: { state: { activity: { id: string }[] } } }) =>
+      r.current.state.activity.map((a) => a.id);
+
+    // Requests matching `hang` stay pending until their signal aborts, like a stalled fetch.
+    async function setup(hang: "tail" | "handshake") {
+      let lost = false;
+      let hung = 0;
+      installAcpFakes(({ url }) => {
+        if (!url.includes("/acp/replay")) return undefined;
+        const params = new URL(url, "http://x").searchParams;
+        const rows = params.get("view") === "rows";
+        if (!lost) return json({ frames: [], rows: rows ? [] : null, lost: false, highest_seq: 1 });
+        return json({
+          frames: [],
+          rows: rows ? [row("t2")] : null,
+          lost: false,
+          highest_seq: 50,
+          next_cursor: 40,
+          has_more: true,
+        });
+      });
+      const inner = fetch;
+      vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+        const params = new URL(String(input), "http://x").searchParams;
+        const stalled = hang === "tail" ? params.has("before") : params.get("since") === "0";
+        if (!lost || !stalled) return inner(input, init);
+        hung += 1;
+        return new Promise<Response>((_, reject) =>
+          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason)),
+        );
+      });
+      const hook = await openSession("sess-stall");
+      const loseCursor = () => {
+        lost = true;
+        lastSocket().message({ kind: "cursor_outside_retained_history", since: 900 });
+      };
+      return { ...hook, loseCursor, hung: () => hung };
+    }
+
+    it("applies a live delta once the tail commits while the handshake is still pending", async () => {
+      const { result, loseCursor, hung } = await setup("handshake");
+      loseCursor();
+      await vi.waitFor(() => expect(hung()).toBe(1));
+      expect(ids(result)).toEqual(["t2"]);
+
+      lastSocket().message({ kind: "transcript_delta", delta: { Append: row("live") } });
+      await vi.waitFor(() => expect(ids(result)).toEqual(["t2", "live"]));
+    });
+
+    it("keeps the tail over the snapshot fallback when a lagged frame aborts the pending handshake", async () => {
+      const { result, loseCursor, hung } = await setup("handshake");
+      loseCursor();
+      lastSocket().message({ kind: "transcript_snapshot", rows: [row("t1"), row("t2")] });
+      await vi.waitFor(() => expect(hung()).toBe(1));
+      expect(ids(result)).toEqual(["t2"]);
+
+      lastSocket().message({ kind: "lagged", skipped: 1 });
+      await flushAsync(20);
+      expect(ids(result)).toEqual(["t2"]);
+    });
+
+    it("applies the snapshot fallback and held deltas when the tail request stalls past the timeout", async () => {
+      vi.useFakeTimers();
+      const { result, loseCursor, hung } = await setup("tail");
+      loseCursor();
+      await flushAsync();
+      expect(hung()).toBeGreaterThan(0);
+
+      lastSocket().message({ kind: "transcript_snapshot", rows: [row("t1"), row("t2")] });
+      lastSocket().message({ kind: "transcript_delta", delta: { Append: row("live") } });
+      await flushAsync();
+      expect(ids(result)).toEqual([]);
+
+      await act(() => vi.advanceTimersByTimeAsync(ACP_DIAL_TIMEOUT_MS));
+      await flushAsync();
+      expect(ids(result)).toEqual(["t1", "t2", "live"]);
+    });
+  });
+
   it("resets older-paging state when the session changes", async () => {
     installAcpFakes(replay);
     const { result, rerender } = renderHook(({ id }: { id: string }) => useAcpSession(id), {
