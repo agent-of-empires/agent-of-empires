@@ -89,6 +89,7 @@ describe("buildSettingsSearchIndex", () => {
   const ROWS: SettingsSearchRow[] = [
     { id: "split", tab: "panels", label: "Split view", summary: "Two columns.", keywords: ["side by side"] },
     { id: "devices", tab: "devices", label: "Connected devices", summary: "Signed-in browsers." },
+    { id: "hidden", tab: "panels", label: "Hidden here", summary: "Not rendered.", available: () => false },
   ];
 
   it("lists each sidebar page, and the rows and fields of pages it shows, located by its groups", () => {
@@ -116,8 +117,9 @@ describe("buildSettingsSearchIndex", () => {
       location: "Dashboard › Panels",
     });
     expect(by("sandbox.enabled_by_default")?.location).toBe("Environment › Sandbox");
-    // Devices is not in this sidebar, so its row has nowhere to jump.
+    // Devices is not in this sidebar, and the other row says its page won't render it: neither has anywhere to jump.
     expect(by("row:devices")).toBeUndefined();
+    expect(by("row:hidden")).toBeUndefined();
   });
 
   it("takes every location from the sidebar it is given, so renaming or regrouping a page moves its hits", () => {

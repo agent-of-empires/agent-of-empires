@@ -168,6 +168,7 @@ fn turn_endings_keep_orphans_separate_and_sweep_open_prefix_tools() {
             detail: crate::acp::state::StartupErrorDetail::UnsupportedProtocolVersion {
                 expected: "1".into(),
                 received: "2".into(),
+                install_command: None,
             },
         },
         Event::AgentSwitched {

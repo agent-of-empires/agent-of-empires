@@ -447,11 +447,12 @@ pub enum StartupErrorDetail {
     UnsupportedProtocolVersion {
         expected: String,
         received: String,
+        /// Set only for an adapter older than aoe's protocol, the one side updating the adapter fixes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        install_command: Option<String>,
     },
     /// The adapter's proxy sent a `_meta.aoe.proxy` hello core cannot accept.
-    InvalidProxyHello {
-        reason: String,
-    },
+    InvalidProxyHello { reason: String },
 }
 
 /// Why a proxied session's integration was lost mid-session.
