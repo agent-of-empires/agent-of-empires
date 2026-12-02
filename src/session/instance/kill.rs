@@ -676,6 +676,7 @@ mod tests {
                         },
                         capture: None,
                         container: Some(container),
+                        container_cwd: Some("/workspace".into()),
                     }),
                     None,
                 ),
