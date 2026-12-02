@@ -62,6 +62,9 @@ jobs:
     permissions:
       contents: read
     uses: ./.github/workflows/deny-advisories.yml
+    with:
+      # RELEASE_REF; `env` is not available to a reusable workflow call.
+      ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref }}
 
   build:
     needs: validate
