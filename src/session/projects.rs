@@ -4,6 +4,7 @@
 //! - Profile: `<app_dir>/profiles/{profile}/projects.json`, visible only inside that profile.
 
 use anyhow::Result;
+use aoe_daemon_client::McpAccess;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
@@ -467,6 +468,7 @@ pub fn add_guarded(
 
     locked_update_both(profile, scope, |global, scoped, shared| {
         let before = effective_in(scope, shared, global, scoped, &project.path);
+        let access_before = effective_access_in(scope, shared, global, scoped, &project.path);
         let (existing, other, other_scope) = match scope {
             ProjectScope::Global => (&mut *global, &*scoped, ProjectScope::Profile),
             ProjectScope::Profile => (&mut *scoped, &*global, ProjectScope::Global),
@@ -513,6 +515,8 @@ pub fn add_guarded(
             path: project.path.clone(),
             before,
             after: effective_in(scope, shared, global, scoped, &project.path),
+            access_before,
+            access_after: effective_access_in(scope, shared, global, scoped, &project.path),
         };
         guard(&change)?;
         Ok((index, Some(change)))
@@ -599,6 +603,9 @@ pub fn update(
             if let Some(tool) = patch.default_tool {
                 existing[idx].overrides.default_tool = normalize_default_tool(tool);
             }
+            if let Some(access) = patch.mcp_access {
+                existing[idx].overrides.mcp_access = access;
+            }
             for (plugin, settings) in patch.plugin_settings {
                 for (key, value) in settings {
                     existing[idx]
@@ -612,6 +619,7 @@ pub fn update(
                     path,
                     before,
                     after,
+                    ..Default::default()
                 }
             });
             Ok((idx, effect))
@@ -723,6 +731,7 @@ pub fn remove_guarded(
             })?;
         let entry = list[idx].clone();
         let before = effective_in(scope, shared, global, scoped, &entry.path);
+        let access_before = effective_access_in(scope, shared, global, scoped, &entry.path);
         match scope {
             ProjectScope::Global => global.remove(idx),
             ProjectScope::Profile => scoped.remove(idx),
@@ -731,6 +740,8 @@ pub fn remove_guarded(
             path: entry.path.clone(),
             before,
             after: effective_in(scope, shared, global, scoped, &entry.path),
+            access_before,
+            access_after: effective_access_in(scope, shared, global, scoped, &entry.path),
         };
         guard(&entry, &change)?;
         Ok((entry, Some(change)))
@@ -767,6 +778,7 @@ pub fn update_overrides_with_effect(
             })?;
         let path = list[idx].path.clone();
         let before = effective_in(scope, shared, global, scoped, &path);
+        let access_before = effective_access_in(scope, shared, global, scoped, &path);
         let entry = match scope {
             ProjectScope::Global => &mut global[idx],
             ProjectScope::Profile => &mut scoped[idx],
@@ -777,6 +789,8 @@ pub fn update_overrides_with_effect(
             path,
             before,
             after: effective_in(scope, shared, global, scoped, &entry.path),
+            access_before,
+            access_after: effective_access_in(scope, shared, global, scoped, &entry.path),
         };
         Ok((entry, change))
     })
@@ -817,11 +831,13 @@ pub struct EffectiveChange {
     pub path: String,
     pub before: PluginValues,
     pub after: PluginValues,
+    pub access_before: McpAccess,
+    pub access_after: McpAccess,
 }
 
 impl EffectiveChange {
     pub fn is_noop(&self) -> bool {
-        self.before == self.after
+        self.before == self.after && self.access_before == self.access_after
     }
 
     /// Plugin ids with the setting keys whose effective value differs.
@@ -854,8 +870,32 @@ fn effective_in(
     profile: &[Project],
     path: &str,
 ) -> PluginValues {
+    effective_project(scope, shared, global, profile, path)
+        .map(|project| project.overrides.plugin_settings.clone())
+        .unwrap_or_default()
+}
+
+fn effective_access_in(
+    scope: ProjectScope,
+    shared: bool,
+    global: &[Project],
+    profile: &[Project],
+    path: &str,
+) -> McpAccess {
+    effective_project(scope, shared, global, profile, path)
+        .map(|project| project.overrides.mcp_access)
+        .unwrap_or_default()
+}
+
+fn effective_project<'a>(
+    scope: ProjectScope,
+    shared: bool,
+    global: &'a [Project],
+    profile: &'a [Project],
+    path: &str,
+) -> Option<&'a Project> {
     let key = canonical_key(path);
-    let selected = if shared {
+    if shared {
         match scope {
             ProjectScope::Global => global
                 .iter()
@@ -873,10 +913,7 @@ fn effective_in(
                     .iter()
                     .find(|project| canonical_key(&project.path) == key)
             })
-    };
-    selected
-        .map(|project| project.overrides.plugin_settings.clone())
-        .unwrap_or_default()
+    }
 }
 
 /// Look up the merged-registry entry (profile shadows global) whose path

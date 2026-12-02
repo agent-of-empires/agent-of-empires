@@ -320,10 +320,12 @@ pub struct CreateSessionBody {
     /// Persisted replay key, retained until the created row is hard-deleted.
     #[serde(default)]
     pub idempotency_key: Option<String>,
-    /// Make the new session a sub-session of this one, in its group. Sessions nest one
-    /// level deep, so the parent cannot itself be a sub-session.
+    /// Make the new session a sub-session of this one. Its group defaults to the parent's.
     #[serde(default)]
     pub parent_session_id: Option<String>,
+    /// The new session's own `mcp.access` level; absent means `inherit`.
+    #[serde(default)]
+    pub mcp_access: Option<crate::McpAccess>,
     /// Set on a retry: the `create_boot_id` of the daemon the first attempt went to. A
     /// daemon that does not know the key and did not take that attempt cannot tell
     /// whether it ran, so it refuses rather than run it, and its hooks, again.
@@ -1148,6 +1150,11 @@ impl<'de> Deserialize<'de> for UpdateGroupBody {
 }
 
 #[derive(Serialize, Deserialize)]
+pub struct UpdateMcpAccessBody {
+    pub mcp_access: crate::McpAccess,
+}
+
+#[derive(Serialize, Deserialize)]
 pub struct MoveSessionGroupOutcome {
     pub previous_group: String,
 }
@@ -1594,6 +1601,9 @@ pub struct SessionResponse {
     pub diff_base_generation: u64,
     #[serde(default)]
     pub is_sandboxed: bool,
+    /// The session's own `mcp.access` layer; `inherit` defers to its project, profile or the global setting.
+    #[serde(default, skip_serializing_if = "crate::McpAccess::is_inherit")]
+    pub mcp_access: crate::McpAccess,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_container_name: Option<String>,
     /// Negative so older daemon rows decode as repositories.

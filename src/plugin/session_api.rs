@@ -554,6 +554,7 @@ async fn admit_and_create(
             .as_ref()
             .map(|t| (t.text.clone(), crate::daemon::PromptOrigin::Plugin)),
         parent_session_id: None,
+        mcp_access: None,
         acp_mode_id: req.mode_id.clone(),
         view: crate::session::View::Structured,
         agent_name: None,

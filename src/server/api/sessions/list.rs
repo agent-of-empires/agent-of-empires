@@ -533,6 +533,9 @@ pub(crate) struct SessionFilter {
     pub scope: Option<crate::session::SessionScope>,
     pub group: Option<String>,
     pub children_of: Option<String>,
+    /// `(profile, id)` pairs a row must match, so a session that moved profile since they were
+    /// read does not pass on its id alone.
+    pub ids: Option<std::collections::BTreeSet<(String, String)>>,
 }
 
 impl SessionFilter {
@@ -551,6 +554,10 @@ impl SessionFilter {
             .children_of
             .as_deref()
             .is_none_or(|parent| row.parent_session_id.as_deref() == Some(parent))
+            && self
+                .ids
+                .as_ref()
+                .is_none_or(|ids| ids.contains(&(row.profile.clone(), row.id.clone())))
     }
 }
 
@@ -1569,6 +1576,7 @@ mod workspace_ordering_tests {
             diff_base_generation: 0,
             worktree_created_at: None,
             is_sandboxed: false,
+            mcp_access: aoe_daemon_client::McpAccess::Inherit,
             sandbox_container_name: None,
             outside_repository: false,
             scratch: false,
