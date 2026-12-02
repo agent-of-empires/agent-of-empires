@@ -1450,9 +1450,7 @@ impl SessionService {
             None => true,
         };
         let outcome = if !receiver_ready {
-            Err(crate::acp::supervisor::SupervisorError::SpawnCancelled(
-                id.into(),
-            ))
+            Err(crate::acp::supervisor::SupervisorError::spawn_cancelled(id))
         } else {
             match published.disposition {
                 crate::acp::supervisor::PromptDisposition::Forward => match &receiver {
@@ -2488,6 +2486,37 @@ impl SessionService {
         })
     }
 
+    /// Whether an event that bears a status (`status_policy`, as the live listener filters) has
+    /// a seq in `(after, upto]`, where `upto` is the `last_seq` of the fold being judged: a later
+    /// event isn't in that fold's projection. A read that fails answers false, so a Retry's
+    /// Starting holds until a status-bearing frame, its rollback, or the next recovery moves it.
+    pub(crate) async fn reports_status_after(&self, id: &str, after: u64, upto: u64) -> bool {
+        const PAGE: usize = 256;
+        let store = Arc::clone(&self.acp_event_store);
+        let sid = id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let mut since = after;
+            while since < upto {
+                let page = store.replay_page(&sid, since, Some(PAGE));
+                if page
+                    .events
+                    .iter()
+                    .take_while(|(seq, _)| *seq <= upto)
+                    .any(|(_, event)| crate::server::acp_events::status_policy(event).is_some())
+                {
+                    return true;
+                }
+                match page.last_scanned_seq {
+                    Some(last) if page.has_more && last > since => since = last,
+                    _ => return false,
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false)
+    }
+
     /// The sidebar status projected at `seq`, for a frame published while the
     /// control cache was cold or behind, so no status rode with it.
     ///
@@ -3146,6 +3175,8 @@ const TERMINAL_INITIAL_TURN_READY_BUDGET: std::time::Duration = std::time::Durat
 pub(crate) enum TerminalPromptBlocker {
     FolderNotTrusted,
     BypassNotAccepted,
+    /// A status rule shows the agent on a dialog or question for a person.
+    AgentWaiting,
     /// A person's unsent text is in the input box.
     InputLineBusy,
 }
@@ -3170,6 +3201,7 @@ impl TerminalPromptBlocker {
         match self {
             Self::FolderNotTrusted => "agent_folder_not_trusted",
             Self::BypassNotAccepted => "agent_bypass_not_accepted",
+            Self::AgentWaiting => "agent_waiting",
             Self::InputLineBusy => crate::daemon::ApiErrorCode::InputLineBusy.as_str(),
         }
     }
@@ -3187,6 +3219,10 @@ impl std::fmt::Display for TerminalPromptBlocker {
             Self::BypassNotAccepted => f.write_str(
                 "Claude Code is asking you to accept Bypass Permissions mode, so the prompt was not \
                  typed. Open the session once and accept it.",
+            ),
+            Self::AgentWaiting => f.write_str(
+                "The agent is waiting on a dialog or question in its terminal, so the prompt was not \
+                 typed. Answer it in the session, then send the prompt.",
             ),
             Self::InputLineBusy => f.write_str(
                 "The agent's input box holds text someone typed and has not sent, so the prompt \
@@ -3216,16 +3252,33 @@ fn pane_accepts_automatic_input(
     if instance.input_line_of(&capture) == crate::tmux::InputLine::Draft {
         return Err(TerminalPromptBlocker::InputLineBusy.into());
     }
+    let markers = instance.ready_markers();
+    if markers.is_empty() {
+        // No marker says the box is drawn, but a status rule can still show the
+        // agent parked on a question for a person: never type into that.
+        if let Some((Some(crate::session::Status::Waiting), _)) = instance.detect_pane_now(
+            &instance.source_profile,
+            tmux,
+            Some((&capture, 0)),
+            Some(pane),
+        ) {
+            return Err(TerminalPromptBlocker::AgentWaiting.into());
+        }
+        // No marker says the box is drawn, so the caller's own wait stood in for it.
+        return Ok(true);
+    }
     let screen = screen.to_lowercase();
-    Ok(instance
-        .ready_markers()
-        .iter()
-        .any(|marker| screen.contains(marker)))
+    Ok(markers.iter().any(|marker| screen.contains(marker)))
 }
+
+/// How long an agent without a ready marker gets to draw its input box before
+/// the prompt is typed anyway.
+const MARKERLESS_READY_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Blocks until the terminal session's agent process is up (alive pane, not a
 /// bare shell) and its ready marker is showing. An agent without a ready marker
-/// is refused: stable output alone cannot tell a prompt from a dialog.
+/// cannot say when its box is drawn, so it holds [`MARKERLESS_READY_WAIT`] to
+/// start instead.
 fn wait_for_terminal_agent(instance: &Instance, budget: std::time::Duration) -> anyhow::Result<()> {
     // A shell or wrapper has no agent readiness signal; typing the prompt there
     // would run it as a command. A plugin launch stores its declared command, so
@@ -3235,17 +3288,71 @@ fn wait_for_terminal_agent(instance: &Instance, budget: std::time::Duration) -> 
         "initial prompts are only typed into a known agent"
     );
     let markers = instance.ready_markers();
-    anyhow::ensure!(
-        !markers.is_empty(),
-        "this agent has no ready marker, so the prompt is not typed"
-    );
     let deadline = std::time::Instant::now() + budget;
-    // A probe error is "not ready yet" while the pane is still starting; the
-    // last one is reported only when the budget runs out.
+    if markers.is_empty() {
+        let grace = budget.min(MARKERLESS_READY_WAIT);
+        let started = std::time::Instant::now();
+        wait_for_running_agent(instance, grace)?;
+        // A live process is not a drawn input box: hold the rest of the
+        // allowance so keys are not dropped while the agent is still starting.
+        std::thread::sleep(grace.saturating_sub(started.elapsed()));
+    } else {
+        // A probe error is "not ready yet" while the pane is still starting; the
+        // last one is reported only when the budget runs out.
+        loop {
+            let probe =
+                crate::server::api::sessions::ready_agent_session_for_automatic_input(instance);
+            if matches!(probe, Ok(Some(_))) {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(match probe {
+                    Err(error) => error.context(format!(
+                        "the agent was not running within {}s",
+                        budget.as_secs()
+                    )),
+                    Ok(_) => {
+                        anyhow::anyhow!("the agent was not running within {}s", budget.as_secs())
+                    }
+                });
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let tmux = instance.tmux_session()?;
+        let ready = tmux
+            .wait_until_ready_unless(remaining, &markers, |screen| {
+                TerminalPromptBlocker::detect(&instance.tool, screen)
+            })
+            .map_err(anyhow::Error::from)?;
+        anyhow::ensure!(
+            ready,
+            "the agent was not ready within {}s",
+            budget.as_secs()
+        );
+    }
+    let tmux = instance.tmux_session()?;
+    // A person's draft is "not yet" too, until the budget runs out.
+    if let Some(pane) =
+        crate::server::api::sessions::ready_agent_pane_for_automatic_input(instance)?
+    {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if !instance.wait_for_input_line(&tmux, &pane, remaining) {
+            return Err(TerminalPromptBlocker::InputLineBusy.into());
+        }
+    }
+    Ok(())
+}
+
+/// Waits `budget` for a markerless agent to be running. Nothing here proves the
+/// box is drawn, so the caller holds its own grace after this returns.
+fn wait_for_running_agent(instance: &Instance, budget: std::time::Duration) -> anyhow::Result<()> {
+    let deadline = std::time::Instant::now() + budget;
     loop {
+        // A probe error is "not ready yet" while the pane is still starting.
         let probe = crate::server::api::sessions::ready_agent_session_for_automatic_input(instance);
         if matches!(probe, Ok(Some(_))) {
-            break;
+            return Ok(());
         }
         if std::time::Instant::now() >= deadline {
             return Err(match probe {
@@ -3258,28 +3365,6 @@ fn wait_for_terminal_agent(instance: &Instance, budget: std::time::Duration) -> 
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
-    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-    let tmux = instance.tmux_session()?;
-    let ready = tmux
-        .wait_until_ready_unless(remaining, &markers, |screen| {
-            TerminalPromptBlocker::detect(&instance.tool, screen)
-        })
-        .map_err(anyhow::Error::from)?;
-    anyhow::ensure!(
-        ready,
-        "the agent was not ready within {}s",
-        budget.as_secs()
-    );
-    // A person's draft is "not yet" too, until the budget runs out.
-    if let Some(pane) =
-        crate::server::api::sessions::ready_agent_pane_for_automatic_input(instance)?
-    {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if !instance.wait_for_input_line(&tmux, &pane, remaining) {
-            return Err(TerminalPromptBlocker::InputLineBusy.into());
-        }
-    }
-    Ok(())
 }
 
 /// Whether `current` is the same turn of the same launch as `waited`.
@@ -3903,6 +3988,15 @@ mod tests {
         let created =
             crate::server::session_spawn::spawn_structured_session(&state.session_service, spec)
                 .await;
+        // Kills the launched pane before `home` drops, even on a failed assertion; otherwise its
+        // tmux server outlives the test process.
+        let _sessions: Vec<_> = storage
+            .load()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|row| row.tmux_session().ok())
+            .map(|session| crate::tmux::test_helpers::TmuxTestSession::from_name(session.name()))
+            .collect();
         assert!(
             launched.exists(),
             "on_launch did not run: {:?}",
@@ -5453,6 +5547,11 @@ mod tests {
         if remain_on_exit {
             crate::tmux::utils::append_remain_on_exit_args(&mut args, &name);
         }
+        let _diag = crate::test_diag::on_panic(
+            "start_terminal_pane",
+            crate::tmux::test_helpers::server_state,
+        );
+        crate::tmux::test_helpers::settle_server();
         let status = crate::tmux::tmux_command()
             .args(args)
             .status()
@@ -5846,6 +5945,8 @@ mod tests {
             ("unknown-first", "claude", 3_000, Then::KillFirst, true),
             ("initial-empty", "claude", 0, Then::ClearFirst, true),
             ("initial-unknown", "claude", 0, Then::KillFirst, true),
+            // A zero budget still reads once, so a draft refuses rather than reading as unknown.
+            ("zero-budget-draft", "claude", 0, Then::Leave, false),
         ] {
             let mut inst = terminal_turn_instance(&format!("sess-wait-{name}"), name, "unused");
             inst.tool = tool.into();
@@ -5908,7 +6009,8 @@ mod tests {
                 }
             }
             // A first read loads the detection manifest; the budget measures only the wait.
-            let _ = inst.input_line_in(&session, &pane_id);
+            let _ =
+                inst.input_line_in(&session, &pane_id, &crate::tmux::TmuxCommandDeadline::new());
             let got = inst.wait_for_input_line(
                 &session,
                 &pane_id,
@@ -6375,11 +6477,23 @@ mod tests {
                 .session_service
                 .clone();
             let budget = std::time::Duration::from_secs(10);
-            // The mutation lands while the drain polls for the missing pane; the
-            // pane comes up after it, so the wait succeeds against a changed row.
-            let (retry, pane) = tokio::join!(
+            // The pane is up before the drain but shows no ready marker until
+            // the gate exists, which is created only after the mutation.
+            let gate_dir = tempfile::tempdir().unwrap();
+            let gate = gate_dir.path().join("go");
+            let pane = start_terminal_pane(
+                &inst,
+                &format!(
+                    "until [ -f '{}' ]; do sleep 0.02; done; {READY_AGENT_SCRIPT}",
+                    gate.display()
+                ),
+                false,
+            );
+            let (retry, ()) = tokio::join!(
                 service.drain_terminal_initial_turn_once(&id, budget),
                 async {
+                    // Polled first, the drain has claimed and read the row.
+                    assert!(service.pending_drains.lock().unwrap().contains(&id));
                     change(
                         service
                             .instances
@@ -6389,10 +6503,10 @@ mod tests {
                             .find(|i| i.id == id)
                             .expect("row"),
                     );
-                    start_terminal_pane(&inst, READY_AGENT_SCRIPT, false)
+                    std::fs::write(&gate, "").unwrap();
                 },
             );
-            assert!(!retry, "{case}");
+            assert!(!retry, "{case}: the wait failed:\n{}", pane_text(&pane));
             assert!(!pane_text(&pane).contains("must-not-be-typed"), "{case}");
             let turn = pending_turn(&service, &id).await.expect("turn is kept");
             assert!(turn.error.is_none(), "{case}");
@@ -6481,36 +6595,115 @@ mod tests {
         assert!(!pane_text(&pane).contains("typed-once"));
     }
 
-    /// An agent with no ready marker cannot tell a prompt from a dialog, so
-    /// nothing is typed into its stable pane and the failure is recorded.
+    /// An agent with no ready marker gets a default wait for its input box, then
+    /// the prompt is typed: nothing else can say when the box is drawn.
     #[tokio::test]
     #[serial_test::serial]
-    async fn terminal_initial_turn_is_refused_for_an_agent_without_a_ready_marker() {
+    async fn terminal_initial_turn_is_typed_for_an_agent_without_a_ready_marker() {
         if !crate::tmux::is_tmux_available() {
             return;
         }
         let _app_dir = crate::session::test_support::isolate_app_dir();
-        let mut inst = terminal_turn_instance("sess-no-marker", "term-no-marker", "must-not-type");
+        let mut inst = terminal_turn_instance("sess-no-marker", "term-no-marker", "typed-anyway");
         inst.tool = "gemini".into();
         assert!(crate::agents::ready_markers("gemini").is_empty());
-        let pane = start_terminal_pane(
-            &inst,
-            "echo 'Do you trust this folder? (y/n) [stable dialog]'; exec cat",
-            false,
-        );
+        let pane = start_terminal_pane(&inst, "exec cat", false);
         let service = crate::server::test_support::build_test_app_state(vec![inst])
             .session_service
             .clone();
 
         service
-            .drain_terminal_initial_turn_within("sess-no-marker", std::time::Duration::from_secs(5))
+            .drain_terminal_initial_turn_within(
+                "sess-no-marker",
+                std::time::Duration::from_millis(500),
+            )
+            .await;
+
+        assert!(pane_text(&pane).contains("typed-anyway"));
+        assert!(pending_turn(&service, "sess-no-marker").await.is_none());
+    }
+
+    /// A markerless prompt is not typed as soon as the process exists: the
+    /// acceptance check runs only once the startup allowance has elapsed, and
+    /// the pane holds no prompt before then.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_markerless_turn_holds_its_startup_grace_before_typing() {
+        if !crate::tmux::is_tmux_available() {
+            return;
+        }
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let mut inst = terminal_turn_instance("sess-grace", "term-grace", "typed-after-grace");
+        inst.tool = "gemini".into();
+        let pane = start_terminal_pane(&inst, "exec cat", false);
+        let service = crate::server::test_support::build_test_app_state(vec![inst])
+            .session_service
+            .clone();
+
+        let started = std::time::Instant::now();
+        let (seen, observed) = std::sync::mpsc::channel();
+        let session_name = pane.name().to_string();
+        crate::tmux::test_helpers::on_screen_captured(
+            &crate::tmux::test_helpers::only_pane_id(&session_name),
+            move || {
+                let screen = crate::tmux::Session::from_name(&session_name)
+                    .capture_pane(20)
+                    .expect("capture pane");
+                let _ = seen.send((started.elapsed(), screen));
+            },
+        );
+
+        service
+            .drain_terminal_initial_turn_within("sess-grace", std::time::Duration::from_secs(10))
+            .await;
+
+        let (elapsed, before_typing) = observed
+            .recv()
+            .expect("the automatic-input check runs before typing");
+        assert!(
+            elapsed >= MARKERLESS_READY_WAIT,
+            "typed after only {elapsed:?}"
+        );
+        assert!(!before_typing.contains("typed-after-grace"));
+        assert!(pane_text(&pane).contains("typed-after-grace"));
+    }
+
+    /// Gemini's first-run folder-trust dialog, in the lines its manifest reads.
+    const GEMINI_TRUST_SCRIPT: &str = concat!(
+        "printf '%s\\n' 'Do you trust the files in this folder?' ",
+        "'\u{2502} 1. Trust folder (recommended)' ",
+        "\"\u{2502} 2. Don't trust\"; exec cat",
+    );
+
+    /// A markerless agent's status rules still hold the prompt back at a
+    /// dialog, so the keys are never typed into the answer.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn terminal_initial_turn_is_refused_at_a_markerless_agents_dialog() {
+        if !crate::tmux::is_tmux_available() {
+            return;
+        }
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let mut inst = terminal_turn_instance("sess-dialog", "term-dialog", "must-not-type");
+        inst.tool = "gemini".into();
+        assert!(crate::agents::ready_markers("gemini").is_empty());
+        let pane = start_terminal_pane(&inst, GEMINI_TRUST_SCRIPT, false);
+        let service = crate::server::test_support::build_test_app_state(vec![inst])
+            .session_service
+            .clone();
+
+        service
+            .drain_terminal_initial_turn_within(
+                "sess-dialog",
+                std::time::Duration::from_millis(500),
+            )
             .await;
 
         assert!(!pane_text(&pane).contains("must-not-type"));
-        let turn = pending_turn(&service, "sess-no-marker")
+        let turn = pending_turn(&service, "sess-dialog")
             .await
             .expect("turn is kept");
-        assert!(turn.error.is_some_and(|e| e.contains("no ready marker")));
+        assert_eq!(turn.error_code.as_deref(), Some("agent_waiting"));
     }
 
     /// A plugin launch stores its declared command, so the automatic-input probe
@@ -6560,7 +6753,8 @@ ready_markers = ["ask anything"]
         assert!(inst.launches_agent_itself());
         assert_eq!(inst.ready_markers(), ["ask anything"]);
 
-        let _pane = start_terminal_pane(&inst, "echo 'ask anything'; exec sh", false);
+        let pane = start_terminal_pane(&inst, "echo 'ask anything'; exec sh", false);
+        wait_for_pane(&pane, |screen| screen.contains("ask anything"));
         assert!(
             crate::server::api::sessions::ready_agent_session_for_automatic_input(&inst)
                 .unwrap()

@@ -785,6 +785,45 @@ mod tests {
     }
 
     #[test]
+    fn retention_keeps_every_pinned_event_in_both_serde_shapes() {
+        let schema = events::Schema::new("acp").unwrap();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let conn = events::open(&tmp.path().join("acp.db"), &schema).unwrap();
+        for name in RETENTION_PINNED_EVENT_DISCRIMINANTS {
+            for (shape, json) in [
+                ("unit", format!("\"{name}\"")),
+                ("struct", format!("{{\"{name}\":{{}}}}")),
+            ] {
+                let topic = format!("{name}-{shape}");
+                events::insert_event(&conn, &schema, &topic, 1, &json, 1).unwrap();
+                for seq in 2..=5u64 {
+                    let filler = "{\"AgentMessageChunk\":{}}";
+                    events::insert_event(&conn, &schema, &topic, seq, filler, 1).unwrap();
+                }
+                events::prune_retention(
+                    &conn,
+                    &schema,
+                    &topic,
+                    2,
+                    RETENTION_PINNED_EVENT_DISCRIMINANTS,
+                );
+                let kept: Vec<u64> = events::scan(
+                    &conn,
+                    &schema,
+                    &topic,
+                    events::SeqBound::After(0),
+                    events::Order::Asc,
+                    None,
+                )
+                .into_iter()
+                .map(|(s, _)| s)
+                .collect();
+                assert_eq!(kept, vec![1, 4, 5], "{name} ({shape})");
+            }
+        }
+    }
+
+    #[test]
     fn record_is_idempotent_and_persisted_shapes_stay_readable() {
         let (tmp, store) = open_store(1000);
         store.record("s-1", 1, &user_prompt("hi")).unwrap();

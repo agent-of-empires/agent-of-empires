@@ -502,6 +502,11 @@ impl PluginHost {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn settings_revision_for_test(&self) -> u64 {
+        self.api.settings_revision()
+    }
+
     /// Emit `plugin.settings.changed` to each plugin whose settings a write
     /// just changed (#2897). Bumps the shared settings revision once, then
     /// sends `{revision, changed_keys}` to each plugin's live worker; a
@@ -1747,6 +1752,7 @@ mod tests {
             old,
             new,
             at: crate::time::Timestamp::parse_rfc3339("2026-10-03T12:00:00Z").unwrap(),
+            restores_prior: false,
         }
     }
 

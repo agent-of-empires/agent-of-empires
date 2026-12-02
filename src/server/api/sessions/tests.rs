@@ -5667,6 +5667,7 @@ async fn wait_until_left_starting_resolves_on_broadcast() {
             old: Status::Starting,
             new: Status::Waiting,
             at: crate::time::Timestamp::now(),
+            restores_prior: false,
         })
         .expect("the waiter must be subscribed before the transition");
 
@@ -11878,6 +11879,23 @@ async fn a_dropped_suggestion_create_frees_its_link() {
         })
     };
     assert_eq!(linked(), 1, "claimed while provisioning");
+    let link_rows = || {
+        host.with_suggestions_db(|conn, _| {
+            conn.prepare("SELECT holder, pending FROM suggestion_links")
+                .unwrap()
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        })
+    };
+    let before_second = link_rows();
+    let _diag = crate::test_diag::on_panic("dropped suggestion create", || {
+        format!(
+            "suggestion_links (holder, pending) before the second start: {before_second:?}, now: {:?}",
+            link_rows()
+        )
+    });
     let (status, starting) = post_create(&state, linked_body("second", None)).await;
     assert_eq!(status, axum::http::StatusCode::CONFLICT, "{starting}");
     assert_eq!(starting["error"], "already_started");

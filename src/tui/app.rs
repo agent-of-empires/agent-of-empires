@@ -481,6 +481,7 @@ impl App {
     /// Draw inside a synchronized update. The cursor is hidden first so an IME
     /// candidate window isn't dragged by transient cursor moves.
     fn draw(&mut self, terminal: &mut Terminal<TuiBackend>) -> Result<()> {
+        super::draw_rate::note_draw();
         // A visible caret (active embedded view, or live-send without an
         // overlay) strobes if hidden before every redraw.
         let embedded_active = self
@@ -705,6 +706,8 @@ impl App {
         crate::telemetry::spawn_process_start(crate::telemetry::Surface::Tui);
         crate::tui::telemetry::report_seen();
         let mut last_telemetry_seen = std::time::Instant::now();
+        // Previous iteration's deadline; a `continue` path can skip its repaint.
+        let mut unpainted_deadline: Option<std::time::Instant> = None;
 
         loop {
             // Paint the redraw now: clearing alone leaves a blank screen until the
@@ -723,6 +726,24 @@ impl App {
 
             // True for a preview too: it streams into the pane.
             let embedded_mounted = self.home.structured_preview.is_some();
+            let mut embedded_deadline = self
+                .home
+                .structured_preview
+                .as_ref()
+                .and_then(|v| v.next_deadline());
+
+            if unpainted_deadline.is_some_and(|d| d <= std::time::Instant::now()) {
+                if let Some(view) = self.home.structured_preview.as_mut() {
+                    view.tick();
+                }
+                self.draw(terminal)?;
+                embedded_deadline = self
+                    .home
+                    .structured_preview
+                    .as_ref()
+                    .and_then(|v| v.next_deadline());
+            }
+            unpainted_deadline = embedded_deadline;
 
             tokio::select! {
                 event = self.event_stream.as_mut().expect("event_stream missing").next() => {
@@ -1209,6 +1230,12 @@ impl App {
                         self.draw(terminal)?;
                 }
                 _ = refresh_interval.tick() => {}
+                _ = async {
+                    match embedded_deadline {
+                        Some(at) => tokio::time::sleep_until(at.into()).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {}
                 _ = preview_wake.notified() => {
                     woke_via_preview = true;
                 }
@@ -1485,13 +1512,11 @@ impl App {
             needs_full_refresh |= self.poll_structured_mount();
             self.drain_structured_paste().await;
 
-            // Same cadence keeps the embedded composer caret blinking.
             if let Some(view) = self.home.structured_preview.as_mut() {
-                let toast_changed = view.tick();
-                if toast_changed || last_spinner_redraw.elapsed() >= SPINNER_REDRAW_INTERVAL {
-                    last_spinner_redraw = std::time::Instant::now();
-                    needs_full_refresh = true;
-                }
+                // Another arm can win while the deadline has also elapsed; paint it once.
+                let deadline_elapsed =
+                    embedded_deadline.is_some_and(|d| d <= std::time::Instant::now());
+                needs_full_refresh |= view.tick() || deadline_elapsed;
             }
 
             // Live-send refreshes on every tick; preview wakes carry changed content.
@@ -3268,15 +3293,12 @@ impl App {
                 // Boot the pane at the size it will be shown at, so entering
                 // live send does not immediately reflow it.
                 let boot_size = self.home.live_send_boot_size();
-                if let Err(error) = self
+                if self
                     .home
                     .prepare_send_target(&id, target, message, boot_size)
+                    .is_err()
                 {
                     self.update_status = None;
-                    self.home.info_dialog = Some(crate::tui::dialogs::InfoDialog::new(
-                        "Send Failed",
-                        &error.to_string(),
-                    ));
                 }
             }
             Action::EnterLiveSend(id) => {
@@ -5203,7 +5225,7 @@ mod tests {
         ]);
 
         for deliver_result in [true, false] {
-            for agent in crate::agents::AGENTS {
+            for agent in crate::agents::native_agents() {
                 memo.seed(agent.name, false);
             }
             assert!(

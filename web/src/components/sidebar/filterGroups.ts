@@ -1,7 +1,6 @@
 import type { Workspace } from "../../lib/types";
 import {
   sidebarGroupHasLiveWorkspace,
-  UNGROUPED_GROUP_ID,
   type NestedSidebarGroup,
   type SidebarGroup,
   type SidebarWorkspaceView,
@@ -33,13 +32,11 @@ export function makeRowFilter(
 
 type RowFilter = ReturnType<typeof makeRowFilter>;
 
-/** Filters each group's rows and drops groups left empty. Under a repository the ungrouped rows have no header
- *  of their own, so no "Ungrouped" name to match. */
+/** Filters each group's rows and drops groups left empty. A headerless subgroup has no name of its own to match. */
 function filterLevel<G extends SidebarGroup>(groups: G[], keep: RowFilter, ...parentNames: string[]): G[] {
   return groups
     .map((g) => {
-      const names =
-        parentNames.length > 0 && g.id === UNGROUPED_GROUP_ID ? parentNames : [g.displayName, ...parentNames];
+      const names = g.headerless ? parentNames : [g.displayName, ...parentNames];
       return { ...g, workspaces: g.workspaces.filter((v) => keep(v, ...names)) };
     })
     .filter((g) => g.workspaces.length > 0);
@@ -55,14 +52,9 @@ export function filterNested(groups: NestedSidebarGroup[], keep: RowFilter): Nes
     .filter((ng) => ng.subgroups.length > 0);
 }
 
-/** The subgroups the Repository grouping renders: a collapsed repo hides every subgroup under it, and its
- *  ungrouped rows have no header to collapse them. */
+/** The subgroups the Repository grouping renders: a collapsed repo hides every subgroup under it. */
 export function visibleSubgroups(groups: NestedSidebarGroup[], expandAll: boolean): SidebarGroup[] {
-  return groups.flatMap((ng) =>
-    expandAll || !ng.repo.collapsed
-      ? ng.subgroups.map((sg) => (sg.id === UNGROUPED_GROUP_ID && sg.collapsed ? { ...sg, collapsed: false } : sg))
-      : [],
-  );
+  return groups.flatMap((ng) => (expandAll || !ng.repo.collapsed ? ng.subgroups : []));
 }
 
 /** Footer order: archived rows newest archived first, then snoozed rows soonest wake first, then the rest newest
