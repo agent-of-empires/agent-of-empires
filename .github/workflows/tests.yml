@@ -112,6 +112,8 @@ jobs:
           tool: cargo-nextest
       - name: Install runtime test prerequisites
         run: sudo apt-get update && sudo apt-get install -y tmux jq python3
+      - name: Check tmux
+        run: tmux -V
       - name: Install isolated namespace test prerequisites
         if: matrix.leg == 'core-rest' || matrix.leg == 'web-e2e'
         run: sudo apt-get install -y bubblewrap iproute2 apparmor
@@ -447,6 +449,8 @@ jobs:
         run: |
           command -v jq >/dev/null || brew install jq
           python3 --version
+      - name: Check tmux
+        run: tmux -V
       - uses: taiki-e/install-action@v2.90.8
         with:
           tool: cargo-nextest
