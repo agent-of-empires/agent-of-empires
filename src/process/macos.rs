@@ -1831,7 +1831,10 @@ pub(super) fn collect_pid_tree(pid: u32) -> Vec<u32> {
     pids
 }
 
-fn try_children_map(timeout: std::time::Duration) -> Option<HashMap<u32, Vec<u32>>> {
+fn try_children_map(
+    timeout: std::time::Duration,
+    deadline: Option<std::time::Instant>,
+) -> Option<(HashMap<u32, Vec<u32>>, bool)> {
     let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
 
     let Ok(Some(output)) = crate::process::run_with_timeout(
@@ -1846,6 +1849,9 @@ fn try_children_map(timeout: std::time::Duration) -> Option<HashMap<u32, Vec<u32
     }
 
     for line in String::from_utf8_lossy(&output.stdout).lines() {
+        if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+            return Some((children_map, false));
+        }
         let parts: Vec<&str> = line.split_whitespace().collect();
         if parts.len() >= 2 {
             if let (Ok(child_pid), Ok(ppid)) = (parts[0].parse::<u32>(), parts[1].parse::<u32>()) {
@@ -1854,7 +1860,7 @@ fn try_children_map(timeout: std::time::Duration) -> Option<HashMap<u32, Vec<u32
         }
     }
 
-    Some(children_map)
+    Some((children_map, true))
 }
 
 /// Capture holds audit tokens, not descriptors.
@@ -1863,7 +1869,9 @@ pub(super) fn descriptor_budget() -> usize {
 }
 
 pub(super) fn build_children_map() -> HashMap<u32, Vec<u32>> {
-    try_children_map(std::time::Duration::from_secs(5)).unwrap_or_default()
+    try_children_map(std::time::Duration::from_secs(5), None)
+        .map(|(map, _)| map)
+        .unwrap_or_default()
 }
 
 /// `pid`'s descendants, or `None` when the process table could not be read.
@@ -1872,10 +1880,13 @@ pub(super) fn collect_descendant_pids(
     deadline: std::time::Instant,
 ) -> Option<(Vec<u32>, bool)> {
     let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-    let children_map = try_children_map(remaining.min(std::time::Duration::from_secs(5)))?;
+    let (children_map, parsed) = try_children_map(
+        remaining.min(std::time::Duration::from_secs(5)),
+        Some(deadline),
+    )?;
     let mut pids = vec![pid];
-    super::collect_descendants_from_map(pid, &children_map, &mut pids);
-    Some((pids, true))
+    let walked = super::collect_descendants_until(pid, &children_map, Some(deadline), &mut pids);
+    Some((pids, parsed && walked))
 }
 
 /// One `ps -A -ww -E -o command=` fork deciding, for each candidate `i`,

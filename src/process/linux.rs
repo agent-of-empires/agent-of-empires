@@ -2588,10 +2588,10 @@ pub(super) fn collect_descendant_pids(
     pid: u32,
     deadline: std::time::Instant,
 ) -> Option<(Vec<u32>, bool)> {
-    let (children_map, complete) = read_children_map(deadline)?;
+    let (children_map, read_complete) = read_children_map(deadline)?;
     let mut pids = vec![pid];
-    super::collect_descendants_from_map(pid, &children_map, &mut pids);
-    Some((pids, complete))
+    let walked = super::collect_descendants_until(pid, &children_map, Some(deadline), &mut pids);
+    Some((pids, read_complete && walked))
 }
 
 /// One `/proc` walk deciding, for each candidate `i`, whether a live process

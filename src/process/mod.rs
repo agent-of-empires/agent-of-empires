@@ -1179,21 +1179,36 @@ pub fn reset_signals_on_exec(cmd: &mut Command) {
     }
 }
 
-/// Recursively collect all descendant PIDs of `pid` using a pre-built
-/// parent -> children map. Shared by the per-OS `collect_pid_tree`
-/// implementations, which each build the map their own way (a `/proc`
-/// scan on Linux, a `ps` parse on macOS).
+/// Collect all descendant PIDs of `pid` using a pre-built parent -> children map.
+/// Shared by the per-OS `collect_pid_tree` implementations, which each build the map
+/// their own way (a `/proc` scan on Linux, a `ps` parse on macOS).
 fn collect_descendants_from_map(
     pid: u32,
     children_map: &HashMap<u32, Vec<u32>>,
     pids: &mut Vec<u32>,
 ) {
-    if let Some(children) = children_map.get(&pid) {
-        for &child_pid in children {
-            pids.push(child_pid);
-            collect_descendants_from_map(child_pid, children_map, pids);
+    collect_descendants_until(pid, children_map, None, pids);
+}
+
+/// Parent-first walk that stops at `deadline`, keeping what it found.
+/// False when the deadline cut it short.
+fn collect_descendants_until(
+    pid: u32,
+    children_map: &HashMap<u32, Vec<u32>>,
+    deadline: Option<Instant>,
+    pids: &mut Vec<u32>,
+) -> bool {
+    let mut stack = vec![pid];
+    while let Some(parent) = stack.pop() {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return false;
+        }
+        for &child in children_map.get(&parent).into_iter().flatten().rev() {
+            pids.push(child);
+            stack.push(child);
         }
     }
+    true
 }
 
 /// The live shell PID in the exact session’s first pane, the agent pane.
@@ -3975,6 +3990,32 @@ finally:
             pids.sort_unstable();
             assert_eq!(pids, expected, "{edges:?}");
         }
+    }
+
+    #[test]
+    fn an_expired_deadline_stops_the_descendant_walk_as_incomplete() {
+        let children_map: HashMap<u32, Vec<u32>> =
+            HashMap::from([(100, vec![101, 102]), (101, vec![103])]);
+        let mut pids = vec![100];
+        let walked = collect_descendants_until(
+            100,
+            &children_map,
+            Some(Instant::now() - Duration::from_secs(1)),
+            &mut pids,
+        );
+        assert!(!walked);
+        assert_eq!(pids, [100]);
+
+        let mut pids = vec![100];
+        let far = Some(Instant::now() + Duration::from_secs(60));
+        assert!(collect_descendants_until(
+            100,
+            &children_map,
+            far,
+            &mut pids
+        ));
+        pids.sort_unstable();
+        assert_eq!(pids, [100, 101, 102, 103]);
     }
 
     #[test]
