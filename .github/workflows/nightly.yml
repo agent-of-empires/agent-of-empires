@@ -166,7 +166,7 @@ jobs:
       tag: nightly
 
   # Test legs for platforms and tmux versions the per-PR suite does not cover.
-  # They gate nothing here; the release gate lists the same legs (#6337).
+  # They publish nothing and gate nothing here.
   arm64-tests:
     name: Tests (linux arm64)
     if: github.repository == 'agent-of-empires/agent-of-empires'
@@ -228,6 +228,9 @@ jobs:
         with:
           path: ${{ runner.temp }}/tmux
           key: tmux-${{ matrix.tmux }}-${{ runner.os }}-${{ runner.arch }}
+      # The cached tmux links libevent and ncurses dynamically, so install them on every run.
+      - name: Install tmux libraries
+        run: sudo apt-get update && sudo apt-get install -y build-essential bison libevent-dev libncurses-dev pkg-config
       - name: Build tmux ${{ matrix.tmux }}
         if: steps.tmux-cache.outputs.cache-hit != 'true'
         env:
@@ -235,8 +238,6 @@ jobs:
           TMUX_SHA256: ${{ matrix.sha256 }}
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y build-essential bison libevent-dev libncurses-dev pkg-config
           cd "$RUNNER_TEMP"
           curl -fsSLO --retry 5 --retry-all-errors --retry-delay 3 "https://github.com/tmux/tmux/releases/download/${TMUX_VERSION}/tmux-${TMUX_VERSION}.tar.gz"
           echo "${TMUX_SHA256}  tmux-${TMUX_VERSION}.tar.gz" | sha256sum -c -
