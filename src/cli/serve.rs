@@ -1110,6 +1110,9 @@ fn read_passphrase_line(mut input: impl std::io::BufRead) -> Result<String> {
     if value.trim().is_empty() {
         bail!("--passphrase-stdin read an empty passphrase from stdin");
     }
+    if value.contains(['\r', '\0']) {
+        bail!("--passphrase-stdin passphrase must not contain a carriage return or NUL byte");
+    }
     Ok(value.to_string())
 }
 
@@ -3794,8 +3797,9 @@ mod tests {
             ("secret\n", Some("secret")),
             ("secret\r\n", Some("secret")),
             ("secret", Some("secret")),
-            ("pw\r\r\n", Some("pw\r")),
-            ("pw\r", Some("pw\r")),
+            ("pw\r\r\n", None),
+            ("pw\r", None),
+            ("a\0b\n", None),
             ("a b \nignored\n", Some("a b ")),
             ("", None),
             ("\n", None),
