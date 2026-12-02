@@ -107,7 +107,6 @@ jobs:
         with:
           manifest-key: test-${{ matrix.leg }}
       - uses: taiki-e/install-action@v2.90.8
-        if: matrix.leg == 'core-rest'
         with:
           tool: cargo-nextest
       - name: Install runtime test prerequisites
@@ -189,8 +188,8 @@ jobs:
         run: |
           export PATH="$RUNNER_TEMP/tmux-vt/bin:$PATH"
           test "$(tmux -V)" = 'tmux 3.8'
-          cargo test --features web,e2e-tests --test e2e -- \
-            live_vt_revocation_e2e::stale_pending_vt_arm_is_fenced_after_disconnect --exact
+          cargo nextest run --features web,e2e-tests --test e2e --no-tests=fail \
+            -E 'test(=live_vt_revocation_e2e::stale_pending_vt_arm_is_fenced_after_disconnect)'
       # Run Web-only regressions omitted by core-rest. Keep e2e-tests to reuse
       # this leg's artifacts, and filter library tests instead of rerunning
       # the full suite.
@@ -302,8 +301,8 @@ jobs:
       - name: Cargo test (bare core, selected e2e)
         if: matrix.leg == 'bare-core' && github.event_name != 'push'
         run: |
-          cargo test --no-default-features --features vendored,e2e-tests --test e2e -- \
-            --test-threads=3 cli:: new_session::
+          cargo nextest run --no-default-features --features vendored,e2e-tests --test e2e \
+            --no-tests=fail --test-threads=3 -E 'test(cli::) | test(new_session::)'
       # Folded in from a former standalone `hook-privdrop` job. That job existed
       # only to build a lib test binary it could re-run under sudo, which meant a
       # third full compile of the crate at a third feature set (~1.7 min) plus
@@ -484,7 +483,7 @@ jobs:
       - name: Cargo test (macOS, daemon-only CLI reads)
         run: cargo nextest run --features e2e-tests --test integration -E 'test(cli_read_daemon::)' --no-fail-fast
       - name: Cargo test (macOS, acp live-daemon e2e)
-        run: cargo test --features e2e-tests --test e2e -- acp_ --test-threads=1 --nocapture
+        run: cargo nextest run --features e2e-tests --test e2e --no-tests=fail --no-capture -E 'test(acp_)'
 
   vitest:
     name: Vitest
