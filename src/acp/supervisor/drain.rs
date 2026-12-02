@@ -161,6 +161,8 @@ impl<S: BroadcastSink> Drain<S> {
                     session = %self.session_id,
                     "rate-limited; dropping worker handle without respawn"
                 );
+                // No reattach is left to run the carried prompts, so they end here.
+                self.end_carried_prompts(&lease);
                 self.drop_handle(&lease, None).await;
                 self.rate_limit_wake.notify_one();
                 return;
@@ -538,6 +540,31 @@ impl<S: BroadcastSink> Drain<S> {
         }
     }
 
+    /// Ends the lease's carried prompts with one `Stopped`, parking an
+    /// unwritten one in `orphan_stops` since the lease's debt would not survive.
+    fn end_carried_prompts(&self, lease: &Lease) {
+        let Some(carried) = lease.carried_prompts() else {
+            return;
+        };
+        let mut unwritten = false;
+        carried.end_turns(|| {
+            unwritten = !publish_next_persisted(
+                self.sink.as_ref(),
+                &self.next_seqs,
+                &self.session_id,
+                &Event::Stopped {
+                    reason: "user_stopped".into(),
+                },
+            )
+            .1;
+        });
+        if unwritten {
+            lock_recover(&self.orphan_stops)
+                .entry(self.session_id.clone())
+                .or_insert(false);
+        }
+    }
+
     fn report_control_loss(&self, lease: &Lease, client: &AcpClient, loss: ControlLoss) {
         if worker_registry::stop_requested(&self.session_id) {
             return;
@@ -548,27 +575,7 @@ impl<S: BroadcastSink> Drain<S> {
                 reason: "runner_control_lost".into(),
             });
         }
-        // No reattach is left to run the carried prompts, so they end here.
-        if let Some(carried) = lease.carried_prompts() {
-            let mut unwritten = false;
-            carried.end_turns(|| {
-                unwritten = !publish_next_persisted(
-                    self.sink.as_ref(),
-                    &self.next_seqs,
-                    &self.session_id,
-                    &Event::Stopped {
-                        reason: "user_stopped".into(),
-                    },
-                )
-                .1;
-            });
-            // The lease's debt would not survive a respawn or release.
-            if unwritten {
-                lock_recover(&self.orphan_stops)
-                    .entry(self.session_id.clone())
-                    .or_insert(false);
-            }
-        }
+        self.end_carried_prompts(lease);
         // Nothing continues unproxied: the next respawn relaunches the proxy.
         if loss.proxied && !self.restart_intended() {
             self.publish(Event::IntegrationLost {
@@ -2384,6 +2391,60 @@ mod tests {
                 .count();
             assert_eq!(crash_messages, usize::from(expect_crash_message), "{id}");
         }
+    }
+
+    /// A rate-limited end drops the worker without a reattach, so it ends the
+    /// carried prompts first; an unwritten `Stopped` stays owed past the lease.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_rate_limited_end_ends_the_carried_prompts() {
+        let (_home, _tmp) = isolate_home();
+        let id = "s-rl-carried";
+        let sink = VecSink::new();
+        let sup = Supervisor::new(sink.clone());
+        let carried = crate::acp::acp_client::CarriedPrompts::for_test(&["a", "b"]);
+        let lease = sup.test_install_stdio(id).await;
+        lease.set_carried_prompts(carried.clone());
+        let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(16);
+        let drain = sup.start_drain_task(id.into(), lease, inbound_rx, None);
+        inbound_tx
+            .send(Event::Stopped {
+                reason: "rate_limited".into(),
+            })
+            .await
+            .unwrap();
+        drop(inbound_tx);
+        tokio::time::timeout(Duration::from_secs(2), drain)
+            .await
+            .expect("drain task should exit within 2s of inbound close")
+            .unwrap();
+        let reasons: Vec<String> = sink
+            .frames
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(_, _, ev)| match ev {
+                Event::Stopped { reason } => Some(reason.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reasons, ["rate_limited", "user_stopped"]);
+        assert!(carried.is_empty());
+        assert!(!sup.workers.lock().await.contains_key(id));
+        assert!(lock_recover(&sup.orphan_stops).is_empty());
+
+        let id = "s-rl-carried-unwritten";
+        let (inner, _store, _rx, _store_tmp) = channel_sink();
+        let noop: Box<dyn FnOnce() + Send> = Box::new(|| {});
+        let sup = Supervisor::new(Arc::new(StoppedHook {
+            inner,
+            hook: std::sync::Mutex::new(Some(noop)),
+            fail_hooked_write: true,
+        }));
+        let lease = sup.test_install_stdio(id).await;
+        lease.set_carried_prompts(crate::acp::acp_client::CarriedPrompts::for_test(&["a"]));
+        recovery_test_drain(&sup, id).end_carried_prompts(&lease);
+        assert_eq!(lock_recover(&sup.orphan_stops).get(id), Some(&false));
     }
 
     /// A runner drops its control channel when a frame write takes over 2 s,
