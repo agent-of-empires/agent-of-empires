@@ -94,6 +94,17 @@ async fn drive_one_turn(client: &mut ManagedClient) -> Vec<Event> {
     panic!("prompt did not complete after the handshake");
 }
 
+async fn await_config_calls(path: &std::path::Path, count: usize) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::fs::read_to_string(path).map_or(0, |record| record.lines().count()) < count {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "expected {count} config calls"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 fn shim_env(
     record_path: &std::path::Path,
     load_session: bool,
@@ -415,6 +426,7 @@ async fn reset_reapplies_the_live_model_pick() {
             .await
             .expect("actual model switch settles before Fresh revokes its Current scope");
             client.reset_session("/clear").await.unwrap();
+            await_config_calls(&record_path, 5).await;
             let _ = client.shutdown().await;
 
             let recorded = std::fs::read_to_string(&record_path).unwrap_or_default();
@@ -476,15 +488,8 @@ async fn reset_reapplies_the_live_model_config_pick() {
                 .await
                 .unwrap();
             await_config_option(&mut client, "ultracode", "on").await;
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
-            while std::fs::read_to_string(&record_path).map_or(0, |r| r.lines().count()) < 4 {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "live picks never recorded"
-                );
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
             client.reset_session("/clear").await.unwrap();
+            await_config_calls(&record_path, 6).await;
             let _ = client.shutdown().await;
 
             let recorded = std::fs::read_to_string(&record_path).unwrap_or_default();
