@@ -181,11 +181,15 @@ impl Session {
                     acp_internal_error("native session is not established".into())
                 })?;
             let cancel_deadline = *shared.cancel_deadline.lock().unwrap();
-            // Carried and fallback prompts go first so later messages cannot overtake them.
-            let queued = self
-                .carried_prompts
-                .pop_front()
-                .or_else(|| self.pending_prompts.pop_front());
+            // Carried and fallback prompts go first so later messages cannot overtake them,
+            // but only after an adopted turn settles: a prompt sent now would supersede it.
+            let queued = if shared.adopted_turn_active.load(Ordering::Relaxed) {
+                None
+            } else {
+                self.carried_prompts
+                    .pop_front()
+                    .or_else(|| self.pending_prompts.pop_front())
+            };
             let cmd = match queued {
                 Some(prompt) => Some(ClientCmd::Prompt(prompt)),
                 None => tokio::select! {

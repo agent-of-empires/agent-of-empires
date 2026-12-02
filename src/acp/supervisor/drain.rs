@@ -4318,16 +4318,16 @@ mod tests {
                                 };
                                 stream.write_all(&write(barrier)).await.unwrap();
                             }
+                            // The adopted turn is still running, so the carried prompt
+                            // is held; this connection is severed once confirmed.
                             (ControlBody::ServerError { call_id: 1, error }, 2) => {
                                 assert_eq!(error.code, -32602);
                                 stream.write_all(&write(ready())).await.unwrap();
-                            }
-                            // The reattached worker sends the carried prompt once its
-                            // session is confirmed; this connection is then severed.
-                            (ControlBody::Prompt { .. }, 2) => {
-                                carried_sent[0].fetch_add(1, Ordering::SeqCst);
                                 sever_again_rx.take().unwrap().await.unwrap();
                                 break;
+                            }
+                            (ControlBody::Prompt { .. }, 2) => {
+                                carried_sent[0].fetch_add(1, Ordering::SeqCst);
                             }
                             (ControlBody::Prompt { .. }, 3) => {
                                 carried_sent[1].fetch_add(1, Ordering::SeqCst);
@@ -4472,12 +4472,13 @@ mod tests {
                     .collect::<Vec<_>>()
             );
             let deadline = std::time::Instant::now() + within;
-            while carried_sent[0].load(Ordering::SeqCst) == 0 {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "the reattached worker never sent the carried prompt: {}",
-                    progress()
-                );
+            while events()
+                .iter()
+                .filter(|event| matches!(event, Event::AcpSessionAssigned { .. }))
+                .count()
+                < 2
+            {
+                assert!(std::time::Instant::now() < deadline, "{}", progress());
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             sever_again_tx.send(()).unwrap();
@@ -4497,10 +4498,9 @@ mod tests {
             }
             // Observe silence beyond the idle grace after resume is committed.
             tokio::time::sleep(Duration::from_millis(400)).await;
-            // The carried prompt reached the runner once, before the second
-            // loss; the third connection does not resend it.
-            assert!(carried.is_empty());
-            assert_eq!(carried_sent[0].load(Ordering::SeqCst), 1);
+            // The adopted turn is still running: the carried prompt stays held.
+            assert!(!carried.is_empty());
+            assert_eq!(carried_sent[0].load(Ordering::SeqCst), 0);
             assert_eq!(carried_sent[1].load(Ordering::SeqCst), 0);
             assert!(stopped_reasons(&sink, id).is_empty());
             release_tx.send(()).unwrap();
@@ -4518,6 +4518,19 @@ mod tests {
                 );
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
+            // The carried prompt runs once, after the adopted turn settled.
+            let deadline = std::time::Instant::now() + within;
+            while carried_sent[1].load(Ordering::SeqCst) == 0 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the carried prompt never ran: {}",
+                    progress()
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(carried.is_empty());
+            assert_eq!(carried_sent[0].load(Ordering::SeqCst), 0);
+            assert_eq!(carried_sent[1].load(Ordering::SeqCst), 1);
             assert_eq!(launches.load(Ordering::SeqCst), 0, "no replacement");
             assert_eq!(accepts.load(Ordering::SeqCst), 4);
             assert!(control.signals().is_empty(), "{:?}", control.signals());

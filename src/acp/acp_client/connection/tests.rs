@@ -233,6 +233,190 @@ async fn cancel_under_flood() {
     let _ = tokio::join!(flood, agent, connection);
 }
 
+/// A reattach that adopts a turn already running on the runner settles it
+/// before the carried prompt behind it is sent, which would supersede it.
+#[tokio::test]
+async fn a_carried_prompt_waits_for_the_adopted_turn_to_settle() {
+    use super::super::lifecycle::TerminalClaim;
+    use crate::acp::control_protocol::{self, ControlBody, PromptOutcome};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let socket = crate::process::worker::control_socket_sibling(&tmp.path().join("s.sock"));
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let hello = ControlBody::Hello {
+        control_protocol_version: control_protocol::CONTROL_PROTOCOL_VERSION,
+        session_id: "s-adopted".into(),
+    };
+    let log = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+    let (b_sent_tx, b_sent_rx) = oneshot::channel::<()>();
+    let (done_tx, done_rx) = oneshot::channel::<()>();
+    let (peer_tx, peer_rx) = oneshot::channel();
+    let peer = tokio::spawn({
+        let log = Arc::clone(&log);
+        async move {
+            let (peer, _) = listener.accept().await.unwrap();
+            let (mut read, write) = tokio::io::split(peer);
+            let write = Arc::new(tokio::sync::Mutex::new(write));
+            control_protocol::write_frame(&mut *write.lock().await, &hello)
+                .await
+                .unwrap();
+            let _ = peer_tx.send(Arc::clone(&write));
+            let mut b_sent_tx = Some(b_sent_tx);
+            while let Some(frame) = control_protocol::read_frame(&mut read).await.unwrap() {
+                let reply = match frame {
+                    ControlBody::Initialize { .. } => ControlBody::Initialized {
+                        result: serde_json::json!({
+                            "protocolVersion": 1,
+                            "agentCapabilities": {},
+                            "_meta": {"aoe": {"proxy": {
+                                "plugin_id": "p", "protocol_version": 1, "primitive_schema_version": 2
+                            }}},
+                        }),
+                    },
+                    ControlBody::ResumeSession => ControlBody::SessionReady {
+                        acp_session_id: "native".into(),
+                        result: serde_json::json!({}),
+                        adapter_frames: 0,
+                    },
+                    ControlBody::Prompt { .. } => {
+                        log.lock().unwrap().push("carried prompt sent");
+                        if let Some(tx) = b_sent_tx.take() {
+                            let _ = tx.send(());
+                        }
+                        ControlBody::PromptStarted { prompt_req_id: 1 }
+                    }
+                    _ => continue,
+                };
+                control_protocol::write_frame(&mut *write.lock().await, &reply)
+                    .await
+                    .unwrap();
+            }
+            let _ = done_rx.await;
+        }
+    });
+    // The runner is mid-turn on the adopted prompt.
+    let prompt_in_flight = Arc::new(AtomicBool::new(true));
+    let (control, crate_side) = super::super::control::connect_runner_control_v3(
+        &socket,
+        "s-adopted".into(),
+        Arc::new(TerminalClaim::new()),
+        prompt_in_flight.clone(),
+    )
+    .await
+    .unwrap();
+    let carried = CarriedPrompts::for_test(&["b"]);
+    let (event_tx, mut event_rx) = mpsc::channel(256);
+    let (cmd_tx, cmd_rx) = mpsc::channel::<ClientCmd>(4);
+    let (ready_tx, ready_rx) = oneshot::channel::<Result<(), AcpError>>();
+    let cwd = tmp.path().to_path_buf();
+    let params = ConnectionParams {
+        pre_assignment: Arc::new(PreAssignment::new(false)),
+        carried_prompts: carried.clone(),
+        claude_home: None,
+        event_tx,
+        cmd_rx,
+        child: None,
+        pending_responders: Arc::new(Mutex::new(HashMap::new())),
+        resources: SessionResources {
+            fs_policy: Arc::new(FsPolicy::new(vec![cwd.clone()])),
+            terminals: TerminalManager::new(),
+            cwd,
+            label: "s-adopted".to_string(),
+            sandbox: None,
+        },
+        mode: ConnectMode::Resume {
+            acp_session_id: "native".into(),
+            in_flight_turn: true,
+            live_recovery: Some(tokio::time::Instant::now() + Duration::from_secs(30)),
+        },
+        ready_tx,
+        profile: &crate::acp::agent_profiles::GEMINI,
+        expected_agent: ExpectedAgent::Gemini,
+        proxy: Some(proxy_spec(ProxyCompat::default())),
+        source_profile: None,
+        default_effort: None,
+        default_model_config: Default::default(),
+        default_mode: None,
+        default_model: None,
+        mcp_servers: Vec::new(),
+        runner: Some(RunnerLink {
+            control,
+            state: Arc::new(SessionState::default()),
+            prompt_in_flight,
+        }),
+        cancellation: tokio_util::sync::CancellationToken::new(),
+        shutdown: tokio_util::sync::CancellationToken::new(),
+    };
+    let (read, write) = tokio::io::split(crate_side);
+    let transport = ByteStreams::new(write.compat_write(), read.compat());
+    let connection = tokio::spawn(run_connection_task(transport, params));
+    ready_rx.await.unwrap().expect("handshake ok");
+    let write = peer_rx.await.unwrap();
+    // The loop has parked on the adopted turn once it serves a command.
+    let (flushed_tx, flushed_rx) = oneshot::channel();
+    cmd_tx
+        .send(ClientCmd::FlushForTest(flushed_tx))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), flushed_rx)
+        .await
+        .expect("the loop waits for the adopted turn instead of sending the carried prompt")
+        .unwrap();
+    assert!(log.lock().unwrap().is_empty());
+    let complete = |id| ControlBody::PromptCompleted {
+        prompt_req_id: id,
+        outcome: PromptOutcome::Completed {
+            stop_reason: Some("end_turn".into()),
+        },
+    };
+    log.lock().unwrap().push("adopted turn completed");
+    control_protocol::write_frame(&mut *write.lock().await, &complete(7))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), b_sent_rx)
+        .await
+        .expect("the carried prompt is sent once the adopted turn settles")
+        .unwrap();
+    control_protocol::write_frame(&mut *write.lock().await, &complete(1))
+        .await
+        .unwrap();
+    let mut events = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while events
+            .iter()
+            .filter(|event| matches!(event, Event::Stopped { .. }))
+            .count()
+            < 2
+        {
+            events.push(event_rx.recv().await.expect("the connection is alive"));
+        }
+    })
+    .await
+    .expect("both turns end");
+    cmd_tx.send(ClientCmd::Shutdown).await.unwrap();
+    connection.await.unwrap();
+    let _ = done_tx.send(());
+    drop(write);
+    peer.abort();
+    assert_eq!(
+        *log.lock().unwrap(),
+        ["adopted turn completed", "carried prompt sent"]
+    );
+    let stopped: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Stopped { reason } => Some(reason.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        stopped,
+        ["prompt_complete", "prompt_complete"],
+        "{events:?}"
+    );
+    assert!(carried.is_empty());
+}
+
 /// A new adapter process clears the previous process's identity before it can
 /// report its own; a reattach to the surviving process keeps it.
 #[tokio::test]
