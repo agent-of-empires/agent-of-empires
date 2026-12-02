@@ -121,7 +121,7 @@ export interface WizardMockOptions {
   /** Per-profile settings keyed by the `?profile=` query param. */
   profileSettings?: Record<string, Record<string, unknown>>;
   docker?: boolean;
-  /** `/api/settings/schema` body; the dashboard reads it at boot and caches it. */
+  /** `/api/settings/schema` body; served when Settings opens and cached per page load. */
   schema?: unknown[];
   /** `/api/groups` body. */
   groups?: unknown[];
