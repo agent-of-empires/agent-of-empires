@@ -19,6 +19,9 @@ import { iPhone13 } from "./helpers/viewports";
 const composerBox = (page: Page) => page.getByRole("textbox", { name: /Send a message/i });
 const acpViewport = (page: Page) => page.getByTestId("acp-viewport");
 
+// A frame is ~16ms at 60fps, so this caps a stability wait near 10s.
+const MAX_STABLE_FRAMES = 600;
+
 /** The element's horizontal overflow, in px. */
 const overflowX = (locator: Locator) =>
   locator.evaluate((el) => (el as HTMLElement).scrollWidth - (el as HTMLElement).clientWidth);
@@ -390,7 +393,7 @@ test.describe("structured view conversation font size (coarse pointer)", () => {
 
     await page.setViewportSize({ width: 900, height: 800 });
     await expect.poll(() => fontSizeOf(body)).toBe("20px");
-    expect(await fontSizeOf(heading)).toBe("28.6px");
+    await expect.poll(() => fontSizeOf(heading)).toBe("28.6px");
   });
 });
 
@@ -503,6 +506,29 @@ test.describe("tool run folding", () => {
         return Math.round(distance);
       })
       .toBe(px);
+
+  // Resolves with the locator's y once it is unchanged across two frames. A fold commits before the
+  // transcript's resize correction runs, so a one-shot read can land on the transient position.
+  const settledY = (locator: Locator) =>
+    locator.evaluate(
+      (el, maxFrames) =>
+        new Promise<number>((resolve, reject) => {
+          let last = Number.NaN;
+          let frames = 0;
+          const sample = () => {
+            const y = el.getBoundingClientRect().y;
+            if (y === last) resolve(y);
+            else if (++frames > maxFrames)
+              reject(new Error(`y not stable after ${maxFrames} frames: y=${y}, last=${last}`));
+            else {
+              last = y;
+              requestAnimationFrame(() => requestAnimationFrame(sample));
+            }
+          };
+          sample();
+        }),
+      MAX_STABLE_FRAMES,
+    );
 
   // An unfinished turn: the agent is busy, so its trailing run may still grow.
   const liveTurn = { UserPromptSent: { text: "go", prompt_id: "p-fold" } };
@@ -767,12 +793,12 @@ test.describe("tool run folding", () => {
     await expect(page.getByText("3 actions")).toBeVisible();
 
     await expect(opened).toContainText("line 1");
-    const after = await opened.boundingBox();
+    const after = await settledY(opened);
 
-    expect(Math.abs(after!.y - before!.y)).toBeLessThanOrEqual(1);
+    expect(Math.abs(after - before!.y)).toBeLessThanOrEqual(1);
     await expect(page.getByText("After 60.", { exact: true })).toBeVisible({ timeout: 10_000 });
-    const afterText = await opened.boundingBox();
-    expect(Math.abs(afterText!.y - after!.y)).toBeLessThanOrEqual(1);
+    const afterText = await settledY(opened);
+    expect(Math.abs(afterText - after)).toBeLessThanOrEqual(1);
   });
 
   // The fold lands while following the bottom. Anchors it left behind must not

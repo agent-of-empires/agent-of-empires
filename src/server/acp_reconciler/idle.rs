@@ -106,7 +106,7 @@ pub(super) async fn repair_missing_terminal(state: &Arc<AppState>) {
         .flatten();
         if let Some(info) = sole_text
             .as_deref()
-            .and_then(crate::acp::state::RateLimitInfo::from_agent_text)
+            .and_then(crate::acp::state::rate_limit_from_agent_text)
         {
             park_limited_agent_turn(state, &id, info, latest.latest_seq, observed).await;
             continue;
@@ -201,11 +201,13 @@ fn set_dormant(inst: &mut Instance, dormant: bool) {
 /// Returns false when the session is gone.
 async fn set_dormant_in_memory(state: &AppState, id: &str, dormant: bool) -> bool {
     let mut instances = state.instances.write().await;
-    instances
+    let found = instances
         .iter_mut()
         .find(|i| i.id == id)
         .map(|inst| set_dormant(inst, dormant))
-        .is_some()
+        .is_some();
+    state.runtime.bump_projection();
+    found
 }
 
 async fn persist_dormant(state: &AppState, profile: &str, id: &str, dormant: bool) -> bool {
@@ -669,6 +671,7 @@ mod tests {
                 attachments: Vec::new(),
                 synthesized: false,
                 origin_plugin: None,
+                origin_session: None,
                 origin: crate::daemon::PromptOrigin::Unknown,
             }
         }
@@ -854,7 +857,7 @@ mod tests {
                 None => vec![],
                 Some("rate_limited") => vec![
                     Event::RateLimit {
-                        info: crate::acp::state::RateLimitInfo::from_agent_text(LIMIT).unwrap(),
+                        info: crate::acp::state::rate_limit_from_agent_text(LIMIT).unwrap(),
                     },
                     stop("rate_limited"),
                 ],

@@ -96,8 +96,26 @@ const requestCases: RequestCase[] = [
   ],
   [
     "PUT /api/workspace-ordering",
-    () => api.updateWorkspaceOrdering(["a", "b"]),
-    { body: { order: ["a", "b"] }, result: true },
+    () => api.updateWorkspaceOrdering({ repositories: ["/r"] }),
+    { body: { repositories: ["/r"] }, respond: runtimeJson({}), result: { receipt: cursor } },
+  ],
+  [
+    "PATCH /api/sidebar-view",
+    () => api.updateSidebarView({ sort: "name" }),
+    {
+      body: { sort: "name", client: "web" },
+      respond: runtimeJson({ group_by: "project", sort: "name" }),
+      result: { receipt: cursor },
+    },
+  ],
+  [
+    "POST /api/groups",
+    () => api.createGroup("default", "work/api", ["s1"]),
+    {
+      body: { profile: "default", path: "work/api", sessions: ["s1"] },
+      respond: json({ ok: true }),
+      result: { ok: true },
+    },
   ],
   ["POST /api/sessions/s1/terminal?index=0", () => api.ensureTerminal("s1"), { result: { ok: true } }],
   ["POST /api/sessions/s1/container-terminal?index=2", () => api.ensureTerminal("s1", 2, true)],
@@ -257,6 +275,19 @@ const requestCases: RequestCase[] = [
     { respond: json({ view: "structured" }), result: { view: "structured" } },
   ],
   ["POST /api/sessions/a%2Fb/acp/disable", () => api.acpDisable("a/b")],
+  [
+    "POST /api/sessions/s-1/acp/disable",
+    () => api.acpDisable("s-1", "fresh", { context: "starts_fresh", reason: "no_conversation_yet" }),
+    { body: { conversation: "fresh", expected: { context: "starts_fresh", reason: "no_conversation_yet" } } },
+  ],
+  [
+    "GET /api/sessions/a%2Fb/acp/terminal-check",
+    () => api.acpTerminalCheck("a/b"),
+    {
+      respond: json({ context: "continues", reason: null, agent: "claude", container: null }),
+      result: { ok: true, data: { context: "continues", reason: null, agent: "claude", container: null } },
+    },
+  ],
   [
     "POST /api/sessions/s1/queue",
     () =>
@@ -602,6 +633,11 @@ const requestCases: RequestCase[] = [
   ["GET /api/plugins/commands", () => api.fetchPluginCommands()],
   ["GET /api/plugins/ui-state", () => api.fetchPluginUiState()],
   [
+    "GET /api/plugins/p/panes/q?session_id=s1",
+    () => api.fetchPluginPane("p", "q", "s1"),
+    { respond: json({ blocks: [] }), result: { blocks: [] } },
+  ],
+  [
     "POST /api/plugins/commands/plugin.a.b/invoke",
     () => api.invokePluginCommand("plugin.a.b", "s1"),
     { body: { session_id: "s1" }, respond: empty(202), result: true },
@@ -835,7 +871,12 @@ const failureCases: [string, () => Promise<unknown>, unknown][] = [
   ["fetchSessions", () => api.fetchSessions(), null],
   ["fetchProjects", () => api.fetchProjects({ profile: "work" }), null],
   ["searchConversations", () => api.searchConversations("q"), []],
-  ["updateWorkspaceOrdering", () => api.updateWorkspaceOrdering([]), false],
+  [
+    "updateWorkspaceOrdering",
+    () => api.updateWorkspaceOrdering({ order: [] }),
+    { receipt: null, failure: "uncertain" },
+  ],
+  ["updateSidebarView", () => api.updateSidebarView({ sort: "custom" }), { receipt: null, failure: "uncertain" }],
   ["getSessionFileContents", () => api.getSessionFileContents("s1", "a"), null],
   ["fetchThemes", () => api.fetchThemes(), []],
   ["fetchAcpAgents", () => api.fetchAcpAgents(), []],
@@ -870,6 +911,38 @@ describe("failure fallbacks", () => {
     expect(await call()).toEqual(fallback);
     offline();
     expect(await call()).toEqual(fallback);
+  });
+});
+
+describe("shared sidebar writes", () => {
+  it.each([
+    ["a stale base", () => api.updateWorkspaceOrdering({ order: [] }), json({}, 409), "conflict"],
+    ["a refusal", () => api.updateSidebarView({ sort: "name" }), json({}, 422), "rejected"],
+    ["no receipt", () => api.updateSidebarView({ sort: "name" }), json({}), "uncertain"],
+    [
+      "a Group at its edge",
+      () => api.reorderGroup({ profile: "p", path: "g" }, "up", []),
+      json({ status: "at_edge" }),
+      "rejected",
+    ],
+  ])("report %s", async (_name, call, response, failure) => {
+    fetchSpy.mockResolvedValueOnce(response);
+    expect(await call()).toEqual({ receipt: null, failure });
+  });
+});
+
+describe("createGroup", () => {
+  it("reports the refusal's status and error code, and a network failure as status 0", async () => {
+    fetchSpy.mockResolvedValueOnce(
+      new Response("{}", { status: 400, headers: { "AoE-Error-Code": "group_sessions_required" } }),
+    );
+    expect(await api.createGroup("default", "g", [])).toEqual({
+      ok: false,
+      status: 400,
+      code: "group_sessions_required",
+    });
+    offline();
+    expect(await api.createGroup("default", "g", ["s1"])).toEqual({ ok: false, status: 0, code: null });
   });
 });
 
@@ -1045,14 +1118,34 @@ describe("acpDisable", () => {
     });
   });
 
-  it("surfaces recovery guidance from a refusal", async () => {
+  it("sends no body without a conversation or an expected plan", async () => {
+    fetchSpy.mockResolvedValueOnce(json({ session_id: "s-1", view: "terminal" }));
+    await api.acpDisable("s-1");
+    expect(lastCall().init?.body).toBeUndefined();
+    expect(lastCall().init?.headers).toBeUndefined();
+  });
+
+  it("sends the expected plan alone when the server picks the conversation", async () => {
+    fetchSpy.mockResolvedValueOnce(json({ session_id: "s-1", view: "terminal" }));
+    const expected = { context: "command_decides", reason: "command_selects_conversation" } as const;
+    await api.acpDisable("s-1", undefined, expected);
+    expect(lastCall().init?.headers).toEqual({ "Content-Type": "application/json" });
+    expect(JSON.parse(lastCall().init?.body as string)).toEqual({ expected });
+  });
+
+  it("surfaces recovery guidance and the error code from a refusal", async () => {
     fetchSpy.mockResolvedValueOnce(
-      new Response("Run set-session-id --store /path to pin the native store", { status: 409 }),
+      new Response("Run set-session-id --store /path to pin the native store", {
+        status: 409,
+        headers: { "AoE-Error-Code": "conversation_not_bound" },
+      }),
     );
-    expect(await api.acpDisable("s-1")).toEqual({
+    expect(await api.acpDisable("s-1", "continue")).toEqual({
       ok: false,
       message: "Run set-session-id --store /path to pin the native store",
+      code: "conversation_not_bound",
     });
+    expect(lastCall().init?.headers).toEqual({ "Content-Type": "application/json" });
   });
 
   it("returns a message-less failure for an empty or unreachable response", async () => {
@@ -1060,6 +1153,17 @@ describe("acpDisable", () => {
     expect(await api.acpDisable("s-1")).toEqual({ ok: false });
     offline();
     expect(await api.acpDisable("s-1")).toEqual({ ok: false });
+  });
+});
+
+describe("acpTerminalCheck", () => {
+  it("returns the server message for a refused or unreachable check", async () => {
+    fetchSpy.mockResolvedValueOnce(new Response("This Session isn't in Structured view", { status: 409 }));
+    expect(await api.acpTerminalCheck("s-1")).toEqual({ ok: false, message: "This Session isn't in Structured view" });
+    fetchSpy.mockResolvedValueOnce(empty(500));
+    expect(await api.acpTerminalCheck("s-1")).toEqual({ ok: false });
+    offline();
+    expect(await api.acpTerminalCheck("s-1")).toEqual({ ok: false });
   });
 });
 

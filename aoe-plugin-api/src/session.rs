@@ -1,4 +1,5 @@
-//! DTOs for the `sessions.create`, `sessions.turn.send` and `sessions.message.send` RPCs.
+//! DTOs for the `sessions.create`, `sessions.turn.send`, `sessions.message.send` and
+//! `sessions.last_turn.get` RPCs.
 
 use serde::{Deserialize, Serialize};
 
@@ -78,6 +79,30 @@ pub struct MessageSendResponse {
     pub revived: bool,
 }
 
+/// Request of `sessions.last_turn.get`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LastTurnRequest {
+    pub session_id: String,
+}
+
+/// Response of `sessions.last_turn.get`: the agent's last cleanly completed turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastTurnResponse {
+    /// Opaque, stable id of the turn. A new completed turn has a new id.
+    pub turn_id: String,
+    /// Agent message text of the turn, messages separated by a blank line. Tool calls,
+    /// thinking and the user's prompt are not included.
+    pub text: String,
+    /// `text` was cut to the size cap or its start was pruned; the end of the turn is kept.
+    pub truncated: bool,
+    /// RFC 3339 time the turn ended.
+    pub at: String,
+    /// The session has open work after this turn (a running turn, a working subagent or pending
+    /// background follow-up), so a newer turn is likely to follow.
+    pub mid_turn: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,6 +168,32 @@ mod tests {
         }))
         .expect_err("unknown fields must be rejected");
         assert!(err.to_string().contains("text"));
+    }
+
+    #[test]
+    fn last_turn_wire_shapes_are_stable() {
+        let response = LastTurnResponse {
+            turn_id: "42".into(),
+            text: "Done. Want me to push?".into(),
+            truncated: false,
+            at: "2026-11-15T10:00:00+00:00".into(),
+            mid_turn: false,
+        };
+        assert_eq!(
+            serde_json::to_value(&response).expect("serialize"),
+            serde_json::json!({
+                "turn_id": "42",
+                "text": "Done. Want me to push?",
+                "truncated": false,
+                "at": "2026-11-15T10:00:00+00:00",
+                "mid_turn": false
+            })
+        );
+        serde_json::from_value::<LastTurnRequest>(serde_json::json!({
+            "session_id": "s",
+            "limit": 1
+        }))
+        .expect_err("unknown fields must be rejected");
     }
 
     #[test]

@@ -4,11 +4,12 @@
 //! untrusted: it is shown as plain text, control characters stripped, and the
 //! prompt Enter will send is visible before it.
 
+use std::cell::Cell;
 use std::sync::mpsc::TryRecvError;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::layout::{Constraint, Layout, Position, Rect};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
@@ -21,29 +22,64 @@ use crate::daemon::suggestions::{Item, Prepared, Provider, Snapshot, Started};
 use crate::acp::client::locate_daemon;
 #[cfg(not(test))]
 use crate::daemon::DaemonClient;
+use crate::session::Status;
 use crate::tui::components::text::{
     fixed_width, rendered_width, truncate_to_width, wrapped_line_count,
+};
+use crate::tui::home::icons::{
+    ICON_ARCHIVED_SECTION, ICON_ERROR, ICON_IDLE, ICON_RUNNING, ICON_STOPPED, ICON_SUGGESTED,
+    ICON_UNKNOWN, ICON_WAITING,
 };
 use crate::tui::session_feed::MutationBlock;
 use crate::tui::styles::Theme;
 use crate::tui::worker::Worker;
 
-impl Item {
-    /// Open and not started: what Start, and marking for a batch, act on.
-    fn startable(&self) -> bool {
-        !self.stale && !self.dismissed && self.started_session.is_none()
-    }
+/// Open and not started: what Start and batch marking act on.
+fn item_startable(item: &Item) -> bool {
+    !item.stale && !item.dismissed && item.started_session.is_none()
+}
 
-    /// `(key, name)` of the pane's group: the repo, named by its last
-    /// segment, else the resolved Project.
-    fn group(&self) -> Option<(&str, &str)> {
-        if let Some(repo) = self.mapping_key.as_deref() {
-            return Some((repo, repo.rsplit('/').next().unwrap_or(repo)));
-        }
-        self.resolved_project
-            .as_ref()
-            .map(|p| (p.path.as_str(), p.name.as_str()))
+/// The gutter glyph and colour for an item, in the Session list's vocabulary: the
+/// state of the Session Enter opens, or that a still-open item is ready to start.
+fn status_icon(store: &SuggestionsFeed, item: &Item, theme: &Theme) -> (&'static str, Style) {
+    let style = |color: Color| Style::default().fg(color);
+    if item.dismissed {
+        return (ICON_STOPPED, style(theme.dimmed));
     }
+    let Some(started) = item.started_session.as_ref() else {
+        return if item.stale {
+            (ICON_ERROR, style(theme.dimmed))
+        } else {
+            (ICON_SUGGESTED, style(theme.accent))
+        };
+    };
+    if started.archived {
+        return (ICON_ARCHIVED_SECTION, style(theme.dimmed));
+    }
+    // A Session that never got its prompt needs the user whatever its status says.
+    if store.blocked_prompt(item).is_some() {
+        return (ICON_ERROR, style(theme.error));
+    }
+    match Status::from_api_str(&started.status) {
+        Some(Status::Running | Status::Starting | Status::Creating) => {
+            (ICON_RUNNING, style(theme.running))
+        }
+        Some(Status::Waiting) => (ICON_WAITING, style(theme.waiting)),
+        Some(Status::Error | Status::Deleting) => (ICON_ERROR, style(theme.error)),
+        Some(Status::Stopped) => (ICON_STOPPED, style(theme.dimmed)),
+        Some(Status::Idle) => (ICON_IDLE, style(theme.idle)),
+        Some(Status::Unknown) | None => (ICON_UNKNOWN, style(theme.waiting)),
+    }
+}
+
+/// `(key, name)` for the item's repository or resolved Project.
+fn item_group(item: &Item) -> Option<(&str, &str)> {
+    if let Some(repo) = item.mapping_key.as_deref() {
+        return Some((repo, repo.rsplit('/').next().unwrap_or(repo)));
+    }
+    item.resolved_project
+        .as_ref()
+        .map(|p| (p.path.as_str(), p.name.as_str()))
 }
 
 /// The kind's preset rows the New Session dialog starts from.
@@ -69,7 +105,9 @@ pub(super) struct Start {
     pub extra_paths: Vec<String>,
     pub title: String,
     pub initial_prompt: String,
-    pub tool: String,
+    /// The agent to preselect; `None` when no saved preset chose one, so the project's
+    /// `default_tool` still applies to the path the dialog resolves.
+    pub tool: Option<String>,
     pub preset: Preset,
     /// Links the created Session to the suggestion; `None` for "Start another".
     pub suggestion: Option<crate::session::SuggestionOrigin>,
@@ -572,7 +610,7 @@ fn start_for(snapshot: Option<&Snapshot>, key: &ItemKey, prepared: Prepared) -> 
             .collect(),
         title: plain_line(&prepared.title),
         initial_prompt: plain(&prepared.initial_prompt),
-        tool: prepared.tool,
+        tool: prepared.customized.then_some(prepared.tool),
         preset: Preset {
             structured: prepared.view.as_deref().map(|v| v == "structured"),
             worktree: prepared.worktree,
@@ -695,6 +733,14 @@ pub(super) struct SuggestionsView {
     prepared: Option<Start>,
     selected: usize,
     detail_scroll: u16,
+    /// The list and detail rects from the last render, so the wheel can tell
+    /// which one the pointer is over. Interior-mutable: the render borrows the
+    /// view immutably.
+    list_area: Cell<Rect>,
+    detail_area: Cell<Rect>,
+    /// The detail's maximum scroll offset from the last render, so a wheel step
+    /// stops at its end.
+    detail_scroll_max: Cell<u16>,
     show_dismissed: bool,
     /// The `?` key list replaces the list and detail.
     help: bool,
@@ -727,6 +773,9 @@ impl SuggestionsView {
             prepared: None,
             selected: 0,
             detail_scroll: 0,
+            list_area: Cell::new(Rect::default()),
+            detail_area: Cell::new(Rect::default()),
+            detail_scroll_max: Cell::new(0),
             show_dismissed: false,
             help: false,
             preparing: None,
@@ -776,7 +825,7 @@ impl SuggestionsView {
     /// The group an item sits under; empty when it names no repo and resolved to no Project.
     fn group_key<'a>(&self, store: &'a SuggestionsFeed, index: usize) -> &'a str {
         self.item_at(store, index)
-            .and_then(Item::group)
+            .and_then(item_group)
             .map_or("", |(key, _)| key)
     }
 
@@ -796,7 +845,7 @@ impl SuggestionsView {
             .filter(|i| store.is_listed(i, self.show_dismissed))
             .collect();
         let mut seen: Vec<&str> = Vec::new();
-        for (group, _) in listed.iter().filter_map(|i| i.group()) {
+        for (group, _) in listed.iter().filter_map(|item| item_group(item)) {
             if !seen.contains(&group) {
                 seen.push(group);
             }
@@ -804,8 +853,7 @@ impl SuggestionsView {
         let mut ranked: Vec<(usize, &Item)> = listed
             .into_iter()
             .map(|i| {
-                let rank = i
-                    .group()
+                let rank = item_group(i)
                     .and_then(|(g, _)| seen.iter().position(|s| *s == g))
                     .unwrap_or(usize::MAX);
                 (rank, i)
@@ -828,6 +876,45 @@ impl SuggestionsView {
     fn select(&mut self, index: usize) {
         self.selected = index.min(self.order.len().saturating_sub(1));
         self.detail_scroll = 0;
+    }
+
+    /// Routes a wheel tick with the pointer at `(col, row)`: the detail scrolls
+    /// under it, and anywhere else in the pane moves the selection, like Home's
+    /// list. At the detail's ends the tick carries on into the selection.
+    pub(super) fn handle_wheel(&mut self, down: bool, col: u16, row: u16) -> bool {
+        const STEP: u16 = 3;
+        if self.help {
+            return false;
+        }
+        let pos = Position::from((col, row));
+        if self.detail_area.get().contains(pos) {
+            let max = self.detail_scroll_max.get();
+            // Paging can leave the offset past the current limit; normalise it so a
+            // downward tick never moves the text up.
+            let from = self.detail_scroll.min(max);
+            let target = if down {
+                from.saturating_add(STEP).min(max)
+            } else {
+                from.saturating_sub(STEP)
+            };
+            if target != self.detail_scroll {
+                self.detail_scroll = target;
+                return true;
+            }
+        }
+        if self.order.is_empty() {
+            return false;
+        }
+        let next = if down {
+            (self.selected + 1).min(self.order.len() - 1)
+        } else {
+            self.selected.saturating_sub(1)
+        };
+        if next == self.selected {
+            return false;
+        }
+        self.select(next);
+        true
     }
 
     /// `block` says why the daemon refuses mutations, or `None` when it allows them.
@@ -915,7 +1002,7 @@ impl SuggestionsView {
                 };
                 if !self
                     .item_at(store, self.selected)
-                    .is_some_and(Item::startable)
+                    .is_some_and(item_startable)
                 {
                     self.notice =
                         Some("Only an open suggestion that is not started can be marked.".into());
@@ -962,7 +1049,7 @@ impl SuggestionsView {
                 }
                 let keys: Vec<ItemKey> = std::mem::take(&mut self.marked)
                     .into_iter()
-                    .filter(|key| store.item(key).is_some_and(Item::startable))
+                    .filter(|key| store.item(key).is_some_and(item_startable))
                     .collect();
                 self.begin();
                 if keys.is_empty() {
@@ -1376,11 +1463,12 @@ impl SuggestionsView {
             (body, footer_area, list_area, detail_area)
         };
         let detail_rows: usize = detail.iter().map(|l| wrapped_line_count(l, width)).sum();
-        let visible = split(&units).3.height.saturating_sub(1) as usize;
+        let visible_before_hints = split(&units).3.height.saturating_sub(1) as usize;
         if focused && !self.help && self.detail_scroll > 0 {
             units.insert(units.len() - 2, "PgUp back".to_string());
         }
-        if focused && !self.help && detail_rows > visible + self.detail_scroll as usize {
+        if focused && !self.help && detail_rows > visible_before_hints + self.detail_scroll as usize
+        {
             units.insert(units.len() - 2, "PgDn more".to_string());
         }
         // `?` lists Esc too, so it goes first when the key line would wrap.
@@ -1388,6 +1476,18 @@ impl SuggestionsView {
             units.retain(|unit| unit != "Esc back");
         }
         let (body, footer_area, list_area, detail_area) = split(&units);
+        // The divider row is drawn above the text, so only the rect below it holds
+        // the detail and counts as the detail for the wheel.
+        let detail_text = Rect {
+            y: detail_area.y + 1,
+            height: detail_area.height.saturating_sub(1),
+            ..detail_area
+        };
+        self.list_area.set(list_area);
+        self.detail_area.set(detail_text);
+        // The hints above can add a footer row, so the limit follows the final viewport.
+        self.detail_scroll_max
+            .set(detail_rows.saturating_sub(detail_text.height as usize) as u16);
 
         if self.help {
             let key_width = self
@@ -1441,11 +1541,7 @@ impl SuggestionsView {
                 Paragraph::new(detail)
                     .wrap(Wrap { trim: false })
                     .scroll((self.detail_scroll, 0)),
-                Rect {
-                    y: detail_area.y + 1,
-                    height: detail_area.height.saturating_sub(1),
-                    ..detail_area
-                },
+                detail_text,
             );
         }
         footer.insert(0, Line::from(""));
@@ -1481,7 +1577,7 @@ impl SuggestionsView {
             let first = lines.len();
             let group = self.group_key(store, index);
             if headed && (index == 0 || group != self.group_key(store, index - 1)) {
-                let name = item.group().map_or("No project", |(_, name)| name);
+                let name = item_group(item).map_or("No project", |(_, name)| name);
                 let repo = item
                     .mapping_key
                     .as_deref()
@@ -1540,8 +1636,10 @@ impl SuggestionsView {
                 })
                 .unwrap_or_default();
             let ref_width = rendered_width(&source_ref);
-            let title_width = width.saturating_sub(ref_width + usize::from(ref_width > 0));
+            let title_width = width.saturating_sub(2 + ref_width + usize::from(ref_width > 0));
+            let (icon, icon_style) = status_icon(store, item, theme);
             lines.push(Line::from(vec![
+                Span::styled(format!("{icon} "), icon_style),
                 Span::styled(
                     fixed_width(
                         &plain_line(&format!("{marker}{}{state}", item.title)),
@@ -1625,7 +1723,7 @@ impl SuggestionsView {
         if let Some((_, message)) = store.failed.as_ref().filter(|(key, _)| *key == item_key) {
             return Line::from(Span::styled(
                 plain_line(&format!(
-                    "      Couldn't start: {message} · Enter tries again"
+                    "        Couldn't start: {message} · Enter tries again"
                 )),
                 error,
             ));
@@ -1643,7 +1741,7 @@ impl SuggestionsView {
                 _ => "Enter opens it".to_string(),
             };
             return Line::from(Span::styled(
-                format!("      Prompt not typed · {next}"),
+                format!("        Prompt not typed · {next}"),
                 error,
             ));
         }
@@ -1654,8 +1752,11 @@ impl SuggestionsView {
             .as_ref()
             .map(|p| p.name.clone())
             .or_else(|| item.project.clone());
-        if !(headed && item.group().is_some()) {
+        if !(headed && item_group(item).is_some()) {
             parts.extend(named.or_else(|| (!headed).then(|| "No project".to_string())));
+        }
+        if let Some(author) = item.author.as_deref().filter(|a| !a.trim().is_empty()) {
+            parts.push(format!("by {}", plain_line(author)));
         }
         if let Some(s) = &item.started_session {
             parts.push(if s.archived {
@@ -1665,7 +1766,7 @@ impl SuggestionsView {
             });
         }
         Line::from(Span::styled(
-            plain_line(&format!("      {}", parts.join(" · "))),
+            plain_line(&format!("        {}", parts.join(" · "))),
             Style::default().fg(theme.dimmed),
         ))
     }
@@ -1728,6 +1829,11 @@ impl SuggestionsView {
         if detail.len() > 1 {
             detail.push(Line::from(""));
         }
+        if let Some(author) = item.author.as_deref().filter(|a| !a.trim().is_empty()) {
+            detail.push(Line::from(Span::styled("Author", bold)));
+            detail.extend(indented(&plain_line(author)));
+            detail.push(Line::from(""));
+        }
         detail.push(Line::from(Span::styled("Prompt", bold)));
         detail.extend(indented(&plain(&store.effective_prompt(item))));
         let preview = plain(&item.preview);
@@ -1742,6 +1848,17 @@ impl SuggestionsView {
     #[cfg(test)]
     pub(super) fn idle_for_test() -> Self {
         Self::empty()
+    }
+
+    /// The areas the last render recorded and the detail's scroll state.
+    #[cfg(test)]
+    pub(super) fn wheel_state_for_test(&self) -> (Rect, Rect, u16, u16) {
+        (
+            self.list_area.get(),
+            self.detail_area.get(),
+            self.detail_scroll,
+            self.detail_scroll_max.get(),
+        )
     }
 }
 
@@ -1953,10 +2070,25 @@ impl SuggestionsFeed {
                 id: session_id.to_owned(),
                 status: "Starting".into(),
                 archived: false,
+                initial_prompt: None,
                 started_via: None,
             });
         }
         self.reload();
+    }
+
+    /// The prompt a one-click Start sent for the Session `session_id`, kept with
+    /// the item's link: what to offer copying when the Session did not get it.
+    pub(super) fn started_prompt(&self, session_id: &str) -> Option<String> {
+        self.snapshot
+            .iter()
+            .flat_map(|s| &s.items)
+            .find_map(|item| {
+                let started = item.started_session.as_ref()?;
+                (started.id == session_id)
+                    .then(|| started.initial_prompt.clone())
+                    .flatten()
+            })
     }
 
     /// Sets the profile the TUI shows, `None` while it shows every profile
@@ -2234,6 +2366,7 @@ impl SuggestionsFeed {
                         title: "Prepared title".into(),
                         initial_prompt: "Prepared prompt".into(),
                         tool: "claude".into(),
+                        customized: true,
                         project: Some(PreparedProject {
                             path: "/tmp".into(),
                         }),
@@ -2731,6 +2864,7 @@ mod tests {
             source_url: "https://example.test/x".into(),
             source_ref: format!("ref-{id}"),
             preview: "preview text".into(),
+            author: None,
             project: project.map(str::to_owned),
             dismissed,
             draft: Draft {
@@ -2875,6 +3009,7 @@ mod tests {
             title: "t".into(),
             initial_prompt: "final prompt".into(),
             tool: "claude".into(),
+            customized: false,
             project: project.map(|path| PreparedProject { path: path.into() }),
             extra_projects: Vec::new(),
             view: None,
@@ -2927,6 +3062,20 @@ mod tests {
     }
 
     #[test]
+    fn only_a_saved_presets_agent_is_forwarded_to_the_dialog() {
+        let key = ("p".into(), "a".into());
+        // No preset: the profile's agent must not outrank the project's `default_tool`.
+        let plain = start_for(None, &key, prepared(Some("/repo")));
+        assert_eq!(plain.tool, None);
+        let mut customized = prepared(Some("/repo"));
+        customized.customized = true;
+        assert_eq!(
+            start_for(None, &key, customized).tool.as_deref(),
+            Some("claude")
+        );
+    }
+
+    #[test]
     fn dismissed_items_are_hidden_until_toggled_and_keep_snapshot_order() {
         let mut rig = view_with(
             vec![
@@ -2967,6 +3116,78 @@ mod tests {
     }
 
     #[test]
+    fn the_wheel_scrolls_the_detail_and_moves_the_selection() {
+        let mut long = item("a", None, false);
+        long.preview = (0..40)
+            .map(|i| format!("preview line {i}"))
+            .chain(["last preview line".to_string()])
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut rig = view_with(vec![long, item("b", None, false)], idle_worker());
+        render_sized(&rig, None, 76, 23);
+        let list = rig.view.list_area.get();
+        let detail = rig.view.detail_area.get();
+        assert!(
+            list.height > 0 && detail.height > 0,
+            "the render records both areas"
+        );
+        assert_eq!(
+            detail.y,
+            list.y + list.height + 1,
+            "the divider row above the text is not the detail"
+        );
+        // Focused, so the paging hints are added after the first split; the limit
+        // still has to reach the last detail row.
+        let max = rig.view.detail_scroll_max.get();
+        assert!(max > 0, "a long detail scrolls");
+        rig.view.detail_scroll = max;
+        let text = render_sized(&rig, None, 76, 23);
+        assert!(text.contains("last preview line"), "{text}");
+        rig.view.detail_scroll = 0;
+
+        let detail_cell = (detail.x + 1, detail.y + 1);
+        assert!(rig.view.handle_wheel(true, detail_cell.0, detail_cell.1));
+        assert_eq!(rig.view.detail_scroll, 3);
+        assert_eq!(
+            rig.view.selected, 0,
+            "scrolling the detail leaves the selection"
+        );
+        assert!(rig.view.handle_wheel(false, detail_cell.0, detail_cell.1));
+        assert_eq!(rig.view.detail_scroll, 0);
+
+        // Paging can overshoot; the wheel then steps from the clamped end, not the
+        // invalid offset.
+        rig.view.detail_scroll = max + 8;
+        assert!(rig.view.handle_wheel(false, detail_cell.0, detail_cell.1));
+        assert_eq!(
+            rig.view.detail_scroll,
+            max.saturating_sub(3),
+            "an overshot offset clamps to the end before stepping up"
+        );
+        rig.view.detail_scroll = 0;
+
+        let list_cell = (list.x + 1, list.y + 1);
+        assert!(rig.view.handle_wheel(true, list_cell.0, list_cell.1));
+        assert_eq!(
+            rig.view.selected, 1,
+            "the wheel over the list moves the selection"
+        );
+        assert!(
+            !rig.view.handle_wheel(true, list_cell.0, list_cell.1),
+            "the last item stops the selection"
+        );
+        assert!(rig.view.handle_wheel(false, list_cell.0, list_cell.1));
+        assert_eq!(rig.view.selected, 0, "and back up");
+
+        assert!(rig.view.handle_wheel(true, detail.x + 1, detail.y - 1));
+        assert_eq!(
+            rig.view.selected, 1,
+            "the divider row above the text moves the selection"
+        );
+        assert_eq!(rig.view.detail_scroll, 0);
+    }
+
+    #[test]
     fn mutating_keys_are_refused_when_read_only() {
         let mut rig = view_with(vec![item("a", None, false)], idle_worker());
         press(&mut rig, KeyCode::Char('z'), false);
@@ -3000,11 +3221,19 @@ mod tests {
         assert_eq!(start.initial_prompt, "final prompt");
     }
 
+    /// An open item whose Session reports `status`.
+    fn of_status(id: &str, status: &str) -> Item {
+        let mut it = item(id, Some("repo"), false);
+        it.started_session = started(id, status);
+        it
+    }
+
     fn started(id: &str, status: &str) -> Option<Started> {
         Some(Started {
             id: id.into(),
             status: status.into(),
             archived: false,
+            initial_prompt: None,
             started_via: None,
         })
     }
@@ -3025,6 +3254,77 @@ mod tests {
         assert!(poll_until_settled(&mut rig));
         let start = rig.view.take_prepared().expect("the prefill is ready");
         assert!(start.suggestion.is_none());
+    }
+
+    #[test]
+    fn a_row_glyph_shows_the_item_state_in_the_session_lists_vocabulary() {
+        let running = of_status("r", "Running");
+        let mut stale = item("s", Some("repo"), false);
+        stale.stale = true;
+        let mut rig = view_with(
+            vec![
+                running,
+                item("o", Some("repo"), false),
+                stale,
+                item("d", Some("repo"), true),
+                of_status("n", "not a status"),
+            ],
+            idle_worker(),
+        );
+        press(&mut rig, KeyCode::Char('d'), true);
+        let text = render_sized(&rig, None, 100, 40);
+        for (title, glyph) in [
+            ("r", ICON_RUNNING),
+            ("o", ICON_SUGGESTED),
+            ("s", ICON_ERROR),
+            ("d", ICON_STOPPED),
+            ("n", ICON_UNKNOWN),
+        ] {
+            assert!(
+                row(&text, &format!("ref-{title}")).starts_with(&format!("{glyph} ")),
+                "{title:?} should start with {glyph:?}: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_started_row_glyph_covers_every_session_state() {
+        let mut archived = of_status("h", "Idle");
+        archived
+            .started_session
+            .as_mut()
+            .expect("started above")
+            .archived = true;
+        let mut rig = view_with(
+            vec![
+                of_status("w", "Waiting"),
+                of_status("i", "Idle"),
+                of_status("t", "Stopped"),
+                archived,
+                of_status("b", "Idle"),
+                of_status("e", "Error"),
+                of_status("u", "Unknown"),
+            ],
+            idle_worker(),
+        );
+        rig.store
+            .blocked_prompts
+            .insert("b".into(), ("the prompt".into(), None));
+        let text = render_sized(&rig, None, 100, 40);
+        for (title, glyph) in [
+            ("w", ICON_WAITING),
+            ("i", ICON_IDLE),
+            ("t", ICON_STOPPED),
+            ("h", ICON_ARCHIVED_SECTION),
+            ("b", ICON_ERROR),
+            ("e", ICON_ERROR),
+            ("u", ICON_UNKNOWN),
+        ] {
+            assert!(
+                row(&text, &format!("ref-{title}")).starts_with(&format!("{glyph} ")),
+                "{title:?} should start with {glyph:?}: {text}"
+            );
+        }
     }
 
     #[test]
@@ -3114,6 +3414,7 @@ mod tests {
             id: "s1".into(),
             status: "Idle".into(),
             archived: false,
+            initial_prompt: None,
             started_via: Some("start".into()),
         });
         let mut rig = view_with(vec![started], idle_worker());
@@ -3924,6 +4225,24 @@ mod tests {
             assert!(text.contains(expected), "missing {expected:?}: {text}");
         }
         assert!(!text.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn the_item_author_shows_on_its_row_and_in_the_detail() {
+        let mut with_author = item("a", Some("repo"), false);
+        with_author.author = Some("athal7\u{1b}[31m".into());
+        let rig = view_with(vec![with_author], idle_worker());
+        let text = render_text(&rig);
+        assert!(
+            text.contains("reason · repo · by athal7\u{fffd}[31m"),
+            "{text}"
+        );
+        assert!(text.contains("Author"), "{text}");
+        assert!(!text.contains('\u{1b}'));
+
+        let plain_row = view_with(vec![item("a", Some("repo"), false)], idle_worker());
+        let text = render_text(&plain_row);
+        assert!(!text.contains("by ") && !text.contains("Author"), "{text}");
     }
 
     #[test]

@@ -74,6 +74,10 @@ pub(super) const FIELD_HELP: &[FieldHelp] = &[
             "Skip permission prompts for autonomous operation (--dangerously-skip-permissions)",
     },
     FieldHelp {
+        name: "Issue text",
+        description: "Add the GitHub issue to the prompt. Not checked by AoE.",
+    },
+    FieldHelp {
         name: "Worktree",
         description:
             "Create a git worktree (Ctrl+P to configure name, branch mode, extra repos, and workspace)",
@@ -149,6 +153,8 @@ pub struct NewSessionData {
     pub structured: bool,
     /// First turn typed into the agent once it is ready.
     pub initial_prompt: Option<String>,
+    /// The prompt origin's source text, set only when the user ticked "Issue text".
+    pub issue_text: Option<String>,
     pub suggestion: Option<crate::session::SuggestionOrigin>,
 }
 
@@ -205,6 +211,8 @@ pub struct NewSessionDialog {
     pub(super) tool_index: usize,
     pub(super) focused_field: usize,
     pub(super) available_tools: Vec<String>,
+    /// Set by a direct tool choice, so a later path pick keeps the user's choice.
+    pub(super) tool_dirty: bool,
     pub(super) worktree_enabled: bool,
     /// Set by a direct worktree toggle, so a later path pick keeps the user's choice.
     pub(super) worktree_dirty: bool,
@@ -226,6 +234,10 @@ pub struct NewSessionDialog {
     pub(super) docker_available: bool,
     pub(super) yolo_mode: bool,
     pub(super) yolo_mode_default: bool,
+    /// The Yolo the person set on its row, kept when the form picks the agent for them.
+    pub(super) yolo_choice: Option<bool>,
+    /// Append `prompt_origin.source_text` to the first turn at launch; off by default.
+    pub(super) issue_text_enabled: bool,
     pub(super) structured_enabled: bool,
     /// Configured opening state (`acp.structured_view`), re-applied
     /// when a tool change makes the structured view available again.
@@ -491,6 +503,7 @@ pub(super) struct FieldIndices {
     pub tool: usize,
     pub structured: usize,
     pub yolo: usize,
+    pub issue_text: usize,
     pub worktree: usize,
     pub sandbox: usize,
     pub group: usize,
@@ -511,6 +524,7 @@ impl FieldIndices {
             (before.tool, self.tool),
             (before.structured, self.structured),
             (before.yolo, self.yolo),
+            (before.issue_text, self.issue_text),
             (before.worktree, self.worktree),
             (before.sandbox, self.sandbox),
             (before.group, self.group),
@@ -541,19 +555,6 @@ impl NewSessionDialog {
             std::path::Path::new(&current_dir),
         );
 
-        let tool_index = if let Some(ref default_tool) = config.session.default_tool {
-            available_tools
-                .iter()
-                .position(|t| t == default_tool)
-                .unwrap_or(0)
-        } else {
-            0
-        };
-
-        let is_default_tool_host_only = available_tools
-            .get(tool_index)
-            .and_then(|t| crate::agents::get_agent(t))
-            .is_some_and(|a| a.host_only);
         let (initial_overrides, overrides_unresolved, overrides_resolved_for) =
             match project_overrides(profile, &current_dir) {
                 Ok(overrides) => (overrides, false, Some(path_key(&current_dir))),
@@ -562,6 +563,18 @@ impl NewSessionDialog {
                     (None, true, None)
                 }
             };
+        let default_tool = initial_overrides
+            .as_ref()
+            .and_then(|o| o.default_tool.as_deref())
+            .or(config.session.default_tool.as_deref());
+        let tool_index = default_tool
+            .and_then(|tool| available_tools.iter().position(|t| t == tool))
+            .unwrap_or(0);
+
+        let is_default_tool_host_only = available_tools
+            .get(tool_index)
+            .and_then(|t| crate::agents::get_agent(t))
+            .is_some_and(|a| a.host_only);
         let sandbox_enabled = docker_available
             && initial_overrides
                 .as_ref()
@@ -631,6 +644,7 @@ impl NewSessionDialog {
             dir_picker: DirPicker::new(),
             worktree_enabled,
             workspace: config.worktree.workspace_by_default,
+            tool_dirty: false,
             worktree_dirty: false,
             sandbox_dirty: false,
             overrides_unresolved,
@@ -652,6 +666,8 @@ impl NewSessionDialog {
             docker_available,
             yolo_mode,
             yolo_mode_default: yolo_mode,
+            yolo_choice: None,
+            issue_text_enabled: false,
             structured_enabled: structured_capable && structured_default,
             structured_default,
             structured_choice: None,
@@ -787,15 +803,30 @@ impl NewSessionDialog {
     /// Preselect a tool by name. No-op when the tool is not available.
     pub fn set_tool(&mut self, tool: &str) {
         if let Some(index) = self.available_tools.iter().position(|t| t == tool) {
-            self.select_tool_index(index);
+            self.pick_tool(index);
         }
     }
 
-    /// Switch tools and reset the per-tool YOLO, sandbox and Ctrl+P fields.
-    /// Reselecting the current tool keeps the user's edits.
+    /// Choose a tool the caller owns, so later path picks leave it alone. Yolo starts over
+    /// from the default for a different tool.
+    fn pick_tool(&mut self, index: usize) {
+        self.tool_dirty = true;
+        if self.switches_tool(index) {
+            self.yolo_choice = None;
+        }
+        self.select_tool_index(index);
+    }
+
+    /// Whether selecting `index` changes the tool. A structured fork runs its parent's agent:
+    /// the daemon refuses another.
+    fn switches_tool(&self, index: usize) -> bool {
+        index != self.tool_index && !self.structured_fork()
+    }
+
+    /// Switch tools and reset the per-tool YOLO, sandbox and Ctrl+P fields; YOLO keeps a choice
+    /// made on its row. Reselecting the current tool keeps the user's edits.
     fn select_tool_index(&mut self, index: usize) {
-        // A structured fork runs its parent's agent: the daemon refuses another.
-        if index == self.tool_index || self.structured_fork() {
+        if !self.switches_tool(index) {
             return;
         }
         self.tool_index = index;
@@ -809,9 +840,14 @@ impl NewSessionDialog {
     }
 
     fn reset_yolo(&mut self) {
-        self.yolo_mode = self.yolo_mode_default
+        self.yolo_mode = self.yolo_choice.unwrap_or(self.yolo_mode_default)
             || (self.selected_tool_always_yolo()
                 && (self.structured_enabled || self.selected_declared_agent().is_none()));
+    }
+
+    fn toggle_yolo(&mut self) {
+        self.yolo_mode = !self.yolo_mode;
+        self.yolo_choice = Some(self.yolo_mode);
     }
 
     /// The Yolo choice resets only when the view moves the session onto or off an
@@ -975,8 +1011,8 @@ impl NewSessionDialog {
         self.available_profiles.len() > 1
     }
 
-    /// Only the worktree and sandbox toggles follow a picked or typed path, so other edits survive.
-    /// A direct toggle or scratch mode keeps the current value.
+    /// Only the tool, worktree and sandbox defaults follow a picked or typed path, so other edits
+    /// survive. A direct choice keeps its value.
     fn seed_defaults_for_path(&mut self) {
         if self.scratch {
             return;
@@ -984,10 +1020,23 @@ impl NewSessionDialog {
         let profile = self.selected_profile().to_string();
         let config = self.resolve_config_for_path(&profile);
         self.refresh_path_agent_config(&config);
-        // Unknown overrides leave the toggles alone: a guess could disable a sandbox the project asks for.
+        // Unknown overrides leave the tool and toggles alone: a guess could pick the wrong agent
+        // or disable a sandbox the project asks for.
         let ProjectOverridesLookup::Known(overrides) = self.resolve_overrides(&profile) else {
             return;
         };
+        if !self.tool_dirty {
+            let tool = overrides
+                .as_ref()
+                .and_then(|o| o.default_tool.as_deref())
+                .or(config.session.default_tool.as_deref());
+            // No resolvable default falls back the way construction does, rather than keeping the
+            // agent of the project this path replaced.
+            let index = tool
+                .and_then(|tool| self.available_tools.iter().position(|t| t == tool))
+                .unwrap_or(0);
+            self.select_tool_index(index);
+        }
         let host_only = self.selected_tool_host_only();
         if !self.worktree_dirty {
             let on = overrides
@@ -1189,11 +1238,19 @@ impl NewSessionDialog {
             tool: take(self.available_tools.len() > 1),
             structured: take(self.structured_capable),
             yolo: take(!self.selected_tool_always_yolo()),
+            issue_text: take(self.has_issue_text()),
             worktree: take(!is_host_only),
             sandbox: take(self.docker_available && !is_host_only),
             group: take(true),
             count: next,
         }
+    }
+
+    /// The Issue text row exists only for a suggestion that carries source text.
+    fn has_issue_text(&self) -> bool {
+        self.prompt_origin
+            .as_ref()
+            .is_some_and(|origin| origin.source_text.is_some())
     }
 
     fn path_field(&self) -> usize {
@@ -1211,18 +1268,6 @@ impl NewSessionDialog {
         self.profile = profile.clone();
         let config = self.resolve_config_for_path(&profile);
 
-        self.tool_index = if let Some(ref default_tool) = config.session.default_tool {
-            self.available_tools
-                .iter()
-                .position(|t| t == default_tool)
-                .unwrap_or(0)
-        } else {
-            0
-        };
-
-        self.yolo_mode_default = config.session.yolo_mode_default;
-        self.yolo_mode = self.yolo_mode_default;
-        self.structured_default = config.acp.structured_view.starts_structured();
         // Each profile has its own registry, so an earlier resolution says nothing about this one. A
         // scratch session belongs to no project, so a retained path's overrides do not apply.
         self.overrides_resolved_for = None;
@@ -1230,6 +1275,18 @@ impl NewSessionDialog {
             ProjectOverridesLookup::Known(overrides) => overrides,
             ProjectOverridesLookup::Unknown => None,
         };
+        let default_tool = overrides
+            .as_ref()
+            .and_then(|o| o.default_tool.as_deref())
+            .or(config.session.default_tool.as_deref());
+        self.tool_index = default_tool
+            .and_then(|tool| self.available_tools.iter().position(|t| t == tool))
+            .unwrap_or(0);
+
+        self.yolo_mode_default = config.session.yolo_mode_default;
+        self.yolo_mode = self.yolo_mode_default;
+        self.yolo_choice = None;
+        self.structured_default = config.acp.structured_view.starts_structured();
         self.sandbox_enabled = self.docker_available
             && overrides
                 .as_ref()
@@ -1241,6 +1298,7 @@ impl NewSessionDialog {
             .unwrap_or(config.worktree.enabled)
             && !self.selected_tool_host_only();
         self.workspace = config.worktree.workspace_by_default;
+        self.tool_dirty = false;
         self.worktree_dirty = false;
         self.sandbox_dirty = false;
 
@@ -1317,6 +1375,7 @@ impl NewSessionDialog {
             dir_picker: DirPicker::new(),
             worktree_enabled: config.worktree.enabled,
             workspace: config.worktree.workspace_by_default,
+            tool_dirty: false,
             worktree_dirty: false,
             sandbox_dirty: false,
             overrides_unresolved: false,
@@ -1338,6 +1397,8 @@ impl NewSessionDialog {
             docker_available: false,
             yolo_mode: false,
             yolo_mode_default: false,
+            yolo_choice: None,
+            issue_text_enabled: false,
             structured_enabled: false,
             structured_default: false,
             structured_choice: None,
@@ -1405,6 +1466,7 @@ impl NewSessionDialog {
             dir_picker: DirPicker::new(),
             worktree_enabled: false,
             workspace: false,
+            tool_dirty: false,
             worktree_dirty: false,
             sandbox_dirty: false,
             overrides_unresolved: false,
@@ -1426,6 +1488,8 @@ impl NewSessionDialog {
             docker_available: false,
             yolo_mode: false,
             yolo_mode_default: false,
+            yolo_choice: None,
+            issue_text_enabled: false,
             structured_enabled: false,
             structured_default: false,
             structured_choice: None,
@@ -1644,11 +1708,13 @@ impl NewSessionDialog {
                 self.reload_config_defaults();
             }
         } else if self.focused_field == fields.tool {
-            self.select_tool_index((self.tool_index + 1) % self.available_tools.len());
+            self.pick_tool((self.tool_index + 1) % self.available_tools.len());
         } else if self.focused_field == fields.structured {
             self.set_structured(!self.structured_enabled);
         } else if self.focused_field == fields.yolo {
-            self.yolo_mode = !self.yolo_mode;
+            self.toggle_yolo();
+        } else if self.focused_field == fields.issue_text {
+            self.issue_text_enabled = !self.issue_text_enabled;
         } else if self.focused_field == fields.worktree {
             // Worktree and scratch are mutually exclusive, so this surfaces
             // an inline hint rather than silently toggling.
@@ -1747,6 +1813,16 @@ impl NewSessionDialog {
                 let profile = self.selected_profile().to_string();
                 let config = self.resolve_config_for_path(&profile);
                 self.refresh_path_agent_config(&config);
+                // The project's agent leaves with the project; a hand-picked one stays.
+                if !self.tool_dirty {
+                    let index = config
+                        .session
+                        .default_tool
+                        .as_deref()
+                        .and_then(|tool| self.available_tools.iter().position(|t| t == tool))
+                        .unwrap_or(0);
+                    self.select_tool_index(index);
+                }
                 self.seed_sandbox(&config, None);
             } else {
                 self.seed_defaults_for_path();
@@ -1903,7 +1979,7 @@ impl NewSessionDialog {
                 } else {
                     (self.tool_index + 1) % len
                 };
-                self.select_tool_index(index);
+                self.pick_tool(index);
                 DialogResult::Continue
             }
             KeyCode::Char(c @ '1'..='9')
@@ -1911,7 +1987,7 @@ impl NewSessionDialog {
             {
                 let index = c as usize - '1' as usize;
                 if index < self.available_tools.len() {
-                    self.select_tool_index(index);
+                    self.pick_tool(index);
                 }
                 DialogResult::Continue
             }
@@ -1943,7 +2019,13 @@ impl NewSessionDialog {
             KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
                 if self.focused_field == fields.yolo =>
             {
-                self.yolo_mode = !self.yolo_mode;
+                self.toggle_yolo();
+                DialogResult::Continue
+            }
+            KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
+                if self.focused_field == fields.issue_text =>
+            {
+                self.issue_text_enabled = !self.issue_text_enabled;
                 DialogResult::Continue
             }
             KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
@@ -1958,6 +2040,7 @@ impl NewSessionDialog {
                     && self.focused_field != fields.worktree
                     && self.focused_field != fields.sandbox
                     && self.focused_field != fields.yolo
+                    && self.focused_field != fields.issue_text
                     && self.focused_field != fields.structured
                 {
                     self.current_input_mut()
@@ -2498,6 +2581,10 @@ impl NewSessionDialog {
         } else if self.sandbox_config_mode && self.sandbox_focused_field == 0 {
             &mut self.sandbox_image
         } else {
+            let fields = self.field_indices();
+            if ![fields.title, fields.path, fields.group].contains(&self.focused_field) {
+                return;
+            }
             self.current_input_mut()
         };
         super::paste_into_input(target, text);
@@ -2609,6 +2696,11 @@ impl NewSessionDialog {
             structured: self.structured_enabled && self.structured_capable,
             initial_prompt: (!self.prompt.value().trim().is_empty())
                 .then(|| self.prompt.value().to_string()),
+            issue_text: self
+                .prompt_origin
+                .as_ref()
+                .and_then(|origin| origin.source_text.clone())
+                .filter(|_| self.issue_text_enabled),
             suggestion: self
                 .prompt_origin
                 .as_ref()

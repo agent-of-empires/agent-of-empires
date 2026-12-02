@@ -109,11 +109,7 @@ fn the_row_sits_directly_above_archived_and_trash() {
         (true, false, true),
         (true, true, true),
     ];
-    for group_by in [
-        GroupByMode::Manual,
-        GroupByMode::Project,
-        GroupByMode::Status,
-    ] {
+    for group_by in [GroupByMode::Group, GroupByMode::Project] {
         for (archived, collapsed, trashed) in cases {
             let case =
                 format!("{group_by:?} archived={archived} collapsed={collapsed} trashed={trashed}");
@@ -204,17 +200,21 @@ fn selecting_the_row_shows_the_list_in_the_preview_pane() {
     ] {
         assert!(text.contains(expected), "{expected:?}: {text}");
     }
+    assert!(
+        !text.contains("⇥  Browse"),
+        "Tab is not advertised twice: {text}"
+    );
     let row = env.view.cursor;
     env.view.handle_key(key(KeyCode::Char('k')), None);
     assert_ne!(env.view.cursor, row, "Home's list keeps the keys");
     assert!(!env.view.suggestions_pane_shown());
 }
 
-/// Enter or Right on the row moves the keys into the pane; Esc gives them back.
+/// Enter, Tab or Right on the row moves the keys into the pane; Esc gives them back.
 #[test]
 #[serial]
-fn enter_or_right_focuses_the_pane_and_esc_returns_to_the_row() {
-    for focus in [KeyCode::Enter, KeyCode::Right] {
+fn enter_tab_or_right_focuses_the_pane_and_esc_returns_to_the_row() {
+    for focus in [KeyCode::Enter, KeyCode::Tab, KeyCode::Right] {
         let mut env = create_test_env_with_sessions(1);
         env.view
             .suggestions_feed
@@ -367,6 +367,73 @@ fn clicking_the_pane_focuses_it_and_clicking_the_list_returns() {
     env.view.handle_click(list.x + 2, session_row);
     assert!(!env.view.suggestions_focused);
     assert!(!env.view.suggestions_pane_shown());
+}
+
+/// The wheel over the shown pane reaches its view from Home: down then up move the
+/// selection, and over the detail it scrolls that text instead.
+#[test]
+#[serial]
+fn the_wheel_over_the_pane_moves_its_selection_and_scrolls_the_detail() {
+    let mut env = create_test_env_with_sessions(1);
+    let mut snap = snapshot(3, &[]);
+    snap["items"][0]["preview"] = (0..40)
+        .map(|i| format!("preview line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .into();
+    env.view.suggestions_feed.set_snapshot_for_test(snap);
+    env.view.rebuild_flat_items();
+    select_suggested_row(&mut env);
+    render_home_to_string(&mut env.view, 140, 40);
+
+    let (list, detail, _, max) = {
+        let view = env.view.suggestions_view.as_ref().expect("the pane");
+        assert_eq!(view.selected_key(), Some(("gh".into(), "i0".into())));
+        view.wheel_state_for_test()
+    };
+    assert!(max > 0, "the detail is taller than its viewport");
+
+    let (list_x, list_y) = (list.x + 1, list.y + 1);
+    assert!(env.view.handle_scroll_down(list_x, list_y));
+    assert_eq!(
+        env.view.suggestions_view.as_ref().unwrap().selected_key(),
+        Some(("gh".into(), "i1".into())),
+        "down moves the pane's selection on"
+    );
+    assert!(env.view.handle_scroll_up(list_x, list_y));
+    assert_eq!(
+        env.view.suggestions_view.as_ref().unwrap().selected_key(),
+        Some(("gh".into(), "i0".into())),
+        "up moves it back"
+    );
+
+    assert!(env.view.handle_scroll_down(detail.x + 1, detail.y + 1));
+    assert_eq!(
+        env.view
+            .suggestions_view
+            .as_ref()
+            .unwrap()
+            .wheel_state_for_test()
+            .2,
+        3,
+        "down scrolls the detail"
+    );
+    assert_eq!(
+        env.view.suggestions_view.as_ref().unwrap().selected_key(),
+        Some(("gh".into(), "i0".into())),
+        "scrolling the detail leaves the selection"
+    );
+    assert!(env.view.handle_scroll_up(detail.x + 1, detail.y + 1));
+    assert_eq!(
+        env.view
+            .suggestions_view
+            .as_ref()
+            .unwrap()
+            .wheel_state_for_test()
+            .2,
+        0,
+        "up scrolls it back"
+    );
 }
 
 /// Moves the keys back to the list and the cursor onto the Session above the row.
@@ -1082,19 +1149,6 @@ fn z_in_the_pane_dismisses_then_restores_within_the_undo_window() {
 
 #[test]
 #[serial]
-fn status_grouping_keeps_the_suggested_row() {
-    use crate::session::config::GroupByMode;
-    let mut env = create_test_env_with_sessions(1);
-    env.view
-        .suggestions_feed
-        .set_snapshot_for_test(snapshot(2, &[]));
-    env.view.group_by = GroupByMode::Status;
-    env.view.rebuild_flat_items();
-    assert_eq!(suggested_rows(&env).len(), 1);
-}
-
-#[test]
-#[serial]
 fn a_failed_background_load_keeps_the_snapshot_and_stays_quiet() {
     let mut env = create_test_env_with_sessions(1);
     env.view
@@ -1362,6 +1416,30 @@ fn an_undelivered_first_prompt_is_announced_once_per_failure() {
     let dialog = env.view.confirm_dialog.as_ref().expect("Copy is offered");
     assert_eq!(dialog.action(), "copy_undelivered_prompt");
     assert_eq!(env.view.undelivered_prompt.as_deref(), Some("fix the bug"));
+
+    // A suggestion's Session holds no turn locally, so its link's prompt is offered.
+    env.view.confirm_dialog = None;
+    env.view
+        .instances
+        .get_mut(&row.id)
+        .unwrap()
+        .pending_initial_turn = None;
+    let mut linked = snapshot(1, &[]);
+    linked["items"][0]["started_session"] = serde_json::json!({
+        "id": row.id, "status": "Idle", "started_via": "start",
+        "initial_prompt": "review the pull request"
+    });
+    env.view.suggestions_feed.set_snapshot_for_test(linked);
+    row.initial_prompt_error = None;
+    announce(&mut env, &row);
+    row.initial_prompt_error = Some("the agent was not ready".into());
+    announce(&mut env, &row);
+    let dialog = env.view.confirm_dialog.as_ref().expect("Copy is offered");
+    assert_eq!(dialog.action(), "copy_undelivered_prompt");
+    assert_eq!(
+        env.view.undelivered_prompt.as_deref(),
+        Some("review the pull request")
+    );
 }
 
 #[test]

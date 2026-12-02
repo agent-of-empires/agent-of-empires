@@ -913,7 +913,14 @@ fn staging_socket_filter() -> anyhow::Result<fs::File> {
         instruction(0x06, 0, 0, deny),
         instruction(0x06, 0, 0, 0x7fff0000),
     ];
-    let raw = unsafe { libc::memfd_create(c"staging-seccomp".as_ptr(), libc::MFD_CLOEXEC) };
+    // Raw syscall: glibc before 2.27 has no memfd_create wrapper.
+    let raw = unsafe {
+        libc::syscall(
+            libc::SYS_memfd_create,
+            c"staging-seccomp".as_ptr(),
+            libc::MFD_CLOEXEC,
+        )
+    } as libc::c_int;
     anyhow::ensure!(raw >= 0, "cannot create staging seccomp filter");
     let mut file = unsafe { fs::File::from_raw_fd(raw) };
     let bytes = unsafe {
@@ -2490,6 +2497,14 @@ pub(crate) fn unix_peer_uid(stream: &tokio::net::UnixStream) -> std::io::Result<
     Ok(stream.peer_cred()?.uid())
 }
 
+pub(crate) fn unix_peer_pid(stream: &tokio::net::UnixStream) -> Option<u32> {
+    stream
+        .peer_cred()
+        .ok()?
+        .pid()
+        .and_then(|pid| u32::try_from(pid).ok())
+}
+
 pub(super) fn collect_pid_tree(pid: u32) -> Vec<u32> {
     let children_map = build_children_map();
     let mut pids = vec![pid];
@@ -2660,6 +2675,15 @@ pub(super) fn runner_group_executing(group: u32) -> anyhow::Result<bool> {
         }
     }
     Ok(false)
+}
+
+pub(super) fn launched_process_matches(
+    pid: u32,
+    entry: &str,
+    _birth: Option<&super::ProcessBirthIdentity>,
+) -> bool {
+    std::fs::read(format!("/proc/{pid}/environ"))
+        .is_ok_and(|environment| super::environment_has_entry(&environment, entry))
 }
 
 pub(super) fn process_start_id(pid: u32) -> anyhow::Result<Option<String>> {

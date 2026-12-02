@@ -13,7 +13,7 @@ pub(crate) const EXECUTION_BUDGET: std::time::Duration =
 pub mod featured;
 pub mod fetch;
 pub mod install;
-pub mod integrity;
+pub use aoe_plugin_api::integrity;
 pub mod lockfile;
 pub mod registry;
 pub mod source;
@@ -27,6 +27,7 @@ pub mod host_api;
 pub mod mcp_rewrite;
 pub mod mcp_serve;
 pub mod protocol;
+pub mod provider_call;
 pub mod sandbox;
 pub mod session_api;
 pub mod suggestions;
@@ -180,6 +181,37 @@ pub fn reload_registry() -> Arc<PluginRegistry> {
     let reg = Arc::new(PluginRegistry::load(&config));
     *REGISTRY.write_safe() = Some(reg.clone());
     reg
+}
+
+/// Test-only fixed registry, restored on drop.
+///
+/// Holds the reload lock so a concurrent reload cannot swap the registry
+/// between a test's setup and its assertions.
+#[cfg(test)]
+pub(crate) struct TestRegistryGuard {
+    previous: Option<Arc<PluginRegistry>>,
+    _reload: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl Drop for TestRegistryGuard {
+    fn drop(&mut self) {
+        *REGISTRY.write_safe() = self.previous.take();
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn install_test_registry(plugins: Vec<LoadedPlugin>) -> TestRegistryGuard {
+    let reload = REGISTRY_RELOAD
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let previous = REGISTRY
+        .write_safe()
+        .replace(Arc::new(PluginRegistry::from_test_plugins(plugins)));
+    TestRegistryGuard {
+        previous,
+        _reload: reload,
+    }
 }
 
 #[cfg(test)]

@@ -476,6 +476,83 @@ fn send_keys_enter_delay_requires_api_22_and_caps_at_two_seconds() {
 }
 
 #[test]
+fn ready_markers_require_api_31_and_reject_unusable_text() {
+    let declaration = "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n\
+                       [agent_integrations.launch]\n\
+                       ready_markers = [\"ask anything\"]\n";
+
+    let parsed = parse(31, declaration);
+    let markers = &parsed.agent_integrations[0]
+        .launch
+        .as_ref()
+        .expect("declared")
+        .ready_markers;
+    assert_eq!(markers, &["ask anything"]);
+    assert_eq!(
+        &PluginManifest::from_toml_str(&toml::to_string(&parsed).unwrap())
+            .expect("round-trips")
+            .agent_integrations[0]
+            .launch
+            .as_ref()
+            .expect("declared")
+            .ready_markers,
+        markers
+    );
+
+    let errors = invalid(30, declaration);
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("ready_markers requires api_version >= 31")),
+        "{errors:?}"
+    );
+
+    // Empty and blank markers cannot identify an input box, and no marker may
+    // carry control or format characters onto the screen the host matches.
+    for marker in ["\"\"", "\"  \"", "\"ask\\u001b[2J\""] {
+        let errors = invalid(31, &declaration.replace("\"ask anything\"", marker));
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("ready_markers[0] must be a nonempty on-screen string")),
+            "{marker}: {errors:?}"
+        );
+    }
+
+    let too_many: Vec<String> = (0..17).map(|i| format!("\"m{i}\"")).collect();
+    let errors = invalid(
+        31,
+        &declaration.replace("[\"ask anything\"]", &format!("[{}]", too_many.join(", "))),
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("at most 16 markers")),
+        "{errors:?}"
+    );
+
+    // The length cap counts characters, so a 128-character marker of multi-byte
+    // screen text fits and one character over does not.
+    parse(
+        31,
+        &declaration.replace("\"ask anything\"", &format!("\"{}\"", "é".repeat(128))),
+    );
+    let errors = invalid(
+        31,
+        &declaration.replace("\"ask anything\"", &format!("\"{}\"", "é".repeat(129))),
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("ready_markers[0] must be a nonempty on-screen string")),
+        "{errors:?}"
+    );
+
+    // An empty list declares nothing, so it stays valid before API 31.
+    parse(21, &declaration.replace("[\"ask anything\"]", "[]"));
+}
+
+#[test]
 fn session_id_capture_requires_api_22_and_a_worker_runtime() {
     let runtime = "capabilities = [\"runtime.worker\"]\n\
                    [runtime]\n\
@@ -962,6 +1039,45 @@ fn hooks_and_trust_require_api_26() {
         assert!(
             errors.iter().any(|error| error.contains(&want)),
             "{errors:?}"
+        );
+    }
+}
+
+#[test]
+fn agent_display_name_and_icon_are_validated() {
+    let body = |fields: &str| {
+        format!("[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n{fields}")
+    };
+    let ok = parse(
+        33,
+        &body("display_name = \"Example CLI\"\nicon = \"bot\"\n"),
+    );
+    let integration = &ok.agent_integrations[0];
+    assert_eq!(integration.display_name.as_deref(), Some("Example CLI"));
+    assert_eq!(integration.icon.as_deref(), Some("bot"));
+
+    let gated = invalid(32, &body("display_name = \"Example\"\nicon = \"bot\"\n"));
+    for field in ["display_name", "icon"] {
+        let want = format!("agent_integrations[0].{field} requires api_version >= 33");
+        assert!(gated.iter().any(|error| error.contains(&want)), "{gated:?}");
+    }
+
+    let long = "x".repeat(41);
+    for (fields, want) in [
+        ("display_name = \"\"\n".to_string(), "display_name"),
+        (format!("display_name = \"{long}\"\n"), "display_name"),
+        ("display_name = \" Padded\"\n".to_string(), "display_name"),
+        (
+            "display_name = \"A\\u001b[2J\"\n".to_string(),
+            "display_name",
+        ),
+        ("display_name = \"A\\u202eB\"\n".to_string(), "display_name"),
+        ("icon = \"Not An Icon\"\n".to_string(), "icon"),
+    ] {
+        let errors = invalid(33, &body(&fields));
+        assert!(
+            errors.iter().any(|error| error.contains(want)),
+            "{fields}: {errors:?}"
         );
     }
 }

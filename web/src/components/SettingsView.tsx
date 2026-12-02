@@ -54,6 +54,8 @@ import { ProfilesSection } from "./profiles/ProfilesSection";
 import { ProfileSelector } from "./settings/ProfileSelector";
 import { safeGetItem, safeSetItem } from "../lib/safeStorage";
 import { tabOf, type SettingsSearchHit } from "./settings/settingsSearchIndex";
+import { groupSidebar, type SidebarItem, type SidebarTab } from "./settings/settingsSidebar";
+import { revealSettingsAnchor } from "./settings/settingsSearchRows";
 
 export type TabId =
   | "profiles"
@@ -81,7 +83,52 @@ export type TabId =
   | "plugins"
   | "cityhall";
 
-type SidebarItem = { kind: "tab"; id: TabId; label: string; icon?: ReactNode } | { kind: "divider"; label: string };
+// What search shows and matches for each page, besides its label. Both sidebars read it through `page`.
+const PAGE_SEARCH: Partial<Record<TabId, { blurb: string; keywords?: readonly string[] }>> = {
+  theme: {
+    blurb: "Colors for the Web dashboard and the terminal app.",
+    keywords: ["dark mode", "light mode", "colour", "appearance"],
+  },
+  notifications: {
+    blurb: "Which Session events alert you in this browser.",
+    keywords: ["mute", "silence", "push", "alerts"],
+  },
+  terminal: { blurb: "How the terminal in the Web dashboard looks and types.", keywords: ["font", "web terminal"] },
+  panels: { blurb: "Which side panels show next to a Session.", keywords: ["side panel"] },
+  diff: { blurb: "How changes are shown in the diff panel.", keywords: ["changes"] },
+  devices: {
+    blurb: "Browsers and phones signed in to the Web dashboard.",
+    keywords: ["phone", "browser", "sign out", "passkey"],
+  },
+  security: {
+    blurb: "How you sign in to the Web dashboard, and what it lets you do.",
+    keywords: ["remote", "tunnel", "password", "passphrase", "token", "auth"],
+  },
+  profiles: { blurb: "Separate sets of Sessions, Projects and settings." },
+  session: { blurb: "How Sessions start, behave and get cleaned up.", keywords: ["trash", "idle"] },
+  "structured-view": { blurb: "How Structured view Sessions start and behave.", keywords: ["acp"] },
+  mcp: { blurb: "Extra tools your Agents can use.", keywords: ["tools"] },
+  skills: { blurb: "Reusable instructions shared with your Agents." },
+  suggestions: { blurb: "Sessions your suggestion plugins propose." },
+  sandbox: {
+    blurb: "Run Agents inside a container, away from your files.",
+    keywords: ["container", "docker", "podman", "isolation"],
+  },
+  worktree: { blurb: "Give each Session its own copy of the branch.", keywords: ["git", "branch"] },
+  tmux: { blurb: "How tmux behaves when you attach to a Session in a terminal." },
+  systemd: { blurb: "Keep Sessions running across Daemon restarts on Linux.", keywords: ["linux", "service"] },
+  sound: { blurb: "Sounds when a Session changes status.", keywords: ["mute", "audio"] },
+  updates: { blurb: "When AoE checks for and installs updates.", keywords: ["version", "upgrade"] },
+  telemetry: { blurb: "Share anonymous usage data, or don't.", keywords: ["usage data", "analytics", "privacy"] },
+  logging: { blurb: "How much AoE writes to its log files.", keywords: ["log level", "debug"] },
+  logs: { blurb: "Read recent log output." },
+  plugins: { blurb: "Add features to AoE.", keywords: ["extensions", "marketplace"] },
+  cityhall: { blurb: "Export your setup as one file that CityHall sets up each workspace from." },
+};
+
+function page(id: TabId, label: string, icon?: ReactNode): SidebarTab {
+  return { kind: "tab", id, label, icon, ...PAGE_SEARCH[id] };
+}
 
 // ID-card / badge glyph for the Profiles tab, the only tab with an icon.
 const PROFILES_ICON = (
@@ -111,33 +158,33 @@ const PROFILES_ICON = (
 export function buildSidebar(readOnly = false, suggestions = false): SidebarItem[] {
   const items: SidebarItem[] = [
     { kind: "divider", label: "Dashboard" },
-    { kind: "tab", id: "theme", label: "Theme" },
-    { kind: "tab", id: "notifications", label: "Notifications" },
-    { kind: "tab", id: "terminal", label: "Terminal" },
-    { kind: "tab", id: "panels", label: "Panels" },
-    { kind: "tab", id: "diff", label: "Diff" },
-    { kind: "tab", id: "devices", label: "Devices" },
-    { kind: "tab", id: "security", label: "Security" },
+    page("theme", "Theme"),
+    page("notifications", "Notifications"),
+    page("terminal", "Terminal"),
+    page("panels", "Panels"),
+    page("diff", "Diff"),
+    page("devices", "Devices"),
+    page("security", "Security"),
     { kind: "divider", label: "Sessions" },
-    { kind: "tab", id: "profiles", label: "Profiles", icon: PROFILES_ICON },
-    { kind: "tab", id: "session", label: "Session" },
-    { kind: "tab", id: "structured-view", label: "Structured view" },
-    { kind: "tab", id: "mcp", label: "MCP servers" },
-    { kind: "tab", id: "skills", label: "Skills" },
-    ...(suggestions ? [{ kind: "tab" as const, id: "suggestions" as const, label: "Suggestions" }] : []),
+    page("profiles", "Profiles", PROFILES_ICON),
+    page("session", "Session"),
+    page("structured-view", "Structured view"),
+    page("mcp", "MCP servers"),
+    page("skills", "Skills"),
+    ...(suggestions ? [page("suggestions", "Suggestions")] : []),
     { kind: "divider", label: "Environment" },
-    { kind: "tab", id: "sandbox", label: "Sandbox" },
-    { kind: "tab", id: "worktree", label: "Worktree" },
-    { kind: "tab", id: "tmux", label: "Tmux" },
-    { kind: "tab", id: "systemd", label: "Systemd" },
-    { kind: "tab", id: "sound", label: "Sound" },
+    page("sandbox", "Sandbox"),
+    page("worktree", "Worktree"),
+    page("tmux", "Tmux"),
+    page("systemd", "Systemd"),
+    page("sound", "Sound"),
     { kind: "divider", label: "System" },
-    { kind: "tab", id: "updates", label: "Updates" },
-    { kind: "tab", id: "telemetry", label: "Telemetry" },
-    { kind: "tab", id: "logging", label: "Logging" },
-    ...(readOnly ? [] : [{ kind: "tab" as const, id: "logs" as const, label: "Logs" }]),
-    { kind: "tab", id: "plugins", label: "Plugins" },
-    { kind: "tab", id: "cityhall", label: "CityHall" },
+    page("updates", "Updates"),
+    page("telemetry", "Telemetry"),
+    page("logging", "Logging"),
+    ...(readOnly ? [] : [page("logs", "Logs")]),
+    page("plugins", "Plugins"),
+    page("cityhall", "CityHall"),
   ];
   return items;
 }
@@ -147,11 +194,11 @@ export function buildSidebar(readOnly = false, suggestions = false): SidebarItem
 // the trash toggle, plus the display-only / consent tabs (MCP servers,
 // Telemetry, Plugins). No Profiles, no advanced config.
 const CITYHALL_SIDEBAR: SidebarItem[] = [
-  { kind: "tab", id: "theme", label: "Theme" },
-  { kind: "tab", id: "session", label: "Sessions" },
-  { kind: "tab", id: "mcp", label: "MCP servers" },
-  { kind: "tab", id: "telemetry", label: "Telemetry" },
-  { kind: "tab", id: "plugins", label: "Plugins" },
+  page("theme", "Theme"),
+  page("session", "Sessions"),
+  page("mcp", "MCP servers"),
+  page("telemetry", "Telemetry"),
+  page("plugins", "Plugins"),
 ];
 const CITYHALL_TAB_IDS = new Set<TabId>(["theme", "session", "mcp", "telemetry", "plugins"]);
 // The only `session` fields the curated Sessions tab renders, and the `theme`
@@ -324,8 +371,11 @@ export function SettingsView({
     },
     [onSelectProfile],
   );
-  const sidebar: SidebarItem[] = cityhall ? CITYHALL_SIDEBAR : buildSidebar(readOnly, hasSuggestionProviders);
-  const tabs = sidebar.filter((s): s is { kind: "tab"; id: TabId; label: string } => s.kind === "tab");
+  const sidebar = useMemo(
+    () => (cityhall ? CITYHALL_SIDEBAR : buildSidebar(readOnly, hasSuggestionProviders)),
+    [cityhall, readOnly, hasSuggestionProviders],
+  );
+  const tabs = sidebar.filter((s): s is SidebarTab => s.kind === "tab");
   const allowedTab = (t: unknown): t is TabId =>
     isTabId(t) && (cityhall ? CITYHALL_TAB_IDS.has(t) : sidebar.some((s) => s.kind === "tab" && s.id === t));
   // No tab in the URL: mobile shows the section list, desktop reopens the last visited tab.
@@ -366,13 +416,20 @@ export function SettingsView({
   // an advanced field on the current tab) re-triggers the scroll and reopens
   // the Advanced fold via the content-subtree remount key.
   const [focusRequest, setFocusRequest] = useState<{ section: string; field: string; nonce: number } | null>(null);
+  // A hand-written row hit scrolls to its anchor instead; the nonce re-reveals a row chosen twice.
+  const [anchorRequest, setAnchorRequest] = useState<{ id: string; nonce: number } | null>(null);
   const handleSearchJump = useCallback(
     (hit: SettingsSearchHit) => {
-      setFocusRequest((prev) => ({ section: hit.section, field: hit.field, nonce: (prev?.nonce ?? 0) + 1 }));
+      if (hit.kind === "setting") {
+        setFocusRequest((prev) => ({ section: hit.section, field: hit.field, nonce: (prev?.nonce ?? 0) + 1 }));
+      } else if (hit.kind === "row") {
+        setAnchorRequest((prev) => ({ id: hit.anchor, nonce: (prev?.nonce ?? 0) + 1 }));
+      }
       onSelectTab(hit.tab);
     },
     [onSelectTab],
   );
+  useEffect(() => (anchorRequest ? revealSettingsAnchor(anchorRequest.id) : undefined), [anchorRequest]);
 
   // Deep link: once the schema loads, focus the `?field=` row if it is on the open tab.
   const [deepLinked, setDeepLinked] = useState<string | null>(null);
@@ -895,6 +952,7 @@ export function SettingsView({
         saving={saving}
         saveError={saveError}
         schema={searchSchema}
+        sidebar={sidebar}
         schemaLoading={schemaLoading}
         onSearchJump={handleSearchJump}
         onBackToList={showList ? undefined : onShowList}
@@ -1025,17 +1083,4 @@ export function SettingsView({
       </div>
     </div>
   );
-}
-
-/** Splits the sidebar at its dividers for the mobile section list. */
-function groupSidebar(items: SidebarItem[]) {
-  const groups: { label: string | null; tabs: Extract<SidebarItem, { kind: "tab" }>[] }[] = [];
-  for (const item of items) {
-    if (item.kind === "divider") groups.push({ label: item.label, tabs: [] });
-    else {
-      if (groups.length === 0) groups.push({ label: null, tabs: [] });
-      groups[groups.length - 1]!.tabs.push(item);
-    }
-  }
-  return groups;
 }

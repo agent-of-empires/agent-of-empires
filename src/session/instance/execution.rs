@@ -400,6 +400,14 @@ pub(crate) struct ActiveExecution {
     pub(crate) container_cwd: Option<String>,
 }
 
+/// A sandboxed launch that resolved no native execution: the launch id its exec exported as
+/// its marker, and the container it ran in, so a restart can stop what it left there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SandboxLaunch {
+    pub(crate) launch_id: String,
+    pub(crate) container: crate::containers::ContainerExecutionSnapshot,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum CaptureContext {
     Hooks(PathBuf),
@@ -422,7 +430,7 @@ pub(crate) enum CaptureContext {
 }
 
 use super::{Instance, ManagedResumeCause, ResumeIntent};
-use crate::agents::{AgentDef, AGENTS};
+use crate::agents::AgentDef;
 use crate::session::fork::ForkParentRef;
 use anyhow::{bail, Context, Result};
 
@@ -1909,11 +1917,7 @@ impl Instance {
         // A declaration for this tool hides the bundled fallback from listings,
         // but a session stored with the fallback's own command still runs it, so
         // every bundled identity stays resolvable here.
-        let retained = || {
-            AGENTS
-                .iter()
-                .chain(crate::plugin::bundled_agents::definitions())
-        };
+        let retained = || crate::agents::native_agents();
         let direct = retained().find(|agent| agent.binary == program);
         let declared = config
             .agent_execution_as
@@ -1961,9 +1965,7 @@ impl Instance {
                 .file_name()
                 .and_then(|name| name.to_str());
             anyhow::ensure!(
-                !AGENTS
-                    .iter()
-                    .chain(crate::plugin::bundled_agents::definitions())
+                !crate::agents::native_agents()
                     .any(|agent| Some(agent.binary) == basename && agent.name != actual.name),
                 "wrapper command names a different native agent"
             );
@@ -5509,7 +5511,7 @@ sandbox = "unsupported"
                 .err()
                 .expect("invalid Pi target must refuse");
             assert_eq!(
-                ManagedResumeCause::from_error(&error),
+                super::super::resume::managed_resume_cause(&error),
                 expected,
                 "{error:#}"
             );
@@ -5535,7 +5537,7 @@ sandbox = "unsupported"
             .err()
             .expect("explicit Pi target must refuse");
         assert_eq!(
-            ManagedResumeCause::from_error(&error),
+            super::super::resume::managed_resume_cause(&error),
             ManagedResumeCause::PiTranscriptBindingRequired
         );
         assert!(!error.is::<super::super::ManagedResumeRefused>());

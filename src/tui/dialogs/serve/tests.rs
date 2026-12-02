@@ -113,6 +113,7 @@ fn snapshot() -> JobResult {
         target: crate::cli::serve::tui_control_target().unwrap(),
         passphrase: Some("saved test passphrase".to_owned()),
         local_primary: Some("fresh interface".to_owned()),
+        tailnet: false,
     })
 }
 
@@ -438,31 +439,51 @@ fn requesting_a_new_passphrase_does_not_overwrite_saved_credentials() {
 #[serial_test::serial]
 fn restart_requires_an_uninterrupted_confirmation() {
     let _home = crate::session::test_support::isolate_app_dir();
-    for (cancelled, expired) in [(false, false), (true, false), (false, true)] {
+    for (row, cancelled, expired) in [
+        ("confirmed", false, false),
+        ("cancelled", true, false),
+        ("expired", false, true),
+    ] {
         let mut jobs = ServeJobs::default();
         let mut view = ServeView::with_state(active_state(ServeMode::Local), jobs.submitter());
         view.target = Some(crate::cli::serve::tui_control_target().unwrap());
         view.handle_key(key('R'));
         wait_assessment(&mut view);
-        assert!(matches!(
-            view.pending_confirm,
-            Some((PendingConfirm::Restart, _))
-        ));
+        let Some((PendingConfirm::Restart, asked)) = view.pending_confirm else {
+            panic!("{row}: R didn't arm a Restart confirm");
+        };
         if cancelled {
             view.handle_key(key('x'));
         }
         if expired {
-            view.pending_confirm = Some((PendingConfirm::Restart, Instant::now() - CONFIRM_TTL));
+            // Read at an explicit time, so a coarse clock can't land Enter on the boundary.
+            view.handle_key_at(enter(), asked + CONFIRM_TTL + Duration::from_millis(1));
+        } else {
+            view.handle_key(enter());
         }
-        view.handle_key(enter());
         wait_assessment(&mut view);
         if cancelled || expired {
-            assert!(view.take_launch().is_none());
-            assert!(view.pending_confirm.is_none());
-            assert!(matches!(view.state, ServeViewState::Active { .. }));
+            assert!(
+                view.take_launch().is_none(),
+                "{row}: Enter launched the restart"
+            );
+            assert!(
+                view.pending_confirm.is_none(),
+                "{row}: the confirm is still armed"
+            );
+            assert!(
+                matches!(view.state, ServeViewState::Active { .. }),
+                "{row}: the view left Active"
+            );
         } else {
-            assert!(view.take_launch().is_some());
-            assert!(matches!(view.state, ServeViewState::Starting { .. }));
+            assert!(
+                view.take_launch().is_some(),
+                "{row}: Enter didn't launch the restart"
+            );
+            assert!(
+                matches!(view.state, ServeViewState::Starting { .. }),
+                "{row}: the view isn't Starting"
+            );
         }
     }
 }
@@ -1035,6 +1056,7 @@ fn a_liveness_result_cannot_beat_a_published_url() {
                 Vec::new()
             },
             funnel: crate::server::tunnel::FunnelReach::Ours,
+            tailnet: false,
             passphrase: None,
             log_offset: 0,
             tail: Default::default(),
@@ -1327,7 +1349,13 @@ fn an_admitted_reset_finishes_once_after_close_and_reopen() {
         matches!(view.state, ServeViewState::ModePicker { .. })
     });
     assert!(process.exited().unwrap());
-    assert!(descendant.exited().unwrap());
+    // Only the leader is waited for; the group SIGKILL has been sent but the
+    // descendant's exit completes asynchronously.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !descendant.exited().unwrap() {
+        assert!(Instant::now() < deadline, "descendant was never killed");
+        std::thread::yield_now();
+    }
     assert_eq!(
         std::fs::read_to_string(fixture.root.path().join("calls")).unwrap(),
         "off 443\n"
@@ -2904,6 +2932,18 @@ fn running_shows_the_same_funnel_reach_as_a_reread() {
             "http://127.0.0.1:8080/?token=t",
             FunnelReach::Lost,
             FunnelReach::Lost,
+        ),
+        (
+            ServeMode::Tunnel,
+            "http://127.0.0.1:8080/?token=t",
+            FunnelReach::Tailnet,
+            FunnelReach::Unknown,
+        ),
+        (
+            ServeMode::Tunnel,
+            "https://node.ts.net/?token=t",
+            FunnelReach::Tailnet,
+            FunnelReach::Tailnet,
         ),
         (
             ServeMode::Local,

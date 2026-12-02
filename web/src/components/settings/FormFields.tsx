@@ -1,7 +1,7 @@
 import { useId, useState, type ReactNode } from "react";
 import { CARD, FIELD_DESCRIPTION, FIELD_LABEL, INPUT } from "../../lib/surfaces";
 
-import { rowInputProps, type RowLabel } from "./rowLabel";
+import { rowGroupProps, rowInputProps, type RowLabel } from "./rowLabel";
 import { isImeComposing } from "../../lib/ime";
 
 // INPUT carries focus and placeholder styling itself.
@@ -108,14 +108,17 @@ export function CheckboxRow({
   description,
   checked,
   onChange,
+  anchor,
 }: {
   title: string;
   description: string;
   checked: boolean;
   onChange: (v: boolean) => void;
+  /** Marks the row for a settings-search jump. */
+  anchor?: string;
 }) {
   return (
-    <div>
+    <div data-settings-anchor={anchor}>
       <label className="flex items-center justify-between gap-3 cursor-pointer">
         <div>
           <div className="text-[15px] md:text-sm text-text-primary">{title}</div>
@@ -457,7 +460,7 @@ export function ListField({
     </button>
   );
   return (
-    <div role={row ? "group" : undefined} aria-labelledby={row?.labelId}>
+    <div {...(row ? rowGroupProps(row) : {})}>
       {row ? (
         addButton && <div className="flex justify-end mb-1">{addButton}</div>
       ) : (

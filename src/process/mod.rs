@@ -475,7 +475,7 @@ pub fn exec_post_login_opencode_yolo() -> anyhow::Result<()> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use platform::unix_peer_uid;
+pub(crate) use platform::{unix_peer_pid, unix_peer_uid};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use unix::detach_daemon_stdin;
 
@@ -1414,13 +1414,7 @@ pub(crate) fn prime_processes(
     }
 }
 
-#[derive(
-    Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
-)]
-pub struct ProcessBirthIdentity {
-    pub boot_id: String,
-    pub start_id: String,
-}
+pub use aoe_daemon_client::ProcessBirthIdentity;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct ProcessBirthFingerprint {
@@ -1428,13 +1422,13 @@ pub struct ProcessBirthFingerprint {
     process: [u8; 32],
 }
 
-impl ProcessBirthIdentity {
-    pub(crate) fn fingerprint(&self) -> ProcessBirthFingerprint {
-        use sha2::{Digest, Sha256};
-        ProcessBirthFingerprint {
-            boot: Sha256::digest(self.boot_id.as_bytes()).into(),
-            process: Sha256::digest(self.start_id.as_bytes()).into(),
-        }
+pub(crate) fn process_birth_fingerprint(
+    identity: &ProcessBirthIdentity,
+) -> ProcessBirthFingerprint {
+    use sha2::{Digest, Sha256};
+    ProcessBirthFingerprint {
+        boot: Sha256::digest(identity.boot_id.as_bytes()).into(),
+        process: Sha256::digest(identity.start_id.as_bytes()).into(),
     }
 }
 
@@ -1613,7 +1607,7 @@ impl RunnerProcessGuard {
         };
         let obsolete = obsolete_boot
             || before.as_ref().is_some_and(|birth| {
-                Some(birth.fingerprint()) != fingerprint && fingerprint.is_some()
+                Some(process_birth_fingerprint(birth)) != fingerprint && fingerprint.is_some()
             });
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
@@ -1665,7 +1659,7 @@ impl RunnerProcessGuard {
         let before = runner_birth_identity(self.pid)?;
         let root_attested = before
             .as_ref()
-            .is_some_and(|birth| Some(birth.fingerprint()) == self.fingerprint);
+            .is_some_and(|birth| Some(process_birth_fingerprint(birth)) == self.fingerprint);
         anyhow::ensure!(
             self.fingerprint.is_some() || before.is_none(),
             "runner birth identity is unattested; confirm external settlement before recovery"
@@ -1826,6 +1820,60 @@ pub(crate) fn process_executing(pid: u32) -> anyhow::Result<bool> {
     {
         let _ = pid;
         anyhow::bail!("process state unsupported on this platform")
+    }
+}
+
+/// Whether `pid` is the process a launch record names: by the `KEY=VALUE`
+/// `entry` in its environment, or where the OS hides that environment, by the
+/// kernel `birth` recorded at spawn. Without a recorded birth there is no proof.
+pub(crate) fn launched_process_matches(
+    pid: u32,
+    entry: &str,
+    birth: Option<&ProcessBirthIdentity>,
+) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        platform::launched_process_matches(pid, entry, birth)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (pid, entry, birth);
+        false
+    }
+}
+
+/// `entry` appears among `environment`'s NUL- or whitespace-separated words.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn environment_has_entry(environment: &[u8], entry: &str) -> bool {
+    let separator: fn(&u8) -> bool = if environment.contains(&0) {
+        |byte| *byte == 0
+    } else {
+        |byte| byte.is_ascii_whitespace()
+    };
+    environment
+        .split(separator)
+        .any(|word| word == entry.as_bytes())
+}
+
+/// Judges `ps -ww -o command=` output taken with (`with`) and without `-E`.
+/// Identical output means the OS withheld the environment, as macOS 15 does
+/// for every other process; then only a live recorded `birth` matches. A
+/// failed probe proves nothing.
+#[cfg(any(target_os = "macos", test))]
+fn identity_from_ps(
+    with: Option<Vec<u8>>,
+    without: impl FnOnce() -> Option<Vec<u8>>,
+    entry: &str,
+    birth: Option<&ProcessBirthIdentity>,
+    birth_is_live: impl FnOnce(&ProcessBirthIdentity) -> bool,
+) -> bool {
+    let Some(with) = with else {
+        return false;
+    };
+    match without() {
+        None => false,
+        Some(without) if without == with => birth.is_some_and(birth_is_live),
+        Some(_) => environment_has_entry(&with, entry),
     }
 }
 
@@ -2180,6 +2228,21 @@ pub(crate) fn foreground_arguments(shell_pid: u32) -> Vec<ProcessArguments> {
     }
 }
 
+/// The structured argv of `pid` on macOS, where `ps` flattens it. Linux callers
+/// read `/proc/<pid>/cmdline` directly.
+pub(crate) fn process_argv(pid: u32) -> Option<Vec<Vec<u8>>> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::process_argv(pid)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 /// The parent pid and `argv[0]` of `pid`, or `None` when it cannot be read.
 pub fn parent_and_argv0(pid: u32) -> Option<(u32, String)> {
     #[cfg(target_os = "linux")]
@@ -2359,17 +2422,13 @@ fn sleep_inhibit_child_held_alive(child: &mut Option<Child>, exit_reason: &str) 
     }
 }
 
-/// Kill a process and all its descendants
-/// Sends SIGTERM first, then SIGKILL to any survivors
+/// Kill a process and all its descendants: SIGTERM, then SIGKILL to survivors and to anything
+/// they forked meanwhile, such as a TERM trap's child. When `pid` leads its session, as a tmux
+/// pane does, every process still in that session is killed too, including ones reparented out
+/// of the tree (`(cmd &)` or `nohup cmd & exit` without `setsid`).
 pub fn kill_process_tree(pid: u32) {
-    #[cfg(target_os = "linux")]
-    let pids = linux::collect_pid_tree(pid);
-
-    #[cfg(target_os = "macos")]
-    let pids = macos::collect_pid_tree(pid);
-
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    kill_with_fallback(&pids);
+    kill_with_fallback(pid);
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
@@ -2378,32 +2437,138 @@ pub fn kill_process_tree(pid: u32) {
     }
 }
 
-/// SIGTERM every pid in reverse order (children first), wait briefly for
-/// graceful shutdown, then SIGKILL anything still alive.
+/// The most SIGKILL rounds after the SIGTERM pass. A killed process cannot fork, so a round
+/// that finds nothing new ends the stop; a fork between a round's read and its kill needs one
+/// more.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn kill_with_fallback(pids: &[u32]) {
+const KILL_ROUNDS: usize = 3;
+
+/// SIGTERM the tree children first, wait briefly for graceful shutdown, then SIGKILL in rounds,
+/// each reading the process table again for what the survivors forked. A pid that exits and is
+/// reused within the wait is walked like a survivor; nothing here can tell them apart.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn kill_with_fallback(root: u32) {
+    let first = platform::collect_pid_tree(root);
+    // Neither Linux nor XNU reuses a pid while it is a live session's id, so a process whose
+    // session is `root` is in the session `root` started.
+    let session = nix::unistd::getsid(Some(Pid::from_raw(root as i32)))
+        .ok()
+        .map(|sid| sid.as_raw() as u32)
+        .filter(|&sid| sid == root);
     tracing::debug!(
         target: "process.tree",
-        descendants = ?pids,
+        descendants = ?first,
+        session,
         "killing process tree"
     );
 
-    for &p in pids.iter().rev() {
+    for &p in first.iter().rev() {
         tracing::debug!(target: "process.signal", pid = p, signal = "SIGTERM", "sending signal");
         let _ = kill(Pid::from_raw(p as i32), Signal::SIGTERM);
     }
 
     std::thread::sleep(Duration::from_millis(100));
+    #[cfg(test)]
+    tree_stop_test_hook::run(root);
 
-    for &p in pids.iter().rev() {
-        if process_exists(p) {
-            tracing::warn!(
-                target: "process.reap",
-                pid = p,
-                "pid survived SIGTERM after 100ms; sending SIGKILL"
-            );
+    let snapshot: std::collections::HashSet<u32> = first.iter().copied().collect();
+    let mut walked = first;
+    let mut sent = std::collections::HashSet::new();
+    for _ in 0..KILL_ROUNDS {
+        let members = tree_members(&walked, session, &platform::build_children_map());
+        let found: Vec<u32> = members.into_iter().filter(|p| !sent.contains(p)).collect();
+        if found.is_empty() {
+            break;
+        }
+        for &p in found.iter().rev() {
+            sent.insert(p);
+            if !process_exists(p) {
+                continue;
+            }
+            if snapshot.contains(&p) {
+                tracing::warn!(
+                    target: "process.reap",
+                    pid = p,
+                    "pid survived SIGTERM after 100ms; sending SIGKILL"
+                );
+            } else {
+                tracing::warn!(
+                    target: "process.reap",
+                    pid = p,
+                    "pid joined the tree after its snapshot; sending SIGKILL"
+                );
+            }
             tracing::info!(target: "process.signal", pid = p, signal = "SIGKILL", "sending signal");
             let _ = kill(Pid::from_raw(p as i32), Signal::SIGKILL);
+        }
+        walked.extend(found);
+    }
+}
+
+/// The live pids among `walked`, their descendants in `children_map`, then every process in
+/// `session`, parents before children.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn tree_members(
+    walked: &[u32],
+    session: Option<u32>,
+    children_map: &HashMap<u32, Vec<u32>>,
+) -> Vec<u32> {
+    let mut members = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for &p in walked {
+        if !process_exists(p) || !seen.insert(p) {
+            continue;
+        }
+        members.push(p);
+        let mut descendants = Vec::new();
+        collect_descendants_from_map(p, children_map, &mut descendants);
+        members.extend(descendants.into_iter().filter(|&d| seen.insert(d)));
+    }
+    if let Some(session) = session {
+        let in_session = |p: u32| {
+            nix::unistd::getsid(Some(Pid::from_raw(p as i32)))
+                .is_ok_and(|sid| sid.as_raw() as u32 == session)
+        };
+        let all = children_map.values().flatten().copied();
+        members.extend(all.filter(|&p| in_session(p) && seen.insert(p)));
+    }
+    members
+}
+
+/// Test-only: runs once between a tree stop's SIGTERM wait and its first SIGKILL round, for the
+/// root it was set for only.
+#[cfg(test)]
+pub(crate) mod tree_stop_test_hook {
+    type Hook = (u32, Box<dyn FnOnce() + Send>);
+    static HOOK: std::sync::Mutex<Option<Hook>> = std::sync::Mutex::new(None);
+
+    /// Clears the hook when dropped, run or not.
+    pub(crate) struct Armed;
+
+    pub(crate) fn set(root: u32, hook: impl FnOnce() + Send + 'static) -> Armed {
+        *HOOK.lock().unwrap_or_else(|e| e.into_inner()) = Some((root, Box::new(hook)));
+        Armed
+    }
+
+    pub(super) fn run(root: u32) {
+        let hook = {
+            let mut slot = HOOK.lock().unwrap_or_else(|e| e.into_inner());
+            match slot.take() {
+                Some((armed, hook)) if armed == root => Some(hook),
+                other => {
+                    *slot = other;
+                    None
+                }
+            }
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    impl Drop for Armed {
+        fn drop(&mut self) {
+            *HOOK.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
     }
 }
@@ -2493,6 +2658,100 @@ fn signal_process_tree(pid: u32, signal: Signal) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn environment_entry_must_match_a_whole_word() {
+        let cases: &[(&[u8], bool)] = &[
+            (b"HOME=/tmp\0AOE_SERVE_INSTANCE_ID=abc\0", true),
+            (b"aoe serve AOE_SERVE_INSTANCE_ID=abc", true),
+            (b"AOE_SERVE_INSTANCE_ID=other\0", false),
+            (b"PREFIX_AOE_SERVE_INSTANCE_ID=abc\0", false),
+            (b"AOE_SERVE_INSTANCE_ID=abc-suffix", false),
+        ];
+        for (environment, expected) in cases {
+            assert_eq!(
+                environment_has_entry(environment, "AOE_SERVE_INSTANCE_ID=abc"),
+                *expected,
+                "{environment:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ps_identity_needs_the_entry_or_a_live_recorded_birth() {
+        let command = || Some(b"aoe serve".to_vec());
+        let shown = || Some(b"aoe serve HOME=/tmp AOE_SERVE_INSTANCE_ID=abc".to_vec());
+        let birth = ProcessBirthIdentity {
+            boot_id: "boot".into(),
+            start_id: "start".into(),
+        };
+        // `live` answers the birth check; `None` asserts it is never asked.
+        let judge = |with, without, recorded: Option<&ProcessBirthIdentity>, live: Option<bool>| {
+            identity_from_ps(
+                with,
+                || without,
+                "AOE_SERVE_INSTANCE_ID=abc",
+                recorded,
+                |checked| {
+                    assert_eq!(checked, &birth);
+                    live.expect("birth checked")
+                },
+            )
+        };
+        let other = Some(b"aoe serve AOE_SERVE_INSTANCE_ID=other".to_vec());
+        assert!(judge(shown(), command(), None, None), "shown entry");
+        assert!(
+            !judge(other, command(), Some(&birth), None),
+            "shown other entry"
+        );
+        assert!(
+            judge(command(), command(), Some(&birth), Some(true)),
+            "hidden, live birth"
+        );
+        assert!(
+            !judge(command(), command(), Some(&birth), Some(false)),
+            "hidden, reused PID"
+        );
+        assert!(
+            !judge(command(), command(), None, None),
+            "hidden, no recorded birth"
+        );
+        assert!(
+            !judge(None, command(), Some(&birth), None),
+            "first probe failed"
+        );
+        assert!(
+            !judge(shown(), None, Some(&birth), None),
+            "comparison probe failed"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_launched_process_matches_its_own_entry() {
+        use std::io::BufRead;
+        // spawn returns before exec publishes the new environ, so wait for the
+        // child to run its own code; it never execs again.
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "echo ready; read _"])
+            .env("AOE_TEST_INSTANCE", "abc")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut ready = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        assert_eq!(ready, "ready\n");
+        let pid = child.id();
+        let matched = launched_process_matches(pid, "AOE_TEST_INSTANCE=abc", None);
+        let foreign = launched_process_matches(pid, "AOE_TEST_INSTANCE=other", None);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(matched);
+        assert!(!foreign);
+    }
 
     #[test]
     fn tcc_protected_home_dirs_are_macos_only() {
@@ -3166,6 +3425,163 @@ finally:
 
         // SAFETY: restoring the pre-test disposition for tests after this one.
         unsafe { sigaction(Signal::SIGINT, &baseline) }.expect("restore SIGINT");
+    }
+
+    /// #5995: a tree stop also kills what a TERM trap forks after the tree's snapshot: under a
+    /// member that outlives the root, under the root, or reparented out of a session the root
+    /// leads. A root that leads no session leaves the rest of its session alone: every such row
+    /// runs beside a bystander in its own session.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_tree_stop_also_stops_what_a_terminated_member_forks() {
+        use std::os::unix::process::CommandExt;
+        // A trap that forks `sleep 300`, publishes its pid in `fork`, then runs `then`.
+        let member = |then: &str| {
+            format!(
+                "trap 'sleep 300 & echo $! > fork.tmp; mv fork.tmp fork; {then}' TERM\n: > ready\n\
+                 while :; do sleep 1 & wait $!; done\n"
+            )
+        };
+        let spawns_member = "sh member.sh & echo $! > member\nwait\n".to_owned();
+        let forks_itself = format!("sleep 300 & echo $! > member\n{}", member("wait"));
+        // (row, the root leads its session, root script, member script)
+        let rows = [
+            (
+                "member-forks-and-waits",
+                false,
+                spawns_member.clone(),
+                member("wait"),
+            ),
+            ("root-forks-and-waits", false, forks_itself, String::new()),
+            (
+                "member-forks-and-exits",
+                true,
+                spawns_member,
+                member("exit"),
+            ),
+        ];
+        let pid_in = |dir: &Path, name: &str| -> Option<u32> {
+            std::fs::read_to_string(dir.join(name))
+                .ok()?
+                .trim()
+                .parse()
+                .ok()
+        };
+        let until = |what: &str, done: &mut dyn FnMut() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !done() {
+                assert!(Instant::now() < deadline, "{what}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        // Stopped means gone or a zombie: an orphan is reparented to PID 1, which in some
+        // sandboxes never reaps, so a killed orphan can stay a zombie there.
+        let stopped = |pid: u32| {
+            let out = Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+                .expect("ps");
+            let stat = String::from_utf8_lossy(&out.stdout);
+            stat.trim().is_empty() || stat.trim_start().starts_with('Z')
+        };
+        let parent_of = |pid: u32| -> Option<u32> {
+            let out = Command::new("ps")
+                .args(["-o", "ppid=", "-p", &pid.to_string()])
+                .output()
+                .expect("ps");
+            String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+        };
+        /// Kills the row's whole session and reaps the process the test spawned.
+        struct Spawned(Child);
+        impl Drop for Spawned {
+            fn drop(&mut self) {
+                let _ =
+                    nix::sys::signal::killpg(Pid::from_raw(self.0.id() as i32), Signal::SIGKILL);
+                let _ = self.0.wait();
+            }
+        }
+
+        for (row, leader, root_script, member_script) in rows {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = dir.path();
+            std::fs::write(dir.join("root.sh"), root_script).unwrap();
+            std::fs::write(dir.join("member.sh"), member_script).unwrap();
+            // A root that leads no session runs inside a wrapper's own session with a bystander,
+            // so no sweep can reach the test runner's session.
+            let script = if leader {
+                "exec sh root.sh"
+            } else {
+                "sh root.sh & echo $! > root\nsleep 300 & echo $! > bystander\nwait\n"
+            };
+            let mut command = Command::new("sh");
+            command.args(["-c", script]).current_dir(dir);
+            // SAFETY: setsid() is async-signal-safe.
+            unsafe {
+                command.pre_exec(|| {
+                    nix::unistd::setsid()
+                        .map(drop)
+                        .map_err(std::io::Error::other)
+                });
+            }
+            let spawned = Spawned(command.spawn().expect("spawn the row's session"));
+            until(&format!("{row}: the tree is ready"), &mut || {
+                dir.join("ready").exists()
+                    && pid_in(dir, "member").is_some()
+                    && (leader || pid_in(dir, "bystander").is_some())
+            });
+            let root = if leader {
+                spawned.0.id()
+            } else {
+                pid_in(dir, "root").unwrap()
+            };
+            let session_of = |pid: u32| nix::unistd::getsid(Some(Pid::from_raw(pid as i32))).ok();
+            assert_ne!(
+                session_of(root),
+                nix::unistd::getsid(None).ok(),
+                "{row}: isolated"
+            );
+
+            let hook_dir = dir.to_owned();
+            let armed = tree_stop_test_hook::set(root, move || {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !hook_dir.join("fork").exists() {
+                    assert!(Instant::now() < deadline, "the TERM trap forks");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                // The exiting member's fork must be reparented first, so only the sweep finds it.
+                if leader {
+                    let fork = pid_in(&hook_dir, "fork").expect("the trap's fork");
+                    let member = pid_in(&hook_dir, "member").expect("the member");
+                    while parent_of(fork) == Some(member) {
+                        assert!(
+                            Instant::now() < deadline,
+                            "the trap's fork {fork} is still a child of member {member}"
+                        );
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            });
+            kill_process_tree(root);
+            drop(armed);
+
+            let forked = pid_in(dir, "fork").expect("the trap's fork");
+            let first = pid_in(dir, "member").unwrap();
+            until(
+                &format!("{row}: the trap's fork {forked} is stopped"),
+                &mut || stopped(forked),
+            );
+            until(
+                &format!("{row}: the snapshot's {first} is stopped"),
+                &mut || stopped(first),
+            );
+            if let Some(bystander) = pid_in(dir, "bystander") {
+                assert!(
+                    !stopped(bystander),
+                    "{row}: the session's bystander is spared"
+                );
+            }
+            drop(spawned);
+        }
     }
 
     #[test]

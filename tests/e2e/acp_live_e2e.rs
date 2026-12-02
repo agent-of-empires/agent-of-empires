@@ -251,7 +251,8 @@ fn acp_recovers_orphaned_runner_after_failed_first_handshake() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
             stderr.contains("not found on the daemon") || stderr.contains("worker_not_ready"),
-            "acp prompt failed with an unexpected error before recovery.\nstderr: {stderr}"
+            "acp prompt failed with an unexpected error before recovery.\nstderr: {stderr}\nsession log:\n{}",
+            String::from_utf8_lossy(&h.run_cli(&["acp", "logs", "--session", &session_id]).stdout)
         );
         Err(format!("worker never recovered.\nstderr: {stderr}"))
     });
@@ -670,7 +671,7 @@ fn wizard_created_structured_session_opens_structured_view() {
     require_tmux!();
     require_node!();
     let mut h = structured_tui_harness("structured_wizard");
-    h.append_config("[session]\ndefault_tool = \"claude\"");
+    h.append_config("[session]\ndefault_tool = \"fake-agent\"");
     let project = h.project_path();
 
     h.spawn_tui();
@@ -707,7 +708,13 @@ fn keyboard_confirmed_view_switch_fires_immediately() {
     require_node!();
     let mut h = structured_tui_harness("structured_switch");
     let project = h.project_path();
-    h.add_session(&[project.to_str().unwrap(), "-t", "switchme", "-c", "claude"]);
+    h.add_session(&[
+        project.to_str().unwrap(),
+        "-t",
+        "switchme",
+        "-c",
+        "fake-agent",
+    ]);
 
     h.spawn_tui();
     h.wait_for("switchme");

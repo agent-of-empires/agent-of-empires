@@ -46,7 +46,7 @@ impl AgentRegistry {
         let claude_description =
             format!("Anthropic Claude via the official ACP adapter ({claude_install})");
         // (name, command, args, description)
-        let defaults: [(&str, &str, &[&str], &str); 11] = [
+        let defaults: Vec<(&str, &str, &[&str], &str)> = vec![
             ("claude", "claude-agent-acp", &[], &claude_description),
             // Legacy alias from older session records.
             (
@@ -111,6 +111,17 @@ impl AgentRegistry {
                 "aoe's bundled multi-provider agent (Vercel AI SDK)",
             ),
         ];
+        #[cfg(feature = "e2e-tests")]
+        let defaults = {
+            let mut defaults = defaults;
+            defaults.push((
+                "fake-agent",
+                "claude-agent-acp",
+                &[],
+                "Test-only agent, served by the fake ACP adapter",
+            ));
+            defaults
+        };
         let agents = defaults
             .into_iter()
             .map(|(name, command, args, description)| {
@@ -178,29 +189,12 @@ pub fn runs_always_yolo(
 /// The name users know a registry agent by, for headlines such as
 /// "Codex couldn't start".
 pub fn display_name_for(agent: &str) -> Option<&'static str> {
-    Some(match agent {
-        "claude" | "claude-code" => "Claude Code",
-        "opencode" => "OpenCode",
-        "gemini" => "Gemini CLI",
-        "cursor" => "Cursor",
-        "copilot" => "Copilot CLI",
-        "droid" => "Factory Droid",
-        "settl" => "Settl",
-        "hermes" => "Hermes",
-        "kiro" => "Kiro CLI",
-        "qwen" => "Qwen Code",
-        "antigravity" => "Antigravity CLI",
-        "codex" => "Codex",
-        "vibe" => "Mistral Vibe",
-        "pi" => "Pi",
-        "omp" => "Oh My Pi",
-        "kimi" => "Kimi Code",
-        "prime-agent" => "Prime Agent",
-        "aoe-agent" => "aoe-agent",
-        #[cfg(feature = "e2e-tests")]
-        "fake-agent" => "Fake Agent",
-        _ => return None,
-    })
+    match agent {
+        "claude-code" => crate::agents::native_definition("claude"),
+        "aoe-agent" => return Some("aoe-agent"),
+        _ => crate::agents::native_definition(agent),
+    }
+    .map(|def| def.display_name)
 }
 
 /// The agent a structured-view session of `tool` spawns as: an explicit
@@ -401,7 +395,7 @@ mod tests {
         for (name, _) in AgentRegistry::with_defaults().list() {
             assert!(display_name_for(name).is_some(), "{name}");
         }
-        for agent in crate::agents::AGENTS {
+        for agent in crate::agents::native_agents() {
             assert!(display_name_for(agent.name).is_some(), "{}", agent.name);
         }
     }
@@ -427,7 +421,7 @@ mod tests {
         let with_allowlist: Vec<&str> = reg
             .list()
             .into_iter()
-            .filter(|(_, spec)| spec.env_allowlist.is_some())
+            .filter(|(name, spec)| *name != "fake-agent" && spec.env_allowlist.is_some())
             .map(|(name, _)| name.as_str())
             .collect();
         assert_eq!(

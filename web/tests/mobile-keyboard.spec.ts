@@ -86,6 +86,8 @@ test.describe("Mobile keyboard detection and layout", () => {
     page.on("pageerror", (err) => errors.push(err.message));
     await setupAndOpen(page);
 
+    // A soft keyboard only rises for a focused editable.
+    await page.locator('textarea[aria-label="Live terminal input"]').focus();
     await simulateKeyboardOpen(page, 300);
     await expect
       .poll(async () => parseInt((await getKeyboardState(page)).rootPaddingBottom))
@@ -155,6 +157,7 @@ test.describe("Mobile keyboard detection and layout", () => {
       .poll(() => page.locator("[data-live-terminal]").evaluate((el) => el.getBoundingClientRect().height))
       .toBeLessThan(390);
 
+    await page.locator('textarea[aria-label="Live terminal input"]').focus();
     await simulateKeyboardOpen(page, 200);
     await expect.poll(async () => parseInt((await getKeyboardState(page)).rootPaddingBottom)).toBeGreaterThan(150);
 

@@ -6,6 +6,7 @@ import { act, cleanup, fireEvent, render, waitFor, within } from "@testing-libra
 import type { IncompatibleAgentDetail } from "../../../lib/acpTypes";
 import type { AgentInstallInfo } from "../../../lib/api";
 import { InstallAgentError } from "../../../lib/api";
+import type { RecreateContainer } from "../../sidebar/sessionActionTargets";
 import { StartupErrorScreen } from "../StartupErrorScreen";
 
 const fetchAgentInstallInfo = vi.fn();
@@ -81,7 +82,7 @@ function expectValidatedText(screen: HTMLElement) {
 async function renderScreen(
   detail: IncompatibleAgentDetail,
   answer: AgentInstallInfo | null = info(),
-  props: { isSandboxed?: boolean; recreateContainerTitle?: string } = {},
+  props: { isSandboxed?: boolean; recreateContainer?: RecreateContainer } = {},
 ) {
   fetchAgentInstallInfo.mockResolvedValue(answer);
   const view = render(<StartupErrorScreen detail={detail} sessionId="s1" {...props} />);
@@ -430,7 +431,7 @@ describe("StartupErrorScreen", () => {
   ])("installing, %s: only the update shows and every action waits", async (_label, answer, title) => {
     installAcpAgent.mockReturnValue(new Promise(() => {}));
     const { getByTestId, queryByTestId } = await renderScreen(incompatible(), answer, {
-      recreateContainerTitle: "api-server",
+      recreateContainer: { block: null, title: "api-server" },
     });
     expect(queryByTestId("startup-error-fallback")).not.toBeNull();
     fireEvent.click(getByTestId("startup-error-update-restart"));
@@ -680,7 +681,7 @@ describe("StartupErrorScreen", () => {
   });
 
   it("offers Recreate container in every state of a sandboxed Session the dashboard may recreate", async () => {
-    const title = { recreateContainerTitle: "api-server" };
+    const title = { recreateContainer: { block: null, title: "api-server" } };
     const stopped = { ...sandbox, install_allowed: false, install_blocked: "container_not_running" } as const;
     const protocol: IncompatibleAgentDetail = { kind: "unsupported_protocol_version", expected: "V1", received: "V2" };
     const proxy: IncompatibleAgentDetail = { kind: "invalid_proxy_hello", reason: "bad hello" };
@@ -713,6 +714,13 @@ describe("StartupErrorScreen", () => {
       ],
       ["install-info says host", protocol, info(), { ...title, isSandboxed: true }, ["Check again"]],
       ["not eligible", protocol, info(sandbox), {}, ["Check again"]],
+      [
+        "blocked",
+        protocol,
+        info(sandbox),
+        { recreateContainer: { block: "trashed", title: "api-server" } },
+        ["Check again"],
+      ],
       ["before install-info answers", protocol, null, { ...title, isSandboxed: true }, ["Check again"]],
       ["read-only", protocol, info({ ...sandbox, install_blocked: "read_only" }), title, []],
       ["CityHall", protocol, info({ ...sandbox, install_blocked: "cityhall" }), title, []],
@@ -725,9 +733,15 @@ describe("StartupErrorScreen", () => {
   });
 
   it.each([
-    ["offered", info(sandbox), { recreateContainerTitle: "api-server" }, true],
+    ["offered", info(sandbox), { recreateContainer: { block: null, title: "api-server" } }, true],
     ["not eligible", info(sandbox), {}, false],
-    ["read-only", info({ ...sandbox, install_blocked: "read_only" }), { recreateContainerTitle: "api-server" }, false],
+    ["blocked", info(sandbox), { recreateContainer: { block: "trashed", title: "api-server" } }, false],
+    [
+      "read-only",
+      info({ ...sandbox, install_blocked: "read_only" }),
+      { recreateContainer: { block: null, title: "api-server" } },
+      false,
+    ],
   ] as const)(
     "Details describes Recreate container only where it's offered: %s",
     async (_label, answer, props, shown) => {
@@ -741,7 +755,7 @@ describe("StartupErrorScreen", () => {
 
   it("Recreate container opens the Session menu's confirmation, and Cancel sends nothing", async () => {
     const { getByTestId, findByRole, queryByRole } = await renderScreen(incompatible(), info(sandbox), {
-      recreateContainerTitle: "api-server",
+      recreateContainer: { block: null, title: "api-server" },
     });
     fireEvent.click(getByTestId("startup-error-recreate-container"));
     const dialog = await findByRole("dialog", { name: "Recreate container" });

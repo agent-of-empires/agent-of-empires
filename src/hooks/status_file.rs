@@ -49,6 +49,19 @@ pub fn read_hook_status(instance_id: &str) -> Option<Status> {
     parse_status(&bytes)
 }
 
+/// The hook status and its file mtime from one directory open. The mtime is
+/// `None` when it cannot be read.
+pub fn read_hook_observation(instance_id: &str) -> Option<(Status, Option<std::time::SystemTime>)> {
+    let dir = dir_guard::open_instance_dir_read_only(instance_id).ok()??;
+    let bytes = dir_guard::read_file_at(dir.as_fd(), "status", STATUS_FILE_READ_CAP).ok()??;
+    let status = parse_status(&bytes)?;
+    let modified = dir_guard::metadata_at(dir.as_fd(), "status")
+        .ok()
+        .flatten()
+        .and_then(|meta| meta.modified().ok());
+    Some((status, modified))
+}
+
 /// Time since the hook status file was last written, i.e. how long the current
 /// value has been standing.
 ///
@@ -66,7 +79,7 @@ pub fn read_hook_status_age(instance_id: &str) -> Option<std::time::Duration> {
     meta.modified().ok()?.elapsed().ok()
 }
 
-fn parse_status(bytes: &[u8]) -> Option<Status> {
+pub(crate) fn parse_status(bytes: &[u8]) -> Option<Status> {
     let trimmed = std::str::from_utf8(bytes).ok()?.trim();
     match trimmed {
         "running" => Some(Status::Running),
