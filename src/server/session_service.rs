@@ -2790,7 +2790,7 @@ impl SessionService {
         reduced
     }
 
-    async fn fold_control_state_raw(&self, id: &str) -> crate::acp::state::AcpState {
+    pub(super) async fn fold_control_state_raw(&self, id: &str) -> crate::acp::state::AcpState {
         use crate::acp::state::{AcpSessionId, AcpState, AgentName};
         let (agent, model) = {
             let instances = self.instances.read().await;

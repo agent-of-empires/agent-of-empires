@@ -2131,16 +2131,20 @@ pub(super) async fn recover_structured_unread_after_lag(
     let unread_enabled = crate::session::unread_enabled();
     let mut marked = 0usize;
     for id in ids {
-        let fold = service.fold_control_state(&id).await;
+        let mut fold = service.fold_control_state_raw(&id).await;
         if fold.last_seq == 0 {
             continue;
         }
-        let projected = fold.sidebar_status();
         let Some(newest_status_seq) =
             status_evidence_seq(retry_starting, service, &id, fold.last_seq).await
         else {
             continue;
         };
+        let projection = service
+            .native_control_projection(&id, fold.native_availability, fold.native_control_seq)
+            .await;
+        fold.apply_native_availability(projection);
+        let projected = fold.sidebar_status();
         // Same snapshot-around-apply as the live path, so "the transition that
         // was actually applied" means the same thing in both.
         let unread_profile = {
