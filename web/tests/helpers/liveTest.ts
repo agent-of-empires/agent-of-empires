@@ -156,21 +156,26 @@ export const test = base.extend<LiveFixtures>({
   page: async ({ page }, use, testInfo) => {
     const started = await startCoverage(page);
     // The daemon sends a CSP on every response; a violation means the SPA broke it.
+    // Reported to Node so it survives navigations and covers child frames.
+    const violations: string[] = [];
+    await page.exposeFunction("__reportCspViolation", (v: string) => violations.push(v));
     await page.addInitScript(() => {
-      const w = window as unknown as { __cspViolations: string[] };
-      w.__cspViolations = [];
-      document.addEventListener("securitypolicyviolation", (ev) => {
-        w.__cspViolations.push(`${ev.violatedDirective} ${ev.blockedURI}`);
-      });
+      document.addEventListener(
+        "securitypolicyviolation",
+        (ev) => {
+          void (window as unknown as { __reportCspViolation: (v: string) => void }).__reportCspViolation(
+            `${ev.violatedDirective} ${ev.blockedURI}`,
+          );
+        },
+        true,
+      );
     });
-    await use(page);
-    if (!page.isClosed()) {
-      const violations = await page
-        .evaluate(() => (window as unknown as { __cspViolations?: string[] }).__cspViolations ?? [])
-        .catch(() => []);
-      expect(violations, "CSP violations").toEqual([]);
+    try {
+      await use(page);
+    } finally {
+      await stopAndWriteCoverage(page, testInfo.titlePath.join(" > "), started);
     }
-    await stopAndWriteCoverage(page, testInfo.titlePath.join(" > "), started);
+    expect(violations, "CSP violations").toEqual([]);
   },
 });
 
