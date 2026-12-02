@@ -81,7 +81,8 @@ export function installFetchErrorToasts(): void {
     const sent = new Headers(baseHeaders);
     // A 401 or a rotation answers the token the request carried, not one saved while it was in flight.
     // A caller's own Authorization is not the stored token, so it neither clears nor rotates it.
-    const sentToken = sameOrigin && !sent.has("Authorization") ? getToken() : null;
+    const ownAuth = sent.has("Authorization");
+    const sentToken = sameOrigin && !ownAuth ? getToken() : null;
     // X-Request-Id correlates a devtools entry with the backend `http.request` span.
     let patchedInit = attachAuthHeader(sameOrigin, sentToken, init, baseHeaders);
     if (sameOrigin && isApi) {
@@ -103,13 +104,13 @@ export function installFetchErrorToasts(): void {
         // The header names the token current when the response was built, so a slow
         // response must not overwrite one saved since.
         const rotated = res.headers.get("x-aoe-token");
-        if (rotated && getToken() === sentToken) saveToken(rotated);
+        if (rotated && !ownAuth && getToken() === sentToken) saveToken(rotated);
       }
       if (res.status === 401 && isApi) {
         const authError = await classifyAuthError(res);
         if (authError === "login_required") {
           handleLoginRequired();
-        } else if (authError === "unauthorized" && !isLoginAttemptPath(path) && getToken() === sentToken) {
+        } else if (authError === "unauthorized" && !isLoginAttemptPath(path) && !ownAuth && getToken() === sentToken) {
           // A generic 401 outside login attempts means the token is dead.
           handleTokenAuthFailure();
         }

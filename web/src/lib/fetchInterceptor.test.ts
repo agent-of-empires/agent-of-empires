@@ -278,14 +278,21 @@ describe("installFetchErrorToasts", () => {
       expect(clearToken).not.toHaveBeenCalled();
     });
 
-    it.each<[string, () => [RequestInfo, RequestInit?]]>([
-      ["init headers", () => ["/api/sessions", { headers: { Authorization: "Bearer own" } }]],
+    it.each<[string, string | null, () => [RequestInfo, RequestInit?]]>([
+      ["init headers, token stored", "tok", () => ["/api/sessions", { headers: { Authorization: "Bearer own" } }]],
+      ["init headers, no token", null, () => ["/api/sessions", { headers: { Authorization: "Bearer own" } }]],
       [
-        "a Request input",
+        "a Request input, token stored",
+        "tok",
         () => [new Request(`${window.location.origin}/api/sessions`, { headers: { Authorization: "Bearer own" } })],
       ],
-    ])("a 401 for a request with its own Authorization (%s) keeps the stored token", async (_name, args) => {
-      storedToken = "tok";
+      [
+        "a Request input, no token",
+        null,
+        () => [new Request(`${window.location.origin}/api/sessions`, { headers: { Authorization: "Bearer own" } })],
+      ],
+    ])("a 401 for a request with its own Authorization (%s) leaves token state alone", async (_name, stored, args) => {
+      storedToken = stored;
       await install();
       original.mockResolvedValue(json(401, { error: "unauthorized" }, { "x-aoe-token": "rotated" }));
       const onExpired = listen(mod.TOKEN_EXPIRED_EVENT);
@@ -294,6 +301,17 @@ describe("installFetchErrorToasts", () => {
       expect(onExpired).not.toHaveBeenCalled();
       expect(saveToken).not.toHaveBeenCalled();
     });
+
+    it.each<string | null>(["tok", null])(
+      "a 200 rotation header on a request with its own Authorization is not saved (stored %s)",
+      async (stored) => {
+        storedToken = stored;
+        await install();
+        original.mockResolvedValue(json(200, {}, { "x-aoe-token": "rotated" }));
+        await window.fetch("/api/sessions", { headers: { Authorization: "Bearer own" } });
+        expect(saveToken).not.toHaveBeenCalled();
+      },
+    );
 
     it.each(["/api/login", "/not-api"])("a 401 on %s fires no token event", async (path) => {
       await install();
