@@ -2380,7 +2380,10 @@ mod tests {
                     // `AoE-Error-Code` header, so only their body carries the code.
                     let header_expected = !(*method == "PATCH"
                         && matches!(*path, "/api/settings" | "/api/profiles/{name}/settings"));
-                    if !refused_in_body || header_refused != header_expected {
+                    if status != axum::http::StatusCode::FORBIDDEN
+                        || !refused_in_body
+                        || header_refused != header_expected
+                    {
                         failures.push(format!(
                             "{method} {path} answered {status}, not elevation_required: {}",
                             String::from_utf8_lossy(&bytes)
