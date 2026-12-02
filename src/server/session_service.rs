@@ -4043,6 +4043,28 @@ mod tests {
         }
     }
 
+    /// Makes `sessions.json` a directory so store writes fail; dropping it
+    /// restores the file.
+    struct FailingStore {
+        path: std::path::PathBuf,
+        aside: std::path::PathBuf,
+    }
+
+    impl Drop for FailingStore {
+        fn drop(&mut self) {
+            std::fs::remove_dir(&self.path).unwrap();
+            std::fs::rename(&self.aside, &self.path).unwrap();
+        }
+    }
+
+    fn fail_store_writes(storage: &crate::session::Storage) -> FailingStore {
+        let path = storage.sessions_path().to_path_buf();
+        let aside = path.with_extension("json.aside");
+        std::fs::rename(&path, &aside).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        FailingStore { path, aside }
+    }
+
     /// Delivers `text`; the prompt's journal seq, `None` when the append failed.
     async fn send_text(service: &Arc<SessionService>, id: &str, text: &str) -> Option<u64> {
         service
@@ -4162,12 +4184,9 @@ mod tests {
     async fn default_instructions_claim_persists_after_a_failed_write() {
         let id = "claim-retry";
         let fx = instructions_fixture(id, false).await;
-        use std::os::unix::fs::PermissionsExt;
-        let dir = fx.storage.sessions_path().parent().unwrap().to_path_buf();
-        let original = std::fs::metadata(&dir).unwrap().permissions();
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let failing = fail_store_writes(&fx.storage);
         send_text(&fx.service, id, "one").await;
-        std::fs::set_permissions(&dir, original).unwrap();
+        drop(failing);
         assert!(!fx.storage.load().unwrap()[0].default_instructions_sent);
 
         send_text(&fx.service, id, "two").await;
@@ -4190,12 +4209,9 @@ mod tests {
     async fn default_instructions_stay_consumed_across_a_reload_after_a_failed_write() {
         let id = "claim-reload";
         let fx = instructions_fixture(id, false).await;
-        use std::os::unix::fs::PermissionsExt;
-        let dir = fx.storage.sessions_path().parent().unwrap().to_path_buf();
-        let original = std::fs::metadata(&dir).unwrap().permissions();
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let failing = fail_store_writes(&fx.storage);
         send_text(&fx.service, id, "one").await;
-        std::fs::set_permissions(&dir, original).unwrap();
+        drop(failing);
 
         let disk = fx.storage.load().unwrap();
         assert!(!disk[0].default_instructions_sent);
