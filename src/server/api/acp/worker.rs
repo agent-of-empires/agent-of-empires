@@ -7,6 +7,7 @@ use crate::acp::event_store::ControlKnowledge::{self, Indeterminate, Known};
 use crate::acp::protocol::{
     SwitchAgentRequest, SwitchAgentResponse, SwitchProviderRequest, SwitchProviderResponse,
 };
+use crate::server::acp_events::RetryStartingGuard;
 use crate::server::acp_reconciler::{resume_rate_limited, QuotaResume};
 use crate::server::api::find_instance;
 
@@ -371,10 +372,31 @@ pub async fn spawn_acp(
             &SupervisorError::spawn_cancelled(id.clone()),
         );
     }
+    let agent_allowed = super::super::agent_policy().await.allows(&agent);
+    if spawn_request.cancellation().is_cancelled() {
+        return supervisor_error_response(
+            "spawn cancelled",
+            &SupervisorError::spawn_cancelled(id.clone()),
+        );
+    }
+    if !agent_allowed {
+        return supervisor_error_response(
+            "spawn failed",
+            &SupervisorError::AgentNotAllowed(agent.clone()),
+        );
+    }
+    // Past every refusal: only the launch itself can fail from here.
+    let starting = RetryStartingGuard::begin(&state, &id, reservation.lease().epoch()).await;
     drop(exclusion);
     if let Err(e) = Box::pin(state.acp_supervisor.spawn_inner(request, reservation)).await {
         return supervisor_error_response("spawn failed", &e);
     }
+    // The worker is installed, so its own frames move the row whatever happens to this request.
+    if let Some(starting) = starting {
+        starting.disarm();
+    }
+    #[cfg(test)]
+    crate::server::acp_events::retry_test_gate::RevertGate::wait(&format!("{id}#launched")).await;
     Json(SpawnAcpResponse {
         session_id: id,
         agent,
@@ -766,15 +788,22 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
             &crate::acp::supervisor::SupervisorError::spawn_cancelled(id.clone()),
         );
     }
+    // Past every refusal, capacity included, and after resume_structured_stop read the row's
+    // `Stopped`.
+    let starting = RetryStartingGuard::begin(&state, &id, reservation.lease().epoch()).await;
     drop(exclusion);
-    let launched = Box::pin(state.acp_supervisor.spawn_inner(request, reservation)).await;
-    match launched {
-        Ok(()) => Json(SpawnAcpResponse {
-            session_id: id,
-            agent,
-            status: "running",
-        })
-        .into_response(),
+    match Box::pin(state.acp_supervisor.spawn_inner(request, reservation)).await {
+        Ok(()) => {
+            if let Some(starting) = starting {
+                starting.disarm();
+            }
+            Json(SpawnAcpResponse {
+                session_id: id,
+                agent,
+                status: "running",
+            })
+            .into_response()
+        }
         Err(SupervisorError::PurgeInProgress(_)) => restart_purge_conflict(),
         Err(e) => supervisor_error_response("restart spawn failed", &e),
     }
