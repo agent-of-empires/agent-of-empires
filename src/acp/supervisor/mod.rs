@@ -777,6 +777,15 @@ impl<S: BroadcastSink> Supervisor<S> {
         latest_seq_in(&self.next_seqs, session_id)
     }
 
+    /// Whether a publish holds the session's seq counter.
+    #[cfg(test)]
+    pub(crate) fn test_seq_counter_held(&self, session_id: &str) -> bool {
+        matches!(
+            session_seq(&self.next_seqs, session_id).next.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        )
+    }
+
     /// The `(epoch, seq)` the session's last install published through for the worker it
     /// replaced. Takes only its own lock, so it is safe under other locks.
     pub(crate) fn retired_through(&self, session_id: &str) -> Option<(u64, u64)> {

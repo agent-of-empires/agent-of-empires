@@ -269,6 +269,14 @@ impl super::Supervisor<ChannelSink> {
         self.sink.submit(Job::Test(Box::new(run)));
     }
 
+    /// Fill the write queue behind a held writer, so the next submit waits for a slot.
+    #[cfg(test)]
+    pub(crate) fn test_fill_write_queue(&self) {
+        for _ in 0..WRITE_QUEUE_CAPACITY {
+            self.test_run_on_writer(|| {});
+        }
+    }
+
     /// Flushes requested so far, so a test can tell a reader is waiting on the writer.
     #[cfg(test)]
     pub(crate) fn test_flushes(&self) -> usize {
