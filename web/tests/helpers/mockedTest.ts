@@ -17,6 +17,9 @@ import { test as base, expect, type Page } from "@playwright/test";
 import { collectPageErrors } from "./pageErrors";
 import { startCoverage, stopAndWriteCoverage } from "./coverageCapture";
 
+// Unmocked /api requests per fixture page; installDefaultMocks clears the page's list.
+const unmockedByPage = new WeakMap<Page, string[]>();
+
 /** Default answers for the shell's boot calls. Call again after `page.unrouteAll()` or on an extra page. */
 export async function installDefaultMocks(page: Page) {
   // Inert, real-shaped answers for the endpoints the shell polls on every boot. A spec that wants another
@@ -122,6 +125,8 @@ export async function installDefaultMocks(page: Page) {
       },
     }),
   );
+  // Requests polled while routes were being reset hit the catch-all; they are not the spec's.
+  unmockedByPage.get(page)?.splice(0);
 }
 
 export const test = base.extend<{ allowUnmockedApi: boolean }>({
@@ -130,9 +135,13 @@ export const test = base.extend<{ allowUnmockedApi: boolean }>({
   page: async ({ page, allowUnmockedApi }, use, testInfo) => {
     const pageErrors = collectPageErrors(page);
     const unmocked: string[] = [];
+    unmockedByPage.set(page, unmocked);
     // Context level: page routes win over it, and it survives `page.unrouteAll()` and extra pages.
+    // Only the fixture page's requests are recorded: a popup a spec opens boots without mocks.
     await page.context().route("**/api/**", (r) => {
-      unmocked.push(`${r.request().method()} ${new URL(r.request().url()).pathname}`);
+      if (r.request().frame().page() === page) {
+        unmocked.push(`${r.request().method()} ${new URL(r.request().url()).pathname}`);
+      }
       return r.fulfill({ status: 404, json: { error: "unmocked" } });
     });
     await page.addInitScript(() => {
