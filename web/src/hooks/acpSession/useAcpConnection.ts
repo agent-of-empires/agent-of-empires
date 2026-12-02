@@ -48,7 +48,7 @@ type ServerMessage =
       seq?: number;
     }
   | { kind: "transcript_snapshot"; rows?: TranscriptRow[] }
-  | { kind: "transcript_delta"; delta?: TranscriptDelta };
+  | { kind: "transcript_delta"; seq?: number; delta?: TranscriptDelta };
 
 function closeQuietly(ws: WebSocket): void {
   try {
@@ -281,7 +281,7 @@ export function useAcpConnection(
     let awaitingSnapshot = false;
     let tailApplied = false;
     let fallback: Action | null = null;
-    let held: Action[] = [];
+    let held: { action: Action; seq?: number }[] = [];
     let recoveryGen = 0;
     let tailTimer: ReturnType<typeof setTimeout> | undefined;
     const clearRecovery = () => {
@@ -292,8 +292,8 @@ export function useAcpConnection(
       fallback = null;
       held = [];
     };
-    const gated: Dispatch<Action> = (action) => {
-      if (recovering) held.push(action);
+    const gated = (action: Action, seq?: number) => {
+      if (recovering) held.push({ action, seq });
       else dispatch(action);
     };
 
@@ -314,6 +314,7 @@ export function useAcpConnection(
           const controller = new AbortController();
           replayAbortRef.current = controller;
           clearRecovery();
+          tailApplied = false;
           const gen = recoveryGen;
           recovering = true;
           awaitingSnapshot = true;
@@ -327,7 +328,11 @@ export function useAcpConnection(
             fallback = null;
             const queued = held;
             held = [];
-            queued.forEach(dispatch);
+            // The committed tail already holds every row up to its head, so replaying an older delta would reorder it.
+            queued.forEach(({ action, seq }) => {
+              if (committed && seq !== undefined && seq <= lastSeqRef.current) return;
+              dispatch(action);
+            });
           };
           // A stalled tail request must not hold the transcript; aborting it lets the snapshot fallback apply.
           tailTimer = setTimeout(() => controller.abort(), ACP_DIAL_TIMEOUT_MS);
@@ -381,11 +386,11 @@ export function useAcpConnection(
           return;
         }
         case "transcript_delta": {
-          const delta = (data as { delta?: TranscriptDelta }).delta;
+          const { delta, seq } = data as { delta?: TranscriptDelta; seq?: number };
           const act = delta ? transcriptDeltaAction(delta, sessionId) : null;
           if (!act) return;
           lastActivityRef.current = Date.now();
-          gated(act);
+          gated(act, seq);
           return;
         }
       }

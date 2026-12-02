@@ -711,7 +711,8 @@ describe("recent-first cold open + loadOlder (#2236)", () => {
 
     type TailFailure = "none" | "not-ok" | "rejected";
 
-    async function setup(failure: TailFailure = "none") {
+    async function setup(initialFailure: TailFailure = "none") {
+      let failure = initialFailure;
       let lost = false;
       let tailStarted = false;
       let releaseTail: () => void = () => {};
@@ -745,7 +746,7 @@ describe("recent-first cold open + loadOlder (#2236)", () => {
         lastSocket().message({ kind: "cursor_outside_retained_history", since: 900 });
         if (hold) await vi.waitFor(() => expect(tailStarted).toBe(true));
       };
-      return { ...hook, loseCursor, releaseTail: () => releaseTail() };
+      return { ...hook, loseCursor, releaseTail: () => releaseTail(), setFailure: (f: TailFailure) => (failure = f) };
     }
 
     it("keeps the tail's rows in order when the tail lands before the snapshot", async () => {
@@ -811,6 +812,45 @@ describe("recent-first cold open + loadOlder (#2236)", () => {
 
       releaseTail();
       await vi.waitFor(() => expect(ids(result)).toEqual(["t2", "live"]));
+    });
+
+    it("drops held deltas the tail already covers and applies the newer ones", async () => {
+      const { result, loseCursor, releaseTail } = await setup();
+      await loseCursor(true);
+
+      lastSocket().message({ kind: "transcript_delta", seq: 50, delta: { Append: row("covered") } });
+      lastSocket().message({ kind: "transcript_delta", seq: 51, delta: { Append: row("newer") } });
+      await flushAsync();
+      expect(ids(result)).toEqual([]);
+
+      releaseTail();
+      await vi.waitFor(() => expect(ids(result)).toEqual(["t2", "newer"]));
+    });
+
+    it("keeps every held delta when the snapshot fallback applies", async () => {
+      const { result, loseCursor, releaseTail } = await setup("not-ok");
+      await loseCursor(true);
+
+      lastSocket().message({ kind: "transcript_snapshot", rows: [row("t1"), row("t2")] });
+      lastSocket().message({ kind: "transcript_delta", seq: 50, delta: { Append: row("old") } });
+      lastSocket().message({ kind: "transcript_delta", seq: 51, delta: { Append: row("newer") } });
+      await flushAsync();
+
+      releaseTail();
+      await vi.waitFor(() => expect(ids(result)).toEqual(["t1", "t2", "old", "newer"]));
+    });
+
+    it("applies a late snapshot when a second recovery's tail fails after a first one succeeded", async () => {
+      const { result, loseCursor, setFailure } = await setup();
+      await loseCursor(false);
+      await vi.waitFor(() => expect(ids(result)).toEqual(["t2"]));
+
+      setFailure("not-ok");
+      await loseCursor(false);
+      await flushAsync();
+
+      lastSocket().message({ kind: "transcript_snapshot", rows: [row("t1"), row("t2"), row("t3")] });
+      await vi.waitFor(() => expect(ids(result)).toEqual(["t1", "t2", "t3"]));
     });
 
     it("applies a live delta after the snapshot fallback when the tail fails", async () => {
