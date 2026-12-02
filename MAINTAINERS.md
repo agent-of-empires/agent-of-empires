@@ -27,7 +27,8 @@ never with `!`) without approval once the `Self-merge guard` check passes:
 CodeRabbit and Tessl have reviewed the head, no review thread is open, no human
 has requested changes, and no changed path belongs to the `protected` or
 `release` team or configures CodeRabbit. Every other PR needs a code-owner approval on its head,
-whoever merges it. Re-run the check after resolving the last thread. The
+whoever merges it. Resolving a thread fires no event, so after resolving the
+last one, edit the PR or submit a review to refresh the check. The
 rulesets are versioned in [`.github/rulesets/`](.github/rulesets/). Required
 checks live in `main-ci-and-queue.json` because @Seluj78 bypasses
 `main-review.json`, so checks there would be bypassed too.

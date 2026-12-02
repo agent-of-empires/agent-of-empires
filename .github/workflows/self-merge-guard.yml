@@ -2,9 +2,9 @@ name: Self-merge guard
 
 # Required check; see .github/scripts/self-merge-guard.cjs. Review changes reach
 # it through self-merge-guard-relay.yml and self-merge-guard-rerun.yml.
-# Resolving or reopening a review thread fires no event: re-run this check
-# after resolving the last one. A queued entry keeps its pass if a thread is
-# reopened after it entered the queue.
+# Resolving or reopening a review thread fires no event: after resolving the
+# last one, edit the PR or submit a review to refresh this check. A queued
+# entry keeps its pass if a thread is reopened after it entered the queue.
 #
 # pull_request_target runs base-branch code, which reads the PR only through
 # the API. merge_group runs the queued workflow file but loads the script and

@@ -125,7 +125,6 @@ async function reviewState(github, context, number) {
   return { reviewDecision, unresolvedThreads };
 }
 
-
 // Evaluates PR `number` from live state; a re-run reuses the original payload.
 async function check(github, context, number, codeowners) {
   const params = { ...context.repo, pull_number: number, per_page: 100 };
