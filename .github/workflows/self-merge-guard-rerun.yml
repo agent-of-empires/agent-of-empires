@@ -36,13 +36,16 @@ jobs:
         github.event.sender.login == 'coderabbitai[bot]') ||
       github.event.workflow_run.event == 'pull_request' ||
       github.event.workflow_run.event == 'pull_request_review'
-    # One run per PR or head, so events on different PRs never displace each
-    # other's pending run, and one for the sweep. Job level, so runs that skip
-    # the job never cancel a pending one. A run on the same head in another
-    # group finds the guard run busy, and refresh() waits for it.
+    # One run per PR, so events on different PRs never displace each other's
+    # pending run; a fork PR's workflow_run lists no PR, so its head stands
+    # in. The sweep and manual runs get their own groups. Job level, so runs
+    # that skip the job never cancel a pending one. Across groups, refresh()
+    # waits for a busy guard run and post() yields to a newer result.
     concurrency:
       group: >-
-        self-merge-guard-rerun-${{ github.event.issue.number || github.event.workflow_run.head_sha || 'sweep' }}
+        self-merge-guard-rerun-${{ github.event.issue.number ||
+        github.event.workflow_run.pull_requests[0].number || github.event.workflow_run.head_sha ||
+        github.event_name }}
       cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 10

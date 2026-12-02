@@ -315,6 +315,9 @@ test('rerun keeps a trusted guard result on the head', async () => {
     { name: 'waits for a newer attempt', ...relay, checks: [{ id: 20, run: 2, attemptBehind: 1 }], rerun: [20], polls: 1 },
     { name: 'retries a superseded attempt', ...relay, checks: [{ id: 20, run: 2, refuse: 1 }], rerun: [20], polls: 1 },
     { name: 'posts when a re-run is refused for good', ...relay, checks: [{ id: 20, run: 2, final: true }], posted: ['failure'] },
+    { name: 'yields to a posted result newer than its reads', ...relay, checks: [{ id: 40, posted: true, newer: true }] },
+    { name: 'yields to a guard job newer than its reads', ...relay, checks: [{ id: 20, run: 2, final: true, newer: true }] },
+    { name: 'ignores a newer untrusted result', ...relay, checks: [{ id: 30, run: 3, newer: true }], posted: ['failure'] },
     { name: 'fails after the deadline', ...relay, checks: [{ id: 20, run: 2, busy: 99 }], failed: /did not settle/ },
     { name: 'no PR at the head', ...relay, prHead: old, checks: [{ id: 20, run: 2 }] },
     { name: 'CI refreshes a stale head', ...ci, ...stale, checks: [{ id: 20, run: 2 }], rerun: [20] },
@@ -434,7 +437,8 @@ test('rerun keeps a trusted guard result on the head', async () => {
         assert.equal(args.check_name, 'Self-merge guard');
         assert.equal(args.filter, 'all');
         return checks.map(c => ({ id: c.id, app: { slug: c.app ?? 'github-actions' },
-          external_id: c.posted ? 'self-merge-guard-posted' : 'job' }));
+          external_id: c.posted ? 'self-merge-guard-posted' : 'job',
+          started_at: c.newer ? '2999-01-01T00:00:00Z' : '2000-01-01T00:00:00Z' }));
       },
       graphql: async (query, { cursor }) => {
         if (query.includes('comments(first: 100, after')) {

@@ -319,13 +319,15 @@ async function openPrFacts(github, context) {
   return facts;
 }
 
-// The newest `trusted` guard result on `sha`.
-async function trustedGuard(github, context, sha) {
+// The newest `trusted` guard result on `sha`, of those that started after
+// `since` when given.
+async function trustedGuard(github, context, sha, since = null) {
   const checks = await github.paginate(github.rest.checks.listForRef, {
     ...context.repo, ref: sha, check_name: CHECK_NAME, filter: 'all', per_page: 100,
   });
   for (const check of checks.sort((a, b) => b.id - a.id)) {
     if (check.app?.slug !== 'github-actions') continue;
+    if (since && !(Date.parse(check.started_at) > Date.parse(since))) continue;
     if (trusted({ externalId: check.external_id })) return { posted: check };
     // An Actions job's id is its check run's id.
     let job;
@@ -353,6 +355,13 @@ async function post(github, context, core, number, sha, codeowners) {
   if (pr.head.sha !== sha ||
     (await github.rest.pulls.get({ ...context.repo, pull_number: number })).data.head.sha !== sha) {
     core.info(`PR #${number} moved past ${sha}; its push runs the guard.`);
+    return;
+  }
+  // The sweep, and a fork PR's events, run outside this PR's concurrency
+  // group: a result that started after this one read newer state.
+  const newer = await trustedGuard(github, context, sha, startedAt);
+  if (newer.posted || newer.job) {
+    core.info(`A newer ${CHECK_NAME} result exists for #${number} at ${sha}.`);
     return;
   }
   await github.rest.checks.create({
