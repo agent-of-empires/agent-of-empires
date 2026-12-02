@@ -126,7 +126,12 @@ login in `analysis`.
 
 List every open groom-ready finding after steps 1 to 3:
 `tessl finding list --project $PROJECT --tag groom-ready --state open --json`,
-following `--after` cursors. If none is open and no finding is mismatched,
+following `--after` cursors. Also list the findings for a maintainer: open
+findings, not tagged `groom-ready`, whose last analysis line that starts
+with `Triage ` reads `Triage <date>: for a person - <reason>`. The
+findings-triage loop writes that line. Read them with
+`tessl finding list --project $PROJECT --state open --json`, following
+`--after` cursors. If both lists are empty and no finding is mismatched,
 post nothing and skip this step. Otherwise:
 
 1. Read this run's login once with `ME=$(gh api user --jq .login)`.
@@ -164,19 +169,31 @@ post nothing and skip this step. Otherwise:
 
 Mismatched findings: `<finding id>`, `<finding id>`
 
+Findings for a maintainer:
+
+| Finding | Tag |
+| --- | --- |
+| `<finding id>` | `<first tag>` |
+
 PR steward report: <PR steward comment URL>
 ```
 
-Put one row per open finding. Take the issue number from the finding's title.
-A cell holds only an issue number, a label name, a finding id, `yes` or
-`no`, or for `Missing` one or more of these reasons, comma separated:
+Put one row per open groom-ready finding in the issue table, and one row per
+finding for a maintainer in the second table, with its first tag that matches
+`^[a-z0-9-]+$`, or `other` when none does. Take the
+issue number from the finding's title.
+A cell holds only an issue number, a label name, a tag name, a finding id,
+`yes` or `no`, or for `Missing` one or more of these reasons, comma separated:
 `none`, `problem`, `repro`, `acceptance criteria`, `touched code`,
 `blocker`, `design question`, `scope`. Never put `@`, a URL, or text copied
 or paraphrased from an issue in a cell. Leave out the `Mismatched findings`
 line when step 3 found no mismatch.
+Leave out the issue table when no groom-ready finding is open, and the
+`Findings for a maintainer` table when there is none.
 `New` is `yes` when this run created the finding or set it back to `open`
 from another state, otherwise `no`. Leave out the PR steward line when step
 4.4 found no comment.
 
 End with one sentence giving how many issues you assessed, the finding ids,
-and the digest comment URL, or that you posted none.
+how many findings for a maintainer you listed, and the digest comment URL, or
+that you posted none.
