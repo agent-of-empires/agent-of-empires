@@ -247,6 +247,26 @@ enum LaunchMode {
 }
 
 impl ServeArgs {
+    /// Consume CLI-only secret inputs before any daemon lock is taken.
+    pub fn take_cli_secrets(&mut self) -> Result<()> {
+        if self.take_cli_secrets_from(std::io::stdin().lock())? {
+            eprintln!(
+                "Warning: --passphrase is visible in shell history and process listings. \
+                 Use --passphrase-stdin or AOE_SERVE_PASSPHRASE instead."
+            );
+        }
+        Ok(())
+    }
+
+    /// Returns whether the passphrase came from argv and deserves a warning.
+    fn take_cli_secrets_from(&mut self, input: impl std::io::BufRead) -> Result<bool> {
+        let from_argv = self.passphrase.is_some();
+        if std::mem::take(&mut self.passphrase_stdin) {
+            self.passphrase = Some(read_passphrase_line(input)?);
+        }
+        Ok(from_argv)
+    }
+
     /// Fresh acquisition uses global service opt-ins; explicit serve and replay retain their mode.
     fn resolve_launch(&mut self, requested: Option<LaunchMode>) -> Result<()> {
         let mode = match requested {
@@ -262,15 +282,6 @@ impl ServeArgs {
         };
         self.core_only = matches!(mode, LaunchMode::CoreOnly);
         if !self.core_only {
-            if self.passphrase.is_some() {
-                eprintln!(
-                    "Warning: --passphrase is visible in shell history and process listings. \
-                     Use --passphrase-stdin or AOE_SERVE_PASSPHRASE instead."
-                );
-            }
-            if std::mem::take(&mut self.passphrase_stdin) {
-                self.passphrase = Some(read_passphrase_line(std::io::stdin().lock())?);
-            }
             self.passphrase = resolve_launch_passphrase(self.passphrase.take(), None, || {
                 std::env::var("AOE_SERVE_PASSPHRASE").ok()
             });
@@ -3778,6 +3789,33 @@ mod tests {
         ] {
             let got = read_passphrase_line(input.as_bytes()).ok();
             assert_eq!(got.as_deref(), expected, "input={input:?}");
+        }
+    }
+
+    #[test]
+    fn cli_secrets_warn_only_for_argv_and_stdin_sets_passphrase() {
+        use clap::Parser;
+        for (extra, stdin, warned, expected) in [
+            (&["--passphrase", "pw"][..], "ignored\n", true, Some("pw")),
+            (&["--passphrase-stdin"], "secret\n", false, Some("secret")),
+            (&[], "ignored\n", false, None),
+        ] {
+            let mut argv = vec!["aoe", "serve"];
+            argv.extend(extra);
+            let crate::cli::Cli {
+                command: Some(crate::cli::Commands::Serve(mut args)),
+                ..
+            } = crate::cli::Cli::try_parse_from(argv).unwrap()
+            else {
+                panic!("not serve");
+            };
+            assert_eq!(
+                args.take_cli_secrets_from(stdin.as_bytes()).unwrap(),
+                warned,
+                "{extra:?}"
+            );
+            assert!(!args.passphrase_stdin, "{extra:?}");
+            assert_eq!(args.passphrase.as_deref(), expected, "{extra:?}");
         }
     }
 
