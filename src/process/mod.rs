@@ -1960,17 +1960,31 @@ impl RunnerProcessGuard {
         let term_deadline = Instant::now() + grace;
         let kill_deadline = term_deadline + Duration::from_secs(5);
         let mut killed = false;
-        while self.executing()? || descendants_executing() {
+        loop {
+            let runner_up = self.executing()?;
+            let descendants_up = descendants_executing();
+            if !runner_up && !descendants_up {
+                break;
+            }
             let now = Instant::now();
             if now >= term_deadline && !killed {
                 self.signal(libc::SIGKILL)?;
                 signal_descendants(libc::SIGKILL);
                 killed = true;
             }
-            anyhow::ensure!(
-                now < kill_deadline,
-                "runner termination unproven; retained incarnation-bound ownership"
-            );
+            if now >= kill_deadline {
+                anyhow::ensure!(
+                    !runner_up,
+                    "runner termination unproven; retained incarnation-bound ownership"
+                );
+                // The group is gone; failing now would send recovery to a dead runner.
+                tracing::warn!(
+                    target: "process.reap",
+                    pid = self.pid,
+                    "runner group stopped but a captured descendant outlived SIGKILL"
+                );
+                return Ok(());
+            }
             std::thread::sleep(Duration::from_millis(25));
         }
         // The runner group is stopped; failing here would make the retry find a dead runner.
