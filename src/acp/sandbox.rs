@@ -172,6 +172,7 @@ pub(crate) async fn ensure_container_for_session_with_request_env(
             &request_env,
             &mut exclusion.before_start_hook(&store),
         )?;
+        instance.ensure_workspace_mount_is_project(&*store)?;
         reconcile_provider_container_with(&mut instance, &*store, |id| {
             crate::containers::DockerContainer::from_session_id(id).discard()
         })?;
@@ -671,6 +672,47 @@ esac
             Some(crate::session::DirectoryIdentity { dev: 7, ino: 42 })
         );
         assert!(resource.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
+    async fn an_overridden_workspace_mount_is_refused_by_path_before_anything_runs() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        let (runtime, _path) = construction_runtime();
+        let project = runtime.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let instance = construction_instance(&project);
+        let _hooks = ConstructionHookCleanup(instance.id.clone());
+        let (_state, store) = native(&instance).await;
+        let set_volumes = |volumes: Vec<String>| {
+            crate::session::config::update_config(|config| {
+                config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+                config.sandbox.extra_volumes = volumes;
+            })
+            .unwrap();
+        };
+        let preflight = |instance: Instance, store: Arc<NativeSessionStore>| async move {
+            tokio::task::spawn_blocking(move || instance.ensure_workspace_mount_is_project(&*store))
+                .await
+                .unwrap()
+        };
+
+        set_volumes(Vec::new());
+        preflight(instance.clone(), store.clone()).await.unwrap();
+
+        // The override's source does not exist: the conflict is still named.
+        set_volumes(vec!["/nonexistent/elsewhere:/workspace/project".into()]);
+        let error = preflight(instance, store).await.unwrap_err().to_string();
+        assert!(error.contains("extra_volumes"), "{error}");
+        assert!(
+            std::fs::read_dir(runtime.path().join("resources"))
+                .unwrap()
+                .next()
+                .is_none(),
+            "the preflight creates nothing"
+        );
     }
 
     #[cfg(unix)]
