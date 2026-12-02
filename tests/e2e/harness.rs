@@ -1797,14 +1797,15 @@ last_seen_version = "{}"
         String::from_utf8_lossy(&output.stdout).into_owned()
     }
 
+    /// Run the CLI, expect exit code 1, and return stderr.
     pub fn run_cli_err(&self, args: &[&str]) -> String {
+        self.run_cli_exit(1, args)
+    }
+
+    /// Run the CLI, expect exactly `code` and no panic, and return stderr.
+    pub fn run_cli_exit(&self, code: i32, args: &[&str]) -> String {
         let output = self.run_cli(args);
-        assert!(
-            !output.status.success(),
-            "aoe {args:?} unexpectedly succeeded.\nstdout: {}",
-            String::from_utf8_lossy(&output.stdout),
-        );
-        String::from_utf8_lossy(&output.stderr).into_owned()
+        assert_exit(&output, code, args)
     }
 
     /// Tear down every session on this test's private tmux socket.
@@ -1815,6 +1816,21 @@ last_seen_version = "{}"
             .arg("kill-server")
             .output();
     }
+}
+
+/// Assert `output` exited with `code` without panicking; return stderr.
+/// A bare `!success()` check would accept a panic (exit 101).
+fn assert_exit(output: &Output, code: i32, args: &[&str]) -> String {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.code() == Some(code)
+            && !stdout.contains("panicked at")
+            && !stderr.contains("panicked at"),
+        "aoe {args:?} expected exit {code} without a panic, got {:?}.\nstdout: {stdout}\nstderr: {stderr}",
+        output.status.code(),
+    );
+    stderr.into_owned()
 }
 
 impl Drop for TuiTestHarness {
@@ -2047,5 +2063,30 @@ fn merge_toml(base: &mut toml::Table, extra: toml::Table) {
                 base.insert(key, value);
             }
         }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[serial_test::parallel]
+fn assert_exit_rejects_panics_and_wrong_codes() {
+    use std::os::unix::process::ExitStatusExt;
+    let out = |status: i32, stderr: &str| Output {
+        status: std::process::ExitStatus::from_raw(status << 8),
+        stdout: Vec::new(),
+        stderr: stderr.as_bytes().to_vec(),
+    };
+    assert_eq!(
+        assert_exit(&out(1, "Error: nope"), 1, &["x"]),
+        "Error: nope"
+    );
+    for (case, code) in [
+        (out(101, "thread 'main' panicked at src/x.rs:1"), 1),
+        (out(1, "thread 'main' panicked at src/x.rs:1"), 1),
+        (out(2, "usage"), 1),
+        (out(1, "Error"), 2),
+    ] {
+        let res = std::panic::catch_unwind(|| assert_exit(&case, code, &["x"]));
+        assert!(res.is_err());
     }
 }
