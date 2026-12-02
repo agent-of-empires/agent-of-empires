@@ -113,10 +113,17 @@ struct CarriedState {
 
 impl CarriedPrompts {
     pub(crate) fn extend(&self, prompts: Vec<PromptInput>) {
+        let _ = self.try_extend(prompts);
+    }
+
+    /// Like `extend`, but hands the prompts back when a stop closed the list.
+    pub(crate) fn try_extend(&self, prompts: Vec<PromptInput>) -> Result<(), Vec<PromptInput>> {
         let mut state = self.0.lock().expect("carried prompts mutex");
-        if !state.closed {
-            state.prompts.extend(prompts);
+        if state.closed {
+            return Err(prompts);
         }
+        state.prompts.extend(prompts);
+        Ok(())
     }
 
     /// Leaves the list empty, so each prompt is delivered or dropped once.
@@ -278,5 +285,17 @@ mod tests {
         let prompt = tracker.register(input("one"));
         assert!(tracker.take_for_handoff().0.is_empty());
         assert!(!tracker.is_handed_off(prompt.token));
+    }
+
+    #[test]
+    fn try_extend_hands_prompts_back_once_closed() {
+        let carried = CarriedPrompts::for_test(&["a"]);
+        assert!(carried.try_extend(vec![input("b")]).is_ok());
+        assert_eq!(carried.take_texts_for_test(), ["a", "b"]);
+
+        carried.close_and_clear();
+        let back = carried.try_extend(vec![input("c")]).unwrap_err();
+        assert_eq!(back.iter().map(text).collect::<Vec<_>>(), ["c"]);
+        assert!(carried.is_empty());
     }
 }
