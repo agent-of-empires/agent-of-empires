@@ -39,7 +39,7 @@ impl AuthMode {
 #[derive(Args)]
 pub struct ServeArgs {
     /// Serve the private local API without opening TCP or a dashboard.
-    #[arg(long, conflicts_with_all = ["remote", "tailnet", "behind_proxy", "port", "host", "auth", "no_auth", "open", "passphrase", "allowed_host", "allowed_origin"])]
+    #[arg(long, conflicts_with_all = ["remote", "tailnet", "behind_proxy", "port", "host", "auth", "no_auth", "open", "passphrase", "passphrase_stdin", "allowed_host", "allowed_origin"])]
     pub core_only: bool,
 
     /// Port to listen on. Falls back to the `AOE_SERVE_PORT` environment
@@ -173,7 +173,7 @@ pub struct ServeArgs {
     /// `--status` is read-only and incompatible with every flag that
     /// would change daemon state (`--stop`, `--daemon`, `--remote`, `--tailnet`) or
     /// the bind config of a fresh daemon (`--no-auth`, `--auth`,
-    /// `--behind-proxy`, `--read-only`, `--passphrase`, `--port`,
+    /// `--behind-proxy`, `--read-only`, `--passphrase`, `--passphrase-stdin`, `--port`,
     /// `--tunnel-name`, `--no-tailscale`, `--tunnel-url`, `--funnel-port`, `--open`,
     /// `--allowed-host`, `--allowed-origin`).
     /// Clap reports the misuse instead of silently ignoring the extras.
@@ -182,7 +182,7 @@ pub struct ServeArgs {
         conflicts_with_all = [
             "stop", "daemon", "remote", "tailnet", "restart",
             "no_auth", "auth", "behind_proxy", "dangerously_allow_plaintext_remote",
-            "read_only", "cityhall", "passphrase", "port",
+            "read_only", "cityhall", "passphrase", "passphrase_stdin", "port",
             "tunnel_name", "no_tailscale", "tunnel_url", "funnel_port", "open",
             "allowed_host", "allowed_origin",
         ],
@@ -193,6 +193,11 @@ pub struct ServeArgs {
     /// Can also be set via AOE_SERVE_PASSPHRASE environment variable.
     #[arg(long)]
     pub passphrase: Option<String>,
+
+    /// Read the passphrase from one line of stdin. Recommended over --passphrase,
+    /// which is visible in shell history and process listings.
+    #[arg(long, conflicts_with = "passphrase")]
+    pub passphrase_stdin: bool,
 
     /// Open the dashboard URL in the default browser during Daemon startup.
     /// Ignored in a build with no dashboard bundle, under --daemon or --remote,
@@ -218,7 +223,7 @@ pub struct ServeArgs {
         conflicts_with_all = [
             "stop", "status", "daemon", "daemon_child", "core_only", "remote", "tailnet", "rollback",
             "no_auth", "auth", "behind_proxy", "dangerously_allow_plaintext_remote",
-            "read_only", "cityhall", "passphrase", "port", "host",
+            "read_only", "cityhall", "passphrase", "passphrase_stdin", "port", "host",
             "tunnel_name", "no_tailscale", "tunnel_url", "funnel_port", "open",
             "allowed_host", "allowed_origin",
         ],
@@ -229,7 +234,7 @@ pub struct ServeArgs {
     #[arg(long, conflicts_with_all = [
         "stop", "status", "restart", "daemon", "daemon_child", "core_only",
         "remote", "tailnet", "no_auth", "auth", "behind_proxy", "read_only", "cityhall",
-        "passphrase", "port", "host", "tunnel_name", "no_tailscale",
+        "passphrase", "passphrase_stdin", "port", "host", "tunnel_name", "no_tailscale",
         "tunnel_url", "funnel_port", "open", "allowed_host", "allowed_origin",
     ])]
     pub rollback: bool,
@@ -257,6 +262,15 @@ impl ServeArgs {
         };
         self.core_only = matches!(mode, LaunchMode::CoreOnly);
         if !self.core_only {
+            if self.passphrase.is_some() {
+                eprintln!(
+                    "Warning: --passphrase is visible in shell history and process listings. \
+                     Use --passphrase-stdin or AOE_SERVE_PASSPHRASE instead."
+                );
+            }
+            if std::mem::take(&mut self.passphrase_stdin) {
+                self.passphrase = Some(read_passphrase_line(std::io::stdin().lock())?);
+            }
             self.passphrase = resolve_launch_passphrase(self.passphrase.take(), None, || {
                 std::env::var("AOE_SERVE_PASSPHRASE").ok()
             });
@@ -386,7 +400,7 @@ fn validate_auth_combination(
     // human gate, an empty wall means no auth at all.
     if matches!(auth_mode, AuthMode::Passphrase) && !has_passphrase {
         bail!(
-            "--auth=passphrase requires --passphrase <VALUE> or AOE_SERVE_PASSPHRASE.\n\
+            "--auth=passphrase requires --passphrase <VALUE>, --passphrase-stdin, or AOE_SERVE_PASSPHRASE.\n\
              Without a passphrase there is no gate. Use --auth=none if that is intended."
         );
     }
@@ -811,6 +825,7 @@ impl ServeLaunch {
             stop: false,
             status: false,
             passphrase,
+            passphrase_stdin: false,
             open: false,
             daemon_child: false,
             read_acquisition: false,
@@ -1062,6 +1077,17 @@ fn recall_serve_passphrase(launch: &ServeLaunch) -> Result<Option<String>> {
             "Cannot restart: the recorded passphrase is unavailable; leaving the daemon untouched",
         )?;
     Ok(Some(passphrase))
+}
+
+/// Read one passphrase line, dropping the trailing newline or CR LF.
+fn read_passphrase_line(mut input: impl std::io::BufRead) -> Result<String> {
+    let mut line = String::new();
+    input.read_line(&mut line)?;
+    let value = line.trim_end_matches(['\n', '\r']);
+    if value.trim().is_empty() {
+        bail!("--passphrase-stdin read an empty passphrase from stdin");
+    }
+    Ok(value.to_string())
 }
 
 /// Resolve the passphrase for a launch that did not request one explicitly.
@@ -1619,7 +1645,7 @@ async fn validate_launch_args(profile: &str, args: &ServeArgs) -> Result<AuthMod
             .as_deref()
             .is_none_or(|p| p.trim().is_empty())
         {
-            bail!("Remote exposure (`--remote` or `[serve] remote`) requires a non-empty --passphrase or AOE_SERVE_PASSPHRASE");
+            bail!("Remote exposure (`--remote` or `[serve] remote`) requires a non-empty --passphrase, --passphrase-stdin, or AOE_SERVE_PASSPHRASE");
         }
         let dev_plugins: Vec<String> = crate::plugin::registry()
             .active()
@@ -3736,6 +3762,42 @@ mod tests {
             assert_eq!(json, format!("\"{}\"", variant.as_cli_str()));
             let back: AuthMode = serde_json::from_str(&json).expect("deserialize AuthMode");
             assert_eq!(back, *variant);
+        }
+    }
+
+    #[test]
+    fn passphrase_stdin_reader_trims_line_ending_and_rejects_empty() {
+        for (input, expected) in [
+            ("secret\n", Some("secret")),
+            ("secret\r\n", Some("secret")),
+            ("secret", Some("secret")),
+            ("a b \nignored\n", Some("a b ")),
+            ("", None),
+            ("\n", None),
+            ("  \r\n", None),
+        ] {
+            let got = read_passphrase_line(input.as_bytes()).ok();
+            assert_eq!(got.as_deref(), expected, "input={input:?}");
+        }
+    }
+
+    #[test]
+    fn passphrase_stdin_flag_parses_and_conflicts_with_passphrase() {
+        use clap::Parser;
+        let parse = |extra: &[&str]| {
+            let mut argv = vec!["aoe", "serve"];
+            argv.extend(extra);
+            crate::cli::Cli::try_parse_from(argv)
+        };
+        assert!(parse(&["--passphrase-stdin"]).is_ok());
+        for extra in [
+            &["--passphrase-stdin", "--passphrase", "pw"][..],
+            &["--passphrase-stdin", "--core-only"],
+            &["--passphrase-stdin", "--status"],
+            &["--passphrase-stdin", "--restart"],
+            &["--passphrase-stdin", "--rollback"],
+        ] {
+            assert!(parse(extra).is_err(), "{extra:?}");
         }
     }
 
