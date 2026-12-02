@@ -23,6 +23,12 @@ it.each([
   expect(isMemoryPath(path, CLAUDE_PROFILE)).toBe(expected);
 });
 
+it("does not run a profile regex over an oversized path", () => {
+  const profile = makeAgentProfile({ memory_path_regex: ".*a.*b" });
+  expect(isMemoryPath("a/b", profile)).toBe(true);
+  expect(isMemoryPath("a".repeat(5000) + "/b", profile)).toBe(false);
+});
+
 it("never matches without a regex, and tolerates an invalid one", () => {
   const path = `${DIR}/a.md`;
   expect(isMemoryPath(path, CODEX_PROFILE)).toBe(false);

@@ -36,7 +36,11 @@ function memoryRegex(profile: AgentProfile): RegExp | null {
   return re;
 }
 
+// A plugin regex runs in the browser; bound the text so a backtracking pattern stays cheap.
+const MAX_MEMORY_PATH = 1024;
+
 export function isMemoryPath(path: string, profile: AgentProfile): boolean {
+  if (path.length > MAX_MEMORY_PATH) return false;
   return memoryRegex(profile)?.test(path) ?? false;
 }
 
