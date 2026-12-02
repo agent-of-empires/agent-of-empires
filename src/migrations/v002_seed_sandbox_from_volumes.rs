@@ -1,7 +1,8 @@
 //! Migration v002: seed the shared sandbox directories from the legacy named
 //! Docker volumes that used to hold agent auth. Files already present in a
-//! sandbox dir win, so a dir `sync_agent_config` has populated is safe. The
-//! volumes are left in place for the user to remove.
+//! sandbox dir win, so a dir `sync_agent_config` has populated is safe. An
+//! import that lands after v027 also seeds each private store the same way.
+//! The volumes are left in place for the user to remove.
 //!
 //! Without a `docker` binary there is nothing to import. A `docker info` that
 //! times out, or an import that does not finish within `IMPORT_TIMEOUT` or
@@ -172,7 +173,9 @@ fn extract_volume_to_temp(
 }
 
 /// Merge files from src into dest, skipping files that already exist in dest.
-/// This preserves any files that sync_agent_config has already placed.
+/// This preserves any files that sync_agent_config has already placed. An
+/// empty file is the mountpoint a store keeps for a shared credential and is
+/// filled. Stores are container-writable, so a link in dest is never followed.
 fn merge_into(src: &Path, dest: &Path) -> Result<u32> {
     std::fs::create_dir_all(dest)?;
     let mut count = 0;
@@ -184,10 +187,17 @@ fn merge_into(src: &Path, dest: &Path) -> Result<u32> {
             Ok(m) => m,
             Err(_) => continue,
         };
+        let existing = std::fs::symlink_metadata(&target).ok();
+        if existing
+            .as_ref()
+            .is_some_and(|m| m.file_type().is_symlink())
+        {
+            continue;
+        }
 
         if metadata.is_dir() {
             count += merge_into(&entry.path(), &target)?;
-        } else if !target.exists() {
+        } else if existing.is_none_or(|m| m.is_file() && m.len() == 0) {
             std::fs::copy(entry.path(), &target)?;
             count += 1;
         }
@@ -340,7 +350,38 @@ fn import_volume(
         migration.volume_name,
         sandbox_dir.display()
     );
+    for store in private_stores(&sandbox_dir)? {
+        merge_into(tmp.path(), &store)?;
+    }
     Ok(())
+}
+
+/// The v027 private stores beside a legacy shared store. Sessions moved by
+/// v027 mount only these, so an import that lands after it seeds each one.
+fn private_stores(sandbox_dir: &Path) -> Result<Vec<std::path::PathBuf>> {
+    let Some(root) = sandbox_dir.parent().map(|parent| parent.join("sandbox-v2")) else {
+        return Ok(Vec::new());
+    };
+    let entries = match std::fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("Failed to read {}", root.display()))
+        }
+    };
+    let mut stores = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let is_store = entry.file_type()?.is_dir()
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(|id| crate::session::validate_instance_id(id).is_ok());
+        if is_store {
+            stores.push(entry.path());
+        }
+    }
+    Ok(stores)
 }
 
 #[cfg(all(test, unix))]
@@ -509,6 +550,33 @@ esac
         assert_eq!(read(".claude/sandbox/kept").as_deref(), Some("user"));
         assert_eq!(read(".claude/sandbox/new").as_deref(), Some("edited"));
         assert_eq!(read(".codex/sandbox/auth.json").as_deref(), Some("codex"));
+    }
+
+    #[test]
+    #[serial]
+    fn a_late_import_seeds_each_private_store_without_overwriting() {
+        let app = TempDir::new().unwrap();
+        let (bin, home, _guard) = fake_volumes();
+        volume(
+            bin.path(),
+            "aoe-claude-auth",
+            &[(".credentials.json", "token"), ("kept", "volume")],
+        );
+        let root = home.path().join(".claude/sandbox-v2");
+        let store = root.join("aaaaaaaaaaaaaaaa");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(store.join(".credentials.json"), "").unwrap();
+        std::fs::write(store.join("kept"), "user").unwrap();
+        std::fs::write(root.join(".credentials.json"), "{}").unwrap();
+
+        run_in(app.path(), TEST_IMPORT, TEST_IMPORT).unwrap();
+
+        assert_eq!(marker(app.path()), None);
+        let read = |p: &Path| std::fs::read_to_string(p).unwrap();
+        assert_eq!(read(&store.join(".credentials.json")), "token");
+        assert_eq!(read(&store.join("kept")), "user");
+        assert_eq!(read(&root.join(".credentials.json")), "{}");
+        assert!(!root.join("kept").exists(), "seeded the store root");
     }
 
     #[test]
