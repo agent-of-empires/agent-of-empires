@@ -62,6 +62,8 @@ test("a Waiting Session's bar reads Reply to, outlined amber, and leaves the key
 // Holds the app's live-ws onopen, as on a slow network: the socket is open, so a resize is still sent, but the view
 // isn't connected until `openLive()` runs.
 async function holdLiveOpen(page: Page) {
+  const handle = await mockTerminalApis(page);
+  // After mockTerminalApis: its routeWebSocket replaces window.WebSocket with Playwright's mock, so this wraps that.
   await page.addInitScript(() => {
     const Native = window.WebSocket;
     window.WebSocket = class extends Native {
@@ -74,7 +76,6 @@ async function holdLiveOpen(page: Page) {
       }
     };
   });
-  const handle = await mockTerminalApis(page);
   await page.route("**/api/sessions/*/ensure", (r) => r.fulfill({ json: { ok: true } }));
   await openLiveSession(page, handle, {
     mobile: true,
@@ -114,7 +115,8 @@ test("until the socket opens the typing bar holds its place but a tap does nothi
   const { openLive } = await holdLiveOpen(page);
   const bar = page.getByRole("button", { name: "Message pinch-test", exact: true });
   await expect(bar).toHaveAttribute("aria-disabled", "true");
-  await bar.tap();
+  // Playwright waits for an aria-disabled element to become enabled, so force the tap the user can still make.
+  await bar.tap({ force: true });
   await expect(page.locator(INPUT)).not.toBeFocused();
   await openLive();
   await expect(bar).not.toHaveAttribute("aria-disabled");
