@@ -253,4 +253,8 @@ jobs:
       - name: Cargo test (tmux module)
         run: cargo nextest run --features e2e-tests --lib -E 'test(tmux::)' --no-tests=fail --no-fail-fast
       - name: Cargo test (pane status and live input e2e)
-        run: cargo test --features e2e-tests --test e2e -- live_send_unknown_status_e2e ignore_direct_input
+        # A filter that matches nothing still exits 0, so require tests to have run.
+        run: |
+          set -o pipefail
+          cargo test --features e2e-tests --test e2e -- live_send_unknown_status_e2e ignore_direct_input | tee e2e.log
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed' e2e.log
