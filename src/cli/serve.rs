@@ -1103,8 +1103,10 @@ fn recall_serve_passphrase(launch: &ServeLaunch) -> Result<Option<String>> {
 fn read_passphrase_line(mut input: impl std::io::BufRead) -> Result<String> {
     let mut line = String::new();
     input.read_line(&mut line)?;
-    let value = line.strip_suffix('\n').unwrap_or(&line);
-    let value = value.strip_suffix('\r').unwrap_or(value);
+    let value = match line.strip_suffix('\n') {
+        Some(v) => v.strip_suffix('\r').unwrap_or(v),
+        None => &line,
+    };
     if value.trim().is_empty() {
         bail!("--passphrase-stdin read an empty passphrase from stdin");
     }
@@ -3793,6 +3795,7 @@ mod tests {
             ("secret\r\n", Some("secret")),
             ("secret", Some("secret")),
             ("pw\r\r\n", Some("pw\r")),
+            ("pw\r", Some("pw\r")),
             ("a b \nignored\n", Some("a b ")),
             ("", None),
             ("\n", None),
