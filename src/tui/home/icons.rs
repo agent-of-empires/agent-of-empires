@@ -8,6 +8,10 @@ pub(in crate::tui) const UNREAD_DWELL: std::time::Duration = std::time::Duration
 pub(in crate::tui) const ICON_ERROR: &str = "✕";
 pub(in crate::tui) const ICON_UNKNOWN: &str = "⠤";
 pub(in crate::tui) const ICON_STOPPED: &str = "⠒";
+/// Resting frames of the Running and Waiting spinners, for a list that does not
+/// animate: the suggestions list draws a started Session's state there.
+pub(in crate::tui) const ICON_RUNNING: &str = "⠋";
+pub(in crate::tui) const ICON_WAITING: &str = "⠃";
 /// Idle-reaped structured session; distinct shape so dormancy reads without color.
 pub(in crate::tui) const ICON_DORMANT: &str = "⠶";
 pub(in crate::tui) const ICON_DELETING: &str = "✕";

@@ -1,6 +1,5 @@
 {
-  "$schema": "./coverage-matrix.schema.md",
-  "description": "Surface/flow coverage matrix for the agent-of-empires web dashboard. Every component file under web/src/components/** must appear in at least one entry's `components` list (covered, deferred, or out-of-scope), or in coverage-matrix.exempt.json. CI validates this on every PR via tests/validate-coverage-matrix.mjs.",
+  "description": "Surface/flow coverage matrix for the agent-of-empires web dashboard. Every component file under web/src/components/** must appear in at least one entry's `components` list (covered, deferred, or out-of-scope), or in coverage-matrix.exempt.json. Each surface's `id` is unique. CI validates this on every PR via tests/validate-coverage-matrix.mjs.",
   "surfaces": [
     {
       "id": "files.edit-eligibility-recovery",
@@ -138,7 +137,10 @@
         "tests/diff-scope.spec.ts",
         "src/components/diff/__tests__/DiffScopePicker.test.tsx",
         "src/hooks/useDiffFiles.test.ts",
-        "src/lib/__tests__/diffScope.test.ts"
+        "src/hooks/useDiffFilesRefetch.test.ts",
+        "src/hooks/useFileContents.test.ts",
+        "src/lib/__tests__/diffScope.test.ts",
+        "src/lib/__tests__/diffSelection.test.ts"
       ],
       "components": [
         "web/src/components/diff/DiffScopePicker.tsx",
@@ -1135,6 +1137,7 @@
         "web/src/components/settings/SettingsSearch.tsx",
         "web/src/components/SettingsView.tsx",
         "web/src/components/settings/SchemaSection.tsx",
+        "web/src/components/settings/DiffSettings.tsx",
         "web/src/index.css"
       ]
     },
@@ -1148,7 +1151,9 @@
       ],
       "components": [
         "web/src/components/settings/SettingsSearch.tsx",
-        "web/src/components/settings/settingsSearchIndex.ts"
+        "web/src/components/settings/settingsSearchIndex.ts",
+        "web/src/components/settings/settingsSearchRows.ts",
+        "web/src/components/settings/settingsSidebar.ts"
       ],
       "notes": "A row is found by its label, the summary it shows, its section and its field, not by the developer description. #5838."
     },
@@ -1425,7 +1430,7 @@
         "web/src/lib/soundPlayer.ts",
         "web/src/App.tsx"
       ],
-      "notes": "Sounds are built in and fetched per event from `/api/sounds/{event}`. They play through one Web Audio context that each click or key press resumes; a sound that comes while it is suspended stays silent and fires `onSoundBlocked` once. The tests fake the context, so they cover this logic, not a real browser's autoplay policy or App's toast. The Daemon plays the host sounds itself (`server::sound_cues`)."
+      "notes": "Sounds are built in and fetched per event from `/api/sounds/{event}`. They play through one Web Audio context that each click or key press resumes; a sound that comes while it is suspended stays silent and fires `onSoundBlocked` once. The tests fake the context, so they cover this logic, not a real browser's autoplay policy or App's toast. The Daemon plays the host sounds itself (`server::sound_cues`). An Idle entered from Stopped or Starting (a resume, a launch reaching its prompt, or a cancelled Retry's rollback) ended no turn and never sounds, as the server's idle push rule; an Idle after a turn does."
     },
     {
       "id": "notifications.linked-toasts",
@@ -5755,7 +5760,7 @@
       ]
     },
     {
-      "id": "acp.tool-output-media",
+      "id": "acp.tool-output-media.thread",
       "kind": "mocked-playwright",
       "risk": "medium",
       "specs": [
@@ -6703,14 +6708,6 @@
       ]
     },
     {
-      "id": "terminal-switch-refusal-text",
-      "kind": "deferred",
-      "issue": "https://github.com/agent-of-empires/agent-of-empires/issues/5651",
-      "risk": "low",
-      "reason": "Copy-only: a refused switch to Terminal view still toasts the server's plain-text message, now reworded; the server pins the text in acp::view tests. The web dialog in the next #5651 PR brings the tested flow.",
-      "components": ["web/src/lib/api.ts", "web/src/App.tsx"]
-    },
-    {
       "id": "settings-restart-web-only-flags",
       "kind": "vitest",
       "risk": "medium",
@@ -6750,6 +6747,14 @@
       "risk": "low",
       "reason": "A handoff owed from before the up-front refusal now ends in Terminal view with Error and the remedy instead of retrying, including when its cleanup resumes after a failure or restart. A live run can't produce that state: it needs a reservation made by a daemon without the refusal. Handler tests in acp::view cover the ending, the resumed cleanup and both remedies; the web flow that shows it comes with the #5651 switch dialog.",
       "components": ["web/src/lib/api.ts", "web/src/App.tsx"]
+    },
+    {
+      "id": "settings.search-empty-state",
+      "kind": "mocked-playwright",
+      "risk": "low",
+      "specs": ["tests/settings-search.spec.ts"],
+      "components": ["web/src/components/settings/SettingsSearch.tsx"],
+      "notes": "While there's a query the field shows the result count and a clear button; the count is the one status region and, at zero, says what matched nothing. No match shows the empty state in the search panel, whose Clear search empties the field and keeps focus. #6413."
     }
   ]
 }

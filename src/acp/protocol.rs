@@ -296,6 +296,13 @@ pub struct TerminalCheckResponse {
     pub container: Option<ContainerState>,
 }
 
+/// The plan the dialog showed, as `terminal-check` reported it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalExpected {
+    pub context: TerminalContext,
+    pub reason: Option<TerminalSwitchReason>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TerminalConversation {
@@ -313,6 +320,9 @@ pub enum TerminalConversation {
 pub struct TerminalSwitchRequest {
     #[serde(default)]
     pub conversation: Option<TerminalConversation>,
+    /// Refuse with `plan_changed` unless a new switch would do exactly this.
+    #[serde(default)]
+    pub expected: Option<TerminalExpected>,
 }
 
 /// `POST /api/sessions/{id}/acp/switch-agent` body.
