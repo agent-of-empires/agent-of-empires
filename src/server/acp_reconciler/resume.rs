@@ -493,7 +493,7 @@ pub(super) async fn resume_one(state: Arc<AppState>, mut target: ResumeTarget) -
 }
 
 pub(crate) async fn seed_in_flight_status(state: &AppState, id: &str) {
-    let fold = state.session_service.fold_control_state(id).await;
+    let mut fold = state.session_service.fold_control_state_raw(id).await;
     if fold.last_seq == 0 {
         return;
     }
@@ -507,6 +507,11 @@ pub(crate) async fn seed_in_flight_status(state: &AppState, id: &str) {
     else {
         return;
     };
+    let projection = state
+        .session_service
+        .native_control_projection(id, fold.native_availability, fold.native_control_seq)
+        .await;
+    fold.apply_native_availability(projection);
     let mut instances = state.instances.write().await;
     if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {
         if !crate::server::acp_events::retired_before_retry(
