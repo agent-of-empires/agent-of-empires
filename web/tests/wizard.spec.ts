@@ -919,6 +919,7 @@ test.describe("Sandbox row", () => {
             image,
             state: "available",
             remote_digest: "sha256:b",
+            pull: { state: "idle" },
             dismissed: false,
             pull_blocked: null,
             pull_command: `docker pull ${image}`,
@@ -1171,6 +1172,7 @@ test.describe("create failure", () => {
   });
 
   test("a background refusal's Reopen stays in view when the toasts overflow the column at 375px", async ({ page }) => {
+    await page.route("**/api/sessions/create-progress/**", (r) => r.fulfill({ status: 404 }));
     let release!: () => void;
     const held = new Promise<void>((resolve) => (release = resolve));
     await startWizard(page, {
