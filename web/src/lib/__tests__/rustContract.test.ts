@@ -39,18 +39,20 @@ function webPaths(): Set<string> {
 }
 
 function routeTemplates(): string[] {
-  const router = rust("src/server/router.rs");
+  const router = rust("src/server/router.rs").split("#[cfg(test)]")[0];
   return [...router.matchAll(/\.route\(\s*"(\/[^"]*)"/g)].map((m) => m[1]);
 }
 
+/** A web `{}` is an interpolated id, or the action name when it ends the path. */
 function matches(template: string, path: string): boolean {
   const t = template.split("/");
   const p = path.split("/");
   for (let i = 0; i < t.length; i++) {
     if (t[i].startsWith("{*")) return p.length > i;
     if (i >= p.length) return false;
-    if (t[i].startsWith("{") || p[i] === "{}") continue;
-    if (t[i] !== p[i]) return false;
+    const param = t[i].startsWith("{");
+    if (p[i] === "{}" ? param || i === p.length - 1 : !param && t[i] === p[i]) continue;
+    return false;
   }
   return t.length === p.length;
 }
@@ -59,6 +61,7 @@ describe("Rust contracts the dashboard hand-mirrors", () => {
   it("every /api and /sessions path the dashboard calls matches a router.rs route", () => {
     const templates = routeTemplates();
     expect(templates.length).toBeGreaterThan(100);
+    expect(webPaths().size).toBeGreaterThan(100);
     const unmatched = [...webPaths()].filter((path) => !templates.some((t) => matches(t, path)));
     expect(unmatched).toEqual([]);
   });
@@ -76,8 +79,9 @@ describe("Rust contracts the dashboard hand-mirrors", () => {
     const rustCodes = new Set([...wire.matchAll(/=> "([a-z_]+)",/g)].map((m) => m[1]));
     expect(rustCodes.has("creation_trust_changed")).toBe(true);
     expect(rustCodes.has("wrapper_contract_required")).toBe(false);
-    // Header codes are compared inline, in isStartRefusal, and on the `code` that api.ts
-    // returns from the header to these two dialogs. Other `code` fields come from JSON bodies.
+    // Header codes are compared inline and on the `code` that api.ts returns from the header to
+    // these two dialogs; isStartRefusal compares the same strings from a JSON body. Other `code`
+    // fields come from JSON bodies the Rust code names elsewhere.
     const dialogs = ["components/sidebar/NewGroupDialog.tsx", "components/SwitchViewDialog.tsx"];
     const literals = (text: string, pattern: RegExp) => [...text.matchAll(pattern)].map((m) => m[1]);
     const compared = [

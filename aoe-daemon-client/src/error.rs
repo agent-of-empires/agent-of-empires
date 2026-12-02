@@ -897,8 +897,12 @@ mod tests {
         let declared = body
             .lines()
             .filter(|line| {
-                line.strip_prefix("    ")
-                    .is_some_and(|rest| rest.starts_with(char::is_uppercase) && rest.ends_with(','))
+                let Some(rest) = line.strip_prefix("    ") else {
+                    return false;
+                };
+                let name = rest.trim_start_matches(char::is_alphanumeric);
+                rest.starts_with(char::is_uppercase)
+                    && matches!(name.chars().next(), Some(',' | '('))
             })
             .count();
         // TerminalSwitchRefused is one declared variant carrying every reason.
