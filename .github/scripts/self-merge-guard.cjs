@@ -2,7 +2,9 @@
 // skip approval as the merging user, so the self-merge lane (a SELF_MERGER PR
 // with a fix, test or docs title) needs this check to stand in for review.
 // Outside the lane the check passes and the ordinary code-owner review rule
-// applies. Inside it, the check lists what is missing.
+// applies, except when SELF_MERGER enqueues the PR: the bypass would let it
+// merge unapproved, so the queue run requires the approval. Inside the lane,
+// the check lists what is missing.
 const fs = require('node:fs');
 
 const SELF_MERGER = 'Seluj78';
@@ -60,8 +62,9 @@ const inLane = (author, title) => author === SELF_MERGER && LANE_TITLE.test(titl
 
 // Pure decision over gathered facts; returns the failed conditions.
 function evaluate({ author, title, headSha, reviews, writers, reviewDecision, unresolvedThreads, files, listedFiles,
-  changedFiles, codeowners }) {
-  if (!inLane(author, title)) return [];
+  changedFiles, codeowners, enqueuer }) {
+  const lane = inLane(author, title);
+  if (!lane && enqueuer !== SELF_MERGER) return [];
   const decisions = latestBy(reviews, r => DECISIONS.includes(r.state) && r.user?.type === 'User');
   const failures = decisions
     .filter(r => r.state === 'CHANGES_REQUESTED')
@@ -70,6 +73,7 @@ function evaluate({ author, title, headSha, reviews, writers, reviewDecision, un
     r.state === 'APPROVED' && r.commit_id === headSha && r.user.login !== author &&
     writers.has(r.user.login));
   if (approved) return failures;
+  if (!lane) return [...failures, `needs a code-owner approval from a writer on head ${headSha}`];
 
   for (const bot of BOT_REVIEWERS) {
     const [latest] = latestBy(reviews, r => r.user?.login === bot && r.commit_id === headSha);
@@ -125,7 +129,7 @@ async function reviewState(github, context, number) {
 }
 
 // Evaluates PR `number` from live state; a re-run reuses the original payload.
-async function check(github, context, number, codeowners) {
+async function check(github, context, number, codeowners, enqueuer) {
   const params = { ...context.repo, pull_number: number, per_page: 100 };
   const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: number });
   const reviews = await github.paginate(github.rest.pulls.listReviews, params);
@@ -152,6 +156,7 @@ async function check(github, context, number, codeowners) {
     listedFiles: changed.length,
     changedFiles: pr.changed_files,
     codeowners,
+    enqueuer,
     ...await reviewState(github, context, number),
   });
   return { pr, failures };
@@ -168,8 +173,9 @@ async function run({ github, context, core, codeowners = readCodeowners() }) {
     core.setFailed(`Unrecognized merge group ref ${context.payload.merge_group.head_ref}`);
     return;
   }
-  const { pr, failures } = await check(github, context, number, codeowners);
-  if (!inLane(pr.user.login, pr.title)) {
+  const enqueuer = context.eventName === 'merge_group' ? context.actor : undefined;
+  const { pr, failures } = await check(github, context, number, codeowners, enqueuer);
+  if (!inLane(pr.user.login, pr.title) && !failures.length) {
     core.info(`PR #${number} is not in the self-merge lane; ordinary review rules apply.`);
   } else if (failures.length) {
     core.setFailed(`${CHECK_NAME} not satisfied:\n- ${failures.join('\n- ')}`);

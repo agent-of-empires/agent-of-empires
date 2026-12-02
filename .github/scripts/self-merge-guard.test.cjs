@@ -83,6 +83,12 @@ test('evaluate', () => {
       facts: { ...approval, reviews: [review('alice', 'APPROVED'), review('carol', 'CHANGES_REQUESTED')] }, failures: 1 },
     { name: 'other author passes without approval', facts: { author: 'dave', reviews: [] }, failures: 0 },
     { name: 'other author passes with approval', facts: { ...approval, author: 'dave' }, failures: 0 },
+    { name: 'self-merger enqueuing a non-lane PR needs approval',
+      facts: { author: 'dave', reviews: [], enqueuer: 'Seluj78' }, failures: 1, message: /code-owner approval/ },
+    { name: 'another enqueuer passes a non-lane PR', facts: { author: 'dave', reviews: [], enqueuer: 'njbrake' }, failures: 0 },
+    { name: 'no enqueuer passes a non-lane PR', facts: { author: 'dave', reviews: [] }, failures: 0 },
+    { name: 'self-merger enqueuing an approved non-lane PR passes',
+      facts: { ...approval, author: 'dave', enqueuer: 'Seluj78' }, failures: 0 },
   ];
   for (const { name, facts, failures, message } of cases) {
     const result = guard.evaluate({
@@ -113,6 +119,8 @@ test('run gathers live facts', async () => {
     { name: 'queued fix lane', eventName: 'merge_group', fails: null },
     { name: 'queued non-lane without approval', eventName: 'merge_group', title: 'feat: x', fails: null },
     { name: 'queued approval on PR head, not group sha', eventName: 'merge_group', title: 'feat: x', ...approved, fails: null },
+    { name: 'queued non-lane by the self-merger without approval', eventName: 'merge_group', actor: 'Seluj78',
+      author: 'someone', fails: /code-owner approval/ },
     { name: 'unparseable queue ref', eventName: 'merge_group', headRef: 'refs/heads/main', fails: /Unrecognized/ },
     { name: 'other author without approval', author: 'someone', fails: null, info: /not in the self-merge lane/ },
     { name: 'other author with approval', author: 'someone', ...approved, fails: null },
@@ -124,7 +132,7 @@ test('run gathers live facts', async () => {
     { name: 'unresolved on page 2', threads: [[{ isResolved: true }], [{ isResolved: false }]], fails: /1 review thread/ },
   ];
   const queueRef = `refs/heads/gh-readonly-queue/main/pr-1-${'d'.repeat(40)}`;
-  for (const { name, eventName = 'pull_request_target', headRef = queueRef, author = 'Seluj78', title = 'fix: x',
+  for (const { name, eventName = 'pull_request_target', actor, headRef = queueRef, author = 'Seluj78', title = 'fix: x',
     reviews = bots, decision = 'REVIEW_REQUIRED', permission = 'write', threads = [[]],
     files = [{ filename: 'src/main.rs' }], changedFiles = files.length, fails, info } of cases) {
     let message = null;
@@ -147,7 +155,7 @@ test('run gathers live facts', async () => {
         } } } };
       },
     };
-    const context = { eventName, repo: { owner: 'o', repo: 'r' }, payload: eventName === 'merge_group'
+    const context = { eventName, actor, repo: { owner: 'o', repo: 'r' }, payload: eventName === 'merge_group'
       ? { merge_group: { head_ref: headRef, head_sha: 'd'.repeat(40) } }
       : { pull_request: { number: 1 } } };
     await guard({ github, context, codeowners, core: { info: m => { note += m; }, setFailed: m => { message = m; } } });
