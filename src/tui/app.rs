@@ -5563,6 +5563,10 @@ mod tests {
             assert!(app.home.no_agents_dialog.is_none());
             assert_eq!(app.home.welcome_dialog.is_some(), !suppress);
             assert!(
+                app.home.telemetry_consent_dialog.is_none(),
+                "first run asks about telemetry inside the welcome, never before it"
+            );
+            assert!(
                 !Config::load_or_warn().app_state.has_seen_welcome,
                 "answering the welcome marks it seen, not opening it"
             );
