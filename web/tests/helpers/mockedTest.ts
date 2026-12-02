@@ -14,6 +14,7 @@
 // no-op and the override is invisible.
 
 import { test as base, expect, type Page } from "@playwright/test";
+import { collectPageErrors } from "./pageErrors";
 import { startCoverage, stopAndWriteCoverage } from "./coverageCapture";
 
 /** Default answers for the shell's boot calls. Call again after `page.unrouteAll()` or on an extra page. */
@@ -127,8 +128,7 @@ export const test = base.extend<{ allowUnmockedApi: boolean }>({
   // Opt out per spec with `test.use({ allowUnmockedApi: true })` when /api calls are deliberately left unmocked.
   allowUnmockedApi: [false, { option: true }],
   page: async ({ page, allowUnmockedApi }, use, testInfo) => {
-    const pageErrors: string[] = [];
-    page.on("pageerror", (error) => pageErrors.push(error.stack ?? error.message));
+    const pageErrors = collectPageErrors(page);
     const unmocked: string[] = [];
     // Context level: page routes win over it, and it survives `page.unrouteAll()` and extra pages.
     await page.context().route("**/api/**", (r) => {

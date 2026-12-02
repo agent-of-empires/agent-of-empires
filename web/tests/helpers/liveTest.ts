@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { test as base, expect, type Page, type TestInfo } from "@playwright/test";
 import { spawnAoeServe, type ServeHandle, type SpawnOptions } from "./aoeServe";
 import { attachServeDiagnostics } from "./acp";
+import { collectPageErrors } from "./pageErrors";
 import { startCoverage, stopAndWriteCoverage } from "./coverageCapture";
 
 export type ServeOptions = Omit<SpawnOptions, "workerIndex" | "parallelIndex">;
@@ -157,8 +158,7 @@ export const test = base.extend<LiveFixtures>({
   serveAcp: async ({ spawnServe }, use) => use(await spawnServe({ acp: true })),
   cspViolations: async ({}, use) => use([]),
   page: async ({ page, cspViolations }, use, testInfo) => {
-    const pageErrors: string[] = [];
-    page.on("pageerror", (error) => pageErrors.push(error.stack ?? error.message));
+    const pageErrors = collectPageErrors(page);
     const started = await startCoverage(page);
     // The daemon sends a CSP on every response; a violation means the SPA broke it.
     // Reported to Node so it survives navigations and covers child frames.
