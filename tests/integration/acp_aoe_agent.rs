@@ -219,7 +219,7 @@ async fn aoe_agent_streams_stub_reply_and_stops() {
         "expected a chunk containing {STUB_TEXT}; got {events:?}"
     );
     assert!(
-        matches!(events.last(), Some(Event::Stopped { .. })),
-        "expected Stopped last; got {events:?}"
+        matches!(events.last(), Some(Event::Stopped { reason, .. }) if reason == "prompt_complete"),
+        "expected Stopped(prompt_complete) last; got {events:?}"
     );
 }
