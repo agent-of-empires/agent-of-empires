@@ -8852,6 +8852,7 @@ async fn sandbox_login_gate_tmux_start_ensure_and_send_are_409() {
         .output()
         .is_ok_and(|output| output.status.success())
     {
+        crate::test_require::skip_or_fail("tmux not available");
         return;
     }
     let home = crate::session::test_support::isolate_app_dir();
