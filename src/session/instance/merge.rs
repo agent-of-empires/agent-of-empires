@@ -75,6 +75,7 @@ impl Instance {
         self.last_start_time = prior.last_start_time;
         self.retroactive_capture_excludes = prior.retroactive_capture_excludes;
         self.force_fresh_next_launch = prior.force_fresh_next_launch;
+        self.recovered_fork_child = prior.recovered_fork_child;
         self.pending_host_env = prior.pending_host_env;
         self.launch_admission = prior.launch_admission;
         self.before_start_minted_for_launch = prior.before_start_minted_for_launch;

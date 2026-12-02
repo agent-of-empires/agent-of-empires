@@ -1114,27 +1114,50 @@ async fn read_output_pages_a_structured_transcript() {
     assert!(raw.get("text").is_none(), "{raw}");
 }
 
-/// `/mcp` has no read-only layer, so the mutating tools refuse themselves; reading stays open.
+/// Tools that work on a read-only server. Every other tool must refuse with `read_only`, so a
+/// new tool lands in one list or the other.
+const READ_ONLY_OK: &[&str] = &[
+    "list_sessions",
+    "whoami",
+    "read_output",
+    "wait_for",
+    "list_approvals",
+];
+
+/// Arguments that satisfy a mutating tool's schema, so a refusal comes from the read-only gate.
+fn mutating_tool_args(tool: &str, id: &str) -> Value {
+    match tool {
+        "create_session" => json!({"path": "/tmp", "tool": "claude", "view": "structured"}),
+        "send" => json!({"session_id": id, "message": "hi"}),
+        "send_to_parent" => json!({"message": "hi"}),
+        "suggest_session" => json!({"title": "t", "prompt": "p", "reason": "r"}),
+        "approve" => json!({"session_id": id, "nonce": "n", "decision": "allow"}),
+        other => panic!("{other} is neither in READ_ONLY_OK nor given arguments here"),
+    }
+}
+
+/// `/mcp` has no read-only layer, so each mutating tool refuses itself; reading stays open.
 #[tokio::test]
 #[serial_test::serial]
-async fn mutating_tools_refuse_while_read_only() {
+async fn every_tool_outside_the_allowlist_refuses_while_read_only() {
     let _guard = crate::session::test_support::isolate_app_dir();
     let id = "mcp-read-only";
     let (app, state) = seeded_app(vec![structured_session(id)], true).await;
-    let refused = [
-        ("send", json!({"session_id": id, "message": "hi"})),
-        (
-            "create_session",
-            json!({"path": "/tmp", "tool": "claude", "view": "structured"}),
-        ),
-        (
-            "approve",
-            json!({"session_id": id, "nonce": "n", "decision": "allow"}),
-        ),
-    ];
-    for (tool, arguments) in refused {
-        let result = call_result(&app, tool, arguments).await;
-        assert_eq!(error_code(&result), Some("read_only"), "{tool}: {result}");
+    let tools = all_tools();
+    for allowed in READ_ONLY_OK {
+        assert!(
+            tools.iter().any(|tool| tool.name == *allowed),
+            "{allowed} in READ_ONLY_OK is not a tool"
+        );
+    }
+    for tool in tools.iter().filter(|t| !READ_ONLY_OK.contains(&&*t.name)) {
+        let result = call_result(&app, &tool.name, mutating_tool_args(&tool.name, id)).await;
+        assert_eq!(
+            error_code(&result),
+            Some("read_only"),
+            "{}: {result}",
+            tool.name
+        );
         assert_eq!(
             result["structuredContent"]["message"],
             crate::server::api::READ_ONLY_MESSAGE

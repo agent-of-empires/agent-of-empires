@@ -606,6 +606,11 @@ fn plan_patch<'a>(
     Some(changed)
 }
 
+/// Only the size owner of a writable connection may type or paste.
+fn input_allowed(read_only: bool, is_owner: bool) -> bool {
+    !read_only && is_owner
+}
+
 /// JSON control frame telling the client whether it currently owns the
 /// session's size (and may resize/type) or is a read-only viewer. A non-owner
 /// also learns which kind of window holds the lock, unless the lock still
@@ -2232,9 +2237,8 @@ async fn handle_live_ws_inner(
                     Some(Ok(Message::Binary(data))) => {
                         // Only the size owner may type; a non-owner is a
                         // read-only viewer until it explicitly takes over.
-                        if read_only
-                            || data.is_empty()
-                            || !settings.is_owner.load(Ordering::Relaxed)
+                        if data.is_empty()
+                            || !input_allowed(read_only, settings.is_owner.load(Ordering::Relaxed))
                         {
                             continue;
                         }
@@ -2402,7 +2406,7 @@ async fn handle_live_ws_inner(
                                 }
                             }
                             LiveClientMessage::Paste { text, submit } => {
-                                if read_only || !settings.is_owner.load(Ordering::Relaxed) {
+                                if !input_allowed(read_only, settings.is_owner.load(Ordering::Relaxed)) {
                                     continue;
                                 }
                                 let text = paste_payload(text, submit);
@@ -2879,6 +2883,22 @@ mod tests {
                 observer_retry_due(snapshot, missing, since_last),
                 due,
                 "{snapshot} {missing} {since_last:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn input_needs_a_writable_owner() {
+        for (read_only, is_owner, allowed) in [
+            (false, true, true),
+            (false, false, false),
+            (true, true, false),
+            (true, false, false),
+        ] {
+            assert_eq!(
+                input_allowed(read_only, is_owner),
+                allowed,
+                "{read_only} {is_owner}"
             );
         }
     }
@@ -4207,6 +4227,15 @@ mod tests {
 
     #[cfg(unix)]
     async fn spawn_live_server_with_hook(name: &str, rearm_hook: Option<RearmHook>) -> LiveServer {
+        spawn_live_server_as(name, rearm_hook, false).await
+    }
+
+    #[cfg(unix)]
+    async fn spawn_live_server_as(
+        name: &str,
+        rearm_hook: Option<RearmHook>,
+        read_only: bool,
+    ) -> LiveServer {
         let (closed_tx, closed_rx) = tokio::sync::mpsc::unbounded_channel();
         let shutdown = tokio_util::sync::CancellationToken::new();
         let route_shutdown = shutdown.clone();
@@ -4226,7 +4255,7 @@ mod tests {
                             name,
                             Ok(input),
                             LiveInput {
-                                read_only: false,
+                                read_only,
                                 wake: None,
                             },
                             shutdown,
@@ -4295,6 +4324,233 @@ mod tests {
         })
         .await
         .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+    }
+
+    #[cfg(unix)]
+    type TestClient = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+
+    /// A pane whose stdin lands in a file, so tests observe what input actually reached it.
+    #[cfg(unix)]
+    fn sink_pane(
+        prefix: &str,
+        sink: &std::path::Path,
+    ) -> crate::tmux::test_helpers::TmuxTestSession {
+        let pane = crate::tmux::test_helpers::TmuxTestSession::new(prefix);
+        let output = crate::tmux::tmux_command()
+            .args([
+                "new-session",
+                "-d",
+                "-s",
+                pane.name(),
+                "-x",
+                "40",
+                "-y",
+                "6",
+                &format!("exec cat > '{}'", sink.display()),
+            ])
+            .output()
+            .expect("create pane");
+        assert!(output.status.success());
+        let target = crate::tmux::test_helpers::only_pane_id(pane.name());
+        crate::tmux::test_helpers::wait_for_pane_command(&target, "cat");
+        pane
+    }
+
+    #[cfg(unix)]
+    async fn ws_send(client: &mut TestClient, message: tokio_tungstenite::tungstenite::Message) {
+        client.send(message).await.unwrap();
+    }
+
+    /// Sends `resize` and returns the `is_owner` of the reply.
+    #[cfg(unix)]
+    async fn resize_owner(client: &mut TestClient, timeout: Duration) -> bool {
+        use tokio_tungstenite::tungstenite::Message as Ws;
+        ws_send(
+            client,
+            Ws::Text(r#"{"type":"resize","cols":40,"rows":6}"#.into()),
+        )
+        .await;
+        until(client, timeout, "resize size_owner", |v| {
+            v["type"] == "size_owner"
+        })
+        .await["is_owner"]
+            == true
+    }
+
+    /// The viewer's input frames, then `barriers` control messages that each reply
+    /// `size_owner{is_owner:false}`. The handler reads frames in order, so the replies show the
+    /// input frames were already dropped. The owner then types a marker that must land.
+    #[cfg(unix)]
+    async fn assert_viewer_input_dropped(
+        viewer: &mut TestClient,
+        owner: &mut TestClient,
+        sink: &std::path::Path,
+        barriers: &[&str],
+        timeout: Duration,
+    ) {
+        use tokio_tungstenite::tungstenite::Message as Ws;
+        ws_send(viewer, Ws::Binary(b"VIEWER-KEY\r".to_vec().into())).await;
+        ws_send(
+            viewer,
+            Ws::Text(r#"{"type":"paste","text":"VIEWER-PASTE","submit":true}"#.into()),
+        )
+        .await;
+        for barrier in barriers {
+            ws_send(viewer, Ws::Text((*barrier).into())).await;
+        }
+        for _ in barriers {
+            let reply = until(viewer, timeout, "barrier size_owner", |v| {
+                v["type"] == "size_owner"
+            })
+            .await;
+            assert_eq!(reply["is_owner"], false, "{reply}");
+        }
+
+        // Negative control: the owner's input takes the same paths and lands.
+        ws_send(owner, Ws::Binary(b"OWNER-KEY\r".to_vec().into())).await;
+        ws_send(
+            owner,
+            Ws::Text(r#"{"type":"paste","text":"OWNER-PASTE","submit":true}"#.into()),
+        )
+        .await;
+        let deadline = tokio::time::Instant::now() + timeout;
+        let landed = loop {
+            let text = std::fs::read_to_string(sink).unwrap_or_default();
+            if text.contains("OWNER-KEY") && text.contains("OWNER-PASTE") {
+                break text;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "owner input never reached the pane: {text:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert!(
+            !landed.contains("VIEWER"),
+            "viewer input reached the pane: {landed:?}"
+        );
+    }
+
+    /// Runs `body` against two sockets, then tears the servers down.
+    #[cfg(unix)]
+    async fn with_two_sockets(
+        pane: &str,
+        first_read_only: bool,
+        second_read_only: bool,
+        body: impl AsyncFnOnce(&mut TestClient, &mut TestClient),
+    ) {
+        use futures_util::FutureExt;
+        let timeout = crate::tmux::TMUX_COMMAND_TIMEOUT * 3;
+        let mut servers = Vec::new();
+        let mut clients = Vec::new();
+        for read_only in [first_read_only, second_read_only] {
+            let server = spawn_live_server_as(pane, None, read_only).await;
+            let (client, _) =
+                tokio_tungstenite::connect_async(format!("ws://{}/live", server.address))
+                    .await
+                    .unwrap();
+            servers.push(server);
+            clients.push(client);
+        }
+        let mut second = clients.pop().unwrap();
+        let mut first = clients.pop().unwrap();
+        let checked = std::panic::AssertUnwindSafe(body(&mut first, &mut second))
+            .catch_unwind()
+            .await;
+        let _ = tokio::time::timeout(timeout, first.close(None)).await;
+        let _ = tokio::time::timeout(timeout, second.close(None)).await;
+        for mut server in servers {
+            server.shutdown.cancel();
+            let _ = tokio::time::timeout(timeout, server.closed_rx.recv()).await;
+            server.server.await.expect("HTTP server exits");
+        }
+        if let Err(panic) = checked {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    /// Guards the `read_only` arms of the claim and claim_if_vacant handlers. The binary and
+    /// paste terms are pinned by the unit test `input_needs_a_writable_owner`.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn read_only_socket_cannot_type_paste_or_claim() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        if crate::tmux::tmux_command().arg("-V").output().is_err() {
+            eprintln!("Skipping test: tmux unavailable");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let sink = dir.path().join("sink");
+        let pane = sink_pane("aoe_test_ws_ro_gate", &sink);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(with_two_sockets(
+            pane.name(),
+            false,
+            true,
+            async |owner, viewer| {
+                use tokio_tungstenite::tungstenite::Message as Ws;
+                let timeout = crate::tmux::TMUX_COMMAND_TIMEOUT * 3;
+                // The lock is vacant: only the read_only arm stops this claim.
+                ws_send(viewer, Ws::Text(r#"{"type":"claim_if_vacant"}"#.into())).await;
+                let vacant = until(viewer, timeout, "vacant claim size_owner", |v| {
+                    v["type"] == "size_owner"
+                })
+                .await;
+                assert_eq!(vacant["is_owner"], false, "{vacant}");
+                assert!(resize_owner(owner, timeout).await);
+                assert_viewer_input_dropped(
+                    viewer,
+                    owner,
+                    &sink,
+                    &[r#"{"type":"claim_if_vacant"}"#, r#"{"type":"claim"}"#],
+                    timeout,
+                )
+                .await;
+            },
+        ));
+    }
+
+    /// Guards the `!is_owner` arms of the binary and paste handlers.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn non_owner_socket_cannot_type_or_paste() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        if crate::tmux::tmux_command().arg("-V").output().is_err() {
+            eprintln!("Skipping test: tmux unavailable");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let sink = dir.path().join("sink");
+        let pane = sink_pane("aoe_test_ws_owner_gate", &sink);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(with_two_sockets(
+            pane.name(),
+            false,
+            false,
+            async |owner, viewer| {
+                let timeout = crate::tmux::TMUX_COMMAND_TIMEOUT * 3;
+                assert!(resize_owner(owner, timeout).await);
+                assert!(!resize_owner(viewer, timeout).await);
+                assert_viewer_input_dropped(
+                    viewer,
+                    owner,
+                    &sink,
+                    &[r#"{"type":"claim_if_vacant"}"#],
+                    timeout,
+                )
+                .await;
+            },
+        ));
     }
 
     /// A tab that opened while the TUI was in live mode is on the capture fallback. Taking

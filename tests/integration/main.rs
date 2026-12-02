@@ -27,6 +27,7 @@ mod common;
 mod frozen_environment;
 mod home_isolation;
 
+mod acp_aoe_agent;
 mod acp_lint_stream;
 mod agents_detect;
 mod daemon_client;
