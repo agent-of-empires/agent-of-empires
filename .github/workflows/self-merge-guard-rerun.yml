@@ -11,7 +11,8 @@ on:
     workflows: [Self-merge guard relay, CI]
     types: [completed]
   schedule:
-    - cron: '*/20 * * * *'
+    # Off the top of the hour, when GitHub drops the most scheduled runs.
+    - cron: '7,27,47 * * * *'
 
 permissions:
   contents: read
