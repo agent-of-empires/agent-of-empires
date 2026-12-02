@@ -3174,7 +3174,7 @@ sandbox = "unsupported"
                 false,
                 &["fresh", "use", "fork", "default", "fallback"][..],
             ),
-            ("2.0.27", true, &["use", "fork"][..]),
+            ("2.0.27", true, &["use", "fork", "default"][..]),
             ("distro-build", true, &["use", "fork"][..]),
         ] {
             std::fs::write(
