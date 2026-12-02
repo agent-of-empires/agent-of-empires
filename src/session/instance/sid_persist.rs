@@ -184,14 +184,13 @@ impl Instance {
         {
             return SidPersistOutcome::Skip;
         }
-        // Cleared and Fork are one-shot launch directives. Use stays durable
-        // only when no pane-scoped capture backend can observe a later `/new`;
+        // Cleared is a one-shot launch directive; so is Fork, unless its agent
+        // mints the child and none is captured yet. Use stays durable only when
+        // no pane-scoped capture backend can observe a later `/new`;
         // capture-backed agents hand ownership back to their poller.
-        let promote_one_shot = matches!(
-            self.resume_intent,
-            ResumeIntent::Cleared | ResumeIntent::Fork { .. }
-        ) || matches!(self.resume_intent, ResumeIntent::Use(_))
-            && self.launch_has_session_publisher();
+        let promote_one_shot = self
+            .conversation_state()
+            .promotes_on_launch(self.launch_has_session_publisher());
         // OMP seeds its poller with the in-memory sid. Keeping the pin there
         // would suppress the first equal observation, which is the launch's
         // confirmation. Leave the durable sid intact but make this launch's
@@ -493,6 +492,23 @@ impl Instance {
     }
 }
 
+/// Whether a captured `sid` may commit over `intent`, and whether it completes
+/// a pending fork. A minting fork stays pending until its child is seen, so the
+/// parent id is refused; any other fork refuses capture entirely.
+pub(crate) fn fork_capture_gate(
+    intent: &ResumeIntent,
+    expected: &ConversationState,
+    sid: &str,
+) -> Option<bool> {
+    match intent {
+        ResumeIntent::Fork { from } if expected.awaits_fork_child() => {
+            (from != sid).then_some(true)
+        }
+        ResumeIntent::Fork { .. } => None,
+        _ => Some(false),
+    }
+}
+
 pub(crate) fn persist_session_with_storage(
     storage: &dyn crate::session::SessionStore,
     instance_id: &str,
@@ -516,11 +532,13 @@ pub(crate) fn persist_session_with_storage(
             return Ok(CaptureCommit::unapplied(SidWrite::Failed));
         };
         let instance = &instances[index];
-        if !expected.matches(instance)
-            || matches!(instance.resume_intent, ResumeIntent::Fork { .. })
-        {
+        if !expected.matches(instance) {
             return Ok(CaptureCommit::unapplied(SidWrite::Skipped));
         }
+        let Some(completes_fork) = fork_capture_gate(&instance.resume_intent, expected, session_id)
+        else {
+            return Ok(CaptureCommit::unapplied(SidWrite::Skipped));
+        };
         match &observation.guard {
             SessionIdGuard::OmpGeneration(generation)
                 if instance.omp_capture_generation.as_ref() != Some(generation) =>
@@ -591,7 +609,7 @@ pub(crate) fn persist_session_with_storage(
         if new_conversation {
             instance.resume_probe_failed_sid = None;
         }
-        if confirms_pin {
+        if confirms_pin || completes_fork {
             instance.resume_intent = ResumeIntent::Default;
             instance.resume_binding = None;
         }
@@ -796,6 +814,59 @@ mod tests {
                 assert_eq!(disk[0].resume_intent, ResumeIntent::Default);
             }
         }
+    }
+
+    #[test]
+    #[serial]
+    fn minting_fork_keeps_intent_until_the_child_is_captured() {
+        const PARENT: &str = "019342ab-1234-7def-8901-abcdef000001";
+        let profile = "fork-awaits-child";
+        let mut inst = make_inst(profile, "fork");
+        inst.tool = "codex".into();
+        let parent = crate::session::ConversationBinding {
+            session_id: PARENT.into(),
+            execution: None,
+            provenance: crate::session::ConversationProvenance::Observed,
+            transcript_path: None,
+        };
+        inst.resume_intent = ResumeIntent::Fork {
+            from: PARENT.into(),
+        };
+        inst.resume_binding = Some(parent.clone());
+        let (_temp, _home, storage) = seeded(profile, &[&inst]);
+        let expected = inst.conversation_state();
+        assert!(expected.awaits_fork_child());
+
+        // Launch finalization with no child observed keeps the fork target.
+        let _ = inst.persist_session_id_with_storage(&storage, &expected);
+        let row = storage.load().unwrap().remove(0);
+        assert_eq!(
+            row.resume_intent,
+            ResumeIntent::Fork {
+                from: PARENT.into()
+            }
+        );
+        assert_eq!(row.resume_binding, Some(parent));
+        assert_eq!(row.agent_session_id, None);
+
+        // The parent id is not the child.
+        let expected = row.conversation_state();
+        let parent_commit =
+            persist_session_with_storage(&storage, &inst.id, &observation(PARENT), &expected);
+        assert_eq!(parent_commit.outcome, SidWrite::Skipped);
+        assert!(matches!(
+            storage.load().unwrap()[0].resume_intent,
+            ResumeIntent::Fork { .. }
+        ));
+
+        // The captured child binds and retires the fork target in one commit.
+        let commit =
+            persist_session_with_storage(&storage, &inst.id, &observation(VALID_SID), &expected);
+        assert_eq!(commit.outcome, SidWrite::Applied);
+        let row = storage.load().unwrap().remove(0);
+        assert_eq!(row.agent_session_id.as_deref(), Some(VALID_SID));
+        assert_eq!(row.resume_intent, ResumeIntent::Default);
+        assert!(row.resume_binding.is_none());
     }
 
     #[test]

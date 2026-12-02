@@ -767,6 +767,7 @@ impl Instance {
         if !row.lifecycle_reservation_is_owned(LifecycleOperation::Launch, generation) {
             return;
         }
+        self.recovered_fork_child = None;
         let cleanup = cleanup.filter(|probe| {
             !error.is::<super::kill::RuntimeRemovedCleanupFailed>()
                 && !error.is::<crate::session::NativeStoreUnavailable>()

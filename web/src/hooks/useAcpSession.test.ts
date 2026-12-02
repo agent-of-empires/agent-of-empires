@@ -939,7 +939,7 @@ describe("server queue", () => {
   let deliveredOnPost: Set<string>;
   // Holds a POST before it commits, so a DELETE meanwhile finds nothing.
   let queuePostUncommitted: Promise<void> | null;
-  // Holds a DELETE of one row before it is applied.
+  // Holds a DELETE before it is applied.
   let queueDeleteHeld: Promise<void> | null;
   // Holds a PATCH before it is applied.
   let queuePatchHeld: Promise<void> | null;
@@ -1001,8 +1001,15 @@ describe("server queue", () => {
           };
           return queuePatchHeld ? queuePatchHeld.then(apply) : apply();
         }
-        if (method === "DELETE" && item && queueDeleteHeld) {
-          return queueDeleteHeld.then(() =>
+        if (method === "DELETE" && queueDeleteHeld) {
+          const held = queueDeleteHeld;
+          if (!item) {
+            return held.then(() => {
+              serverQueue.clear();
+              return new Response(null, { status: 204 });
+            });
+          }
+          return held.then(() =>
             serverQueue.delete(decodeURIComponent(item))
               ? new Response(null, { status: 204 })
               : new Response("queued prompt not found", { status: 404 }),
@@ -1141,6 +1148,7 @@ describe("server queue", () => {
   it.each([
     ["edit", (acp: ReturnType<typeof useAcpSession>) => acp.editQueuedPrompt("q1", "edited"), ["edited"]],
     ["removal", (acp: ReturnType<typeof useAcpSession>) => acp.removeQueuedPrompt("q1"), []],
+    ["clear", (acp: ReturnType<typeof useAcpSession>) => acp.clearQueue(), []],
   ])("keeps a local queue %s when a list issued before it resolves after it", async (_name, mutate, expected) => {
     const id = "sess-stale-list";
     serverQueue.set("q1", row("q1", "original"));
@@ -1175,6 +1183,7 @@ describe("server queue", () => {
   it.each([
     ["edit", (acp: ReturnType<typeof useAcpSession>) => acp.editQueuedPrompt("q1", "edited"), ["edited"]],
     ["removal", (acp: ReturnType<typeof useAcpSession>) => acp.removeQueuedPrompt("q1"), []],
+    ["clear", (acp: ReturnType<typeof useAcpSession>) => acp.clearQueue(), []],
   ])("re-lists after a pending %s commits when a list resolved before it", async (_name, mutate, expected) => {
     const id = "sess-pending-write";
     serverQueue.set("q1", row("q1", "original"));

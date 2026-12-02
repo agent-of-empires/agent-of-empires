@@ -1218,6 +1218,7 @@ mod tests {
                 detail: crate::acp::state::StartupErrorDetail::UnsupportedProtocolVersion {
                     expected: "1".into(),
                     received: "2".into(),
+                    install_command: None,
                 },
             },
             Event::AgentSwitched {
@@ -2410,6 +2411,7 @@ mod tests {
                 detail: crate::acp::state::StartupErrorDetail::UnsupportedProtocolVersion {
                     expected: "1".into(),
                     received: "2".into(),
+                    install_command: None,
                 },
             },
             Event::AgentSwitched {
@@ -2447,6 +2449,7 @@ mod tests {
                 detail: crate::acp::state::StartupErrorDetail::UnsupportedProtocolVersion {
                     expected: "1".into(),
                     received: "2".into(),
+                    install_command: None,
                 },
             },
             Event::AgentSwitched {
@@ -2650,6 +2653,7 @@ mod tests {
                 detail: crate::acp::state::StartupErrorDetail::UnsupportedProtocolVersion {
                     expected: "1".into(),
                     received: "2".into(),
+                    install_command: None,
                 },
             },
             Event::AgentSwitched {
