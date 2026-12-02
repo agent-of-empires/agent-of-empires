@@ -197,6 +197,7 @@ function needsGuard({ isDraft, headRefOid, latestReviewAt, guardRuns }) {
 const PR_FIELDS = `
   number isDraft headRefOid
   reviews(last: 1) { nodes { submittedAt } }
+  timelineItems(last: 1, itemTypes: [REVIEW_DISMISSED_EVENT]) { nodes { ... on ReviewDismissedEvent { createdAt } } }
   commits(last: 1) { nodes { commit { oid
     checkSuites(first: 50, filterBy: { appId: ${ACTIONS_APP_ID} }) { nodes {
       workflowRun { event file { path } }
@@ -210,7 +211,8 @@ function guardFacts(node) {
     number: node.number,
     isDraft: node.isDraft,
     headRefOid: node.headRefOid,
-    latestReviewAt: node.reviews.nodes[0]?.submittedAt ?? null,
+    latestReviewAt: [node.reviews.nodes[0]?.submittedAt, node.timelineItems.nodes[0]?.createdAt]
+      .filter(Boolean).sort((a, b) => Date.parse(b) - Date.parse(a))[0] ?? null,
     guardRuns: (commit?.checkSuites.nodes ?? []).flatMap(s => s.checkRuns.nodes.map(r => ({
       ...r, headSha: commit.oid, event: s.workflowRun?.event, path: s.workflowRun?.file?.path,
     }))),
@@ -366,4 +368,4 @@ async function rerun({ github, context, core, codeowners = readCodeowners(),
   }
 }
 
-module.exports = Object.assign(run, { evaluate, queuedPr, ownersOf, needsGuard, rerun });
+module.exports = Object.assign(run, { evaluate, queuedPr, ownersOf, needsGuard, guardFacts, rerun });
