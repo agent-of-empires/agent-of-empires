@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
 import {
   DEFAULT_JOYSTICK_SPOT,
@@ -19,6 +19,25 @@ import { safeGetItem, safeSetItem } from "../lib/safeStorage";
 
 // Per device, not synced: where the pad suits a thumb depends on the hand and the screen.
 const SPOT_KEY = "aoe-arrow-joystick-spot";
+
+// One spot for every pad: the agent and paired terminals stay mounted together. Storage is re-read when it changes;
+// a spot it couldn't store is kept in memory.
+const spotListeners = new Set<() => void>();
+let savedSpot: { raw: string | null; spot: JoystickSpot } | null = null;
+const readSpot = () => {
+  const raw = safeGetItem(SPOT_KEY);
+  if (savedSpot?.raw !== raw) savedSpot = { raw, spot: parseJoystickSpot(raw) ?? DEFAULT_JOYSTICK_SPOT };
+  return savedSpot.spot;
+};
+const subscribeSpot = (listener: () => void) => {
+  spotListeners.add(listener);
+  return () => void spotListeners.delete(listener);
+};
+const saveSpot = (spot: JoystickSpot) => {
+  safeSetItem(SPOT_KEY, JSON.stringify(spot));
+  savedSpot = { raw: safeGetItem(SPOT_KEY), spot };
+  spotListeners.forEach((listener) => listener());
+};
 
 const THUMB_TRAVEL_PX = 14;
 
@@ -45,9 +64,7 @@ export function ArrowJoystick({ onArrow }: { onArrow: (sequence: string) => void
   const grabRef = useRef<{ dx: number; dy: number } | null>(null);
   const [drag, setDrag] = useState<{ left: number; top: number } | null>(null);
   const dragRef = useRef(drag);
-  const [spot, setSpot] = useState<JoystickSpot>(
-    () => parseJoystickSpot(safeGetItem(SPOT_KEY)) ?? DEFAULT_JOYSTICK_SPOT,
-  );
+  const spot = useSyncExternalStore(subscribeSpot, readSpot);
   const [box, setBox] = useState<{ width: number; height: number } | null>(null);
   const boxRef = useRef(box);
 
@@ -103,8 +120,7 @@ export function ArrowJoystick({ onArrow }: { onArrow: (sequence: string) => void
     if (!dropped || !area) return;
     const half = JOYSTICK_SIZE_PX / 2;
     const next = snapJoystickSpot({ x: dropped.left + half, y: dropped.top + half }, area);
-    setSpot(next);
-    safeSetItem(SPOT_KEY, JSON.stringify(next));
+    saveSpot(next);
   }, [stopRepeat]);
 
   const pickUp = useCallback(() => {

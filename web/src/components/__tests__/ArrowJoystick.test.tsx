@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { ArrowJoystick } from "../ArrowJoystick";
 import {
   JOYSTICK_FAST_REPEAT_MS,
@@ -340,6 +340,20 @@ describe("ArrowJoystick placement", () => {
     expect(j.pad.dataset.moving).toBeUndefined();
     expect(j.place()).toEqual({ left: 8, top: 176 });
     expect(JSON.parse(localStorage.getItem(KEY)!)).toEqual({ side: "left", bottom: 276 });
+  });
+
+  it("a pad moved in one terminal moves the other mounted pad too", () => {
+    const j = mountPlaced();
+    const other = within(render(<ArrowJoystick onArrow={vi.fn()} />).container).getByRole("group", {
+      name: "Arrow keys joystick",
+    });
+    const otherPlace = () => ({ left: parseFloat(other.style.left), top: parseFloat(other.style.top) });
+    expect(otherPlace()).toEqual({ left: 334, top: 392 });
+    j.down();
+    j.wait(JOYSTICK_LONG_PRESS_MS);
+    j.move(60, 200);
+    j.up(60, 200);
+    expect(otherPlace()).toEqual({ left: 8, top: 176 });
   });
 
   it("a drag past the dead zone before the long-press sends arrows and never picks the pad up", () => {
