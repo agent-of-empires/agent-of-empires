@@ -487,7 +487,7 @@ impl PasskeyManager {
         if store.credentials.len() >= MAX_CREDENTIALS {
             return Err(PasskeyError::LimitReached);
         }
-        let credential_id = URL_SAFE_NO_PAD.encode(passkey.cred_id().as_ref());
+        let credential_id = URL_SAFE_NO_PAD.encode(passkey.cred_id());
         if store
             .credentials
             .iter()
@@ -870,8 +870,8 @@ mod tests {
         Profile::resolve(Some(origin), Some(host), &allowed()).expect("valid profile")
     }
 
-    fn authenticator() -> WebauthnAuthenticator<SoftPasskey> {
-        WebauthnAuthenticator::new(SoftPasskey::new(true))
+    fn authenticator() -> SoftPasskey {
+        SoftPasskey::new(true)
     }
 
     fn ip() -> IpAddr {
@@ -884,7 +884,7 @@ mod tests {
 
     async fn enrol(
         mgr: &PasskeyManager,
-        auth: &mut WebauthnAuthenticator<SoftPasskey>,
+        auth: &mut SoftPasskey,
         origin: &str,
         session: &str,
     ) -> PasskeyInfo {
@@ -898,7 +898,7 @@ mod tests {
     /// Run one assertion with `signing_origin` baked into the client data.
     async fn assert_at(
         mgr: &PasskeyManager,
-        auth: &mut WebauthnAuthenticator<SoftPasskey>,
+        auth: &mut SoftPasskey,
         origin: &str,
         signing_origin: &str,
     ) -> (String, Result<(), PasskeyError>) {
