@@ -370,7 +370,7 @@ impl NativeSessionStore {
     fn commit_with_status(
         &self,
         mutation: &mut SessionMutation<'_>,
-        status: super::reload::StatusCommit,
+        status: Option<super::reload::StatusCommit>,
     ) -> Result<()> {
         self.check_source()?;
         let reload = self
@@ -408,7 +408,7 @@ impl NativeSessionStore {
             .block_on(super::reload::adopt_committed_profiles(
                 &self.state,
                 [(self.storage.profile(), rows, groups)],
-                |id| (self.status_id.as_deref() == Some(id)).then_some(status),
+                |id| status.filter(|_| self.status_id.as_deref() == Some(id)),
                 &reload,
                 &publication,
             ))
@@ -581,11 +581,15 @@ impl SessionStore for NativeSessionStore {
     }
 
     fn commit(&self, mutation: &mut SessionMutation<'_>) -> Result<()> {
-        self.commit_with_status(mutation, super::reload::StatusCommit::Lifecycle)
+        self.commit_with_status(mutation, Some(super::reload::StatusCommit::Lifecycle))
     }
 
     fn commit_launch_ready(&self, mutation: &mut SessionMutation<'_>) -> Result<()> {
-        self.commit_with_status(mutation, super::reload::StatusCommit::LaunchReady)
+        self.commit_with_status(mutation, Some(super::reload::StatusCommit::LaunchReady))
+    }
+
+    fn commit_metadata(&self, mutation: &mut SessionMutation<'_>) -> Result<()> {
+        self.commit_with_status(mutation, None)
     }
 
     fn migrate_sandbox_store(
@@ -599,7 +603,7 @@ impl SessionStore for NativeSessionStore {
             crate::migrations::migrate_sandbox_store_for_with(id, Some(reporter), self, runtime)
         });
         // Content isolation also retires conversation bindings in this profile.
-        match (result, self.commit(&mut |_, _| Ok(()))) {
+        match (result, self.commit_metadata(&mut |_, _| Ok(()))) {
             (Err(mut error), Err(commit_error)) => {
                 tracing::warn!(
                     target: "server.session_store",
@@ -861,6 +865,58 @@ fn mark_checkpoint_failure(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A status-bound store's commit takes the row's status from disk, as the Stop commit must; a
+    /// metadata commit keeps the live one, so a Retry's sandbox commit leaves its `Starting`.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn only_a_status_commit_writes_the_stored_status_over_the_live_row() {
+        use crate::session::{Status, View};
+        let _home = crate::session::test_support::isolate_app_dir();
+        for (case, metadata, want) in [
+            ("lifecycle", false, Status::Idle),
+            ("metadata", true, Status::Starting),
+        ] {
+            let mut row = Instance::new("status commit", "/tmp");
+            row.source_profile = "default".into();
+            row.view = View::Structured;
+            row.status = Status::Idle;
+            let id = row.id.clone();
+            Storage::new_unwatched("default")
+                .unwrap()
+                .update(|rows, _| {
+                    *rows = vec![row.clone()];
+                    Ok(())
+                })
+                .unwrap();
+            let mut live = row.clone();
+            live.status = Status::Starting;
+            let state = crate::server::test_support::build_test_app_state(vec![live]);
+            crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+            let committer = state.clone();
+            tokio::task::spawn_blocking(move || {
+                let native = NativeSessionStore::open(committer, "default", Some(id)).unwrap();
+                let mut rename = |rows: &mut Vec<Instance>, _: &mut Vec<crate::session::Group>| {
+                    rows[0].title = "renamed".into();
+                    Ok(())
+                };
+                if metadata {
+                    native.commit_metadata(&mut rename)
+                } else {
+                    native.commit(&mut rename)
+                }
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            let rows = state.instances.read().await;
+            assert_eq!(
+                (rows[0].status, rows[0].title.as_str()),
+                (want, "renamed"),
+                "{case}"
+            );
+        }
+    }
 
     #[test]
     #[serial_test::serial]

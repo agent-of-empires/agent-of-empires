@@ -961,6 +961,94 @@ mod tests {
         }
     }
 
+    /// #6085: a sandboxed Retry from a Stopped row keeps `Starting` through the sandbox commit its
+    /// preparation makes, so the launch that fails after it is the Agent's startup error.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
+    async fn a_sandboxed_retry_keeps_starting_through_its_sandbox_commit() {
+        use crate::session::Status::{Error, Idle, Starting, Stopped};
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_config(|config| {
+            config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+        })
+        .unwrap();
+        let (runtime, _path) = crate::acp::sandbox::test_support::construction_runtime();
+        let project = runtime.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let id = "sess-6085-sandboxed";
+        let _hooks = crate::acp::sandbox::test_support::ConstructionHookCleanup(id.into());
+        let mut inst = crate::session::Instance::new("acp-6085", project.to_str().unwrap());
+        inst.id = id.into();
+        inst.tool = "bash".into();
+        inst.source_profile = "default".into();
+        inst.view = crate::session::View::Structured;
+        inst.status = Stopped;
+        inst.sandbox_store_generation =
+            crate::session::config::container_config::CURRENT_SANDBOX_STORE_GENERATION;
+        inst.sandbox_info = Some(crate::session::SandboxInfo {
+            provider: None,
+            enabled: true,
+            container_id: None,
+            image: "alpine:latest".into(),
+            container_name: crate::containers::DockerContainer::generate_name(id),
+            extra_env: None,
+            custom_instruction: None,
+            before_start_env: Vec::new(),
+            before_start_hook_env: Vec::new(),
+            container_workdir: None,
+            workspace_root_identity: None,
+        });
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![inst.clone()]);
+        let (launcher, _launches) = crate::server::test_support::counting_failing_launcher();
+        let state =
+            crate::server::test_support::build_test_app_state_with_launcher(vec![inst], launcher);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let listener = tokio::spawn(crate::server::acp_events::acp_event_listener(state.clone()));
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while state.acp_events_tx.receiver_count() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("listener subscribes");
+        let mut changes = state.status_tx.subscribe();
+        let response = restart_acp(State(state.clone()), Path(id.into()), retry_request())
+            .await
+            .into_response();
+        assert!(!response.status().is_success(), "{}", response.status());
+        let mut sent = Vec::new();
+        while !matches!(sent.last(), Some(&(Starting, Error | Idle))) {
+            sent.push(next_change(&mut changes).await);
+        }
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            state.runtime.work.drain(),
+        )
+        .await
+        .expect("the rollback finishes");
+        listener.abort();
+        let stored = state.instances.read().await[0].sandbox_info.clone();
+        let errors = state
+            .acp_event_store
+            .replay_from(id, 0)
+            .into_iter()
+            .filter(|(_, event)| matches!(event, crate::acp::Event::AgentStartupError { .. }))
+            .count();
+        assert_eq!(
+            (sent, errors),
+            (
+                vec![(Stopped, Idle), (Idle, Starting), (Starting, Error)],
+                1
+            )
+        );
+        assert!(
+            stored.and_then(|sandbox| sandbox.container_id).is_some(),
+            "the preparation commits the container it built"
+        );
+    }
+
     /// #5921: restart takes its capacity slot before it shows `Starting`. With the only slot held
     /// by another session it is refused with no status change; its own worker in that slot is
     /// stopped first, so it restarts.
