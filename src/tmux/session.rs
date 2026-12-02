@@ -70,6 +70,7 @@ pub(crate) enum OwnerClaim {
 const VT_OWNER_OPT: &str = "@aoe_vt_owner";
 const VT_OWNER_HB_OPT: &str = "@aoe_vt_owner_hb";
 const VT_PIPE_OWNER_OPT: &str = "@aoe_vt_pipe_owner";
+const VT_PIPE_PID_OPT: &str = "@aoe_vt_pipe_pid";
 
 /// How long a VT-pipe owner lock survives without a heartbeat before another
 /// process may arm over it. The holder refreshes from its sample loop (every
@@ -1147,21 +1148,43 @@ impl Session {
         lines: usize,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> Result<(String, Option<PaneCursor>)> {
-        self.capture_window(lines, false, deadline)
+        self.capture_window(lines, false, None, deadline)
             .map(|capture| (capture.content, capture.cursor))
     }
 
     /// [`Self::capture_window_composited_with_cursor`] plus which rows
     /// soft-wrap, for the Web dashboard. A composited window reports none.
-    pub(crate) fn capture_window_with_wraps(&self, lines: usize) -> Result<WindowCapture> {
+    /// Reuses `pane0` across calls so a steady poll skips the `list-panes`
+    /// fork; a failed or empty capture clears it, so a blank pane re-lists
+    /// panes on every call. A pane moved to another session is
+    /// followed until the live loop's 1 s pane probe drops the cache, since a
+    /// membership check per capture would cost the fork this avoids.
+    pub(crate) fn capture_window_with_wraps_cached(
+        &self,
+        lines: usize,
+        pane0: &mut Option<String>,
+    ) -> Result<WindowCapture> {
         let deadline = crate::tmux::TmuxCommandDeadline::new();
-        self.capture_window(lines, true, &deadline)
+        if pane0.is_none() {
+            *pane0 = super::utils::first_pane_id_with_deadline(&self.name, &deadline);
+        }
+        let mut capture = self.capture_window(lines, true, pane0.as_deref(), &deadline);
+        if capture.is_err() && pane0.is_some() {
+            // The cached pane may have exited; retry once with a fresh pane 0.
+            *pane0 = super::utils::first_pane_id_with_deadline(&self.name, &deadline);
+            capture = self.capture_window(lines, true, pane0.as_deref(), &deadline);
+        }
+        if !matches!(&capture, Ok(c) if !c.content.is_empty()) {
+            *pane0 = None;
+        }
+        capture
     }
 
     fn capture_window(
         &self,
         lines: usize,
         with_wraps: bool,
+        known_pane0: Option<&str>,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> Result<WindowCapture> {
         /// Gates the window-dimensions line. A chained `display-message` can
@@ -1176,8 +1199,11 @@ impl Session {
         /// probe proves that the pane row still indexes the captured bytes.
         const AFTER_CURSOR_SENTINEL: &str = "@@aoe-after-cur@@";
 
-        let pane0 = super::utils::first_pane_id_with_deadline(&self.name, deadline)
-            .ok_or_else(|| anyhow::anyhow!("No agent pane in session {}", self.name))?;
+        let pane0 = match known_pane0 {
+            Some(pane) => pane.to_string(),
+            None => super::utils::first_pane_id_with_deadline(&self.name, deadline)
+                .ok_or_else(|| anyhow::anyhow!("No agent pane in session {}", self.name))?,
+        };
         let window = &pane0;
         let start = format!("-{}", lines);
         let joined_mark = with_wraps.then(crate::tmux::wraps::sentinel);
@@ -2400,7 +2426,8 @@ impl Session {
         );
     }
     /// Arm a pane pipe only if this exact channel generation still owns the
-    /// lease when tmux executes pipe-pane. Competing vacant-lock claimants can
+    /// lease when tmux executes pipe-pane, and, with `require_unpiped`, the
+    /// pane has no pipe yet. Competing vacant-lock claimants can
     /// both pass their confirm read; this final queue-local guard fences the
     /// claimant that lost afterward.
     pub(crate) fn arm_vt_pipe_if_owner_with_deadline(
@@ -2409,26 +2436,30 @@ impl Session {
         pane_id: &str,
         flags: &str,
         pipe_command: &str,
+        require_unpiped: bool,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> bool {
         let owner_format = Self::tmux_format_literal(owner_id);
-        let condition = format!("#{{==:#{{{VT_OWNER_OPT}}},{owner_format}}}");
+        let owner_condition = format!("#{{==:#{{{VT_OWNER_OPT}}},{owner_format}}}");
+        // `pane_pipe` resolves against the target, so the guard targets the
+        // pane. A user's own pipe-pane must not be replaced.
+        let (condition, if_target) = if require_unpiped {
+            (
+                format!("#{{&&:{owner_condition},#{{==:#{{pane_pipe}},0}}}}"),
+                pane_id.to_string(),
+            )
+        } else {
+            (owner_condition, format!("={}:", self.name))
+        };
         let target = Self::tmux_command_string_literal(pane_id);
         let session_target = Self::tmux_command_string_literal(&format!("={}:", self.name));
         let pipe_command = Self::tmux_command_string_literal(pipe_command);
         let owner_command = Self::tmux_command_string_literal(owner_id);
         let arm = format!(
-            "pipe-pane {flags} -t {target} {pipe_command} ; set-option -t {session_target} {VT_PIPE_OWNER_OPT} {owner_command} ; display-message -p aoe-pipe-armed"
+            "pipe-pane {flags} -t {target} {pipe_command} ; set-option -t {session_target} {VT_PIPE_OWNER_OPT} {owner_command} ; set-option -F -t {target} {VT_PIPE_PID_OPT} '#{{pane_pipe_pid}}' ; display-message -p aoe-pipe-armed"
         );
         let mut command = crate::tmux::tmux_command();
-        command.args([
-            "if-shell",
-            "-t",
-            &format!("={}:", self.name),
-            "-F",
-            &condition,
-            &arm,
-        ]);
+        command.args(["if-shell", "-t", &if_target, "-F", &condition, &arm]);
         let Ok(output) = deadline.run(&mut command) else {
             return false;
         };
@@ -2449,10 +2480,15 @@ impl Session {
         armed
     }
 
-    /// Disable the pane pipe and release its lease iff this exact channel
-    /// generation still owns it. A stale channel may share the tmux session
-    /// name with its replacement, so an unconditional pipe-pane teardown
-    /// would kill the replacement's forwarder.
+    /// Release the lease and close the pane pipe iff this exact channel
+    /// generation still owns them. The pipe closes only when the pipe-owner
+    /// option matches and the pane's current pipe pid is non-empty and equals
+    /// the pid recorded at arm time, so a user's replacement pipe-pane, a
+    /// rejected arm, or a stale channel never loses its pipe. Without
+    /// `pane_pipe_pid` the pipe is never closed here: the forwarder exits on
+    /// EOF when the reader closes its socket and tmux clears the pipe itself,
+    /// which older tmux does only at the pane's next output.
+    /// Markers are always cleared.
     pub(crate) fn release_vt_pipe_owner_with_deadline(
         &self,
         owner_id: &str,
@@ -2469,8 +2505,15 @@ impl Session {
         let clear_lease = format!(
             "set-option -u -t {session_target} {VT_OWNER_OPT} ; set-option -u -t {session_target} {VT_OWNER_HB_OPT}"
         );
+        let pipe_owned_condition = format!(
+            "#{{&&:#{{&&:#{{==:#{{{VT_PIPE_OWNER_OPT}}},{owner_format}}},#{{!=:#{{pane_pipe_pid}},}}}},#{{==:#{{pane_pipe_pid}},#{{{VT_PIPE_PID_OPT}}}}}}}"
+        );
+        let marker_owned_condition = format!("#{{==:#{{{VT_PIPE_OWNER_OPT}}},{owner_format}}}");
+        let clear_markers = format!(
+            "set-option -u -t {session_target} {VT_PIPE_OWNER_OPT} ; set-option -u -t {session_target} {VT_PIPE_PID_OPT}"
+        );
         let release = format!(
-            "pipe-pane -t {target} ; set-option -u -t {session_target} {VT_PIPE_OWNER_OPT} ; if-shell -t {session_target} -F '{clear_lease_condition}' '{clear_lease}'"
+            "if-shell -t {target} -F '{pipe_owned_condition}' 'pipe-pane -t {target}' ; if-shell -t {session_target} -F '{marker_owned_condition}' '{clear_markers}' ; if-shell -t {session_target} -F '{clear_lease_condition}' '{clear_lease}'"
         );
         let mut command = crate::tmux::tmux_command();
         command.args([
@@ -4431,6 +4474,18 @@ mod tests {
                 .expect("tmux pane pipe state");
             output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "1"
         };
+        // Without `pane_pipe_pid` release leaves the pipe to its forwarder's
+        // EOF exit; close it by hand so the rest of the test starts clean.
+        let pid_supported = crate::tmux::test_helpers::pane_pipe_pid_supported(&pane_id);
+        let assert_pipe_closed_by_release = || {
+            if pid_supported {
+                assert!(!pane_is_piped());
+            } else {
+                let _ = crate::tmux::tmux_command()
+                    .args(["pipe-pane", "-t", &pane_id])
+                    .output();
+            }
+        };
         let pipe_temp = tempfile::tempdir().expect("pipe tempdir");
         let pipe_marker = pipe_temp.path().join("armed #$");
         let pipe_command = format!(
@@ -4444,6 +4499,7 @@ mod tests {
             &pane_id,
             "-IO",
             &pipe_command,
+            false,
             &deadline,
         ));
         assert!(pane_is_piped());
@@ -4482,7 +4538,7 @@ mod tests {
         let deadline = crate::tmux::TmuxCommandDeadline::new();
         session.release_vt_pipe_owner_with_deadline("pid-3", &pane_id, &deadline);
         assert!(session.refresh_vt_owner("pid-4"));
-        assert!(!pane_is_piped());
+        assert_pipe_closed_by_release();
 
         // Once pid-4 arms, the stale pid-3 generation can neither re-arm nor
         // tear down the replacement's pipe or lease.
@@ -4491,13 +4547,26 @@ mod tests {
             &pane_id,
             "-O",
             &pipe_command,
+            true,
             &deadline,
         ));
+        assert!(
+            !session.arm_vt_pipe_if_owner_with_deadline(
+                "pid-4",
+                &pane_id,
+                "-O",
+                &pipe_command,
+                true,
+                &deadline,
+            ),
+            "an already piped pane must not be re-armed"
+        );
         assert!(!session.arm_vt_pipe_if_owner_with_deadline(
             "pid-3",
             &pane_id,
             "-O",
             &pipe_command,
+            false,
             &deadline,
         ));
         session.release_vt_pipe_owner_with_deadline("pid-3", &pane_id, &deadline);
@@ -4514,7 +4583,29 @@ mod tests {
 
         session.release_vt_pipe_owner_with_deadline("pid-4", &pane_id, &deadline);
         assert!(!session.refresh_vt_owner("pid-4"));
-        assert!(!pane_is_piped());
+        assert_pipe_closed_by_release();
+
+        // A rejected guarded arm over a user's own pipe-pane must leave that
+        // pipe open on release while still clearing the lease.
+        let user_pipe = crate::tmux::tmux_command()
+            .args(["pipe-pane", "-O", "-t", &pane_id, "cat >/dev/null"])
+            .output()
+            .expect("user pipe-pane");
+        assert!(user_pipe.status.success());
+        assert!(pane_is_piped());
+        session.set_user_option(VT_OWNER_OPT, "pid-6");
+        session.set_user_option(VT_OWNER_HB_OPT, &now_ms().to_string());
+        assert!(!session.arm_vt_pipe_if_owner_with_deadline(
+            "pid-6",
+            &pane_id,
+            "-O",
+            &pipe_command,
+            true,
+            &deadline,
+        ));
+        session.release_vt_pipe_owner_with_deadline("pid-6", &pane_id, &deadline);
+        assert!(!session.refresh_vt_owner("pid-6"));
+        assert!(pane_is_piped(), "user's pipe-pane must survive release");
         session.release_size_owner("sz");
     }
 

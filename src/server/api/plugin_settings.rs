@@ -63,17 +63,23 @@ pub async fn resolve_option_source(
     source: OptionSource,
     depends: &[String],
 ) -> anyhow::Result<Vec<SelectOption>> {
-    let _namespace = state.profile_namespace.read().await;
-    let served = state.served_profile().to_string();
     match source {
-        OptionSource::AcpAgents => Ok(acp_agent_options(&served).await),
+        OptionSource::AcpAgents => Ok(acp_agent_options(state).await),
         OptionSource::AcpModels => {
             // A profile that pins the selected agent's model collapses the
             // picker to that entry. Enforcement lives at creation, so this is
             // presentation only: the wizard must not offer choices the create
             // call will refuse.
             if let Some(agent) = depends.first().filter(|a| !a.is_empty()) {
-                if let Some(model) = pinned_model_for_agent(&served, agent).await {
+                let pinned = state
+                    .blocking_on_served_profile({
+                        let agent = agent.clone();
+                        move |profile| pinned_model_for_agent(profile, &agent)
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                if let Some(model) = pinned {
                     let label = catalog_options(Some(agent), CatalogCategory::Model)
                         .into_iter()
                         .find(|opt| opt.value == model)
@@ -87,7 +93,7 @@ pub async fn resolve_option_source(
         OptionSource::AcpModes => {
             Ok(catalog_options_probing(depends.first(), CatalogCategory::Mode).await)
         }
-        OptionSource::Projects => Ok(project_options(&served).await?),
+        OptionSource::Projects => Ok(project_options(state).await?),
         OptionSource::Groups => Ok(group_options(state).await),
     }
 }
@@ -113,40 +119,39 @@ fn installed_agent_options<'a>(
 ///
 /// The registry filter mirrors `list_agents`, so the picker never lists
 /// uninstalled harnesses.
-async fn acp_agent_options(profile: &str) -> Vec<SelectOption> {
+async fn acp_agent_options(state: &AppState) -> Vec<SelectOption> {
     let registry = crate::acp::AgentRegistry::with_defaults();
     let mut opts = installed_agent_options(registry.list(), crate::cli::acp::command_present);
 
     // Custom ACP agents live in the per-profile config, so resolve the profile
-    // and keep entries whose command parses as a valid ACP adapter. Config IO
-    // runs off the async runtime.
-    let profile = profile.to_string();
-    let custom = tokio::task::spawn_blocking(move || {
-        let session =
-            crate::session::config::profile_config::resolve_config_or_warn(&profile).session;
-        let detect_as = &session.agent_detect_as;
-        session
-            .agent_acp_cmd
-            .iter()
-            .filter(|(name, cmd)| {
-                !name.is_empty() && crate::acp::AgentSpec::from_acp_cmd(name, cmd).is_ok()
-            })
-            .map(|(name, _)| name.clone())
-            // Plus custom agents inheriting a registry-backed base via
-            // `agent_detect_as`; they run structured through the base adapter.
-            .chain(
-                detect_as
-                    .keys()
-                    .filter(|name| {
-                        !name.is_empty()
-                            && crate::acp::inherited_acp_base(name, detect_as).is_some()
-                    })
-                    .cloned(),
-            )
-            .collect::<Vec<_>>()
-    })
-    .await
-    .unwrap_or_default();
+    // and keep entries whose command parses as a valid ACP adapter.
+    let custom = state
+        .blocking_on_served_profile(|profile| {
+            let session =
+                crate::session::config::profile_config::resolve_config_or_warn(profile).session;
+            let detect_as = &session.agent_detect_as;
+            session
+                .agent_acp_cmd
+                .iter()
+                .filter(|(name, cmd)| {
+                    !name.is_empty() && crate::acp::AgentSpec::from_acp_cmd(name, cmd).is_ok()
+                })
+                .map(|(name, _)| name.clone())
+                // Plus custom agents inheriting a registry-backed base via
+                // `agent_detect_as`; they run structured through the base adapter.
+                .chain(
+                    detect_as
+                        .keys()
+                        .filter(|name| {
+                            !name.is_empty()
+                                && crate::acp::inherited_acp_base(name, detect_as).is_some()
+                        })
+                        .cloned(),
+                )
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
     for name in custom {
         opts.push(SelectOption::new(&name, &name));
     }
@@ -224,11 +229,10 @@ fn catalog_options(agent: Option<&String>, category: CatalogCategory) -> Vec<Sel
         .collect()
 }
 
-async fn project_options(profile: &str) -> anyhow::Result<Vec<SelectOption>> {
-    let profile = profile.to_string();
-    let projects =
-        tokio::task::spawn_blocking(move || crate::session::projects::load_merged(&profile))
-            .await??;
+async fn project_options(state: &AppState) -> anyhow::Result<Vec<SelectOption>> {
+    let projects = state
+        .blocking_on_served_profile(crate::session::projects::load_merged)
+        .await??;
     Ok(projects
         .into_iter()
         .map(|p| SelectOption::new(&p.path, &p.name))
@@ -250,19 +254,12 @@ async fn group_options(state: &Arc<AppState>) -> Vec<SelectOption> {
 /// The model pinned under the profile for the agent `agent` spawns as, if any.
 /// A plain `model` without `pin_model` is a default an explicit request still
 /// beats at creation, so it yields `None` and the picker keeps the full catalog.
-async fn pinned_model_for_agent(profile: &str, agent: &str) -> Option<String> {
-    let profile = profile.to_string();
-    let agent = agent.to_string();
-    tokio::task::spawn_blocking(move || {
-        crate::acp::pinned_model_for_tool(
-            &crate::session::config::profile_config::resolve_config_or_warn(&profile),
-            &agent,
-            None,
-        )
-    })
-    .await
-    .ok()
-    .flatten()
+fn pinned_model_for_agent(profile: &str, agent: &str) -> Option<String> {
+    crate::acp::pinned_model_for_tool(
+        &crate::session::config::profile_config::resolve_config_or_warn(profile),
+        agent,
+        None,
+    )
 }
 
 #[cfg(test)]
@@ -356,17 +353,15 @@ mod tests {
         )
         .expect("write config");
 
-        assert_eq!(pinned_model_for_agent("default", "opencode").await, None);
+        assert_eq!(pinned_model_for_agent("default", "opencode"), None);
         assert_eq!(
-            pinned_model_for_agent("default", "claude").await.as_deref(),
+            pinned_model_for_agent("default", "claude").as_deref(),
             Some("claude-pinned")
         );
         assert_eq!(
-            pinned_model_for_agent("default", "my-claude")
-                .await
-                .as_deref(),
+            pinned_model_for_agent("default", "my-claude").as_deref(),
             Some("claude-pinned")
         );
-        assert_eq!(pinned_model_for_agent("default", "gemini").await, None);
+        assert_eq!(pinned_model_for_agent("default", "gemini"), None);
     }
 }

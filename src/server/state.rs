@@ -429,6 +429,23 @@ impl AppState {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Runs `work` on a blocking thread with the served profile, holding the profile namespace
+    /// until `work` returns.
+    pub(crate) async fn blocking_on_served_profile<R: Send + 'static>(
+        &self,
+        work: impl FnOnce(&str) -> R + Send + 'static,
+    ) -> Result<R, tokio::task::JoinError> {
+        let namespace = self.profile_namespace.clone().read_owned().await;
+        let profile = self.served_profile().to_string();
+        tokio::task::spawn_blocking(move || {
+            let _namespace = namespace;
+            #[cfg(test)]
+            let _pause = served_profile_pause(&profile);
+            work(&profile)
+        })
+        .await
+    }
+
     pub(crate) fn rename_served_profile(&self, old_name: &str, new_name: &str) {
         let mut profile = self
             .profile
@@ -602,6 +619,56 @@ pub(super) async fn instance_lock_in(
         .entry(id.to_string())
         .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
         .clone()
+}
+
+#[cfg(test)]
+pub(crate) struct ServedProfilePause {
+    pub(crate) profile: String,
+    pub(crate) stops: tokio::sync::mpsc::UnboundedSender<PauseStop>,
+    pub(crate) resume: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(test)]
+#[derive(Debug, PartialEq)]
+pub(crate) enum PauseStop {
+    Start,
+    End,
+}
+
+#[cfg(test)]
+impl ServedProfilePause {
+    fn stop(&self, at: PauseStop) {
+        let _ = self.stops.send(at);
+        // A disconnected resume is a failing test's cleanup releasing the work.
+        let _ = self.resume.recv_timeout(std::time::Duration::from_secs(10));
+    }
+}
+
+/// Stops blocking work on the named served profile before it runs and again after it returns,
+/// both while it holds the namespace.
+#[cfg(test)]
+pub(crate) static SERVED_PROFILE_PAUSE: std::sync::Mutex<Option<ServedProfilePause>> =
+    std::sync::Mutex::new(None);
+
+/// Makes the `End` stop when dropped, after the work.
+#[cfg(test)]
+pub(crate) struct ServedProfileEnd(ServedProfilePause);
+
+#[cfg(test)]
+impl Drop for ServedProfileEnd {
+    fn drop(&mut self) {
+        self.0.stop(PauseStop::End);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn served_profile_pause(profile: &str) -> Option<ServedProfileEnd> {
+    let pause = SERVED_PROFILE_PAUSE
+        .lock()
+        .unwrap()
+        .take_if(|pause| pause.profile == profile)?;
+    pause.stop(PauseStop::Start);
+    Some(ServedProfileEnd(pause))
 }
 
 #[cfg(test)]
