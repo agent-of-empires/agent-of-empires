@@ -2200,6 +2200,7 @@ mod tests {
         ("POST", "/api/sessions/{id}/container-terminal", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/creation/cancel", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/sessions/{id}/diff-base", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/diff-base", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/ensure", Elevation::NotElevated, "{}"),
         ("PUT", "/api/sessions/{id}/file", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/sessions/{id}/group", Elevation::NotElevated, "{}"),
