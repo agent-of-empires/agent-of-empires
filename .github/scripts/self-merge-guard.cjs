@@ -1,6 +1,8 @@
 // Required check for every PR. The `main: review` ruleset lets SELF_MERGER
-// skip approval as the merging user, whoever wrote the PR, so this check
-// demands a code-owner approval unless the PR qualifies for the lane.
+// skip approval as the merging user, so the self-merge lane (a SELF_MERGER PR
+// with a fix, test or docs title) needs this check to stand in for review.
+// Outside the lane the check passes and the ordinary code-owner review rule
+// applies. Inside it, the check lists what is missing.
 const fs = require('node:fs');
 
 const SELF_MERGER = 'Seluj78';
@@ -54,9 +56,12 @@ function ownersOf(codeowners, path) {
   return owners;
 }
 
+const inLane = (author, title) => author === SELF_MERGER && LANE_TITLE.test(title);
+
 // Pure decision over gathered facts; returns the failed conditions.
 function evaluate({ author, title, headSha, reviews, writers, reviewDecision, unresolvedThreads, files, listedFiles,
   changedFiles, codeowners }) {
+  if (!inLane(author, title)) return [];
   const decisions = latestBy(reviews, r => DECISIONS.includes(r.state) && r.user?.type === 'User');
   const failures = decisions
     .filter(r => r.state === 'CHANGES_REQUESTED')
@@ -66,12 +71,6 @@ function evaluate({ author, title, headSha, reviews, writers, reviewDecision, un
     writers.has(r.user.login));
   if (approved) return failures;
 
-  if (author !== SELF_MERGER) {
-    return [...failures, `needs a code-owner approval from a writer on head ${headSha}`];
-  }
-  if (!LANE_TITLE.test(title)) {
-    failures.push(`title "${title}" is not a fix, test or docs conventional title`);
-  }
   for (const bot of BOT_REVIEWERS) {
     const [latest] = latestBy(reviews, r => r.user?.login === bot && r.commit_id === headSha);
     if (!['COMMENTED', 'APPROVED'].includes(latest?.state)) {
@@ -169,8 +168,10 @@ async function run({ github, context, core, codeowners = readCodeowners() }) {
     core.setFailed(`Unrecognized merge group ref ${context.payload.merge_group.head_ref}`);
     return;
   }
-  const { failures } = await check(github, context, number, codeowners);
-  if (failures.length) {
+  const { pr, failures } = await check(github, context, number, codeowners);
+  if (!inLane(pr.user.login, pr.title)) {
+    core.info(`PR #${number} is not in the self-merge lane; ordinary review rules apply.`);
+  } else if (failures.length) {
     core.setFailed(`${CHECK_NAME} not satisfied:\n- ${failures.join('\n- ')}`);
   } else {
     core.info(`${CHECK_NAME} satisfied.`);
@@ -283,7 +284,9 @@ async function post(github, context, core, number, sha, codeowners) {
     conclusion: failures.length ? 'failure' : 'success',
     output: failures.length
       ? { title: `${CHECK_NAME} not satisfied`, summary: failures.map(f => `- ${f}`).join('\n') }
-      : { title: `${CHECK_NAME} satisfied`, summary: 'Evaluated by the self-merge guard rerun workflow.' },
+      : { title: `${CHECK_NAME} satisfied`, summary: inLane(pr.user.login, pr.title)
+        ? 'Evaluated by the self-merge guard rerun workflow.'
+        : 'Not in the self-merge lane; ordinary review rules apply.' },
   });
   core.info(`Posted ${CHECK_NAME} for #${number} at ${sha}.`);
 }

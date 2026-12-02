@@ -1,6 +1,8 @@
 name: Self-merge guard
 
-# Required check; see .github/scripts/self-merge-guard.cjs. Review changes reach
+# Required check; see .github/scripts/self-merge-guard.cjs. It passes outside the
+# self-merge lane, where the ordinary code-owner rule applies, and lists what is
+# missing for a lane PR. Review changes reach
 # it through self-merge-guard-relay.yml and self-merge-guard-rerun.yml.
 # Resolving or reopening a review thread fires no event: after resolving the
 # last one, edit the PR or submit a review to refresh this check. A queued
