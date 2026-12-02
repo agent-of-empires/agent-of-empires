@@ -175,7 +175,7 @@ test('needsGuard', () => {
 test('rerun keeps a trusted guard result on the head', async () => {
   const guardPath = '.github/workflows/self-merge-guard.yml';
   const runs = {
-    1: { path: '.github/workflows/spoof.yml', event: 'pull_request' },
+    1: { path: '.github/workflows/spoof.yml', event: 'pull_request_target' },
     2: { path: guardPath, event: 'pull_request_target' },
     3: { path: guardPath, event: 'pull_request' },
   };
@@ -185,7 +185,7 @@ test('rerun keeps a trusted guard result on the head', async () => {
   const ci = { event: 'workflow_run', workflow: 'CI' };
   const sweep = { event: 'schedule' };
   const cases = [
-    { name: 'skips spoof, reruns trusted', ...relay, checks: [{ id: 20, run: 2 }, { id: 10, run: 1 }], rerun: [20] },
+    { name: 'skips spoof, reruns trusted', ...relay, checks: [{ id: 60, run: 1 }, { id: 20, run: 2 }], rerun: [20] },
     { name: 'posts when only a PR-run copy exists', ...relay, checks: [{ id: 30, run: 3 }], posted: ['failure'] },
     { name: 'posts when no guard ran', ...relay, checks: [], posted: ['failure'] },
     { name: 'posts a pass', ...relay, checks: [], approved: true, posted: ['success'] },
