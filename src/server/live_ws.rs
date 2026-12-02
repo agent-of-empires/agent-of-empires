@@ -3840,7 +3840,8 @@ mod tests {
         }
     }
 
-    /// Guards the `read_only` arms of the binary, paste, claim and claim_if_vacant handlers.
+    /// Guards the `read_only` arms of the claim and claim_if_vacant handlers. The binary and
+    /// paste terms are pinned by the unit test `input_needs_a_writable_owner`.
     #[cfg(unix)]
     #[test]
     #[serial_test::serial]
@@ -3862,7 +3863,15 @@ mod tests {
             false,
             true,
             async |owner, viewer| {
+                use tokio_tungstenite::tungstenite::Message as Ws;
                 let timeout = crate::tmux::TMUX_COMMAND_TIMEOUT * 3;
+                // The lock is vacant: only the read_only arm stops this claim.
+                ws_send(viewer, Ws::Text(r#"{"type":"claim_if_vacant"}"#.into())).await;
+                let vacant = until(viewer, timeout, "vacant claim size_owner", |v| {
+                    v["type"] == "size_owner"
+                })
+                .await;
+                assert_eq!(vacant["is_owner"], false, "{vacant}");
                 assert!(resize_owner(owner, timeout).await);
                 assert_viewer_input_dropped(
                     viewer,
