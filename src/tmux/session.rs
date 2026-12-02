@@ -3454,24 +3454,19 @@ mod tests {
             &["never"],
             |_| None::<()>,
             |deadline| {
-                seen.borrow_mut()
-                    .push(Instant::now() + deadline.remaining());
+                seen.borrow_mut().push(deadline.deadline);
                 Ok(None)
             },
         );
+        let end = Instant::now();
         assert_eq!(ready, Ok(false));
         let seen = seen.into_inner();
         assert!(seen.len() >= 2, "{seen:?}");
-        let (first, last) = (seen.iter().min().unwrap(), seen.iter().max().unwrap());
-        assert!(
-            last.duration_since(*first) < Duration::from_millis(100),
-            "the captures' deadlines spread by {:?}",
-            last.duration_since(*first)
-        );
-        assert!(
-            *last <= start + budget + Duration::from_millis(50),
-            "{seen:?}"
-        );
+        // Read the instants themselves: `now + remaining()` saturates to `now` once a late poll
+        // runs past the deadline, which measures sleep overshoot rather than the deadline.
+        assert!(seen.iter().all(|d| *d == seen[0]), "{seen:?}");
+        let set_at = seen[0] - budget;
+        assert!(start <= set_at && set_at <= end, "{seen:?}");
     }
 
     /// Each capture entry point runs through its deadline: a spent one captures nothing from a
