@@ -234,7 +234,8 @@ async fn cancel_under_flood() {
 }
 
 /// A reattach that adopts a turn already running on the runner settles it
-/// before the carried prompt behind it is sent, which would supersede it.
+/// before the carried prompt behind it is sent, which would supersede it. A
+/// new prompt sent meanwhile queues behind the carried one.
 #[tokio::test]
 async fn a_carried_prompt_waits_for_the_adopted_turn_to_settle() {
     use super::super::lifecycle::TerminalClaim;
@@ -247,8 +248,8 @@ async fn a_carried_prompt_waits_for_the_adopted_turn_to_settle() {
         control_protocol_version: control_protocol::CONTROL_PROTOCOL_VERSION,
         session_id: "s-adopted".into(),
     };
-    let log = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
-    let (b_sent_tx, b_sent_rx) = oneshot::channel::<()>();
+    let log = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let (sent_tx, mut sent_rx) = mpsc::unbounded_channel::<()>();
     let (done_tx, done_rx) = oneshot::channel::<()>();
     let (peer_tx, peer_rx) = oneshot::channel();
     let peer = tokio::spawn({
@@ -261,7 +262,7 @@ async fn a_carried_prompt_waits_for_the_adopted_turn_to_settle() {
                 .await
                 .unwrap();
             let _ = peer_tx.send(Arc::clone(&write));
-            let mut b_sent_tx = Some(b_sent_tx);
+            let mut started = 0;
             while let Some(frame) = control_protocol::read_frame(&mut read).await.unwrap() {
                 let reply = match frame {
                     ControlBody::Initialize { .. } => ControlBody::Initialized {
@@ -278,12 +279,14 @@ async fn a_carried_prompt_waits_for_the_adopted_turn_to_settle() {
                         result: serde_json::json!({}),
                         adapter_frames: 0,
                     },
-                    ControlBody::Prompt { .. } => {
-                        log.lock().unwrap().push("carried prompt sent");
-                        if let Some(tx) = b_sent_tx.take() {
-                            let _ = tx.send(());
+                    ControlBody::Prompt { request } => {
+                        let text = request["prompt"][0]["text"].as_str().unwrap().to_owned();
+                        log.lock().unwrap().push(format!("{text} sent"));
+                        let _ = sent_tx.send(());
+                        started += 1;
+                        ControlBody::PromptStarted {
+                            prompt_req_id: started,
                         }
-                        ControlBody::PromptStarted { prompt_req_id: 1 }
                     }
                     _ => continue,
                 };
@@ -363,21 +366,42 @@ async fn a_carried_prompt_waits_for_the_adopted_turn_to_settle() {
         .expect("the loop waits for the adopted turn instead of sending the carried prompt")
         .unwrap();
     assert!(log.lock().unwrap().is_empty());
+    let queued = CarriedPrompts::for_test(&["c"]);
+    let queued = queued.pop_front().unwrap();
+    cmd_tx.send(ClientCmd::Prompt(queued)).await.unwrap();
+    let (flushed_tx, flushed_rx) = oneshot::channel();
+    cmd_tx
+        .send(ClientCmd::FlushForTest(flushed_tx))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), flushed_rx)
+        .await
+        .expect("the loop keeps serving commands")
+        .unwrap();
+    assert!(
+        log.lock().unwrap().is_empty(),
+        "a new prompt must not supersede the adopted turn"
+    );
     let complete = |id| ControlBody::PromptCompleted {
         prompt_req_id: id,
         outcome: PromptOutcome::Completed {
             stop_reason: Some("end_turn".into()),
         },
     };
-    log.lock().unwrap().push("adopted turn completed");
+    log.lock().unwrap().push("adopted turn completed".into());
     control_protocol::write_frame(&mut *write.lock().await, &complete(7))
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), b_sent_rx)
+    tokio::time::timeout(Duration::from_secs(10), sent_rx.recv())
         .await
-        .expect("the carried prompt is sent once the adopted turn settles")
-        .unwrap();
+        .expect("the carried prompt is sent once the adopted turn settles");
     control_protocol::write_frame(&mut *write.lock().await, &complete(1))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), sent_rx.recv())
+        .await
+        .expect("the queued prompt is sent after the carried one");
+    control_protocol::write_frame(&mut *write.lock().await, &complete(2))
         .await
         .unwrap();
     let mut events = Vec::new();
@@ -386,13 +410,13 @@ async fn a_carried_prompt_waits_for_the_adopted_turn_to_settle() {
             .iter()
             .filter(|event| matches!(event, Event::Stopped { .. }))
             .count()
-            < 2
+            < 3
         {
             events.push(event_rx.recv().await.expect("the connection is alive"));
         }
     })
     .await
-    .expect("both turns end");
+    .expect("all turns end");
     cmd_tx.send(ClientCmd::Shutdown).await.unwrap();
     connection.await.unwrap();
     let _ = done_tx.send(());
@@ -400,7 +424,7 @@ async fn a_carried_prompt_waits_for_the_adopted_turn_to_settle() {
     peer.abort();
     assert_eq!(
         *log.lock().unwrap(),
-        ["adopted turn completed", "carried prompt sent"]
+        ["adopted turn completed", "b sent", "c sent"]
     );
     let stopped: Vec<_> = events
         .iter()
@@ -409,11 +433,7 @@ async fn a_carried_prompt_waits_for_the_adopted_turn_to_settle() {
             _ => None,
         })
         .collect();
-    assert_eq!(
-        stopped,
-        ["prompt_complete", "prompt_complete"],
-        "{events:?}"
-    );
+    assert_eq!(stopped, ["prompt_complete"; 3], "{events:?}");
     assert!(carried.is_empty());
 }
 
