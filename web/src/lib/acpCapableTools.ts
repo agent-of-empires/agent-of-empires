@@ -30,3 +30,16 @@ export function structuredAvailable(
 ): boolean {
   return isAcpEligible(agent) && !acpAdapterMissing(agent, launch);
 }
+
+export type StructuredBlock = "not_allowed" | "no_command" | "no_adapter" | "adapter_missing";
+
+/** Why Structured view can't be chosen, or null when it can. `eligible` and `adapterMissing` are the wizard's own tests. */
+export function structuredBlock(
+  agent: { kind?: string; acp_allowed?: boolean } | undefined,
+  eligible: boolean,
+  adapterMissing: boolean,
+): StructuredBlock | null {
+  if (!eligible)
+    return agent?.acp_allowed === false ? "not_allowed" : agent?.kind === "custom" ? "no_command" : "no_adapter";
+  return adapterMissing ? "adapter_missing" : null;
+}
