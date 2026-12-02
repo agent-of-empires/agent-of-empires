@@ -86,6 +86,50 @@ describe("sunkViews", () => {
       "a::late-wake",
     ]);
   });
+
+  it.each<{ name: string; a: SessionStub[]; b: SessionStub[] }>([
+    {
+      name: "a trashed sibling with later activity",
+      a: [
+        { id: "s1", archived_at: "2026-01-01T00:00:00Z" },
+        { id: "s2", trashed_at: "2026-05-01T00:00:00Z", last_accessed_at: "2026-05-01T00:00:00Z" },
+      ],
+      b: [{ id: "s3", archived_at: "2026-03-01T00:00:00Z" }],
+    },
+    {
+      name: "a trashed sibling with a later archived_at",
+      a: [
+        { id: "s1", archived_at: "2026-01-01T00:00:00Z" },
+        { id: "s2", archived_at: "2026-05-01T00:00:00Z", trashed_at: "2026-05-02T00:00:00Z" },
+      ],
+      b: [{ id: "s3", archived_at: "2026-03-01T00:00:00Z" }],
+    },
+    {
+      name: "a trashed archived sibling on a snoozed workspace",
+      a: [
+        { id: "s1", snoozed_until: "2027-06-01T00:00:00Z" },
+        { id: "s2", archived_at: "2026-01-01T00:00:00Z", trashed_at: "2026-05-01T00:00:00Z" },
+      ],
+      b: [{ id: "s3", archived_at: "2025-12-01T00:00:00Z" }],
+    },
+    {
+      name: "a trashed sibling with an earlier snoozed_until",
+      a: [
+        { id: "s1", snoozed_until: "2027-06-01T00:00:00Z" },
+        { id: "s2", snoozed_until: "2027-01-01T00:00:00Z", trashed_at: "2026-05-01T00:00:00Z" },
+      ],
+      b: [{ id: "s3", snoozed_until: "2027-03-01T00:00:00Z" }],
+    },
+  ])("ignores $name when ordering the footer", ({ a, b }) => {
+    const groups = [
+      group("a", [
+        { key: "a::ws-a", workspace: workspace("ws-a", a) },
+        { key: "a::ws-b", workspace: workspace("ws-b", b) },
+      ]),
+    ];
+    expect(sunkViews(groups).map((v) => v.workspace.id)).toEqual(["ws-b", "ws-a"]);
+    expect(renderedOrder([], false, true, groups)).toEqual(["a::ws-b", "a::ws-a"]);
+  });
 });
 
 const live = (id: string): SidebarWorkspaceView => ({

@@ -77,7 +77,7 @@ export function buildSettingsSearchIndex(
   };
   for (const row of rows) {
     const location = locate(row.tab);
-    if (location === undefined) continue;
+    if (location === undefined || row.available?.() === false) continue;
     hits.push({
       kind: "row",
       key: `row:${row.id}`,
