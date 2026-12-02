@@ -72,9 +72,10 @@ jobs:
       contents: read
       id-token: write
     env:
-      # A missing tmux, node, jq or python3 fails its test instead of skipping
-      # it. Every leg installs or provides all four below; the ACP shim deps
-      # are only probed by the integration tests that core-rest runs.
+      # A missing required tool (tmux, node, jq, python3, curl, perl, ACP shim)
+      # fails its test instead of skipping it. Every leg installs or provides
+      # the first four below; the ACP shim deps are only probed by the
+      # integration tests that core-rest runs.
       AOE_REQUIRE_TOOLS: '1'
     strategy:
       fail-fast: false
@@ -464,7 +465,8 @@ jobs:
     # Allow cold compilation and both test stages within a bounded job.
     timeout-minutes: 90
     env:
-      # A missing tmux, node, jq or python3 fails its test instead of skipping it.
+      # A missing required tool (tmux, node, jq, python3, curl, perl) fails its
+      # test instead of skipping it.
       AOE_REQUIRE_TOOLS: '1'
       # The crate compiles twice (lib and lib tests); skipping debug info
       # shrinks both. Backtraces lose file and line numbers.
