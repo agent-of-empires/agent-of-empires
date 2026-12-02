@@ -1,17 +1,25 @@
 // Required check for every PR. The `main: review` ruleset lets SELF_MERGER
 // skip approval as the merging user, so the self-merge lane (a SELF_MERGER PR
-// with a fix, test or docs title) needs this check to stand in for review.
-// Outside the lane the check passes and the ordinary code-owner review rule
-// applies, except when SELF_MERGER enqueues the PR, the PR changes CI or the
-// guard, or its file list is truncated: the merge_group run executes the PR's
-// own workflow files and the bypass would let it merge unapproved, so the
-// approval is required. Inside the lane, the check lists what is missing.
+// labeled `self-merge`) needs this check to stand in for review. Outside the
+// lane the check passes and the ordinary code-owner review rule applies,
+// except when SELF_MERGER enqueues the PR, the PR changes CI or the guard, or
+// its file list is truncated: the merge_group run executes the PR's own
+// workflow files and the bypass would let it merge unapproved, so the
+// approval is required. Inside the lane, the check lists what is missing,
+// including a title other than fix, test or docs.
+// CodeRabbit posts no review when an incremental review finds nothing, so its
+// own summary comment naming the head also counts; past its follow-up commit
+// cap, the author comments `@coderabbitai review`.
 const fs = require('node:fs');
 
 const SELF_MERGER = 'Seluj78';
 const CHECK_NAME = 'Self-merge guard';
 const WORKFLOW_PATH = '.github/workflows/self-merge-guard.yml';
-const BOT_REVIEWERS = ['coderabbitai[bot]', 'tessl-reviewer[bot]'];
+const CODERABBIT = 'coderabbitai[bot]';
+const BOT_REVIEWERS = [CODERABBIT, 'tessl-reviewer[bot]'];
+// The commit CodeRabbit's summary comment says it reviewed.
+const COVERAGE = /<!-- final_review_risk_coverage:(\{.*\}) -->/;
+const LANE_LABEL = 'self-merge';
 const LANE_TITLE = /^(fix|test|docs)(\([^()\s]+\))?: \S/;
 const WRITE_PERMISSIONS = new Set(['admin', 'maintain', 'write']);
 const LANE_EXCLUDED_TEAMS = ['@agent-of-empires/protected', '@agent-of-empires/release'];
@@ -25,6 +33,9 @@ const ACTIONS_APP_ID = 15368;
 const POSTED_ID = 'self-merge-guard-posted';
 const RERUN_DEADLINE_MS = 4 * 60 * 1000;
 const RERUN_POLL_MS = 10 * 1000;
+// What a guard result depends on besides the PR; a result older than their
+// last change on the default branch is outdated.
+const GUARD_INPUTS = ['.github/scripts/self-merge-guard.cjs', '.github/CODEOWNERS'];
 const DECISIONS = ['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'];
 
 function latestBy(reviews, keep) {
@@ -59,17 +70,32 @@ function ownersOf(codeowners, path) {
   return owners;
 }
 
-const inLane = (author, title) => author === SELF_MERGER && LANE_TITLE.test(title);
+const inLane = (author, labels) => author === SELF_MERGER && labels.includes(LANE_LABEL);
+
+// GraphQL drops the `[bot]` suffix that REST logins carry.
+const actor = a => a && (a.__typename === 'Bot' ? `${a.login}[bot]` : a.login);
+
+// Any writer can edit a comment, so one edited by anyone else does not count.
+function summaryReviewed(comments, headSha) {
+  return comments.some(c => {
+    if (c.author !== CODERABBIT || (c.lastEditedAt && c.editor !== CODERABBIT)) return false;
+    try {
+      const { kind, coveredCommitId } = JSON.parse(COVERAGE.exec(c.body)?.[1] ?? 'null') ?? {};
+      return kind === 'reviewed' && coveredCommitId === headSha;
+    } catch {
+      return false;
+    }
+  });
+}
 
 // Pure decision over gathered facts; returns the failed conditions.
-function evaluate({ author, title, headSha, reviews, writers, reviewDecision, unresolvedThreads, files, listedFiles,
-  changedFiles, codeowners, enqueuer }) {
-  const lane = inLane(author, title);
+function evaluate({ author, title, labels, headSha, reviews, comments, writers, reviewDecision, unresolvedThreads,
+  files, listedFiles, changedFiles, codeowners, enqueuer }) {
+  const lane = inLane(author, labels);
   // The files API stops at 3000 entries; an unseen path could be protected.
   const truncated = listedFiles < changedFiles;
-  const gatePath = lane ? undefined : files.find(p =>
-    p.startsWith('.github/workflows/') || GUARDED_PATHS.some(g => p.startsWith(g)));
-  if (!lane && enqueuer !== SELF_MERGER && !gatePath && !truncated) return [];
+  const gated = files.filter(p => p.startsWith('.github/workflows/') || GUARDED_PATHS.some(g => p.startsWith(g)));
+  if (!lane && enqueuer !== SELF_MERGER && !gated.length && !truncated) return [];
   const decisions = latestBy(reviews, r => DECISIONS.includes(r.state) && r.user?.type === 'User');
   const failures = decisions
     .filter(r => r.state === 'CHANGES_REQUESTED')
@@ -78,29 +104,21 @@ function evaluate({ author, title, headSha, reviews, writers, reviewDecision, un
     r.state === 'APPROVED' && r.commit_id === headSha && r.user.login !== author &&
     writers.has(r.user.login));
   if (approved) return failures;
-  if (!lane) {
-    return [...failures,
-      ...gatePath ? [`${gatePath} changes CI or the guard and needs a code-owner approval`] : [],
-      ...truncated ? [`only ${listedFiles} of ${changedFiles} changed files could be listed`] : [],
-      `needs a code-owner approval from a writer on head ${headSha}`];
-  }
+  failures.push(...gated.map(p => `${p} changes CI or the guard and needs approval`));
+  if (truncated) failures.push(`only ${listedFiles} of ${changedFiles} changed files could be listed`);
+  if (!lane) return [...failures, `needs a code-owner approval from a writer on head ${headSha}`];
 
+  if (!LANE_TITLE.test(title)) failures.push('only a fix, test or docs title without `!` may self-merge');
   for (const bot of BOT_REVIEWERS) {
     const [latest] = latestBy(reviews, r => r.user?.login === bot && r.commit_id === headSha);
-    if (!['COMMENTED', 'APPROVED'].includes(latest?.state)) {
-      failures.push(`${bot} has no standing review of head ${headSha}`);
-    }
+    const standing = latest
+      ? ['COMMENTED', 'APPROVED'].includes(latest.state)
+      : bot === CODERABBIT && summaryReviewed(comments, headSha);
+    if (!standing) failures.push(`${bot} has no standing review of head ${headSha}`);
   }
-  if (unresolvedThreads > 0) {
-    failures.push(`${unresolvedThreads} review thread(s) unresolved`);
-  }
-  if (truncated) {
-    failures.push(`only ${listedFiles} of ${changedFiles} changed files could be listed`);
-  }
-  for (const path of files) {
-    const team = GUARDED_PATHS.some(p => path.startsWith(p))
-      ? 'the guard itself'
-      : ownersOf(codeowners, path).find(o => LANE_EXCLUDED_TEAMS.includes(o));
+  if (unresolvedThreads > 0) failures.push(`${unresolvedThreads} review thread(s) unresolved`);
+  for (const path of files.filter(p => !gated.includes(p))) {
+    const team = ownersOf(codeowners, path).find(o => LANE_EXCLUDED_TEAMS.includes(o));
     if (team) failures.push(`${path} belongs to ${team} and needs approval`);
   }
   return failures;
@@ -137,6 +155,31 @@ async function reviewState(github, context, number) {
   return { reviewDecision, unresolvedThreads };
 }
 
+// The PR's issue comments with `fields`, from the page after `cursor`.
+async function pageComments(github, context, number, fields, cursor = null) {
+  const comments = [];
+  do {
+    const { repository } = await github.graphql(`
+      query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
+        repository(owner: $owner, name: $repo) {
+          pullRequest(number: $number) {
+            comments(first: 100, after: $cursor) { nodes { ${fields} } pageInfo { hasNextPage endCursor } }
+          }
+        }
+      }`, { ...context.repo, number, cursor });
+    const { nodes, pageInfo } = repository.pullRequest.comments;
+    comments.push(...nodes);
+    cursor = pageInfo.hasNextPage ? pageInfo.endCursor : null;
+  } while (cursor);
+  return comments;
+}
+
+async function issueComments(github, context, number) {
+  const comments = await pageComments(github, context, number,
+    'body lastEditedAt author { __typename login } editor { __typename login }');
+  return comments.map(c => ({ ...c, author: actor(c.author), editor: actor(c.editor) }));
+}
+
 // Evaluates PR `number` from live state; a re-run reuses the original payload.
 async function check(github, context, number, codeowners, enqueuer) {
   const params = { ...context.repo, pull_number: number, per_page: 100 };
@@ -155,11 +198,14 @@ async function check(github, context, number, codeowners, enqueuer) {
       writers.add(username);
     }
   }
+  const labels = pr.labels.map(l => l.name);
   const failures = evaluate({
     author: pr.user.login,
     title: pr.title,
+    labels,
     headSha: pr.head.sha,
     reviews,
+    comments: await issueComments(github, context, number),
     writers,
     files,
     listedFiles: changed.length,
@@ -168,7 +214,7 @@ async function check(github, context, number, codeowners, enqueuer) {
     enqueuer,
     ...await reviewState(github, context, number),
   });
-  return { pr, failures };
+  return { pr, failures, lane: inLane(pr.user.login, labels) };
 }
 
 const readCodeowners = () => fs.readFileSync('.github/CODEOWNERS', 'utf8');
@@ -183,8 +229,8 @@ async function run({ github, context, core, codeowners = readCodeowners() }) {
     return;
   }
   const enqueuer = context.eventName === 'merge_group' ? context.actor : undefined;
-  const { pr, failures } = await check(github, context, number, codeowners, enqueuer);
-  if (!inLane(pr.user.login, pr.title) && !failures.length) {
+  const { lane, failures } = await check(github, context, number, codeowners, enqueuer);
+  if (!lane && !failures.length) {
     core.info(`PR #${number} is not in the self-merge lane; ordinary review rules apply.`);
   } else if (failures.length) {
     core.setFailed(`${CHECK_NAME} not satisfied:\n- ${failures.join('\n- ')}`);
@@ -199,20 +245,23 @@ const trusted = ({ externalId, path, event }) =>
   externalId === POSTED_ID || (path === WORKFLOW_PATH && event === 'pull_request_target');
 
 // Whether an open PR needs a fresh guard result: no trusted one on its head,
-// or every one started before its latest review. A running guard will be
-// revisited.
-function needsGuard({ isDraft, headRefOid, latestReviewAt, guardRuns }) {
+// or every one started before the guard inputs last changed, or before its
+// latest review or CodeRabbit summary edit. A running guard will be revisited.
+function needsGuard({ isDraft, headRefOid, latestReviewAt, guardRuns, codeChangedAt }) {
   if (isDraft) return null;
   const runs = guardRuns.filter(r => r.headSha === headRefOid && trusted(r));
   if (!runs.length) return 'missing';
   if (runs.some(r => r.status !== 'COMPLETED')) return null;
   const started = Math.max(...runs.map(r => Date.parse(r.startedAt)));
+  if (codeChangedAt && Date.parse(codeChangedAt) > started) return 'outdated';
   return latestReviewAt && Date.parse(latestReviewAt) > started ? 'stale' : null;
 }
 
+const COMMENT_TIMES = 'createdAt lastEditedAt author { __typename login }';
 const PR_FIELDS = `
   number isDraft headRefOid
   latestReviews(first: 100) { nodes { submittedAt } }
+  comments(first: 100) { nodes { ${COMMENT_TIMES} } pageInfo { hasNextPage endCursor } }
   timelineItems(last: 1, itemTypes: [REVIEW_DISMISSED_EVENT]) { nodes { ... on ReviewDismissedEvent { createdAt } } }
   commits(last: 1) { nodes { commit { oid
     checkSuites(first: 50, filterBy: { appId: ${ACTIONS_APP_ID} }) { nodes {
@@ -227,12 +276,23 @@ function guardFacts(node) {
     number: node.number,
     isDraft: node.isDraft,
     headRefOid: node.headRefOid,
-    latestReviewAt: [...node.latestReviews.nodes.map(n => n.submittedAt), node.timelineItems.nodes[0]?.createdAt]
+    latestReviewAt: [...node.latestReviews.nodes.map(n => n.submittedAt), node.timelineItems.nodes[0]?.createdAt,
+      ...node.comments.nodes.filter(c => actor(c.author) === CODERABBIT).map(c => c.lastEditedAt ?? c.createdAt)]
       .filter(Boolean).sort((a, b) => Date.parse(b) - Date.parse(a))[0] ?? null,
     guardRuns: (commit?.checkSuites.nodes ?? []).flatMap(s => s.checkRuns.nodes.map(r => ({
       ...r, headSha: commit.oid, event: s.workflowRun?.event, path: s.workflowRun?.file?.path,
     }))),
   };
+}
+
+// guardFacts of `node` once its comments past the first page are read, so a
+// CodeRabbit summary on any page counts, as it does in issueComments.
+async function pagedGuardFacts(github, context, node) {
+  const { nodes, pageInfo } = node.comments;
+  const rest = pageInfo.hasNextPage
+    ? await pageComments(github, context, node.number, COMMENT_TIMES, pageInfo.endCursor)
+    : [];
+  return guardFacts({ ...node, comments: { nodes: [...nodes, ...rest] } });
 }
 
 async function openPrFacts(github, context) {
@@ -249,7 +309,7 @@ async function openPrFacts(github, context) {
         }
       }`, { ...context.repo, cursor });
     const { nodes, pageInfo } = repository.pullRequests;
-    facts.push(...nodes.map(guardFacts));
+    for (const node of nodes) facts.push(await pagedGuardFacts(github, context, node));
     cursor = pageInfo.hasNextPage ? pageInfo.endCursor : null;
   } while (cursor);
   return facts;
@@ -278,11 +338,13 @@ async function trustedGuard(github, context, sha) {
 }
 
 // Publishes a trusted result for a head no guard job has run on, such as a
-// PR opened before the guard existed or one whose events run stale workflows.
+// PR opened before the guard existed. GitHub may attach a GITHUB_TOKEN check
+// run to any Actions check suite on the head, and required checks read only
+// each workflow's latest suite, so a head with a guard run is re-run instead.
 async function post(github, context, core, number, sha, codeowners) {
   // Before the reads, so a review landing mid-check makes the result stale.
   const startedAt = new Date().toISOString();
-  const { pr, failures } = await check(github, context, number, codeowners);
+  const { pr, failures, lane } = await check(github, context, number, codeowners);
   // Re-read so a push during the reads cannot pin this result to `sha`.
   if (pr.head.sha !== sha ||
     (await github.rest.pulls.get({ ...context.repo, pull_number: number })).data.head.sha !== sha) {
@@ -299,14 +361,15 @@ async function post(github, context, core, number, sha, codeowners) {
     conclusion: failures.length ? 'failure' : 'success',
     output: failures.length
       ? { title: `${CHECK_NAME} not satisfied`, summary: failures.map(f => `- ${f}`).join('\n') }
-      : { title: `${CHECK_NAME} satisfied`, summary: inLane(pr.user.login, pr.title)
+      : { title: `${CHECK_NAME} satisfied`, summary: lane
         ? 'Evaluated by the self-merge guard rerun workflow.'
         : 'Not in the self-merge lane; ordinary review rules apply.' },
   });
   core.info(`Posted ${CHECK_NAME} for #${number} at ${sha}.`);
 }
 
-// Gives `sha` a guard result that read the current reviews. GitHub refuses
+// Gives `sha` a guard result that read the current reviews with the current
+// guard code: a re-run checks out the base branch tip. GitHub refuses
 // re-runs while the run is open or of a superseded attempt, so with `wait`
 // this polls until the newest trusted job can be re-run; without it, a busy
 // run is left to the next sweep. Any other refusal, such as a run past the
@@ -349,7 +412,16 @@ async function prFacts(github, context, number) {
     query($owner: String!, $repo: String!, $number: Int!) {
       repository(owner: $owner, name: $repo) { pullRequest(number: $number) { ${PR_FIELDS} } }
     }`, { ...context.repo, number });
-  return guardFacts(repository.pullRequest);
+  return pagedGuardFacts(github, context, repository.pullRequest);
+}
+
+// When the default branch last changed a guard input.
+async function guardChangedAt(github, context) {
+  const dates = await Promise.all(GUARD_INPUTS.map(async path => {
+    const { data } = await github.rest.repos.listCommits({ ...context.repo, sha: context.sha, path, per_page: 1 });
+    return data[0]?.commit.committer.date;
+  }));
+  return dates.filter(Boolean).sort((a, b) => Date.parse(b) - Date.parse(a))[0] ?? null;
 }
 
 // Entry point of self-merge-guard-rerun.yml. A relay run means a review
@@ -358,10 +430,11 @@ async function prFacts(github, context, number) {
 async function rerun({ github, context, core, codeowners = readCodeowners(),
   sleep = ms => new Promise(r => setTimeout(r, ms)), now = Date.now }) {
   const opts = { github, context, core, codeowners, sleep, now };
+  const codeChangedAt = await guardChangedAt(github, context);
   if (context.eventName === 'schedule') {
     const errors = [];
     for (const facts of await openPrFacts(github, context)) {
-      const reason = needsGuard(facts);
+      const reason = needsGuard({ ...facts, codeChangedAt });
       if (!reason) continue;
       core.info(`#${facts.number}: guard result ${reason} at ${facts.headRefOid}.`);
       try {
@@ -378,7 +451,7 @@ async function rerun({ github, context, core, codeowners = readCodeowners(),
   const matching = prs.filter(pr => pr.head.sha === sha);
   if (!matching.length) core.info(`No open PR has head ${sha}.`);
   for (const { number } of matching) {
-    if (name !== RELAY_NAME && !needsGuard(await prFacts(github, context, number))) {
+    if (name !== RELAY_NAME && !needsGuard({ ...await prFacts(github, context, number), codeChangedAt })) {
       core.info(`#${number} has a current guard result at ${sha}.`);
       continue;
     }

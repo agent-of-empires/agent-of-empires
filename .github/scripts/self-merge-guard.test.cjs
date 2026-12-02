@@ -9,6 +9,10 @@ const old = 'b'.repeat(40);
 const review = (login, state, sha = head, type = login.endsWith('[bot]') ? 'Bot' : 'User') =>
   ({ user: { login, type }, state, commit_id: sha });
 const bots = [review('coderabbitai[bot]', 'COMMENTED'), review('tessl-reviewer[bot]', 'COMMENTED')];
+const summary = (sha = head, editor = 'coderabbitai[bot]') => ({
+  author: 'coderabbitai[bot]', editor, lastEditedAt: '2026-12-02T09:36:02Z',
+  body: `<!-- final_review_risk_coverage:{"sourceCommitId":"${sha}","coveredCommitId":"${sha}","kind":"reviewed"} -->`,
+});
 const codeowners = [
   '*  @agent-of-empires/maintainers',
   '/web/  @agent-of-empires/web',
@@ -43,26 +47,44 @@ test('evaluate', () => {
     { name: 'scoped test passes', facts: { title: 'test(e2e): x' }, failures: 0 },
     { name: 'docs passes', facts: { title: 'docs: x' }, failures: 0 },
     { name: 'scoped docs passes', facts: { title: 'docs(cli): x' }, failures: 0 },
-    { name: 'breaking fix is outside the lane', facts: { title: 'fix!: x', reviews: [] }, failures: 0 },
-    { name: 'breaking scoped test is outside the lane', facts: { title: 'test(e2e)!: x', reviews: [] }, failures: 0 },
-    { name: 'breaking docs is outside the lane', facts: { title: 'docs!: x', reviews: [] }, failures: 0 },
-    { name: 'non-lane type passes', facts: { title: 'feat: x', reviews: [] }, failures: 0 },
-    { name: 'prefix lookalike passes', facts: { title: 'fixup: x', reviews: [] }, failures: 0 },
-    { name: 'other lookalikes pass', facts: { title: 'tests: x', reviews: [] }, failures: 0 },
-    { name: 'non-lane with changes requested and no approval passes',
-      facts: { title: 'feat: x', reviews: [review('carol', 'CHANGES_REQUESTED')], unresolvedThreads: 2, files: ['Cargo.toml'] },
+    { name: 'breaking fix fails the title rule', facts: { title: 'fix!: x' }, failures: 1, message: /fix, test or docs title/ },
+    { name: 'breaking scoped test fails the title rule', facts: { title: 'test(e2e)!: x' }, failures: 1 },
+    { name: 'breaking docs fails the title rule', facts: { title: 'docs!: x' }, failures: 1 },
+    { name: 'other type fails the title rule', facts: { title: 'feat: x' }, failures: 1 },
+    { name: 'prefix lookalike fails the title rule', facts: { title: 'fixup: x' }, failures: 1 },
+    { name: 'other lookalike fails the title rule', facts: { title: 'tests: x' }, failures: 1 },
+    { name: 'approval passes any title', facts: { ...approval, title: 'feat: x' }, failures: 0 },
+    { name: 'unlabeled PR is outside the lane', facts: { labels: [], reviews: [] }, failures: 0 },
+    { name: 'unlabeled PR with changes requested and no approval passes',
+      facts: { labels: [], reviews: [review('carol', 'CHANGES_REQUESTED')], unresolvedThreads: 2, files: ['Cargo.toml'] },
       failures: 0 },
+    { name: 'unlabeled PR enqueued by the self-merger needs approval',
+      facts: { labels: [], reviews: [], enqueuer: 'Seluj78' }, failures: 1, message: /code-owner approval/ },
     { name: 'lane PR missing a bot review fails with the bot named',
       facts: { reviews: [bots[0]] }, failures: 1, message: /tessl-reviewer\[bot\] has no standing review/ },
     { name: 'stale bot review fails', facts: { reviews: [bots[0], review('tessl-reviewer[bot]', 'COMMENTED', old)] }, failures: 1 },
     { name: 'dismissed bot review fails', facts: { reviews: [bots[0], review('tessl-reviewer[bot]', 'DISMISSED')] }, failures: 1 },
     { name: 'bot changes requested fails', facts: { reviews: [bots[0], bots[1], review('tessl-reviewer[bot]', 'CHANGES_REQUESTED')] }, failures: 1 },
     { name: 'missing bots fail', facts: { reviews: [] }, failures: 2 },
+    { name: 'coderabbit summary naming head stands in for its review',
+      facts: { reviews: [bots[1]], comments: [summary()] }, failures: 0 },
+    { name: 'coderabbit summary naming an older sha fails',
+      facts: { reviews: [bots[1]], comments: [summary(old)] }, failures: 1, message: /coderabbitai\[bot\] has no standing/ },
+    { name: 'coderabbit summary edited by a human fails',
+      facts: { reviews: [bots[1]], comments: [summary(head, 'mallory')] }, failures: 1 },
+    { name: 'no coderabbit summary fails', facts: { reviews: [bots[1]], comments: [] }, failures: 1 },
+    { name: 'coderabbit summary does not override its changes request on head',
+      facts: { reviews: [bots[1], review('coderabbitai[bot]', 'CHANGES_REQUESTED')], comments: [summary()] }, failures: 1 },
+    { name: 'summary does not stand in for tessl',
+      facts: { reviews: [bots[0]], comments: [summary()] }, failures: 1, message: /tessl-reviewer/ },
     { name: 'unresolved thread fails', facts: { unresolvedThreads: 2 }, failures: 1 },
     { name: 'human changes requested fails', facts: { reviews: [...bots, review('carol', 'CHANGES_REQUESTED', old)] }, failures: 1 },
     { name: 'dismissed changes request clears', facts: { reviews: [...bots, review('carol', 'CHANGES_REQUESTED'), review('carol', 'DISMISSED')] }, failures: 0 },
     { name: 'protected path fails', facts: { files: ['Cargo.toml', 'src/main.rs'] }, failures: 1 },
-    { name: 'release path fails', facts: { files: ['.github/workflows/release.yml'] }, failures: 1 },
+    { name: 'release path fails', facts: { files: ['.github/release.yml'], codeowners: '/.github/  @agent-of-empires/release' },
+      failures: 1, message: /belongs to @agent-of-empires\/release/ },
+    { name: 'lane workflow change fails once', facts: { files: ['.github/workflows/ci.yml'] }, failures: 1,
+      message: /ci\.yml changes CI or the guard/ },
     { name: 'guard path fails without CODEOWNERS', facts: { files: ['.github/rulesets/x.json'], codeowners: '' }, failures: 1 },
     { name: 'bot review config fails', facts: { files: ['.coderabbit.yaml'] }, failures: 1 },
     { name: 'truncated file list fails', facts: { listedFiles: 3000, changedFiles: 3001 }, failures: 1 },
@@ -110,7 +132,7 @@ test('evaluate', () => {
   ];
   for (const { name, facts, failures, message } of cases) {
     const result = guard.evaluate({
-      author: 'Seluj78', title: 'fix: x', headSha: head, reviews: bots, writers: new Set(['alice']),
+      author: 'Seluj78', title: 'fix: x', labels: ['self-merge'], headSha: head, reviews: bots, comments: [], writers: new Set(['alice']),
       reviewDecision: 'REVIEW_REQUIRED', unresolvedThreads: 0, files: ['src/main.rs'], listedFiles: 1, changedFiles: 1,
       codeowners, ...facts,
     });
@@ -135,8 +157,9 @@ test('run gathers live facts', async () => {
   const approved = { reviews: [review('alice', 'APPROVED')], decision: 'APPROVED' };
   const cases = [
     { name: 'queued fix lane', eventName: 'merge_group', fails: null },
-    { name: 'queued non-lane without approval', eventName: 'merge_group', title: 'feat: x', fails: null },
-    { name: 'queued approval on PR head, not group sha', eventName: 'merge_group', title: 'feat: x', ...approved, fails: null },
+    { name: 'queued unlabeled without approval', eventName: 'merge_group', labels: [], fails: null },
+    { name: 'queued approval on PR head, not group sha', eventName: 'merge_group', labels: [], ...approved, fails: null },
+    { name: 'unlabeled self-merger PR', labels: [], reviews: [], fails: null, info: /not in the self-merge lane/ },
     { name: 'queued non-lane by the self-merger without approval', eventName: 'merge_group', actor: 'Seluj78',
       author: 'someone', fails: /code-owner approval/ },
     { name: 'unparseable queue ref', eventName: 'merge_group', headRef: 'refs/heads/main', fails: /Unrecognized/ },
@@ -148,10 +171,20 @@ test('run gathers live facts', async () => {
     { name: 'file list shorter than changed_files', changedFiles: 2, fails: /only 1 of 2/ },
     { name: 'resolved threads', threads: [[{ isResolved: true }], []], fails: null },
     { name: 'unresolved on page 2', threads: [[{ isResolved: true }], [{ isResolved: false }]], fails: /1 review thread/ },
+    { name: 'bot-edited coderabbit summary', reviews: [bots[1]], summaries: [coderabbitNode('coderabbitai')], fails: null },
+    { name: 'coderabbit summary edited by a user of the same name', reviews: [bots[1]],
+      summaries: [coderabbitNode('coderabbitai', 'User')], fails: /coderabbitai\[bot\] has no standing/ },
+    { name: 'coderabbit summary edited by a deleted account', reviews: [bots[1]],
+      summaries: [coderabbitNode(null)], fails: /coderabbitai\[bot\] has no standing/ },
   ];
   const queueRef = `refs/heads/gh-readonly-queue/main/pr-1-${'d'.repeat(40)}`;
+  function coderabbitNode(editor, type = 'Bot') {
+    return { ...summary(), author: { __typename: 'Bot', login: 'coderabbitai' },
+      editor: editor && { __typename: type, login: editor } };
+  }
   for (const { name, eventName = 'pull_request_target', actor, headRef = queueRef, author = 'Seluj78', title = 'fix: x',
-    reviews = bots, decision = 'REVIEW_REQUIRED', permission = 'write', threads = [[]],
+    labels = ['self-merge'],
+    reviews = bots, summaries = [], decision = 'REVIEW_REQUIRED', permission = 'write', threads = [[]],
     files = [{ filename: 'src/main.rs' }], changedFiles = files.length, fails, info } of cases) {
     let message = null;
     let note = '';
@@ -159,14 +192,18 @@ test('run gathers live facts', async () => {
     const github = {
       rest: {
         pulls: {
-          get: async ({ pull_number }) => assert.equal(pull_number, 1) ?? ({ data: { user: { login: author }, title, head: { sha: head }, changed_files: changedFiles } }),
+          get: async ({ pull_number }) => assert.equal(pull_number, 1) ?? ({ data: { user: { login: author }, title,
+            labels: labels.map(l => ({ name: l })), head: { sha: head }, changed_files: changedFiles } }),
           listReviews: () => {},
           listFiles: () => {},
         },
         repos: { getCollaboratorPermissionLevel: async () => ({ data: { permission, role_name: permission } }) },
       },
       paginate: async fn => (fn === github.rest.pulls.listFiles ? files : reviews),
-      graphql: async () => {
+      graphql: async query => {
+        if (query.includes('body')) {
+          return { repository: { pullRequest: { comments: { nodes: summaries, pageInfo: { hasNextPage: false } } } } };
+        }
         const nodes = pages.shift();
         return { repository: { pullRequest: { reviewDecision: decision, reviewThreads: {
           nodes, pageInfo: { hasNextPage: pages.length > 0, endCursor: 'next' },
@@ -201,6 +238,8 @@ test('needsGuard', () => {
     ['newest of several guards counts', { latestReviewAt: at(2),
       guardRuns: [run('COMPLETED', at(1)), run('COMPLETED', at(3))] }, null],
     ['no reviews', { latestReviewAt: null, guardRuns: [run('COMPLETED', at(1))] }, null],
+    ['result older than the guard code', { codeChangedAt: at(2), guardRuns: [run('COMPLETED', at(1))] }, 'outdated'],
+    ['result newer than the guard code', { codeChangedAt: at(1), guardRuns: [run('COMPLETED', at(2))] }, null],
     ['running guard is left alone', { latestReviewAt: at(2), guardRuns: [run('IN_PROGRESS', at(1))] }, null],
     ['draft', { isDraft: true, guardRuns: [] }, null],
   ]) assert.equal(guard.needsGuard({ isDraft: false, headRefOid: head, latestReviewAt: null, ...facts }), reason, name);
@@ -208,7 +247,7 @@ test('needsGuard', () => {
 
 test('a dismissal after the guard started makes the result stale', () => {
   const node = { number: 1, isDraft: false, headRefOid: head, commits: { nodes: [] },
-    latestReviews: { nodes: [{ submittedAt: '2026-12-02T01:00:00Z' }] },
+    latestReviews: { nodes: [{ submittedAt: '2026-12-02T01:00:00Z' }] }, comments: { nodes: [] },
     timelineItems: { nodes: [{ createdAt: '2026-12-02T03:00:00Z' }] } };
   const facts = guard.guardFacts(node);
   assert.equal(facts.latestReviewAt, '2026-12-02T03:00:00Z');
@@ -220,12 +259,23 @@ test('a dismissal after the guard started makes the result stale', () => {
 test('the newest review time counts even when it is not the last node', () => {
   const node = { number: 1, isDraft: false, headRefOid: head, commits: { nodes: [] },
     latestReviews: { nodes: [{ submittedAt: '2026-12-02T03:00:00Z' }, { submittedAt: '2026-12-02T01:00:00Z' }] },
-    timelineItems: { nodes: [] } };
+    comments: { nodes: [] }, timelineItems: { nodes: [] } };
   const facts = guard.guardFacts(node);
   assert.equal(facts.latestReviewAt, '2026-12-02T03:00:00Z');
   const guardRuns = [{ status: 'COMPLETED', startedAt: '2026-12-02T02:00:00Z', headSha: head,
     path: '.github/workflows/self-merge-guard.yml', event: 'pull_request_target' }];
   assert.equal(guard.needsGuard({ ...facts, guardRuns }), 'stale');
+});
+
+test('a coderabbit summary edit after the guard started makes the result stale', () => {
+  const bot = { __typename: 'Bot', login: 'coderabbitai' };
+  const node = { number: 1, isDraft: false, headRefOid: head, commits: { nodes: [] }, timelineItems: { nodes: [] },
+    latestReviews: { nodes: [{ submittedAt: '2026-12-02T01:00:00Z' }] },
+    comments: { nodes: [
+      { author: bot, createdAt: '2026-12-01T00:00:00Z', lastEditedAt: '2026-12-02T03:00:00Z' },
+      { author: { __typename: 'User', login: 'coderabbitai' }, createdAt: '2026-12-02T04:00:00Z', lastEditedAt: null },
+    ] } };
+  assert.equal(guard.guardFacts(node).latestReviewAt, '2026-12-02T03:00:00Z');
 });
 
 test('rerun keeps a trusted guard result on the head', async () => {
@@ -240,6 +290,9 @@ test('rerun keeps a trusted guard result on the head', async () => {
   const relay = { event: 'workflow_run', workflow: 'Self-merge guard relay' };
   const ci = { event: 'workflow_run', workflow: 'CI' };
   const sweep = { event: 'schedule' };
+  const main = 'e'.repeat(40);
+  const outdated = { codeChangedAt: '2026-12-02T03:00:00Z' };
+  const summaryAt = at => ({ author: { __typename: 'Bot', login: 'coderabbitai' }, createdAt: at, lastEditedAt: at });
   const cases = [
     { name: 'skips spoof, reruns trusted', ...relay, checks: [{ id: 60, run: 1 }, { id: 20, run: 2 }], rerun: [20] },
     { name: 'posts when only a PR-run copy exists', ...relay, checks: [{ id: 30, run: 3 }], posted: ['failure'] },
@@ -259,13 +312,23 @@ test('rerun keeps a trusted guard result on the head', async () => {
     { name: 'CI leaves a current head', ...ci, ...fresh, checks: [{ id: 20, run: 2 }] },
     { name: 'CI posts for a head without a guard', ...ci, ...fresh, checks: [], posted: ['failure'] },
     { name: 'CI posts over a current untrusted guard', ...ci, ...fresh, checks: [{ id: 30, run: 3 }], posted: ['failure'] },
+    { name: 'CI re-runs a result older than the guard code', ...ci, ...fresh, ...outdated,
+      checks: [{ id: 20, run: 2 }], rerun: [20] },
+    { name: 'CI sees a summary edit on the second comment page', ...ci, ...fresh,
+      commentPages: [[], [summaryAt('2026-12-02T03:00:00Z')]], checks: [{ id: 20, run: 2 }], rerun: [20] },
     { name: 'sweep refreshes a stale head', ...sweep, ...stale, checks: [{ id: 20, run: 2 }], rerun: [20] },
+    { name: 'sweep re-runs a result older than the guard code', ...sweep, ...fresh, ...outdated,
+      checks: [{ id: 20, run: 2 }], rerun: [20] },
+    { name: 'sweep sees a summary edit on the second comment page', ...sweep, ...fresh,
+      commentPages: [[], [summaryAt('2026-12-02T03:00:00Z')]], checks: [{ id: 20, run: 2 }], rerun: [20] },
+    { name: 'sweep leaves a current head with paged comments', ...sweep, ...fresh,
+      commentPages: [[], [summaryAt('2026-12-01T00:00:00Z')]], checks: [{ id: 20, run: 2 }] },
     { name: 'sweep skips drafts', ...sweep, draft: true, checks: [] },
     { name: 'sweep does not wait on a busy run', ...sweep, ...stale, checks: [{ id: 20, run: 2, refuse: 1 }] },
   ];
   for (const { name, event, workflow, checks, prHead = head, draft = false, approved = false,
     latestReviewAt = null, startedAt = '2026-12-02T01:00:00Z', rerun = [], posted = [], polls = 0,
-    warned = false, movesAfter = Infinity } of cases) {
+    warned = false, movesAfter = Infinity, codeChangedAt = '2026-12-01T00:00:00Z', commentPages = [[]] } of cases) {
     const rerunJobs = [];
     const posts = [];
     let clock = 0;
@@ -284,6 +347,7 @@ test('rerun keeps a trusted guard result on the head', async () => {
     const prNode = {
       number: 1, isDraft: draft, headRefOid: prHead,
       latestReviews: { nodes: latestReviewAt ? [{ submittedAt: latestReviewAt }] : [] },
+      comments: { nodes: commentPages[0], pageInfo: { hasNextPage: commentPages.length > 1, endCursor: 'p1' } },
       timelineItems: { nodes: [] },
       commits: { nodes: [{ commit: { oid: prHead, checkSuites: { nodes: checks.filter(c => !c.app).map(c => ({
         workflowRun: c.run ? { event: runs[c.run].event, file: { path: runs[c.run].path } } : null,
@@ -294,10 +358,17 @@ test('rerun keeps a trusted guard result on the head', async () => {
       rest: {
         pulls: {
           list: () => {}, listReviews: () => {}, listFiles: () => {},
-          get: async () => ({ data: { user: { login: 'Seluj78' }, title: 'fix: x',
+          get: async () => ({ data: { user: { login: 'Seluj78' }, title: 'fix: x', labels: [{ name: 'self-merge' }],
             head: { sha: ++reads.pr > movesAfter ? old : prHead }, changed_files: 1 } }),
         },
-        repos: { getCollaboratorPermissionLevel: async () => ({ data: { permission: 'write' } }) },
+        repos: {
+          getCollaboratorPermissionLevel: async () => ({ data: { permission: 'write' } }),
+          listCommits: async ({ sha, path: file }) => {
+            assert.equal(sha, main);
+            const date = file.endsWith('CODEOWNERS') ? '2026-11-01T00:00:00Z' : codeChangedAt;
+            return { data: [{ commit: { committer: { date } } }] };
+          },
+        },
         checks: {
           listForRef: () => {},
           create: async args => {
@@ -335,7 +406,13 @@ test('rerun keeps a trusted guard result on the head', async () => {
         return checks.map(c => ({ id: c.id, app: { slug: c.app ?? 'github-actions' },
           external_id: c.posted ? 'self-merge-guard-posted' : 'job' }));
       },
-      graphql: async query => {
+      graphql: async (query, { cursor }) => {
+        if (query.includes('comments(first: 100, after')) {
+          const body = query.includes('body');
+          assert.equal(cursor, body ? null : 'p1');
+          const nodes = body ? [] : commentPages.slice(1).flat();
+          return { repository: { pullRequest: { comments: { nodes, pageInfo: { hasNextPage: false } } } } };
+        }
         if (query.includes('reviewThreads')) {
           return { repository: { pullRequest: { reviewDecision: approved ? 'APPROVED' : 'REVIEW_REQUIRED',
             reviewThreads: { nodes: [], pageInfo: { hasNextPage: false } } } } };
@@ -346,7 +423,7 @@ test('rerun keeps a trusted guard result on the head', async () => {
         return { repository: { pullRequest: prNode } };
       },
     };
-    const context = { eventName: event, repo: { owner: 'o', repo: 'r' },
+    const context = { eventName: event, sha: main, repo: { owner: 'o', repo: 'r' },
       payload: event === 'schedule' ? {} : { workflow_run: { head_sha: head, name: workflow } } };
     await guard.rerun({
       github, context, codeowners,

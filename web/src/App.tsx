@@ -437,6 +437,7 @@ export default function App() {
 
   const handleLogout = async () => {
     await logout();
+    clearAcpCache();
     setLoginAuthenticated(false);
   };
 
@@ -2770,6 +2771,7 @@ function AppContent({
             await refreshProjects();
           }}
           profile={searchParams.get("profile")}
+          historyKey={location.key}
           onOpenSuggestions={(dismissed) => navigate(dismissed ? "/suggestions?dismissed=1" : "/suggestions")}
           presetFocus={
             searchParams.get("preset_provider") && searchParams.get("preset_criterion")
