@@ -25,7 +25,6 @@ use super::{
 use crate::acp::acp_client::{AcpClient, AcpError, ControlLoss, SpawnConfig};
 use crate::acp::runner_lifecycle::{
     InstallError, Lease, LifecycleTable, PrimeOwnership, ProcessControl, RunnerIdentity,
-    StopTerminal,
 };
 
 /// Bounds recovery of a live runner whose control channel closed.
@@ -49,6 +48,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             next_seqs: Arc::clone(&self.next_seqs),
             incompatible_binaries: Arc::clone(&self.incompatible_binaries),
             lifecycle: Arc::clone(&self.lifecycle),
+            orphan_stops: Arc::clone(&self.orphan_stops),
             process_control: Arc::clone(&self.process_control),
             launcher: Arc::clone(&self.launcher),
             notify: Arc::clone(&self.worker_notify),
@@ -74,6 +74,7 @@ struct Drain<S> {
     next_seqs: Arc<SeqMap>,
     incompatible_binaries: Arc<std::sync::Mutex<HashMap<String, String>>>,
     lifecycle: Arc<std::sync::Mutex<LifecycleTable>>,
+    orphan_stops: Arc<std::sync::Mutex<HashMap<String, bool>>>,
     process_control: Arc<dyn ProcessControl>,
     launcher: Launcher,
     notify: Arc<tokio::sync::Notify>,
@@ -549,8 +550,9 @@ impl<S: BroadcastSink> Drain<S> {
         }
         // No reattach is left to run the carried prompts, so they end here.
         if let Some(carried) = lease.carried_prompts() {
+            let mut unwritten = false;
             carried.end_turns(|| {
-                let persisted = publish_next_persisted(
+                unwritten = !publish_next_persisted(
                     self.sink.as_ref(),
                     &self.next_seqs,
                     &self.session_id,
@@ -559,10 +561,13 @@ impl<S: BroadcastSink> Drain<S> {
                     },
                 )
                 .1;
-                if !persisted {
-                    lease.owe_stop_completion_with(Some("user_stopped"), StopTerminal::Publish);
-                }
             });
+            // The lease's debt would not survive a respawn or release.
+            if unwritten {
+                lock_recover(&self.orphan_stops)
+                    .entry(self.session_id.clone())
+                    .or_insert(false);
+            }
         }
         // Nothing continues unproxied: the next respawn relaunches the proxy.
         if loss.proxied && !self.restart_intended() {
@@ -1966,6 +1971,84 @@ mod tests {
             assert_eq!(kinds, want, "{name}");
             assert!(carried.is_empty(), "{name}");
         }
+    }
+
+    /// Carried prompts that end for good with the `Stopped` write failing keep
+    /// the debt past the lease: a replacement is refused until it lands, then
+    /// exactly one `Stopped` precedes the replacement's first event.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_failed_stopped_write_on_control_loss_survives_the_lease() {
+        let (_home, _tmp) = isolate_home();
+        let id = "s-loss-stopped-debt";
+        let (inner, store, _rx, _store_tmp) = channel_sink();
+        let fail_next: Box<dyn FnOnce() + Send> = Box::new(|| {});
+        let sink = Arc::new(StoppedHook {
+            inner,
+            hook: std::sync::Mutex::new(Some(fail_next)),
+            fail_hooked_write: true,
+        });
+        let sup = Supervisor::new(sink.clone());
+        let (client, _client_tx) = crate::acp::acp_client::AcpClient::fake_for_test(
+            crate::acp::state::AcpSessionId(id.into()),
+        );
+        let lease = sup
+            .test_install_handle(id, client, WorkerKind::Attached, None)
+            .await;
+        let client = Arc::clone(&sup.workers.lock().await[id].client);
+        lease.set_carried_prompts(crate::acp::acp_client::CarriedPrompts::for_test(&[
+            "queued",
+        ]));
+        recovery_test_drain(&sup, id).report_control_loss(
+            &lease,
+            &client,
+            ControlLoss {
+                io_error: None,
+                turn_in_flight: false,
+                proxied: false,
+            },
+        );
+        let stopped = || {
+            store
+                .replay_from(id, 0)
+                .into_iter()
+                .filter(|(_, event)| matches!(event, Event::Stopped { .. }))
+                .count()
+        };
+        assert_eq!(lock_recover(&sup.orphan_stops).get(id), Some(&false));
+        assert_eq!(stopped(), 0);
+        sup.test_remove_worker(id).await;
+        let admit = || {
+            sup.begin_resume(
+                id,
+                super::super::ResumeKind::Spawn,
+                crate::process::worker_registry::ResumeAuthority::Automatic,
+            )
+        };
+        // The write fails again at admission.
+        *sink.hook.lock().unwrap() = Some(Box::new(|| {}));
+        assert!(matches!(
+            admit().await,
+            Err(SupervisorError::TeardownPending(_))
+        ));
+        assert_eq!(stopped(), 0);
+        assert!(matches!(
+            admit().await,
+            Ok(super::super::ResumeReservationOutcome::Reserved(_))
+        ));
+        sup.publish_next(id, &crate::acp::state::test_support::prompt("first turn"));
+        sup.retry_pending_teardowns().await;
+        let kinds: Vec<_> = store
+            .replay_from(id, 0)
+            .into_iter()
+            .map(|(_, event)| match event {
+                Event::Stopped { .. } => "stopped",
+                Event::AgentStartupError { .. } => "loss report",
+                _ => "replacement",
+            })
+            .collect();
+        assert_eq!(kinds, ["loss report", "stopped", "replacement"]);
+        assert!(lock_recover(&sup.orphan_stops).is_empty());
     }
 
     /// A worker that goes away with no respawn behind it takes its
@@ -3765,7 +3848,7 @@ mod tests {
         drop(runner);
     }
 
-    fn recovery_test_drain(supervisor: &Supervisor<VecSink>, id: &str) -> Drain<VecSink> {
+    fn recovery_test_drain<S: BroadcastSink>(supervisor: &Supervisor<S>, id: &str) -> Drain<S> {
         Drain {
             session_id: id.into(),
             sink: Arc::clone(&supervisor.sink),
@@ -3773,6 +3856,7 @@ mod tests {
             next_seqs: Arc::clone(&supervisor.next_seqs),
             incompatible_binaries: Arc::clone(&supervisor.incompatible_binaries),
             lifecycle: Arc::clone(&supervisor.lifecycle),
+            orphan_stops: Arc::clone(&supervisor.orphan_stops),
             process_control: Arc::clone(&supervisor.process_control),
             launcher: Arc::clone(&supervisor.launcher),
             notify: Arc::clone(&supervisor.worker_notify),

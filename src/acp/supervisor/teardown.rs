@@ -1750,7 +1750,6 @@ pub(super) async fn settle_sweeping_if_owed<S: BroadcastSink>(
 mod tests {
     use super::super::test_support::*;
     use super::super::Launcher;
-    use super::super::Persisted;
     use super::super::{AcpWorkerState, ResumeKind, ResumeReservationOutcome};
     use super::*;
     use crate::acp::acp_client::{AcpError, SpawnConfig};
@@ -1824,50 +1823,6 @@ mod tests {
                 .collect();
             assert_eq!(stopped, ["user_stopped"], "debt_first: {debt_first}");
             assert!(carried.take().is_empty());
-        }
-    }
-
-    /// Runs `hook` when a `Stopped` is written.
-    struct StoppedHook {
-        inner: Arc<super::super::ChannelSink>,
-        hook: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
-        /// The write the hook ran for is reported as failed.
-        fail_hooked_write: bool,
-    }
-
-    impl BroadcastSink for StoppedHook {
-        fn publish(&self, id: &str, seq: u64, event: &Event) {
-            self.inner.publish(id, seq, event);
-        }
-
-        fn publish_persisted(&self, id: &str, seq: u64, event: &Event) -> bool {
-            if matches!(event, Event::Stopped { .. }) {
-                if let Some(hook) = self.hook.lock().unwrap().take() {
-                    hook();
-                }
-            }
-            self.inner.publish_persisted(id, seq, event)
-        }
-
-        /// Runs the write off the caller's thread, so a hook that blocks it
-        /// does not hold the session's seq lock.
-        fn queue_persisted(&self, id: &str, seq: u64, event: &Event) -> Persisted {
-            let (done, wait) = std::sync::mpsc::channel();
-            let hook = if matches!(event, Event::Stopped { .. }) {
-                self.hook.lock().unwrap().take()
-            } else {
-                None
-            };
-            let fail = hook.is_some() && self.fail_hooked_write;
-            let inner = Arc::clone(&self.inner);
-            let (id, event) = (id.to_string(), event.clone());
-            std::thread::spawn(move || {
-                if let Some(hook) = hook {
-                    hook();
-                }
-                let _ = done.send(!fail && inner.publish_persisted(&id, seq, &event));
-            });
-            Persisted::pending(wait)
         }
     }
 

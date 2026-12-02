@@ -283,7 +283,7 @@ pub struct Supervisor<S: BroadcastSink> {
     /// the debt; the periodic teardown pass retries them. The flag marks a
     /// settle in flight, so one consumer owns each. Never held across another
     /// lock.
-    orphan_stops: std::sync::Mutex<HashMap<String, bool>>,
+    orphan_stops: Arc<std::sync::Mutex<HashMap<String, bool>>>,
     spawn_requests: SpawnRequests,
     next_spawn_request_id: AtomicU64,
     next_stop_request_id: AtomicU64,
@@ -604,7 +604,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             ))),
             restart_requests: Arc::default(),
             next_restart_request_id: AtomicU64::new(1),
-            orphan_stops: std::sync::Mutex::default(),
+            orphan_stops: Arc::default(),
             spawn_requests: Arc::default(),
             next_spawn_request_id: AtomicU64::new(1),
             next_stop_request_id: AtomicU64::new(1),
