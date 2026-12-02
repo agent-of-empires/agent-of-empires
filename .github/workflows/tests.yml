@@ -191,18 +191,24 @@ jobs:
           cargo nextest run --features web,e2e-tests --test e2e --no-tests=fail \
             -E 'test(=live_vt_revocation_e2e::stale_pending_vt_arm_is_fenced_after_disconnect)'
       # Run Web-only regressions omitted by core-rest. Keep e2e-tests to reuse
-      # this leg's artifacts, and filter library tests instead of rerunning
-      # the full suite.
-      - name: Cargo test (web-gated test blocks)
+      # this leg's artifacts. no-tests=fail turns a renamed filter into a
+      # failure instead of a green run that executed nothing.
+      - name: Cargo test (web-gated integration blocks)
         if: matrix.leg == 'web-e2e' && github.event_name != 'push'
         run: |
-          cargo test --features web,e2e-tests \
-            --test integration -- daemon_core_web_optional plugin_install
-          cargo test --features web,e2e-tests --lib -- \
-            server::assets:: tui::dialogs::serve::tests::held_work_leaves_keys_clicks_ticks_and_render_usable \
-            session::config::tests::web_plugin_changes_do_not_cross_lifecycle_transactions \
-            tui::dialogs::serve::render::tests::a_withdrawn_funnel_shows_why_instead_of_a_qr_code \
-            tui::dialogs::serve::render::tests::a_half_published_read_opens_active_with_the_unknown_notice
+          cargo nextest run --features web,e2e-tests --test integration --no-tests=fail \
+            -E 'test(daemon_core_web_optional) | test(plugin_install)'
+      # Pull requests run the web-gated lib tests that core-rest cannot build.
+      - name: Cargo test (web-gated lib blocks)
+        if: matrix.leg == 'web-e2e' && github.event_name == 'pull_request'
+        run: |
+          cargo nextest run --features web,e2e-tests --lib --no-tests=fail \
+            -E 'test(server::assets::) | test(=tui::dialogs::serve::tests::held_work_leaves_keys_clicks_ticks_and_render_usable) | test(=session::config::tests::web_plugin_changes_do_not_cross_lifecycle_transactions) | test(=tui::dialogs::serve::render::tests::a_withdrawn_funnel_shows_why_instead_of_a_qr_code) | test(=tui::dialogs::serve::render::tests::a_half_published_read_opens_active_with_the_unknown_notice)'
+      # The merge queue runs the whole web-featured lib suite, so a test gated
+      # behind `web` cannot be dropped by a stale hand-written list.
+      - name: Cargo test (web lib, full suite)
+        if: matrix.leg == 'web-e2e' && github.event_name == 'merge_group'
+        run: cargo nextest run --features web,e2e-tests --lib --no-tests=fail --no-fail-fast
       # macOS reaches its per-user temp root through a symlink, so a test that
       # compares `TempDir::path()` against a path that has been through
       # `canonicalize()` or a reported cwd passes on Linux and fails there.
