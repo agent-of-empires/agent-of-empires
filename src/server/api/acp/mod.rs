@@ -796,8 +796,9 @@ mod tests {
     }
 
     /// #5977: a Retry from a Stopped row shows `Starting` while its sandbox is prepared, not the
-    /// resume's `Idle`. A failed preparation is the Agent's startup error, and a cancelled one
-    /// puts the `Idle` back as a rollback, which cues nothing.
+    /// resume's `Idle`. A failed preparation is the Agent's startup error; a cancelled one, a
+    /// refusal the response answers, or a failure after a stop puts the `Idle` back as a
+    /// rollback, which cues nothing.
     #[tokio::test]
     #[serial_test::serial]
     async fn a_retry_shows_starting_through_sandbox_preparation() {
@@ -817,11 +818,46 @@ mod tests {
         let project = tempfile::tempdir().unwrap();
         let started = vec![(Stopped, Idle), (Idle, Starting)];
         let failed = vec![(Stopped, Idle), (Idle, Starting), (Starting, Error)];
-        let cancelled = vec![(Stopped, Idle), (Idle, Starting), (Starting, Idle)];
+        let rolled_back = vec![(Stopped, Idle), (Idle, Starting), (Starting, Idle)];
+        fn injected() -> anyhow::Error {
+            anyhow::anyhow!("injected preparation failure")
+        }
+        fn superseded() -> anyhow::Error {
+            crate::session::LifecycleReservationError::Superseded.into()
+        }
+        fn login_required() -> anyhow::Error {
+            crate::session::SandboxLoginRequired {
+                tool: "claude".into(),
+                credential: "/tmp/aoe-5977-credential".into(),
+                profile: None,
+                command: None,
+            }
+            .into()
+        }
         // (case, endpoint, what the preparation does, the row's changes and status, at the gate
-        // for a parked preparation and once settled otherwise, startup errors, pushes)
-        for (case, endpoint, prepare, want_changes, want_status, want_errors, want_pushes) in [
-            ("prepare-delayed", "spawn", "park", &started, Starting, 0, 0),
+        // for a parked preparation and once settled otherwise, startup errors, pushes, the
+        // response's status where it matters). A refusal the handler answers itself, or a stop
+        // that won during preparation, rolls back quietly.
+        for (
+            case,
+            endpoint,
+            prepare,
+            want_changes,
+            want_status,
+            want_errors,
+            want_pushes,
+            want_code,
+        ) in [
+            (
+                "prepare-delayed",
+                "spawn",
+                "park",
+                &started,
+                Starting,
+                0,
+                0,
+                None,
+            ),
             (
                 "prepare-delayed-restart",
                 "restart",
@@ -830,8 +866,18 @@ mod tests {
                 Starting,
                 0,
                 0,
+                None,
             ),
-            ("prepare-failed", "spawn", "fail", &failed, Error, 1, 1),
+            (
+                "prepare-failed",
+                "spawn",
+                "fail",
+                &failed,
+                Error,
+                1,
+                1,
+                None,
+            ),
             (
                 "prepare-failed-restart",
                 "restart",
@@ -840,15 +886,47 @@ mod tests {
                 Error,
                 1,
                 1,
+                None,
             ),
             (
                 "prepare-cancelled",
                 "spawn",
                 "cancel",
-                &cancelled,
+                &rolled_back,
                 Idle,
                 0,
                 0,
+                None,
+            ),
+            (
+                "prepare-superseded",
+                "spawn",
+                "superseded",
+                &rolled_back,
+                Idle,
+                0,
+                0,
+                Some(StatusCode::CONFLICT),
+            ),
+            (
+                "prepare-login-required-restart",
+                "restart",
+                "login",
+                &rolled_back,
+                Idle,
+                0,
+                0,
+                Some(StatusCode::CONFLICT),
+            ),
+            (
+                "prepare-failed-after-stop",
+                "spawn",
+                "stop-then-fail",
+                &rolled_back,
+                Idle,
+                0,
+                0,
+                Some(StatusCode::CONFLICT),
             ),
         ] {
             let id = format!("sess-5977-{case}");
@@ -871,9 +949,13 @@ mod tests {
             .await
             .expect("listener subscribes");
             let mut changes = state.status_tx.subscribe();
-            let gate = (prepare != "fail").then(|| RevertGate::arm(&format!("{id}#prepare")));
-            if prepare == "fail" {
-                fail_next_preparation(&id);
+            let gate = matches!(prepare, "park" | "cancel" | "stop-then-fail")
+                .then(|| RevertGate::arm(&format!("{id}#prepare")));
+            match prepare {
+                "fail" | "stop-then-fail" => fail_next_preparation(&id, injected),
+                "superseded" => fail_next_preparation(&id, superseded),
+                "login" => fail_next_preparation(&id, login_required),
+                _ => {}
             }
             let (launch_state, launch_id) = (state.clone(), id.clone());
             let mut launch = Box::pin(async move {
@@ -888,6 +970,7 @@ mod tests {
                 }
             });
             let mut sent = Vec::new();
+            let mut code = None;
             let status = match gate {
                 Some((gate, parked)) => {
                     tokio::select! {
@@ -901,24 +984,52 @@ mod tests {
                         sent.push(change);
                     }
                     let at_gate = state.instances.read().await[0].status;
-                    if prepare == "cancel" {
-                        drop(launch);
-                        drop(gate);
-                        sent.push(recv(&mut changes, case).await);
-                        state.instances.read().await[0].status
-                    } else {
-                        // What the launch does past its preparation is covered elsewhere.
-                        drop(gate);
-                        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), launch)
-                            .await
-                            .expect("the launch finishes");
-                        at_gate
+                    match prepare {
+                        "cancel" => {
+                            drop(launch);
+                            drop(gate);
+                            sent.push(recv(&mut changes, case).await);
+                            state.instances.read().await[0].status
+                        }
+                        "stop-then-fail" => {
+                            let stop = state
+                                .acp_supervisor
+                                .begin_stop_request(&id, "user_stopped", None, false)
+                                .await;
+                            drop(gate);
+                            let response =
+                                tokio::time::timeout(std::time::Duration::from_secs(10), launch)
+                                    .await
+                                    .expect("the launch finishes");
+                            code = Some(response.status());
+                            sent.push(recv(&mut changes, case).await);
+                            drop(stop);
+                            state.instances.read().await[0].status
+                        }
+                        _ => {
+                            // What the launch does past its preparation is covered elsewhere.
+                            drop(gate);
+                            let _ =
+                                tokio::time::timeout(std::time::Duration::from_secs(10), launch)
+                                    .await
+                                    .expect("the launch finishes");
+                            at_gate
+                        }
                     }
                 }
                 None => {
-                    let _ = launch.await;
-                    while sent.last().map(|c: &StatusChange| c.new) != Some(Error) {
+                    code = Some(launch.await.status());
+                    while sent.len() < want_changes.len() {
                         sent.push(recv(&mut changes, case).await);
+                    }
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        state.runtime.work.drain(),
+                    )
+                    .await
+                    .expect("the rollback finishes");
+                    while let Ok(change) = changes.try_recv() {
+                        sent.push(change);
                     }
                     state.instances.read().await[0].status
                 }
@@ -954,8 +1065,15 @@ mod tests {
                     status,
                     errors,
                     crate::server::push::pushes_for_test(sent),
+                    code.filter(|_| want_code.is_some()),
                 ),
-                (want_changes.clone(), want_status, want_errors, want_pushes),
+                (
+                    want_changes.clone(),
+                    want_status,
+                    want_errors,
+                    want_pushes,
+                    want_code
+                ),
                 "{case}"
             );
         }

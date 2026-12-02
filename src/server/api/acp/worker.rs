@@ -196,6 +196,13 @@ pub async fn spawn_acp(
             .await
         }
     };
+    // A stop that won during preparation is a cancellation, whatever the preparation returned.
+    if spawn_request.cancellation().is_cancelled() {
+        return supervisor_error_response(
+            "spawn cancelled",
+            &SupervisorError::spawn_cancelled(id.clone()),
+        );
+    }
     let (sandbox_info, exclusion) = match ensured {
         Ok(info) => info,
         Err(e) => {
@@ -205,12 +212,6 @@ pub async fn spawn_acp(
             return launch_error_response("sandbox container ensure", &e);
         }
     };
-    if spawn_request.cancellation().is_cancelled() {
-        return supervisor_error_response(
-            "spawn cancelled",
-            &SupervisorError::spawn_cancelled(id.clone()),
-        );
-    }
     let rate_limit_resume_resets_at = rate_limit_resume_probe(&state, &id).await;
     if spawn_request.cancellation().is_cancelled() {
         return supervisor_error_response(
@@ -675,6 +676,13 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
             .await
         }
     };
+    // A stop that won during preparation is a cancellation, whatever the preparation returned.
+    if restart.is_cancelled() {
+        return supervisor_error_response(
+            "restart cancelled by a stop request",
+            &crate::acp::supervisor::SupervisorError::spawn_cancelled(id.clone()),
+        );
+    }
     let (sandbox_info, exclusion) = match ensured {
         Ok(info) => info,
         Err(error) => {
@@ -684,12 +692,6 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
             return launch_error_response("sandbox container ensure", &error);
         }
     };
-    if restart.is_cancelled() {
-        return supervisor_error_response(
-            "restart cancelled by a stop request",
-            &crate::acp::supervisor::SupervisorError::spawn_cancelled(id.clone()),
-        );
-    }
     let request = SpawnRequest {
         launch_admission: Some(crate::acp::supervisor::LaunchAdmission {
             store: native,
