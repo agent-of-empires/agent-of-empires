@@ -795,6 +795,56 @@ mod tests {
         assert_eq!(got, want);
     }
 
+    /// #6085: a Retry from a Stopped row whose launch is refused for an unknown agent answers 400 and
+    /// rolls back to `Idle`, with no startup error: no Agent was started.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_retry_from_stopped_with_an_unknown_agent_rolls_back_quietly() {
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir().unwrap();
+        let id = "sess-6085-unknown-agent";
+        let (launcher, launches) = crate::server::test_support::counting_failing_launcher();
+        let state = errored_retry_state_with(project.path(), id, launcher, None).await;
+        {
+            let mut rows = state.instances.write().await;
+            rows[0].status = crate::session::Status::Stopped;
+            crate::server::test_support::seed_instances_on_disk_for_test("default", rows.clone());
+        }
+        let response = spawn_acp(
+            State(state.clone()),
+            Path(id.into()),
+            Ok(Json(worker::SpawnAcpRequest {
+                agent: Some("no-such-agent".into()),
+                model: None,
+                additional_dirs: Vec::new(),
+                provider_env: Vec::new(),
+            })),
+        )
+        .await
+        .into_response();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            state.runtime.work.drain(),
+        )
+        .await
+        .expect("the rollback finishes");
+        let errors = state
+            .acp_event_store
+            .replay_from(id, 0)
+            .into_iter()
+            .filter(|(_, event)| matches!(event, crate::acp::Event::AgentStartupError { .. }))
+            .count();
+        assert_eq!(
+            (
+                response.status(),
+                state.instances.read().await[0].status,
+                errors,
+                launches.load(std::sync::atomic::Ordering::SeqCst)
+            ),
+            (StatusCode::BAD_REQUEST, crate::session::Status::Idle, 0, 0)
+        );
+    }
+
     /// #5977: a Retry from a Stopped row shows `Starting` while its sandbox is prepared, not the
     /// resume's `Idle`. A failed preparation is the Agent's startup error; a cancelled one, a
     /// refusal the response answers, or a failure after a stop puts the `Idle` back as a
@@ -1119,7 +1169,7 @@ mod tests {
             workspace_root_identity: None,
         });
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![inst.clone()]);
-        let (launcher, _launches) = crate::server::test_support::counting_failing_launcher();
+        let (launcher, launches) = crate::server::test_support::counting_failing_launcher();
         let state =
             crate::server::test_support::build_test_app_state_with_launcher(vec![inst], launcher);
         crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
@@ -1152,14 +1202,26 @@ mod tests {
             .acp_event_store
             .replay_from(id, 0)
             .into_iter()
-            .filter(|(_, event)| matches!(event, crate::acp::Event::AgentStartupError { .. }))
-            .count();
+            .filter_map(|(_, event)| match event {
+                crate::acp::Event::AgentStartupError { message, .. } => Some(message),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
         assert_eq!(
-            (sent, errors),
+            (
+                sent,
+                errors.len(),
+                launches.load(std::sync::atomic::Ordering::SeqCst)
+            ),
             (
                 vec![(Stopped, Idle), (Idle, Starting), (Starting, Error)],
+                1,
                 1
             )
+        );
+        assert!(
+            errors[0].contains("test launcher"),
+            "the error is the launcher's: {errors:?}"
         );
         assert!(
             stored.and_then(|sandbox| sandbox.container_id).is_some(),
