@@ -4982,7 +4982,7 @@ mod tests {
     #[test]
     fn paste_through_a_failed_channel_keeps_its_pane_only_while_it_is_in_the_session() {
         if !crate::tmux::test_helpers::tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         // Also keeps the server up across the kill so the recreated pane gets a new id.
@@ -6398,7 +6398,7 @@ mod tests {
     #[serial_test::serial]
     fn real_tmux_seed_lands_the_cursor_on_the_prompt_at_a_shorter_grid() {
         if crate::tmux::tmux_command().arg("-V").output().is_err() {
-            eprintln!("Skipping test: tmux unavailable");
+            crate::test_require::skip_or_fail("tmux unavailable");
             return;
         }
         let guard = crate::tmux::test_helpers::TmuxTestSession::new("aoe_test_seed_geom");
@@ -6790,7 +6790,7 @@ mod tests {
     #[serial_test::serial]
     fn osc52_shutdown_closes_only_its_own_live_pipe() {
         if !crate::tmux::test_helpers::tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let guard = crate::tmux::test_helpers::TmuxTestSession::new("aoe_test_osc52_replaced");
@@ -6921,7 +6921,7 @@ mod tests {
     #[serial_test::serial]
     fn osc52_shutdown_without_pipe_pid_leaves_a_replacement_open() {
         if !crate::tmux::test_helpers::tmux_available() || which::which("perl").is_err() {
-            eprintln!("Skipping test: tmux or perl not available");
+            crate::test_require::skip_or_fail("tmux or perl not available");
             return;
         }
         let guard = crate::tmux::test_helpers::TmuxTestSession::new("aoe_test_osc52_eof");

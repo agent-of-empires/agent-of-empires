@@ -336,7 +336,7 @@ fn runner_requeues_large_frame_after_stalled_writer() {
         return;
     }
     let Some(python3) = find_python3() else {
-        eprintln!("skipping: python3 not found for large-frame agent");
+        agent_of_empires::test_require::skip_or_fail("python3 not found for large-frame agent");
         return;
     };
 
@@ -481,7 +481,7 @@ fn agent_request_during_session_new_does_not_deadlock_the_runner() {
         return;
     }
     let Some(python3) = find_python3() else {
-        eprintln!("skipping: python3 not found for fake ACP agent");
+        agent_of_empires::test_require::skip_or_fail("python3 not found for fake ACP agent");
         return;
     };
 
@@ -662,7 +662,7 @@ async fn cancelled_attach_reaps_runner_before_replacement_load_fallback() {
         return;
     }
     let Some(python3) = find_python3() else {
-        eprintln!("skipping: python3 not found for fake ACP agent");
+        agent_of_empires::test_require::skip_or_fail("python3 not found for fake ACP agent");
         return;
     };
 
@@ -893,7 +893,7 @@ fn runner_owns_handshake_and_caches_across_attaches() {
         return;
     }
     let Some(python3) = find_python3() else {
-        eprintln!("skipping: python3 not found for fake ACP agent");
+        agent_of_empires::test_require::skip_or_fail("python3 not found for fake ACP agent");
         return;
     };
 
@@ -1228,7 +1228,7 @@ fn runner_forwards_session_error_data_in_handshake_failed() {
         return;
     }
     let Some(python3) = find_python3() else {
-        eprintln!("skipping: python3 not found for fake ACP agent");
+        agent_of_empires::test_require::skip_or_fail("python3 not found for fake ACP agent");
         return;
     };
 
@@ -1818,7 +1818,9 @@ for line in sys.stdin:
 #[test]
 fn runner_native_identity_is_announced_before_callbacks_and_never_reassigned() {
     let Some(python3) = find_python3() else {
-        eprintln!("skipping: python3 not found for native identity protocol agent");
+        agent_of_empires::test_require::skip_or_fail(
+            "python3 not found for native identity protocol agent",
+        );
         return;
     };
     let scratch = Scratch::new("nativeidentity");

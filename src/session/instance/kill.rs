@@ -901,7 +901,7 @@ mod tests {
     #[serial_test::serial]
     fn retitled_session_is_still_resolved_and_torn_down() {
         if crate::tmux::tmux_command().arg("-V").output().is_err() {
-            eprintln!("tmux not available; skipping");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let temp = tempfile::tempdir().unwrap();
@@ -935,10 +935,10 @@ mod tests {
                 "60",
             ])
             .status();
-        if !created.map(|s| s.success()).unwrap_or(false) {
-            eprintln!("tmux new-session failed; skipping");
-            return;
-        }
+        assert!(
+            created.map(|s| s.success()).unwrap_or(false),
+            "tmux new-session failed"
+        );
         crate::tmux::refresh_session_cache();
 
         // The rename that never reached tmux.
@@ -1376,7 +1376,7 @@ mod tests {
             .map(|o| !o.status.success())
             .unwrap_or(true)
         {
-            eprintln!("tmux not available; skipping");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let temp = tempfile::tempdir().unwrap();
@@ -1439,7 +1439,7 @@ mod tests {
             .map(|o| !o.status.success())
             .unwrap_or(true)
         {
-            eprintln!("tmux not available; skipping");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let temp = tempfile::tempdir().unwrap();

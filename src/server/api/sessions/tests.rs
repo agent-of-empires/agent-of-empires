@@ -9053,7 +9053,7 @@ async fn start_rechecks_the_stored_row() {
 #[serial_test::serial]
 async fn send_strips_bracketed_paste_escape_from_captured_snippet() {
     if crate::tmux::tmux_command().arg("-V").output().is_err() {
-        eprintln!("tmux not available; skipping");
+        crate::test_require::skip_or_fail("tmux not available");
         return;
     }
     let _home = crate::session::test_support::isolate_app_dir();
@@ -9081,10 +9081,10 @@ async fn send_strips_bracketed_paste_escape_from_captured_snippet() {
             "cat",
         ])
         .status();
-    if !created.map(|status| status.success()).unwrap_or(false) {
-        eprintln!("tmux new-session failed; skipping");
-        return;
-    }
+    assert!(
+        created.map(|status| status.success()).unwrap_or(false),
+        "tmux new-session failed"
+    );
     let _pane_guard = crate::tmux::test_helpers::TmuxTestSession::from_name(pane.clone());
     let pane_id = crate::tmux::test_helpers::only_pane_id(&pane);
     crate::tmux::test_helpers::wait_for_pane_command(&pane_id, "cat");
@@ -9133,7 +9133,7 @@ async fn send_strips_bracketed_paste_escape_from_captured_snippet() {
 #[serial_test::serial]
 async fn send_refuses_a_live_pane_a_peer_shelved() {
     if crate::tmux::tmux_command().arg("-V").output().is_err() {
-        eprintln!("tmux not available; skipping");
+        crate::test_require::skip_or_fail("tmux not available");
         return;
     }
     let _home = crate::session::test_support::isolate_app_dir();
@@ -9155,10 +9155,10 @@ async fn send_refuses_a_live_pane_a_peer_shelved() {
         let created = crate::tmux::tmux_command()
             .args(["new-session", "-d", "-s", &pane, "sleep", "60"])
             .status();
-        if !created.map(|s| s.success()).unwrap_or(false) {
-            eprintln!("tmux new-session failed; skipping");
-            return;
-        }
+        assert!(
+            created.map(|s| s.success()).unwrap_or(false),
+            "tmux new-session failed"
+        );
         crate::tmux::refresh_session_cache();
         let state = crate::server::test_support::build_test_app_state(vec![inst]);
 

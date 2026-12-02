@@ -1985,7 +1985,7 @@ mod tests {
     fn wait_until_ready_errs_with_pane_tail_when_pane_dies_immediately() {
         let _env = crate::session::test_support::EnvGuard::read_lock();
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 

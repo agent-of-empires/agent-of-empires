@@ -331,7 +331,7 @@ mod tests {
             .status()
             .is_ok_and(|s| s.success());
         if !present {
-            eprintln!("skipping: jq not on PATH");
+            crate::test_require::skip_or_fail("jq not on PATH");
         }
         present
     }

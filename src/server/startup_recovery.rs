@@ -917,7 +917,7 @@ mod tests {
     #[serial_test::serial]
     async fn daemon_recovery_ledger_and_scan_exclude_candidates() {
         if !crate::tmux::is_tmux_available() {
-            eprintln!("skipping daemon_recovery_ledger_and_scan_exclude_candidates: no tmux");
+            crate::test_require::skip_or_fail("no tmux");
             return;
         }
 

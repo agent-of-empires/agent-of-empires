@@ -1649,7 +1649,7 @@ mod tests {
         fn no_tmux() -> bool {
             let missing = crate::tmux::tmux_command().arg("-V").output().is_err();
             if missing {
-                eprintln!("Skipping: tmux not available");
+                crate::test_require::skip_or_fail("tmux not available");
             }
             missing
         }

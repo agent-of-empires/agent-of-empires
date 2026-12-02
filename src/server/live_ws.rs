@@ -3155,7 +3155,7 @@ mod tests {
     fn probe_reports_a_new_pane0_when_the_first_pane_moves_but_stays_capturable() {
         let _home = crate::session::test_support::isolate_app_dir();
         if crate::tmux::tmux_command().arg("-V").output().is_err() {
-            eprintln!("Skipping test: tmux unavailable");
+            crate::test_require::skip_or_fail("tmux unavailable");
             return;
         }
         let session = crate::tmux::test_helpers::TmuxTestSession::new("aoe_test_ws_moved");
@@ -3231,7 +3231,7 @@ mod tests {
     fn probe_sees_clear_history_on_an_idle_pane() {
         let _home = crate::session::test_support::isolate_app_dir();
         if crate::tmux::tmux_command().arg("-V").output().is_err() {
-            eprintln!("Skipping test: tmux unavailable");
+            crate::test_require::skip_or_fail("tmux unavailable");
             return;
         }
         let session = crate::tmux::test_helpers::TmuxTestSession::new("aoe_test_ws_history");
@@ -3284,7 +3284,7 @@ mod tests {
     fn a_failed_probe_cannot_leave_a_pane_cached_outside_its_session() {
         let _home = crate::session::test_support::isolate_app_dir();
         if crate::tmux::tmux_command().arg("-V").output().is_err() {
-            eprintln!("Skipping test: tmux unavailable");
+            crate::test_require::skip_or_fail("tmux unavailable");
             return;
         }
         let session = crate::tmux::test_helpers::TmuxTestSession::new("aoe_test_ws_vanished");
@@ -3359,7 +3359,7 @@ mod tests {
         // cached by the first tmux call and outlive this test's home.
         let _home = crate::session::test_support::isolate_app_dir();
         if crate::tmux::tmux_command().arg("-V").output().is_err() {
-            eprintln!("Skipping test: tmux unavailable");
+            crate::test_require::skip_or_fail("tmux unavailable");
             return;
         }
         let pane = crate::tmux::test_helpers::TmuxTestSession::new("aoe_test_ws_busy");
@@ -3936,7 +3936,7 @@ mod tests {
 
         let _home = crate::session::test_support::isolate_app_dir();
         if crate::tmux::tmux_command().arg("-V").output().is_err() {
-            eprintln!("Skipping test: tmux unavailable");
+            crate::test_require::skip_or_fail("tmux unavailable");
             return;
         }
         let pane = crate::tmux::test_helpers::TmuxTestSession::new("aoe_test_ws_takeover");
@@ -4095,7 +4095,7 @@ mod tests {
 
         let _home = crate::session::test_support::isolate_app_dir();
         if crate::tmux::tmux_command().arg("-V").output().is_err() {
-            eprintln!("Skipping test: tmux unavailable");
+            crate::test_require::skip_or_fail("tmux unavailable");
             return;
         }
         let pane = crate::tmux::test_helpers::TmuxTestSession::new("aoe_test_ws_rearm");
@@ -4328,7 +4328,7 @@ mod tests {
 
         let _home = crate::session::test_support::isolate_app_dir();
         if crate::tmux::tmux_command().arg("-V").output().is_err() {
-            eprintln!("Skipping test: tmux unavailable");
+            crate::test_require::skip_or_fail("tmux unavailable");
             return;
         }
         let pane = crate::tmux::test_helpers::TmuxTestSession::new("aoe_test_ws_rearm_gap");

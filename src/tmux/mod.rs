@@ -5927,7 +5927,7 @@ mod tests {
         // fork per row per frame (~1.7ms each), which is what stalled the
         // Terminal-view list at ~19fps.
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let guard = SessionCacheGuard::capture();
@@ -5961,7 +5961,7 @@ mod tests {
     #[serial_test::serial]
     fn rekey_session_adopts_peer_renamed_pane() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let start_name = Session::generate_name(ID, "Fix login bug");
@@ -5994,7 +5994,7 @@ mod tests {
     #[serial_test::serial]
     fn rekey_session_refreshes_the_status_bar_title() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let start_name = Session::generate_name(ID, "Britons");
@@ -6033,7 +6033,7 @@ mod tests {
     #[serial_test::serial]
     fn rekey_session_reports_false_for_vanished_pane() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         // Keep the isolated tmux server alive after the target is killed, so

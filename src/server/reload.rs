@@ -3055,7 +3055,7 @@ mod tests {
     fn a_proposal_survives_the_tick_that_reloads_its_row_from_disk() {
         let _app = crate::session::test_support::isolate_app_dir();
         if !tmux_available() {
-            eprintln!("skipping: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 
@@ -3247,7 +3247,7 @@ mod tests {
     #[serial_test::serial]
     async fn supplementary_new_generation_stamps_a_visible_idle_observation() {
         if !tmux_available() {
-            eprintln!("skipping: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _home = crate::session::test_support::isolate_app_dir();

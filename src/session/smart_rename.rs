@@ -3074,7 +3074,7 @@ claude = "repo-wrapper"
             .map(|output| output.status.success())
             .unwrap_or(false);
         if !available {
-            eprintln!("Skipping {test}: tmux not available");
+            crate::test_require::skip_or_fail(&format!("{test}: tmux not available"));
         }
         available
     }

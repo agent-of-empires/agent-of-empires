@@ -121,7 +121,7 @@ pub fn tmux_available() -> bool {
 macro_rules! require_tmux {
     () => {
         if !$crate::harness::tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            agent_of_empires::test_require::skip_or_fail("tmux not available");
             return;
         }
     };
@@ -152,7 +152,7 @@ pub fn node_available() -> bool {
 macro_rules! require_node {
     () => {
         if !$crate::harness::node_available() {
-            eprintln!("Skipping test: node not available");
+            agent_of_empires::test_require::skip_or_fail("node not available");
             return;
         }
     };
@@ -168,7 +168,7 @@ pub fn python_available() -> bool {
 macro_rules! require_python3 {
     () => {
         if !$crate::harness::python_available() {
-            eprintln!("Skipping test: python3 not available");
+            agent_of_empires::test_require::skip_or_fail("python3 not available");
             return;
         }
     };
