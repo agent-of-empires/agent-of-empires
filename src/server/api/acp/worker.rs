@@ -746,6 +746,22 @@ pub async fn shutdown_acp(
             if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
+            // A conditional stop claims its turn under the submission guard, as
+            // `POST /stop` does, so a named cancel that holds the guard is never
+            // answered `cancelling` by a claim that may yet be refused.
+            let conditional = condition.if_turn_seq.is_some();
+            let held = if conditional {
+                let Some(held) = state
+                    .session_service
+                    .prompt_submission_for_session(&id)
+                    .await
+                else {
+                    return session_not_found();
+                };
+                Some(held)
+            } else {
+                None
+            };
             let stop_claim = match claim_turn_for_stop(&state, &id, condition.if_turn_seq).await {
                 Ok(claim) => claim,
                 Err(resp) => return resp,
@@ -753,18 +769,23 @@ pub async fn shutdown_acp(
             // Cancelling pending launches and restarts cannot be undone. A conditional
             // stop leaves that to its retirement, which runs after the worker capture
             // has confirmed the turn, so a refused stop cancels nothing.
-            let (_stop_request, cancelled_target) = if condition.if_turn_seq.is_some() {
+            let (_stop_request, cancelled_target) = if conditional {
                 (None, false)
             } else {
                 let request = begin_stop_effects(&state, &id).await;
                 let cancelled = request.cancelled_target();
                 (Some(request), cancelled)
             };
-            let Some(_submission) = state
-                .session_service
-                .prompt_submission_for_session(&id)
-                .await
-            else {
+            let submission = match held {
+                Some(held) => Some(held),
+                None => {
+                    state
+                        .session_service
+                        .prompt_submission_for_session(&id)
+                        .await
+                }
+            };
+            let Some(_submission) = submission else {
                 return if cancelled_target {
                     StatusCode::NO_CONTENT.into_response()
                 } else {
