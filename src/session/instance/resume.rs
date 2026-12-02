@@ -4230,7 +4230,7 @@ exec sleep 60
         let _path = crate::session::test_support::path_prepended(&bin);
         let result = instance.start_with_size_opts(None, true);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !births.exists() {
+        while !std::fs::metadata(&births).is_ok_and(|metadata| metadata.len() > 0) {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the real Native program did not start: {result:?}"
