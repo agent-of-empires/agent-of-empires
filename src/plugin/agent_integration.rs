@@ -574,6 +574,15 @@ pub fn display_command(command: &str) -> String {
     out
 }
 
+/// Whether `integration` of `plugin_id` replaces the bundled support for its tool.
+pub(crate) fn takes_over(plugin_id: &str, integration: &AgentIntegrationContribution) -> bool {
+    let acp_takeover = integration.acp.as_ref().is_some_and(|acp| {
+        super::bundled_agents::contains(&integration.tool) && acp.id == integration.tool
+    });
+    (claims_bundled(integration) || acp_takeover)
+        && aoe_plugin_api::PluginId::new(plugin_id).is_ok_and(|id| id.is_reserved_namespace())
+}
+
 /// Display every declaration without interpreting its contents as terminal control sequences.
 pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution) -> Vec<String> {
     let mut lines = vec![format!(
@@ -588,11 +597,7 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
     if let Some(name) = &integration.display_name {
         lines.push(format!("  display name: {}", display_command(name)));
     }
-    let acp_takeover = integration.acp.as_ref().is_some_and(|acp| {
-        super::bundled_agents::contains(&integration.tool) && acp.id == integration.tool
-    });
-    let takes_over = (claims_bundled(integration) || acp_takeover)
-        && aoe_plugin_api::PluginId::new(plugin_id).is_ok_and(|id| id.is_reserved_namespace());
+    let takes_over = takes_over(plugin_id, integration);
     if let Some(bundled) =
         super::bundled_agents::definition(&integration.tool).filter(|_| takes_over)
     {

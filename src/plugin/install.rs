@@ -7,7 +7,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
-use aoe_plugin_api::agent_integration::{AcpDeclaration, AgentIntegrationContribution};
+use aoe_plugin_api::agent_integration::{AcpDeclaration, AcpEnv, AgentIntegrationContribution};
 use aoe_plugin_api::{BuildStep, PluginId, PluginManifest, RuntimeSpec, UiContribution};
 use serde::{Deserialize, Serialize};
 
@@ -1136,7 +1136,7 @@ pub async fn preview_install(input: &str, dev: bool) -> Result<InstallConsent> {
     let operation = begin_operation()?;
     let p = prepare_install(input, dev, Some(operation)).await?;
     let consent = InstallConsent {
-        id: p.id,
+        id: p.id.clone(),
         version: p.fetched.manifest.version.clone(),
         source: p.persisted_source,
         notice: p.notice,
@@ -1157,7 +1157,7 @@ pub async fn preview_install(input: &str, dev: bool) -> Result<InstallConsent> {
             .iter()
             .map(|s| s.command.join(" "))
             .collect(),
-        agent_integrations: disclosure_integrations(&p.fetched.manifest.agent_integrations),
+        agent_integrations: disclosure_integrations(&p.id, &p.fetched.manifest.agent_integrations),
         sandbox_report_dir: crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER.to_string(),
         fingerprint: p.fingerprint,
     };
@@ -1249,6 +1249,7 @@ struct Prepared {
 /// agent commands carry the display-escaped form rather than the raw bytes.
 /// The runnable command in the manifest is never altered.
 fn disclosure_integrations(
+    plugin_id: &str,
     integrations: &[AgentIntegrationContribution],
 ) -> Vec<AgentIntegrationContribution> {
     integrations
@@ -1259,6 +1260,15 @@ fn disclosure_integrations(
                 out.command = Some(super::agent_integration::display_command(command));
             }
             if let Some(acp) = &mut out.acp {
+                if acp.env == AcpEnv::default()
+                    && super::agent_integration::takes_over(plugin_id, integration)
+                {
+                    if let Some(inherited) =
+                        crate::acp::AgentRegistry::builtin_env_for(&integration.tool)
+                    {
+                        acp.env = inherited;
+                    }
+                }
                 escape_acp(acp);
             }
             out
@@ -1696,7 +1706,7 @@ fn consent_of(p: &Prepared, changelog: UpdateChangelog) -> UpdateConsent {
             .iter()
             .map(|s| s.command.join(" "))
             .collect(),
-        agent_integrations: disclosure_integrations(&p.fetched.manifest.agent_integrations),
+        agent_integrations: disclosure_integrations(&p.id, &p.fetched.manifest.agent_integrations),
         sandbox_report_dir: crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER.to_string(),
         runtime_change: p.runtime_change.clone(),
         trust_downgrade: p.trust_downgrade,
@@ -1852,7 +1862,7 @@ pub fn reapprove_consent(id: &str) -> Result<ReapproveConsent> {
                 id: u.id.clone(),
             })
             .collect(),
-        agent_integrations: disclosure_integrations(&plugin.manifest.agent_integrations),
+        agent_integrations: disclosure_integrations(id, &plugin.manifest.agent_integrations),
         manifest_hash: plugin.manifest_hash.clone(),
     })
 }
@@ -4903,7 +4913,7 @@ mod tests {
             replies: false,
             ..Default::default()
         };
-        let disclosed = disclosure_integrations(std::slice::from_ref(&raw));
+        let disclosed = disclosure_integrations("acme.x", std::slice::from_ref(&raw));
         // The consent that the CLI/TUI/web serialize carries the escaped form.
         assert_eq!(disclosed[0].command.as_deref(), Some("x\\u{202e}tail"));
         // The manifest / launch command stays raw.
@@ -4949,6 +4959,41 @@ mod tests {
     }
 
     #[test]
+    fn disclosure_shows_the_env_a_bundled_takeover_inherits() {
+        let bundled = crate::acp::AgentRegistry::builtin_env_for("claude").unwrap();
+        assert_ne!(bundled, AcpEnv::default());
+        let takeover = |env: AcpEnv| {
+            let mut i = acp_integration();
+            i.tool = "claude".into();
+            let acp = i.acp.as_mut().unwrap();
+            acp.id = "claude".into();
+            acp.env = env;
+            i
+        };
+        let env_of = |plugin: &str, i: &AgentIntegrationContribution| {
+            disclosure_integrations(plugin, std::slice::from_ref(i))[0]
+                .acp
+                .as_ref()
+                .unwrap()
+                .env
+                .clone()
+        };
+        let inherits = takeover(AcpEnv::default());
+        assert_eq!(env_of("aoe.x", &inherits), bundled);
+        assert_eq!(env_of("acme.x", &inherits), AcpEnv::default());
+        let own = takeover(AcpEnv {
+            allowlist: vec!["OWN".into()],
+            ..AcpEnv::default()
+        });
+        assert_eq!(env_of("aoe.x", &own).allowlist, ["OWN"]);
+        assert_eq!(
+            inherits.acp.as_ref().unwrap().env,
+            AcpEnv::default(),
+            "raw manifest stays untouched"
+        );
+    }
+
+    #[test]
     fn disclosure_integrations_escapes_the_acp_declaration_for_display() {
         let mut raw = acp_integration();
         let acp = raw.acp.as_mut().unwrap();
@@ -4956,7 +5001,7 @@ mod tests {
         acp.display_name = "H\u{1b}elper".into();
         acp.env.allowlist.push("K\u{202e}".into());
         acp.adapter.as_mut().unwrap().upstream_pin = "2\u{1b}".into();
-        let disclosed = disclosure_integrations(std::slice::from_ref(&raw));
+        let disclosed = disclosure_integrations("acme.x", std::slice::from_ref(&raw));
         let shown = disclosed[0].acp.as_ref().unwrap();
         assert_eq!(shown.proxy.command, "bin/x\\u{202e}proxy");
         assert_eq!(shown.display_name, "H\\u{1b}elper");
