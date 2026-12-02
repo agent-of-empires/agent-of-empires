@@ -16,7 +16,11 @@ afterEach(() => {
 
 const URL_ = "https://auth.example.com/login?x=1";
 
-function renderCard(url = URL_, onResolve = vi.fn<(r: ElicitationResolution) => Promise<void>>().mockResolvedValue()) {
+function renderCard(
+  url = URL_,
+  onResolve = vi.fn<(r: ElicitationResolution) => Promise<void>>().mockResolvedValue(),
+  stale = false,
+) {
   const elicitation: UrlElicitation = {
     mode: "url",
     nonce: "nonce-1",
@@ -26,7 +30,7 @@ function renderCard(url = URL_, onResolve = vi.fn<(r: ElicitationResolution) => 
     requested_at: "2026-01-01T00:00:00Z",
     resolved: null,
   };
-  render(<UrlElicitationCard elicitation={elicitation} onResolve={onResolve} />);
+  render(<UrlElicitationCard elicitation={elicitation} stale={stale} onResolve={onResolve} />);
   return onResolve;
 }
 
@@ -55,6 +59,25 @@ describe("UrlElicitationCard", () => {
     fireEvent.click(button("Open link"));
     expect(openSpy).toHaveBeenCalledWith(URL_, "_blank", "noopener,noreferrer");
     await waitFor(() => expect(onResolve).toHaveBeenCalledWith({ action: "open" }));
+  });
+
+  it("keeps Open disabled and inert until the first session snapshot, but not Decline", () => {
+    const onResolve = renderCard(URL_, undefined, true);
+    const openButton = button("Open link") as HTMLButtonElement;
+    expect(openButton.disabled).toBe(true);
+    expect(screen.getByText("Waiting for the session state before the link can open.")).toBeTruthy();
+    fireEvent.click(openButton);
+    expect(openSpy).not.toHaveBeenCalled();
+    expect(onResolve).not.toHaveBeenCalled();
+    fireEvent.click(button("Decline"));
+    expect(onResolve).toHaveBeenCalledWith({ action: "decline" });
+  });
+
+  it("opens once the snapshot has arrived", () => {
+    renderCard();
+    expect(screen.queryByText(/Waiting for the session state/)).toBeNull();
+    fireEvent.click(button("Open link"));
+    expect(openSpy).toHaveBeenCalledTimes(1);
   });
 
   it.each(["javascript:alert(1)", "file:///etc/passwd", "/relative/path"])("blocks %s", (url) => {

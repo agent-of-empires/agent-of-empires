@@ -54,6 +54,8 @@ export interface AcpContext {
   hasEverOpened: boolean;
   /** A replay delivered events while the socket was down. */
   replayedWhileDown: boolean;
+  /** The current connection has delivered its first authoritative state snapshot. */
+  snapshotSeen: boolean;
   /** The auto-reconnect backoff is armed between a close and the next dial. */
   reconnecting: boolean;
   retryCount: number;
@@ -240,6 +242,7 @@ export function AcpRuntime({
         status: acp.status,
         hasEverOpened: acp.hasEverOpened,
         replayedWhileDown: acp.replayedWhileDown,
+        snapshotSeen: acp.snapshotSeen,
         reconnecting: acp.reconnecting,
         retryCount: acp.retryCount,
         maxRetries: acp.maxRetries,

@@ -18,6 +18,8 @@ import {
 
 interface Props {
   elicitation: UrlElicitation;
+  /** Pending state may come from the browser cache; Open waits for the first live snapshot. */
+  stale: boolean;
   onResolve: (resolution: ElicitationResolution) => Promise<void>;
 }
 
@@ -31,7 +33,7 @@ function parseWebUrl(raw: string): URL | null {
   }
 }
 
-export function UrlElicitationCard({ elicitation, onResolve }: Props) {
+export function UrlElicitationCard({ elicitation, stale, onResolve }: Props) {
   const offline = useServerDown();
   const [phase, setPhase] = useState<"pending" | "submitting" | "rolled-back">("pending");
   const url = useMemo(() => parseWebUrl(elicitation.url), [elicitation.url]);
@@ -54,12 +56,12 @@ export function UrlElicitationCard({ elicitation, onResolve }: Props) {
 
   const open = useCallback(
     (e: MouseEvent<HTMLButtonElement>) => {
-      if (!url) return;
+      if (!url || stale) return;
       // Synchronous from the click so popup blockers allow it.
       window.open(url.href, "_blank", "noopener,noreferrer");
       void run({ action: "open" }, e.currentTarget);
     },
-    [url, run],
+    [url, stale, run],
   );
 
   const disabled = offline || phase === "submitting";
@@ -87,13 +89,16 @@ export function UrlElicitationCard({ elicitation, onResolve }: Props) {
       </div>
 
       {phase === "rolled-back" && <p className={`${PROMPT_ERROR} pb-1`}>Could not reach the server. Try again.</p>}
+      {stale && (
+        <p className="px-3 pb-1 text-xs text-text-secondary">Waiting for the session state before the link can open.</p>
+      )}
       {offline && <p className={`${PROMPT_ERROR} pb-1`}>{OFFLINE_TITLE}</p>}
 
       <div className="flex items-stretch gap-1.5 border-t border-surface-700/40 p-2">
         <button
           type="button"
-          className={`${PROMPT_PRIMARY} flex-1 ${phase === "submitting" ? "opacity-70 cursor-wait" : disabled || !url ? "opacity-60" : ""}`}
-          disabled={disabled || !url}
+          className={`${PROMPT_PRIMARY} flex-1 ${phase === "submitting" ? "opacity-70 cursor-wait" : disabled || !url || stale ? "opacity-60" : ""}`}
+          disabled={disabled || !url || stale}
           onClick={open}
         >
           {phase === "submitting" ? "Submitting…" : "Open link"}

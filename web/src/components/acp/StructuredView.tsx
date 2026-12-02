@@ -401,7 +401,12 @@ function AcpChrome({
                     );
                   case "url":
                     return (
-                      <UrlElicitationCard key={elicitation.nonce} elicitation={elicitation} onResolve={onResolve} />
+                      <UrlElicitationCard
+                        key={elicitation.nonce}
+                        elicitation={elicitation}
+                        stale={!ctx.snapshotSeen}
+                        onResolve={onResolve}
+                      />
                     );
                 }
               })}

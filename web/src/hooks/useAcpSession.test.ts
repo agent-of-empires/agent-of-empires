@@ -329,6 +329,60 @@ describe("persisted state hydration", () => {
     expect(params.get("projection")).toBe("web");
     expect(params.has("frames")).toBe(false);
   });
+
+  it("reports no snapshot for cached pending state until each dial's first reduced_state", async () => {
+    const sid = "sess-snapshot-gate";
+    const elicitation = {
+      mode: "url" as const,
+      nonce: "n1",
+      message: "Sign in",
+      url: "https://auth.example.com/",
+      elicitation_id: "el-1",
+      requested_at: "2026-01-01T00:00:00Z",
+      resolved: null,
+    };
+    cacheSet(sid, { ...emptyAcpState(), lastSeq: 3, pendingElicitations: [elicitation] });
+    vi.useFakeTimers();
+    FakeWebSocket.closeFiresOnClose = true;
+    const snapshot = {
+      kind: "reduced_state",
+      seq: 3,
+      state: {
+        agent: "claude",
+        model: "m",
+        mode: "default",
+        current_plan: null,
+        in_flight_tool: null,
+        pending_approvals: [],
+        pending_elicitations: [],
+        thinking: null,
+        rate_limit: null,
+        available_commands: [],
+        available_modes: [],
+        current_mode_id: null,
+        turn_active: false,
+        cancelling: false,
+        compacting: false,
+      },
+    };
+    const { result } = render(sid);
+    await flushAsync();
+    sockets[0]!.open();
+    expect(result.current.state.pendingElicitations).toHaveLength(1);
+    expect(result.current.snapshotSeen).toBe(false);
+
+    sockets[0]!.message(snapshot);
+    expect(result.current.snapshotSeen).toBe(true);
+    expect(result.current.state.pendingElicitations).toHaveLength(0);
+
+    sockets[0]!.drop();
+    await act(() => vi.advanceTimersByTimeAsync(acpRetryDelayMs(1)));
+    await flushAsync();
+    sockets[1]!.open();
+    expect(result.current.snapshotSeen).toBe(false);
+    sockets[1]!.message(snapshot);
+    expect(result.current.snapshotSeen).toBe(true);
+  });
 });
 
 describe("lightweight control projection", () => {
