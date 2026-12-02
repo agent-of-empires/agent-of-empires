@@ -541,6 +541,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     ) -> Result<(), SupervisorError> {
         self.shutdown_and_wait_with_pending_cancellation(
             session_id,
+            "user_stopped",
             deadline,
             false,
             Some(target),
@@ -622,6 +623,25 @@ impl<S: BroadcastSink> Supervisor<S> {
             .await
     }
 
+    /// [`Self::shutdown_and_wait`] for a session parked on a usage limit: the
+    /// closing `Stopped` is `rate_limited`, so the park stands.
+    pub(crate) async fn shutdown_parked_and_wait(
+        &self,
+        session_id: &str,
+        deadline: Duration,
+    ) -> Result<(), SupervisorError> {
+        self.cancel_restart_request(session_id).await;
+        self.shutdown_and_wait_with_pending_cancellation(
+            session_id,
+            "rate_limited",
+            deadline,
+            false,
+            None,
+            true,
+        )
+        .await
+    }
+
     /// Internal restart teardown preserves the claim that protects the stop/start sequence.
     pub(crate) async fn shutdown_and_wait_for_restart(
         &self,
@@ -648,6 +668,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     ) -> Result<(), SupervisorError> {
         self.shutdown_and_wait_with_pending_cancellation(
             session_id,
+            "user_stopped",
             deadline,
             delete_adapter_state,
             expected,
@@ -659,6 +680,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     async fn shutdown_and_wait_with_pending_cancellation(
         &self,
         session_id: &str,
+        stop_reason: &str,
         deadline: Duration,
         delete_adapter_state: bool,
         expected: Option<&RetirementTarget>,
@@ -677,7 +699,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         let stopped = self
             .shutdown_with_reason_and_pending_cancellation(
                 session_id,
-                "user_stopped",
+                stop_reason,
                 delete_adapter_state,
                 expected,
                 None,

@@ -17392,6 +17392,85 @@ async fn a_failover_with_no_stop_in_between_launches() {
     assert_eq!(state.instances.read().await[0].tool, "b");
 }
 
+/// A rate-limit park drops its worker handle but leaves the runner alive. Retiring that runner
+/// during the swap must not end the park before the interrupted prompt is continued.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_failover_over_a_leftover_runner_continues_the_interrupted_prompt() {
+    use crate::acp::Event;
+    use crate::process::worker_registry::{self, WorkerRecord};
+
+    let (launcher, _launches) = rate_limited_then_working_launcher(0);
+    let (state, row, _home, _a, _b, _c) = failover_pool_fixture(launcher).await;
+    let events = [
+        Event::UserPromptSent {
+            text: "finish the migration".into(),
+            attachments: Vec::new(),
+            merged_prompt_ids: Vec::new(),
+            prompt_id: None,
+            synthesized: false,
+            origin_plugin: None,
+            origin_session: None,
+            origin: crate::daemon::PromptOrigin::Unknown,
+        },
+        Event::RateLimit {
+            info: crate::acp::state::RateLimitInfo {
+                status: "limited".into(),
+                resets_at: Some(crate::time::Timestamp::now() + crate::time::Duration::days(2)),
+                kind: "weekly".into(),
+            },
+        },
+        Event::Stopped {
+            reason: "rate_limited".into(),
+        },
+    ];
+    let mut head = state.acp_event_store.highest_seq(&row.id);
+    for event in &events {
+        head += 1;
+        state.acp_event_store.record(&row.id, head, event).unwrap();
+    }
+    state.acp_supervisor.hydrate_seqs([(row.id.clone(), head)]);
+    let mut runner = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let record = WorkerRecord::new(
+        row.id.clone(),
+        runner.id(),
+        worker_registry::socket_path_for(&row.id).unwrap(),
+        "claude-agent-acp".into(),
+        "claude".into(),
+        std::env::temp_dir(),
+        None,
+        vec![],
+        vec![],
+        None,
+        None,
+    );
+    runner.kill().unwrap();
+    runner.wait().unwrap();
+    worker_registry::save(&record).unwrap();
+
+    lifecycle::failover_account_swap(&state, &row.id, "b", head, row.lifecycle_generation)
+        .await
+        .expect("nothing moved the row");
+
+    assert!(
+        state
+            .acp_event_store
+            .replay_from(&row.id, head + 1)
+            .iter()
+            .any(|(_, event)| matches!(event, Event::RateLimitAutoResumed { manual: true, .. })),
+        "the swap must continue the parked turn"
+    );
+    let turn = state.instances.read().await[0].pending_initial_turn.clone();
+    assert_eq!(
+        turn.map(|turn| turn.text).as_deref(),
+        Some("finish the migration"),
+        "the interrupted prompt is the next turn"
+    );
+}
+
 /// Every other account limited at `initialize`: attempts stop, and the session stays on A's park.
 #[tokio::test]
 #[serial_test::serial]
