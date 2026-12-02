@@ -696,6 +696,11 @@ impl NativeLease {
         self.cancelled.store(true, Ordering::SeqCst);
     }
 
+    /// True once the native grant this lease was issued under has changed.
+    pub(crate) fn revoked(&self) -> bool {
+        self.grant.load(Ordering::SeqCst) != self.generation
+    }
+
     #[cfg(test)]
     pub(crate) fn valid_for_test() -> Self {
         Self {
