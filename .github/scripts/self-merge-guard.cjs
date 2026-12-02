@@ -266,7 +266,9 @@ async function post(github, context, core, number, sha, codeowners) {
   // Before the reads, so a review landing mid-check makes the result stale.
   const startedAt = new Date().toISOString();
   const { pr, failures } = await check(github, context, number, codeowners);
-  if (pr.head.sha !== sha) {
+  // Re-read so a push during the reads cannot pin this result to `sha`.
+  if (pr.head.sha !== sha ||
+    (await github.rest.pulls.get({ ...context.repo, pull_number: number })).data.head.sha !== sha) {
     core.info(`PR #${number} moved past ${sha}; its push runs the guard.`);
     return;
   }

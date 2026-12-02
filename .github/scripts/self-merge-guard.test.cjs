@@ -189,6 +189,7 @@ test('rerun keeps a trusted guard result on the head', async () => {
     { name: 'posts when only a PR-run copy exists', ...relay, checks: [{ id: 30, run: 3 }], posted: ['failure'] },
     { name: 'posts when no guard ran', ...relay, checks: [], posted: ['failure'] },
     { name: 'posts a pass', ...relay, checks: [], approved: true, posted: ['success'] },
+    { name: 'skips posting when the head moves during the reads', ...relay, checks: [], movesAfter: 1 },
     { name: 'reposts over its own result', ...relay, checks: [{ id: 40, posted: true }, { id: 20, run: 2 }], posted: ['failure'] },
     { name: 'skips a foreign API check', ...relay, checks: [{ id: 50, foreign: true }, { id: 20, run: 2 }], rerun: [20] },
     { name: 'other app ignored', ...relay, checks: [{ id: 20, run: 2, app: 'evil' }], posted: ['failure'] },
@@ -208,13 +209,13 @@ test('rerun keeps a trusted guard result on the head', async () => {
   ];
   for (const { name, event, workflow, checks, prHead = head, draft = false, approved = false,
     latestReviewAt = null, startedAt = '2026-12-02T01:00:00Z', rerun = [], posted = [], polls = 0,
-    warned = false } of cases) {
+    warned = false, movesAfter = Infinity } of cases) {
     const rerunJobs = [];
     const posts = [];
     let clock = 0;
     let slept = 0;
     let warning = null;
-    const reads = {};
+    const reads = { pr: 0 };
     const refusals = {};
     const byJob = id => checks.find(c => c.id === id);
     const workflowRun = runId => {
@@ -236,7 +237,8 @@ test('rerun keeps a trusted guard result on the head', async () => {
       rest: {
         pulls: {
           list: () => {}, listReviews: () => {}, listFiles: () => {},
-          get: async () => ({ data: { user: { login: 'dave' }, title: 'fix: x', head: { sha: prHead }, changed_files: 1 } }),
+          get: async () => ({ data: { user: { login: 'dave' }, title: 'fix: x',
+            head: { sha: ++reads.pr > movesAfter ? old : prHead }, changed_files: 1 } }),
         },
         repos: { getCollaboratorPermissionLevel: async () => ({ data: { permission: 'write' } }) },
         checks: {
