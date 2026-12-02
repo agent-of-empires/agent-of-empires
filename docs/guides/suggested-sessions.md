@@ -53,15 +53,17 @@ Tick the checkbox on each row (or **Select all shown**), then **Start N** in the
 
 ### Auto start
 
-Off by default. In **Settings › Suggestions**, a plugin kind's preset has an **Auto start** switch (the Agent kind has none: sessions can push more suggestions, so no cap would hold). Turning it on asks first: auto start launches an agent on text written by others (issue and PR content) with no human check, and says so again when the preset has Yolo on, since such a kind is never auto started. Pick a per-refresh cap from 1 to 10 (default 3).
+Off by default. In **Settings › Suggestions**, a plugin kind's preset has an **Auto start** switch (the Agent kind has none: sessions can push more suggestions, so no cap would hold), and its kind row says `Auto start · up to N per refresh` while it is on. Turning it on asks first: auto start launches an agent on text written by others (issue and PR content) with no human check, and says so again when the preset has Yolo on, since such a kind is never auto started. Pick a per-refresh cap from 1 to 10 (default 3).
 
-After each provider publish, AoE starts up to the cap of that kind's items that:
+The switch is per kind, not per repo: turning it on covers every source key that kind publishes, so every repo for the GitHub plugin, every mapped Linear team or project, and the Reminders plugin's Start project. Which item starts is still decided per suggestion by the second rule below.
+
+AoE sweeps the kind as soon as you turn the switch on and again after each provider publish, and starts up to the cap of that kind's items that:
 
 - are not stale or dismissed and have no Session linked yet,
-- have exactly one linked Project, need no hooks or MCP review, and use a preset with Yolo off,
+- resolve to exactly one Start project (a linked repo, a mapped Linear team or project, the Reminders plugin's Start project), need no hooks or MCP review, and use a preset with Yolo off,
 - were never auto started before (each item is tried once, even if the start fails).
 
-Nothing runs when you turn the switch on, only after the next publish, and only for a provider that is switched on, and only when the daemon accepts changes (not on a read-only dashboard or in CityHall mode). Items left alone show a "Not auto started: <reason>" note while the switch is on. A failed start keeps "Auto start failed: <reason>. Start it by hand." on the row and is not retried.
+Nothing starts for a provider that is switched off, and nothing starts when the daemon does not accept changes (not on a read-only dashboard or in CityHall mode). Items left alone show a "Not auto started: <reason>" note while the switch is on; turning it off clears it. A failed start keeps "Auto start failed: <reason>. Start it by hand." on the row until you turn the switch off, and is not retried.
 
 ### After starting
 
@@ -162,3 +164,4 @@ In [CityHall mode](web-dashboard.md#cityhall-client-mode) the suggestion routes 
 - **Setup checks failing.** In the setup sheet, follow each failed check's fix text, then **Check again**.
 - **A kind of suggestion is missing.** Its switch under Settings › Suggestions › Kinds, or the whole source, may be off.
 - **Start is greyed out.** Read-only or offline, see above.
+- **Auto start starts nothing.** It needs its Start project linked (a repo, a mapped Linear team or project, the Reminders plugin's Start project), no hooks or MCP review on it, a preset without Yolo, and a provider that is switched on; while the switch is on, the row says which one is missing. Nothing starts before a suggestion is published, so press Refresh.

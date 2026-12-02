@@ -53,7 +53,7 @@ fn needs_nothing(
         Err(error) => return Err(error.to_string()),
     };
     let Some(path) = prefill["project"]["path"].as_str() else {
-        return Err("its repo is not linked to a project".into());
+        return Err("no Project is linked to it".into());
     };
     if prefill["yolo"].as_bool().unwrap_or(false) {
         return Err("its preset runs the agent in YOLO mode, which needs your approval".into());
@@ -62,7 +62,7 @@ fn needs_nothing(
         .as_array()
         .is_some_and(|extras| !extras.is_empty())
     {
-        return Err("more than one project is linked to its repo".into());
+        return Err("more than one Project is linked to it".into());
     }
     let review = super::super::sessions::review_start_trust(profile, std::path::Path::new(path))
         .map_err(|error| error.to_string())?;

@@ -1378,7 +1378,7 @@ async fn auto_start_is_validated_and_leaves_what_needs_the_user_with_a_note() {
         .unwrap()
         .to_string();
     assert!(
-        note.starts_with("Not auto started: ") && note.contains("not linked"),
+        note.starts_with("Not auto started: ") && note.contains("no Project is linked"),
         "{note}"
     );
 
@@ -1418,6 +1418,28 @@ async fn auto_start_is_validated_and_leaves_what_needs_the_user_with_a_note() {
     put(json!({ "provider_id": PROVIDER, "criterion": "assigned", "enabled": false })).await;
     let (_, _, snapshot) = f.call(Method::GET, "/api/suggestions", Value::Null).await;
     assert!(items_by_id(&snapshot)["a"].get("auto_note").is_none());
+}
+
+/// Turning the switch on wakes the sweep, so it runs now rather than waiting
+/// for the next provider publish.
+#[tokio::test]
+#[serial_test::serial]
+async fn turning_auto_start_on_wakes_the_sweep() {
+    let f = fixture();
+    let (status, _, _) = f
+        .call(
+            Method::PUT,
+            "/api/suggestions/auto-start",
+            json!({ "provider_id": PROVIDER, "criterion": "assigned", "enabled": true }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        f.host.wait_suggestions_published(),
+    )
+    .await
+    .expect("turning the switch on wakes the sweep");
 }
 
 #[tokio::test]

@@ -136,7 +136,7 @@ pub(crate) fn auto_candidates(
 }
 
 /// Adds each source's `auto_start` (`null` when off) and, to items auto start
-/// left alone or failed to start, `auto_note`.
+/// left alone or failed to start while it was on, `auto_note`.
 pub(crate) fn attach_auto(
     conn: &Connection,
     profile: &str,
@@ -173,12 +173,11 @@ pub(crate) fn attach_auto(
             provider_id.clone(),
             item["id"].as_str().unwrap_or_default().to_string(),
         );
-        // A skip note only means something while auto start is on for the item's kind.
-        let skip = starts
-            .contains_key(&(provider_id, criterion))
-            .then(|| skips.get(&key))
-            .flatten();
-        if let Some(note) = failures.get(&key).or(skip) {
+        // A note only means something while auto start is on for the item's kind:
+        // turning it off clears a stale failure or skip with it.
+        let on = starts.contains_key(&(provider_id, criterion));
+        let skip = on.then(|| skips.get(&key)).flatten();
+        if let Some(note) = on.then(|| failures.get(&key)).flatten().or(skip) {
             item["auto_note"] = json!(note);
         }
     }
@@ -284,7 +283,8 @@ mod tests {
         );
         assert_eq!(snapshot["items"][1]["auto_note"], "ambiguous");
         set_auto_start(&conn, "p", P, "assigned", None).unwrap();
+        // Turning it off hides the skip and the failure note with it.
         assert!(read(&conn)["items"][1].get("auto_note").is_none());
-        assert!(read(&conn)["items"][0].get("auto_note").is_some());
+        assert!(read(&conn)["items"][0].get("auto_note").is_none());
     }
 }

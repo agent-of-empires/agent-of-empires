@@ -509,7 +509,8 @@ pub async fn update_suggestion_source(
     .into_response()
 }
 
-/// Turns auto start on or off for one kind. It acts from the next refresh on.
+/// Turns auto start on or off for one kind. Turning it on sweeps now, before the
+/// next refresh.
 pub async fn put_suggestion_auto_start(
     State(state): State<Arc<AppState>>,
     body: Result<Json<AutoStartBody>, axum::extract::rejection::JsonRejection>,
@@ -568,12 +569,19 @@ pub async fn put_suggestion_auto_start(
         .await
     };
     match stored {
-        Ok(Ok(())) => Json(json!({
-            "provider_id": body.provider_id,
-            "criterion": body.criterion,
-            "auto_start": body.enabled.then(|| json!({ "cap": cap })),
-        }))
-        .into_response(),
+        Ok(Ok(())) => {
+            if body.enabled {
+                // Wakes the auto-start loop now, so turning the switch on starts
+                // what it can instead of waiting for the next provider publish.
+                host.notify_suggestions_published();
+            }
+            Json(json!({
+                "provider_id": body.provider_id,
+                "criterion": body.criterion,
+                "auto_start": body.enabled.then(|| json!({ "cap": cap })),
+            }))
+            .into_response()
+        }
         Ok(Err(error)) => internal(error),
         Err(error) => internal(error),
     }
