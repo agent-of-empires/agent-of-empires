@@ -82,21 +82,48 @@ function protocolSide(detail: IncompatibleAgentDetail): ProtocolSide {
 
 const protocolLabel = (version: string) => String(protocolNumber(version) ?? version);
 
+interface AoeUpdate {
+  command: string;
+  /** With update checks off, `aoe update` finds nothing to do, and the Daemon skips detecting the install. */
+  checksOff: boolean;
+  nightly: boolean;
+}
+
 /** What updates AoE on the Daemon's machine, by the Update banner's rule; null until the Daemon answers. */
-function useAoeUpdateCommand(enabled: boolean): string | null {
-  const [command, setCommand] = useState<string | null>(null);
+function useAoeUpdate(enabled: boolean): AoeUpdate | null {
+  const [update, setUpdate] = useState<AoeUpdate | null>(null);
   useEffect(() => {
     if (!enabled) return;
     let alive = true;
     void fetchUpdateStatus().then((status) => {
-      if (alive) setCommand(status?.update_command ?? "aoe update");
+      if (!alive) return;
+      setUpdate({
+        command: status?.update_command ?? "aoe update",
+        checksOff: status?.update_check_mode === "off",
+        nightly: /-nightly\./.test(status?.current_version ?? ""),
+      });
     });
     return () => {
       alive = false;
     };
   }, [enabled]);
-  return command;
+  return update;
 }
+
+/** Updates that don't go through the update check, by install method. Cargo and Nix mirror the Daemon's
+ *  CARGO_UPDATE_COMMAND and NIX_UPDATE_COMMAND, Homebrew the upgrade `aoe update` runs (src/update/install.rs);
+ *  an explicit channel skips the check. */
+const manualUpdates = (nightly: boolean) =>
+  [
+    { method: "release", label: "Install script", command: `aoe update --channel ${nightly ? "nightly" : "stable"}` },
+    { method: "homebrew", label: "Homebrew", command: "brew upgrade aoe" },
+    {
+      method: "cargo",
+      label: "Cargo",
+      command: "cargo install --git https://github.com/agent-of-empires/agent-of-empires aoe",
+    },
+    { method: "nix", label: "Nix", command: "nix profile upgrade agent-of-empires" },
+  ] as const;
 
 /** Replaces the chat when the adapter compatibility check refuses the Session:
  *  the steps that fix it from here, or the command to run by hand. */
@@ -111,7 +138,7 @@ export function StartupErrorScreen({
   const side = protocolSide(detail);
   // Check again would restart the adapter against the same AoE, so a newer adapter's only fix is updating AoE.
   const adapterNewer = side === "adapter_newer";
-  const aoeUpdateCommand = useAoeUpdateCommand(adapterNewer);
+  const aoeUpdate = useAoeUpdate(adapterNewer);
   const sandboxed = info?.sandboxed ?? isSandboxed;
   const name = info?.display_name ?? null;
   const stepOneId = useId();
@@ -304,10 +331,28 @@ export function StartupErrorScreen({
                 <Step n={1} title="Update AoE on the Daemon's machine">
                   This AoE speaks ACP protocol {protocolLabel(detail.expected)}, and the adapter speaks{" "}
                   {protocolLabel(detail.received)}.
-                  {aoeUpdateCommand && (
-                    <div className="mt-2">
-                      <CommandBlock {...splitInstallHint(aoeUpdateCommand)} testId="startup-error-aoe-update-command" />
+                  {aoeUpdate?.checksOff ? (
+                    <div className="mt-2 space-y-2" data-testid="startup-error-aoe-update-manual">
+                      <p>
+                        Update checks are off on the Daemon's machine, so <Code>aoe update</Code> finds nothing to do.
+                        Run the line for how AoE was installed:
+                      </p>
+                      {manualUpdates(aoeUpdate.nightly).map(({ method, label, command }) => (
+                        <div key={method}>
+                          {label}
+                          <CommandBlock command={command} testId={`startup-error-aoe-update-${method}`} />
+                        </div>
+                      ))}
                     </div>
+                  ) : (
+                    aoeUpdate && (
+                      <div className="mt-2">
+                        <CommandBlock
+                          {...splitInstallHint(aoeUpdate.command)}
+                          testId="startup-error-aoe-update-command"
+                        />
+                      </div>
+                    )
                   )}
                 </Step>
                 <Step n={2} title="Then restart the Daemon">

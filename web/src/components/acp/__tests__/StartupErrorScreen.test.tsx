@@ -893,6 +893,40 @@ describe("which side a protocol mismatch updates", () => {
     expect(buttons(getByTestId("startup-error-screen"))).not.toContain("Check again");
   });
 
+  // The Daemon's whole answer while update checks are off: no detected install, and `aoe update`, which then
+  // finds nothing to do.
+  const checksOff = (current_version: string) => ({
+    update_check_mode: "off",
+    current_version,
+    latest_version: null,
+    update_available: false,
+    release_url: null,
+    error: null,
+    dismissed_version: null,
+    install_method: "unknown",
+    update_command: "aoe update",
+  });
+  it.each<[string, string, string]>([
+    ["checks off, stable", "1.26.0", "aoe update --channel stable"],
+    ["checks off, nightly", "1.27.0-nightly.20261201", "aoe update --channel nightly"],
+  ])("a newer adapter lists each install's own update: %s", async (label, version, script) => {
+    fetchUpdateStatus.mockResolvedValue(checksOff(version));
+    const { findByTestId, getByTestId, queryByTestId } = await renderScreen(ADAPTER_NEWER);
+    const manual = await findByTestId("startup-error-aoe-update-manual");
+    expect(
+      ["release", "homebrew", "cargo", "nix"].map((m) => getByTestId(`startup-error-aoe-update-${m}`).textContent),
+      label,
+    ).toEqual([
+      script,
+      "brew upgrade aoe",
+      "cargo install --git https://github.com/agent-of-empires/agent-of-empires aoe",
+      "nix profile upgrade agent-of-empires",
+    ]);
+    expect(queryByTestId("startup-error-aoe-update-command"), label).toBeNull();
+    expect(manual.textContent, label).toContain("Update checks are off");
+    expect(getByTestId("startup-error-restart-command").textContent, label).toBe("aoe serve --restart");
+  });
+
   it.each<[string, IncompatibleAgentDetail, string, string]>([
     ["a newer adapter's needs the Daemon restarted", ADAPTER_NEWER, "Daemon restarts", "doesn't need a restart"],
     ["an older adapter's needs none", ADAPTER_OLDER, "doesn't need a restart", "Daemon restarts"],
