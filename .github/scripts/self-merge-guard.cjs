@@ -14,6 +14,8 @@ const LANE_EXCLUDED_TEAMS = ['@agent-of-empires/protected', '@agent-of-empires/r
 // configs decide what the required bot reviews look at.
 const GUARDED_PATHS = ['.github/workflows/self-merge-guard', '.github/scripts/self-merge-guard',
   '.github/rulesets/', '.github/CODEOWNERS', '.coderabbit.yaml', '.tessl-code-review.yml'];
+// Owned by maintainers so they can approve Dependabot bumps, but kept out of the lane.
+const SUPPLY_CHAIN_FILES = ['Cargo.toml', 'Cargo.lock', 'flake.lock'];
 const RERUN_DEADLINE_MS = 4 * 60 * 1000;
 const RERUN_POLL_MS = 10 * 1000;
 const DECISIONS = ['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'];
@@ -84,7 +86,9 @@ function evaluate({ author, title, headSha, reviews, writers, reviewDecision, un
   for (const path of files) {
     const team = GUARDED_PATHS.some(p => path.startsWith(p))
       ? 'the guard itself'
-      : ownersOf(codeowners, path).find(o => LANE_EXCLUDED_TEAMS.includes(o));
+      : SUPPLY_CHAIN_FILES.includes(path)
+        ? 'the supply chain'
+        : ownersOf(codeowners, path).find(o => LANE_EXCLUDED_TEAMS.includes(o));
     if (team) failures.push(`${path} belongs to ${team} and needs approval`);
   }
   return failures;

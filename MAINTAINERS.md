@@ -26,14 +26,18 @@ code-owner review. The author or the approver squash-merges it. No PR needs
 never with `!`) without approval once the `Self-merge guard` check passes:
 CodeRabbit and Tessl have reviewed the head, no review thread is open, no human
 has requested changes, and no changed path belongs to the `protected` or
-`release` team or configures CodeRabbit. Every other PR needs a code-owner approval on its head,
+`release` team, is the root `Cargo.toml`, `Cargo.lock` or `flake.lock`, or
+configures CodeRabbit. Every other PR needs a code-owner approval on its head,
 whoever merges it. Re-run the check after resolving the last thread. The
 rulesets are versioned in [`.github/rulesets/`](.github/rulesets/). Required
 checks live in `main-ci-and-queue.json` because @Seluj78 bypasses
 `main-review.json`, so checks there would be bypassed too.
 
 Protected and release paths are owned by the `protected` and `release` teams, so
-changes there need those teams' approval.
+changes there need those teams' approval. Dependency manifests and lockfiles
+(`web/`, `acp-worker/` and `website/` npm files, the root `Cargo.toml` and
+`Cargo.lock`, and `flake.lock`) belong to `maintainers`, so any maintainer can
+approve a Dependabot bump. Workspace member `Cargo.toml` files stay `protected`.
 
 ## Reviewing
 

@@ -91,7 +91,8 @@ updates:
       interval: "monthly"
       time: "06:00"
       timezone: "Etc/UTC"
-    open-pull-requests-limit: 3
+    # One slot beyond the three groups for the ungrouped pre-1.0 minors.
+    open-pull-requests-limit: 4
     labels:
       - "dependencies"
       - "javascript"
