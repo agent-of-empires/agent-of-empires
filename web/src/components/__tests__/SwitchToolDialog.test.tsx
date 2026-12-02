@@ -63,6 +63,9 @@ describe("SwitchToolDialog", () => {
     expect(screen.getByRole("dialog").textContent).toContain(
       "Switching to another account of the same agent carries this conversation over when it can.",
     );
+    expect(screen.getByRole("dialog").textContent).toContain(
+      "AoE keeps the current agent's saved conversation when it can, so switching back resumes it if that agent supports it.",
+    );
 
     fireEvent.click(screen.getByTestId("switch-tool-option-codex"));
     fireEvent.click(screen.getByTestId("switch-tool-confirm"));

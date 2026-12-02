@@ -118,8 +118,8 @@ export function SwitchToolDialog({
       <p className="text-[13px] text-text-subtle">
         <span className="font-mono text-text-primary">{sessionTitle}</span> restarts on the tool you pick. It resumes
         that agent&apos;s earlier conversation when the agent supports it and AoE saved its context, and starts fresh
-        otherwise. Switching to another account of the same agent carries this conversation over when it can. The
-        current agent&apos;s conversation is kept, so you can switch back to it.
+        otherwise. Switching to another account of the same agent carries this conversation over when it can. AoE keeps
+        the current agent&apos;s saved conversation when it can, so switching back resumes it if that agent supports it.
       </p>
       {isSandboxed && (
         <p data-testid="switch-tool-container-warning" className="mt-2 text-[13px] text-text-subtle">
