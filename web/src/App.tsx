@@ -680,7 +680,7 @@ function AppContent({
     loadTrash,
   });
 
-  useOrphanSweep(sessions, sessionsLoaded && !error, trashedCount);
+  useOrphanSweep(sessions, sessionsLoaded, error, trashedCount);
 
   const pluginUiEntries = usePluginUiEntries();
   const pluginPages = usePluginPages();
