@@ -43,8 +43,8 @@ at once. An installed dashboard that loads with no connection shows the last
 copy of the app it fetched, with that banner, or a page with **Try again** if it
 has none yet. When only the live status stream is down and the Daemon still answers,
 the header says **Live updates are delayed** instead: the session list keeps
-refreshing, but instant status changes and sounds wait for the stream, and
-**Reconnect** retries it without reloading the page. A save acknowledgement alone does not
+refreshing, and status changes and their sounds follow that refresh rather than
+arriving at once. **Reconnect** retries the stream without reloading the page. A save acknowledgement alone does not
 clear a cancelled notification choice; it is reconciled against the
 affected session's canonical mutation result.
 

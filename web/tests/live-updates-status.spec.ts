@@ -138,4 +138,31 @@ test.describe("Live updates delayed", () => {
     await popover.getByRole("button", { name: "Dismiss" }).click();
     await expect(dot).toHaveCount(0);
   });
+
+  test("on a 320px phone the popover fits, takes taps, and keeps keyboard focus in the header", async ({ page }) => {
+    await page.setViewportSize({ width: 320, height: 640 });
+    await streamRefused(page);
+    await page.goto("/");
+    const dot = page.getByRole("button", { name: TEXT });
+    await expect(dot).toBeVisible({ timeout: SHOWN_WITHIN });
+    await dot.click();
+    const popover = page.getByRole("dialog", { name: TEXT });
+    const box = (await popover.boundingBox())!;
+    expect(box.x).toBeGreaterThanOrEqual(0);
+    expect(box.x + box.width).toBeLessThanOrEqual(320);
+    // Its text is not pointer-transparent, so a tap there is not an outside tap.
+    await popover.getByText(TEXT).click();
+    await expect(popover).toBeVisible();
+
+    await popover.getByRole("button", { name: "Reconnect" }).focus();
+    await page.keyboard.press("Escape");
+    await expect(popover).toHaveCount(0);
+    await expect(dot).toBeFocused();
+
+    await dot.press("Enter");
+    await popover.getByRole("button", { name: "Dismiss" }).focus();
+    await page.keyboard.press("Enter");
+    await expect(dot).toHaveCount(0);
+    expect(await page.evaluate(() => document.activeElement?.closest("header") !== null)).toBe(true);
+  });
 });

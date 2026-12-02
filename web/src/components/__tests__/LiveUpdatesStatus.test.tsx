@@ -1,9 +1,11 @@
 // @vitest-environment jsdom
 
+import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, renderHook, screen, within } from "@testing-library/react";
 
 import { stubMatchMedia } from "../../hooks/__tests__/fixtures";
+import { useKeyboardShortcuts, type ShortcutActions } from "../../hooks/useKeyboardShortcuts";
 import { LiveUpdatesStatus } from "../LiveUpdatesStatus";
 
 afterEach(() => {
@@ -56,5 +58,53 @@ describe("LiveUpdatesStatus", () => {
     fireEvent.keyDown(document, { key: "Escape" });
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(document.activeElement).toBe(dot);
+  });
+
+  // Dismiss removes the notice, as App stops rendering it; focus must not fall to the page body.
+  function HeaderWithNotice() {
+    const [shown, setShown] = useState(true);
+    return (
+      <header>
+        <button type="button">Before</button>
+        {shown && <LiveUpdatesStatus onReconnect={() => {}} onDismiss={() => setShown(false)} />}
+        <button type="button">More</button>
+      </header>
+    );
+  }
+
+  it.each([
+    ["wide", true],
+    ["phone", false],
+  ])("%s: dismissing from the keyboard hands focus to the next header control", (_label, wide) => {
+    if (wide) stubMatchMedia(true, "(min-width: 768px)");
+    render(<HeaderWithNotice />);
+    if (!wide) fireEvent.click(screen.getByRole("button", { name: "Live updates are delayed" }));
+    const dismiss = screen.getByRole("button", { name: "Dismiss" });
+    dismiss.focus();
+    fireEvent.click(dismiss);
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "More" }));
+  });
+
+  it("phone: Reconnect closes the popover and keeps focus on the dot", () => {
+    renderStatus(false);
+    const dot = screen.getByRole("button", { name: "Live updates are delayed" });
+    fireEvent.click(dot);
+    const reconnect = screen.getByRole("button", { name: "Reconnect" });
+    reconnect.focus();
+    fireEvent.click(reconnect);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.activeElement).toBe(dot);
+  });
+
+  it("phone: Escape in the open popover is its own, not the app's", () => {
+    const onEscape = vi.fn();
+    renderHook(() => useKeyboardShortcuts(() => ({ onEscape }) as unknown as ShortcutActions, true));
+    renderStatus(false);
+    const dot = screen.getByRole("button", { name: "Live updates are delayed" });
+    fireEvent.click(dot);
+    fireEvent.keyDown(screen.getByRole("button", { name: "Reconnect" }), { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(onEscape).not.toHaveBeenCalled();
   });
 });
