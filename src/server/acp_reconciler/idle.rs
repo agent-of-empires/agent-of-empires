@@ -725,13 +725,11 @@ mod tests {
                             Some(
                                 tokio::time::timeout(std::time::Duration::from_secs(10), async {
                                     loop {
-                                        if let Some(receipt) = state
-                                            .session_service
-                                            .mark_idle_dormant(&id, native_scope.clone())
-                                            .await
-                                            .unwrap()
-                                        {
-                                            break receipt;
+                                        match state.session_service.mark_idle_dormant(&id, native_scope.clone()).await {
+                                            Ok(Some(receipt)) => break receipt,
+                                            Ok(None) => {}
+                                            Err(error) if error.is::<crate::process::worker_registry::RegistryBusy>() => {}
+                                            Err(error) => panic!("idle mark failed: {error:#}"),
                                         }
                                         tokio::task::yield_now().await;
                                     }

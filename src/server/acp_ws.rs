@@ -2459,7 +2459,15 @@ mod tests {
                     .await
                     .unwrap();
                 let owner = current.owner.unwrap();
-                let original_record = worker_registry::load_strict(&id).unwrap().unwrap();
+                let original_record = worker_registry::registry_lock_until(
+                    &id,
+                    tokio::time::Instant::now() + std::time::Duration::from_secs(3),
+                )
+                .await
+                .unwrap()
+                .record()
+                .unwrap()
+                .unwrap();
                 assert_eq!(Some(owner), live.client.connected_runner());
                 assert!(owner.birth_fingerprint.is_some());
                 assert!(
