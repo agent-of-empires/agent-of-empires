@@ -50,7 +50,7 @@ describe("buildSettingsSearchIndex", () => {
     expect(index.find((h) => h.section === "sandbox")?.tab).toBe("sandbox");
   });
 
-  it("indexes diff, skills and telemetry fields on their own pages, as the palette does", () => {
+  it("omits diff, skills and telemetry fields: their pages render no schema control to focus", () => {
     const index = settings(
       buildSettingsSearchIndex(
         [
@@ -61,7 +61,7 @@ describe("buildSettingsSearchIndex", () => {
         [tab("diff", "Diff"), tab("skills", "Skills"), tab("telemetry", "Telemetry")],
       ),
     );
-    expect(index.map((h) => `${h.section}:${h.tab}`)).toEqual(["diff:diff", "skills:skills", "telemetry:telemetry"]);
+    expect(index).toEqual([]);
   });
 
   it("honors a known web_tab and falls back to the section tab for an unknown one", () => {

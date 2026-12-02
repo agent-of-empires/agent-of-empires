@@ -3,6 +3,7 @@ import { fetchProfiles, fetchSettings, getSettingsSchema, updateSettings } from 
 import { reportError, reportInfo } from "../lib/toastBus";
 import type { CommandAction } from "../components/command-palette/types";
 import { tabOf } from "../components/settings/settingsSearchIndex";
+import { isTabId } from "../components/settings/settingsTabs";
 import type { SettingsFieldDescriptor } from "../lib/types";
 
 interface Args {
@@ -44,7 +45,8 @@ export function useSettingsCommands({ open, readOnly, onOpenSettingsTab }: Args)
     const actions: CommandAction[] = [];
     for (const f of schema) {
       if (f.web_write.policy === "local_only") continue;
-      const tab = tabOf(f);
+      // Bespoke pages (diff, skills, telemetry) are not in the search index but the palette still opens them.
+      const tab = tabOf(f) ?? (isTabId(f.section) ? f.section : undefined);
 
       const sectionValues = (values[f.section] ?? {}) as Record<string, unknown>;
       const current = sectionValues[f.field];
