@@ -28,10 +28,16 @@ permissions:
 jobs:
   rerun:
     name: Re-run self-merge guard
+    # A comment run that would do nothing must not enter its PR's group, where
+    # it could replace a pending relay run, so the lane test is repeated here;
+    # keep it in step with SELF_MERGER and LANE_LABEL in the script. A CI run
+    # that replaces a relay run still sees the review through needsGuard().
     if: >-
       github.event_name == 'schedule' ||
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
       (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
+        github.event.issue.user.login == 'Seluj78' &&
+        contains(github.event.issue.labels.*.name, 'self-merge') &&
         github.event.comment.user.login == 'coderabbitai[bot]' &&
         github.event.sender.login == 'coderabbitai[bot]') ||
       github.event.workflow_run.event == 'pull_request' ||

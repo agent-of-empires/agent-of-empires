@@ -43,8 +43,9 @@ by the PR it checks. An unlabeled PR that @Seluj78 enqueues passes at PR level,
 and the merge queue rejects it without that approval.
 
 Resolving a thread fires no event, so after resolving the last one, run the
-`Self-merge guard rerun` workflow by hand: it re-checks every open labeled PR.
-Editing the PR or submitting a review also refreshes the check.
+`Self-merge guard rerun` workflow by hand on `main` (other branches skip it):
+it re-checks every open labeled PR. Editing the PR or submitting a review also
+refreshes the check.
 
 The rulesets are versioned in [`.github/rulesets/`](.github/rulesets/).
 Required checks live in `main-ci-and-queue.json` because @Seluj78 bypasses

@@ -12,13 +12,14 @@
 // advisory: only its unresolved threads count, like anyone's.
 const fs = require('node:fs');
 
+// self-merge-guard-rerun.yml repeats these two in its job condition.
 const SELF_MERGER = 'Seluj78';
 const CHECK_NAME = 'Self-merge guard';
 const WORKFLOW_PATH = '.github/workflows/self-merge-guard.yml';
 const CODERABBIT = 'coderabbitai[bot]';
 // The commit CodeRabbit's summary comment says it reviewed.
 const COVERAGE = /<!-- final_review_risk_coverage:(\{.*\}) -->/;
-const LANE_LABEL = 'self-merge';
+const LANE_LABEL = 'self-merge'; // See SELF_MERGER.
 const LANE_TITLE = /^(fix|test|docs)(\([^()\s]+\))?: \S/;
 const WRITE_PERMISSIONS = new Set(['admin', 'maintain', 'write']);
 const LANE_EXCLUDED_TEAMS = ['@agent-of-empires/protected', '@agent-of-empires/release'];
