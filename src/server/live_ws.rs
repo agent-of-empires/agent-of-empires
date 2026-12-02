@@ -635,6 +635,11 @@ fn plan_patch<'a>(
     Some(changed)
 }
 
+/// Only the size owner of a writable connection may type or paste.
+fn input_allowed(read_only: bool, is_owner: bool) -> bool {
+    !read_only && is_owner
+}
+
 /// JSON control frame telling the client whether it currently owns the
 /// session's size (and may resize/type) or is a read-only viewer. A non-owner
 /// also learns which kind of window holds the lock, unless the lock still
@@ -2069,9 +2074,8 @@ async fn handle_live_ws_inner(
                     Some(Ok(Message::Binary(data))) => {
                         // Only the size owner may type; a non-owner is a
                         // read-only viewer until it explicitly takes over.
-                        if read_only
-                            || data.is_empty()
-                            || !settings.is_owner.load(Ordering::Relaxed)
+                        if data.is_empty()
+                            || !input_allowed(read_only, settings.is_owner.load(Ordering::Relaxed))
                         {
                             continue;
                         }
@@ -2258,7 +2262,7 @@ async fn handle_live_ws_inner(
                                 }
                             }
                             LiveClientMessage::Paste { text, submit } => {
-                                if read_only || !settings.is_owner.load(Ordering::Relaxed) {
+                                if !input_allowed(read_only, settings.is_owner.load(Ordering::Relaxed)) {
                                     continue;
                                 }
                                 let text = paste_payload(text, submit);
@@ -2654,6 +2658,22 @@ mod tests {
                 observer_retry_due(snapshot, missing, since_last),
                 due,
                 "{snapshot} {missing} {since_last:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn input_needs_a_writable_owner() {
+        for (read_only, is_owner, allowed) in [
+            (false, true, true),
+            (false, false, false),
+            (true, true, false),
+            (true, false, false),
+        ] {
+            assert_eq!(
+                input_allowed(read_only, is_owner),
+                allowed,
+                "{read_only} {is_owner}"
             );
         }
     }
