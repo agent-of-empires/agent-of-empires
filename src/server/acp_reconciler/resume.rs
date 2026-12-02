@@ -526,16 +526,8 @@ pub(super) async fn resume_one(state: Arc<AppState>, mut target: ResumeTarget) -
     ResumeOutcome::SpawnFinished
 }
 
-async fn seed_in_flight_status(state: &AppState, id: &str) {
-    let Some(projected) =
-        crate::server::acp_events::folded_sidebar_status(&state.session_service, id).await
-    else {
-        return;
-    };
-    let mut instances = state.instances.write().await;
-    if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {
-        crate::server::acp_events::apply_status_seed(inst, projected, &state.status_tx);
-    }
+pub(crate) async fn seed_in_flight_status(state: &AppState, id: &str) {
+    crate::server::acp_events::seed_owned_acp_status(state, id).await;
 }
 
 /// Publishes a startup error for a real spawn failure of a still-present session.
@@ -1075,6 +1067,41 @@ mod tests {
     use super::super::test_fixtures::test_state;
     use super::*;
     use std::time::Duration;
+
+    /// A legacy turn end cannot settle a Retry without a current native owner.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_seed_without_owned_evidence_leaves_retry_starting() {
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let mut inst = Instance::new("seed", "/tmp/aoe-5921-seed");
+        inst.view = crate::session::View::Structured;
+        inst.status = crate::session::Status::Error;
+        let id = inst.id.clone();
+        let state = crate::server::test_support::build_test_app_state(vec![inst]);
+        let stopped = || crate::acp::Event::Stopped {
+            reason: "end_turn".into(),
+        };
+        let metadata = crate::acp::event_sender::EventMetadata::history();
+        state
+            .acp_event_store
+            .record(&id, 1, &stopped(), &metadata)
+            .unwrap();
+        state.acp_supervisor.hydrate_seqs([(id.clone(), 1)]);
+        crate::server::acp_events::RetryStartingGuard::begin(&state, &id, 0)
+            .await
+            .expect("an Error row starts")
+            .disarm();
+        state
+            .acp_event_store
+            .record(&id, 2, &stopped(), &metadata)
+            .unwrap();
+        seed_in_flight_status(&state, &id).await;
+        assert_eq!(
+            state.instances.read().await[0].status,
+            crate::session::Status::Starting
+        );
+        assert!(state.retry_starting.lock().unwrap().contains_key(&id));
+    }
 
     #[tokio::test]
     #[serial_test::serial]

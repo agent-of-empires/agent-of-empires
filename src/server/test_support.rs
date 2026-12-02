@@ -324,6 +324,7 @@ pub(crate) fn build_test_app_state_with_event_capacity(
             crate::session::smart_rename::MAX_CONCURRENT,
         ),
         summary_inflight: std::sync::Mutex::new(std::collections::HashSet::new()),
+        retry_starting: std::sync::Mutex::new(std::collections::HashMap::new()),
         summary_semaphore: tokio::sync::Semaphore::new(
             crate::session::conversation_summary::MAX_CONCURRENT,
         ),
@@ -630,6 +631,23 @@ pub(crate) fn counting_failing_launcher() -> (
         })
     });
     (launcher, launches)
+}
+
+/// A launcher that hands back a fake worker that accepts commands, keeping the
+/// event senders alive so the drains never see a close.
+#[cfg(test)]
+pub(crate) fn succeeding_launcher() -> crate::acp::supervisor::Launcher {
+    let senders: Arc<std::sync::Mutex<Vec<crate::acp::event_sender::EventSender>>> =
+        Default::default();
+    Arc::new(move |_config, id| {
+        let senders = Arc::clone(&senders);
+        Box::pin(async move {
+            let (client, tx, _cmds) =
+                crate::acp::acp_client::AcpClient::fake_for_test_cmd_recording(id);
+            senders.lock().unwrap().push(tx);
+            Ok(client)
+        })
+    })
 }
 
 /// Fail writes to this profile's sessions file while retaining readable rows.

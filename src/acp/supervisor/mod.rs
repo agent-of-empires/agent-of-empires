@@ -268,6 +268,9 @@ pub struct Supervisor<S: BroadcastSink> {
     registry: Arc<Mutex<AgentRegistry>>,
     workers: Workers,
     next_seqs: Arc<SeqMap>,
+    /// Per session, the epoch last installed and the seq its install published through for the
+    /// worker it replaced, before the new worker's own events.
+    retired_through: std::sync::Mutex<HashMap<String, (u64, u64)>>,
     /// Owner of every runner epoch. Lock order: `workers` before `lifecycle`.
     lifecycle: Arc<std::sync::Mutex<LifecycleTable>>,
     /// Explicit restart requests currently operating on each session.
@@ -705,6 +708,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             registry: Arc::new(Mutex::new(AgentRegistry::with_defaults())),
             workers: Arc::default(),
             next_seqs: Arc::default(),
+            retired_through: std::sync::Mutex::default(),
             lifecycle: Arc::new(std::sync::Mutex::new(LifecycleTable::new(
                 crate::time::Timestamp::now().as_millis().max(1) as u64,
             ))),
@@ -854,6 +858,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             })?;
         lock_recover(&self.startup_requeues).remove(session_id);
         lock_recover(&self.respawned_in_place).remove(session_id);
+        lock_recover(&self.retired_through).remove(session_id);
         Ok(())
     }
 
@@ -911,6 +916,27 @@ impl<S: BroadcastSink> Supervisor<S> {
         mutation()
     }
 
+    /// The last seq allocated for the session, 0 before any. Sequence locks do not
+    /// cover store I/O or writer waits.
+    pub(crate) fn latest_seq(&self, session_id: &str) -> u64 {
+        loop {
+            let slot = lock_recover(&self.next_seqs).get(session_id).cloned();
+            let Some(slot) = slot else {
+                return 0;
+            };
+            let sequence = lock_recover(&slot);
+            if !sequence.retired {
+                return sequence.seq;
+            }
+        }
+    }
+
+    /// The `(epoch, seq)` the session's last install published through for the worker it
+    /// replaced. Takes only its own lock, so it is safe under other locks.
+    pub(crate) fn retired_through(&self, session_id: &str) -> Option<(u64, u64)> {
+        lock_recover(&self.retired_through).get(session_id).copied()
+    }
+
     /// The running epoch, for a caller that must stop only that epoch.
     pub(crate) fn running_lease(&self, session_id: &str) -> Option<Lease> {
         lock_recover(&self.lifecycle)
@@ -921,6 +947,14 @@ impl<S: BroadcastSink> Supervisor<S> {
     /// Whether this session has a worker up or coming up.
     pub async fn is_running(&self, session_id: &str) -> bool {
         lock_recover(&self.lifecycle).is_running(session_id)
+    }
+
+    pub(crate) async fn is_current_worker_generation(&self, id: &str, generation: u64) -> bool {
+        self.workers
+            .lock()
+            .await
+            .get(id)
+            .is_some_and(|worker| worker.lease.epoch() == generation)
     }
 
     /// Automatic respawns retain the originating launch; a new launch supersedes it.
@@ -1223,7 +1257,7 @@ fn with_session_sequence<T>(
     session_id: &str,
     publish: impl FnOnce(&Arc<std::sync::Mutex<SessionSequence>>, &mut u64) -> T,
 ) -> T {
-    // Both store I/O and waiters leave the async worker while publication is serialized.
+    // Wait off the async worker, but hold sequence custody only for allocation.
     sink::blocking_io(|| loop {
         let slot = sequence_slot(next_seqs, session_id);
         let mut sequence = lock_recover(&slot);

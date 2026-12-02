@@ -28,6 +28,37 @@ use crate::session::mcp::mcp_model::{McpProvenance, ResolvedMcpServer};
 use crate::session::SandboxInfo;
 use tokio_util::sync::CancellationToken;
 
+/// Classify cleanup frames as retired until the installing worker starts its drain.
+struct RetiredPublicationFence<'a, S: BroadcastSink> {
+    supervisor: &'a Supervisor<S>,
+    session_id: &'a str,
+    epoch: u64,
+}
+
+impl<'a, S: BroadcastSink> RetiredPublicationFence<'a, S> {
+    fn new(supervisor: &'a Supervisor<S>, session_id: &'a str, epoch: u64) -> Self {
+        lock_recover(&supervisor.retired_through).insert(session_id.to_owned(), (epoch, u64::MAX));
+        Self {
+            supervisor,
+            session_id,
+            epoch,
+        }
+    }
+}
+
+impl<S: BroadcastSink> Drop for RetiredPublicationFence<'_, S> {
+    fn drop(&mut self) {
+        let cutoff = self.supervisor.latest_seq(self.session_id);
+        if let Some((epoch, seq)) =
+            lock_recover(&self.supervisor.retired_through).get_mut(self.session_id)
+        {
+            if *epoch == self.epoch {
+                *seq = cutoff;
+            }
+        }
+    }
+}
+
 /// Immutable intent captured before queueing. It is not native RPC permission.
 pub(crate) struct LiveFreshProposal {
     workers: std::sync::Weak<Mutex<std::collections::HashMap<String, WorkerHandle>>>,
@@ -703,6 +734,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             .await
     }
 
+    /// Reserve against the caller's observed stop, optionally under its restart claim.
     pub(crate) async fn reserve_spawn_with_restart(
         &self,
         session_id: &str,
@@ -1623,6 +1655,10 @@ impl<S: BroadcastSink> Supervisor<S> {
             match outcome {
                 Some(Ok(())) if recovery.is_some() => break workers,
                 Some(Ok(())) => {
+                    // Retire orphaned requests and trackers before opening the new drain.
+                    // Status readers must ignore those frames even before the cutoff is known.
+                    let retirement_fence =
+                        RetiredPublicationFence::new(self, session_id, lease.epoch());
                     // Read fences need the writer, whose earlier SDK items may need workers.
                     // Keep installation custody, then recheck the exact lease and registry.
                     drop(workers);
@@ -1660,6 +1696,12 @@ impl<S: BroadcastSink> Supervisor<S> {
                             Ok((Vec::new(), Vec::new()))
                         },
                     );
+                    #[cfg(test)]
+                    crate::server::acp_events::retry_test_gate::RevertGate::wait(&format!(
+                        "{session_id}#retire"
+                    ))
+                    .await;
+                    drop(retirement_fence);
                 }
                 Some(Err(refusal)) => {
                     drop(workers);
@@ -1785,6 +1827,11 @@ impl<S: BroadcastSink> Supervisor<S> {
                     }
                 }
                 if let Some(mode_id) = mode.as_deref() {
+                    #[cfg(test)]
+                    crate::server::acp_events::retry_test_gate::RevertGate::wait(&format!(
+                        "{label}#mode"
+                    ))
+                    .await;
                     let restored = async {
                         if mode_waits_for_native {
                             client.wait_until_usable().await?;
@@ -2696,7 +2743,7 @@ async fn prepare_establishment(
             Ok(())
         };
         store
-            .commit(&mut mutation)
+            .commit_launch_metadata(&mut mutation)
             .map_err(|error| admission_error(error, &id))?;
         let (attempt, row) = prepared.ok_or_else(|| {
             admission_error(
@@ -4151,13 +4198,11 @@ time.sleep(60)
                 .await;
             let _purge = purging.then(|| supervisor.fence_spawn_admission(id));
             let result = supervisor
-                .begin_resume_with_restart_claim(
+                .reserve_spawn_with_restart(
                     id,
                     ResumeKind::SpawnFirst,
                     crate::process::worker_registry::ResumeAuthority::Explicit,
-                    None,
                     Some(&restart),
-                    None,
                     None,
                 )
                 .await;
@@ -4165,7 +4210,7 @@ time.sleep(60)
                 assert!(matches!(result, Err(SupervisorError::PurgeInProgress(_))));
                 assert_eq!(supervisor.worker_state(id).await, AcpWorkerState::Absent);
             } else {
-                assert!(matches!(result, Ok(Some(_))));
+                assert!(result.is_ok());
             }
         }
     }
