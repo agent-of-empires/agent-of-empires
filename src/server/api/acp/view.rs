@@ -1630,20 +1630,22 @@ async fn terminal_handoff_request(
             let attesting = attest_after_container.then(|| launching.clone());
             match crate::acp::sandbox::ensure_container_for_session(store, launching, launch).await
             {
-                Ok((_, launch)) => {
-                    drop(launch);
-                    if let Some(launching) = attesting {
-                        let attested = tokio::task::spawn_blocking(move || {
-                            launching.terminal_resume_attested()
-                        })
-                        .await
-                        .unwrap_or(false);
-                        if !attested {
-                            return terminal_refusal(
-                                TerminalSwitchReason::ResumeUnverifiable,
-                                &agent,
-                            );
+                Ok((info, launch)) => {
+                    // Under the launch exclusion, against the workdir the build pinned.
+                    let attested = match attesting {
+                        Some(mut launching) => {
+                            launching.sandbox_info = info;
+                            tokio::task::spawn_blocking(move || {
+                                launching.terminal_resume_attested()
+                            })
+                            .await
+                            .unwrap_or(false)
                         }
+                        None => true,
+                    };
+                    drop(launch);
+                    if !attested {
+                        return terminal_refusal(TerminalSwitchReason::ResumeUnverifiable, &agent);
                     }
                 }
                 Err(error) if error.is::<crate::session::DestinationContainerDeferred>() => {}
@@ -4888,6 +4890,67 @@ mod tests {
             .unwrap();
         assert_eq!(stored.view, View::Structured);
         assert!(stored.terminal_handoff.is_none());
+        Ok(())
+    }
+
+    /// A sandboxed Codex row resuming `sid`, whose workdir pin predates the field.
+    fn legacy_codex_sandbox_row(project: &std::path::Path, sid: &str) -> Instance {
+        let mut row = structured_claude_row("legacy sandbox", project.to_str().unwrap(), None);
+        row.tool = "codex".into();
+        row.agent_name = Some("codex".into());
+        row.agent_session_id = Some(sid.into());
+        row.sandbox_info = Some(crate::session::SandboxInfo {
+            provider: None,
+            enabled: true,
+            container_id: None,
+            image: "test-image".into(),
+            container_name: crate::containers::DockerContainer::generate_name(&row.id),
+            extra_env: None,
+            custom_instruction: None,
+            before_start_env: Vec::new(),
+            before_start_hook_env: Vec::new(),
+            container_workdir: None,
+        });
+        row
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_legacy_sandbox_attests_against_its_containers_own_workdir() -> anyhow::Result<()> {
+        let home = crate::session::test_support::isolate_app_dir();
+        let project = home.path().join("project");
+        std::fs::create_dir_all(&project)?;
+        let sid = "01a1bbfe-4006-73e2-849e-139baf24402c";
+        let row = legacy_codex_sandbox_row(&project, sid);
+        // The container was built where the recomputed workdir no longer points.
+        let workdir = "/workspace/main/project";
+        assert_ne!(row.container_workdir(), workdir);
+        let _runtime = crate::session::install_running_codex_sandbox(
+            home.path(),
+            &row,
+            workdir,
+            Some((sid, workdir)),
+        );
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state =
+            crate::server::test_support::build_native_test_app_state(vec![row.clone()]).await;
+
+        let response = acp_disable(
+            State(state.clone()),
+            Path(row.id.clone()),
+            axum::body::Bytes::new(),
+        )
+        .await
+        .into_response();
+        let (status, body) = response_json(response).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let stored = crate::session::Storage::open_unwatched("default")?
+            .load()?
+            .into_iter()
+            .find(|r| r.id == row.id)
+            .unwrap();
+        assert_eq!(stored.view, View::Terminal);
         Ok(())
     }
 
