@@ -405,6 +405,7 @@ pub async fn run_for_endpoint(
                     // boundaries are unobservable now, so drop the lock too.
                     None => {
                         state.ws = None;
+                        state.snapshot_fresh = false;
                         state.in_flight = false;
                         redraw(terminal, theme, &mut state)?;
                     }
@@ -479,6 +480,7 @@ async fn apply_ws_message(
             state: reduced,
             unchanged,
         }) => {
+            state.snapshot_fresh = true;
             let was_active = state.transcript.turn_active;
             let prior_failure = state.transcript.config_option_switch_failed.clone();
             state
@@ -514,6 +516,7 @@ async fn apply_ws_message(
             // The daemon evicted events we never saw. It repairs its control
             // fold at the source, but the row buffer still needs rebuilding and
             // no reconnect happens on a lag.
+            state.snapshot_fresh = false;
             state.transcript.drop_rows();
             if let Some(e) = reseed_server_rows(state).await {
                 set_toast(
@@ -543,6 +546,7 @@ async fn apply_ws_message(
                 ToastKind::Error,
             );
             state.ws = None;
+            state.snapshot_fresh = false;
             // Turn boundaries are unobservable while the socket is down: drop
             // the lock so a stuck send doesn't wedge the composer, and queue new
             // prompts (is_busy() is true while ws is None).
@@ -1407,7 +1411,8 @@ fn open_withheld(state: &StructuredViewState) -> bool {
         })
 }
 
-/// `url_resolution`, unless the elicitation was answered while the picker was open.
+/// `url_resolution`, unless the elicitation was answered while the picker was
+/// open or the view has lost the Daemon's state, so Open cannot be trusted yet.
 fn pending_url_resolution(
     state: &mut StructuredViewState,
     toast_deadline: &mut Option<Instant>,
@@ -1426,6 +1431,15 @@ fn pending_url_resolution(
             state,
             toast_deadline,
             "request already answered".into(),
+            ToastKind::Info,
+        );
+        return None;
+    }
+    if value == URL_OPEN && !state.snapshot_fresh {
+        set_toast(
+            state,
+            toast_deadline,
+            "waiting for session state, try again".into(),
             ToastKind::Info,
         );
         return None;
@@ -2922,6 +2936,106 @@ mod tests {
             .toast
             .as_ref()
             .is_some_and(|t| t.text.contains("already answered")));
+    }
+
+    /// Picker open on a pending URL request, as after pressing `a`.
+    fn open_url_picker(state: &mut StructuredViewState) {
+        state
+            .transcript
+            .pending_elicitations
+            .push(pending_url("n-1"));
+        start_elicitation_answer(state, &mut None);
+        assert!(state.choice.is_some());
+    }
+
+    /// Nothing listens on the endpoint, so the HTTP the arms attempt fails at once.
+    fn offline_state() -> StructuredViewState {
+        let mut state = test_state();
+        state.endpoint = DaemonEndpoint::new("http://127.0.0.1:1".into(), None, Source::Env);
+        state
+    }
+
+    fn reduced_state_frame() -> Result<WsMessage, WsError> {
+        use crate::acp::state::{AcpSessionId, AcpState, AgentName};
+        Ok(WsMessage::ReducedState {
+            seq: 1,
+            state: Box::new(AcpState::new(
+                AcpSessionId("s-1".into()),
+                AgentName("claude".into()),
+                None,
+            )),
+            unchanged: Vec::new(),
+        })
+    }
+
+    /// Open is refused while the view lacks fresh state; Decline is not.
+    fn assert_open_refused_while_stale(state: &mut StructuredViewState, log: &std::path::Path) {
+        let mut deadline = None;
+        let url = "https://example.com";
+        let refused = pending_url_resolution(state, &mut deadline, "n-1", URL_OPEN, url);
+        assert!(refused.is_none());
+        assert!(!log.exists(), "no open attempt while stale");
+        assert!(state.choice.is_some(), "picker stays open");
+        assert!(state
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.text.contains("waiting for session state")));
+        let declined = pending_url_resolution(state, &mut deadline, "n-1", "decline", url);
+        assert!(matches!(declined, Some(ElicitationResolution::Decline)));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn url_open_waits_for_fresh_state_after_a_disconnect() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("opened");
+        std::env::set_var("AOE_OPEN_URL_TO", &log);
+        let mut state = offline_state();
+        let mut deadline = None;
+        apply_ws_message(&mut state, &mut deadline, reduced_state_frame()).await;
+        assert!(state.snapshot_fresh);
+        open_url_picker(&mut state);
+
+        // A drop followed by a failed reconnect: still stale, picker preserved.
+        apply_ws_message(&mut state, &mut deadline, Err(WsError::Transport)).await;
+        assert!(!state.snapshot_fresh);
+        assert_open_refused_while_stale(&mut state, &log);
+
+        // A fresh reduced state confirms the request; Open now proceeds.
+        apply_ws_message(&mut state, &mut deadline, reduced_state_frame()).await;
+        assert!(state.snapshot_fresh);
+        state
+            .transcript
+            .pending_elicitations
+            .push(pending_url("n-1"));
+        let opened = pending_url_resolution(
+            &mut state,
+            &mut deadline,
+            "n-1",
+            URL_OPEN,
+            "https://example.com",
+        );
+        std::env::remove_var("AOE_OPEN_URL_TO");
+        assert!(matches!(opened, Some(ElicitationResolution::Open)));
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn url_open_waits_for_fresh_state_after_a_lag() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("opened");
+        std::env::set_var("AOE_OPEN_URL_TO", &log);
+        let mut state = offline_state();
+        let mut deadline = None;
+        apply_ws_message(&mut state, &mut deadline, reduced_state_frame()).await;
+        assert!(state.snapshot_fresh);
+        open_url_picker(&mut state);
+
+        apply_ws_message(&mut state, &mut deadline, Ok(WsMessage::Lagged)).await;
+        std::env::remove_var("AOE_OPEN_URL_TO");
+        assert!(!state.snapshot_fresh);
+        assert_open_refused_while_stale(&mut state, &log);
     }
 
     #[test]
