@@ -376,9 +376,15 @@ describe("persisted state hydration", () => {
     expect(result.current.state.pendingElicitations).toHaveLength(0);
 
     sockets[0]!.drop();
+    expect(result.current.snapshotSeen).toBe(false);
     await act(() => vi.advanceTimersByTimeAsync(acpRetryDelayMs(1)));
     await flushAsync();
     sockets[1]!.open();
+    expect(result.current.snapshotSeen).toBe(false);
+    sockets[1]!.message(snapshot);
+    expect(result.current.snapshotSeen).toBe(true);
+
+    sockets[1]!.message({ kind: "lagged", skipped: 2 });
     expect(result.current.snapshotSeen).toBe(false);
     sockets[1]!.message(snapshot);
     expect(result.current.snapshotSeen).toBe(true);
