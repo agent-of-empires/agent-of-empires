@@ -75,11 +75,14 @@ export function installFetchErrorToasts(): void {
     const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
     const toastFailures = isApi && !(method === "GET" && SELF_REPORTED.has(path.split("?")[0]!));
 
-    // A 401 or a rotation answers the token the request carried, not one saved while it was in flight.
-    const sentToken = sameOrigin ? getToken() : null;
-    // X-Request-Id correlates a devtools entry with the backend `http.request` span.
     // `init.headers` replaces a Request's own headers, as in fetch.
     const baseHeaders = init?.headers ?? (input instanceof Request ? input.headers : undefined);
+    // Snapshot now: the caller may mutate a pending Request's headers.
+    const sent = new Headers(baseHeaders);
+    // A 401 or a rotation answers the token the request carried, not one saved while it was in flight.
+    // A caller's own Authorization is not the stored token, so it neither clears nor rotates it.
+    const sentToken = sameOrigin && !sent.has("Authorization") ? getToken() : null;
+    // X-Request-Id correlates a devtools entry with the backend `http.request` span.
     let patchedInit = attachAuthHeader(sameOrigin, sentToken, init, baseHeaders);
     if (sameOrigin && isApi) {
       try {
@@ -111,7 +114,6 @@ export function installFetchErrorToasts(): void {
           handleTokenAuthFailure();
         }
       }
-      const sent = new Headers(baseHeaders);
       if (res.status === 403 && isApi && !sent.has(INLINE_ELEVATION_HEADER)) {
         try {
           const data = (await res.clone().json()) as { error?: unknown };

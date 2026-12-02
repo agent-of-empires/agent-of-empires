@@ -278,6 +278,23 @@ describe("installFetchErrorToasts", () => {
       expect(clearToken).not.toHaveBeenCalled();
     });
 
+    it.each<[string, () => [RequestInfo, RequestInit?]]>([
+      ["init headers", () => ["/api/sessions", { headers: { Authorization: "Bearer own" } }]],
+      [
+        "a Request input",
+        () => [new Request(`${window.location.origin}/api/sessions`, { headers: { Authorization: "Bearer own" } })],
+      ],
+    ])("a 401 for a request with its own Authorization (%s) keeps the stored token", async (_name, args) => {
+      storedToken = "tok";
+      await install();
+      original.mockResolvedValue(json(401, { error: "unauthorized" }, { "x-aoe-token": "rotated" }));
+      const onExpired = listen(mod.TOKEN_EXPIRED_EVENT);
+      await window.fetch(...args());
+      expect(clearToken).not.toHaveBeenCalled();
+      expect(onExpired).not.toHaveBeenCalled();
+      expect(saveToken).not.toHaveBeenCalled();
+    });
+
     it.each(["/api/login", "/not-api"])("a 401 on %s fires no token event", async (path) => {
       await install();
       original.mockResolvedValue(json(401, { error: "unauthorized" }));
@@ -297,6 +314,21 @@ describe("installFetchErrorToasts", () => {
       const onElevation = listen(mod.ELEVATION_REQUIRED_EVENT);
       await window.fetch("/api/sessions");
       expect(onElevation).toHaveBeenCalledTimes(calls);
+    });
+
+    it("a 403 judges the inline-elevation header the request was sent with", async () => {
+      await install();
+      const onElevation = listen(mod.ELEVATION_REQUIRED_EVENT);
+      const req = new Request("http://localhost/api/settings", {
+        method: "PATCH",
+        headers: { [mod.INLINE_ELEVATION_HEADER]: "1" },
+      });
+      original.mockImplementation(async () => {
+        req.headers.delete(mod.INLINE_ELEVATION_HEADER);
+        return json(403, { error: "elevation_required" });
+      });
+      await window.fetch(req);
+      expect(onElevation).not.toHaveBeenCalled();
     });
 
     it("a 403 on an inline-elevation request leaves the global prompt alone", async () => {
