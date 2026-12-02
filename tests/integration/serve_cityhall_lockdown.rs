@@ -529,3 +529,17 @@ async fn acp_ws_still_upgrades_for_an_owned_structured_session() {
         "an owned structured session must still reach the WS handler"
     );
 }
+
+// The status stream is scoped server-side (native rows never reach it), so
+// the route itself stays open in CityHall mode.
+#[tokio::test]
+#[serial_test::parallel]
+async fn session_status_ws_is_not_refused_by_the_cityhall_gate() {
+    let state = build_test_app_state_cityhall(vec![plain_session("foreign")]);
+    let app = build_router_for_test(state);
+    let resp = app
+        .oneshot(ws_upgrade_request("/api/sessions/status/ws"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+}

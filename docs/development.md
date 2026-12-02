@@ -73,7 +73,7 @@ in `src/logging.rs`. A unit test checks both trees. Targets outside the default
 roots log at `warn` and above unless overridden. Clearing one override in
 Settings > Logging restores inheritance without clearing other targets.
 
-Filter changes saved in Settings > Logging apply to the TUI, running daemon and structured runners in the same app namespace. Sink and rotation changes require restart. No-op and unrelated saves preserve temporary runtime filters.
+Filter changes saved in Settings > Logging apply to the TUI, running daemon and structured runners in the same app namespace (runners pick up filter changes within about 10 s). Sink and rotation changes require restart. No-op and unrelated saves preserve temporary runtime filters.
 
 Debug builds are isolated from installed release state:
 
