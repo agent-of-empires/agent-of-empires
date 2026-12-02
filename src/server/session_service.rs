@@ -1552,20 +1552,24 @@ impl SessionService {
                 std::path::PathBuf::from(&inst.project_path),
             )
         };
+        // The failure hook records the pending claim inside the write's
+        // transaction, so a caller dropped mid-write cannot skip it.
+        let (service, pending) = (Arc::clone(self), id.to_string());
+        let record_pending: Undo = Box::new(move |_| {
+            service
+                .unpersisted_instruction_claims
+                .lock()
+                .expect("unpersisted_instruction_claims mutex poisoned")
+                .insert(pending);
+        });
         let claim = self
             .mutate_instance_persisted_with(id, false, |inst| {
                 (
                     !std::mem::replace(&mut inst.default_instructions_sent, true),
-                    None,
+                    Some(record_pending),
                 )
             })
             .await;
-        if matches!(claim, Some((_, false))) {
-            self.unpersisted_instruction_claims
-                .lock()
-                .expect("unpersisted_instruction_claims mutex poisoned")
-                .insert(id.to_string());
-        }
         if !(eligible && matches!(claim, Some((true, true)))) {
             return text.to_string();
         }
@@ -4213,6 +4217,61 @@ mod tests {
         send_text(&fx.service, id, "one").await;
         drop(failing);
 
+        reload_restores_the_unclaimed_flag(&fx).await;
+
+        send_text(&fx.service, id, "two").await;
+        fx.service
+            .acp_supervisor
+            .test_flush_worker_commands(id)
+            .await;
+        assert_eq!(*fx.prompts.lock().unwrap(), ["one", "two"]);
+        assert!(fx.storage.load().unwrap()[0].default_instructions_sent);
+        crate::process::worker_registry::delete(id).ok();
+    }
+
+    /// A send dropped while its failed claim write is in flight still leaves
+    /// the claim pending, so a reload cannot give the next prompt the
+    /// instructions.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn default_instructions_stay_consumed_when_the_send_drops_mid_claim() {
+        let id = "claim-cancel";
+        let fx = instructions_fixture(id, false).await;
+        let failing = fail_store_writes(&fx.storage);
+        // Holding the storage transition lock parks the claim write before it starts.
+        let app_dir = crate::session::get_app_dir().unwrap();
+        let writes_parked = crate::session::StorageTransition::acquire_exclusive(&app_dir).unwrap();
+        let send = tokio::spawn({
+            let service = Arc::clone(&fx.service);
+            async move { send_text(&service, id, "one").await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !fx.service.instances.read().await[0].default_instructions_sent {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the claim reaches its write");
+        send.abort();
+        assert!(send.await.unwrap_err().is_cancelled());
+
+        drop(writes_parked);
+        // The write's transaction holds the reload gate until it finishes.
+        drop(fx.service.disk_reload_guard().await);
+        drop(failing);
+        reload_restores_the_unclaimed_flag(&fx).await;
+
+        send_text(&fx.service, id, "two").await;
+        fx.service
+            .acp_supervisor
+            .test_flush_worker_commands(id)
+            .await;
+        assert_eq!(*fx.prompts.lock().unwrap(), ["two"]);
+        crate::process::worker_registry::delete(id).ok();
+    }
+
+    /// Reloads instances from disk, where the claim write never landed.
+    async fn reload_restores_the_unclaimed_flag(fx: &InstructionsFixture) {
         let disk = fx.storage.load().unwrap();
         assert!(!disk[0].default_instructions_sent);
         let metadata = fx.state.canonical_metadata.read().await.clone();
@@ -4229,15 +4288,6 @@ mod tests {
         )
         .await;
         assert!(!fx.service.instances.read().await[0].default_instructions_sent);
-
-        send_text(&fx.service, id, "two").await;
-        fx.service
-            .acp_supervisor
-            .test_flush_worker_commands(id)
-            .await;
-        assert_eq!(*fx.prompts.lock().unwrap(), ["one", "two"]);
-        assert!(fx.storage.load().unwrap()[0].default_instructions_sent);
-        crate::process::worker_registry::delete(id).ok();
     }
 
     fn plugin_instance(plugin_id: &str, key: &str, payload_hash: &str) -> Instance {
