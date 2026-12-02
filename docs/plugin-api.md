@@ -816,7 +816,7 @@ id = "my_pane"
 | `header-start` | global | A chip beside the logo in the dashboard top bar, hidden below the `md` breakpoint and with the wordmark on the compact sidebar rail (requires `api_version >= 17`). |
 | `card` | global | A card on the dashboard overview. |
 | `sort-key` | global | A named sort option over a `row-column` value. |
-| `filter-facet` | global | A named filter over a `row-column` value. |
+| `filter-facet` | global | A named filter over a `row-column` value, shown as a section of the sidebar's [Filter menu](guides/web/dashboard.md). |
 | `row-badge` | per-session | A badge on the session row. |
 | `row-column` | per-session | A text column on the session row. |
 | `detail-badge` | per-session | A badge in the session detail view. |

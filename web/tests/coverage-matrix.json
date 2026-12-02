@@ -2957,7 +2957,7 @@
         "web/src/components/Tooltip.tsx",
         "web/src/components/sidebar/SidebarToolbar.tsx"
       ],
-      "notes": "The View options menu holds the shared Group by (Repository, Groups) ending in + New group…, Sort by (Custom, Newest first, Name), this browser's plugin sorts, Filter sessions with its Needs you toggle, and Plugin facets; the trigger marks the grouping and sort and shows a dot off the default (#5896). On a read-only Daemon or under CityHall the menu opens on the current choice and says why; the Group by and Sort by options stay focusable and announced as aria-disabled, described by that reason, and picking one does nothing, except that re-picking the shared sort still drops this browser's plugin sort; CityHall still drags Group headers under Custom and creates Groups."
+      "notes": "The View options menu holds the shared Group by (Repository, Groups) ending in + New group…, Sort by (Custom, Newest first, Name), this browser's plugin sorts, and Filter sessions, which shows the filter bar; the trigger marks the grouping and sort and shows a dot off the default (#5896). On a read-only Daemon or under CityHall the menu opens on the current choice and says why; the Group by and Sort by options stay focusable and announced as aria-disabled, described by that reason, and picking one does nothing, except that re-picking the shared sort still drops this browser's plugin sort; CityHall still drags Group headers under Custom and creates Groups."
     },
     {
       "id": "sidebar.new-group",
@@ -3010,9 +3010,10 @@
       "components": [
         "web/src/components/WorkspaceSidebar.tsx",
         "web/src/components/sidebar/SidebarViewMenu.tsx",
+        "web/src/components/sidebar/FilterMenu.tsx",
         "web/src/components/plugin/PluginSlots.tsx"
       ],
-      "notes": "A facet no row matches shows \"No Sessions match\" and names the plugin filters."
+      "notes": "Facets are sections of the filter bar's Filter menu. A facet no row matches shows \"No Sessions match\" and says nothing passes the filters."
     },
     {
       "id": "sidebar.filter-bar",
@@ -3022,9 +3023,12 @@
       "components": [
         "web/src/components/WorkspaceSidebar.tsx",
         "web/src/components/sidebar/GroupLists.tsx",
-        "web/src/components/sidebar/SidebarGroupHeader.tsx"
+        "web/src/components/sidebar/SidebarGroupHeader.tsx",
+        "web/src/components/sidebar/FilterMenu.tsx",
+        "web/src/components/sidebar/FilterChips.tsx",
+        "web/src/components/sidebar/useMenuFilters.ts"
       ],
-      "notes": "The result line, header counts in Sessions on the result line's basis, Needs you's global count, the empty state, Escape kept from the app, focus after Clear text and Clear all, Clear all clearing a plugin facet, and 44px phone targets."
+      "notes": "The result line, header counts in Sessions on the result line's basis, Needs you's global count, the empty state, Escape kept from the app, focus after Clear text and Clear all, and 44px phone targets. The Filter menu (#6451): Status, Agent, Project and plugin facet checkboxes, a chip per pick that removes it and hands focus on, Escape closing the popover without reaching the app, Clear all clearing picks and facets, and a pick combining with the text."
     },
     {
       "id": "plugins.link-navigation",

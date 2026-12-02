@@ -220,6 +220,118 @@ describe("the Needs you filter", () => {
   });
 });
 
+describe("the Filter menu", () => {
+  const facet: PluginUiEntry[] = [
+    {
+      plugin_id: "acme",
+      slot: "filter-facet",
+      id: "by-lane",
+      payload: { label: "Lane", column: "lane-col", options: [{ value: "a", label: "Lane A" }] },
+    },
+    { plugin_id: "acme", slot: "row-column", id: "lane-col", session_id: "s-alpha", payload: { filter_values: ["a"] } },
+  ];
+  const menuButton = () => screen.getByTestId("sidebar-filter-menu");
+  const openFilterMenu = () => {
+    fireEvent.click(menuButton());
+    return screen.getByRole("dialog", { name: "Filter Sessions" });
+  };
+  const check = (testId: string) => fireEvent.click(screen.getByTestId(testId));
+  const chips = () => screen.queryAllByTestId("sidebar-filter-chip").map((c) => c.getAttribute("aria-label"));
+  const result = () => screen.getByTestId("sidebar-filter-result").textContent;
+  const legends = (dialog: HTMLElement) => [...dialog.querySelectorAll("legend")].map((l) => l.textContent);
+  const optionText = (testId: string) => screen.getByTestId(testId).closest("label")?.textContent;
+
+  it("lists only the Statuses, Agents and Projects in use, with their Session counts, and plugin facets", () => {
+    plugin.entries = facet;
+    renderSidebar([ws("alpha"), ws("beta", { status: "Running" }), ws("gamma", { status: "Running", tool: "codex" })]);
+    toggleFilter();
+    const dialog = openFilterMenu();
+    expect(legends(dialog)).toEqual(["Status", "Agent", "Project", "Lane"]);
+    expect(optionText("sidebar-filter-option-status-Running")).toMatch(/Running2 Sessions$/);
+    expect(optionText("sidebar-filter-option-status-Idle")).toMatch(/Idle1 Sessions$/);
+    expect(screen.queryByTestId("sidebar-filter-option-status-Error")).toBeNull();
+    expect(optionText("sidebar-filter-option-agent-codex")).toBe("codex1 Sessions");
+    expect(optionText("sidebar-facet-option-by-lane-a")).toBe("Lane A1 Sessions");
+    // The facets live here now, not in the View menu.
+    fireEvent.click(toggle());
+    expect(screen.queryByTestId("sidebar-facet-toggle")).toBeNull();
+  });
+
+  it("names a registered Project as the registry does, and says when a path isn't one", () => {
+    const loose = makeWorkspace("beta", [makeSession({ id: "s-beta", project_path: "/repos/loose" })], {
+      projectPath: "/repos/loose",
+    });
+    renderSidebar([ws("alpha"), loose], {
+      projects: [{ name: "Alpha app", path: "/repo-a/", scope: "global", pinned: false }],
+    });
+    toggleFilter();
+    openFilterMenu();
+    expect(optionText("sidebar-filter-option-project-/repo-a")).toBe("Alpha app1 Sessions");
+    expect(optionText("sidebar-filter-option-project-/repos/loose")).toBe("loosenot a registered Project1 Sessions");
+  });
+
+  it("shows each pick as a chip and counts what passes; removing a chip hands focus on", () => {
+    renderSidebar([ws("alpha"), ws("beta", { status: "Running" }), ws("gamma", { status: "Running", tool: "codex" })]);
+    toggleFilter();
+    openFilterMenu();
+    check("sidebar-filter-option-status-Running");
+    check("sidebar-filter-option-agent-codex");
+    expect(menuButton().getAttribute("aria-label")).toBe("Filter, 2 active");
+    expect(chips()).toEqual(["Remove filter: Running", "Remove filter: codex"]);
+    expect(titles()).toHaveLength(1);
+    expect(result()).toBe("1 of 3 Sessions");
+    fireEvent.click(screen.getByRole("button", { name: "Remove filter: Running" }));
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Remove filter: codex" }));
+    fireEvent.click(screen.getByRole("button", { name: "Remove filter: codex" }));
+    expect(document.activeElement).toBe(screen.getByTestId("sidebar-filter-needs-you"));
+    expect(menuButton().getAttribute("aria-label")).toBe("Filter");
+    expect(titles()).toHaveLength(3);
+  });
+
+  it("clears every pick and facet when the bar closes, so nothing stays hidden out of sight", () => {
+    plugin.entries = facet;
+    renderSidebar([ws("alpha"), ws("beta", { status: "Running" })]);
+    toggleFilter();
+    openFilterMenu();
+    check("sidebar-filter-option-status-Idle");
+    check("sidebar-facet-option-by-lane-a");
+    expect(titles()).toHaveLength(1);
+    toggleFilter();
+    expect(titles()).toHaveLength(2);
+    toggleFilter();
+    expect(chips()).toEqual([]);
+    expect(menuButton().getAttribute("aria-label")).toBe("Filter");
+    expect(screen.queryByTestId("sidebar-filter-result")).toBeNull();
+  });
+
+  it("clears picks and facets with Clear all, and focuses the field", () => {
+    plugin.entries = facet;
+    renderSidebar([ws("alpha"), ws("beta", { status: "Running" })]);
+    toggleFilter();
+    openFilterMenu();
+    check("sidebar-filter-option-status-Idle");
+    check("sidebar-facet-option-by-lane-a");
+    fireEvent.click(screen.getByTestId("sidebar-filter-clear-all"));
+    expect(titles()).toHaveLength(2);
+    expect(chips()).toEqual([]);
+    expect(document.activeElement).toBe(screen.getByTestId("sidebar-filter-input"));
+  });
+
+  it("closes on Escape, back to its button, and leaves the bar and the app's Escape alone", () => {
+    const onEscape = vi.fn();
+    renderHook(() => useKeyboardShortcuts(() => ({ onEscape }) as unknown as ShortcutActions));
+    renderSidebar([ws("alpha")]);
+    toggleFilter();
+    const dialog = openFilterMenu();
+    expect(document.activeElement).toBe(dialog.querySelector("input"));
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "Filter Sessions" })).toBeNull();
+    expect(document.activeElement).toBe(menuButton());
+    expect(screen.getByTestId("sidebar-filter-input")).toBeTruthy();
+    expect(onEscape).not.toHaveBeenCalled();
+  });
+});
+
 describe("the filter bar", () => {
   const input = () => screen.getByTestId("sidebar-filter-input") as HTMLInputElement;
   const type = (value: string) => fireEvent.change(input(), { target: { value } });
@@ -337,33 +449,6 @@ describe("the filter bar", () => {
     expect(result()).toBe("1 of 3 Sessions");
     expect(headerCounts()).toEqual(["(1)"]);
     expect(screen.getByTestId("sidebar-filter-needs-you-count").textContent).toBe("1");
-  });
-
-  it("clears a plugin facet with Clear all, and gives focus to the View button while the bar is closed", () => {
-    plugin.entries = [
-      {
-        plugin_id: "acme",
-        slot: "filter-facet",
-        id: "by-status",
-        payload: { label: "Status", column: "status-col", options: [{ value: "running" }] },
-      },
-      {
-        plugin_id: "acme",
-        slot: "row-column",
-        id: "status-col",
-        session_id: "s-alpha",
-        payload: { filter_values: ["running"] },
-      },
-    ];
-    renderSidebar([ws("alpha"), ws("beta")]);
-    fireEvent.click(toggle());
-    fireEvent.click(screen.getByTestId("sidebar-facet-toggle"));
-    fireEvent.click(screen.getByTestId("sidebar-facet-option-by-status-running"));
-    expect(titles()).toHaveLength(1);
-    fireEvent.click(screen.getByTestId("sidebar-filter-clear-all"));
-    expect(titles()).toHaveLength(2);
-    expect(screen.queryByTestId("sidebar-filter-result")).toBeNull();
-    expect(document.activeElement).toBe(toggle());
   });
 
   it("counts the Sessions an expanded row lists, an archived sibling included, and no footer row", () => {

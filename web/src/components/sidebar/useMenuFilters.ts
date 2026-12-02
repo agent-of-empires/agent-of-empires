@@ -1,0 +1,151 @@
+import { useCallback, useMemo, useState } from "react";
+import type { ProjectInfo, SessionStatus } from "../../lib/types";
+import type { SidebarGroup } from "../../lib/sidebarGroups";
+import { useAgentDisplayNames } from "../../lib/agentDisplayName";
+import { normalizeProjectPathKey } from "../../lib/registeredProjects";
+import { toneTextClass } from "../../lib/pluginUi";
+import { liveSessions, MENU_STATUSES, menuOptionCounts, menuTests, type MenuSelection } from "./filterGroups";
+import type { useFacetFilter } from "./useFacetFilter";
+
+export interface MenuOption {
+  value: string;
+  label: string;
+  /** A second line of the label, such as the folder that tells two same-named Projects apart. */
+  detail?: string;
+  count: number;
+  checked: boolean;
+  status?: SessionStatus;
+  className?: string;
+  testId: string;
+}
+
+export interface MenuSection {
+  id: string;
+  legend: string;
+  /** Set for a plugin's facet, whose option labels can repeat another plugin's. */
+  plugin?: boolean;
+  options: MenuOption[];
+  toggle: (value: string) => void;
+}
+
+export interface FilterChip {
+  key: string;
+  label: string;
+  removeLabel: string;
+  status?: SessionStatus;
+  remove: () => void;
+}
+
+type MenuKey = keyof MenuSelection;
+const EMPTY: MenuSelection = { status: new Set(), agent: new Set(), project: new Set() };
+const segments = (path: string) => normalizeProjectPathKey(path).split(/[\\/]/);
+const compareLabels = (a: string, b: string) => a.localeCompare(b, undefined, { sensitivity: "base" });
+
+/** Labels each path by its registered Project's name, else its folder marked as unregistered. Paths that share a
+ *  label also name their parent folder. */
+function projectLabeller(paths: string[], projects: ProjectInfo[]) {
+  const registered = new Map(projects.map((p) => [normalizeProjectPathKey(p.path), p.name] as const));
+  const name = (path: string) => registered.get(normalizeProjectPathKey(path)) ?? segments(path).pop() ?? path;
+  const names = paths.map(name);
+  return (path: string) => {
+    const label = name(path);
+    const shared = names.filter((n) => n === label).length > 1;
+    const detail = [
+      shared ? segments(path).slice(-2, -1)[0] : undefined,
+      registered.has(normalizeProjectPathKey(path)) ? undefined : "not a registered Project",
+    ].filter(Boolean);
+    return { label, detail: detail.length > 0 ? detail.join(" · ") : undefined };
+  };
+}
+
+/** The Filter menu's Status, Agent and Project picks, plus its sections and chips with the plugin facets. Counts are
+ *  over every live Session, whatever else is on. */
+export function useMenuFilters(
+  groups: SidebarGroup[],
+  projects: ProjectInfo[],
+  facets: ReturnType<typeof useFacetFilter>,
+) {
+  const [selection, setSelection] = useState<MenuSelection>(EMPTY);
+  const toggle = useCallback(
+    (key: MenuKey, value: string) =>
+      setSelection((prev) => {
+        const next = new Set(prev[key]);
+        if (next.has(value)) next.delete(value);
+        else next.add(value);
+        return { ...prev, [key]: next };
+      }),
+    [],
+  );
+  const clear = useCallback(() => setSelection(EMPTY), []);
+  const tests = useMemo(() => menuTests(selection), [selection]);
+  const counts = useMemo(() => menuOptionCounts(groups), [groups]);
+  const sessions = useMemo(() => liveSessions(groups).map((l) => l.session), [groups]);
+  const agentName = useAgentDisplayNames();
+
+  // A pick whose last Session went keeps its row, so it can still be turned off.
+  const present = (key: MenuKey) => [...new Set([...counts[key].keys(), ...selection[key]])];
+  const option = (key: MenuKey, value: string, label: Omit<MenuOption, "value" | "count" | "checked" | "testId">) => ({
+    value,
+    ...label,
+    count: counts[key].get(value) ?? 0,
+    checked: selection[key].has(value),
+    testId: `sidebar-filter-option-${key}-${value}`,
+  });
+  const projectPaths = present("project");
+  const projectLabel = projectLabeller(projectPaths, projects);
+  const byLabel = (values: string[], label: (v: string) => string) =>
+    values.sort((a, b) => compareLabels(label(a), label(b)) || a.localeCompare(b));
+
+  const statuses = new Set(present("status"));
+  const sections: MenuSection[] = [
+    {
+      id: "status",
+      legend: "Status",
+      options: MENU_STATUSES.filter((s) => statuses.has(s)).map((s) => option("status", s, { label: s, status: s })),
+      toggle: (v: string) => toggle("status", v),
+    },
+    {
+      id: "agent",
+      legend: "Agent",
+      options: byLabel(present("agent"), agentName).map((a) => option("agent", a, { label: agentName(a) })),
+      toggle: (v: string) => toggle("agent", v),
+    },
+    {
+      id: "project",
+      legend: "Project",
+      options: byLabel(projectPaths, (p) => projectLabel(p).label).map((p) => option("project", p, projectLabel(p))),
+      toggle: (v: string) => toggle("project", v),
+    },
+    ...facets.facetSpecs.map((f) => {
+      const selected = facets.selectedValues(f.pluginId, f.entryId);
+      return {
+        id: `facet-${f.pluginId}-${f.entryId}`,
+        legend: f.label,
+        plugin: true,
+        options: f.options.map((o) => ({
+          value: o.value,
+          label: o.label,
+          className: toneTextClass(o.tone),
+          count: facets.optionCount(sessions, f, o.value),
+          checked: selected?.has(o.value) ?? false,
+          testId: `sidebar-facet-option-${f.entryId}-${o.value}`,
+        })),
+        toggle: (v: string) => facets.toggleValue(f.pluginId, f.entryId, v),
+      };
+    }),
+  ].filter((s) => s.options.length > 0);
+
+  const chips: FilterChip[] = sections.flatMap((s) =>
+    s.options
+      .filter((o) => o.checked)
+      .map((o) => ({
+        key: `${s.id}\u0000${o.value}`,
+        label: o.label,
+        removeLabel: `Remove filter: ${s.plugin ? `${s.legend} ${o.label}` : o.label}`,
+        status: o.status,
+        remove: () => s.toggle(o.value),
+      })),
+  );
+
+  return { sections, chips, sessionTest: tests.session, pathTest: tests.path, clear };
+}

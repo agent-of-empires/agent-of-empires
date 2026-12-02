@@ -1,0 +1,121 @@
+import { useEffect, useId, useRef, useState } from "react";
+import { ChevronDown, ListFilter } from "lucide-react";
+import type { SessionStatus } from "../../lib/types";
+import { MENU } from "../../lib/surfaces";
+import { STATUS_TEXT_CLASS } from "../../lib/session";
+import { StatusGlyph } from "../StatusGlyph";
+import type { MenuSection } from "./useMenuFilters";
+
+/** A Status's static glyph in its colour, as the list draws it. */
+export function StatusMark({ status }: { status: SessionStatus }) {
+  return (
+    <span aria-hidden className={`inline-flex w-3 justify-center font-mono ${STATUS_TEXT_CLASS[status]}`}>
+      <StatusGlyph status={status} createdAt={null} animate={false} />
+    </span>
+  );
+}
+
+/** The bar's Filter button and its popover of checkboxes: Status, Agent, Project and each plugin facet. */
+export function FilterMenu({ sections, activeCount }: { sections: MenuSection[]; activeCount: number }) {
+  const [open, setOpen] = useState(false);
+  const panelId = useId();
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    panelRef.current?.querySelector<HTMLInputElement>("input")?.focus();
+    const onMouseDown = (e: MouseEvent) => {
+      if (!wrapRef.current?.contains(e.target as Node)) setOpen(false);
+    };
+    document.addEventListener("mousedown", onMouseDown);
+    return () => document.removeEventListener("mousedown", onMouseDown);
+  }, [open]);
+
+  return (
+    <div
+      ref={wrapRef}
+      className="relative shrink-0"
+      // The app's Escape closes the open file; here it closes the popover instead.
+      data-owns-escape={open ? "open" : undefined}
+      onKeyDown={(e) => {
+        if (e.key !== "Escape" || !open) return;
+        e.preventDefault();
+        e.stopPropagation();
+        setOpen(false);
+        buttonRef.current?.focus();
+      }}
+    >
+      <button
+        ref={buttonRef}
+        type="button"
+        onClick={() => setOpen((o) => !o)}
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        aria-controls={open ? panelId : undefined}
+        aria-label={activeCount > 0 ? `Filter, ${activeCount} active` : "Filter"}
+        data-testid="sidebar-filter-menu"
+        className={`inline-flex items-center gap-1 h-8 max-md:h-11 px-2 rounded-md border text-[12px] cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500 ${
+          open || activeCount > 0
+            ? "border-surface-600 bg-surface-700/60 text-text-primary"
+            : "border-surface-700 text-text-secondary hover:text-text-primary hover:bg-surface-700/40"
+        }`}
+      >
+        <ListFilter size={13} aria-hidden />
+        Filter
+        {activeCount > 0 && (
+          <span aria-hidden className="tabular-nums rounded-full bg-text-primary text-surface-950 px-1.5 text-[11px]">
+            {activeCount}
+          </span>
+        )}
+        <ChevronDown size={12} aria-hidden />
+      </button>
+      {open && (
+        <div
+          ref={panelRef}
+          id={panelId}
+          role="dialog"
+          aria-label="Filter Sessions"
+          data-testid="sidebar-filter-menu-panel"
+          className={`${MENU} absolute right-0 top-full mt-1 z-50 w-60 max-h-[calc(100vh-10rem)] overflow-y-auto overscroll-contain px-1.5`}
+        >
+          {sections.length === 0 && <p className="px-2 py-2 text-[12px] text-text-muted">No Sessions to filter.</p>}
+          {sections.map((section) => (
+            <fieldset
+              key={section.id}
+              className="border-0 m-0 p-0 [&+&]:border-t [&+&]:border-surface-700/60 [&+&]:mt-1"
+            >
+              <legend className="px-2 pt-2 pb-1 text-[10px] font-mono uppercase tracking-wider text-text-dim">
+                {section.legend}
+              </legend>
+              {section.options.map((o) => (
+                <label
+                  key={o.value}
+                  className="flex items-center gap-2 min-h-[30px] max-md:min-h-11 px-2 rounded-md text-[13px] text-text-secondary hover:bg-surface-700/50 hover:text-text-primary cursor-pointer"
+                >
+                  <input
+                    type="checkbox"
+                    checked={o.checked}
+                    onChange={() => section.toggle(o.value)}
+                    data-testid={o.testId}
+                    className="size-3.5 accent-brand-500"
+                  />
+                  {o.status && <StatusMark status={o.status} />}
+                  <span className={`min-w-0 flex-1 ${o.className ?? ""}`}>
+                    <span className="block truncate">{o.label}</span>
+                    {o.detail && <span className="block truncate text-[11px] text-text-dim">{o.detail}</span>}
+                  </span>
+                  <span className="font-mono text-[11px] text-text-dim tabular-nums">
+                    {o.count}
+                    <span className="sr-only"> Sessions</span>
+                  </span>
+                </label>
+              ))}
+            </fieldset>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}

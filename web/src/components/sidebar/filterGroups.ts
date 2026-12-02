@@ -1,4 +1,4 @@
-import type { Workspace } from "../../lib/types";
+import type { SessionStatus, Workspace } from "../../lib/types";
 import {
   sidebarGroupHasLiveWorkspace,
   type NestedSidebarGroup,
@@ -17,17 +17,39 @@ function workspaceMatchesQuery(ws: Workspace, q: string): boolean {
   );
 }
 
-/** A row survives when it or any enclosing header name matches `q`, and it passes the facet and Needs you
- *  filters. */
-export function makeRowFilter(
-  q: string,
-  matchesFacets: (ws: Workspace) => boolean,
-  needsYou?: (ws: Workspace) => boolean,
-) {
+type Session = Workspace["sessions"][number];
+export type SessionTest = (s: Session) => boolean;
+
+/** True when one Session passes every test; with no tests, every Session does. */
+export const sessionPassesAll =
+  (tests: SessionTest[]): SessionTest =>
+  (s) =>
+    tests.every((t) => t(s));
+
+/** A row survives when it or any enclosing header name matches `q`, its path passes, and one of its Sessions passes
+ *  every Session test, so two Sessions can't each meet half of them. */
+export function makeRowFilter(q: string, pathPasses: (projectPath: string) => boolean, sessionTests: SessionTest[]) {
+  const passes = sessionPassesAll(sessionTests);
   return (v: SidebarWorkspaceView, ...groupNames: string[]) =>
     (!q || workspaceMatchesQuery(v.workspace, q) || groupNames.some((n) => n.toLowerCase().includes(q))) &&
-    matchesFacets(v.workspace) &&
-    (!needsYou || needsYou(v.workspace));
+    pathPasses(v.workspace.projectPath) &&
+    (sessionTests.length === 0 || v.workspace.sessions.some(passes));
+}
+
+/** The Filter menu's Status, Agent and Project picks. */
+export interface MenuSelection {
+  status: ReadonlySet<string>;
+  agent: ReadonlySet<string>;
+  project: ReadonlySet<string>;
+}
+
+/** Options within a section combine with OR; an empty section passes everything. */
+export function menuTests(sel: MenuSelection): { session: SessionTest | null; path: (projectPath: string) => boolean } {
+  const any = (set: ReadonlySet<string>, value: string) => set.size === 0 || set.has(value);
+  return {
+    session: sel.status.size + sel.agent.size === 0 ? null : (s) => any(sel.status, s.status) && any(sel.agent, s.tool),
+    path: (projectPath) => any(sel.project, projectPath),
+  };
 }
 
 type RowFilter = ReturnType<typeof makeRowFilter>;
@@ -52,8 +74,18 @@ export function filterNested(groups: NestedSidebarGroup[], keep: RowFilter): Nes
     .filter((ng) => ng.subgroups.length > 0);
 }
 
-type Session = Workspace["sessions"][number];
-export type SessionTest = (s: Session) => boolean;
+/** Archived, snoozed and trashed Sessions sink to the footer; the rest show in the list. */
+const sessionIsLive = (s: Session) => s.archived_at == null && s.snoozed_until == null && s.trashed_at == null;
+
+/** Each live Session once, with its row's project path, for the Filter menu's counts. A Groups slice holds only its Group's Sessions, so a
+ *  workspace spanning Groups yields each Session once. */
+export function liveSessions(groups: SidebarGroup[]): { session: Session; projectPath: string }[] {
+  return groups.flatMap((g) =>
+    g.workspaces.flatMap((v) =>
+      v.workspace.sessions.filter(sessionIsLive).map((session) => ({ session, projectPath: v.workspace.projectPath })),
+    ),
+  );
+}
 
 /** Sessions of the rows above the footer, as an expanded row lists them (archived and snoozed siblings of a live
  *  Session included), or only those `keep` accepts. A Groups slice holds only its Group's Sessions, so a workspace
@@ -67,12 +99,38 @@ export function shownSessionCount(groups: SidebarGroup[], keep?: SessionTest): n
   return groups.reduce((n, g) => n + rowSessionCount(g.workspaces, keep), 0);
 }
 
+/** Statuses in the Filter menu's order. */
+export const MENU_STATUSES: SessionStatus[] = [
+  "Waiting",
+  "Running",
+  "Idle",
+  "Error",
+  "Starting",
+  "Stopped",
+  "Unknown",
+  "Creating",
+  "Deleting",
+];
+
+/** Live Sessions per Status, Agent and project path, for the Filter menu's options. */
+export function menuOptionCounts(groups: SidebarGroup[]) {
+  const counts = {
+    status: new Map<string, number>(),
+    agent: new Map<string, number>(),
+    project: new Map<string, number>(),
+  };
+  const bump = (m: Map<string, number>, k: string) => m.set(k, (m.get(k) ?? 0) + 1);
+  for (const { session, projectPath } of liveSessions(groups)) {
+    bump(counts.status, session.status);
+    bump(counts.agent, session.tool);
+    bump(counts.project, projectPath);
+  }
+  return counts;
+}
+
 /** The empty filtered list's sentence, naming the filters that are on. */
-export function noMatchSentence(query: string, needsYou: boolean, pluginFilters: boolean): string {
-  const clauses = [
-    ...(query ? [`matches \u201c${query}\u201d`] : []),
-    ...(pluginFilters ? ["passes the plugin filters"] : []),
-  ];
+export function noMatchSentence(query: string, needsYou: boolean, menuFilters: boolean): string {
+  const clauses = [...(query ? [`matches \u201c${query}\u201d`] : []), ...(menuFilters ? ["passes the filters"] : [])];
   if (clauses.length === 0) return needsYou ? "Nothing is waiting for you." : "Nothing matches.";
   return `${needsYou ? "Nothing waiting for you" : "Nothing"} ${clauses.join(" and ")}.`;
 }

@@ -1,7 +1,9 @@
 import { useCallback, useMemo, useState } from "react";
 import type { Workspace } from "../../lib/types";
-import { type ActiveFacet, pluginFacetSpecs, sessionMatchesFacets } from "../../lib/pluginUi";
+import { type ActiveFacet, type PluginFacetSpec, pluginFacetSpecs, sessionMatchesFacets } from "../../lib/pluginUi";
 import type { usePluginUiEntries } from "../../lib/pluginUiContext";
+
+type Session = Workspace["sessions"][number];
 
 const facetKey = (pluginId: string, entryId: string) => `${pluginId}\u0000${entryId}`;
 
@@ -34,13 +36,22 @@ export function useFacetFilter(entries: ReturnType<typeof usePluginUiEntries>) {
     [facetSpecs, selection],
   );
 
-  const matchesFacets = useCallback(
-    (ws: Workspace) =>
-      activeFacets.length === 0 || ws.sessions.some((s) => sessionMatchesFacets(entries, s.id, activeFacets)),
+  /** Null while no facet is on, so it adds no Session test. */
+  const sessionTest = useMemo(
+    () => (activeFacets.length === 0 ? null : (s: Session) => sessionMatchesFacets(entries, s.id, activeFacets)),
     [activeFacets, entries],
+  );
+
+  /** Sessions each option would keep on its own. */
+  const optionCount = useCallback(
+    (sessions: Session[], f: PluginFacetSpec, value: string) =>
+      sessions.filter((s) =>
+        sessionMatchesFacets(entries, s.id, [{ pluginId: f.pluginId, column: f.column, values: new Set([value]) }]),
+      ).length,
+    [entries],
   );
 
   const selectedValues = (pluginId: string, entryId: string) => selection.get(facetKey(pluginId, entryId));
 
-  return { facetSpecs, activeFacets, toggleValue, clearFacets, matchesFacets, selectedValues };
+  return { facetSpecs, activeFacets, toggleValue, clearFacets, sessionTest, optionCount, selectedValues };
 }

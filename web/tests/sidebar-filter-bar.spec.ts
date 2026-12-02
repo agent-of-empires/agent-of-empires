@@ -1,6 +1,6 @@
-// The sidebar's filter bar (#6450): the result line, header counts in Sessions on the line's basis, Needs you's global
-// count, the empty state, focus and Escape with the app's listeners live, and 44px targets on a phone. Sentences and
-// counts are unit-tested in filterGroups.test.ts.
+// The sidebar's filter bar (#6450) and its Filter menu (#6451): the result line, header counts in Sessions on the
+// line's basis, Needs you's global count, the empty state, chips, focus and Escape with the app's listeners live, and
+// 44px targets on a phone. Sentences and counts are unit-tested in filterGroups.test.ts.
 
 import type { Locator, Page } from "@playwright/test";
 import { test, expect } from "./helpers/mockedTest";
@@ -124,26 +124,79 @@ test.describe("sidebar filter bar (#6450)", () => {
     await expect(field).toHaveValue("");
     await expect(field).toBeFocused();
 
-    await sidebar(page).getByTestId("sidebar-view-toggle").click();
-    await page.getByTestId("sidebar-facet-toggle").click();
-    const running = sidebar(page).getByTestId("sidebar-facet-option-by-status-running");
-    await running.click();
+    const menu = sidebar(page).getByTestId("sidebar-filter-menu");
+    await menu.click();
+    await sidebar(page).getByTestId("sidebar-facet-option-by-status-running").check();
     await expect(rows).toHaveCount(1);
+    // The popover covers the result line, so it closes first, as a person would close it.
+    await page.keyboard.press("Escape");
+    await expect(menu).toBeFocused();
     await sidebar(page).getByTestId("sidebar-filter-clear-all").click();
     await expect(rows).toHaveCount(3);
-    await expect(running).toHaveAttribute("aria-pressed", "false");
+    await expect(menu).toHaveAccessibleName("Filter");
     await expect(field).toBeFocused();
   });
 
-  test("phone: the field, the chip, Clear text and Clear all are 44px tall", async ({ page }) => {
+  test("Escape closes the Filter menu, leaving the bar and the open file alone", async ({ page }) => {
+    await setupDiffSession(page, {
+      files: diffFilesResponse([{ path: "src/example.ts" }]),
+      contents: diffFileResponse({ path: "src/example.ts" }, "const x = 1;\n", "const x = 2;\n"),
+    });
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await openDiffSession(page);
+    await openDiffFile(page, "example.ts");
+    const fileTab = page.getByTestId("main-view-tab-file");
+    await expect(fileTab).toBeVisible();
+
+    const field = await openFilter(page);
+    const menu = sidebar(page).getByTestId("sidebar-filter-menu");
+    await menu.click();
+    const dialog = sidebar(page).getByRole("dialog", { name: "Filter Sessions" });
+    await expect(dialog.getByRole("checkbox").first()).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
+    await expect(menu).toBeFocused();
+    await expect(field).toBeVisible();
+    await expect(fileTab).toBeVisible();
+  });
+
+  test("a Status pick and text combine; its chip says so and removes it", async ({ page }) => {
+    await installSidebarMocks(page, { sessions: SESSIONS });
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await page.goto("/");
+    const rows = sidebar(page).getByTestId("sidebar-session-row");
+    await expect(rows).toHaveCount(3);
+
+    const field = await openFilter(page);
+    await field.fill("session");
+    const menu = sidebar(page).getByTestId("sidebar-filter-menu");
+    await menu.click();
+    await sidebar(page).getByTestId("sidebar-filter-option-status-Waiting").check();
+    await page.keyboard.press("Escape");
+    await expect(rows).toHaveCount(1);
+    await expect(sidebar(page).getByTestId("sidebar-filter-result")).toHaveText("1 of 3 Sessions");
+    await expect(menu).toHaveAccessibleName("Filter, 1 active");
+    await sidebar(page).getByRole("button", { name: "Remove filter: Waiting" }).click();
+    await expect(rows).toHaveCount(3);
+    await expect(sidebar(page).getByTestId("sidebar-filter-result")).toHaveText("3 of 3 Sessions");
+    await expect(sidebar(page).getByTestId("sidebar-filter-needs-you")).toBeFocused();
+  });
+
+  test("phone: the field, the chips, the Filter button, Clear text and Clear all are 44px tall", async ({ page }) => {
     await installSidebarMocks(page, { sessions: SESSIONS });
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto("/");
     await openMobileSidebar(page);
     const field = await openFilter(page);
     await field.fill("alpha");
+    const menu = sidebar(page).getByTestId("sidebar-filter-menu");
+    await menu.click();
+    await sidebar(page).getByTestId("sidebar-filter-option-status-Idle").check();
+    await page.keyboard.press("Escape");
     for (const target of [
       field,
+      menu,
+      sidebar(page).getByRole("button", { name: "Remove filter: Idle" }),
       sidebar(page).getByTestId("sidebar-filter-needs-you"),
       sidebar(page).getByRole("button", { name: "Clear text" }),
       sidebar(page).getByTestId("sidebar-filter-clear-all"),
