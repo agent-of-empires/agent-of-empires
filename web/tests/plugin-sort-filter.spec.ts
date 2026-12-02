@@ -143,6 +143,6 @@ test.describe("Plugin sort-key and filter-facet slots (#2401)", () => {
     // A facet no row matches says so without pointing at Needs you.
     await page.locator("[data-testid='sidebar-facet-option-by-status-failed']").click();
     await expect(page.getByText("No Sessions match")).toBeVisible();
-    await expect(page.getByText("Nothing matches the plugin filters.")).toBeVisible();
+    await expect(page.getByText("Nothing passes the plugin filters.")).toBeVisible();
   });
 });

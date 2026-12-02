@@ -52,16 +52,22 @@ export function filterNested(groups: NestedSidebarGroup[], keep: RowFilter): Nes
     .filter((ng) => ng.subgroups.length > 0);
 }
 
-/** Rows a list of groups shows above the footer, counted as its headers count them. */
-export function shownRowCount(groups: SidebarGroup[]): number {
-  return groups.reduce((n, g) => n + g.workspaces.filter((v) => !workspaceIsSunk(v.workspace)).length, 0);
+type Session = Workspace["sessions"][number];
+
+/** Archived, snoozed and trashed Sessions sink to the footer; the rest show in the list. */
+const sessionIsLive = (s: Session) => s.archived_at == null && s.snoozed_until == null && s.trashed_at == null;
+
+/** Sessions a list of groups shows above the footer, or only those `keep` accepts. A Groups slice holds only its
+ *  Group's Sessions, so a workspace spanning Groups counts each Session once. */
+export function shownSessionCount(groups: SidebarGroup[], keep: (s: Session) => boolean = sessionIsLive): number {
+  return groups.reduce((n, g) => n + g.workspaces.reduce((m, v) => m + v.workspace.sessions.filter(keep).length, 0), 0);
 }
 
 /** The empty filtered list's sentence, naming the filters that are on. */
 export function noMatchSentence(query: string, needsYou: boolean, pluginFilters: boolean): string {
   const clauses = [
-    ...(query ? [`is named or on a branch with \u201c${query}\u201d`] : []),
-    ...(pluginFilters ? ["matches the plugin filters"] : []),
+    ...(query ? [`matches \u201c${query}\u201d`] : []),
+    ...(pluginFilters ? ["passes the plugin filters"] : []),
   ];
   if (clauses.length === 0) return needsYou ? "Nothing is waiting for you." : "Nothing matches.";
   return `${needsYou ? "Nothing waiting for you" : "Nothing"} ${clauses.join(" and ")}.`;

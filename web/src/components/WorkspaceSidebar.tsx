@@ -18,7 +18,7 @@ import { SidebarCompactContext } from "../lib/sidebarCompact";
 import { useMediaQuery } from "../hooks/useMediaQuery";
 import { TOUR_ANCHORS, tourAnchor } from "../lib/tourSteps";
 import { useServerDown } from "../lib/connectionState";
-import { workspaceAttentionCount, workspaceIsSunk } from "../lib/sidebarSort";
+import { sessionNeedsAttention, workspaceAttentionCount } from "../lib/sidebarSort";
 import { useUnreadIndicatorEnabled } from "../lib/unreadIndicator";
 import { useSidebarTriage } from "../hooks/useSidebarTriage";
 import { sessionWorkspaces } from "../lib/sessionWorkspace";
@@ -35,7 +35,7 @@ import {
   makeRowFilter,
   noMatchSentence,
   renderedOrder,
-  shownRowCount,
+  shownSessionCount,
   sunkViews,
   visibleSubgroups,
 } from "./sidebar/filterGroups";
@@ -170,6 +170,7 @@ export function WorkspaceSidebar(props: Props) {
   const pluginAttention = usePluginAttention();
   const unreadCounts = useUnreadIndicatorEnabled();
   const filterRef = useRef<HTMLInputElement>(null);
+  const viewTriggerRef = useRef<HTMLButtonElement>(null);
   const [sunkExpanded, toggleSunkExpanded] = usePersistedFlag("aoe-sidebar-sunk-expanded", false);
   // The compact rail has no filter controls, so a query typed earlier stops applying without being cleared.
   const activeFilterQuery = compact ? "" : filterQuery;
@@ -191,17 +192,12 @@ export function WorkspaceSidebar(props: Props) {
     () => (isNested ? nestedGroups.flatMap((ng) => ng.subgroups) : groups),
     [isNested, groups, nestedGroups],
   );
-  // Global, whatever else is on: the chip says how many rows Needs you would show.
-  const needsYouCount = useMemo(
-    () =>
-      everyGroup
-        .flatMap((g) => g.workspaces)
-        .filter(
-          (v) =>
-            !workspaceIsSunk(v.workspace) && workspaceAttentionCount(v.workspace, pluginAttention, unreadCounts) > 0,
-        ).length,
-    [everyGroup, pluginAttention, unreadCounts],
+  const sessionNeedsYou = useCallback(
+    (s: Workspace["sessions"][number]) => sessionNeedsAttention(s, pluginAttention, unreadCounts),
+    [pluginAttention, unreadCounts],
   );
+  // Global, whatever else is on: the chip says how many Sessions Needs you would show.
+  const needsYouCount = useMemo(() => shownSessionCount(everyGroup, sessionNeedsYou), [everyGroup, sessionNeedsYou]);
 
   // An expanded sibling keeps its own optimistic override, which has to reconcile against its one session,
   // also after its siblings are gone. Groups repeats a workspace per Group, so the records come from every
@@ -291,6 +287,7 @@ export function WorkspaceSidebar(props: Props) {
   };
 
   const savedProjectsMatchQuery =
+    (props.canManageProjects ?? true) &&
     !!q &&
     props.savedProjects.some((p) => p.displayName.toLowerCase().includes(q) || p.repoPath.toLowerCase().includes(q));
   const hasResults =
@@ -339,6 +336,8 @@ export function WorkspaceSidebar(props: Props) {
     setFilterQuery("");
     setNeedsYou(false);
     facets.clearFacets();
+    // The pressed button goes with the filters, so focus moves to the field, or the View button with the bar closed.
+    (filterRef.current ?? viewTriggerRef.current)?.focus();
   };
 
   // A row the arrow keys focus scrolls into view clear of the pinned title row, which grows with the filter and facets.
@@ -411,6 +410,7 @@ export function WorkspaceSidebar(props: Props) {
               filterOpen={filterOpen}
               filterActive={activeNeedsYou}
               onToggleFilter={toggleFilter}
+              viewTriggerRef={viewTriggerRef}
               headingAnchored={!!props.drawer}
               onHome={props.onHome}
               phoneMenu={
@@ -438,7 +438,7 @@ export function WorkspaceSidebar(props: Props) {
                     // The field handles Escape itself, so the app's Escape (dialogs, the file viewer) stays out.
                     data-owns-escape="open"
                     placeholder="Filter sessions"
-                    aria-label="Filter sessions by name or branch"
+                    aria-label="Filter Sessions by Title, branch, path, Agent or group"
                     data-testid="sidebar-filter-input"
                     className="min-w-0 flex-1 h-[34px] max-md:h-11 bg-surface-800 border border-surface-700 rounded-md pl-8 pr-8 text-[13px] max-md:text-[16px] text-text-primary placeholder:text-text-dim focus:border-brand-600 focus:outline-none"
                   />
@@ -484,8 +484,11 @@ export function WorkspaceSidebar(props: Props) {
             {hasFilter && !compact && (
               <div className="px-3 pb-2 flex items-center justify-between gap-2 text-[12px] text-text-muted">
                 <span role="status" data-testid="sidebar-filter-result">
-                  {shownRowCount(isNested ? filteredNested.flatMap((ng) => ng.subgroups) : filteredGroups)} of{" "}
-                  {shownRowCount(everyGroup)} Sessions
+                  {shownSessionCount(
+                    isNested ? filteredNested.flatMap((ng) => ng.subgroups) : filteredGroups,
+                    activeNeedsYou ? sessionNeedsYou : undefined,
+                  )}{" "}
+                  of {shownSessionCount(everyGroup)} Sessions
                 </span>
                 <button
                   type="button"

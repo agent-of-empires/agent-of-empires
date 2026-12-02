@@ -9,7 +9,14 @@ import { SessionActionProvider } from "../sidebar/SessionActionProvider";
 import { buildNestedSidebarGroups, buildSessionGroups } from "../../lib/sidebarGroups";
 import { compareWorkspacesByCustomOrder } from "../../lib/sidebarSort";
 import type { RepoGroup, SessionResponse, Workspace } from "../../lib/types";
+import type { PluginUiEntry } from "../../lib/api";
 import { makeSession, makeWorkspace, sidebarProps, stubFetch } from "./fixtures";
+
+const plugin = vi.hoisted(() => ({ entries: [] as PluginUiEntry[] }));
+vi.mock("../../lib/pluginUiContext", async (importActual) => ({
+  ...(await importActual<typeof import("../../lib/pluginUiContext")>()),
+  usePluginUiEntries: () => plugin.entries,
+}));
 
 type Props = React.ComponentProps<typeof WorkspaceSidebar>;
 
@@ -51,6 +58,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  plugin.entries = [];
 });
 
 describe("the sidebar view button", () => {
@@ -215,6 +223,33 @@ describe("the Needs you filter", () => {
 describe("the filter bar", () => {
   const input = () => screen.getByTestId("sidebar-filter-input") as HTMLInputElement;
   const type = (value: string) => fireEvent.change(input(), { target: { value } });
+  const result = () => screen.getByTestId("sidebar-filter-result").textContent;
+  /** One workspace whose Sessions have these statuses, each in the Group of the same index (none by default). */
+  const multi = (id: string, statuses: SessionResponse["status"][], groupPaths: string[] = []) =>
+    makeWorkspace(
+      id,
+      statuses.map((status, i) =>
+        makeSession({
+          id: `s-${id}-${i}`,
+          title: `${id}-${i}`,
+          project_path: "/repo-a",
+          group_path: groupPaths[i] ?? "",
+          status,
+        }),
+      ),
+      { projectPath: "/repo-a" },
+    );
+  const deployTools: RepoGroup = {
+    id: "/repos/deploy-tools",
+    repoPath: "/repos/deploy-tools",
+    displayName: "deploy-tools",
+    remoteOwner: null,
+    remoteOwnerKey: null,
+    workspaces: [],
+    status: "idle",
+    collapsed: false,
+    registeredProjects: [{ name: "deploy-tools", path: "/repos/deploy-tools", scope: "global" }],
+  };
 
   it("says how many Sessions show, and Clear all brings back the full list", () => {
     renderSidebar([ws("alpha"), ws("beta"), ws("gamma", { status: "Waiting" })]);
@@ -222,12 +257,13 @@ describe("the filter bar", () => {
     expect(screen.queryByTestId("sidebar-filter-result")).toBeNull();
     type("alpha");
     // dnd-kit keeps its own status live region, so the line is found by id and checked for its role.
-    const result = () => screen.getByTestId("sidebar-filter-result");
-    expect(result().getAttribute("role")).toBe("status");
-    expect(result().textContent).toBe("1 of 3 Sessions");
+    expect(screen.getByTestId("sidebar-filter-result").getAttribute("role")).toBe("status");
+    expect(result()).toBe("1 of 3 Sessions");
     fireEvent.click(screen.getByTestId("sidebar-filter-needs-you"));
-    expect(result().textContent).toBe("0 of 3 Sessions");
+    expect(result()).toBe("0 of 3 Sessions");
     fireEvent.click(screen.getByTestId("sidebar-filter-clear-all"));
+    // The pressed button is gone, so focus goes to the field.
+    expect(document.activeElement).toBe(input());
     expect(input().value).toBe("");
     expect(screen.getByTestId("sidebar-filter-needs-you").getAttribute("aria-pressed")).toBe("false");
     expect(titles()).toHaveLength(3);
@@ -240,9 +276,10 @@ describe("the filter bar", () => {
     type("deploy");
     expect(titles()).toHaveLength(0);
     expect(screen.getByText("No Sessions match")).toBeTruthy();
-    expect(screen.getByText("Nothing is named or on a branch with \u201cdeploy\u201d.")).toBeTruthy();
+    expect(screen.getByText("Nothing matches \u201cdeploy\u201d.")).toBeTruthy();
     expect(screen.queryByTestId("sidebar-projects-section")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Clear filters" }));
+    expect(document.activeElement).toBe(input());
     expect(titles()).toHaveLength(2);
     expect(screen.getByTestId("sidebar-projects-section")).toBeTruthy();
   });
@@ -258,22 +295,69 @@ describe("the filter bar", () => {
   });
 
   it("keeps a Project the text matches, with no empty state", () => {
-    const project: RepoGroup = {
-      id: "/repos/deploy-tools",
-      repoPath: "/repos/deploy-tools",
-      displayName: "deploy-tools",
-      remoteOwner: null,
-      remoteOwnerKey: null,
-      workspaces: [],
-      status: "idle",
-      collapsed: false,
-      registeredProjects: [{ name: "deploy-tools", path: "/repos/deploy-tools", scope: "global" }],
-    };
-    renderSidebar([ws("alpha")], { savedProjects: [project] });
+    renderSidebar([ws("alpha")], { savedProjects: [deployTools] });
     toggleFilter();
     type("deploy");
     expect(screen.queryByTestId("sidebar-filter-empty")).toBeNull();
     expect(within(screen.getByTestId("sidebar-projects-section")).getByText("deploy-tools")).toBeTruthy();
+  });
+
+  it("shows the empty state in CityHall, where a matching Project has no section to show in", () => {
+    renderSidebar([ws("alpha")], { savedProjects: [deployTools], canManageProjects: false });
+    toggleFilter();
+    type("deploy");
+    expect(screen.getByTestId("sidebar-filter-empty")).toBeTruthy();
+    expect(screen.queryByTestId("sidebar-projects-section")).toBeNull();
+  });
+
+  it("counts Sessions, not rows: a row of two, and a workspace split across Groups", () => {
+    renderSidebar([multi("twin", ["Waiting", "Waiting"]), ws("beta")]);
+    toggleFilter();
+    expect(screen.getByTestId("sidebar-filter-needs-you-count").textContent).toBe("2");
+    type("twin");
+    expect(result()).toBe("2 of 3 Sessions");
+    cleanup();
+    renderSidebar([multi("split", ["Idle", "Idle", "Idle"], ["a", "a", "b"]), ws("beta")]);
+    toggleFilter();
+    type("split");
+    expect(result()).toBe("3 of 4 Sessions");
+  });
+
+  it("with Needs you on, counts only the Sessions that need you, as the chip does", () => {
+    renderSidebar([multi("mix", ["Waiting", "Idle"]), ws("beta")]);
+    toggleFilter();
+    type("mix");
+    expect(result()).toBe("2 of 3 Sessions");
+    fireEvent.click(screen.getByTestId("sidebar-filter-needs-you"));
+    expect(result()).toBe("1 of 3 Sessions");
+    expect(screen.getByTestId("sidebar-filter-needs-you-count").textContent).toBe("1");
+  });
+
+  it("clears a plugin facet with Clear all, and gives focus to the View button while the bar is closed", () => {
+    plugin.entries = [
+      {
+        plugin_id: "acme",
+        slot: "filter-facet",
+        id: "by-status",
+        payload: { label: "Status", column: "status-col", options: [{ value: "running" }] },
+      },
+      {
+        plugin_id: "acme",
+        slot: "row-column",
+        id: "status-col",
+        session_id: "s-alpha",
+        payload: { filter_values: ["running"] },
+      },
+    ];
+    renderSidebar([ws("alpha"), ws("beta")]);
+    fireEvent.click(toggle());
+    fireEvent.click(screen.getByTestId("sidebar-facet-toggle"));
+    fireEvent.click(screen.getByTestId("sidebar-facet-option-by-status-running"));
+    expect(titles()).toHaveLength(1);
+    fireEvent.click(screen.getByTestId("sidebar-filter-clear-all"));
+    expect(titles()).toHaveLength(2);
+    expect(screen.queryByTestId("sidebar-filter-result")).toBeNull();
+    expect(document.activeElement).toBe(toggle());
   });
 
   it("counts Needs you over every Session, whatever the text hides", () => {

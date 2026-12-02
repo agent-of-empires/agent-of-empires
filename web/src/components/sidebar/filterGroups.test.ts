@@ -1,10 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { type NestedSidebarGroup, type SidebarGroup, type SidebarWorkspaceView } from "../../lib/sidebarGroups";
 import type { Workspace } from "../../lib/types";
-import { noMatchSentence, renderedOrder, shownRowCount, sunkViews, visibleSubgroups } from "./filterGroups";
+import { noMatchSentence, renderedOrder, shownSessionCount, sunkViews, visibleSubgroups } from "./filterGroups";
 
 type SessionStub = {
   id: string;
+  status?: string;
   archived_at?: string;
   snoozed_until?: string;
   last_accessed_at?: string;
@@ -131,30 +132,30 @@ describe("visible parents", () => {
 });
 
 describe("the filter bar's counts and sentence", () => {
-  it("counts each shown row above the footer, a workspace sliced into two Groups twice", () => {
-    const live = (key: string, id: string): SidebarWorkspaceView => ({
+  it("counts Sessions, not rows: a row of two, a workspace sliced into two Groups, and no sunk Session", () => {
+    const row = (key: string, id: string, sessions: SessionStub[]): SidebarWorkspaceView => ({
       key,
-      workspace: workspace(id, [{ id: `s-${id}` }]),
+      workspace: workspace(id, sessions),
     });
     const groups = [
-      group("a", [live("a::w1", "w1"), archived("a", "w2", "s-w2")]),
-      group("b", [live("b::w1", "w1"), live("b::w3", "w3")]),
+      // w1's Group "a" slice holds two Sessions and one archived; its Group "b" slice holds the third.
+      group("a", [
+        row("a::w1", "w1", [{ id: "s1", status: "Waiting" }, { id: "s2" }, { id: "s3", archived_at: "2026-01-01" }]),
+        archived("a", "w2", "s-w2"),
+      ]),
+      group("b", [row("b::w1", "w1", [{ id: "s4", status: "Waiting" }])]),
     ];
-    expect(shownRowCount(groups)).toBe(3);
-    expect(shownRowCount([])).toBe(0);
+    expect(shownSessionCount(groups)).toBe(3);
+    expect(shownSessionCount(groups, (s) => s.status === "Waiting")).toBe(2);
+    expect(shownSessionCount([])).toBe(0);
   });
 
   it.each<[string, boolean, boolean, string]>([
-    ["deploy", false, false, "Nothing is named or on a branch with \u201cdeploy\u201d."],
+    ["deploy", false, false, "Nothing matches \u201cdeploy\u201d."],
     ["", true, false, "Nothing is waiting for you."],
-    ["deploy", true, false, "Nothing waiting for you is named or on a branch with \u201cdeploy\u201d."],
-    ["", false, true, "Nothing matches the plugin filters."],
-    [
-      "deploy",
-      true,
-      true,
-      "Nothing waiting for you is named or on a branch with \u201cdeploy\u201d and matches the plugin filters.",
-    ],
+    ["deploy", true, false, "Nothing waiting for you matches \u201cdeploy\u201d."],
+    ["", false, true, "Nothing passes the plugin filters."],
+    ["deploy", true, true, "Nothing waiting for you matches \u201cdeploy\u201d and passes the plugin filters."],
   ])("names what is on: %j, Needs you %j, plugin filters %j", (query, needsYou, plugin, sentence) => {
     expect(noMatchSentence(query, needsYou, plugin)).toBe(sentence);
   });

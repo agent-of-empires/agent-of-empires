@@ -2998,7 +2998,7 @@
         "web/src/components/sidebar/GroupLists.tsx",
         "web/src/components/sidebar/SidebarGroupHeader.tsx"
       ],
-      "notes": "The result line, header counts that follow the filter, Needs you's global count, the empty state, and 44px phone targets."
+      "notes": "The result line, header counts that follow the filter, Needs you's global count, the empty state, Escape kept from the app, focus after Clear text and Clear all, Clear all clearing a plugin facet, and 44px phone targets."
     },
     {
       "id": "plugins.link-navigation",

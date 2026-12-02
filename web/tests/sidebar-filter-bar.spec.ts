@@ -1,10 +1,18 @@
 // The sidebar's filter bar (#6450): the result line, header counts that follow the filter, Needs you's global count,
-// the empty state, and 44px targets on a phone. Sentences and counts are unit-tested in filterGroups.test.ts.
+// the empty state, focus and Escape with the app's listeners live, and 44px targets on a phone. Sentences and counts
+// are unit-tested in filterGroups.test.ts.
 
 import type { Locator, Page } from "@playwright/test";
 import { test, expect } from "./helpers/mockedTest";
 import { installSidebarMocks, type MockSessionInput } from "./helpers/sidebarMocks";
 import { openMobileSidebar } from "./helpers/sidebar";
+import {
+  diffFileResponse,
+  diffFilesResponse,
+  openDiffFile,
+  openDiffSession,
+  setupDiffSession,
+} from "./helpers/diffMocks";
 
 const SESSIONS: MockSessionInput[] = [
   { id: "s-a", title: "alpha-session", project_path: "/tmp/repo", branch: "feat/a" },
@@ -17,7 +25,9 @@ const sidebar = (page: Page) => page.locator('[role="navigation"][aria-label="Se
 async function openFilter(page: Page): Promise<Locator> {
   await sidebar(page).getByTestId("sidebar-view-toggle").click();
   await page.getByTestId("sidebar-filter-toggle").click();
-  const field = sidebar(page).getByRole("search").getByRole("textbox", { name: "Filter sessions by name or branch" });
+  const field = sidebar(page)
+    .getByRole("search")
+    .getByRole("textbox", { name: "Filter Sessions by Title, branch, path, Agent or group" });
   await expect(field).toBeFocused();
   return field;
 }
@@ -48,6 +58,79 @@ test.describe("sidebar filter bar (#6450)", () => {
     await sidebar(page).getByRole("button", { name: "Clear filters" }).click();
     await expect(rows).toHaveCount(3);
     await expect(field).toHaveValue("");
+  });
+
+  test("Escape clears the text, then closes the bar, while the app's Escape leaves the open file alone", async ({
+    page,
+  }) => {
+    await setupDiffSession(page, {
+      files: diffFilesResponse([{ path: "src/example.ts" }]),
+      contents: diffFileResponse({ path: "src/example.ts" }, "const x = 1;\n", "const x = 2;\n"),
+    });
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await openDiffSession(page);
+    await openDiffFile(page, "example.ts");
+    // The app's Escape closes this tab, so it staying open shows the field kept Escape.
+    const fileTab = page.getByTestId("main-view-tab-file");
+    await expect(fileTab).toBeVisible();
+
+    const field = await openFilter(page);
+    await field.fill("pinch");
+    await field.press("Escape");
+    await expect(field).toHaveValue("");
+    await expect(field).toBeFocused();
+    await expect(fileTab).toBeVisible();
+    await field.press("Escape");
+    await expect(field).toHaveCount(0);
+    await expect(fileTab).toBeVisible();
+  });
+
+  test("Clear text keeps focus in the field, and Clear all clears a plugin facet and focuses the field", async ({
+    page,
+  }) => {
+    await installSidebarMocks(page, { sessions: SESSIONS });
+    await page.route("**/api/plugins/ui-state", (r) =>
+      r.fulfill({
+        json: {
+          notifications: [],
+          entries: [
+            {
+              plugin_id: "acme.kit",
+              slot: "filter-facet",
+              id: "by-status",
+              payload: { label: "Status", column: "status-col", options: [{ value: "running", label: "Running" }] },
+            },
+            {
+              plugin_id: "acme.kit",
+              slot: "row-column",
+              id: "status-col",
+              session_id: "s-a",
+              payload: { text: "running", filter_values: ["running"] },
+            },
+          ],
+        },
+      }),
+    );
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await page.goto("/");
+    const rows = sidebar(page).getByTestId("sidebar-session-row");
+    await expect(rows).toHaveCount(3);
+
+    const field = await openFilter(page);
+    await field.fill("beta");
+    await sidebar(page).getByRole("button", { name: "Clear text" }).click();
+    await expect(field).toHaveValue("");
+    await expect(field).toBeFocused();
+
+    await sidebar(page).getByTestId("sidebar-view-toggle").click();
+    await page.getByTestId("sidebar-facet-toggle").click();
+    const running = sidebar(page).getByTestId("sidebar-facet-option-by-status-running");
+    await running.click();
+    await expect(rows).toHaveCount(1);
+    await sidebar(page).getByTestId("sidebar-filter-clear-all").click();
+    await expect(rows).toHaveCount(3);
+    await expect(running).toHaveAttribute("aria-pressed", "false");
+    await expect(field).toBeFocused();
   });
 
   test("phone: the field, the chip, Clear text and Clear all are 44px tall", async ({ page }) => {
