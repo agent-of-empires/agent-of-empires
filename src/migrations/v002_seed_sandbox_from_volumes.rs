@@ -4,21 +4,24 @@
 //! volumes are left in place for the user to remove.
 //!
 //! Without a `docker` binary there is nothing to import. A `docker info` that
-//! times out defers the import to `PENDING_FILE`, which counts attempts; once
-//! a marker exists, a failing `docker info` counts as an attempt too.
-//! [`retry`] repeats the import on daemon starts until `STARTUP_RETRIES`
-//! attempts, then only on `aoe migrate`.
+//! times out, or an import that does not finish within `IMPORT_TIMEOUT` or
+//! leaves a volume behind, defers the import to `PENDING_FILE`, which counts
+//! attempts; once a marker exists, a failing `docker info` counts as an
+//! attempt too. [`retry`] repeats the import on daemon starts until
+//! `STARTUP_RETRIES` attempts, then only on `aoe migrate`.
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
 use crate::process::run_with_timeout;
 
 const DOCKER_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
-/// Holds the number of timed-out probes for an import still owed.
+/// Bounds every `docker` call of one import attempt together.
+const IMPORT_TIMEOUT: Duration = Duration::from_secs(60);
+/// Holds the number of failed attempts for an import still owed.
 const PENDING_FILE: &str = ".v002_volume_import_pending";
 const STARTUP_RETRIES: u32 = 3;
 
@@ -72,19 +75,47 @@ fn probe_docker(timeout: Duration) -> Docker {
     }
 }
 
+/// The budget one import attempt shares across its `docker` calls.
+struct Deadline {
+    at: Instant,
+    budget: Duration,
+}
+
+impl Deadline {
+    fn after(budget: Duration) -> Self {
+        Self {
+            at: Instant::now() + budget,
+            budget,
+        }
+    }
+
+    /// Run `docker args`, killed once the deadline passes. Any exit status is `Ok`.
+    fn docker(&self, args: &[&str]) -> Result<Output> {
+        let remaining = self.at.saturating_duration_since(Instant::now());
+        let expired = || format!("The import did not finish within {:?}", self.budget);
+        if remaining.is_zero() {
+            bail!(expired());
+        }
+        let mut cmd = Command::new("docker");
+        cmd.args(args).stdin(Stdio::null());
+        run_with_timeout(&mut cmd, remaining)
+            .with_context(|| format!("Failed to run `docker {}`", args.join(" ")))?
+            .with_context(expired)
+    }
+}
+
 /// Check whether a named Docker volume exists.
-fn volume_exists(name: &str) -> bool {
-    Command::new("docker")
-        .args(["volume", "inspect", name])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+fn volume_exists(deadline: &Deadline, name: &str) -> Result<bool> {
+    Ok(deadline
+        .docker(&["volume", "inspect", name])?
+        .status
+        .success())
 }
 
 /// Find a container image available locally to use for volume extraction.
 /// Tries the AOE sandbox image first, then small well-known images, then
 /// falls back to whatever is locally available.
-fn find_local_image() -> Option<String> {
+fn find_local_image(deadline: &Deadline) -> Result<Option<String>> {
     let candidates = [
         "ghcr.io/njbrake/aoe-sandbox:latest",
         "alpine",
@@ -92,67 +123,51 @@ fn find_local_image() -> Option<String> {
         "ubuntu",
     ];
 
-    // Check well-known small images first.
     for candidate in candidates {
-        let ok = Command::new("docker")
-            .args(["image", "inspect", candidate])
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
-        if ok {
-            return Some(candidate.to_string());
+        if deadline
+            .docker(&["image", "inspect", candidate])?
+            .status
+            .success()
+        {
+            return Ok(Some(candidate.to_string()));
         }
     }
 
-    // Fall back to any locally available image.
-    let output = Command::new("docker")
-        .args(["images", "-q", "--format", "{{.Repository}}:{{.Tag}}"])
-        .output()
-        .ok()?;
+    let output = deadline.docker(&["images", "-q", "--format", "{{.Repository}}:{{.Tag}}"])?;
     let stdout = String::from_utf8_lossy(&output.stdout);
-    stdout
+    Ok(stdout
         .lines()
         .next()
         .filter(|s| !s.is_empty() && !s.contains("<none>"))
-        .map(|s| s.to_string())
+        .map(|s| s.to_string()))
 }
 
 /// Extract contents of a named volume into a temp directory using a locally
-/// available image. Returns the temp dir path on success. Caller is responsible
-/// for cleaning up the temp dir.
-fn extract_volume_to_temp(volume_name: &str, image: &str) -> Result<std::path::PathBuf> {
-    let tmp = std::env::temp_dir().join(format!("aoe-migration-{}", volume_name));
-    if tmp.exists() {
-        std::fs::remove_dir_all(&tmp)?;
-    }
-    std::fs::create_dir_all(&tmp)?;
-
-    let tmp_str = tmp.to_string_lossy();
-    let output = Command::new("docker")
-        .args([
-            "run",
-            "--rm",
-            "-v",
-            &format!("{}:/vol", volume_name),
-            "-v",
-            &format!("{}:/host", tmp_str),
-            image,
-            "sh",
-            "-c",
-            "cp -a /vol/. /host/",
-        ])
-        .output()?;
-
+/// available image.
+fn extract_volume_to_temp(
+    deadline: &Deadline,
+    volume_name: &str,
+    image: &str,
+) -> Result<tempfile::TempDir> {
+    let tmp = tempfile::Builder::new()
+        .prefix(&format!("aoe-migration-{volume_name}-"))
+        .tempdir()?;
+    let output = deadline.docker(&[
+        "run",
+        "--rm",
+        "-v",
+        &format!("{volume_name}:/vol"),
+        "-v",
+        &format!("{}:/host", tmp.path().to_string_lossy()),
+        image,
+        "sh",
+        "-c",
+        "cp -a /vol/. /host/",
+    ])?;
     if !output.status.success() {
-        let _ = std::fs::remove_dir_all(&tmp);
         let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!(
-            "Failed to extract volume {}: {}",
-            volume_name,
-            stderr.trim()
-        );
+        bail!("Failed to extract volume {volume_name}: {}", stderr.trim());
     }
-
     Ok(tmp)
 }
 
@@ -182,7 +197,11 @@ fn merge_into(src: &Path, dest: &Path) -> Result<u32> {
 }
 
 pub fn run() -> Result<()> {
-    run_in(&crate::session::get_app_dir()?, DOCKER_PROBE_TIMEOUT)
+    run_in(
+        &crate::session::get_app_dir()?,
+        DOCKER_PROBE_TIMEOUT,
+        IMPORT_TIMEOUT,
+    )
 }
 
 /// Retry a deferred import. Startup gives up after `STARTUP_RETRIES` attempts
@@ -190,7 +209,7 @@ pub fn run() -> Result<()> {
 /// returns them.
 pub(super) fn retry(explicit: bool) -> Result<()> {
     let result = crate::session::get_app_dir()
-        .and_then(|app_dir| retry_in(&app_dir, explicit, DOCKER_PROBE_TIMEOUT));
+        .and_then(|app_dir| retry_in(&app_dir, explicit, DOCKER_PROBE_TIMEOUT, IMPORT_TIMEOUT));
     match result {
         Err(error) if !explicit => {
             warn!(target: "migrations", "Retrying the legacy volume import failed: {error:#}");
@@ -200,7 +219,12 @@ pub(super) fn retry(explicit: bool) -> Result<()> {
     }
 }
 
-fn retry_in(app_dir: &Path, explicit: bool, probe_timeout: Duration) -> Result<()> {
+fn retry_in(
+    app_dir: &Path,
+    explicit: bool,
+    probe_timeout: Duration,
+    import_timeout: Duration,
+) -> Result<()> {
     let Some(attempts) = pending_attempts(app_dir)? else {
         return Ok(());
     };
@@ -211,7 +235,7 @@ fn retry_in(app_dir: &Path, explicit: bool, probe_timeout: Duration) -> Result<(
         );
         return Ok(());
     }
-    run_in(app_dir, probe_timeout)
+    run_in(app_dir, probe_timeout, import_timeout)
 }
 
 /// An unreadable count is taken as the cap, so it cannot restart the retries.
@@ -224,14 +248,13 @@ fn pending_attempts(app_dir: &Path) -> Result<Option<u32>> {
     }
 }
 
-fn run_in(app_dir: &Path, probe_timeout: Duration) -> Result<()> {
+fn run_in(app_dir: &Path, probe_timeout: Duration, import_timeout: Duration) -> Result<()> {
     let pending = app_dir.join(PENDING_FILE);
     let owed = pending_attempts(app_dir)?;
     let deferred = match probe_docker(probe_timeout) {
-        Docker::Running => {
-            import();
-            None
-        }
+        Docker::Running => import(&Deadline::after(import_timeout))
+            .err()
+            .map(|error| format!("{error:#}")),
         Docker::Missing => None,
         // Without a marker, a failing daemon gives no sign of volumes to import.
         Docker::Failed if owed.is_none() => None,
@@ -257,84 +280,67 @@ fn run_in(app_dir: &Path, probe_timeout: Duration) -> Result<()> {
     }
 }
 
-fn import() {
+/// Import every existing legacy volume. `Err` leaves the import owed: no
+/// image to extract with, a volume not merged, or the deadline passed.
+fn import(deadline: &Deadline) -> Result<()> {
     let Some(home) = dirs::home_dir() else {
         info!("Cannot determine home directory, skipping volume migration");
-        return;
+        return Ok(());
     };
 
-    // Find a locally available image to use for extraction. Avoids pulling
-    // images (which can fail if Docker's credential helper has keychain issues).
-    let image = match find_local_image() {
-        Some(img) => {
-            info!("Using local image '{}' for volume extraction", img);
-            img
-        }
-        None => {
-            // Try pulling alpine as a last resort, with a timeout so we don't hang
-            // on slow/absent networks.
-            info!("No local images found, attempting to pull alpine (15s timeout)");
-            let mut pull = Command::new("docker");
-            pull.args(["pull", "alpine"]).stdin(Stdio::null());
-            let pull = run_with_timeout(&mut pull, Duration::from_secs(15));
-            match pull {
-                Ok(Some(out)) if out.status.success() => "alpine".to_string(),
-                _ => {
-                    tracing::warn!(target: "migrations",
-                        "No container images available for volume migration. \
-                         Run 'docker pull alpine' manually and restart to retry."
-                    );
-                    return;
-                }
-            }
-        }
-    };
-
+    let mut volumes = Vec::new();
     for migration in VOLUME_MIGRATIONS {
-        if !volume_exists(migration.volume_name) {
-            continue;
-        }
-
-        let sandbox_dir = home.join(migration.sandbox_rel);
-
-        info!(
-            "Merging data from named volume {} into {}",
-            migration.volume_name,
-            sandbox_dir.display()
-        );
-
-        // Extract to a temp dir first, then merge only missing files.
-        let tmp = match extract_volume_to_temp(migration.volume_name, &image) {
-            Ok(t) => t,
-            Err(e) => {
-                tracing::warn!(target: "migrations", "Failed to extract volume {}: {}", migration.volume_name, e);
-                continue;
-            }
-        };
-
-        match merge_into(&tmp, &sandbox_dir) {
-            Ok(n) => {
-                info!(
-                    "Merged {} new file(s) from volume {} into {}",
-                    n,
-                    migration.volume_name,
-                    sandbox_dir.display()
-                );
-            }
-            Err(e) => {
-                tracing::warn!(target: "migrations",
-                    "Failed to merge files from volume {}: {}",
-                    migration.volume_name,
-                    e
-                );
-            }
-        }
-
-        // Clean up temp dir.
-        if let Err(e) = std::fs::remove_dir_all(&tmp) {
-            tracing::debug!(target: "migrations", "Failed to clean up temp dir {}: {}", tmp.display(), e);
+        if volume_exists(deadline, migration.volume_name)? {
+            volumes.push(migration);
         }
     }
+    if volumes.is_empty() {
+        return Ok(());
+    }
+
+    // Prefer a local image: a pull can fail on Docker's credential helper.
+    let image = match find_local_image(deadline)? {
+        Some(image) => image,
+        None => {
+            info!("No local images found, attempting to pull alpine");
+            if !deadline.docker(&["pull", "alpine"])?.status.success() {
+                bail!("No container image to extract the volumes with; run `docker pull alpine`");
+            }
+            "alpine".to_string()
+        }
+    };
+    info!("Using image '{}' for volume extraction", image);
+
+    let mut failed = Vec::new();
+    for migration in volumes {
+        if let Err(error) = import_volume(&home, migration, &image, deadline) {
+            warn!(target: "migrations", "Failed to import volume {}: {error:#}", migration.volume_name);
+            failed.push(migration.volume_name);
+        }
+    }
+    if !failed.is_empty() {
+        bail!("Failed to import {}", failed.join(", "));
+    }
+    Ok(())
+}
+
+/// Extract one volume and merge only the files the sandbox dir lacks.
+fn import_volume(
+    home: &Path,
+    migration: &VolumeMigration,
+    image: &str,
+    deadline: &Deadline,
+) -> Result<()> {
+    let tmp = extract_volume_to_temp(deadline, migration.volume_name, image)?;
+    let sandbox_dir = home.join(migration.sandbox_rel);
+    let merged = merge_into(tmp.path(), &sandbox_dir)?;
+    info!(
+        "Merged {} new file(s) from volume {} into {}",
+        merged,
+        migration.volume_name,
+        sandbox_dir.display()
+    );
+    Ok(())
 }
 
 #[cfg(all(test, unix))]
@@ -379,8 +385,130 @@ mod tests {
         (bin, guard)
     }
 
+    const TEST_IMPORT: Duration = Duration::from_secs(5);
+
     fn marker(app: &Path) -> Option<String> {
         std::fs::read_to_string(app.join(PENDING_FILE)).ok()
+    }
+
+    /// A fake `docker` steered by files in its own dir: `vols/<name>/` is an
+    /// existing volume and its content, `hang-<name>` and `fail-<name>` make
+    /// its extraction hang or fail, `no-image` hides alpine, and `pull-ok`
+    /// lets `docker pull` succeed. `HOME` is a fresh dir.
+    fn fake_volumes() -> (TempDir, TempDir, EnvGuard) {
+        let bin = TempDir::new().unwrap();
+        let home = TempDir::new().unwrap();
+        let script = bin.path().join("docker");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+d=$(dirname "$0")
+case "$1" in
+info) exit 0;;
+volume) [ -d "$d/vols/$3" ];;
+image) [ ! -e "$d/no-image" ] && [ "$3" = alpine ];;
+images) exit 0;;
+pull) [ -e "$d/pull-ok" ];;
+run)
+  v=${4%:/vol}
+  [ -e "$d/hang-$v" ] && sleep 20
+  [ -e "$d/fail-$v" ] && exit 1
+  cp -a "$d/vols/$v/." "${6%:/host}/";;
+*) exit 1;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let old_path = std::env::var_os("PATH").unwrap_or_default();
+        let mut paths = vec![bin.path().to_path_buf()];
+        paths.extend(std::env::split_paths(&old_path));
+        let guard = EnvGuard::set(&[
+            ("PATH", std::env::join_paths(paths).unwrap()),
+            ("HOME", home.path().as_os_str().to_owned()),
+        ]);
+        (bin, home, guard)
+    }
+
+    fn volume(bin: &Path, name: &str, files: &[(&str, &str)]) {
+        for (file, content) in files {
+            let path = bin.join("vols").join(name).join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn a_stalled_import_returns_at_its_deadline_and_stays_owed() {
+        let app = TempDir::new().unwrap();
+        let (bin, _home, _guard) = fake_volumes();
+        volume(bin.path(), "aoe-claude-auth", &[("a", "1")]);
+        std::fs::write(bin.path().join("hang-aoe-claude-auth"), "").unwrap();
+
+        let start = Instant::now();
+        run_in(app.path(), TEST_IMPORT, Duration::from_secs(2)).unwrap();
+        let elapsed = start.elapsed();
+        assert!(elapsed < Duration::from_secs(10), "run took {elapsed:?}");
+        assert_eq!(marker(app.path()).as_deref(), Some("1"));
+
+        retry_in(app.path(), false, TEST_IMPORT, Duration::from_secs(2)).unwrap();
+        assert_eq!(marker(app.path()).as_deref(), Some("2"));
+    }
+
+    #[test]
+    #[serial]
+    fn a_failed_pull_stays_owed_until_an_explicit_retry_imports() {
+        let app = TempDir::new().unwrap();
+        let (bin, home, _guard) = fake_volumes();
+        volume(
+            bin.path(),
+            "aoe-claude-auth",
+            &[(".credentials.json", "token")],
+        );
+        std::fs::write(bin.path().join("no-image"), "").unwrap();
+
+        run_in(app.path(), TEST_IMPORT, TEST_IMPORT).unwrap();
+        assert_eq!(marker(app.path()).as_deref(), Some("1"));
+
+        std::fs::write(bin.path().join("pull-ok"), "").unwrap();
+        retry_in(app.path(), true, TEST_IMPORT, TEST_IMPORT).unwrap();
+        assert_eq!(marker(app.path()), None);
+        assert_eq!(
+            std::fs::read_to_string(home.path().join(".claude/sandbox/.credentials.json")).unwrap(),
+            "token"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn a_partial_import_stays_owed_and_a_retry_fills_only_the_gaps() {
+        let app = TempDir::new().unwrap();
+        let (bin, home, _guard) = fake_volumes();
+        volume(
+            bin.path(),
+            "aoe-claude-auth",
+            &[("kept", "volume"), ("new", "volume")],
+        );
+        volume(bin.path(), "aoe-codex-auth", &[("auth.json", "codex")]);
+        let claude = home.path().join(".claude/sandbox");
+        std::fs::create_dir_all(&claude).unwrap();
+        std::fs::write(claude.join("kept"), "user").unwrap();
+        std::fs::write(bin.path().join("fail-aoe-codex-auth"), "").unwrap();
+
+        run_in(app.path(), TEST_IMPORT, TEST_IMPORT).unwrap();
+        assert_eq!(marker(app.path()).as_deref(), Some("1"));
+        let read = |p: &str| std::fs::read_to_string(home.path().join(p)).ok();
+        assert_eq!(read(".claude/sandbox/new").as_deref(), Some("volume"));
+        assert_eq!(read(".codex/sandbox/auth.json"), None);
+
+        std::fs::remove_file(bin.path().join("fail-aoe-codex-auth")).unwrap();
+        std::fs::write(claude.join("new"), "edited").unwrap();
+        retry_in(app.path(), true, TEST_IMPORT, TEST_IMPORT).unwrap();
+        assert_eq!(marker(app.path()), None);
+        assert_eq!(read(".claude/sandbox/kept").as_deref(), Some("user"));
+        assert_eq!(read(".claude/sandbox/new").as_deref(), Some("edited"));
+        assert_eq!(read(".codex/sandbox/auth.json").as_deref(), Some("codex"));
     }
 
     #[test]
@@ -402,14 +530,14 @@ mod tests {
         });
 
         let start = Instant::now();
-        run_in(app.path(), Duration::from_secs(2)).unwrap();
+        run_in(app.path(), Duration::from_secs(2), TEST_IMPORT).unwrap();
         let elapsed = start.elapsed();
         assert!(elapsed < Duration::from_secs(10), "run took {elapsed:?}");
         assert!(started.exists(), "the fake docker never ran");
         assert!(!finished.exists(), "run waited for the fake docker");
         assert_eq!(marker(app.path()).as_deref(), Some("1"));
 
-        retry_in(app.path(), false, Duration::from_secs(2)).unwrap();
+        retry_in(app.path(), false, Duration::from_secs(2), TEST_IMPORT).unwrap();
         assert_eq!(marker(app.path()).as_deref(), Some("2"));
         drop(guard);
 
@@ -417,7 +545,7 @@ mod tests {
         let (_bin, _guard) = fake_docker(
             "case \"$1\" in info) exit 0;; image) [ \"$3\" = alpine ];; *) exit 1;; esac",
         );
-        retry_in(app.path(), false, Duration::from_secs(5)).unwrap();
+        retry_in(app.path(), false, Duration::from_secs(5), TEST_IMPORT).unwrap();
         assert_eq!(marker(app.path()), None);
     }
 
@@ -426,17 +554,17 @@ mod tests {
     fn a_failing_docker_counts_once_owed_and_a_missing_one_drops_the_marker() {
         let app = TempDir::new().unwrap();
         let (_bin, guard) = fake_docker("exit 1");
-        run_in(app.path(), Duration::from_secs(5)).unwrap();
+        run_in(app.path(), Duration::from_secs(5), TEST_IMPORT).unwrap();
         assert_eq!(marker(app.path()), None, "nothing owed, nothing deferred");
 
         std::fs::write(app.path().join(PENDING_FILE), "1").unwrap();
-        retry_in(app.path(), false, Duration::from_secs(5)).unwrap();
+        retry_in(app.path(), false, Duration::from_secs(5), TEST_IMPORT).unwrap();
         assert_eq!(marker(app.path()).as_deref(), Some("2"));
         drop(guard);
 
         let empty = TempDir::new().unwrap();
         let _path = EnvGuard::set(&[("PATH", empty.path())]);
-        retry_in(app.path(), false, Duration::from_secs(5)).unwrap();
+        retry_in(app.path(), false, Duration::from_secs(5), TEST_IMPORT).unwrap();
         assert_eq!(marker(app.path()), None);
     }
 
@@ -447,12 +575,12 @@ mod tests {
         let (bin, _guard) = fake_docker("touch \"$(dirname \"$0\")/called\"\nexit 1");
         let called = bin.path().join("called");
 
-        retry_in(app.path(), false, Duration::from_secs(5)).unwrap();
+        retry_in(app.path(), false, Duration::from_secs(5), TEST_IMPORT).unwrap();
         assert!(!called.exists(), "retried without a marker");
 
         for capped in [STARTUP_RETRIES.to_string(), "garbage".to_string()] {
             std::fs::write(app.path().join(PENDING_FILE), &capped).unwrap();
-            retry_in(app.path(), false, Duration::from_secs(5)).unwrap();
+            retry_in(app.path(), false, Duration::from_secs(5), TEST_IMPORT).unwrap();
             assert!(
                 !called.exists(),
                 "startup retried past the cap at {capped:?}"
@@ -460,7 +588,7 @@ mod tests {
             assert_eq!(marker(app.path()), Some(capped));
         }
 
-        retry_in(app.path(), true, Duration::from_secs(5)).unwrap();
+        retry_in(app.path(), true, Duration::from_secs(5), TEST_IMPORT).unwrap();
         assert!(called.exists(), "`aoe migrate` did not retry");
         assert_eq!(marker(app.path()), Some((STARTUP_RETRIES + 1).to_string()));
     }
