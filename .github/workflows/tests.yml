@@ -253,7 +253,19 @@ jobs:
           cargo nextest run --no-fail-fast
       - name: Exercise bounded plugin staging
         if: matrix.leg == 'core-rest' && github.event_name != 'push'
-        run: cargo nextest run --run-ignored only --no-tests=fail -E 'test(staging_volume_) | test(startup_reclaims)'
+        shell: bash
+        run: |
+          set -euo pipefail
+          filter='test(staging_volume_) | test(startup_reclaims) | test(real_) | test(journal_cleanup_refuses)'
+          listed="$(cargo nextest list --run-ignored only -E "$filter" --message-format oneline)"
+          # A rename must fail here rather than drop a sandbox test from the run.
+          for name in real_git_smudge_cannot_write_host_or_exceed_volume \
+            real_sandbox_denies_host_unix_socket \
+            real_sandbox_keeps_core_limit_below_minimum \
+            journal_cleanup_refuses_same_device_bind_mount; do
+            grep -q "$name" <<<"$listed" || { echo "missing ignored test: $name"; exit 1; }
+          done
+          cargo nextest run --run-ignored only --no-tests=fail -E "$filter"
       - name: Require scoped cancellation coverage
         if: matrix.leg == 'core-rest' && github.event_name != 'push'
         env:
