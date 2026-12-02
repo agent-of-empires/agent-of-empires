@@ -172,7 +172,11 @@ pub(crate) async fn ensure_container_for_session_with_request_env(
             &request_env,
             &mut exclusion.before_start_hook(&store),
         )?;
-        instance.ensure_workspace_mount_is_project(&*store)?;
+        let provider_swap = instance
+            .sandbox_info
+            .as_ref()
+            .is_some_and(|sandbox| sandbox.provider != instance.agent_provider);
+        instance.ensure_workspace_mount_is_project(&*store, provider_swap)?;
         reconcile_provider_container_with(&mut instance, &*store, |id| {
             crate::containers::DockerContainer::from_session_id(id).discard()
         })?;
@@ -693,18 +697,25 @@ esac
             })
             .unwrap();
         };
-        let preflight = |instance: Instance, store: Arc<NativeSessionStore>| async move {
-            tokio::task::spawn_blocking(move || instance.ensure_workspace_mount_is_project(&*store))
-                .await
-                .unwrap()
+        let preflight = |instance: Instance, store: Arc<NativeSessionStore>, replacing: bool| async move {
+            tokio::task::spawn_blocking(move || {
+                instance.ensure_workspace_mount_is_project(&*store, replacing)
+            })
+            .await
+            .unwrap()
         };
 
         set_volumes(Vec::new());
-        preflight(instance.clone(), store.clone()).await.unwrap();
+        preflight(instance.clone(), store.clone(), false)
+            .await
+            .unwrap();
 
         // The override's source does not exist: the conflict is still named.
         set_volumes(vec!["/nonexistent/elsewhere:/workspace/project".into()]);
-        let error = preflight(instance, store).await.unwrap_err().to_string();
+        let error = preflight(instance.clone(), store.clone(), false)
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("extra_volumes"), "{error}");
         assert!(
             std::fs::read_dir(runtime.path().join("resources"))
@@ -712,6 +723,28 @@ esac
                 .next()
                 .is_none(),
             "the preflight creates nothing"
+        );
+
+        // An existing container keeps its own bind when reused, but a planned
+        // replacement is judged on the config that would replace it.
+        let name = instance
+            .sandbox_info
+            .as_ref()
+            .unwrap()
+            .container_name
+            .clone();
+        seed_running_resource(runtime.path(), "old", &name);
+        preflight(instance.clone(), store.clone(), false)
+            .await
+            .unwrap();
+        let error = preflight(instance, store, true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("extra_volumes"), "{error}");
+        assert!(
+            runtime.path().join("resources").join("old").exists(),
+            "the refused replacement leaves the old container"
         );
     }
 
