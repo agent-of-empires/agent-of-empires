@@ -5338,7 +5338,13 @@
       "kind": "mocked-playwright",
       "risk": "medium",
       "specs": ["tests/auth-sign-out.spec.ts"],
-      "components": ["web/src/components/OverflowMenu.tsx", "web/src/components/TopBar.tsx"]
+      "components": [
+        "web/src/components/OverflowMenu.tsx",
+        "web/src/components/TopBar.tsx",
+        "web/src/App.tsx",
+        "web/src/hooks/acpSession/stateCache.ts"
+      ],
+      "notes": "Signing out returns to the passphrase screen and removes persisted ACP state, pending prompts, and completion markers from localStorage."
     },
     {
       "id": "story.modal-about",
