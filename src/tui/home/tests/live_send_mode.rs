@@ -1339,6 +1339,7 @@ fn tool_admission_rejects_reserved_rows_and_uses_fresh_configuration() {
             .status()
             .is_ok_and(|status| status.success())
         {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let home = TempDir::new().unwrap();
