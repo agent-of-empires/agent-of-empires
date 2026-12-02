@@ -323,6 +323,22 @@ struct Launch {
     state: Arc<SessionState>,
 }
 
+type RunnerExit = tokio::sync::watch::Receiver<Option<String>>;
+
+async fn runner_exited(exit: Option<&mut RunnerExit>) -> String {
+    let Some(exit) = exit else {
+        return std::future::pending().await;
+    };
+    let status = exit
+        .wait_for(Option::is_some)
+        .await
+        .map(|status| status.clone().unwrap_or_default());
+    match status {
+        Ok(status) => status,
+        Err(_) => std::future::pending().await,
+    }
+}
+
 impl Launch {
     /// Spawns the connection task in an `acp_session` span, which the
     /// per-session log tee routes by (#1864), and returns the client half.
@@ -489,6 +505,7 @@ pub(crate) struct PendingRunnerConnection {
     owner: crate::acp::runner_lifecycle::RunnerIdentity,
     native_store: Option<crate::session::ExecutionBinding>,
     newborn: bool,
+    runner_exit: Option<RunnerExit>,
     client: Option<AcpClient>,
     handshake:
         Option<std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), AcpError>> + Send>>>,
@@ -502,6 +519,7 @@ impl PendingRunnerConnection {
         launch: Launch,
         owner: crate::acp::runner_lifecycle::RunnerIdentity,
         native_store: Option<crate::session::ExecutionBinding>,
+        runner_exit: Option<RunnerExit>,
     ) -> Result<Self, AcpError> {
         let newborn = matches!(launch.mode, ConnectMode::Fresh);
         #[cfg(debug_assertions)]
@@ -516,6 +534,7 @@ impl PendingRunnerConnection {
             owner,
             native_store,
             newborn,
+            runner_exit,
             client: None,
             handshake: None,
             control: None,
@@ -553,6 +572,12 @@ impl PendingRunnerConnection {
                 biased;
                 _ = launch.cancellation.cancelled() =>
                     return Err(AcpError::Spawn("runner construction cancelled".into())),
+                status = runner_exited(self.runner_exit.as_mut()) => {
+                    return Err(AcpError::Spawn(format!(
+                        "runner exited before attaching control socket {} ({status}); see the session log for its stderr",
+                        control_path.display()
+                    )));
+                }
                 result = async {
                     wait_runner_registration(&label, self.owner, self.newborn, deadline).await?;
                     let connect = connect_runner_control(&control_path, label.clone(),
@@ -565,6 +590,7 @@ impl PendingRunnerConnection {
                     }
                 } => result,
             }?;
+            self.runner_exit = None;
             let (control, transport) = connected;
             control
                 .set_establishment_context(self.native_store.clone(), launch.native_scope.clone());
@@ -1040,7 +1066,7 @@ impl AcpClient {
                 return Err(AcpError::Spawn("launch cancelled before spawning".into()));
             }
             let runner_sandbox = sandbox.as_ref().map(|(handle, _)| handle);
-            let (runner_identity, native_store) =
+            let (runner_identity, native_store, runner_exit) =
                 spawn_runner_detached(&config, &socket_path, session_id.0.clone(), runner_sandbox)
                     .await?;
             #[cfg(test)]
@@ -1064,8 +1090,13 @@ impl AcpClient {
                 degraded: config.degraded.is_some(),
                 state: launch.state.clone(),
             };
-            let mut pending =
-                PendingRunnerConnection::new(socket_path, launch, runner_identity, native_store)?;
+            let mut pending = PendingRunnerConnection::new(
+                socket_path,
+                launch,
+                runner_identity,
+                native_store,
+                Some(runner_exit),
+            )?;
             pending.reattach = Some(Box::new(reattach));
             let advanced = pending.advance(None).await;
             if let (Some(lease), Some(projection)) = (
@@ -1141,9 +1172,15 @@ impl AcpClient {
         deadline: Option<tokio::time::Instant>,
         expected_owner: crate::acp::runner_lifecycle::RunnerIdentity,
         native_store: Option<crate::session::ExecutionBinding>,
+        runner_exit: Option<RunnerExit>,
     ) -> Result<Self, AcpError> {
-        let mut pending =
-            PendingRunnerConnection::new(socket_path, launch, expected_owner, native_store)?;
+        let mut pending = PendingRunnerConnection::new(
+            socket_path,
+            launch,
+            expected_owner,
+            native_store,
+            runner_exit,
+        )?;
         if let Err(error) = pending.advance(deadline).await {
             if let Some(client) = pending.client.as_ref() {
                 let _ = client.shutdown().await;
@@ -1277,6 +1314,7 @@ impl AcpClient {
             deadline,
             spec.expected_owner,
             native_store,
+            None,
         )
         .await?;
         client.reattach = Some(Box::new(spec));
@@ -2216,5 +2254,76 @@ mod fs_roots_tests {
         let text =
             crate::acp::fs_handler::handle_read(&resources.fs_policy, "s", &root.join("f.txt"));
         assert_eq!(text.unwrap(), "in");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod runner_exit_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn runner_exited_reports_status_only_once_a_watch_sends_one() {
+        let (tx, mut rx) = tokio::sync::watch::channel(None);
+        let mut exited = Box::pin(runner_exited(Some(&mut rx)));
+        assert!(futures_util::poll!(&mut exited).is_pending());
+        tx.send(Some("exit status: 3".into())).unwrap();
+        assert_eq!(exited.await, "exit status: 3");
+
+        let (tx, mut rx) = tokio::sync::watch::channel(None);
+        drop(tx);
+        assert!(futures_util::poll!(Box::pin(runner_exited(Some(&mut rx)))).is_pending());
+        assert!(futures_util::poll!(Box::pin(runner_exited(None))).is_pending());
+    }
+
+    #[tokio::test]
+    async fn connect_fails_fast_with_exit_status_when_runner_dies_before_its_socket() {
+        let temp = tempfile::tempdir().unwrap();
+        let launch = Launch {
+            session_id: AcpSessionId("early-exit".into()),
+            mode: ConnectMode::Fresh,
+            projection: Arc::new(crate::acp::event_sender::ProjectionState::read_only(None)),
+            native_scope: None,
+            cwd: temp.path().to_path_buf(),
+            additional_dirs: Vec::new(),
+            sandbox: None,
+            profile: launch_profile("claude-code", false),
+            install_binary: String::new(),
+            proxy: None,
+            source_profile: None,
+            default_effort: None,
+            default_model_config: Default::default(),
+            default_mode: None,
+            default_model: None,
+            mcp_servers: Vec::new(),
+            claude_home: None,
+            cancellation: tokio_util::sync::CancellationToken::new(),
+            state: Arc::new(SessionState::default()),
+        };
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        tx.send(Some("exit status: 101".into())).unwrap();
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            AcpClient::connect_via_socket(
+                temp.path().join("runner.sock"),
+                launch,
+                None,
+                crate::acp::runner_lifecycle::RunnerIdentity::unattested(std::process::id(), 1),
+                None,
+                Some(rx),
+            ),
+        )
+        .await
+        .expect("must not wait for the control socket deadline");
+
+        let Err(AcpError::Spawn(message)) = result else {
+            panic!("expected a spawn error");
+        };
+        assert!(
+            message.contains("runner exited before attaching"),
+            "{message}"
+        );
+        assert!(message.contains("exit status: 101"), "{message}");
     }
 }

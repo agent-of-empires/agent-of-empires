@@ -266,7 +266,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         }
         let client = self.client_for_effect(session_id, true).await?;
         if crate::process::worker_registry::stop_requested(session_id) {
-            return Err(SupervisorError::SpawnCancelled(session_id.into()));
+            return Err(SupervisorError::spawn_cancelled(session_id));
         }
         Ok(client)
     }

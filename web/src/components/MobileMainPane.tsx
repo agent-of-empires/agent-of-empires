@@ -2,6 +2,7 @@ import { StructuredSessionStack } from "./StructuredSessionStack";
 import { TerminalSessionStack } from "./TerminalSessionStack";
 import { PairedShellPane, ShellModeToggle, type ShellMode } from "./PairedTerminal";
 import { shellLabel } from "../lib/pairedShells";
+import type { FileRevision } from "../lib/diffSelection";
 import type { AgentFocus } from "./acp/BackgroundAgentsPanel";
 import { hasStartedBefore } from "./acp/startupWait";
 import { recreateContainer } from "./sidebar/sessionActionTargets";
@@ -69,7 +70,7 @@ interface Props {
   selectedFileExternal?: boolean;
   selectedRepoName: string | undefined;
   selectedFileLine: number | undefined;
-  revision: number;
+  revision: FileRevision;
   diffFiles: RichDiffFile[];
   perRepoBases: RepoBase[];
   warning: string | null;

@@ -394,7 +394,7 @@ test.describe("structured view conversation font size (coarse pointer)", () => {
 
     await page.setViewportSize({ width: 900, height: 800 });
     await expect.poll(() => fontSizeOf(body)).toBe("20px");
-    expect(await fontSizeOf(heading)).toBe("28.6px");
+    await expect.poll(() => fontSizeOf(heading)).toBe("28.6px");
   });
 });
 

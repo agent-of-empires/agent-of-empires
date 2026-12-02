@@ -2286,7 +2286,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             return Err(SupervisorError::RestartInProgress(session_id.to_string()));
         }
         if restart.is_cancelled() {
-            return Err(SupervisorError::SpawnCancelled(session_id.to_string()));
+            return Err(SupervisorError::spawn_cancelled(session_id));
         }
         self.shutdown_and_wait_with_pending_cancellation(
             session_id,
@@ -3228,7 +3228,11 @@ mod tests {
             .unwrap();
         let pid = child.id().unwrap();
         let mut output = child.stdout.take().unwrap();
-        lease.record_spawned_child(child, RunnerIdentity::unattested(pid, lease.epoch()));
+        lease.record_spawned_child(
+            child,
+            RunnerIdentity::unattested(pid, lease.epoch()),
+            tokio::sync::watch::channel(None).0,
+        );
         let mut bytes = Vec::new();
         output.read_to_end(&mut bytes).await.unwrap();
         let birth = crate::process::process_birth_identity(pid)

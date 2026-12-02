@@ -681,6 +681,12 @@ describe("SuggestionsView", () => {
     expect(meta.firstElementChild?.className).toContain("font-mono");
   });
 
+  it("names the author after the reason when the item carries one", async () => {
+    await open(snapshot({ items: [{ ...item, author: "athal7" }] }));
+    const row = (await screen.findByText("Fix lifecycle")).closest("li") as HTMLElement;
+    expect(row.querySelector("p:nth-of-type(2)")?.textContent).toBe("example/1 · Assigned to you · by athal7");
+  });
+
   it("shows #N in a repo group instead of owner/repo#N", async () => {
     await open(snapshot({ items: [{ ...item, source_ref: "acme/web#12", mapping_key: "acme/web" }] }));
     const row = (await screen.findByText("Fix lifecycle")).closest("li") as HTMLElement;

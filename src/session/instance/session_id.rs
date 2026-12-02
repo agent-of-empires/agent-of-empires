@@ -1886,6 +1886,7 @@ work-opencode = "opencode"
                 }
                 let session = inst.tmux_session().unwrap();
                 let owned = crate::tmux::test_helpers::TmuxTestSession::from_name(session.name());
+                crate::tmux::test_helpers::settle_server();
                 for args in [
                     vec!["new-session", "-d", "-s", owned.name(), "sleep 60"],
                     vec![

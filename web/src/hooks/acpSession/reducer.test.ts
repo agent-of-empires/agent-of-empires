@@ -811,11 +811,7 @@ describe("integration lost", () => {
   const lost = (seq: number) => frame(seq, { IntegrationLost: { reason: { kind: "proxy_exited" } } });
   it.each<[string, Action[], boolean]>([
     ["the event sets it without a startup error", [lost(1)], true],
-    [
-      "historical assignment keeps it",
-      [lost(1), frame(2, { AcpSessionAssigned: { acp_session_id: "a" } })],
-      true,
-    ],
+    ["historical assignment keeps it", [lost(1), frame(2, { AcpSessionAssigned: { acp_session_id: "a" } })], true],
     [
       "Agent switch clears it",
       [lost(1), frame(2, { AgentSwitched: { from: "claude", to: "codex", reason: "manual" } })],

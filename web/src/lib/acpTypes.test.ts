@@ -708,7 +708,6 @@ const reduced = (turn_active: boolean): ReducedState => ({
 });
 
 describe("turnActive: daemon truth plus an optimistic overlay (#3417)", () => {
-
   it("authorizes only canonical Original nonces before Applied and revokes them on snapshot or disconnect", () => {
     const snapshot = { ...reduced(false), original_decision_nonces: ["original"] };
     const live = applyReducedState(emptyAcpState(), snapshot, [], 10);

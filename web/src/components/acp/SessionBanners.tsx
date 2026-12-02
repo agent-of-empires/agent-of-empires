@@ -429,12 +429,7 @@ function StartupFreshDialog({
       footer={
         <>
           <CancelButton onClick={onCancel} disabled={starting} />
-          <ConfirmButton
-            buttonRef={confirmRef}
-            onClick={confirm}
-            busy={starting}
-            testId="startup-fresh-confirm"
-          >
+          <ConfirmButton buttonRef={confirmRef} onClick={confirm} busy={starting} testId="startup-fresh-confirm">
             {starting ? "Starting fresh…" : "Start fresh"}
           </ConfirmButton>
         </>
