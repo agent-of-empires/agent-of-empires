@@ -36,12 +36,12 @@ function memoryRegex(profile: AgentProfile): RegExp | null {
   return re;
 }
 
-// A plugin regex runs in the browser; bound the text so a backtracking pattern stays cheap.
+// A plugin regex runs in the browser, so it only sees the last 1024 characters: enough for the
+// deepest memory path a filesystem allows (three components of at most 255), and cheap to backtrack.
 const MAX_MEMORY_PATH = 1024;
 
 export function isMemoryPath(path: string, profile: AgentProfile): boolean {
-  if (path.length > MAX_MEMORY_PATH) return false;
-  return memoryRegex(profile)?.test(path) ?? false;
+  return memoryRegex(profile)?.test(path.slice(-MAX_MEMORY_PATH)) ?? false;
 }
 
 function basenameOf(path: string): string {

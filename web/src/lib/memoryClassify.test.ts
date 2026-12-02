@@ -23,10 +23,13 @@ it.each([
   expect(isMemoryPath(path, CLAUDE_PROFILE)).toBe(expected);
 });
 
-it("does not run a profile regex over an oversized path", () => {
+it("bounds the text a profile regex runs over without losing a long valid path", () => {
+  const deep = `${"d".repeat(5000)}/${DIR}/a.md`;
+  expect(isMemoryPath(deep, CLAUDE_PROFILE)).toBe(true);
   const profile = makeAgentProfile({ memory_path_regex: ".*a.*b" });
   expect(isMemoryPath("a/b", profile)).toBe(true);
-  expect(isMemoryPath("a".repeat(5000) + "/b", profile)).toBe(false);
+  expect(isMemoryPath("a".repeat(5000) + "/b", profile)).toBe(true);
+  expect(isMemoryPath("b" + "a".repeat(5000), profile)).toBe(false);
 });
 
 it("never matches without a regex, and tolerates an invalid one", () => {
