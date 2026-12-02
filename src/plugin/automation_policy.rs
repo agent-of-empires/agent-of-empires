@@ -40,20 +40,35 @@ pub(crate) enum ModeDecision {
     CatalogNotDiscovered,
 }
 
-/// Classify `mode_id` for the adapter `registry` launches for `agent_key` under `session`.
-/// Declared modes count only when that adapter is a plugin's; a built-in or the user's own
-/// command declares none.
+/// Classify `mode_id` for the adapter a session created for `agent_key` launches, picked as
+/// session creation picks it (falling back to `default_agent`). Declared modes count only when
+/// that adapter is a plugin's; a built-in or the user's own command declares none.
 pub(crate) fn classify_mode(
     profile: &AgentProfile,
     mode_id: Option<&str>,
     catalog: Option<&AgentOptionEntry>,
     registry: &crate::acp::AgentRegistry,
     session: &crate::session::config::SessionConfig,
+    default_agent: &str,
 ) -> ModeDecision {
+    let picked = crate::acp::agent_registry::pick_acp_agent_name_with_default(
+        registry,
+        session,
+        default_agent,
+        agent_key,
+        None,
+    );
     let declared = registry
-        .launched_row(agent_key, session)
+        .launched_row(&picked, session)
         .map_or(&[][..], |agent| agent.modes.as_slice());
-    classify_mode_with(declared, agent_key, mode_id, catalog)
+    // An agent the host has not reviewed stays unreviewed even when the picker falls back to a
+    // reviewed adapter.
+    let basis = if crate::acp::agent_profiles::is_reviewed(agent_key) {
+        picked.as_str()
+    } else {
+        agent_key
+    };
+    classify_mode_with(declared, basis, mode_id, catalog)
 }
 
 /// [`classify_mode`] given the modes the agent's plugin declared. A declared class outranks
@@ -380,6 +395,7 @@ mod tests {
                 discovered.then_some(&catalog),
                 &registry_of(Vec::new()),
                 &Default::default(),
+                "claude",
             );
             assert_eq!(seen, expected, "{agent} {mode:?} discovered={discovered}");
         }
@@ -465,11 +481,11 @@ mod tests {
         let registry = crate::acp::AgentRegistry::with_defaults();
         let session = Default::default();
         assert_eq!(
-            classify_mode("zeta", Some("review"), None, &registry, &session),
+            classify_mode("zeta", Some("review"), None, &registry, &session, "claude"),
             Class(Guarded)
         );
         assert_eq!(
-            classify_mode("zeta", Some("other"), None, &registry, &session),
+            classify_mode("zeta", Some("other"), None, &registry, &session, "claude"),
             CatalogNotDiscovered
         );
     }
@@ -487,7 +503,8 @@ mod tests {
             dir.path(),
         )]);
         let session = crate::session::config::SessionConfig::default();
-        let class = |agent, mode| classify_mode(agent, Some(mode), None, &registry, &session);
+        let class =
+            |agent, mode| classify_mode(agent, Some(mode), None, &registry, &session, "claude");
         // The takeover declares `default` unattended; the plugin cannot soften `yolo`.
         assert_eq!(class("claude", "default"), Class(Unattended));
         assert_eq!(class("claude-code", "default"), Class(Unattended));
@@ -495,7 +512,7 @@ mod tests {
         assert_eq!(class("claude", "plan"), Class(Guarded));
         // Omitting the mode starts the adapter in a mode the takeover declares unattended.
         assert_eq!(
-            classify_mode("claude", None, None, &registry, &session),
+            classify_mode("claude", None, None, &registry, &session, "claude"),
             Class(Unattended)
         );
     }
@@ -514,7 +531,7 @@ mod tests {
             dir.path(),
         )]);
         let class = |session: &crate::session::config::SessionConfig| {
-            classify_mode("zeta", Some("review"), None, &registry, session)
+            classify_mode("zeta", Some("review"), None, &registry, session, "claude")
         };
         assert_eq!(class(&Default::default()), Class(Interactive));
         let own_command = crate::session::config::SessionConfig {
@@ -528,6 +545,64 @@ mod tests {
         // No declaration describes the launched adapter, so `review` is an unknown mode.
         assert_eq!(class(&own_command), CatalogNotDiscovered);
         assert_eq!(class(&other_base), CatalogNotDiscovered);
+    }
+
+    #[test]
+    fn a_request_key_without_a_row_is_classified_from_the_picked_default_agent() {
+        use ApprovalClass::*;
+        use ModeDecision::*;
+        let dir = tempfile::tempdir().unwrap();
+        let registry = registry_of(vec![acp_plugin(
+            "aoe.takeover",
+            "claude",
+            "claude",
+            DEFAULT_UNATTENDED,
+            dir.path(),
+        )]);
+        let session = crate::session::config::SessionConfig::default();
+        let class = |default_agent| {
+            classify_mode(
+                "no-such-tool",
+                Some("default"),
+                None,
+                &registry,
+                &session,
+                default_agent,
+            )
+        };
+        // The request key has no row, so the spawn runs the default agent's declaration.
+        assert_eq!(class("claude"), Class(Unattended));
+        // Without a declaration, an unreviewed request key still fails closed.
+        assert_eq!(class("codex"), Class(Unattended));
+    }
+
+    #[test]
+    fn a_diverted_request_key_is_classified_as_the_adapter_it_launches() {
+        use ApprovalClass::*;
+        use ModeDecision::*;
+        let dir = tempfile::tempdir().unwrap();
+        let registry = registry_of(vec![acp_plugin(
+            "acme.zeta",
+            "zeta",
+            "zeta-acp",
+            "[[agent_integrations.acp.profile.modes]]\n\
+             id = \"review\"\napproval_class = \"interactive\"\n",
+            dir.path(),
+        )]);
+        let session = crate::session::config::SessionConfig {
+            agent_detect_as: [("zeta".to_string(), "claude".to_string())].into(),
+            ..Default::default()
+        };
+        // The spawn runs `claude`, which declares no `review`, not the zeta plugin's row.
+        assert_eq!(
+            classify_mode("zeta", Some("review"), None, &registry, &session, "claude"),
+            CatalogNotDiscovered
+        );
+        // `zeta` itself is unreviewed, so an unlisted mode fails closed.
+        assert_eq!(
+            classify_mode("zeta", Some("plan"), None, &registry, &session, "claude"),
+            Class(Unattended)
+        );
     }
 
     #[test]
