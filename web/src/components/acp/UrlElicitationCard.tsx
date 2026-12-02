@@ -1,5 +1,5 @@
-// Inline card for a pending ACP URL-mode elicitation. "Open link" opens the URL
-// and accepts (consent, not completion); it never opens by itself.
+// Inline card for a pending ACP URL-mode elicitation. "Open link" opens the URL and sends
+// an explicit `open` (consent, not completion); it never opens by itself.
 
 import { useCallback, useMemo, useRef, useState, type MouseEvent } from "react";
 import { flushSync } from "react-dom";
