@@ -942,10 +942,18 @@ impl Instance {
                 );
                 return Ok(false);
             }
-            let child_id = self
-                .agent_session_id
-                .as_deref()
-                .context("fork child seed is missing")?;
+            // Every minting strategy ignores `child_id` in `build_fork_flags`, so
+            // the throwaway id never reaches the agent; it only satisfies the
+            // builder for a pending fork with no seed.
+            let placeholder;
+            let child_id = match self.agent_session_id.as_deref() {
+                Some(id) => id,
+                None if fork_strategy.mints_child() => {
+                    placeholder = crate::session::capture::generate_session_uuid();
+                    &placeholder
+                }
+                None => anyhow::bail!("fork child seed is missing"),
+            };
             let fork_part = build_fork_flags(agent.name, &from, child_id, generation);
             anyhow::ensure!(
                 !fork_part.is_empty(),
@@ -1298,6 +1306,31 @@ mod tests {
             format!("claude --resume {parent} --fork-session --session-id {child}")
         );
         assert_eq!(inst.agent_session_id.as_deref(), Some(child));
+    }
+
+    #[test]
+    fn pending_minting_fork_relaunches_from_the_parent_without_a_seed() {
+        let parent = "parent-1111-2222-3333-444444444444";
+        let mut inst = tool_instance("codex", "/tmp/x");
+        inst.agent_session_id = None;
+        inst.resume_intent = ResumeIntent::Fork {
+            from: parent.to_string(),
+        };
+        let mut cmd = "codex".to_string();
+        inst.apply_session_flags(
+            &mut cmd,
+            crate::agents::get_agent("codex"),
+            None,
+            &super::execution::AgentLaunchContext::host(
+                inst.default_selector_agent(),
+                inst.default_selector_agent()
+                    .and_then(|agent| inst.host_agent_command(agent, None))
+                    .as_ref(),
+            ),
+            &mut inst.conversation_state(),
+        )
+        .unwrap();
+        assert_eq!(cmd, format!("codex fork {parent}"));
     }
 
     #[test]
