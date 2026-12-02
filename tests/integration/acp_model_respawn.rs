@@ -608,6 +608,7 @@ async fn second_reset_keeps_a_toggle_turned_off_after_the_first() {
                 second_reset,
                 crate::acp::acp_client::ResetSessionOutcome::Reset { .. }
             ));
+            wait_for(9).await;
             let _ = client.shutdown().await;
 
             let recorded = std::fs::read_to_string(&record_path).unwrap_or_default();
