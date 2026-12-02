@@ -122,7 +122,7 @@ In `--remote` and `--tailnet` modes the token rotates every four hours. Use `aoe
 | `--host` | 127.0.0.1 | Bind address; `0.0.0.0` for LAN/VPN access |
 | `--auth` | `token` | `token` (URL token), `passphrase` (login wall only), `none` (requires `--behind-proxy` or `--tailnet`). `--no-auth` is an alias for `none` |
 | `--passphrase` | | Passphrase for the login wall, also read from `AOE_SERVE_PASSPHRASE`. Valid with `--auth=token` and `--auth=passphrase`. Visible in shell history and process listings; prefer `--passphrase-stdin` |
-| `--passphrase-stdin` | | Read the passphrase from one line of stdin. Conflicts with `--passphrase` |
+| `--passphrase-stdin` | | Read the passphrase from one line of piped stdin; a terminal is refused. Conflicts with `--passphrase` |
 | `--behind-proxy` | off | An external proxy terminates TLS: sets `; Secure` cookies and trusts `X-Forwarded-For` and `X-Forwarded-Proto` only from loopback peers. Spawns no tunnel and requires at least one `--allowed-host` |
 | `--dangerously-allow-plaintext-remote` | off | Accept plain HTTP from non-loopback peers instead of answering `426`; see [Security](#security) |
 | `--allowed-host` | | Extra `Host` the [DNS-rebinding gate](#dns-rebinding) accepts (repeatable) |

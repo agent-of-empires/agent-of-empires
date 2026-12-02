@@ -3,6 +3,7 @@
 use anyhow::{bail, Context, Result};
 use clap::{Args, ValueEnum};
 use std::future::Future;
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -194,8 +195,9 @@ pub struct ServeArgs {
     #[arg(long)]
     pub passphrase: Option<String>,
 
-    /// Read the passphrase from one line of stdin. Recommended over --passphrase,
-    /// which is visible in shell history and process listings.
+    /// Read the passphrase from one line of piped stdin; a terminal is refused.
+    /// Recommended over --passphrase, which is visible in shell history and
+    /// process listings.
     #[arg(long, conflicts_with = "passphrase")]
     pub passphrase_stdin: bool,
 
@@ -249,6 +251,13 @@ enum LaunchMode {
 impl ServeArgs {
     /// Consume CLI-only secret inputs before any daemon lock is taken.
     pub fn take_cli_secrets(&mut self) -> Result<()> {
+        if self.passphrase_stdin && std::io::stdin().is_terminal() {
+            bail!(
+                "--passphrase-stdin needs piped input (stdin is a terminal, so the passphrase \
+                 would be echoed); pipe it, e.g. `pass show aoe | aoe serve --passphrase-stdin`, \
+                 or set AOE_SERVE_PASSPHRASE"
+            );
+        }
         if self.take_cli_secrets_from(std::io::stdin().lock())? {
             eprintln!(
                 "Warning: --passphrase is visible in shell history and process listings. \
@@ -1094,7 +1103,8 @@ fn recall_serve_passphrase(launch: &ServeLaunch) -> Result<Option<String>> {
 fn read_passphrase_line(mut input: impl std::io::BufRead) -> Result<String> {
     let mut line = String::new();
     input.read_line(&mut line)?;
-    let value = line.trim_end_matches(['\n', '\r']);
+    let value = line.strip_suffix('\n').unwrap_or(&line);
+    let value = value.strip_suffix('\r').unwrap_or(value);
     if value.trim().is_empty() {
         bail!("--passphrase-stdin read an empty passphrase from stdin");
     }
@@ -3782,6 +3792,7 @@ mod tests {
             ("secret\n", Some("secret")),
             ("secret\r\n", Some("secret")),
             ("secret", Some("secret")),
+            ("pw\r\r\n", Some("pw\r")),
             ("a b \nignored\n", Some("a b ")),
             ("", None),
             ("\n", None),
