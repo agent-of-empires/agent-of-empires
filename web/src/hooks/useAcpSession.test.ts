@@ -124,6 +124,42 @@ describe("reconnect (#1130)", () => {
     expect(calls.filter((c) => c.url === "/api/runtime")).toHaveLength(1);
   });
 
+  it.each([
+    ["an older hello", { kind: "protocol", version: RUNTIME_PROTOCOL_VERSION - 1 }],
+    ["a legacy snapshot first", { kind: "reduced_state", state: { background_tasks: ["legacy"] } }],
+  ])("refuses a peer that opens with %s", async (_name, first) => {
+    sessionStorage.clear();
+    calls = installAcpFakes(({ url }) => (url === "/api/runtime" ? json({ protocol_version: 1 }) : undefined));
+    FakeWebSocket.closeFiresOnClose = true;
+    const reload = vi.fn();
+    vi.stubGlobal("location", { ...window.location, reload });
+    const { result } = render("sess-peer-mismatch");
+    await flushAsync();
+    lastSocket().openRaw();
+    lastSocket().message(first);
+    await flushAsync();
+    expect(result.current.status).not.toBe("open");
+    expect(result.current.hasEverOpened).toBe(false);
+    expect(result.current.state.backgroundTasks ?? []).toEqual([]);
+    expect(lastSocket().readyState).toBe(FakeWebSocket.CLOSED);
+    expect(calls.filter((c) => c.url === "/api/runtime")).toHaveLength(1);
+    expect(reload).toHaveBeenCalledTimes(1);
+  });
+
+  it("applies frames only after a matching hello", async () => {
+    const { result } = render("sess-peer-match");
+    await flushAsync();
+    lastSocket().openRaw();
+    expect(result.current.status).not.toBe("open");
+    lastSocket().message({ kind: "protocol", version: RUNTIME_PROTOCOL_VERSION });
+    expect(result.current.status).toBe("open");
+    lastSocket().message({
+      kind: "transcript_snapshot",
+      rows: [{ id: "r1", kind: "user_prompt", at: "t", text: "hi" }],
+    });
+    expect(result.current.state.activity).toMatchObject([{ id: "r1", text: "hi" }]);
+  });
+
   it("dials anyway when the replay fetch hangs", async () => {
     calls = installAcpFakes((call) => (call.url.includes("/acp/replay") ? new Promise<Response>(() => {}) : undefined));
     FakeWebSocket.closeFiresOnClose = true;
@@ -1103,6 +1139,8 @@ describe("server queue", () => {
     await flushAsync();
     expect(getLiveQueueCount(id)).toBeUndefined();
 
+    act(() => hook.result.current.manualReconnect());
+    await flushAsync();
     lastSocket().open();
     await flushAsync();
     expect(getLiveQueueCount(id)).toBe(2);
