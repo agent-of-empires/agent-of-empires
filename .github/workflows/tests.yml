@@ -71,6 +71,11 @@ jobs:
     permissions:
       contents: read
       id-token: write
+    env:
+      # A missing tmux, node, jq or python3 fails its test instead of skipping
+      # it. Every leg installs or provides all four below; the ACP shim deps
+      # are only probed by the integration tests that core-rest runs.
+      AOE_REQUIRE_TOOLS: '1'
     strategy:
       fail-fast: false
       matrix:
@@ -106,7 +111,7 @@ jobs:
         with:
           tool: cargo-nextest
       - name: Install runtime test prerequisites
-        run: sudo apt-get update && sudo apt-get install -y tmux
+        run: sudo apt-get update && sudo apt-get install -y tmux jq python3
       - name: Install isolated namespace test prerequisites
         if: matrix.leg == 'core-rest' || matrix.leg == 'web-e2e'
         run: sudo apt-get install -y bubblewrap iproute2 apparmor
@@ -412,6 +417,8 @@ jobs:
     # Allow cold compilation and both test stages within a bounded job.
     timeout-minutes: 90
     env:
+      # A missing tmux, node, jq or python3 fails its test instead of skipping it.
+      AOE_REQUIRE_TOOLS: '1'
       # The crate compiles twice (lib and lib tests); skipping debug info
       # shrinks both. Backtraces lose file and line numbers.
       CARGO_PROFILE_DEV_DEBUG: '0'
@@ -436,6 +443,10 @@ jobs:
           manifest-key: test-macos
       - name: Install tmux
         run: command -v tmux >/dev/null || brew install tmux
+      - name: Install jq and check python3
+        run: |
+          command -v jq >/dev/null || brew install jq
+          python3 --version
       - uses: taiki-e/install-action@v2.90.8
         with:
           tool: cargo-nextest
