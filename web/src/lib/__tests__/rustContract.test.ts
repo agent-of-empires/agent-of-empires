@@ -16,12 +16,15 @@ function productionSources(dir = WEB_SRC): string[] {
   });
 }
 
-const sources = productionSources().map((path) => readFileSync(path, "utf8"));
+/** `"/a/" + id + "/b"` becomes `"/a/${id}/b"` so one literal pass covers both styles. */
+const sources = productionSources().map((path) =>
+  readFileSync(path, "utf8").replace(/["'`]\s*\+\s*[\w.$]+(?:\([^()]*\))?\s*\+\s*["'`]/g, "${}"),
+);
 
 /** Segment lists with `{}` for any interpolation, query strings dropped. */
 function webPaths(): Set<string> {
   const paths = new Set<string>();
-  const literal = /[`"'](\/api\/(?:\$\{[^}]*\}|[^`"'\s$])*)/g;
+  const literal = /(?<=[`"'}])(\/(?:api|sessions)\/(?:\$\{[^}]*\}|[^`"'\s$])*)/g;
   for (const source of sources) {
     for (const [, raw] of source.matchAll(literal)) {
       const path = raw
@@ -53,7 +56,7 @@ function matches(template: string, path: string): boolean {
 }
 
 describe("Rust contracts the dashboard hand-mirrors", () => {
-  it("every /api path the dashboard calls matches a router.rs route", () => {
+  it("every /api and /sessions path the dashboard calls matches a router.rs route", () => {
     const templates = routeTemplates();
     expect(templates.length).toBeGreaterThan(100);
     const unmatched = [...webPaths()].filter((path) => !templates.some((t) => matches(t, path)));
@@ -61,14 +64,30 @@ describe("Rust contracts the dashboard hand-mirrors", () => {
   });
 
   it("every aoe-error-code the dashboard branches on is an ApiErrorCode string", () => {
-    const rustCodes = new Set(
-      [...rust("aoe-daemon-client/src/error.rs").matchAll(/=> "([a-z_]+)",/g)].map((m) => m[1]),
-    );
+    const error = rust("aoe-daemon-client/src/error.rs");
+    const between = (from: string, to: string) => {
+      const start = error.indexOf(from);
+      return error.slice(start, error.indexOf(to, start));
+    };
+    const wire = [
+      between("impl ApiErrorCode {", "pub const fn status"),
+      between("impl TerminalSwitchReason {", "#[cfg(test)]"),
+    ].join("\n");
+    const rustCodes = new Set([...wire.matchAll(/=> "([a-z_]+)",/g)].map((m) => m[1]));
     expect(rustCodes.has("creation_trust_changed")).toBe(true);
-    const compared = sources.flatMap((source) =>
-      [...source.matchAll(/get\("aoe-error-code"\)\s*===\s*"([a-z_]+)"/g)].map((m) => m[1]),
-    );
-    expect(compared.length).toBeGreaterThan(0);
+    expect(rustCodes.has("wrapper_contract_required")).toBe(false);
+    // Header codes are compared inline, in isStartRefusal, and on the `code` that api.ts
+    // returns from the header to these two dialogs. Other `code` fields come from JSON bodies.
+    const dialogs = ["components/sidebar/NewGroupDialog.tsx", "components/SwitchViewDialog.tsx"];
+    const literals = (text: string, pattern: RegExp) => [...text.matchAll(pattern)].map((m) => m[1]);
+    const compared = [
+      ...sources.flatMap((s) => literals(s, /get\("aoe-error-code"\)\s*===\s*"([a-z_]+)"/gi)),
+      ...literals(readFileSync(join(WEB_SRC, "lib/api.ts"), "utf8").match(/isStartRefusal = .*/)![0], /"([a-z_]+)"/g),
+      ...dialogs.flatMap((file) =>
+        literals(readFileSync(join(WEB_SRC, file), "utf8"), /result\.code === "([a-z_]+)"/g),
+      ),
+    ];
+    expect(compared).toEqual(expect.arrayContaining(["creation_trust_changed", "session_trashed", "plan_changed"]));
     expect(compared.filter((code) => !rustCodes.has(code))).toEqual([]);
   });
 });
