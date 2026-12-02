@@ -1545,6 +1545,7 @@ mod workspace_ordering_tests {
             created_without_setup: false,
             has_managed_worktree: false,
             has_cleanable_worktree: false,
+            has_worktree: false,
             tie_workdir_to_name: false,
             smart_rename: crate::session::smart_rename::SmartRenameState::Inactive,
             default_name: false,

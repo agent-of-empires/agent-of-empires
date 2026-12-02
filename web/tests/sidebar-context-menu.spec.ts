@@ -339,6 +339,57 @@ test.describe("Sidebar Switch view (#2252)", () => {
   });
 });
 
+test.describe("Sidebar Switch agent on a terminal row (#4033)", () => {
+  test("restarts the session on the chosen tool and shows a refusal inline", async ({ page }) => {
+    await installSidebarMocks(page, {
+      sessions: [
+        {
+          id: "term-1",
+          title: "Plain terminal",
+          project_path: "/tmp/repo",
+          group: "/tmp/repo",
+          branch: null,
+          fields: { tool: "claude", view: "terminal", default_name: false },
+        },
+      ],
+    });
+    const agent = (name: string) => ({
+      name,
+      display_name: name,
+      kind: "builtin",
+      binary: name,
+      host_only: false,
+      installed: true,
+      install_hint: "",
+    });
+    await page.route(
+      (url) => url.pathname === "/api/agents",
+      (r) => r.fulfill({ json: [agent("claude"), agent("codex")] }),
+    );
+    const bodies: unknown[] = [];
+    await page.route("**/api/sessions/term-1/restart", (r) => {
+      bodies.push(r.request().postDataJSON());
+      return bodies.length === 1
+        ? r.fulfill({ status: 500, json: { error: "start_failed", message: "codex failed to start" } })
+        : r.fulfill({ status: 200, json: {} });
+    });
+    await page.goto("/");
+    await rows(page).filter({ hasText: "Plain terminal" }).first().click({ button: "right" });
+    await page.locator("[data-testid='sidebar-context-menu-more']").click();
+    await page.locator("[data-testid='sidebar-context-menu-switch-agent']").click();
+
+    const dialog = page.locator("[data-testid='switch-tool-dialog']");
+    await expect(dialog.locator("[data-testid='switch-tool-option-claude']")).toBeDisabled();
+    await dialog.locator("[data-testid='switch-tool-option-codex']").check();
+    await dialog.locator("[data-testid='switch-tool-confirm']").click();
+    await expect(dialog.getByRole("alert")).toContainText("codex failed to start");
+
+    await dialog.locator("[data-testid='switch-tool-confirm']").click();
+    await expect(dialog).toBeHidden();
+    expect(bodies).toEqual([{ tool: "codex" }, { tool: "codex" }]);
+  });
+});
+
 // The `ctx:no` row badge marks sessions whose next launch cannot resume
 // context. Only the unavailable states are surfaced.
 test.describe("Context resume badge", () => {
