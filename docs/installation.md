@@ -59,6 +59,9 @@ Other install methods:
 
 Nix, Cargo and Homebrew `--HEAD` builds report the stable version they build on, so their update check follows the stable channel.
 
+Linux Nix packages include `wl-clipboard`, `xclip` and `xsel` for clipboard copy
+on Wayland and X11. Existing clipboard commands on your `PATH` take precedence.
+
 ## Build from Source
 
 ```bash

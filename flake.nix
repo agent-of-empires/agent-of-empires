@@ -70,7 +70,15 @@
           # Build only workspace dependencies first (for caching)
           cargoArtifacts = craneLib.buildDepsOnly commonArgs;
 
-          aoe = craneLib.buildPackage (commonArgs // {
+          clipboardArgs = pkgs.lib.optionalAttrs pkgs.stdenv.isLinux {
+            nativeBuildInputs = nativeBuildInputs ++ [ pkgs.makeWrapper ];
+            postFixup = ''
+              wrapProgram $out/bin/aoe \
+                --suffix PATH : ${pkgs.lib.makeBinPath [ pkgs.wl-clipboard pkgs.xclip pkgs.xsel ]}
+            '';
+          };
+
+          aoe = craneLib.buildPackage (commonArgs // clipboardArgs // {
             inherit cargoArtifacts;
             cargoExtraArgs = "--package agent-of-empires";
             doCheck = false;
@@ -128,7 +136,7 @@
           # Rust dep cache compiled with --features web (no npm involved).
           cargoArtifactsWithWeb = craneLib.buildDepsOnly commonArgsWithWeb;
 
-          aoeWithWeb = craneLib.buildPackage (commonArgsWithWeb // {
+          aoeWithWeb = craneLib.buildPackage (commonArgsWithWeb // clipboardArgs // {
             cargoArtifacts = cargoArtifactsWithWeb;
             doCheck = false;
             # Point build.rs at the pre-built frontend; it will copy dist/ into
