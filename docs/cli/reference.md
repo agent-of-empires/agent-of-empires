@@ -179,7 +179,7 @@ Run without arguments to launch the TUI dashboard.
 * `sounds` — Test the built-in sound effects
 * `theme` — Manage color themes (list, export, customize)
 * `settings` — Inspect resolved settings and their provenance
-* `cityhall` — Export and apply the CityHall config bundle (settings + projects)
+* `cityhall` — Export and apply the CityHall config bundle (settings, projects, MCP servers)
 * `telemetry` — Manage anonymous opt-in usage telemetry
 * `mcp` — Inspect the effective MCP server set (provenance, conflicts, drift)
 * `skill` — Query and manage agent skills
@@ -244,7 +244,7 @@ Add a new session
 * `--extra-args <EXTRA_ARGS>` — Extra arguments to append after the agent binary
 * `--cmd-override <CMD_OVERRIDE>` — Override the agent binary command
 * `--structured-view` — Render this session in the structured view (ACP-based native rendering) instead of the default terminal view. `aoe add` defaults to the terminal (raw tmux/PTY) so the CLI matches the TUI; pass this (or `--agent`) to opt into the structured rendering. Ignored for tools with no ACP adapter
-* `--prompt <PROMPT>` — First turn sent to the agent once it is ready. A structured session gets it when `aoe serve` starts the worker. A terminal session keeps it until the agent starts (`--launch`, or later from the dashboard or TUI) and types it only into an agent with a ready marker, so a shell, a `--cmd-override` command and an agent without one are refused here, with nothing created. A terminal session whose agent times out or shows a dialog carries `initial_prompt_error`
+* `--prompt <PROMPT>` — First turn sent to the agent once it is ready. A structured session gets it when `aoe serve` starts the worker. A terminal session keeps it until the agent starts (`--launch`, or later from the dashboard or TUI) and types it into a known agent: one with a ready marker, or one without, which gets 5 seconds to start. A shell and a `--cmd-override` command are refused here, with nothing created. A terminal session whose agent times out or shows a dialog carries `initial_prompt_error`
 * `--prompt-file <PATH>` — Read the first turn from a file. Same rules as `--prompt`
 * `--agent <AGENT>` — Pick a specific ACP agent for the structured view (e.g., claude-code, codex)
 * `--model <MODEL>` — Override the model used by the ACP agent (e.g., claude-opus-4-7, gpt-5, gemini-2.5-pro). Forwarded to the agent at session start
@@ -1491,14 +1491,14 @@ Explain where a setting's effective value comes from. KEY is a core `section.fie
 
 ## `aoe cityhall`
 
-Export and apply the CityHall config bundle (settings + projects)
+Export and apply the CityHall config bundle (settings, projects, MCP servers)
 
 **Usage:** `aoe cityhall <COMMAND>`
 
 ###### **Subcommands:**
 
 * `export` — Write a bundle describing this install's settings and projects
-* `apply` — Apply a bundle to this install (merge settings, clone and register projects, install the git identity)
+* `apply` — Apply a bundle to this install (merge settings, clone and register projects, register MCP servers, install the git identity)
 
 
 
@@ -1516,7 +1516,7 @@ Write a bundle describing this install's settings and projects
 
 ## `aoe cityhall apply`
 
-Apply a bundle to this install (merge settings, clone and register projects, install the git identity)
+Apply a bundle to this install (merge settings, clone and register projects, register MCP servers, install the git identity)
 
 **Usage:** `aoe cityhall apply <FILE>`
 

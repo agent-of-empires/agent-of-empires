@@ -72,16 +72,17 @@ pub(crate) struct ScanWindow {
 }
 
 /// Uses anonymous `?` placeholders, so callers bind positionally: topic or cutoff first,
-/// then these patterns in order.
+/// then these patterns in order. Each name matches its struct form (`{"Name":..}`) and its
+/// unit form (`"Name"`).
 fn not_like_clauses(prefixes: &[&str]) -> (String, Vec<String>) {
     let fragment = prefixes
         .iter()
-        .map(|_| "AND event_json NOT LIKE ?")
+        .map(|_| "AND event_json NOT LIKE ? AND event_json NOT LIKE ?")
         .collect::<Vec<_>>()
         .join("\n               ");
     let patterns = prefixes
         .iter()
-        .map(|name| format!("{{\"{name}\":%"))
+        .flat_map(|name| [format!("{{\"{name}\":%"), format!("\"{name}\"")])
         .collect();
     (fragment, patterns)
 }

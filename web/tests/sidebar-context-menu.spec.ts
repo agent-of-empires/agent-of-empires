@@ -216,6 +216,9 @@ test.describe("Sidebar Switch view (#2252)", () => {
       posted.push(`${m[1]}/${m[2]}`);
       return r.fulfill({ json: { session_id: m[1], view: m[2] === "enable" ? "structured" : "terminal" } });
     });
+    await page.route("**/api/sessions/*/acp/terminal-check", (r) =>
+      r.fulfill({ json: { context: "continues", reason: null, agent: "claude", container: null } }),
+    );
 
     await openSwitchMenu(page, "Switch sess-1");
     const dialog = page.locator("[data-testid='switch-view-dialog']");
@@ -236,33 +239,88 @@ test.describe("Sidebar Switch view (#2252)", () => {
     await expect(page.locator("[data-testid='sidebar-context-menu-switch-view']")).toHaveCount(0);
   });
 
-  test("failed switches to terminal surface the refusal guidance, else the generic error", async ({ page }) => {
+  test("failed switches to terminal stay in the dialog with the refusal, else a generic message", async ({ page }) => {
     await installSidebarMocks(page, {
       sessions: [session("sess-9", "Refused handoff", "structured", true)],
     });
     const guidance =
       "Native store is unknown. Run aoe session set-session-id sess-9 conversation-id --store /alternate/claude to restore context.";
+    await page.route("**/api/sessions/*/acp/terminal-check", (r) =>
+      r.fulfill({ json: { context: "continues", reason: null, agent: "claude", container: null } }),
+    );
     const failures = [
       (r: Route) => r.fulfill({ status: 409, contentType: "text/plain", body: guidance }),
       (r: Route) => r.fulfill({ status: 500 }),
       (r: Route) => r.abort("failed"),
     ];
-    await page.route("**/api/sessions/*/acp/disable", (r) => failures.shift()!(r));
+    let disableRequests = 0;
+    await page.route("**/api/sessions/*/acp/disable", (r) => {
+      disableRequests++;
+      return failures.shift()!(r);
+    });
 
     await openSwitchMenu(page, "Refused handoff");
-    await page.locator("[data-testid='switch-view-confirm']").click();
-    await expect(page.getByRole("alert").filter({ hasText: guidance })).toBeVisible();
-    await expect(page.locator("[data-testid='switch-view-dialog']")).toBeHidden();
+    const dialog = page.locator("[data-testid='switch-view-dialog']");
+    const confirm = page.locator("[data-testid='switch-view-confirm']");
+    await expect(confirm).toBeEnabled();
+    await confirm.click();
+    await expect.poll(() => disableRequests).toBe(1);
+    await expect(dialog.getByRole("alert").filter({ hasText: guidance })).toBeVisible();
 
-    // A 500 with no body, then a network failure: each adds one generic toast
-    // (both land well inside the toast lifetime).
-    const generic = page.getByText("Failed to switch to terminal", { exact: true });
-    for (const shown of [1, 2]) {
-      await rows(page).filter({ hasText: "Refused handoff" }).first().click({ button: "right" });
-      await page.locator("[data-testid='sidebar-context-menu-switch-view']").click();
-      await page.locator("[data-testid='switch-view-confirm']").click();
-      await expect(generic).toHaveCount(shown);
+    // A 500 with no body, then a network failure: the same dialog shows a generic message.
+    for (const attempt of [2, 3]) {
+      await confirm.click();
+      await expect.poll(() => disableRequests).toBe(attempt);
+      await expect(dialog.getByRole("alert")).toHaveText("Failed to switch to terminal");
+      await expect(confirm).toBeEnabled();
     }
+    await expect(dialog).toBeVisible();
+  });
+
+  test("a late switch-to-terminal success does not close a dialog retargeted to another session", async ({ page }) => {
+    await installSidebarMocks(page, {
+      sessions: [
+        session("sess-a", "Retarget A", "structured", true),
+        session("sess-b", "Retarget B", "structured", true),
+      ],
+    });
+    await page.route("**/api/sessions/*/acp/terminal-check", (r) =>
+      r.fulfill({ json: { context: "continues", reason: null, agent: "claude", container: null } }),
+    );
+    let started!: () => void;
+    const disableStarted = new Promise<void>((resolve) => (started = resolve));
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    await page.route("**/api/sessions/sess-a/acp/disable", async (r) => {
+      started();
+      await held;
+      await r.fulfill({ json: { session_id: "sess-a", view: "terminal" } });
+    });
+
+    await openSwitchMenu(page, "Retarget A");
+    const dialog = page.locator("[data-testid='switch-view-dialog']");
+    const confirm = page.locator("[data-testid='switch-view-confirm']");
+    await expect(confirm).toBeEnabled();
+    await confirm.click();
+    await disableStarted;
+
+    // The open dialog's overlay blocks pointer input, so retarget with a synthetic contextmenu.
+    const rowB = rows(page).filter({ hasText: "Retarget B" }).first();
+    const box = (await rowB.boundingBox())!;
+    await rowB.evaluate(
+      (el, { x, y }) => {
+        el.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: x, clientY: y }));
+      },
+      { x: box.x + 10, y: box.y + 10 },
+    );
+    await expect(menu(page)).toBeVisible();
+    await page.locator("[data-testid='sidebar-context-menu-switch-view']").dispatchEvent("click");
+    await expect(dialog).toContainText("Retarget B");
+
+    release();
+    await expect(page.getByText("Switched to terminal")).toBeVisible();
+    await expect(dialog).toBeVisible();
+    await expect(dialog).toContainText("Retarget B");
   });
 
   test("a failed switch to structured view keeps the terminal available", async ({ page }) => {

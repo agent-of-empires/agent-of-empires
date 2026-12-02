@@ -32,6 +32,55 @@ impl Drop for TmuxTestSession {
     }
 }
 
+/// Waits until this process's tmux server is running or gone, not exiting, so a following
+/// `new-session` can't reach a server that is exiting after its last session was killed: tmux can
+/// accept that connection and then drop it ("server exited unexpectedly").
+pub(crate) fn settle_server() {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let out = crate::tmux::tmux_query_command()
+            .args([
+                "show-options",
+                "-gv",
+                "exit-empty",
+                ";",
+                "list-sessions",
+                "-F",
+                "x",
+            ])
+            .output()
+            .expect("run tmux");
+        if out.status.success() {
+            // An empty server exits once this client leaves, unless exit-empty is off.
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let mut lines = stdout.lines();
+            if lines.next() == Some("off") || lines.next().is_some() {
+                return;
+            }
+        } else if crate::tmux::tmux_no_server_running(&out.stderr) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "tmux server never settled: {out:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// The server's answer to `list-sessions`, for a failure's diagnostics.
+pub(crate) fn server_state() -> String {
+    match crate::tmux::tmux_command().arg("list-sessions").output() {
+        Ok(out) => format!(
+            "tmux list-sessions: {}, stdout {:?}, stderr {:?}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ),
+        Err(error) => format!("tmux list-sessions: {error}"),
+    }
+}
+
 pub(crate) fn pane_field(target: &str, format: &str) -> String {
     let output = crate::tmux::tmux_command()
         .args(["display-message", "-t", target, "-p", format])

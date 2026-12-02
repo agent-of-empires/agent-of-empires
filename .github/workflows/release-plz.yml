@@ -35,7 +35,7 @@ jobs:
       actions: write
     steps:
       # Routes actions/cache to the RunsOn S3 bucket (Magic Cache); no-op on GitHub-hosted runners.
-      - uses: runs-on/action@v2.6.0
+      - uses: runs-on/action@v2.7.1
       - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.event.pull_request.merge_commit_sha }}
@@ -89,13 +89,9 @@ jobs:
     concurrency:
       group: release-plz-${{ github.ref }}
       cancel-in-progress: false
-    permissions:
-      contents: read
-      # The kache build cache.
-      id-token: write
     steps:
       # Routes actions/cache to the RunsOn S3 bucket (Magic Cache); no-op on GitHub-hosted runners.
-      - uses: runs-on/action@v2.6.0
+      - uses: runs-on/action@v2.7.1
       - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
@@ -110,92 +106,3 @@ jobs:
           command: release-pr
         env:
           GITHUB_TOKEN: ${{ secrets.RELEASE_TOKEN }}
-
-      # release-plz force-pushes the release PR on every refresh, so a pin commit is
-      # dropped and re-added there rather than landing on main. docs/development/releases.md
-      - name: Resolve the release PR
-        id: release_pr
-        env:
-          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
-        run: |
-          set -euo pipefail
-          # Only a release-plz PR this repository owns and targets main, so no other
-          # branch can be the push destination.
-          BRANCH="$(gh pr list --repo "$GITHUB_REPOSITORY" --label release --state open \
-            --json headRefName,baseRefName,isCrossRepository \
-            --jq '[.[] | select(.headRefName | startswith("release-plz-"))
-              | select(.baseRefName == "main")
-              | select(.isCrossRepository == false)] | .[0].headRefName // ""')"
-          echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
-          if [ -z "$BRANCH" ]; then
-            echo "::notice::No open release PR; featured pins are left as they are."
-          fi
-
-      - uses: $/.github/actions/kache
-        if: steps.release_pr.outputs.branch != ''
-        with:
-          manifest-key: featured-pins
-
-      # Runs on this job's trusted main checkout, which is the only tree that
-      # builds here: a PR branch never compiles with a write credential present.
-      - name: Pin featured plugin releases
-        id: pins
-        if: steps.release_pr.outputs.branch != ''
-        # Read-only: this step compiles a dependency tree, so the write PAT must
-        # not be here. Public release lists need no write scope. The pin tool
-        # stays off the agent-of-empires crate, whose build exhausts this runner.
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          # One unpinnable upstream release must not hold back the others' pins.
-          # The summary names the source tree behind each pin, which is what the
-          # release PR reviewer reads: docs/development/releases.md
-          cargo run --locked -p aoe-featured-pins -- --summary "$RUNNER_TEMP/pins.md" \
-            || echo "::warning title=Featured pins::Some plugin releases could not be pinned; see this step's log."
-          if git diff --quiet -- plugins/featured.toml; then
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          cp plugins/featured.toml "$RUNNER_TEMP/featured.toml"
-          cat "$RUNNER_TEMP/pins.md" >> "$GITHUB_STEP_SUMMARY"
-          echo "changed=true" >> "$GITHUB_OUTPUT"
-
-      - name: Check out the release PR
-        if: steps.pins.outputs.changed == 'true'
-        uses: actions/checkout@v7.0.1
-        with:
-          ref: ${{ steps.release_pr.outputs.branch }}
-          persist-credentials: false
-
-      # Only the pinned file is taken from main; nothing else here runs branch code.
-      - name: Commit the pins
-        if: steps.pins.outputs.changed == 'true'
-        env:
-          BRANCH: ${{ steps.release_pr.outputs.branch }}
-          TOKEN: ${{ secrets.RELEASE_TOKEN }}
-        run: |
-          set -euo pipefail
-          cp "$RUNNER_TEMP/featured.toml" plugins/featured.toml
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add plugins/featured.toml
-          # Change detection compares with main, so an unchanged pin set on this
-          # branch leaves nothing staged and must not fail the job.
-          if git diff --cached --quiet; then
-            echo "::notice::The release PR already carries these pins."
-            exit 0
-          fi
-          # A hash is not reviewable, so the commit body names each pinned
-          # release's source tree for the reviewer who approves this PR.
-          {
-            echo "chore(plugins): pin featured plugin releases"
-            echo
-            echo "Source tree of each added pin:"
-            echo
-            cat "$RUNNER_TEMP/pins.md"
-          } > "$RUNNER_TEMP/message.txt"
-          git commit -F "$RUNNER_TEMP/message.txt"
-          # The write credential rides this one push, not the checkout.
-          git -c 'credential.helper=!f() { echo username=x-access-token; echo password=$TOKEN; }; f' \
-            push origin "HEAD:$BRANCH"

@@ -1148,34 +1148,59 @@ pub enum NoticeSurface {
 }
 
 /// The sentence shown while the Funnel URL is withdrawn or tailnet-only, worded for `surface`.
+/// `tailnet` is a `--tailnet` route, for which a private route is the normal state.
 pub fn funnel_notice(
     reach: crate::server::tunnel::FunnelReach,
+    tailnet: bool,
     surface: NoticeSurface,
 ) -> Option<&'static str> {
     use crate::server::tunnel::FunnelReach;
-    match (reach, surface) {
-        (FunnelReach::Ours, _) => None,
-        (FunnelReach::Tailnet, _) => Some(
+    match (reach, tailnet, surface) {
+        (FunnelReach::Ours, _, _) | (FunnelReach::Tailnet, true, _) => None,
+        (FunnelReach::Tailnet, false, _) => Some(
             "Reachable from your tailnet only, not the public internet. Tailscale Funnel is off for this link.",
         ),
-        (FunnelReach::Lost, NoticeSurface::Tui) => Some(
+        (FunnelReach::Public, _, _) => Some(
+            "Tailscale Funnel is on for this tailnet link, so this dashboard is reachable from the public internet. aoe has withdrawn the link, but the route keeps serving it until you turn Funnel off with `tailscale funnel --https=443 off`.",
+        ),
+        (FunnelReach::Lost, false, NoticeSurface::Tui) => Some(
             "Tailscale Funnel now routes to another server. This dashboard is reachable from this machine only. Restart Remote Access once the other server stops.",
         ),
-        (FunnelReach::Lost, NoticeSurface::Cli) => Some(
+        (FunnelReach::Lost, false, NoticeSurface::Cli) => Some(
             "Tailscale Funnel now routes to another server. This dashboard is reachable from this machine only. Restart `aoe serve` once the other server stops.",
         ),
-        (FunnelReach::Unknown, _) => Some(
+        (FunnelReach::Lost, true, NoticeSurface::Tui) => Some(
+            "Tailscale Serve no longer routes to this dashboard. It is reachable from this machine only. Restart Remote Access to publish the tailnet link again.",
+        ),
+        (FunnelReach::Lost, true, NoticeSurface::Cli) => Some(
+            "Tailscale Serve no longer routes to this dashboard. It is reachable from this machine only. Restart `aoe serve` to publish the tailnet link again.",
+        ),
+        (FunnelReach::Unknown, false, _) => Some(
             "Tailscale isn't answering, so the Funnel link is hidden until it does. This dashboard is reachable from this machine only for now.",
+        ),
+        (FunnelReach::Unknown, true, _) => Some(
+            "Tailscale isn't answering, so the tailnet link is hidden until it does. This dashboard is reachable from this machine only for now.",
         ),
     }
 }
 
-/// The `Funnel:` line of `aoe serve --status`, only for tailscale mode with a notice.
+/// Whether the running daemon serves a `--tailnet` route, from `serve.mode`.
+pub fn serving_tailnet() -> bool {
+    read_serve_mode_label() == Some("tailnet")
+}
+
+/// The `Funnel:` (`Serve:` for tailnet) line of `aoe serve --status`, only for tailscale and
+/// tailnet mode with a notice.
 fn funnel_status_line(mode: &str, reach: crate::server::tunnel::FunnelReach) -> Option<String> {
-    if !matches!(mode, "tailscale" | "tailnet") {
-        return None;
-    }
-    funnel_notice(reach, NoticeSurface::Cli).map(|notice| format!("Funnel: {notice}"))
+    let tailnet = match mode {
+        "tailscale" => false,
+        "tailnet" => true,
+        _ => return None,
+    };
+    funnel_notice(reach, tailnet, NoticeSurface::Cli).map(|notice| {
+        let prefix = if tailnet { "Serve" } else { "Funnel" };
+        format!("{prefix}: {notice}")
+    })
 }
 
 fn read_serve_mode_label() -> Option<&'static str> {
@@ -1840,9 +1865,9 @@ const BUNDLE_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 ///   user in a workspace with default settings and no projects, which is the
 ///   exact confusion the bundle exists to remove, so the boot fails loudly and
 ///   CityHall surfaces it as a workspace that would not start.
-/// - **A cached bundle exists**, so the workspace is already configured. A
-///   transient CityHall outage must not brick it, so this warns and serves with
-///   what is on disk.
+/// - **A cached bundle exists**, meaning a bundle was applied before, even if
+///   some projects failed to clone. A transient CityHall outage must not brick
+///   the workspace, so this warns and serves with what is on disk.
 ///
 /// A bundle that arrives but is malformed or carries an unknown settings key is
 /// fatal either way: that is an admin error, and swallowing it would leave the
@@ -1886,15 +1911,16 @@ async fn apply_cityhall_bundle() -> Result<()> {
         cloned = ?report.cloned,
         registered = ?report.registered,
         preserved = ?report.preserved,
+        mcp_servers = ?report.mcp_servers,
         "applied the CityHall config bundle"
     );
     for failure in &report.failures {
         tracing::warn!(target: "serve.cityhall", "{failure}");
     }
 
-    // Cache last: a document that failed to apply must not be remembered as the
-    // configuration this workspace is running.
-    if let Err(e) = std::fs::write(&cache, &raw) {
+    // Soft failures stay in the report; the cache only marks that an apply completed.
+    // Owner-only: it holds the git token and MCP headers.
+    if let Err(e) = cityhall_bundle::write_owner_only(&cache, &raw) {
         tracing::warn!(target: "serve.cityhall", error = %e, "could not cache the bundle");
     }
     Ok(())
@@ -3109,6 +3135,41 @@ mod tests {
         assert_eq!(super::funnel_status_line("tunnel", FunnelReach::Lost), None);
     }
 
+    #[test]
+    fn tailnet_notices_treat_a_private_route_as_normal() {
+        use super::NoticeSurface::{Cli, Tui};
+        use super::{funnel_notice, funnel_status_line};
+        use crate::server::tunnel::FunnelReach::{self, *};
+        // (reach, tailnet mode, notice present, words it must contain)
+        let cases: [(FunnelReach, bool, bool, &str); 8] = [
+            (Tailnet, true, false, ""),
+            (Tailnet, false, true, "Funnel is off"),
+            (Ours, false, false, ""),
+            (Public, true, true, "public internet"),
+            (Lost, true, true, "Tailscale Serve"),
+            (Lost, false, true, "Tailscale Funnel"),
+            (Unknown, true, true, "tailnet link"),
+            (Unknown, false, true, "Funnel link"),
+        ];
+        for (reach, tailnet, present, words) in cases {
+            for surface in [Tui, Cli] {
+                let notice = funnel_notice(reach, tailnet, surface);
+                assert_eq!(notice.is_some(), present, "{reach:?} tailnet={tailnet}");
+                if let Some(notice) = notice {
+                    assert!(
+                        notice.contains(words),
+                        "{reach:?} tailnet={tailnet}: {notice}"
+                    );
+                }
+            }
+        }
+        assert_eq!(funnel_status_line("tailnet", Tailnet), None);
+        let serve = funnel_status_line("tailnet", Lost).unwrap();
+        assert!(serve.starts_with("Serve: "), "{serve}");
+        let funnel = funnel_status_line("tailscale", Lost).unwrap();
+        assert!(funnel.starts_with("Funnel: "), "{funnel}");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn daemon_readiness_outcomes() {
         use std::os::unix::process::ExitStatusExt;
@@ -3266,6 +3327,61 @@ mod tests {
             matches!(error.downcast_ref::<crate::daemon::DaemonClientError>(),
             Some(crate::daemon::DaemonClientError::Status { status, .. }) if *status == reqwest::StatusCode::FORBIDDEN)
         );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn cityhall_cache_survives_a_failed_project_clone_and_an_outage() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _home = crate::session::test_support::isolate_app_dir();
+        let cache = crate::session::cityhall_bundle::cache_path().unwrap();
+
+        // No cache and no server: a first boot must fail.
+        let down = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let down_url = format!("http://{}/bundle", down.local_addr().unwrap());
+        drop(down);
+        let _env = crate::session::test_support::EnvGuard::set(&[(BUNDLE_URL_ENV, down_url)])
+            .and_set(BUNDLE_TOKEN_ENV, "t");
+        assert!(apply_cityhall_bundle().await.is_err());
+        assert!(!cache.exists());
+
+        // Boot 1: the bundle applies but its project cannot be cloned.
+        let missing = _home.path().join("no-such-remote");
+        let body = format!(
+            "schema_version = 1\n[[projects]]\nname = \"p\"\nremote = \"{}\"\n",
+            missing.display()
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/bundle", listener.local_addr().unwrap());
+        let served = body.clone();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            assert!(stream.read(&mut request).await.unwrap() > 0);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{served}",
+                served.len()
+            );
+            stream.write_all(head.as_bytes()).await.unwrap();
+        });
+        let boot1 = crate::session::test_support::EnvGuard::set(&[(BUNDLE_URL_ENV, url)]);
+        apply_cityhall_bundle().await.unwrap();
+        server.await.unwrap();
+        assert!(!crate::session::get_app_dir()
+            .unwrap()
+            .join("repos/p")
+            .exists());
+        assert_eq!(std::fs::read_to_string(&cache).unwrap(), body);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&cache).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        // Boot 2: the service is down, the cache lets the workspace start.
+        drop(boot1);
+        apply_cityhall_bundle().await.unwrap();
     }
 
     #[test]
@@ -4174,6 +4290,16 @@ mod tests {
     async fn lease_funnel_port_fails_when_the_daemon_exits_before_resolution() {
         use std::os::unix::process::CommandExt;
 
+        struct ChildGuard(std::process::Child);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                if matches!(self.0.try_wait(), Ok(None)) {
+                    let _ = self.0.kill();
+                }
+                let _ = self.0.wait();
+            }
+        }
+
         let _home = crate::session::test_support::isolate_app_dir();
         crate::session::get_profile_dir("work").unwrap();
         let config = crate::session::config::config_path().unwrap();
@@ -4185,18 +4311,20 @@ mod tests {
             nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
         )
         .unwrap();
-        let mut child = std::process::Command::new("cat")
-            .arg0("aoe")
-            .arg("serve")
-            .env(SERVE_INSTANCE_ENV, "lease-owner")
-            .current_dir(fixture.path())
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
+        let mut child = ChildGuard(
+            std::process::Command::new("cat")
+                .arg0("aoe")
+                .arg("serve")
+                .env(SERVE_INSTANCE_ENV, "lease-owner")
+                .current_dir(fixture.path())
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
         let mut launch = sample_launch();
-        launch.pid = child.id();
+        launch.pid = child.0.id();
         launch.birth = crate::process::process_birth_identity(launch.pid).unwrap();
         launch.instance_id = Some("lease-owner".to_owned());
         launch.remote = true;
@@ -4206,14 +4334,14 @@ mod tests {
         write_serve_launch(&launch).unwrap();
         std::fs::write(
             crate::session::get_app_dir().unwrap().join("serve.pid"),
-            child.id().to_string(),
+            child.0.id().to_string(),
         )
         .unwrap();
-        let target = wait_for_test_daemon(&mut child);
+        let target = wait_for_test_daemon(&mut child.0);
         let cancel = tokio_util::sync::CancellationToken::new();
         let lease = TuiControlLease::prepare(target, &cancel).await.unwrap();
-        child.kill().unwrap();
-        child.wait().unwrap();
+        child.0.kill().unwrap();
+        child.0.wait().unwrap();
         let port = lease.funnel_port();
         assert!(
             port.is_err(),
