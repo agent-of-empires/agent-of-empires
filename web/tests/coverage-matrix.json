@@ -6747,6 +6747,18 @@
       "risk": "low",
       "reason": "A handoff owed from before the up-front refusal now ends in Terminal view with Error and the remedy instead of retrying, including when its cleanup resumes after a failure or restart. A live run can't produce that state: it needs a reservation made by a daemon without the refusal. Handler tests in acp::view cover the ending, the resumed cleanup and both remedies; the web flow that shows it comes with the #5651 switch dialog.",
       "components": ["web/src/lib/api.ts", "web/src/App.tsx"]
+    },
+    {
+      "id": "terminal.typing-bar",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": [
+        "tests/terminal-typing-bar.spec.ts",
+        "tests/mobile-keyboard.spec.ts",
+        "src/components/__tests__/LiveTerminalView.keyboardResume.test.tsx"
+      ],
+      "components": ["web/src/components/TerminalTypingBar.tsx", "web/src/components/LiveTerminalView.tsx"],
+      "notes": "On a phone, a 44px 'Message <Session>' bar above the key bar replaces the keyboard button: a tap opens the keyboard inside the gesture, and a Close keyboard button shows while it's up. While the Agent waits it reads 'Reply to <Session>' with an amber outline and never opens the keyboard by itself. It is there, disabled, before the socket opens, so tmux's first size leaves room for it. #6433."
     }
   ]
 }

@@ -6,7 +6,7 @@ import { useMobileKeyboard } from "../hooks/useMobileKeyboard";
 import { MobileTerminalToolbar } from "./MobileTerminalToolbar";
 import { TerminalComposeSheet } from "./TerminalComposeSheet";
 import { MobileLiveTerminal } from "./MobileLiveTerminal";
-import { KeyboardFab } from "./KeyboardFab";
+import { TerminalTypingBar } from "./TerminalTypingBar";
 import { ArrowJoystick } from "./ArrowJoystick";
 import { useWebSettings } from "../hooks/useWebSettings";
 import { invalidateRetainedImeContext } from "../lib/mobileKeyboardProxy";
@@ -464,15 +464,12 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     }
   }, [session.id, session.status, sessionActive, paneDead, connected, surface, retryEnsure, readOnly]);
 
-  // Focus/blur MUST be first in the handler so iOS keeps the user-gesture
-  // chain and actually shows the keyboard.
-  const toggleKeyboard = useCallback(() => {
+  // Focus MUST be first in the handler so iOS keeps the user-gesture chain and actually shows the keyboard.
+  const openKeyboard = useCallback(() => {
     if (policyRef.current.readOnly) return;
-    const ta = inputRef.current;
-    if (!ta) return;
-    if (inputFocused) ta.blur();
-    else ta.focus();
-  }, [inputFocused]);
+    inputRef.current?.focus();
+  }, []);
+  const closeKeyboard = useCallback(() => inputRef.current?.blur(), []);
 
   if (errorHeld) return <SessionErrorPanel session={session} readOnly={readOnly} />;
 
@@ -590,9 +587,6 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
           chatStyle={surface === "agent"}
           keyboardOpen={keyboardOpen}
         />
-        {!readOnly && coarse && live.state.connected && (
-          <KeyboardFab keyboardOpen={inputFocused} onToggle={toggleKeyboard} />
-        )}
         {!readOnly && coarse && live.state.connected && webSettings.showArrowJoystick && (
           <ArrowJoystick onArrow={sendArrow} />
         )}
@@ -609,6 +603,18 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
         onExpand={expandStrip}
         takeControlRef={takeControlRef}
       />
+
+      {/* Mounted before the socket opens, so the first resize already counts its height. */}
+      {!readOnly && coarse && (
+        <TerminalTypingBar
+          title={session.title}
+          disabled={!live.state.connected}
+          waiting={surface === "agent" && session.status === "Waiting"}
+          keyboardOpen={inputFocused}
+          onOpen={openKeyboard}
+          onClose={closeKeyboard}
+        />
+      )}
 
       {!readOnly && coarse && live.state.connected && (
         <MobileTerminalToolbar

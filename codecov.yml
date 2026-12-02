@@ -155,7 +155,7 @@ component_management:
         - "web/src/components/MobileMainPane.tsx"
         - "web/src/components/MobileRightPanelPicker.tsx"
         - "web/src/components/MobileTerminalToolbar.tsx"
-        - "web/src/components/KeyboardFab.tsx"
+        - "web/src/components/TerminalTypingBar.tsx"
 
     # ============================================================
     # DIRECTORY BROWSER + CONNECTED DEVICES + DISCONNECT BANNER

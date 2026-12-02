@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
 
-import type { RefObject } from "react";
+import type { ComponentProps, RefObject } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, render, screen } from "@testing-library/react";
 import { LiveTerminalView } from "../LiveTerminalView";
 import { makeSession } from "./fixtures";
+import type { SessionResponse } from "../../lib/types";
 import { stubMatchMedia } from "../../hooks/__tests__/fixtures";
 
 vi.mock("../../hooks/useLiveTerminal", () => ({
@@ -68,7 +69,7 @@ function setVisibility(state: DocumentVisibilityState) {
 
 async function openTerminal() {
   render(<LiveTerminalView readOnly={false} session={makeSession({ id: "ios" })} surface="agent" terminalIndex={0} />);
-  await screen.findByRole("button", { name: "Open keyboard" });
+  await screen.findByRole("button", { name: "Message row title" });
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "requestAnimationFrame", "cancelAnimationFrame"] });
   return screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Live terminal input" });
 }
@@ -100,13 +101,13 @@ afterEach(() => {
   Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
 });
 
-describe("LiveTerminalView keyboard FAB across an iOS app switch", () => {
+describe("LiveTerminalView typing bar across an iOS app switch", () => {
   // activeElement survives the switch. WebKit replays blur and focus around page deactivation, but a suspended page
   // may not see them, so both event histories must end the same way.
   it.each([
     { name: "no focus events", replay: false },
     { name: "a replayed focusout and focusin", replay: true },
-  ])("offers Open keyboard, and a tap focuses, after $name when the keyboard stays down", async ({ replay }) => {
+  ])("offers the typing bar, and a tap focuses, after $name when the keyboard stays down", async ({ replay }) => {
     const vv = stubViewport();
     const input = await openTerminal();
     raiseKeyboard(vv, input);
@@ -123,8 +124,8 @@ describe("LiveTerminalView keyboard FAB across an iOS app switch", () => {
     });
 
     expect(document.activeElement).not.toBe(input);
-    const fab = screen.getByRole("button", { name: "Open keyboard" });
-    act(() => fab.click());
+    const bar = screen.getByRole("button", { name: "Message row title" });
+    act(() => bar.click());
     expect(document.activeElement).toBe(input);
   });
 
@@ -229,7 +230,7 @@ describe("LiveTerminalView keyboard FAB across an iOS app switch", () => {
       vi.advanceTimersByTime(400);
     });
     act(() => screen.getByRole("button", { name: "Close keyboard" }).click());
-    act(() => screen.getByRole("button", { name: "Open keyboard" }).click());
+    act(() => screen.getByRole("button", { name: "Message row title" }).click());
     act(() => {
       vi.advanceTimersByTime(1000);
     });
@@ -252,5 +253,62 @@ describe("LiveTerminalView keyboard FAB across an iOS app switch", () => {
     expect(vv.height).toBe(FULL_HEIGHT);
     expect(document.activeElement).toBe(input);
     expect(screen.getByRole("button", { name: "Close keyboard" })).toBeTruthy();
+  });
+});
+
+describe("LiveTerminalView typing bar", () => {
+  it("says who typing goes to, and asks for a reply only while the Agent waits", async () => {
+    // (case, status, surface, accessible name, waiting style)
+    const cases: [
+      string,
+      SessionResponse["status"],
+      ComponentProps<typeof LiveTerminalView>["surface"],
+      string,
+      boolean,
+    ][] = [
+      ["running agent", "Running", "agent", "Message row title", false],
+      ["idle agent", "Idle", "agent", "Message row title", false],
+      ["waiting agent", "Waiting", "agent", "Reply to row title. row title is waiting for your reply", true],
+      ["waiting Session's paired terminal", "Waiting", "paired-host", "Message row title", false],
+    ];
+    for (const [name, status, surface, label, waiting] of cases) {
+      render(
+        <LiveTerminalView readOnly={false} session={makeSession({ status })} surface={surface} terminalIndex={0} />,
+      );
+      const bar = await screen.findByRole("button", { name: label });
+      expect(bar.textContent, name).toBe(`❯${waiting ? "Reply to row title" : "Message row title"}`);
+      expect(bar.hasAttribute("data-waiting"), name).toBe(waiting);
+      cleanup();
+    }
+  });
+
+  it("never opens the keyboard when the Session starts waiting, and its close button puts it away", async () => {
+    const view = render(
+      <LiveTerminalView
+        readOnly={false}
+        session={makeSession({ status: "Running" })}
+        surface="agent"
+        terminalIndex={0}
+      />,
+    );
+    await screen.findByRole("button", { name: "Message row title" });
+    const input = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Live terminal input" });
+    view.rerender(
+      <LiveTerminalView
+        readOnly={false}
+        session={makeSession({ status: "Waiting" })}
+        surface="agent"
+        terminalIndex={0}
+      />,
+    );
+    await screen.findByRole("button", { name: "Reply to row title. row title is waiting for your reply" });
+    expect(document.activeElement).not.toBe(input);
+    expect(screen.queryByRole("button", { name: "Close keyboard" })).toBeNull();
+
+    act(() => screen.getByRole("button", { name: /^Reply to row title/ }).click());
+    expect(document.activeElement).toBe(input);
+    act(() => screen.getByRole("button", { name: "Close keyboard" }).click());
+    expect(document.activeElement).not.toBe(input);
+    expect(screen.queryByRole("button", { name: "Close keyboard" })).toBeNull();
   });
 });
