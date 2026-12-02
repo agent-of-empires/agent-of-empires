@@ -174,3 +174,31 @@ test("Back to an earlier entry of the same page drops a row hit whose row is sti
     "diff-split",
   );
 });
+
+test("the field counts matches, says when nothing matches, and both clears empty it and keep focus", async ({
+  page,
+}) => {
+  await installMocks(page);
+  await page.goto("/settings/sandbox");
+  await expect(page.getByText("Enabled by Default")).toBeVisible();
+  const search = page.getByTestId("settings-search");
+  const field = page.getByPlaceholder("Search settings...");
+
+  // A match: the count describes the field, and the icon button clears it.
+  await field.fill("durations");
+  await expect(field).toHaveAccessibleDescription(/^\d+ results?$/);
+  await search.getByRole("button", { name: "Clear search" }).click();
+  await expect(field).toHaveValue("");
+  await expect(field).toBeFocused();
+
+  // No match: the field shows "0 results" but says what matched nothing, and the empty state clears it.
+  await field.fill("kubernetes");
+  await expect(search.getByText("0 results")).toBeVisible();
+  await expect(field).toHaveAccessibleDescription("No settings match “kubernetes”");
+  const empty = page.getByTestId("settings-search-empty");
+  await expect(empty).toContainText("No settings match “kubernetes”");
+  await empty.getByRole("button", { name: "Clear search" }).click();
+  await expect(field).toHaveValue("");
+  await expect(field).toBeFocused();
+  await expect(empty).toHaveCount(0);
+});

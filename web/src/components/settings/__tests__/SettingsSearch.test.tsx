@@ -120,4 +120,76 @@ describe("SettingsSearch", () => {
       expect.objectContaining({ section: "acp", field: "default_agent", tab: "structured-view" }),
     );
   });
+
+  it("mounts the status region empty before a query, so the first count is announced", () => {
+    const { input } = search("");
+    const status = screen.getByRole("status");
+    expect(status.textContent).toBe("");
+    fireEvent.change(input, { target: { value: "show_tool_durations" } });
+    expect(screen.getByRole("status")).toBe(status);
+    expect(status.textContent).toBe("1 result");
+  });
+
+  it("counts what matches in the one status region, and says what matched nothing", () => {
+    // What a screen reader hears from an element: its text without the aria-hidden parts.
+    const spoken = (el: Element) => {
+      const copy = el.cloneNode(true) as Element;
+      copy.querySelectorAll("[aria-hidden]").forEach((node) => node.remove());
+      return copy.textContent;
+    };
+    // (query, the field shows, the status region says)
+    for (const [query, shown, said] of [
+      ["show_tool_durations", "1 result", "1 result"],
+      ["kubernetes", "0 results", "No settings match \u201ckubernetes\u201d"],
+    ]) {
+      const { input } = search(query);
+      const statuses = screen.getAllByRole("status");
+      expect(statuses, query).toHaveLength(1);
+      expect(statuses[0].textContent, query).toContain(shown);
+      expect(spoken(statuses[0]), query).toBe(said);
+      expect(input.getAttribute("aria-describedby"), query).toBe(statuses[0].id);
+      cleanup();
+    }
+    // Several matches count every hit the list shows.
+    search("default agent");
+    const hits = document.querySelectorAll("[cmdk-item]").length;
+    expect(hits).toBeGreaterThan(1);
+    expect(screen.getByRole("status").textContent).toBe(`${hits} results`);
+  });
+
+  it("shows the empty state for no match, and both clears empty the field and focus it", () => {
+    const { input } = search("kubernetes");
+    const empty = screen.getByTestId("settings-search-empty");
+    expect(empty.textContent).toContain("No settings match \u201ckubernetes\u201d");
+    expect(empty.textContent).toContain("sandbox.default_image");
+    expect(empty.querySelector("[role]")).toBeNull();
+
+    // The field's icon button, then the empty state's.
+    for (const which of [0, 1]) {
+      fireEvent.change(input, { target: { value: "kubernetes" } });
+      input.blur();
+      fireEvent.click(screen.getAllByRole("button", { name: "Clear search" })[which]);
+      expect((input as HTMLInputElement).value, `button ${which}`).toBe("");
+      expect(document.activeElement, `button ${which}`).toBe(input);
+      expect(screen.getByRole("status").textContent, `button ${which}`).toBe("");
+      expect(screen.queryByRole("button", { name: "Clear search" }), `button ${which}`).toBeNull();
+      expect(input.getAttribute("aria-describedby"), `button ${which}`).toBeNull();
+    }
+  });
+
+  it("leaves Enter on either clear to the button, not the highlighted hit", () => {
+    // (query, which Clear search): the field's icon with a hit highlighted, then the empty state's.
+    for (const [query, which] of [
+      ["tool-call", 0],
+      ["kubernetes", 1],
+    ] as const) {
+      const { onJump } = search(query);
+      const button = screen.getAllByRole("button", { name: "Clear search" })[which];
+      button.focus();
+      // A prevented keydown stops the browser activating the focused button.
+      expect(fireEvent.keyDown(button, { key: "Enter" }), query).toBe(true);
+      expect(onJump, query).not.toHaveBeenCalled();
+      cleanup();
+    }
+  });
 });

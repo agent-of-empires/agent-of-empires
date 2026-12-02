@@ -4290,6 +4290,16 @@ mod tests {
     async fn lease_funnel_port_fails_when_the_daemon_exits_before_resolution() {
         use std::os::unix::process::CommandExt;
 
+        struct ChildGuard(std::process::Child);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                if matches!(self.0.try_wait(), Ok(None)) {
+                    let _ = self.0.kill();
+                }
+                let _ = self.0.wait();
+            }
+        }
+
         let _home = crate::session::test_support::isolate_app_dir();
         crate::session::get_profile_dir("work").unwrap();
         let config = crate::session::config::config_path().unwrap();
@@ -4301,18 +4311,20 @@ mod tests {
             nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
         )
         .unwrap();
-        let mut child = std::process::Command::new("cat")
-            .arg0("aoe")
-            .arg("serve")
-            .env(SERVE_INSTANCE_ENV, "lease-owner")
-            .current_dir(fixture.path())
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
+        let mut child = ChildGuard(
+            std::process::Command::new("cat")
+                .arg0("aoe")
+                .arg("serve")
+                .env(SERVE_INSTANCE_ENV, "lease-owner")
+                .current_dir(fixture.path())
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
         let mut launch = sample_launch();
-        launch.pid = child.id();
+        launch.pid = child.0.id();
         launch.birth = crate::process::process_birth_identity(launch.pid).unwrap();
         launch.instance_id = Some("lease-owner".to_owned());
         launch.remote = true;
@@ -4322,14 +4334,14 @@ mod tests {
         write_serve_launch(&launch).unwrap();
         std::fs::write(
             crate::session::get_app_dir().unwrap().join("serve.pid"),
-            child.id().to_string(),
+            child.0.id().to_string(),
         )
         .unwrap();
-        let target = wait_for_test_daemon(&mut child);
+        let target = wait_for_test_daemon(&mut child.0);
         let cancel = tokio_util::sync::CancellationToken::new();
         let lease = TuiControlLease::prepare(target, &cancel).await.unwrap();
-        child.kill().unwrap();
-        child.wait().unwrap();
+        child.0.kill().unwrap();
+        child.0.wait().unwrap();
         let port = lease.funnel_port();
         assert!(
             port.is_err(),

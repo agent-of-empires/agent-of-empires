@@ -30,9 +30,6 @@ pub async fn session_status_ws(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
 ) -> Response {
-    if let Some(response) = super::api::cityhall_block(&state) {
-        return response;
-    }
     ws.protocols(["aoe-auth"])
         .on_upgrade(move |socket| serve(socket, state))
         .into_response()
@@ -65,6 +62,23 @@ fn sound_due_frame(id: &str, event: NotificationEvent) -> String {
     json!({ "kind": "sound_due", "id": id, "event": event.as_str() }).to_string()
 }
 
+/// A cue is sent only while its session still holds the status that earned it, and, in CityHall
+/// mode, only for structured sessions. A writer commits a move before it broadcasts, so a move
+/// still queued behind this call is already visible under the lock.
+async fn sound_due_frames(state: &AppState, due: Vec<(String, NotificationEvent)>) -> Vec<String> {
+    let instances = state.instances.read().await;
+    due.into_iter()
+        .filter(|(id, event)| {
+            instances.iter().any(|inst| {
+                inst.id == *id
+                    && NotificationEvent::for_status(inst.status) == Some(*event)
+                    && (!state.cityhall_mode || inst.is_structured())
+            })
+        })
+        .map(|(id, event)| sound_due_frame(&id, event))
+        .collect()
+}
+
 async fn send(socket: &mut WebSocket, message: Message) -> bool {
     matches!(
         tokio::time::timeout(WRITE_TIMEOUT, socket.send(message)).await,
@@ -74,7 +88,8 @@ async fn send(socket: &mut WebSocket, message: Message) -> bool {
 
 #[derive(Debug, PartialEq)]
 enum Next {
-    Frames(Vec<String>),
+    /// Cues that came due, not yet scoped to what this mode may expose.
+    Frames(Vec<(String, NotificationEvent)>),
     /// A move to publish before it is sent; awaited outside this cancellable future so it is not lost.
     Change(StatusChange),
     /// Moves were dropped; the caller reseeds and resyncs outside this cancellable future.
@@ -104,13 +119,7 @@ async fn next_frames(
             }
             Err(RecvError::Closed) => None,
         },
-        _ = sleep => Some(Next::Frames(
-            dwells
-                .take_due(Instant::now())
-                .into_iter()
-                .map(|(id, event)| sound_due_frame(&id, event))
-                .collect(),
-        )),
+        _ = sleep => Some(Next::Frames(dwells.take_due(Instant::now()))),
     }
 }
 
@@ -159,7 +168,7 @@ async fn serve(mut socket: WebSocket, state: Arc<AppState>) {
             },
         };
         let frames = match next {
-            Next::Frames(frames) => frames,
+            Next::Frames(due) => sound_due_frames(&state, due).await,
             Next::Change(change) => match state.runtime.publish(&state).await {
                 Ok(published) => frame_for(&change, &published).into_iter().collect(),
                 Err(error) => {
@@ -194,6 +203,7 @@ mod tests {
             old: Status::Running,
             new,
             at: Timestamp::now(),
+            restores_prior: false,
         }
     }
 
@@ -236,11 +246,57 @@ mod tests {
         let frames = next_frames(&mut rx, &mut dwells).await;
         assert_eq!(
             frames,
-            Some(Next::Frames(vec![sound_due_frame(
-                &waiting_id,
-                NotificationEvent::Waiting
-            )]))
+            Some(Next::Frames(vec![(waiting_id, NotificationEvent::Waiting)]))
         );
+    }
+
+    #[tokio::test]
+    async fn cityhall_drops_a_native_sessions_cue_and_keeps_a_structured_one() {
+        let mut native = crate::session::Instance::new("n", "/tmp/aoe-ws-n");
+        native.status = Status::Waiting;
+        let mut structured = crate::session::Instance::new("s", "/tmp/aoe-ws-s");
+        structured.status = Status::Waiting;
+        structured.view = crate::session::View::Structured;
+        let (native_id, structured_id) = (native.id.clone(), structured.id.clone());
+        let due = vec![
+            (native_id.clone(), NotificationEvent::Waiting),
+            (structured_id.clone(), NotificationEvent::Waiting),
+        ];
+        let rows = vec![native, structured];
+
+        let cityhall = crate::server::test_support::build_test_app_state_cityhall(rows.clone());
+        assert_eq!(
+            sound_due_frames(&cityhall, due.clone()).await,
+            vec![sound_due_frame(&structured_id, NotificationEvent::Waiting)]
+        );
+        let open = crate::server::test_support::build_test_app_state(rows);
+        assert_eq!(
+            sound_due_frames(&open, due).await,
+            vec![
+                sound_due_frame(&native_id, NotificationEvent::Waiting),
+                sound_due_frame(&structured_id, NotificationEvent::Waiting),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cue_is_dropped_once_its_session_has_moved_on() {
+        let mut row = crate::session::Instance::new("m", "/tmp/aoe-ws-moved");
+        row.status = Status::Waiting;
+        let id = row.id.clone();
+        let state = crate::server::test_support::build_test_app_state(vec![row]);
+        let due = vec![(id.clone(), NotificationEvent::Waiting)];
+        assert_eq!(sound_due_frames(&state, due.clone()).await.len(), 1);
+
+        state
+            .instances
+            .write()
+            .await
+            .iter_mut()
+            .find(|inst| inst.id == id)
+            .unwrap()
+            .status = Status::Running;
+        assert!(sound_due_frames(&state, due).await.is_empty());
     }
 
     #[tokio::test]

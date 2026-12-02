@@ -18,9 +18,25 @@ teams; each auto-assigns one reviewer. Paths no area claims, such as
 
 A PR merges with green CI and a code-owner approval: one approval, from someone
 other than its author, from each team [CODEOWNERS](.github/CODEOWNERS) assigns
-to a path the PR changes. The `main` ruleset enforces this by requiring
+to a path the PR changes. The `main: review` ruleset enforces this by requiring
 code-owner review. The author or the approver squash-merges it. No PR needs
 @njbrake by default.
+
+@Seluj78 may self-merge a `fix:`, `test:` or `docs:` PR (optionally scoped,
+never with `!`) without approval once the `Self-merge guard` check passes:
+CodeRabbit and Tessl have reviewed the head, no review thread is open, no human
+has requested changes, and no changed path belongs to the `protected` or
+`release` team or configures CodeRabbit. For a PR in that lane the check lists
+what is missing. For every other PR the check passes and says nothing about
+review: the code-owner rule above applies, whoever merges it. Two exceptions
+fail the check at PR level until a code owner approves: a PR that changes
+workflows or the guard (the merge queue runs the PR's own workflow files), and
+a PR whose changed-file list is truncated. A non-lane PR that @Seluj78 enqueues
+passes at PR level, and the merge queue rejects it without that approval. Resolving a thread fires no event, so after resolving the
+last one, edit the PR or submit a review to refresh the check. The
+rulesets are versioned in [`.github/rulesets/`](.github/rulesets/). Required
+checks live in `main-ci-and-queue.json` because @Seluj78 bypasses
+`main-review.json`, so checks there would be bypassed too.
 
 Protected and release paths are owned by the `protected` and `release` teams, so
 changes there need those teams' approval.
