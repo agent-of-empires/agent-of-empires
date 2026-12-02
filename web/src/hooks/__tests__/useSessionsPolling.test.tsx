@@ -117,6 +117,65 @@ describe("useSessions polling", () => {
     expect(isServerDown()).toBe(false);
   });
 
+  it("runs one follow-up for overlapping refreshes and resumes polling", async () => {
+    const first = Promise.withResolvers<SessionsEnvelope>();
+    const second = Promise.withResolvers<SessionsEnvelope>();
+    const third = Promise.withResolvers<SessionsEnvelope>();
+    vi.mocked(fetchSessions)
+      .mockImplementationOnce(() => first.promise)
+      .mockImplementationOnce(() => second.promise)
+      .mockImplementationOnce(() => third.promise)
+      .mockResolvedValue(envelope(["polled"], 4n));
+    const { result } = renderHook(() => useSessions());
+
+    act(() => {
+      result.current.refresh();
+      result.current.refresh();
+    });
+    expect(fetchSessions).toHaveBeenCalledTimes(1);
+    await act(async () => first.resolve(envelope(["initial"], 1n)));
+    expect(fetchSessions).toHaveBeenCalledTimes(2);
+
+    act(() => {
+      result.current.refresh();
+      result.current.refresh();
+    });
+    await settle(GAP);
+    expect(fetchSessions).toHaveBeenCalledTimes(2);
+    await act(async () => second.resolve(envelope(["refreshed"], 2n)));
+    expect(fetchSessions).toHaveBeenCalledTimes(3);
+    await act(async () => third.resolve(envelope(["follow-up"], 3n)));
+    expect(ids(result)).toEqual(["follow-up"]);
+    await settle(GAP - 1);
+    expect(fetchSessions).toHaveBeenCalledTimes(3);
+    await settle(1);
+    expect(ids(result)).toEqual(["polled"]);
+  });
+
+  it("aborts an overdue refresh and ignores its failure after a later poll succeeds", async () => {
+    const late = Promise.withResolvers<SessionsEnvelope | null>();
+    vi.mocked(fetchSessions)
+      .mockResolvedValueOnce(envelope(["initial"], 1n))
+      .mockImplementationOnce(() => late.promise)
+      .mockResolvedValue(envelope(["recovered"], 2n));
+    const { result } = renderHook(() => useSessions());
+    await settle();
+    act(() => result.current.refresh());
+    const refreshSignal = vi.mocked(fetchSessions).mock.calls[1]![0];
+
+    await settle(DEADLINE);
+    expect(refreshSignal?.aborted).toBe(true);
+    expect(result.current.error).toBe(true);
+    expect(ids(result)).toEqual(["initial"]);
+    await settle(GAP);
+    expect(ids(result)).toEqual(["recovered"]);
+    expect(isServerDown()).toBe(false);
+
+    await act(async () => late.resolve(null));
+    expect(result.current.error).toBe(false);
+    expect(isServerDown()).toBe(false);
+  });
+
   it("keeps one answering request in flight and schedules from its completion", async () => {
     const answer = Promise.withResolvers<SessionsEnvelope>();
     vi.mocked(fetchSessions)

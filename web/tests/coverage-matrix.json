@@ -6656,7 +6656,7 @@
         "web/src/lib/connectionState.ts",
         "web/src/components/TopBar.tsx"
       ],
-      "notes": "Browser: valid stale same epoch polls restore online state without admitting stale rows or settings; valid stale abandoned epoch polls restore online state without admitting stale rows or settings; a hung sessions poll aborts at its deadline and the next canonical poll restores online controls."
+      "notes": "Browser: valid stale same epoch polls restore online state without admitting stale rows or settings; valid stale abandoned epoch polls restore online state without admitting stale rows or settings; a hung sessions poll or status stream refresh aborts at its deadline and the next canonical poll restores online controls."
     },
     {
       "id": "sidebar.canonical-settings-receipts.unit",
