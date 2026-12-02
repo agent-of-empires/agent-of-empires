@@ -4328,6 +4328,7 @@ command = "acme-omp-shim"
         assert!(wire(&session).subagent_tool_names.is_empty());
         let plugin_only = crate::session::config::SessionConfig::default();
         assert_eq!(wire(&plugin_only).subagent_tool_names, ["Reset"]);
+        assert!(wire(&plugin_only).memory_path_bounded);
     }
 
     #[test]

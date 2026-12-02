@@ -74,6 +74,8 @@ pub struct AgentProfile {
     pub special_titles: SpecialTitles,
     /// Regex a tool path must match to be a memory file op.
     pub memory_path_regex: Option<String>,
+    /// Declared by a plugin rather than built in.
+    pub from_plugin: bool,
     /// The mobile terminal shows only the Monitor view for this agent.
     pub mobile_monitor_only: bool,
     /// Daemon-side probe of the agent's fullscreen renderer setting. Never sent to clients.
@@ -192,6 +194,7 @@ pub(crate) fn to_wire(profile: &AgentProfile, fullscreen: bool) -> AgentProfileW
             workflow_names: titles.workflow_names.clone(),
         },
         memory_path_regex: profile.memory_path_regex.clone(),
+        memory_path_bounded: profile.from_plugin,
         mobile_monitor_only: profile.mobile_monitor_only,
         fullscreen,
     }
@@ -227,6 +230,7 @@ impl AgentProfile {
             card_aliases: CardAliases::default(),
             special_titles: SpecialTitles::default(),
             memory_path_regex: None,
+            from_plugin: false,
             mobile_monitor_only: false,
             fullscreen_probe: None,
             oneshot_gate: None,
@@ -286,6 +290,7 @@ impl AgentProfile {
                 workflow_names: titles.workflow_names.clone(),
             },
             memory_path_regex: decl.memory_path_regex.clone(),
+            from_plugin: true,
             mobile_monitor_only: decl.mobile_monitor_only,
             ..Self::base()
         };
@@ -767,7 +772,7 @@ mod tests {
 
     #[test]
     fn agent_profile_wire_shape_is_versioned() {
-        const KEYS: [&str; 21] = [
+        const KEYS: [&str; 22] = [
             "card_aliases",
             "clear_aliases",
             "clear_requires_driven_reset",
@@ -777,6 +782,7 @@ mod tests {
             "key",
             "legacy_mode_fallback",
             "mcp_prefixes",
+            "memory_path_bounded",
             "memory_path_regex",
             "mobile_monitor_only",
             "parent_meta_namespaces",
@@ -823,6 +829,7 @@ mod tests {
         assert_eq!(claude["clear_aliases"], serde_json::json!(["/clear"]));
         assert_eq!(claude["fullscreen"], true);
         assert!(claude["memory_path_regex"].is_string());
+        assert_eq!(claude["memory_path_bounded"], false);
         let custom = client_profile(empty_registry(), "my-agent", &session);
         assert_eq!(custom.clear_aliases, ["/new"]);
     }

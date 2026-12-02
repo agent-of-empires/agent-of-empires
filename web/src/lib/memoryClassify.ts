@@ -36,12 +36,13 @@ function memoryRegex(profile: AgentProfile): RegExp | null {
   return re;
 }
 
-// A plugin regex runs in the browser, so it only sees the last 1024 characters: enough for the
-// deepest memory path a filesystem allows (three components of at most 255), and cheap to backtrack.
-const MAX_MEMORY_PATH = 1024;
+// A plugin regex runs in the browser, so a path over this length is not matched (a built-in
+// regex is not bounded, so a long valid path keeps its card).
+const MAX_PLUGIN_MEMORY_PATH = 1024;
 
 export function isMemoryPath(path: string, profile: AgentProfile): boolean {
-  return memoryRegex(profile)?.test(path.slice(-MAX_MEMORY_PATH)) ?? false;
+  if (profile.memory_path_bounded && path.length > MAX_PLUGIN_MEMORY_PATH) return false;
+  return memoryRegex(profile)?.test(path) ?? false;
 }
 
 function basenameOf(path: string): string {
