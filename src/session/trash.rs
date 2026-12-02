@@ -1618,6 +1618,7 @@ mod tests {
     fn a_surviving_tool_or_indexed_terminal_keeps_the_checkout_in_place() {
         let _app = crate::session::test_support::isolate_app_dir();
         if !git_available() {
+            crate::test_require::skip_or_fail("git not available");
             return;
         }
         if !crate::tmux::is_tmux_available() {
@@ -1655,6 +1656,7 @@ mod tests {
     fn a_pane_live_after_the_scan_keeps_the_batch_checkout_in_place() {
         let _guard = crate::session::test_support::isolate_app_dir();
         if !git_available() {
+            crate::test_require::skip_or_fail("git not available");
             return;
         }
         if !crate::tmux::is_tmux_available() {
