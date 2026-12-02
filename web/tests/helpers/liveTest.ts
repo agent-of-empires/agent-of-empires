@@ -177,6 +177,11 @@ export const test = base.extend<LiveFixtures>({
     } finally {
       await stopAndWriteCoverage(page, testInfo.titlePath.join(" > "), started);
     }
+    // Flush the browser task queue: a violation event from the test's last action fires before this
+    // macrotask, and its binding call reaches Node ahead of the evaluate response.
+    if (!page.isClosed()) {
+      await page.evaluate(() => new Promise<void>((resolve) => setTimeout(resolve, 0))).catch(() => {});
+    }
     expect(cspViolations, "CSP violations").toEqual([]);
   },
 });

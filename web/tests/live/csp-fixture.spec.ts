@@ -21,11 +21,11 @@ test("records an injected CSP violation", async ({ serve, page, cspViolations })
   cspViolations.length = 0;
 });
 
-// test.fail passes on any failure; the test above passing shows boot and capture work,
-// so this one passing means the fixture's teardown assertion failed it.
-test("fails the test when a CSP violation is left unhandled", async ({ serve, page, cspViolations }) => {
+// test.fail passes on any failure; the test above passing shows boot and capture work.
+// This one ends on the injection, so passing means the teardown assertion failed it after
+// the fixture's barrier flushed the last event.
+test("fails the test when a CSP violation is left unhandled", async ({ serve, page }) => {
   test.fail();
   await bootDashboard(page, serve);
   await injectViolation(page);
-  await expect.poll(() => cspViolations).toHaveLength(1);
 });
