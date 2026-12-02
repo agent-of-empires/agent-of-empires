@@ -14,6 +14,7 @@ pub fn install_hint_for(binary: &str) -> Option<&'static str> {
         }
         "opencode" => "curl -fsSL https://opencode.ai/install | bash  (then `opencode acp`)",
         "gemini" => "npm install -g @google/gemini-cli  (then `gemini --acp`)",
+        "agy" => "curl -fsSL https://antigravity.google/cli/install.sh | bash  (then `agy acp`)",
         "vibe-acp" => {
             "follow https://github.com/mistralai/mistral-vibe (ships the `vibe-acp` binary)"
         }
@@ -149,6 +150,7 @@ mod tests {
             "codex-acp",
             "opencode",
             "gemini",
+            "agy",
             "vibe-acp",
             "pi-acp",
             "kimi",

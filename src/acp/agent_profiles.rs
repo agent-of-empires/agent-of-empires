@@ -361,6 +361,15 @@ pub const VIBE: AgentProfile = AgentProfile {
     ..DEFAULT
 };
 
+/// Google Antigravity CLI via native `agy acp`. Its advertised ACP mode
+/// list (default, accept-edits, plan) carries no bypass id, so YOLO stays
+/// a no-op rather than guessing an id.
+pub const AGY: AgentProfile = AgentProfile {
+    key: "antigravity",
+    native_config_agent: Some("antigravity"),
+    ..DEFAULT
+};
+
 /// Pi coding agent via `pi-acp`.
 pub const PI: AgentProfile = AgentProfile {
     key: "pi",
@@ -455,6 +464,7 @@ pub fn resolve(key: &str) -> &'static AgentProfile {
         "codex" => &CODEX,
         "opencode" => &OPENCODE,
         "gemini" => &GEMINI,
+        "antigravity" => &AGY,
         "vibe" => &VIBE,
         "pi" => &PI,
         "omp" => &OMP,
@@ -479,7 +489,7 @@ mod tests {
     #[test]
     fn is_clear_command_matches_an_alias_and_its_argument_cluster() {
         // (profile, text, matches)
-        let cases: [(&AgentProfile, &str, bool); 13] = [
+        let cases: [(&AgentProfile, &str, bool); 15] = [
             (&CLAUDE, "/clear", true),
             (&CLAUDE, "  /clear  ", true),
             (&CLAUDE, "/clear --hard", true),
@@ -494,6 +504,9 @@ mod tests {
             // gemini has no clear alias, so nothing matches.
             (&GEMINI, "/clear", false),
             (&GEMINI, "/new", false),
+            // antigravity: no verified clear alias yet; forwarded as model text.
+            (&AGY, "/clear", false),
+            (&AGY, "/new", false),
         ];
         for (profile, text, want) in cases {
             assert_eq!(

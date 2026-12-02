@@ -68,6 +68,12 @@ impl AgentRegistry {
                 "Google Gemini CLI, native ACP via `gemini --acp`",
             ),
             (
+                "antigravity",
+                "agy",
+                &["acp"],
+                "Google Antigravity CLI, native ACP via `agy acp`",
+            ),
+            (
                 "codex",
                 "codex-acp",
                 &[],
