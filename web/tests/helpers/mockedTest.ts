@@ -19,7 +19,6 @@ import { startCoverage, stopAndWriteCoverage } from "./coverageCapture";
 export const test = base.extend<{ allowUnmockedApi: boolean }>({
   // Opt out per spec with `test.use({ allowUnmockedApi: true })` when /api calls are deliberately left unmocked.
   allowUnmockedApi: [false, { option: true }],
-  // Opt out per spec with a comment naming the app bug behind the page error.
   page: async ({ page, allowUnmockedApi }, use, testInfo) => {
     const pageErrors: string[] = [];
     page.on("pageerror", (error) => pageErrors.push(error.stack ?? error.message));
