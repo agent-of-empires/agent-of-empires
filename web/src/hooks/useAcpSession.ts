@@ -593,7 +593,7 @@ export function useAcpSession(
           const pending = queueWrites.get(sessionId);
           if (pending?.size) await Promise.allSettled([...pending]);
           if (cancelled) return;
-          // A list that overlapped a local edit or removal would overwrite it; list again.
+          // A list that overlapped a local edit, removal or clear would overwrite it; list again.
         } while (rows !== null && queueMutations !== mutations);
         if (rows !== null) {
           queueListedRef.current = true;
