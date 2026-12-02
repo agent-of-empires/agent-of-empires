@@ -23,6 +23,8 @@ type LiveFixtures = {
   serveToken: ServeHandle;
   /** Structured view enabled against the default fake ACP agent. */
   serveAcp: ServeHandle;
+  /** CSP violations reported by the page; the `page` fixture asserts it is empty at teardown. */
+  cspViolations: string[];
 };
 
 /** Seed a harness-minted session cookie and device binding before navigation. */
@@ -153,12 +155,12 @@ export const test = base.extend<LiveFixtures>({
   serveToken: async ({ spawnServe }, use) => use(await spawnServe({ authMode: "token" })),
   serveReadOnly: async ({ spawnServe }, use) => use(await spawnServe({ readOnly: true })),
   serveAcp: async ({ spawnServe }, use) => use(await spawnServe({ acp: true })),
-  page: async ({ page }, use, testInfo) => {
+  cspViolations: async ({}, use) => use([]),
+  page: async ({ page, cspViolations }, use, testInfo) => {
     const started = await startCoverage(page);
     // The daemon sends a CSP on every response; a violation means the SPA broke it.
     // Reported to Node so it survives navigations and covers child frames.
-    const violations: string[] = [];
-    await page.exposeFunction("__reportCspViolation", (v: string) => violations.push(v));
+    await page.exposeFunction("__reportCspViolation", (v: string) => cspViolations.push(v));
     await page.addInitScript(() => {
       document.addEventListener(
         "securitypolicyviolation",
@@ -175,7 +177,7 @@ export const test = base.extend<LiveFixtures>({
     } finally {
       await stopAndWriteCoverage(page, testInfo.titlePath.join(" > "), started);
     }
-    expect(violations, "CSP violations").toEqual([]);
+    expect(cspViolations, "CSP violations").toEqual([]);
   },
 });
 

@@ -1,9 +1,8 @@
-// Proves the `page` fixture fails a test on a CSP violation.
+// Proves the `page` fixture's CSP capture reaches Node: listener, exposed binding, violations array.
 
-import { test, bootDashboard } from "../helpers/liveTest";
+import { test, expect, bootDashboard } from "../helpers/liveTest";
 
-// The fixture must fail this test; test.fail() makes the spec pass only then.
-test.fail("a CSP violation fails the test", async ({ serve, page }) => {
+test("records an injected CSP violation", async ({ serve, page, cspViolations }) => {
   await bootDashboard(page, serve);
   await page.evaluate(() => {
     document.dispatchEvent(
@@ -13,4 +12,7 @@ test.fail("a CSP violation fails the test", async ({ serve, page }) => {
       }),
     );
   });
+  await expect.poll(() => cspViolations).toEqual(["script-src https://evil.example"]);
+  // The fixture asserts the array is empty at teardown; clear the expected violation.
+  cspViolations.length = 0;
 });
