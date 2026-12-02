@@ -996,7 +996,8 @@ impl Session {
         ready_markers: &[impl AsRef<str>],
         blocked: impl Fn(&str) -> Option<B>,
     ) -> Result<bool, B> {
-        Self::poll_until_ready(max_wait, ready_markers, blocked, |deadline| {
+        let deadline = std::time::Instant::now() + max_wait;
+        Self::poll_until_ready(deadline, ready_markers, blocked, |deadline| {
             Ok(self.capture_with(0, deadline).ok().flatten())
         })
     }
@@ -1010,7 +1011,7 @@ impl Session {
         ready_markers: &[impl AsRef<str>],
     ) -> Result<bool> {
         Self::poll_until_ready(
-            max_wait,
+            std::time::Instant::now() + max_wait,
             ready_markers,
             |_| None,
             |deadline| {
@@ -1030,13 +1031,12 @@ impl Session {
     }
 
     fn poll_until_ready<B>(
-        max_wait: std::time::Duration,
+        deadline: std::time::Instant,
         ready_markers: &[impl AsRef<str>],
         blocked: impl Fn(&str) -> Option<B>,
         capture: impl Fn(&crate::tmux::TmuxCommandDeadline) -> Result<Option<String>, B>,
     ) -> Result<bool, B> {
         let poll_interval = std::time::Duration::from_millis(200);
-        let deadline = std::time::Instant::now() + max_wait;
         let ready_markers: Vec<String> = ready_markers
             .iter()
             .map(|marker| marker.as_ref().to_lowercase())
@@ -3446,11 +3446,10 @@ mod tests {
     /// instant rather than a fresh budget per poll.
     #[test]
     fn readiness_captures_never_outlast_the_wait() {
-        let budget = Duration::from_millis(1000);
-        let start = Instant::now();
+        let deadline = Instant::now() + Duration::from_millis(1000);
         let seen = std::cell::RefCell::new(Vec::new());
         let ready = Session::poll_until_ready(
-            budget,
+            deadline,
             &["never"],
             |_| None::<()>,
             |deadline| {
@@ -3458,15 +3457,11 @@ mod tests {
                 Ok(None)
             },
         );
-        let end = Instant::now();
         assert_eq!(ready, Ok(false));
         let seen = seen.into_inner();
         assert!(seen.len() >= 2, "{seen:?}");
-        // Read the instants themselves: `now + remaining()` saturates to `now` once a late poll
-        // runs past the deadline, which measures sleep overshoot rather than the deadline.
-        assert!(seen.iter().all(|d| *d == seen[0]), "{seen:?}");
-        let set_at = seen[0] - budget;
-        assert!(start <= set_at && set_at <= end, "{seen:?}");
+        // Compare instants, not `now + remaining()`: that saturates to `now` on a late poll.
+        assert!(seen.iter().all(|d| *d == deadline), "{deadline:?} {seen:?}");
     }
 
     /// Each capture entry point runs through its deadline: a spent one captures nothing from a
