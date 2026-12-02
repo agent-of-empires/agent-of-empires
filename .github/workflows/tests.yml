@@ -269,13 +269,16 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          filter='test(staging_volume_) | test(startup_reclaims) | test(real_) | test(journal_cleanup_refuses)'
+          # The TUI inspection test needs this leg's user, mount and PID
+          # namespace setup, like the sandbox tests.
+          filter='test(staging_volume_) | test(startup_reclaims) | test(real_) | test(journal_cleanup_refuses) | test(=cli::serve::tests::tui_control_inspection_keeps_the_async_executor_reactive)'
           listed="$(cargo nextest list --run-ignored only -E "$filter" --message-format oneline)"
           # A rename must fail here rather than drop a sandbox test from the run.
           for name in real_git_smudge_cannot_write_host_or_exceed_volume \
             real_sandbox_denies_host_unix_socket \
             real_sandbox_keeps_core_limit_below_minimum \
-            journal_cleanup_refuses_same_device_bind_mount; do
+            journal_cleanup_refuses_same_device_bind_mount \
+            tui_control_inspection_keeps_the_async_executor_reactive; do
             grep -q "$name" <<<"$listed" || { echo "missing ignored test: $name"; exit 1; }
           done
           cargo nextest run --run-ignored only --no-tests=fail -E "$filter"
