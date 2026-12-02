@@ -91,6 +91,13 @@ workflows:
         - 'softprops/action-gh-release@v3.0.4'
     '.github/workflows/rust-toolchain-bump.yml':
         - 'actions/checkout@v7.0.1'
+    '.github/workflows/self-merge-guard-relay.yml': []
+    '.github/workflows/self-merge-guard-rerun.yml':
+        - 'actions/checkout@v7.0.1'
+        - 'actions/github-script@v9.0.0'
+    '.github/workflows/self-merge-guard.yml':
+        - 'actions/checkout@v7.0.1'
+        - 'actions/github-script@v9.0.0'
     '.github/workflows/tessl.yml':
         - 'actions/checkout@v7.0.1'
         - 'tesslio/setup-tessl@v2'
