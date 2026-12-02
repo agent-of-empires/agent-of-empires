@@ -34,6 +34,8 @@ const ACTIONS_APP_ID = 15368;
 const POSTED_ID = 'self-merge-guard-posted';
 const RERUN_DEADLINE_MS = 4 * 60 * 1000;
 const RERUN_POLL_MS = 10 * 1000;
+// A sweep stops starting refreshes past this, under the job's 10-minute limit.
+const SWEEP_BUDGET_MS = 8 * 60 * 1000;
 // What a guard result depends on besides the PR; a result older than their
 // last change on the default branch is outdated.
 const GUARD_INPUTS = ['.github/scripts/self-merge-guard.cjs', '.github/CODEOWNERS'];
@@ -319,16 +321,18 @@ async function openPrFacts(github, context) {
   return facts;
 }
 
-// The newest `trusted` guard result on `sha`, of those that started after
-// `since` when given.
+// The `trusted` guard result on `sha` that started last, so read the newest
+// state, of those that started after `since` when given. A posted result
+// starts when its evaluation does; a job when its run does.
 async function trustedGuard(github, context, sha, since = null) {
   const checks = await github.paginate(github.rest.checks.listForRef, {
     ...context.repo, ref: sha, check_name: CHECK_NAME, filter: 'all', per_page: 100,
   });
-  for (const check of checks.sort((a, b) => b.id - a.id)) {
+  const start = c => Date.parse(c.started_at) || 0;
+  for (const check of checks.sort((a, b) => start(b) - start(a) || b.id - a.id)) {
     if (check.app?.slug !== 'github-actions') continue;
-    if (since && !(Date.parse(check.started_at) > Date.parse(since))) continue;
-    if (trusted({ externalId: check.external_id })) return { posted: check };
+    if (since && !(start(check) > Date.parse(since))) continue;
+    if (trusted({ externalId: check.external_id })) return { posted: check, check };
     // An Actions job's id is its check run's id.
     let job;
     try {
@@ -338,7 +342,7 @@ async function trustedGuard(github, context, sha, since = null) {
       throw error;
     }
     const { data: run } = await github.rest.actions.getWorkflowRun({ ...context.repo, run_id: job.run_id });
-    if (trusted(run)) return { job, run };
+    if (trusted(run)) return { job, run, check };
   }
   return {};
 }
@@ -347,7 +351,11 @@ async function trustedGuard(github, context, sha, since = null) {
 // PR opened before the guard existed. GitHub may attach a GITHUB_TOKEN check
 // run to any Actions check suite on the head, and required checks read only
 // each workflow's latest suite, so a head with a guard run is re-run instead.
-async function post(github, context, core, number, sha, codeowners) {
+// Refreshes in other concurrency groups can post for the same head in any
+// order, and GitHub shows the last one created. So after creating, a post
+// that finds a result which started later takes on its verdict: whichever
+// lands last, it carries the freshest evaluation's.
+async function post({ github, context, core, number, sha, codeowners, sleep, now, deadline }) {
   // Before the reads, so a review landing mid-check makes the result stale.
   const startedAt = new Date().toISOString();
   const { pr, failures, lane } = await check(github, context, number, codeowners);
@@ -357,14 +365,11 @@ async function post(github, context, core, number, sha, codeowners) {
     core.info(`PR #${number} moved past ${sha}; its push runs the guard.`);
     return;
   }
-  // The sweep, and a fork PR's events, run outside this PR's concurrency
-  // group: a result that started after this one read newer state.
-  const newer = await trustedGuard(github, context, sha, startedAt);
-  if (newer.posted || newer.job) {
+  if ((await trustedGuard(github, context, sha, startedAt)).check) {
     core.info(`A newer ${CHECK_NAME} result exists for #${number} at ${sha}.`);
     return;
   }
-  await github.rest.checks.create({
+  const { data: own } = await github.rest.checks.create({
     ...context.repo,
     name: CHECK_NAME,
     head_sha: sha,
@@ -379,6 +384,27 @@ async function post(github, context, core, number, sha, codeowners) {
         : 'Not in the self-merge lane; ordinary review rules apply.' },
   });
   core.info(`Posted ${CHECK_NAME} for #${number} at ${sha}.`);
+  for (;;) {
+    const { check: newer } = await trustedGuard(github, context, sha, startedAt);
+    if (!newer) return;
+    if (newer.status === 'completed') {
+      await github.rest.checks.update({
+        ...context.repo,
+        check_run_id: own.id,
+        conclusion: newer.conclusion,
+        output: {
+          title: newer.output?.title || `${CHECK_NAME} ${newer.conclusion === 'success' ? 'satisfied' : 'not satisfied'}`,
+          summary: `${newer.output?.summary ?? ''}\n\nCopied from a newer evaluation: ${newer.html_url}`.trim(),
+        },
+      });
+      core.info(`Took the verdict of newer result ${newer.id} for #${number} at ${sha}.`);
+      return;
+    }
+    if (now() >= deadline) {
+      throw new Error(`newer guard result ${newer.id} for #${number} did not finish; run this workflow again`);
+    }
+    await sleep(RERUN_POLL_MS);
+  }
 }
 
 // Gives `sha` a guard result that read the current reviews with the current
@@ -388,12 +414,13 @@ async function post(github, context, core, number, sha, codeowners) {
 // cannot by the deadline; without it, a busy run is left to the next sweep.
 // Any other refusal, such as a run past the re-run age or count limit, is
 // final, so a result is posted instead.
-async function refresh({ github, context, core, number, sha, wait, codeowners, sleep, now }) {
-  const deadline = now() + RERUN_DEADLINE_MS;
+async function refresh(opts) {
+  const { github, context, core, number, sha, wait, now, sleep, end = Infinity } = opts;
+  const deadline = Math.min(now() + RERUN_DEADLINE_MS, end);
   for (;;) {
     const { job, run } = await trustedGuard(github, context, sha);
     if (!job) {
-      await post(github, context, core, number, sha, codeowners);
+      await post({ ...opts, deadline });
       return;
     }
     if (run.status === 'completed' && job.run_attempt === run.run_attempt) {
@@ -404,7 +431,7 @@ async function refresh({ github, context, core, number, sha, wait, codeowners, s
       } catch (error) {
         if (!/current attempt|already running|in progress/i.test(error.message)) {
           if (![403, 422].includes(error.status)) throw error;
-          await post(github, context, core, number, sha, codeowners);
+          await post({ ...opts, deadline });
           return;
         }
       }
@@ -445,6 +472,7 @@ async function guardChangedAt(github, context) {
 async function rerun({ github, context, core, codeowners = readCodeowners(),
   sleep = ms => new Promise(r => setTimeout(r, ms)), now = Date.now }) {
   const opts = { github, context, core, codeowners, sleep, now };
+  const end = now() + SWEEP_BUDGET_MS;
   const { issue } = context.payload;
   // Only the lane reads CodeRabbit's summary.
   if (issue && (issue.state !== 'open' || !inLane(issue.user.login, issue.labels.map(l => l.name)))) {
@@ -468,14 +496,22 @@ async function rerun({ github, context, core, codeowners = readCodeowners(),
       const forced = manual && facts.lane && !facts.isDraft;
       const reason = forced ? 'requested' : needsGuard({ ...facts, codeChangedAt });
       if (!reason) continue;
+      // A wait started now could outlast the job.
+      if (now() + (forced ? RERUN_DEADLINE_MS : 0) >= end) {
+        errors.push(`#${facts.number}: guard result ${reason}, skipped at the sweep deadline; run this workflow again`);
+        continue;
+      }
       core.info(`#${facts.number}: guard result ${reason} at ${facts.headRefOid}.`);
       try {
-        await refresh({ ...opts, number: facts.number, sha: facts.headRefOid, wait: forced });
+        await refresh({ ...opts, number: facts.number, sha: facts.headRefOid, wait: forced, end });
       } catch (error) {
         errors.push(`#${facts.number}: ${error.message}`);
       }
     }
-    if (errors.length) core.setFailed(`Sweep failed for:\n- ${errors.join('\n- ')}`);
+    if (errors.length) {
+      await core.summary.addHeading('PRs not re-checked', 3).addList(errors).write();
+      core.setFailed(`Sweep failed for:\n- ${errors.join('\n- ')}`);
+    }
     return;
   }
   const { head_sha: sha, name } = context.payload.workflow_run;

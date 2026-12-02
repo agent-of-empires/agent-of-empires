@@ -30,7 +30,7 @@ jobs:
     name: Re-run self-merge guard
     if: >-
       github.event_name == 'schedule' ||
-      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
       (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
         github.event.comment.user.login == 'coderabbitai[bot]' &&
         github.event.sender.login == 'coderabbitai[bot]') ||
