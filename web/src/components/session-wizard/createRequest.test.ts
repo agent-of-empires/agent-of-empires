@@ -122,7 +122,7 @@ describe("buildCreateRequest body", () => {
       ],
       [
         "attach-existing drops worktree keys",
-        { attachExisting: true },
+        { attachExisting: true, useWorkspace: true },
         true,
         ["base_branch", "workspace", "repo_bases"],
       ],
