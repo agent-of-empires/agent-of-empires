@@ -195,6 +195,7 @@ test('rerun keeps a trusted guard result on the head', async () => {
     { name: 'waits for a running guard run', ...relay, checks: [{ id: 20, run: 2, busy: 2 }], rerun: [20], polls: 2 },
     { name: 'waits for a newer attempt', ...relay, checks: [{ id: 20, run: 2, attemptBehind: 1 }], rerun: [20], polls: 1 },
     { name: 'retries a superseded attempt', ...relay, checks: [{ id: 20, run: 2, refuse: 1 }], rerun: [20], polls: 1 },
+    { name: 'posts when a re-run is refused for good', ...relay, checks: [{ id: 20, run: 2, final: true }], posted: ['failure'] },
     { name: 'gives up after the deadline', ...relay, checks: [{ id: 20, run: 2, busy: 99 }], warned: true },
     { name: 'no PR at the head', ...relay, prHead: old, checks: [{ id: 20, run: 2 }] },
     { name: 'CI refreshes a stale head', ...ci, ...stale, checks: [{ id: 20, run: 2 }], rerun: [20] },
@@ -260,6 +261,7 @@ test('rerun keeps a trusted guard result on the head', async () => {
             if (c.refuse && refusals[job_id] <= c.refuse) {
               throw new Error('Only jobs from the current attempt can be re-run');
             }
+            if (c.final) throw Object.assign(new Error('Unable to re-run a run created over a month ago'), { status: 403 });
             rerunJobs.push(job_id);
           },
         },

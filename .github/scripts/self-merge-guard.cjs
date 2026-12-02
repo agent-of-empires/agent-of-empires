@@ -288,7 +288,8 @@ async function post(github, context, core, number, sha, codeowners) {
 // Gives `sha` a guard result that read the current reviews. GitHub refuses
 // re-runs while the run is open or of a superseded attempt, so with `wait`
 // this polls until the newest trusted job can be re-run; without it, a busy
-// run is left to the next sweep.
+// run is left to the next sweep. Any other refusal, such as a run past the
+// re-run age or count limit, is final, so a result is posted instead.
 async function refresh({ github, context, core, number, sha, wait, codeowners, sleep, now }) {
   const deadline = now() + RERUN_DEADLINE_MS;
   for (;;) {
@@ -303,7 +304,11 @@ async function refresh({ github, context, core, number, sha, wait, codeowners, s
         core.info(`Re-ran guard job ${job.id} for #${number} at ${sha}.`);
         return;
       } catch (error) {
-        if (!/current attempt|already running|cannot be re-?run/i.test(error.message)) throw error;
+        if (!/current attempt|already running|in progress/i.test(error.message)) {
+          if (![403, 422].includes(error.status)) throw error;
+          await post(github, context, core, number, sha, codeowners);
+          return;
+        }
       }
     }
     if (!wait) {
