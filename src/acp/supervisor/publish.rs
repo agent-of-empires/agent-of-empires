@@ -55,9 +55,10 @@ impl<S: BroadcastSink> Supervisor<S> {
         &self,
         session_id: &str,
         message: String,
+        cause: Option<StartupCause>,
         claim: crate::server::acp_events::StartupErrorClaim<'_>,
     ) -> Option<Persisted> {
-        let event = Event::startup_error(message);
+        let event = Event::AgentStartupError { message, cause };
         let counter = super::session_seq(&self.next_seqs, session_id);
         super::sink::blocking_io(|| {
             #[cfg(test)]
