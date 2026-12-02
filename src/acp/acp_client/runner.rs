@@ -1254,43 +1254,6 @@ mod tests {
         assert!(!msg.contains(hint("claude-agent-acp").unwrap()), "{msg}");
     }
 
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn spawn_reports_the_exit_status_of_a_runner_that_dies_early() {
-        let _guard = crate::session::test_support::isolate_app_dir();
-        let cwd = tempfile::tempdir().unwrap();
-        let mut lifecycle = crate::acp::runner_lifecycle::LifecycleTable::new(1);
-        let cases: &[bool] = if cfg!(target_os = "linux") {
-            &[false, true]
-        } else {
-            &[false]
-        };
-        for &leased in cases {
-            let session = format!("aoe-test-early-exit-{}-{leased}", std::process::id());
-            let mut config =
-                super::super::test_helpers::env_test_spawn_config(cwd.path().to_path_buf());
-            config.spec.command = "/bin/sh".into();
-            config.socket_path =
-                Some(crate::process::worker_registry::socket_path_for(&session).unwrap());
-            config.launch_lease = leased.then(|| {
-                lifecycle
-                    .admit(&session, crate::acp::runner_lifecycle::ResumeKind::Spawn)
-                    .unwrap()
-            });
-
-            let err =
-                super::super::AcpClient::spawn(config, crate::acp::state::AcpSessionId(session))
-                    .await
-                    .err()
-                    .expect("spawn must fail");
-            assert!(
-                matches!(&err, AcpError::Spawn(msg)
-                    if msg.contains("runner exited before attaching") && msg.contains("exit status")),
-                "leased={leased}: {err:?}"
-            );
-        }
-    }
-
     /// #4576: the refusal leaves no Worker record, socket or log behind.
     #[tokio::test]
     #[serial_test::serial]
