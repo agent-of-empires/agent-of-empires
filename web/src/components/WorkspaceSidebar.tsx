@@ -243,8 +243,10 @@ export function WorkspaceSidebar(props: Props) {
     [onBulkArchive],
   );
 
+  const countSession = activeNeedsYou ? sessionNeedsYou : undefined;
   const ctx: ListContext = {
     hasFilter,
+    countSession,
     readOnly,
     offline,
     displayedActiveId: selection.displayedActiveId,
@@ -486,7 +488,7 @@ export function WorkspaceSidebar(props: Props) {
                 <span role="status" data-testid="sidebar-filter-result">
                   {shownSessionCount(
                     isNested ? filteredNested.flatMap((ng) => ng.subgroups) : filteredGroups,
-                    activeNeedsYou ? sessionNeedsYou : undefined,
+                    countSession,
                   )}{" "}
                   of {shownSessionCount(everyGroup)} Sessions
                 </span>
