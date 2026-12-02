@@ -557,6 +557,22 @@
       "notes": "A held repeat stops on pad release, an off-pad pointerup or pointercancel, window blur, pagehide, a hidden page, and unmount. A fresh primary press of the same pointer type ends a gesture whose release was lost, including one reusing the lost pointer's ID, and the new drag moves from its own origin. A second finger, its release, or a primary pointer of another type leaves the held gesture repeating."
     },
     {
+      "id": "terminal.arrow-joystick-placement",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": ["src/components/__tests__/ArrowJoystick.test.tsx"],
+      "components": ["web/src/components/ArrowJoystick.tsx", "web/src/lib/arrowJoystick.ts"],
+      "notes": "A long-press inside the dead zone picks the pad up and sends no arrows while it moves; a drag past the dead zone first stays an arrow drag. Release, or a move cut short, snaps to the nearer side at the dropped height, held inside the terminal area and above the right corner's button, and stores that spot per device. A stored spot is read back, a broken one gives the default, and a shrinking terminal area re-places the pad without rewriting the spot."
+    },
+    {
+      "id": "terminal.arrow-joystick-placement-browser",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": ["tests/live-terminal-compose.spec.ts"],
+      "components": ["web/src/components/ArrowJoystick.tsx"],
+      "notes": "On a touch phone viewport, a long-press and drag to the lower left lands the pad on the left edge, inside the terminal area and clear of the key bar and control strip, and a fresh load puts it back there."
+    },
+    {
       "id": "terminal.mobile-ctrl-consumption",
       "kind": "live-playwright",
       "risk": "high",
