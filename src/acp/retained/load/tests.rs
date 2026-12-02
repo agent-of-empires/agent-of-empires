@@ -440,6 +440,126 @@ async fn persisted_attachment_objects_and_sequences_keep_prompt_and_completeness
 }
 
 #[tokio::test]
+async fn malformed_incompatibility_does_not_stop_a_retained_tool() {
+    use crate::acp::event_store::EventStore;
+    use serde_json::json;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("events.db");
+    let store = Arc::new(EventStore::open(&path, 0).unwrap());
+    let schema = crate::events::Schema::new("acp").unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let cases = [
+        (json!({}), false),
+        (json!({"detail":{"kind":"unknown"}}), false),
+        (
+            json!({"detail":{"kind":"unsupported_protocol_version","expected":"1","received":"2","install_command":3}}),
+            false,
+        ),
+        (
+            json!({"detail":{"kind":"unsupported_protocol_version","expected":"1","received":"2"}}),
+            true,
+        ),
+        (
+            json!({"detail":{"kind":"unsupported_protocol_version","expected":"2","received":"1","install_command":"install adapter"}}),
+            true,
+        ),
+        (
+            json!({"detail":{"kind":"incompatible_agent_version","package_name":"agent","installed":"1","required":"2","install_command":"install adapter"}}),
+            true,
+        ),
+        (
+            json!({"detail":{"kind":"missing_agent_info","expected_package":"agent","install_command":"install adapter","auto_install":true}}),
+            true,
+        ),
+        (
+            json!({"detail":{"kind":"mismatched_agent_name","expected":"agent","received":"other","install_command":"install adapter"}}),
+            true,
+        ),
+        (
+            json!({"detail":{"kind":"unparseable_agent_version","package_name":"agent","raw_version":"bad","required":"2","install_command":"install adapter"}}),
+            true,
+        ),
+        (
+            json!({"detail":{"kind":"invalid_proxy_hello","reason":"missing metadata"}}),
+            true,
+        ),
+        (
+            json!({"detail":{"kind":"missing_agent_info","expected_package":"agent","install_command":"install adapter","auto_install":null}}),
+            false,
+        ),
+        (
+            json!([{"kind":"unsupported_protocol_version","expected":"1","received":"2"}]),
+            true,
+        ),
+        (
+            json!({"detail":["unsupported_protocol_version","1","2",null]}),
+            true,
+        ),
+        (
+            json!({"detail":["unsupported_protocol_version","1","2",null,"surplus"]}),
+            false,
+        ),
+    ];
+    let mut instances = Vec::new();
+    let mut expectations = Vec::new();
+    for (index, (payload, valid)) in cases.into_iter().enumerate() {
+        let instance = crate::session::Instance::new(&format!("incompatibility {index}"), "/tmp");
+        let tool_call = ToolCall {
+            id: "pending".into(),
+            name: "Run".into(),
+            kind: "execute".into(),
+            args_preview: "{}".into(),
+            prompt: None,
+            started_at: crate::time::Timestamp::from_unix_secs(100).unwrap(),
+            parent_tool_call_id: None,
+            memory_recall: None,
+            diffs: Vec::new(),
+        };
+        store
+            .record(&instance.id, 1, &Event::ToolCallStarted { tool_call })
+            .unwrap();
+        let raw = json!({"IncompatibleAgent": payload}).to_string();
+        assert_eq!(serde_json::from_str::<Event>(&raw).is_ok(), valid, "{raw}");
+        crate::events::insert_event(&conn, &schema, &instance.id, 2, &raw, 0).unwrap();
+        expectations.push((instance.id.clone(), valid));
+        instances.push(instance);
+    }
+    let state = crate::server::test_support::build_test_app_state_impl_with_event_store(
+        instances,
+        Vec::new(),
+        Vec::new(),
+        None,
+        Some(store),
+        |_| {},
+        std::convert::identity,
+    );
+    let (client, server) = serve(
+        Router::new()
+            .route(
+                "/api/sessions/{id}/acp/retained-source",
+                get(crate::server::api::acp_retained_source),
+            )
+            .with_state(state),
+    )
+    .await;
+    for (index, (id, valid)) in expectations.into_iter().enumerate() {
+        let result = snapshot(client.clone(), id).await.unwrap();
+        assert_eq!(result.incomplete, !valid, "case {index}");
+        assert_eq!(
+            result
+                .rows
+                .iter()
+                .any(|row| row.0 == TranscriptRowKind::ToolStopped),
+            valid,
+            "case {index}"
+        );
+    }
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
 async fn retained_source_endpoint_returns_raw_conflict_for_stale_identity() {
     use axum::{body::Body, http::Request};
     use tower::ServiceExt;

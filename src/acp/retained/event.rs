@@ -315,6 +315,20 @@ impl Context {
             });
         }
         if is("IncompatibleAgent")? {
+            let payload = payload.ok_or_else(|| invalid("event payload missing"))?;
+            let detail = if self.arena.node(&self.store, payload)?.kind == Kind::Array {
+                let mut fields = self.arena.children(&self.store, payload)?;
+                let detail = fields
+                    .next()
+                    .ok_or_else(|| invalid("startup error detail missing"))??;
+                if fields.next().is_some() {
+                    return Err(invalid("unexpected startup error payload field"));
+                }
+                detail
+            } else {
+                Object::new(self, payload)?.required("detail")?
+            };
+            self.check_startup_error(detail)?;
             return Ok(View::IncompatibleAgent);
         }
         if is("AgentSwitched")? {
@@ -408,6 +422,58 @@ impl Context {
         }
         Ok(())
     }
+    fn check_startup_error(&self, detail: ValueRef) -> io::Result<()> {
+        let positional = self.arena.node(&self.store, detail)?.kind == Kind::Array;
+        let mut fields = positional
+            .then(|| self.arena.children(&self.store, detail))
+            .transpose()?;
+        let mut next = |name| match &mut fields {
+            Some(values) => values.next().transpose(),
+            None => self.property(detail, name),
+        };
+        let kind =
+            self.text(next("kind")?.ok_or_else(|| invalid("startup error kind missing"))?)?;
+        let is = |name| self.text_is(kind, name);
+        let (required, install, auto): (&[&str], _, _) = if is("incompatible_agent_version")? {
+            (&["package_name", "installed", "required"], true, true)
+        } else if is("missing_agent_info")? {
+            (&["expected_package"], true, true)
+        } else if is("mismatched_agent_name")? {
+            (&["expected", "received"], true, true)
+        } else if is("unparseable_agent_version")? {
+            (&["package_name", "raw_version", "required"], true, true)
+        } else if is("unsupported_protocol_version")? {
+            (&["expected", "received"], false, false)
+        } else if is("invalid_proxy_hello")? {
+            (&["reason"], false, false)
+        } else {
+            return Err(invalid("unknown startup error kind"));
+        };
+        for field in required {
+            self.text(next(field)?.ok_or_else(|| invalid("startup error field missing"))?)?;
+        }
+        if install || is("unsupported_protocol_version")? {
+            match next("install_command")? {
+                Some(value)
+                    if install || self.arena.node(&self.store, value)?.kind != Kind::Null =>
+                {
+                    self.text(value)?;
+                }
+                None if install => return Err(invalid("startup error install command missing")),
+                _ => {}
+            }
+        }
+        if auto {
+            if let Some(value) = next("auto_install")? {
+                self.arena.boolean(&self.store, value)?;
+            }
+        }
+        if positional && next("")?.is_some() {
+            return Err(invalid("unexpected startup error detail field"));
+        }
+        Ok(())
+    }
+
     fn check_elicitation(&self, elicitation: &Object<'_>) -> io::Result<()> {
         elicitation.text("nonce")?;
         elicitation.text("message")?;
