@@ -1972,15 +1972,7 @@ fn resume_host_only_check(
     row: &Instance,
     body: &crate::daemon::RestartSessionBody,
 ) -> Result<(), LifecycleTargetError> {
-    let mut target_row = row.clone();
-    if let Some(target) = body
-        .profile
-        .as_deref()
-        .filter(|target| *target != row.source_profile)
-    {
-        target_row.source_profile = target.into();
-    }
-    match host_only_refusal(&target_row, body) {
+    match host_only_refusal(row, body) {
         Some(message) => Err(LifecycleTargetError::HostOnlyRefused(format!(
             "{message} Nothing changed."
         ))),
@@ -2753,15 +2745,7 @@ fn reserve_structured_restart(
         .ensure_startable()
         .map_err(LifecycleTargetError::Blocked)?;
     // The early check ran on an unlocked row; admit_restart swaps the tool, so check first.
-    let mut target_row = probe.clone();
-    if let Some(target) = body
-        .profile
-        .as_deref()
-        .filter(|target| *target != instance.source_profile)
-    {
-        target_row.source_profile = target.into();
-    }
-    if let Some(message) = host_only_refusal(&target_row, body) {
+    if let Some(message) = host_only_refusal(&probe, body) {
         return Err(
             LifecycleTargetError::HostOnlyRefused(format!("{message} Nothing changed.")).into(),
         );
