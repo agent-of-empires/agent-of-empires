@@ -553,13 +553,16 @@ impl PullWatch {
     /// While an outcome is shown, a poll reports another client's pull, which waits behind it.
     /// None when the report isn't about such a pull, so it applies as usual; `Updated` when
     /// that pull finished, so its install is recorded though its Done shows later. An outcome
-    /// of yet another pull drops the one behind, whose own outcome went unseen.
+    /// of yet another pull drops a running one behind, whose own outcome went unseen. An ended
+    /// one's outcome stays until acknowledged, whatever a later pull reports.
     fn track_behind(
         &mut self,
         report: &PullReport,
         outcome_flight: Option<u64>,
     ) -> Option<Applied> {
         match report {
+            PullReport::State(_) | PullReport::UnknownEnded
+                if self.behind.is_some() && !self.behind_running() => {}
             PullReport::State(state)
                 if self.behind.is_some()
                     && is_outcome(state)
@@ -1213,6 +1216,94 @@ mod tests {
         let failure = watch.drawn().expect("the failure shows");
         assert!(watch.dismiss(&failure));
         assert_eq!(watch.line(), None, "the dropped pull came back");
+    }
+
+    /// An ended pull's outcome waits behind the shown one until that is acknowledged: a later
+    /// pull's run, end or outcome doesn't replace it.
+    #[test]
+    fn an_outcome_waiting_behind_the_shown_one_outlasts_later_pulls() {
+        use PullRequest::{Poll, Start};
+        let done = |digest: &str| {
+            PullReport::State(PullState::Done {
+                digest: Some(digest.into()),
+            })
+        };
+        let of = |report: PullReport, outcome_flight| PullAnswer {
+            outcome_flight,
+            ..report.into()
+        };
+        let network = PullLine::Failed(image_pull::PullFailureReason::Network);
+        // (case, how the pull behind ended, what a later poll reports, the line it waits as)
+        let cases = [
+            (
+                "a later pull's failure",
+                of(done("sha256:b"), Some(5)),
+                of(failed(), Some(6)),
+                PullLine::Done,
+            ),
+            (
+                "a later pull's success",
+                of(failed(), Some(5)),
+                of(done("sha256:c"), Some(6)),
+                network.clone(),
+            ),
+            (
+                "a later pull running",
+                of(done("sha256:b"), Some(5)),
+                PullAnswer {
+                    flight: Some(6),
+                    ..running(1).into()
+                },
+                PullLine::Done,
+            ),
+            (
+                "a later pull its waiters left",
+                of(done("sha256:b"), Some(5)),
+                of(PullReport::State(PullState::Idle), Some(6)),
+                PullLine::Done,
+            ),
+            (
+                "a later pull ended in a state this TUI doesn't know",
+                of(done("sha256:b"), Some(5)),
+                PullReport::UnknownEnded.into(),
+                PullLine::Done,
+            ),
+        ];
+        for (case, ended, later, waiting) in cases {
+            let mut watch = PullWatch::default();
+            watch.start();
+            apply_answer(
+                &mut watch,
+                Start,
+                PullAnswer {
+                    flight: Some(1),
+                    ..running(1).into()
+                },
+            );
+            apply_answer(&mut watch, Poll, of(failed(), Some(1)));
+            apply_answer(
+                &mut watch,
+                Poll,
+                PullAnswer {
+                    flight: Some(5),
+                    ..running(2).into()
+                },
+            );
+            apply_answer(&mut watch, Poll, ended);
+            assert_eq!(
+                apply_answer(&mut watch, Poll, later),
+                Applied::Unchanged,
+                "{case}"
+            );
+            let shown = watch.drawn().expect("the first outcome shows");
+            assert_eq!(shown.line, network, "{case}: the shown outcome changed");
+            assert!(watch.dismiss(&shown), "{case}");
+            assert_eq!(
+                watch.line(),
+                Some(&waiting),
+                "{case}: the outcome behind was lost"
+            );
+        }
     }
 
     /// The review's case against the real registry and Daemon routes: a poll sees pull A
