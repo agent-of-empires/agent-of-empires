@@ -1684,7 +1684,7 @@ pub(crate) async fn seed_owned_acp_status(state: &AppState, id: &str) {
 }
 
 /// A semantic sidebar observation, never the default Idle of a history-only fold.
-#[cfg(any(feature = "web", test))]
+#[cfg(test)]
 pub(crate) async fn folded_sidebar_status(
     service: &crate::server::session_service::SessionService,
     id: &str,
