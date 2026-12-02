@@ -360,6 +360,31 @@ describe("the filter bar", () => {
     expect(document.activeElement).toBe(toggle());
   });
 
+  it("counts the Sessions an expanded row lists, an archived sibling included, and no footer row", () => {
+    const archivedAt = "2026-01-01T00:00:00Z";
+    const mix = makeWorkspace(
+      "mix",
+      [
+        makeSession({ id: "s-mix-0", title: "mix-0", project_path: "/repo-a", group_path: "" }),
+        makeSession({
+          id: "s-mix-1",
+          title: "mix-1",
+          project_path: "/repo-a",
+          group_path: "",
+          archived_at: archivedAt,
+        }),
+      ],
+      { projectPath: "/repo-a" },
+    );
+    renderSidebar([mix, ws("gone", { archived_at: archivedAt })]);
+    toggleFilter();
+    type("mix");
+    fireEvent.click(screen.getByTestId("sidebar-group-expand-toggle"));
+    const children = within(screen.getByTestId("sidebar-expanded-sessions")).getAllByTestId("sidebar-session-row");
+    expect(children).toHaveLength(2);
+    expect(result()).toBe("2 of 2 Sessions");
+  });
+
   it("counts Needs you over every Session, whatever the text hides", () => {
     renderSidebar([ws("calm"), ws("waiting", { status: "Waiting" }), ws("broken", { status: "Error" })]);
     toggleFilter();
