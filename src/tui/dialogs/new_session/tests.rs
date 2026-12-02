@@ -2810,3 +2810,110 @@ fn a_full_suggestion_dialog_fits_80_by_24() {
         assert!(all.contains(label), "{label}: {all}");
     }
 }
+
+#[test]
+#[serial_test::serial]
+fn an_opted_out_yolo_survives_the_agent_the_form_picks() {
+    let temp_home = tempfile::tempdir().expect("temp home");
+    let _home = crate::session::test_support::isolate_home(temp_home.path());
+    let app_dir = crate::session::get_app_dir().expect("app dir");
+    fs::create_dir_all(app_dir.join("profiles").join("default")).expect("default profile");
+    fs::write(
+        app_dir.join("config.toml"),
+        "default_profile = \"default\"\n\n[session]\ndefault_tool = \"codex\"\n",
+    )
+    .expect("global config");
+    let repo = tempfile::tempdir().expect("temp repo");
+    let repo_path = repo.path().to_string_lossy().to_string();
+    crate::session::projects::add(
+        "default",
+        crate::session::ProjectScope::Global,
+        crate::session::Project::new("demo", &repo_path, crate::session::ProjectScope::Global)
+            .with_overrides(crate::session::ProjectOverrides {
+                default_tool: Some("claude".into()),
+                ..Default::default()
+            }),
+        false,
+    )
+    .expect("register project");
+    let plain = tempfile::tempdir().expect("temp plain");
+    let plain_path = plain.path().to_string_lossy().to_string();
+    let open_in = |dialog: &mut NewSessionDialog, path: &str| {
+        dialog.path = Input::default();
+        dialog.focused_field = dialog.field_indices().path;
+        type_str(dialog, path);
+        dialog.handle_key(key(KeyCode::Tab));
+    };
+    let press_on = |dialog: &mut NewSessionDialog, field: usize| {
+        dialog.focused_field = field;
+        dialog.handle_key(key(KeyCode::Char(' ')));
+    };
+    let opt_out = |dialog: &mut NewSessionDialog| {
+        assert!(dialog.yolo_mode, "Yolo starts on");
+        press_on(dialog, dialog.field_indices().yolo);
+        assert!(!dialog.yolo_mode, "opted out");
+    };
+    // (form, submitted)
+    let yolo = |dialog: &NewSessionDialog| {
+        (
+            dialog.yolo_mode,
+            submitted(dialog.build_submit_result()).yolo_mode,
+        )
+    };
+    // The test constructors don't read the config, so set its Yolo default by hand.
+    let with_yolo_default = |tools: Vec<&str>, path: String| {
+        let mut dialog = NewSessionDialog::new_with_tools(tools, path);
+        dialog.yolo_mode_default = true;
+        dialog.reset_yolo();
+        dialog
+    };
+    // Codex first, so the project's claude is a switch.
+    let tools = vec!["codex", "claude"];
+
+    // The agent a path seeds, or the one it falls back to, keeps the opt-out.
+    let mut dialog = with_yolo_default(tools.clone(), String::new());
+    opt_out(&mut dialog);
+    open_in(&mut dialog, &repo_path);
+    assert_eq!(dialog.selected_tool(), "claude");
+    assert_eq!(yolo(&dialog), (false, false), "the project's agent");
+    open_in(&mut dialog, &plain_path);
+    assert_eq!(dialog.selected_tool(), "codex");
+    assert_eq!(yolo(&dialog), (false, false), "the profile default");
+
+    // A hand-picked agent starts over from the default.
+    dialog.set_tool("claude");
+    assert_eq!(yolo(&dialog), (true, true), "a hand-picked agent");
+
+    // Without an opt-out the seeded agent still takes the default.
+    let mut dialog = with_yolo_default(tools, String::new());
+    open_in(&mut dialog, &repo_path);
+    assert_eq!(dialog.selected_tool(), "claude");
+    assert_eq!(yolo(&dialog), (true, true), "no opt-out");
+
+    // Leaving the lock restores the opt-out: own-pi is always Yolo in the terminal view only.
+    let mut dialog = with_yolo_default(vec!["own-pi"], plain_path);
+    dialog
+        .agent_detect_as
+        .insert("own-pi".to_string(), "pi".to_string());
+    dialog
+        .agent_acp_cmd
+        .insert("own-pi".to_string(), "own-pi-acp".to_string());
+    dialog.set_structured_capable(true);
+    let structured = |dialog: &mut NewSessionDialog| {
+        press_on(dialog, dialog.field_indices().structured);
+    };
+    structured(&mut dialog);
+    assert!(dialog.structured_enabled);
+    opt_out(&mut dialog);
+    structured(&mut dialog);
+    assert_eq!(dialog.field_indices().yolo, FieldIndices::ABSENT, "locked");
+    assert_eq!(yolo(&dialog), (true, true), "the lock");
+    structured(&mut dialog);
+    assert_eq!(yolo(&dialog), (false, false), "the lock lifted");
+
+    // Reselecting the current agent keeps the opt-out through the lock.
+    dialog.set_tool("own-pi");
+    structured(&mut dialog);
+    structured(&mut dialog);
+    assert_eq!(yolo(&dialog), (false, false), "a reselected agent");
+}

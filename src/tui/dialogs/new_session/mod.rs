@@ -234,6 +234,8 @@ pub struct NewSessionDialog {
     pub(super) docker_available: bool,
     pub(super) yolo_mode: bool,
     pub(super) yolo_mode_default: bool,
+    /// The Yolo the person set on its row, kept when the form picks the agent for them.
+    pub(super) yolo_choice: Option<bool>,
     /// Append `prompt_origin.source_text` to the first turn at launch; off by default.
     pub(super) issue_text_enabled: bool,
     pub(super) structured_enabled: bool,
@@ -664,6 +666,7 @@ impl NewSessionDialog {
             docker_available,
             yolo_mode,
             yolo_mode_default: yolo_mode,
+            yolo_choice: None,
             issue_text_enabled: false,
             structured_enabled: structured_capable && structured_default,
             structured_default,
@@ -804,17 +807,26 @@ impl NewSessionDialog {
         }
     }
 
-    /// Choose a tool the caller owns, so later path picks leave it alone.
+    /// Choose a tool the caller owns, so later path picks leave it alone. Yolo starts over
+    /// from the default for a different tool.
     fn pick_tool(&mut self, index: usize) {
         self.tool_dirty = true;
+        if self.switches_tool(index) {
+            self.yolo_choice = None;
+        }
         self.select_tool_index(index);
     }
 
-    /// Switch tools and reset the per-tool YOLO, sandbox and Ctrl+P fields.
-    /// Reselecting the current tool keeps the user's edits.
+    /// Whether selecting `index` changes the tool. A structured fork runs its parent's agent:
+    /// the daemon refuses another.
+    fn switches_tool(&self, index: usize) -> bool {
+        index != self.tool_index && !self.structured_fork()
+    }
+
+    /// Switch tools and reset the per-tool YOLO, sandbox and Ctrl+P fields; YOLO keeps a choice
+    /// made on its row. Reselecting the current tool keeps the user's edits.
     fn select_tool_index(&mut self, index: usize) {
-        // A structured fork runs its parent's agent: the daemon refuses another.
-        if index == self.tool_index || self.structured_fork() {
+        if !self.switches_tool(index) {
             return;
         }
         self.tool_index = index;
@@ -828,9 +840,14 @@ impl NewSessionDialog {
     }
 
     fn reset_yolo(&mut self) {
-        self.yolo_mode = self.yolo_mode_default
+        self.yolo_mode = self.yolo_choice.unwrap_or(self.yolo_mode_default)
             || (self.selected_tool_always_yolo()
                 && (self.structured_enabled || self.selected_declared_agent().is_none()));
+    }
+
+    fn toggle_yolo(&mut self) {
+        self.yolo_mode = !self.yolo_mode;
+        self.yolo_choice = Some(self.yolo_mode);
     }
 
     /// The Yolo choice resets only when the view moves the session onto or off an
@@ -1268,6 +1285,7 @@ impl NewSessionDialog {
 
         self.yolo_mode_default = config.session.yolo_mode_default;
         self.yolo_mode = self.yolo_mode_default;
+        self.yolo_choice = None;
         self.structured_default = config.acp.structured_view.starts_structured();
         self.sandbox_enabled = self.docker_available
             && overrides
@@ -1379,6 +1397,7 @@ impl NewSessionDialog {
             docker_available: false,
             yolo_mode: false,
             yolo_mode_default: false,
+            yolo_choice: None,
             issue_text_enabled: false,
             structured_enabled: false,
             structured_default: false,
@@ -1469,6 +1488,7 @@ impl NewSessionDialog {
             docker_available: false,
             yolo_mode: false,
             yolo_mode_default: false,
+            yolo_choice: None,
             issue_text_enabled: false,
             structured_enabled: false,
             structured_default: false,
@@ -1692,7 +1712,7 @@ impl NewSessionDialog {
         } else if self.focused_field == fields.structured {
             self.set_structured(!self.structured_enabled);
         } else if self.focused_field == fields.yolo {
-            self.yolo_mode = !self.yolo_mode;
+            self.toggle_yolo();
         } else if self.focused_field == fields.issue_text {
             self.issue_text_enabled = !self.issue_text_enabled;
         } else if self.focused_field == fields.worktree {
@@ -1999,7 +2019,7 @@ impl NewSessionDialog {
             KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
                 if self.focused_field == fields.yolo =>
             {
-                self.yolo_mode = !self.yolo_mode;
+                self.toggle_yolo();
                 DialogResult::Continue
             }
             KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
