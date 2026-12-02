@@ -1,6 +1,7 @@
 //! Rendering for the diff view
 
 use ratatui::{
+    buffer::CellWidth,
     layout::{Constraint, Direction, Layout, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
@@ -11,24 +12,48 @@ use ratatui::{
     Frame,
 };
 use similar::ChangeTag;
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::{BranchPickerMouse, DiffView};
 use crate::git::diff::FileStatus;
 use crate::tui::styles::Theme;
 
-/// Truncate a string from the left, adding an ellipsis prefix if it doesn't fit.
+/// Display width as the renderer measures it: per grapheme cluster, with graphemes
+/// containing control characters dropped.
+fn grapheme_width(g: &str) -> usize {
+    if g.contains(char::is_control) {
+        return 0;
+    }
+    g.cell_width() as usize
+}
+
+/// Truncate a string from the left by display width, adding an ellipsis prefix if it
+/// doesn't fit. Never splits a grapheme cluster.
 fn truncate_left(s: &str, max_width: usize) -> String {
-    if s.len() <= max_width {
+    if s.graphemes(true).map(grapheme_width).sum::<usize>() <= max_width {
         return s.to_string();
     }
     if max_width <= 1 {
         return ".".to_string();
     }
-    // "..." + tail of the string
-    let tail_len = max_width.saturating_sub(1);
-    let start = s.len() - tail_len;
-    format!("\u{2026}{}", &s[start..])
+    let budget = max_width - 1;
+    let mut used = 0;
+    let mut start = s.len();
+    for (idx, g) in s.grapheme_indices(true).rev() {
+        used += grapheme_width(g);
+        if used > budget {
+            break;
+        }
+        start = idx;
+    }
+    let skip = s[start..]
+        .graphemes(true)
+        .take_while(|g| grapheme_width(g) == 0)
+        .map(str::len)
+        .sum::<usize>();
+    let tail = &s[start + skip..];
+    format!("\u{2026}{tail}")
 }
 
 impl DiffView {
@@ -741,6 +766,59 @@ mod tests {
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
     use std::path::PathBuf;
+
+    #[test]
+    fn truncate_left_cuts_on_display_width_and_char_boundaries() {
+        // (input, max_width, expected)
+        let cases = [
+            ("src/main.rs", 20, "src/main.rs"),
+            ("src/main.rs", 8, "\u{2026}main.rs"),
+            ("src/main.rs", 1, "."),
+            (
+                "\u{65e5}\u{672c}\u{8a9e}/\u{30d5}\u{30a1}\u{30a4}\u{30eb}.rs",
+                8,
+                "\u{2026}\u{30a4}\u{30eb}.rs",
+            ),
+            (
+                "dir/\u{1f980}\u{1f980}\u{1f980}.rs",
+                6,
+                "\u{2026}\u{1f980}.rs",
+            ),
+            // A combining mark is never left orphaned at the cut.
+            ("abce\u{301}f", 2, "\u{2026}f"),
+            (
+                "abc/e\u{301}e\u{301}e\u{301}",
+                4,
+                "\u{2026}e\u{301}e\u{301}e\u{301}",
+            ),
+            (
+                "abc/e\u{301}e\u{301}e\u{301}",
+                3,
+                "\u{2026}e\u{301}e\u{301}",
+            ),
+            // A VS16 emoji sequence widens only as a whole.
+            ("dir/\u{2764}\u{fe0f}.rs", 5, "\u{2026}.rs"),
+            // Renderer counts each halfwidth voiced mark as a cell: fits by whole-string
+            // width (4) but needs 8 cells, so it must truncate.
+            (
+                "\u{ff76}\u{ff9e}\u{ff77}\u{ff9e}\u{ff78}\u{ff9e}\u{ff79}\u{ff9e}",
+                7,
+                "\u{2026}\u{ff77}\u{ff9e}\u{ff78}\u{ff9e}\u{ff79}\u{ff9e}",
+            ),
+            // Control characters are dropped by the renderer, so they measure as zero.
+            ("a\tb.rs", 8, "a\tb.rs"),
+            ("dir/long\tname.rs", 8, "\u{2026}name.rs"),
+            ("dir/\u{2d4f}\u{2d7f}\u{2d3e}.rs", 5, "\u{2026}\u{2d3e}.rs"),
+        ];
+        for (input, max, expected) in cases {
+            let got = truncate_left(input, max);
+            assert_eq!(got, expected, "{input:?} at {max}");
+            assert!(
+                got.graphemes(true).map(grapheme_width).sum::<usize>() <= max.max(1),
+                "{input:?} at {max}: {got:?}"
+            );
+        }
+    }
 
     fn render_to_string(view: &mut DiffView, width: u16, height: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();

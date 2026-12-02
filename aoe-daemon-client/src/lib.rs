@@ -1047,7 +1047,12 @@ impl DaemonClient {
     }
 
     fn should_read_error_body(&self, code: Option<ApiErrorCode>) -> bool {
-        !self.authenticated() && (!self.is_unix() || code == Some(ApiErrorCode::CreateHookFailed))
+        !self.authenticated()
+            && (!self.is_unix()
+                || matches!(
+                    code,
+                    Some(ApiErrorCode::CreateHookFailed | ApiErrorCode::WorktreeRestoreFailed)
+                ))
     }
 
     async fn request_response(

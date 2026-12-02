@@ -1250,9 +1250,8 @@ pub async fn restore_session(
             }
             if let Some(WorktreeFailure(reason)) = error.downcast_ref::<WorktreeFailure>() {
                 tracing::warn!(target: "session.restore", session = %id, %reason, "restore rejected: worktree conflict");
-                return api_error(
-                    StatusCode::CONFLICT,
-                    "worktree_restore_failed",
+                return crate::server::api::api_error_with_code_header(
+                    crate::daemon::ApiErrorCode::WorktreeRestoreFailed,
                     format!("Could not restore the worktree: {reason}"),
                 );
             }
@@ -5144,6 +5143,22 @@ mod durable_stop_tests {
     }
 }
 
+fn snooze_reservation_refusal(
+    state: &AppState,
+    inst: &Instance,
+) -> Option<axum::response::Response> {
+    if !inst.has_fresh_lifecycle_reservation(crate::time::Timestamp::now()) {
+        return None;
+    }
+    let error: anyhow::Error = inst
+        .lifecycle_reservation
+        .as_ref()
+        .map_or(LifecycleTargetError::Busy.into(), |reservation| {
+            crate::session::LifecycleReservationError::Busy(reservation.op).into()
+        });
+    lifecycle_rejection(state, &error)
+}
+
 pub async fn update_session_snooze(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -5157,6 +5172,13 @@ pub async fn update_session_snooze(
         Err(rej) => return rej.into_response(),
     };
 
+    if body.use_default && body.minutes.is_some() {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "validation_failed",
+            "use_default and minutes are mutually exclusive".to_string(),
+        );
+    }
     // Share the CLI and TUI duration bounds.
     if let Some(minutes) = body.minutes {
         if let Err(msg) = crate::session::validate_snooze_duration(minutes as u64) {
@@ -5184,25 +5206,54 @@ pub async fn update_session_snooze(
         let Some(inst) = instances.iter().find(|i| i.id == id) else {
             return crate::server::api::session_not_found();
         };
+        if let Some(response) = snooze_reservation_refusal(&state, inst) {
+            return response;
+        }
 
         let structured_view = inst.is_structured();
         (structured_view, inst.source_profile.clone())
     };
 
-    let minutes = body.minutes;
+    let minutes = if body.use_default {
+        let minutes = match crate::session::config::profile_config::resolve_config(&profile) {
+            Ok(config) => config.session.snooze_duration_minutes,
+            Err(e) => {
+                return crate::server::api::api_error_with_code_header(
+                    crate::daemon::ApiErrorCode::InvalidSnoozeDuration,
+                    format!("could not read the config for profile '{profile}': {e:#}"),
+                );
+            }
+        };
+        if let Err(msg) = crate::session::validate_snooze_duration(minutes as u64) {
+            return crate::server::api::api_error_with_code_header(
+                crate::daemon::ApiErrorCode::InvalidSnoozeDuration,
+                msg,
+            );
+        }
+        Some(minutes)
+    } else {
+        body.minutes
+    };
 
     let persist_id = id.clone();
-    let committed = commit_profile_update(
+    let refusal_state = state.clone();
+    let committed = commit_profile_update_with_refusal(
         &state,
         profile,
         "snooze update",
         move |instances| {
-            if let Some(inst) = instances.iter_mut().find(|i| i.id == persist_id) {
-                match minutes {
-                    Some(m) => inst.snooze(m),
-                    None => inst.unsnooze(),
-                }
+            let Some(inst) = instances.iter_mut().find(|i| i.id == persist_id) else {
+                return Err(crate::server::api::session_not_found());
+            };
+            // A reservation written by another process is absent from the in-memory row.
+            if let Some(response) = snooze_reservation_refusal(&refusal_state, inst) {
+                return Err(response);
             }
+            match minutes {
+                Some(m) => inst.snooze(m),
+                None => inst.unsnooze(),
+            }
+            Ok(())
         },
         None,
     )

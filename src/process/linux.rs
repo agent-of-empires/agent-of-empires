@@ -913,7 +913,14 @@ fn staging_socket_filter() -> anyhow::Result<fs::File> {
         instruction(0x06, 0, 0, deny),
         instruction(0x06, 0, 0, 0x7fff0000),
     ];
-    let raw = unsafe { libc::memfd_create(c"staging-seccomp".as_ptr(), libc::MFD_CLOEXEC) };
+    // Raw syscall: glibc before 2.27 has no memfd_create wrapper.
+    let raw = unsafe {
+        libc::syscall(
+            libc::SYS_memfd_create,
+            c"staging-seccomp".as_ptr(),
+            libc::MFD_CLOEXEC,
+        )
+    } as libc::c_int;
     anyhow::ensure!(raw >= 0, "cannot create staging seccomp filter");
     let mut file = unsafe { fs::File::from_raw_fd(raw) };
     let bytes = unsafe {

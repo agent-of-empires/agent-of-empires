@@ -47,7 +47,7 @@ impl HomeView {
         }
     }
 
-    /// Enter or Right on the Suggested row moves the keys into its pane.
+    /// Enter, Tab or Right on the Suggested row moves the keys into its pane.
     /// False when the cursor is elsewhere.
     pub(super) fn focus_suggestions_pane(&mut self) -> bool {
         if !self.on_suggested_row() {
