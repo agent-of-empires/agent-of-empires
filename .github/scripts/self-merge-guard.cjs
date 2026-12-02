@@ -2,9 +2,10 @@
 // skip approval as the merging user, so the self-merge lane (a SELF_MERGER PR
 // with a fix, test or docs title) needs this check to stand in for review.
 // Outside the lane the check passes and the ordinary code-owner review rule
-// applies, except when SELF_MERGER enqueues the PR: the bypass would let it
-// merge unapproved, so the queue run requires the approval. Inside the lane,
-// the check lists what is missing.
+// applies, except when SELF_MERGER enqueues the PR or the PR changes CI or the
+// guard: the merge_group run executes the PR's own workflow files and the
+// bypass would let it merge unapproved, so the approval is required. Inside
+// the lane, the check lists what is missing.
 const fs = require('node:fs');
 
 const SELF_MERGER = 'Seluj78';
@@ -64,7 +65,9 @@ const inLane = (author, title) => author === SELF_MERGER && LANE_TITLE.test(titl
 function evaluate({ author, title, headSha, reviews, writers, reviewDecision, unresolvedThreads, files, listedFiles,
   changedFiles, codeowners, enqueuer }) {
   const lane = inLane(author, title);
-  if (!lane && enqueuer !== SELF_MERGER) return [];
+  const gatePath = lane ? undefined : files.find(p =>
+    p.startsWith('.github/workflows/') || GUARDED_PATHS.some(g => p.startsWith(g)));
+  if (!lane && enqueuer !== SELF_MERGER && !gatePath) return [];
   const decisions = latestBy(reviews, r => DECISIONS.includes(r.state) && r.user?.type === 'User');
   const failures = decisions
     .filter(r => r.state === 'CHANGES_REQUESTED')
@@ -73,7 +76,11 @@ function evaluate({ author, title, headSha, reviews, writers, reviewDecision, un
     r.state === 'APPROVED' && r.commit_id === headSha && r.user.login !== author &&
     writers.has(r.user.login));
   if (approved) return failures;
-  if (!lane) return [...failures, `needs a code-owner approval from a writer on head ${headSha}`];
+  if (!lane) {
+    return [...failures,
+      ...gatePath ? [`${gatePath} changes CI or the guard and needs a code-owner approval`] : [],
+      `needs a code-owner approval from a writer on head ${headSha}`];
+  }
 
   for (const bot of BOT_REVIEWERS) {
     const [latest] = latestBy(reviews, r => r.user?.login === bot && r.commit_id === headSha);

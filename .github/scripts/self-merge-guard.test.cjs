@@ -89,6 +89,19 @@ test('evaluate', () => {
     { name: 'no enqueuer passes a non-lane PR', facts: { author: 'dave', reviews: [] }, failures: 0 },
     { name: 'self-merger enqueuing an approved non-lane PR passes',
       facts: { ...approval, author: 'dave', enqueuer: 'Seluj78' }, failures: 0 },
+    { name: 'non-lane PR changing a workflow needs approval',
+      facts: { author: 'dave', reviews: [], files: ['.github/workflows/ci.yml'] }, failures: 2,
+      message: /\.github\/workflows\/ci\.yml changes CI or the guard/ },
+    { name: 'approved non-lane workflow change passes',
+      facts: { ...approval, author: 'dave', files: ['.github/workflows/ci.yml'] }, failures: 0 },
+    { name: 'non-lane PR changing src passes', facts: { author: 'dave', reviews: [], files: ['src/main.rs'] }, failures: 0 },
+    { name: 'non-lane rename from a workflow needs approval',
+      facts: { author: 'dave', reviews: [], files: ['docs/ci.yml', '.github/workflows/ci.yml'] }, failures: 2 },
+    { name: 'non-lane guard script change needs approval',
+      facts: { author: 'dave', reviews: [], files: ['.github/scripts/self-merge-guard.cjs'] }, failures: 2,
+      message: /self-merge-guard\.cjs changes CI or the guard/ },
+    { name: 'enqueued non-lane workflow change reports one approval line',
+      facts: { author: 'dave', reviews: [], enqueuer: 'Seluj78', files: ['.github/workflows/ci.yml'] }, failures: 2 },
   ];
   for (const { name, facts, failures, message } of cases) {
     const result = guard.evaluate({

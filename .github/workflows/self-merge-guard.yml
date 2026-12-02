@@ -2,8 +2,9 @@ name: Self-merge guard
 
 # Required check; see .github/scripts/self-merge-guard.cjs. It passes outside the
 # self-merge lane, where the ordinary code-owner rule applies, and lists what is
-# missing for a lane PR. When @Seluj78 enqueues a PR outside the lane, the
-# merge-queue run requires the same code-owner approval. Review changes reach
+# missing for a lane PR. When @Seluj78 enqueues a PR outside the lane, or a PR
+# outside the lane changes workflows or the guard, the check requires the same
+# code-owner approval. Review changes reach
 # it through self-merge-guard-relay.yml and self-merge-guard-rerun.yml.
 # Resolving or reopening a review thread fires no event: after resolving the
 # last one, edit the PR or submit a review to refresh this check. A queued
@@ -11,7 +12,7 @@ name: Self-merge guard
 #
 # pull_request_target runs base-branch code, which reads the PR only through
 # the API. merge_group runs the queued workflow file but loads the script and
-# CODEOWNERS from the base; a PR touching either already fails at PR level.
+# CODEOWNERS from the base; a PR touching either needs that approval at PR level.
 
 on:
   pull_request_target: # zizmor: ignore[dangerous-triggers]

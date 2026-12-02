@@ -28,9 +28,10 @@ CodeRabbit and Tessl have reviewed the head, no review thread is open, no human
 has requested changes, and no changed path belongs to the `protected` or
 `release` team or configures CodeRabbit. For a PR in that lane the check lists
 what is missing. For every other PR the check passes and says nothing about
-review: the code-owner rule above applies, whoever merges it. When @Seluj78
-enqueues a PR outside the lane, the merge-queue run requires the same code-owner
-approval. Resolving a thread
+review: the code-owner rule above applies, whoever merges it. Two exceptions
+need the same code-owner approval at PR level: a PR that changes workflows or
+the guard (the merge queue runs the PR's own workflow files), and a PR
+@Seluj78 enqueues. Resolving a thread
 fires no event, so after resolving the last one, edit the PR or submit a review
 to refresh the check. The
 rulesets are versioned in [`.github/rulesets/`](.github/rulesets/). Required
