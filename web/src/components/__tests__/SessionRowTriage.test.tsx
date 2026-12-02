@@ -245,12 +245,15 @@ describe("SessionRow context menu", () => {
     for (const t of lacks) expect(text).not.toContain(t);
   });
 
-  it("offers Switch agent only on structured rows", () => {
-    openRowMenu(ws({ view: "structured" }));
-    expect(testId("sidebar-context-menu-switch-agent")).not.toBeNull();
-    cleanup();
-    openRowMenu(ws({ view: "terminal" }));
-    expect(testId("sidebar-context-menu-switch-agent")).toBeNull();
+  it.each([
+    ["structured", { view: "structured" }, true],
+    ["terminal", { view: "terminal" }, true],
+    ["stopped terminal", { view: "terminal", status: "Stopped" }, true],
+    ["archived terminal", { view: "terminal", archived_at: "2026-01-01T00:00:00Z" }, false],
+    ["trashed terminal", { view: "terminal", trashed_at: "2026-01-01T00:00:00Z" }, false],
+  ] as [string, Partial<SessionResponse>, boolean][])("%s row Switch agent eligibility", (_n, over, offered) => {
+    openRowMenu(ws(over));
+    expect(testId("sidebar-context-menu-switch-agent") !== null).toBe(offered);
   });
 
   it("hides write actions in read-only mode", () => {
