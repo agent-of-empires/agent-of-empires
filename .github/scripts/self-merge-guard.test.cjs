@@ -278,47 +278,88 @@ test('a coderabbit summary edit after the guard started makes the result stale',
   assert.equal(guard.guardFacts(node).latestReviewAt, '2026-12-02T03:00:00Z');
 });
 
-test('rerun posts a result from the current code', async () => {
-  const main = 'e'.repeat(40);
+test('rerun keeps a trusted guard result on the head', async () => {
+  const guardPath = '.github/workflows/self-merge-guard.yml';
+  const runs = {
+    1: { path: '.github/workflows/spoof.yml', event: 'pull_request_target' },
+    2: { path: guardPath, event: 'pull_request_target' },
+    3: { path: guardPath, event: 'pull_request' },
+  };
+  const stale = { latestReviewAt: '2026-12-02T02:00:00Z', startedAt: '2026-12-02T01:00:00Z' };
+  const fresh = { latestReviewAt: '2026-12-02T01:00:00Z', startedAt: '2026-12-02T02:00:00Z' };
   const relay = { event: 'workflow_run', workflow: 'Self-merge guard relay' };
   const ci = { event: 'workflow_run', workflow: 'CI' };
   const sweep = { event: 'schedule' };
-  const stale = { latestReviewAt: '2026-12-02T02:00:00Z' };
-  const outdated = { codeChangedAt: '2026-12-02T02:00:00Z' };
+  const main = 'e'.repeat(40);
+  const outdated = { codeChangedAt: '2026-12-02T03:00:00Z' };
+  const summaryAt = at => ({ author: { __typename: 'Bot', login: 'coderabbitai' }, createdAt: at, lastEditedAt: at });
   const cases = [
-    { name: 'relay posts a failure', ...relay, posted: ['failure'] },
-    { name: 'relay posts a pass', ...relay, approved: true, posted: ['success'] },
-    { name: 'relay skips posting when the head moves during the reads', ...relay, movesAfter: 1 },
-    { name: 'relay ignores a sha no open PR has', ...relay, prHead: old },
-    { name: 'CI refreshes a stale head', ...ci, ...stale, posted: ['failure'] },
-    { name: 'CI refreshes a result older than the guard code', ...ci, ...outdated, posted: ['failure'] },
-    { name: 'CI leaves a current head', ...ci },
-    { name: 'CI posts for a head without a guard', ...ci, guard: null, posted: ['failure'] },
-    { name: 'CI posts over an untrusted guard', ...ci, guard: 'pull_request', posted: ['failure'] },
-    { name: 'sweep refreshes a stale head', ...sweep, ...stale, posted: ['failure'] },
-    { name: 'sweep refreshes a result older than the guard code', ...sweep, ...outdated, posted: ['failure'] },
-    { name: 'sweep leaves a current head', ...sweep },
-    { name: 'sweep skips drafts', ...sweep, draft: true, guard: null },
+    { name: 'skips spoof, reruns trusted', ...relay, checks: [{ id: 60, run: 1 }, { id: 20, run: 2 }], rerun: [20] },
+    { name: 'posts when only a PR-run copy exists', ...relay, checks: [{ id: 30, run: 3 }], posted: ['failure'] },
+    { name: 'posts when no guard ran', ...relay, checks: [], posted: ['failure'] },
+    { name: 'posts a pass', ...relay, checks: [], approved: true, posted: ['success'] },
+    { name: 'skips posting when the head moves during the reads', ...relay, checks: [], movesAfter: 1 },
+    { name: 'reposts over its own result', ...relay, checks: [{ id: 40, posted: true }, { id: 20, run: 2 }], posted: ['failure'] },
+    { name: 'skips a foreign API check', ...relay, checks: [{ id: 50, foreign: true }, { id: 20, run: 2 }], rerun: [20] },
+    { name: 'other app ignored', ...relay, checks: [{ id: 20, run: 2, app: 'evil' }], posted: ['failure'] },
+    { name: 'waits for a running guard run', ...relay, checks: [{ id: 20, run: 2, busy: 2 }], rerun: [20], polls: 2 },
+    { name: 'waits for a newer attempt', ...relay, checks: [{ id: 20, run: 2, attemptBehind: 1 }], rerun: [20], polls: 1 },
+    { name: 'retries a superseded attempt', ...relay, checks: [{ id: 20, run: 2, refuse: 1 }], rerun: [20], polls: 1 },
+    { name: 'posts when a re-run is refused for good', ...relay, checks: [{ id: 20, run: 2, final: true }], posted: ['failure'] },
+    { name: 'gives up after the deadline', ...relay, checks: [{ id: 20, run: 2, busy: 99 }], warned: true },
+    { name: 'no PR at the head', ...relay, prHead: old, checks: [{ id: 20, run: 2 }] },
+    { name: 'CI refreshes a stale head', ...ci, ...stale, checks: [{ id: 20, run: 2 }], rerun: [20] },
+    { name: 'CI leaves a current head', ...ci, ...fresh, checks: [{ id: 20, run: 2 }] },
+    { name: 'CI posts for a head without a guard', ...ci, ...fresh, checks: [], posted: ['failure'] },
+    { name: 'CI posts over a current untrusted guard', ...ci, ...fresh, checks: [{ id: 30, run: 3 }], posted: ['failure'] },
+    { name: 'CI re-runs a result older than the guard code', ...ci, ...fresh, ...outdated,
+      checks: [{ id: 20, run: 2 }], rerun: [20] },
+    { name: 'CI sees a summary edit on the second comment page', ...ci, ...fresh,
+      commentPages: [[], [summaryAt('2026-12-02T03:00:00Z')]], checks: [{ id: 20, run: 2 }], rerun: [20] },
+    { name: 'sweep refreshes a stale head', ...sweep, ...stale, checks: [{ id: 20, run: 2 }], rerun: [20] },
+    { name: 'sweep re-runs a result older than the guard code', ...sweep, ...fresh, ...outdated,
+      checks: [{ id: 20, run: 2 }], rerun: [20] },
+    { name: 'sweep sees a summary edit on the second comment page', ...sweep, ...fresh,
+      commentPages: [[], [summaryAt('2026-12-02T03:00:00Z')]], checks: [{ id: 20, run: 2 }], rerun: [20] },
+    { name: 'sweep leaves a current head with paged comments', ...sweep, ...fresh,
+      commentPages: [[], [summaryAt('2026-12-01T00:00:00Z')]], checks: [{ id: 20, run: 2 }] },
+    { name: 'sweep skips drafts', ...sweep, draft: true, checks: [] },
+    { name: 'sweep does not wait on a busy run', ...sweep, ...stale, checks: [{ id: 20, run: 2, refuse: 1 }] },
   ];
-  for (const { name, event, workflow, prHead = head, draft = false, approved = false, guard: guardEvent = 'pull_request_target',
-    latestReviewAt = null, codeChangedAt = '2026-12-01T00:00:00Z', posted = [], movesAfter = Infinity } of cases) {
+  for (const { name, event, workflow, checks, prHead = head, draft = false, approved = false,
+    latestReviewAt = null, startedAt = '2026-12-02T01:00:00Z', rerun = [], posted = [], polls = 0,
+    warned = false, movesAfter = Infinity, codeChangedAt = '2026-12-01T00:00:00Z', commentPages = [[]] } of cases) {
+    const rerunJobs = [];
     const posts = [];
-    let reads = 0;
+    let clock = 0;
+    let slept = 0;
+    let warning = null;
+    const reads = { pr: 0 };
+    const refusals = {};
+    const byJob = id => checks.find(c => c.id === id);
+    const workflowRun = runId => {
+      const c = checks.find(x => x.run === runId);
+      reads[runId] = (reads[runId] ?? 0) + 1;
+      const done = !c.busy || reads[runId] > c.busy;
+      const attempt = 1 + (c.attemptBehind && reads[runId] <= c.attemptBehind ? 1 : 0);
+      return { id: runId, ...runs[runId], status: done ? 'completed' : 'in_progress', run_attempt: attempt };
+    };
     const prNode = {
       number: 1, isDraft: draft, headRefOid: prHead,
       latestReviews: { nodes: latestReviewAt ? [{ submittedAt: latestReviewAt }] : [] },
-      comments: { nodes: [] }, timelineItems: { nodes: [] },
-      commits: { nodes: [{ commit: { oid: prHead, checkSuites: { nodes: guardEvent ? [{
-        workflowRun: { event: guardEvent, file: { path: '.github/workflows/self-merge-guard.yml' } },
-        checkRuns: { nodes: [{ status: 'COMPLETED', startedAt: '2026-12-02T01:00:00Z', externalId: null }] },
-      }] : [] } } }] },
+      comments: { nodes: commentPages[0], pageInfo: { hasNextPage: commentPages.length > 1, endCursor: 'p1' } },
+      timelineItems: { nodes: [] },
+      commits: { nodes: [{ commit: { oid: prHead, checkSuites: { nodes: checks.filter(c => !c.app).map(c => ({
+        workflowRun: c.run ? { event: runs[c.run].event, file: { path: runs[c.run].path } } : null,
+        checkRuns: { nodes: [{ status: 'COMPLETED', startedAt, externalId: c.posted ? 'self-merge-guard-posted' : null }] },
+      })) } } }] },
     };
     const github = {
       rest: {
         pulls: {
           list: () => {}, listReviews: () => {}, listFiles: () => {},
           get: async () => ({ data: { user: { login: 'Seluj78' }, title: 'fix: x', labels: [{ name: 'self-merge' }],
-            head: { sha: ++reads > movesAfter ? old : prHead }, changed_files: 1 } }),
+            head: { sha: ++reads.pr > movesAfter ? old : prHead }, changed_files: 1 } }),
         },
         repos: {
           getCollaboratorPermissionLevel: async () => ({ data: { permission: 'write' } }),
@@ -329,6 +370,7 @@ test('rerun posts a result from the current code', async () => {
           },
         },
         checks: {
+          listForRef: () => {},
           create: async args => {
             assert.equal(args.head_sha, head);
             assert.equal(args.external_id, 'self-merge-guard-posted');
@@ -336,15 +378,40 @@ test('rerun posts a result from the current code', async () => {
             posts.push(args.conclusion);
           },
         },
+        actions: {
+          getJobForWorkflowRun: async ({ job_id }) => {
+            const c = byJob(job_id);
+            if (c.posted || c.foreign) throw Object.assign(new Error('Not Found'), { status: 404 });
+            return { data: { id: job_id, run_id: c.run, run_attempt: 1 } };
+          },
+          getWorkflowRun: async ({ run_id }) => ({ data: workflowRun(run_id) }),
+          reRunJobForWorkflowRun: async ({ job_id }) => {
+            const c = byJob(job_id);
+            refusals[job_id] = (refusals[job_id] ?? 0) + 1;
+            if (c.refuse && refusals[job_id] <= c.refuse) {
+              throw new Error('Only jobs from the current attempt can be re-run');
+            }
+            if (c.final) throw Object.assign(new Error('Unable to re-run a run created over a month ago'), { status: 403 });
+            rerunJobs.push(job_id);
+          },
+        },
       },
-      paginate: async fn => {
+      paginate: async (fn, args) => {
         if (fn === github.rest.pulls.list) return [{ number: 1, head: { sha: prHead } }];
         if (fn === github.rest.pulls.listFiles) return [{ filename: 'src/main.rs' }];
-        return approved ? [review('alice', 'APPROVED')] : [];
+        if (fn === github.rest.pulls.listReviews) return approved ? [review('alice', 'APPROVED')] : [];
+        assert.equal(args.ref, head);
+        assert.equal(args.check_name, 'Self-merge guard');
+        assert.equal(args.filter, 'all');
+        return checks.map(c => ({ id: c.id, app: { slug: c.app ?? 'github-actions' },
+          external_id: c.posted ? 'self-merge-guard-posted' : 'job' }));
       },
-      graphql: async query => {
-        if (query.includes('body')) {
-          return { repository: { pullRequest: { comments: { nodes: [], pageInfo: { hasNextPage: false } } } } };
+      graphql: async (query, { cursor }) => {
+        if (query.includes('comments(first: 100, after')) {
+          const body = query.includes('body');
+          assert.equal(cursor, body ? null : 'p1');
+          const nodes = body ? [] : commentPages.slice(1).flat();
+          return { repository: { pullRequest: { comments: { nodes, pageInfo: { hasNextPage: false } } } } };
         }
         if (query.includes('reviewThreads')) {
           return { repository: { pullRequest: { reviewDecision: approved ? 'APPROVED' : 'REVIEW_REQUIRED',
@@ -358,7 +425,14 @@ test('rerun posts a result from the current code', async () => {
     };
     const context = { eventName: event, sha: main, repo: { owner: 'o', repo: 'r' },
       payload: event === 'schedule' ? {} : { workflow_run: { head_sha: head, name: workflow } } };
-    await guard.rerun({ github, context, codeowners, core: { info() {}, setFailed: m => assert.fail(m) } });
+    await guard.rerun({
+      github, context, codeowners,
+      core: { info() {}, warning: m => { warning = m; }, setFailed: m => assert.fail(m) },
+      sleep: async ms => { slept++; clock += ms; }, now: () => clock,
+    });
+    assert.deepEqual(rerunJobs, rerun, name);
     assert.deepEqual(posts, posted, name);
+    assert.equal(warning !== null, warned, name);
+    if (!warned) assert.equal(slept, polls, name);
   }
 });

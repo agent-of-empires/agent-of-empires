@@ -2,6 +2,7 @@ name: Self-merge guard
 
 # Required check; rules are in .github/scripts/self-merge-guard.cjs. merge_group
 # runs the queued workflow file but loads the script and CODEOWNERS from the base.
+# A PR run loads them from the base branch tip, so a re-run applies current rules.
 # Resolving a review thread fires no event: edit the PR or submit a review.
 
 on:
@@ -27,7 +28,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
         with:
-          ref: ${{ github.event.merge_group.base_sha || github.sha }}
+          ref: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.ref }}
           persist-credentials: false
           sparse-checkout-cone-mode: false
           sparse-checkout: |

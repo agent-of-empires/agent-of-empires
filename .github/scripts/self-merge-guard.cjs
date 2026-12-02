@@ -29,8 +29,10 @@ const GUARDED_PATHS = ['.github/workflows/self-merge-guard', '.github/scripts/se
   '.github/rulesets/', '.github/CODEOWNERS', '.coderabbit.yaml', '.tessl-code-review.yml'];
 const RELAY_NAME = 'Self-merge guard relay';
 const ACTIONS_APP_ID = 15368;
-// Marks results the rerun workflow posts.
+// Marks results the rerun workflow posts for heads without a guard job.
 const POSTED_ID = 'self-merge-guard-posted';
+const RERUN_DEADLINE_MS = 4 * 60 * 1000;
+const RERUN_POLL_MS = 10 * 1000;
 // What a guard result depends on besides the PR; a result older than their
 // last change on the default branch is outdated.
 const GUARD_INPUTS = ['.github/scripts/self-merge-guard.cjs', '.github/CODEOWNERS'];
@@ -153,26 +155,29 @@ async function reviewState(github, context, number) {
   return { reviewDecision, unresolvedThreads };
 }
 
-async function issueComments(github, context, number) {
+// The PR's issue comments with `fields`, from the page after `cursor`.
+async function pageComments(github, context, number, fields, cursor = null) {
   const comments = [];
-  let cursor = null;
   do {
     const { repository } = await github.graphql(`
       query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
         repository(owner: $owner, name: $repo) {
           pullRequest(number: $number) {
-            comments(first: 100, after: $cursor) {
-              nodes { body lastEditedAt author { __typename login } editor { __typename login } }
-              pageInfo { hasNextPage endCursor }
-            }
+            comments(first: 100, after: $cursor) { nodes { ${fields} } pageInfo { hasNextPage endCursor } }
           }
         }
       }`, { ...context.repo, number, cursor });
     const { nodes, pageInfo } = repository.pullRequest.comments;
-    comments.push(...nodes.map(c => ({ ...c, author: actor(c.author), editor: actor(c.editor) })));
+    comments.push(...nodes);
     cursor = pageInfo.hasNextPage ? pageInfo.endCursor : null;
   } while (cursor);
   return comments;
+}
+
+async function issueComments(github, context, number) {
+  const comments = await pageComments(github, context, number,
+    'body lastEditedAt author { __typename login } editor { __typename login }');
+  return comments.map(c => ({ ...c, author: actor(c.author), editor: actor(c.editor) }));
 }
 
 // Evaluates PR `number` from live state; a re-run reuses the original payload.
@@ -252,10 +257,11 @@ function needsGuard({ isDraft, headRefOid, latestReviewAt, guardRuns, codeChange
   return latestReviewAt && Date.parse(latestReviewAt) > started ? 'stale' : null;
 }
 
+const COMMENT_TIMES = 'createdAt lastEditedAt author { __typename login }';
 const PR_FIELDS = `
   number isDraft headRefOid
   latestReviews(first: 100) { nodes { submittedAt } }
-  comments(first: 100) { nodes { createdAt lastEditedAt author { __typename login } } }
+  comments(first: 100) { nodes { ${COMMENT_TIMES} } pageInfo { hasNextPage endCursor } }
   timelineItems(last: 1, itemTypes: [REVIEW_DISMISSED_EVENT]) { nodes { ... on ReviewDismissedEvent { createdAt } } }
   commits(last: 1) { nodes { commit { oid
     checkSuites(first: 50, filterBy: { appId: ${ACTIONS_APP_ID} }) { nodes {
@@ -279,6 +285,16 @@ function guardFacts(node) {
   };
 }
 
+// guardFacts of `node` once its comments past the first page are read, so a
+// CodeRabbit summary on any page counts, as it does in issueComments.
+async function pagedGuardFacts(github, context, node) {
+  const { nodes, pageInfo } = node.comments;
+  const rest = pageInfo.hasNextPage
+    ? await pageComments(github, context, node.number, COMMENT_TIMES, pageInfo.endCursor)
+    : [];
+  return guardFacts({ ...node, comments: { nodes: [...nodes, ...rest] } });
+}
+
 async function openPrFacts(github, context) {
   const facts = [];
   let cursor = null;
@@ -293,14 +309,38 @@ async function openPrFacts(github, context) {
         }
       }`, { ...context.repo, cursor });
     const { nodes, pageInfo } = repository.pullRequests;
-    facts.push(...nodes.map(guardFacts));
+    for (const node of nodes) facts.push(await pagedGuardFacts(github, context, node));
     cursor = pageInfo.hasNextPage ? pageInfo.endCursor : null;
   } while (cursor);
   return facts;
 }
 
-// Publishes a result evaluated by the current code. Re-running an old guard
-// job would replay the guard code of its original event.
+// The newest `trusted` guard result on `sha`.
+async function trustedGuard(github, context, sha) {
+  const checks = await github.paginate(github.rest.checks.listForRef, {
+    ...context.repo, ref: sha, check_name: CHECK_NAME, filter: 'all', per_page: 100,
+  });
+  for (const check of checks.sort((a, b) => b.id - a.id)) {
+    if (check.app?.slug !== 'github-actions') continue;
+    if (trusted({ externalId: check.external_id })) return { posted: check };
+    // An Actions job's id is its check run's id.
+    let job;
+    try {
+      ({ data: job } = await github.rest.actions.getJobForWorkflowRun({ ...context.repo, job_id: check.id }));
+    } catch (error) {
+      if (error.status === 404) continue;
+      throw error;
+    }
+    const { data: run } = await github.rest.actions.getWorkflowRun({ ...context.repo, run_id: job.run_id });
+    if (trusted(run)) return { job, run };
+  }
+  return {};
+}
+
+// Publishes a trusted result for a head no guard job has run on, such as a
+// PR opened before the guard existed. GitHub may attach a GITHUB_TOKEN check
+// run to any Actions check suite on the head, and required checks read only
+// each workflow's latest suite, so a head with a guard run is re-run instead.
 async function post(github, context, core, number, sha, codeowners) {
   // Before the reads, so a review landing mid-check makes the result stale.
   const startedAt = new Date().toISOString();
@@ -328,12 +368,51 @@ async function post(github, context, core, number, sha, codeowners) {
   core.info(`Posted ${CHECK_NAME} for #${number} at ${sha}.`);
 }
 
+// Gives `sha` a guard result that read the current reviews with the current
+// guard code: a re-run checks out the base branch tip. GitHub refuses
+// re-runs while the run is open or of a superseded attempt, so with `wait`
+// this polls until the newest trusted job can be re-run; without it, a busy
+// run is left to the next sweep. Any other refusal, such as a run past the
+// re-run age or count limit, is final, so a result is posted instead.
+async function refresh({ github, context, core, number, sha, wait, codeowners, sleep, now }) {
+  const deadline = now() + RERUN_DEADLINE_MS;
+  for (;;) {
+    const { job, run } = await trustedGuard(github, context, sha);
+    if (!job) {
+      await post(github, context, core, number, sha, codeowners);
+      return;
+    }
+    if (run.status === 'completed' && job.run_attempt === run.run_attempt) {
+      try {
+        await github.rest.actions.reRunJobForWorkflowRun({ ...context.repo, job_id: job.id });
+        core.info(`Re-ran guard job ${job.id} for #${number} at ${sha}.`);
+        return;
+      } catch (error) {
+        if (!/current attempt|already running|in progress/i.test(error.message)) {
+          if (![403, 422].includes(error.status)) throw error;
+          await post(github, context, core, number, sha, codeowners);
+          return;
+        }
+      }
+    }
+    if (!wait) {
+      core.info(`Guard run ${run.id} for #${number} is busy; the next sweep revisits it.`);
+      return;
+    }
+    if (now() >= deadline) {
+      core.warning(`Guard run ${run.id} for #${number} did not settle; the next sweep revisits it.`);
+      return;
+    }
+    await sleep(RERUN_POLL_MS);
+  }
+}
+
 async function prFacts(github, context, number) {
   const { repository } = await github.graphql(`
     query($owner: String!, $repo: String!, $number: Int!) {
       repository(owner: $owner, name: $repo) { pullRequest(number: $number) { ${PR_FIELDS} } }
     }`, { ...context.repo, number });
-  return guardFacts(repository.pullRequest);
+  return pagedGuardFacts(github, context, repository.pullRequest);
 }
 
 // When the default branch last changed a guard input.
@@ -348,7 +427,9 @@ async function guardChangedAt(github, context) {
 // Entry point of self-merge-guard-rerun.yml. A relay run means a review
 // changed, so its head is always refreshed; a CI run or the sweep refreshes
 // only heads `needsGuard` selects.
-async function rerun({ github, context, core, codeowners = readCodeowners() }) {
+async function rerun({ github, context, core, codeowners = readCodeowners(),
+  sleep = ms => new Promise(r => setTimeout(r, ms)), now = Date.now }) {
+  const opts = { github, context, core, codeowners, sleep, now };
   const codeChangedAt = await guardChangedAt(github, context);
   if (context.eventName === 'schedule') {
     const errors = [];
@@ -357,7 +438,7 @@ async function rerun({ github, context, core, codeowners = readCodeowners() }) {
       if (!reason) continue;
       core.info(`#${facts.number}: guard result ${reason} at ${facts.headRefOid}.`);
       try {
-        await post(github, context, core, facts.number, facts.headRefOid, codeowners);
+        await refresh({ ...opts, number: facts.number, sha: facts.headRefOid, wait: false });
       } catch (error) {
         errors.push(`#${facts.number}: ${error.message}`);
       }
@@ -374,7 +455,7 @@ async function rerun({ github, context, core, codeowners = readCodeowners() }) {
       core.info(`#${number} has a current guard result at ${sha}.`);
       continue;
     }
-    await post(github, context, core, number, sha, codeowners);
+    await refresh({ ...opts, number, sha, wait: true });
   }
 }
 
