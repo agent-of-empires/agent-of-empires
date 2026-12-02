@@ -2858,14 +2858,7 @@ export async function login(passphrase: string): Promise<{ ok: boolean; error?: 
   });
 }
 
-/** The browser can parse and serialize WebAuthn JSON, which the passkey calls rely on. */
-export function passkeysSupported(): boolean {
-  return (
-    typeof PublicKeyCredential !== "undefined" &&
-    typeof PublicKeyCredential.parseRequestOptionsFromJSON === "function" &&
-    typeof PublicKeyCredential.parseCreationOptionsFromJSON === "function"
-  );
-}
+export { passkeysSupported } from "./passkeySupport";
 
 interface PasskeyCeremony<Options> {
   transaction_id: string;
