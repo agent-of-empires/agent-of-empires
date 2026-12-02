@@ -3606,10 +3606,18 @@ async fn prepare_agent_session_inner(
                 std::sync::atomic::Ordering::Release,
             );
         }
-        let stopped = state
-            .acp_supervisor
-            .shutdown_and_wait(&id, std::time::Duration::from_secs(5))
-            .await;
+        let deadline = std::time::Duration::from_secs(5);
+        let stopped = if crate::server::api::acp::rate_limit_resume_probe(&state, &id)
+            .await
+            .is_some()
+        {
+            state
+                .acp_supervisor
+                .shutdown_parked_and_wait(&id, deadline)
+                .await
+        } else {
+            state.acp_supervisor.shutdown_and_wait(&id, deadline).await
+        };
         let released = tokio::task::spawn_blocking(move || {
             (&native as &dyn crate::session::SessionStore).update(|rows, _| {
                 let row = rows
