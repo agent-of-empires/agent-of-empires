@@ -178,9 +178,19 @@ export const test = base.extend<LiveFixtures>({
       await stopAndWriteCoverage(page, testInfo.titlePath.join(" > "), started);
     }
     // Flush the browser task queue: a violation event from the test's last action fires before this
-    // macrotask, and its binding call reaches Node ahead of the evaluate response.
+    // macrotask, and its binding call reaches Node ahead of the evaluate response. A MessageChannel,
+    // not setTimeout: specs that call `page.clock.install()` freeze timers.
     if (!page.isClosed()) {
-      await page.evaluate(() => new Promise<void>((resolve) => setTimeout(resolve, 0))).catch(() => {});
+      await page
+        .evaluate(
+          () =>
+            new Promise<void>((resolve) => {
+              const { port1, port2 } = new MessageChannel();
+              port1.onmessage = () => resolve();
+              port2.postMessage(0);
+            }),
+        )
+        .catch(() => {});
     }
     expect(cspViolations, "CSP violations").toEqual([]);
   },
