@@ -6863,6 +6863,14 @@
       "risk": "low",
       "reason": "A handoff owed from before the up-front refusal now ends in Terminal view with Error and the remedy instead of retrying, including when its cleanup resumes after a failure or restart. A live run can't produce that state: it needs a reservation made by a daemon without the refusal. Handler tests in acp::view cover the ending, the resumed cleanup and both remedies; the web flow that shows it comes with the #5651 switch dialog.",
       "components": ["web/src/lib/api.ts", "web/src/App.tsx"]
+    },
+    {
+      "id": "settings.search-empty-state",
+      "kind": "mocked-playwright",
+      "risk": "low",
+      "specs": ["tests/settings-search.spec.ts"],
+      "components": ["web/src/components/settings/SettingsSearch.tsx"],
+      "notes": "While there's a query the field shows the result count and a clear button; the count is the one status region and, at zero, says what matched nothing. No match shows the empty state in the search panel, whose Clear search empties the field and keeps focus. #6413."
     }
   ]
 }
