@@ -2965,15 +2965,18 @@ impl SessionService {
             )
     }
 
-    /// Whether an event that bears a status (`status_policy`, as the live listener filters) has
+    /// Whether a status-bearing event has
     /// a seq in `(after, upto]`, where `upto` is the `last_seq` of the fold being judged: a later
     /// event isn't in that fold's projection. A read that fails answers false, so a Retry's
     /// Starting holds until a status-bearing frame, its rollback, or the next recovery moves it.
     pub(crate) async fn reports_status_after(&self, id: &str, after: u64, upto: u64) -> bool {
+        if after >= upto {
+            return false;
+        }
         const PAGE: usize = 256;
         let store = Arc::clone(&self.acp_event_store);
         let sid = id.to_string();
-        tokio::task::spawn_blocking(move || {
+        let reported = tokio::task::spawn_blocking(move || {
             let mut since = after;
             while since < upto {
                 let page = store.replay_page(&sid, since, Some(PAGE));
@@ -2981,7 +2984,12 @@ impl SessionService {
                     .events
                     .iter()
                     .take_while(|(seq, _)| *seq <= upto)
-                    .any(|(_, event)| crate::server::acp_events::status_policy(event).is_some())
+                    .any(|(_, event)| {
+                        !matches!(
+                            event.native_subject().map(|subject| subject.kind),
+                            Some(crate::acp::state::NativeSubjectEvent::ChannelReady)
+                        ) && crate::server::acp_events::status_policy(event).is_some()
+                    })
                 {
                     return true;
                 }
@@ -2993,7 +3001,30 @@ impl SessionService {
             false
         })
         .await
-        .unwrap_or(false)
+        .unwrap_or(false);
+        if reported {
+            return true;
+        }
+
+        // A protocol ID alone is not a status report. Only a ready declaration
+        // for the currently qualified native channel can settle a Retry here.
+        use crate::acp::state::NativeSubjectEvent;
+        let Some((Some((seq, subject)), control_seq)) = self.acp_control_cache.native_metadata(id)
+        else {
+            return false;
+        };
+        if seq <= after || seq > upto || subject.kind != NativeSubjectEvent::ChannelReady {
+            return false;
+        }
+        let observation = self
+            .native_control_observation(id, Some((seq, subject)), control_seq)
+            .await;
+        observation.current.as_ref().is_some_and(|current| {
+            current.context == subject.context && current.owner == subject.owner
+        }) && self
+            .settle_native_control_observation(id, observation)
+            .await
+            .ready
     }
 
     /// The sidebar status projected at `seq`, for a frame published while the
@@ -4541,6 +4572,15 @@ mod tests {
         let created =
             crate::server::session_spawn::spawn_structured_session(&state.session_service, spec)
                 .await;
+        // Kills the launched pane before `home` drops, even on a failed assertion; otherwise its
+        // tmux server outlives the test process.
+        let _sessions: Vec<_> = storage
+            .load()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|row| row.tmux_session().ok())
+            .map(|session| crate::tmux::test_helpers::TmuxTestSession::from_name(session.name()))
+            .collect();
         assert!(
             launched.exists(),
             "on_launch did not run: {:?}",

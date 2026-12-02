@@ -474,7 +474,10 @@ pub struct HomeView {
     pub(super) pending_attach_after_warning: Option<String>,
     /// A send refused at delivery, reopened with its text once its refusal is dismissed:
     /// the session, target, title and message.
-    pub(super) refused_send: Option<(String, live_send::LiveSendTarget, String, String)>,
+    pub(super) refused_send: Option<(String, live_send::LiveSendTarget, String, String, String)>,
+    /// Text of a send the person's own action superseded, by session and target, until the
+    /// next send for it is submitted or the row is gone or trashed.
+    pub(super) send_drafts: HashMap<(String, live_send::LiveSendTarget), String>,
     pub(super) pending_stop_session: Option<String>,
     /// Target captured when the auxiliary stop confirmation opens.
     pub(super) pending_stop_auxiliary: Option<(String, crate::daemon::StopAuxiliaryBody)>,

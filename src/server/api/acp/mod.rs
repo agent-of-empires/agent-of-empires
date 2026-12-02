@@ -1020,7 +1020,12 @@ mod tests {
             let mid_install = gate.is_some();
             if let Some((gate, parked)) = gate {
                 tokio::select! {
-                    response = &mut launch => panic!("{case}: launch ended before the gate: {}", response.into_response().status()),
+                    response = &mut launch => {
+                        let response = response.into_response();
+                        let status = response.status();
+                        let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+                        panic!("{case}: launch ended before the gate: {status}: {}", String::from_utf8_lossy(&body));
+                    },
                     parked = tokio::time::timeout(std::time::Duration::from_secs(10), parked) => {
                         parked.expect("the install reaches the gate").expect("gate open");
                     }
@@ -1082,7 +1087,12 @@ mod tests {
                         &event,
                         state.acp_supervisor.latest_seq(&id)
                     ));
-                    let change = next_change(&mut changes).await;
+                    let change =
+                        tokio::time::timeout(std::time::Duration::from_secs(10), changes.recv())
+                            .await
+                            .unwrap_or_else(|_| panic!("{case}: new worker did not settle Retry"))
+                            .expect("status channel open");
+                    let change = (change.old, change.new);
                     if case == "own-background" {
                         assert_eq!(change.0, Starting, "{case}: {change:?}");
                         assert_ne!(change.1, Starting, "{case}");

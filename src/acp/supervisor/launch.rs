@@ -2864,21 +2864,18 @@ time.sleep(60)
                 .await;
             let _purge = purging.then(|| supervisor.fence_spawn_admission(id));
             let result = supervisor
-                .begin_resume_with_restart_claim(
+                .reserve_for_restart(
                     id,
                     ResumeKind::SpawnFirst,
                     crate::process::worker_registry::ResumeAuthority::Explicit,
-                    None,
-                    Some(&restart),
-                    None,
-                    None,
+                    &restart,
                 )
                 .await;
             if purging {
                 assert!(matches!(result, Err(SupervisorError::PurgeInProgress(_))));
                 assert_eq!(supervisor.worker_state(id).await, AcpWorkerState::Absent);
             } else {
-                assert!(matches!(result, Ok(ResumeReservationOutcome::Reserved(_))));
+                assert!(result.is_ok());
             }
         }
     }

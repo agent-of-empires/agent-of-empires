@@ -548,6 +548,21 @@ pub(super) async fn acp_event_listener(state: Arc<AppState>) {
         } else {
             status_policy
         };
+        // Retired cleanup cannot settle Retry. Avoid a cold projection while install holds workers.
+        let status_policy = if status_policy.is_some() && frame.sidebar_status.is_none() {
+            let rows = state.instances.read().await;
+            let retired = state.acp_supervisor.retired_through(&frame.session_id);
+            status_policy.filter(|_| {
+                !rows
+                    .iter()
+                    .find(|row| row.id == frame.session_id)
+                    .is_some_and(|row| {
+                        retired_before_retry(&state.retry_starting, row, frame.seq, retired)
+                    })
+            })
+        } else {
+            status_policy
+        };
         let status_update = match (status_policy, frame.event.as_ref()) {
             (Some(policy), _) if native_subject.is_some() => {
                 let mut fold = state
@@ -852,6 +867,9 @@ async fn persist_native_runtime_observation(
                             changed = true;
                         }
                     }
+                    if changed {
+                        owner.note_row_mutation();
+                    }
                     Ok((
                         changed,
                         should_mark_acp_unread(row, old, crate::session::unread_enabled()),
@@ -868,9 +886,6 @@ async fn persist_native_runtime_observation(
                 result => result?,
             };
             if changed {
-                owner
-                    .mutation_epoch
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 owner.runtime.request_publish();
             }
             if unread {
@@ -1489,7 +1504,7 @@ async fn persist_identity_observation(
                         let old = row.status;
                         apply_retry_aware_status(&owner, row, seq, StatusPolicy::Heal, status);
                         if row.status != old {
-                            owner.mutation_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            owner.note_row_mutation();
                             owner.runtime.request_publish();
                         }
                     }
@@ -3493,15 +3508,12 @@ mod tests {
         use crate::acp::Event;
         let temp = tempfile::tempdir().expect("tempdir");
         let _app_dir = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let fresh_turn_end = Event::Stopped {
+            reason: "end_turn".into(),
+        };
         // (new worker's first frame, the status it settles the row on)
         let cases = [
-            (
-                Event::RateLimitAutoResumed {
-                    resets_at: crate::time::Timestamp::now(),
-                    manual: true,
-                },
-                Status::Idle,
-            ),
+            (fresh_turn_end, Status::Idle),
             (Event::startup_error("adapter exited"), Status::Error),
         ];
         for (fresh, want) in cases {
@@ -3520,11 +3532,11 @@ mod tests {
             let listener = tokio::spawn(acp_event_listener(state.clone()));
             await_subscribed(&state).await;
             let frame = |seq, event: Event, sidebar_status| AcpBroadcastFrame {
+                native_subject: None,
                 session_id: id.clone(),
                 seq,
                 event: Arc::new(event),
                 worker_generation: None,
-                native_subject: None,
                 sidebar_status,
             };
             let retired = Event::Stopped {
@@ -3853,18 +3865,17 @@ mod tests {
                 later.disarm();
                 let listener = tokio::spawn(acp_event_listener(state.clone()));
                 await_subscribed(&state).await;
-                let ready = Event::RateLimitAutoResumed {
-                    resets_at: crate::time::Timestamp::now(),
-                    manual: true,
+                let turn_end = Event::Stopped {
+                    reason: "end_turn".into(),
                 };
                 state
                     .acp_events_tx
                     .send(AcpBroadcastFrame {
+                        native_subject: None,
                         session_id: id.clone(),
                         seq: 6,
-                        event: Arc::new(ready),
+                        event: Arc::new(turn_end),
                         worker_generation: None,
-                        native_subject: None,
                         sidebar_status: Some(Status::Idle),
                     })
                     .expect("listener is subscribed");
@@ -3914,6 +3925,7 @@ mod tests {
         let _app_dir = crate::session::test_support::isolate_app_dir_at(temp.path());
         // The status the fold projects for each frame, as a warm cache attaches it.
         let frame = |id: &str, seq, event: Event| AcpBroadcastFrame {
+            native_subject: None,
             session_id: id.to_string(),
             seq,
             sidebar_status: Some(match event {
@@ -3922,7 +3934,6 @@ mod tests {
             }),
             event: Arc::new(event),
             worker_generation: None,
-            native_subject: None,
         };
         // A heal the listener applies in turn, so once its change arrives every earlier frame
         // has been handled.
@@ -5535,7 +5546,13 @@ mod tests {
             NativeEventSubject,
         };
         use crate::acp::supervisor::test_support::HeldAttachRunner;
-        for condition in ["ready", "sticky_loss", "superseded"] {
+        for condition in [
+            "ready",
+            "sticky_loss",
+            "superseded",
+            "retry_ready",
+            "retry_sticky_loss",
+        ] {
             let temp = tempfile::tempdir().unwrap();
             let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
             let profile = "ready-status-repair";
@@ -5575,6 +5592,15 @@ mod tests {
             state
                 .acp_supervisor
                 .hydrate_seqs(state.acp_event_store.all_session_seqs());
+            let pending_status = if condition.starts_with("retry_") {
+                RetryStartingGuard::begin(&state, &id, NO_LAUNCH)
+                    .await
+                    .expect("an Error row starts")
+                    .disarm();
+                Status::Starting
+            } else {
+                Status::Error
+            };
             let gate = assignment_listener_gate_for_test(&id, None);
             let listener = tokio::spawn(acp_event_listener(state.clone()));
             await_subscribed(&state).await;
@@ -5598,8 +5624,8 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(state.instances.read().await[0].status, Status::Error);
-            if condition == "sticky_loss" {
+            assert_eq!(state.instances.read().await[0].status, pending_status);
+            if matches!(condition, "sticky_loss" | "retry_sticky_loss") {
                 state
                     .acp_supervisor
                     .current_native_availability(&id)
@@ -5610,6 +5636,17 @@ mod tests {
             } else if condition == "superseded" {
                 state.acp_supervisor.test_respawn_worker(&id).await;
             }
+            if pending_status == Status::Starting {
+                let fold = state.session_service.fold_control_state(&id).await;
+                assert_eq!(
+                    state
+                        .session_service
+                        .reports_status_after(&id, 1, fold.last_seq)
+                        .await,
+                    condition == "retry_ready",
+                    "{condition}: only a current ready declaration supplies recovery evidence"
+                );
+            }
             gate.release.send(()).unwrap();
             tokio::time::timeout(timeout, gate.applied)
                 .await
@@ -5618,10 +5655,10 @@ mod tests {
             let current = state.instances.read().await[0].clone();
             assert_eq!(
                 current.status,
-                if condition == "ready" {
+                if matches!(condition, "ready" | "retry_ready") {
                     Status::Idle
                 } else {
-                    Status::Error
+                    pending_status
                 },
                 "{condition}"
             );
@@ -5629,9 +5666,10 @@ mod tests {
                 current.last_error.as_deref(),
                 Some("previous operation diagnostic")
             );
-            if condition == "ready" {
+            if matches!(condition, "ready" | "retry_ready") {
                 let folded = state.session_service.fold_control_state(&id).await;
                 assert!(folded.connection_ready && folded.connection_unavailable.is_none());
+                assert!(!state.retry_starting.lock().unwrap().contains_key(&id));
                 assert_eq!(folded.sidebar_status(), Status::Idle);
                 assert_eq!(
                     state.acp_supervisor.running_identity(&id),
