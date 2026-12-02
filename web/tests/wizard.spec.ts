@@ -923,7 +923,6 @@ test.describe("Sandbox row", () => {
             dismissed: false,
             pull_blocked: null,
             pull_command: `docker pull ${image}`,
-            pull: { state: "idle" },
           },
         }),
       );
