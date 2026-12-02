@@ -16,8 +16,20 @@
 import { test as base, expect, type Page } from "@playwright/test";
 import { startCoverage, stopAndWriteCoverage } from "./coverageCapture";
 
-export const test = base.extend({
-  page: async ({ page }, use, testInfo) => {
+export const test = base.extend<{ allowUnmockedApi: boolean; allowPageErrors: boolean }>({
+  // Opt out per spec with `test.use({ allowUnmockedApi: true })` when /api calls are deliberately left unmocked.
+  allowUnmockedApi: [false, { option: true }],
+  // Opt out per spec with a comment naming the app bug behind the page error.
+  allowPageErrors: [false, { option: true }],
+  page: async ({ page, allowUnmockedApi, allowPageErrors }, use, testInfo) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (error) => pageErrors.push(error.stack ?? error.message));
+    const unmocked: string[] = [];
+    // Registered first, so it has the lowest precedence: only requests no spec routed reach it.
+    await page.route("**/api/**", (r) => {
+      unmocked.push(`${r.request().method()} ${new URL(r.request().url()).pathname}`);
+      return r.fulfill({ status: 404, json: { error: "unmocked" } });
+    });
     await page.addInitScript(() => {
       const state = window as typeof window & {
         __mockedRequests: Array<{ path: string; method: string }>;
@@ -48,6 +60,96 @@ export const test = base.extend({
         return response;
       };
     });
+    // Inert, real-shaped answers for the endpoints the shell polls on every boot. A spec that wants another
+    // answer routes it itself (later routes win).
+    const inert = (path: string | RegExp, json: unknown, headers?: Record<string, string>) =>
+      page.route(
+        (url) => (typeof path === "string" ? url.pathname === path : path.test(url.pathname)),
+        (r) => (r.request().method() === "GET" ? r.fulfill({ json, headers }) : r.fallback()),
+      );
+    await inert("/api/plugins/ui-state", { entries: [], notifications: [] });
+    await inert("/api/plugins/commands", { commands: [] });
+    await inert("/api/plugins", { plugins: [], load_errors: [] });
+    await inert("/api/push/status", { enabled: false });
+    await inert("/api/tips", { enabled: false, tips: [] });
+    await inert("/api/projects", []);
+    await inert("/api/suggestions/presets", { presets: [] });
+    await inert("/api/theme/current", {
+      name: "empire",
+      source: "builtin",
+      appearance: "dark",
+      web: { cssVars: {} },
+      terminal: { cssVars: {} },
+      syntax: { shikiTheme: "github-dark" },
+    });
+    await inert("/api/system/update-status", {
+      update_check_mode: "off",
+      current_version: "0.0.0",
+      latest_version: null,
+      update_available: false,
+      release_url: null,
+      error: null,
+      dismissed_version: null,
+    });
+    await inert("/api/setup", {
+      finished: true,
+      deferred: false,
+      banner_dismissed: true,
+      steps: [],
+      tmux: true,
+      git: true,
+      access: { serve_mode: "local" },
+    });
+    await inert("/api/sandbox/image-status", {
+      state: "unknown",
+      reason: "checks_off",
+      image: "",
+      dismissed: false,
+      checks_enabled: false,
+      sandbox_in_use: false,
+      pull: { state: "idle" },
+      pull_blocked: null,
+      pull_command: "",
+      runtime: "docker",
+    });
+    await inert("/api/login/status", { required: false, authenticated: true });
+    await inert("/api/settings", {});
+    await inert("/api/settings/schema", []);
+    await inert("/api/skills", { skills: [], roots: [] });
+    await inert("/api/git/is-repo", { is_git_repo: true });
+    await inert(
+      "/api/sessions",
+      { sessions: [], workspace_ordering: [] },
+      { "aoe-runtime-epoch": "mock-runtime", "aoe-runtime-revision": "1" },
+    );
+    for (const list of ["agents", "profiles", "groups", "devices", "themes"]) await inert(`/api/${list}`, []);
+    await inert("/api/recent-projects", { projects: [] });
+    await inert("/api/filesystem/home", { path: "/home/user" });
+    await inert("/api/filesystem/browse", { entries: [], has_more: false });
+    await inert("/api/git/branches", []);
+    await inert("/api/git/worktrees", []);
+    await inert("/api/sessions/search", { results: [] });
+    await inert(/^\/api\/sessions\/[^/]+\/account-targets$/, { targets: [] });
+    await inert("/api/docker/status", {});
+    await page.route("**/api/sessions/*/ensure", (r) =>
+      r.request().method() === "POST" ? r.fulfill({ json: { ok: true } }) : r.fallback(),
+    );
+    await inert("/api/sandbox/login", { status: { state: "not_applicable" }, running: null, held_sessions: 0 });
+    await inert(/^\/api\/sessions\/[^/]+\/queue$/, []);
+    await inert(/^\/api\/sessions\/[^/]+\/diff\/files$/, { files: [], per_repo_bases: [], warning: null });
+    await page.route(
+      (url) => url.pathname === "/api/app-state/web-ui-state",
+      (r) => (r.request().method() === "GET" ? r.fulfill({ json: {} }) : r.fulfill({ status: 204 })),
+    );
+    // Fire-and-forget writes whose result the shell never reads.
+    await page.route(
+      (url) => url.pathname === "/api/client-log" || url.pathname === "/api/sidebar-view",
+      (r) => r.fulfill({ status: 204 }),
+    );
+    await page.route(
+      (url) => url.pathname.startsWith("/api/telemetry/") || url.pathname === "/api/presence",
+      (r) => r.fulfill({ status: 204 }),
+    );
     // A writable Daemon's answer. The dashboard hides write actions while /api/about has no answer, so a spec
     // that wants that state, or another answer, routes it itself (later routes take precedence).
     await page.route("**/api/about", (r) => r.fulfill({ json: { read_only: false } }));
@@ -67,6 +169,8 @@ export const test = base.extend({
     const started = await startCoverage(page);
     await use(page);
     await stopAndWriteCoverage(page, testInfo.titlePath.join(" > "), started);
+    if (!allowPageErrors) expect(pageErrors, "uncaught page errors").toEqual([]);
+    if (!allowUnmockedApi) expect(unmocked, "unmocked /api requests").toEqual([]);
   },
 });
 

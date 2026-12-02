@@ -157,6 +157,8 @@ export const test = base.extend<LiveFixtures>({
   serveAcp: async ({ spawnServe }, use) => use(await spawnServe({ acp: true })),
   cspViolations: async ({}, use) => use([]),
   page: async ({ page, cspViolations }, use, testInfo) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (error) => pageErrors.push(error.stack ?? error.message));
     const started = await startCoverage(page);
     // The daemon sends a CSP on every response; a violation means the SPA broke it.
     // Reported to Node so it survives navigations and covers child frames.
@@ -192,6 +194,7 @@ export const test = base.extend<LiveFixtures>({
         )
         .catch(() => {});
     }
+    expect(pageErrors, "uncaught page errors").toEqual([]);
     expect(cspViolations, "CSP violations").toEqual([]);
   },
 });
