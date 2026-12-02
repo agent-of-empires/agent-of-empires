@@ -1,6 +1,6 @@
 // On a phone, the typing bar above the key bar says where typing goes and opens the keyboard (#6433). While the
 // keyboard is open it shows the line being typed. It turns amber while the Agent waits for a reply, and never opens
-// the keyboard by itself.
+// the keyboard by itself. At a password prompt it hides what is typed (#6470).
 
 import { devices, type Page } from "@playwright/test";
 import { test, expect } from "./helpers/mockedTest";
@@ -131,24 +131,35 @@ async function holdLiveOpen(page: Page) {
 // Sized before the socket opens, tmux's first size already leaves room for the bar instead of hiding rows above it.
 test("the first resize, sent before the socket opens, counts the typing bar", async ({ page }) => {
   const { firstResize, openLive } = await holdLiveOpen(page);
+  const typingBar = page.locator("[data-terminal-typing-bar]");
+  const barBefore = (await typingBar.boundingBox())!.height;
   await openLive();
   const keys = page.locator("[data-terminal-toolbar]");
   await expect(keys).toBeVisible();
   await expect(page.locator("[data-live-content] > div:not([aria-hidden])").first()).toBeVisible();
-  // Only the key bar mounts at connect, so before it the pane was this tall.
+  // At connect the key bar mounts and the typing bar hands it the bottom gap, so before it the pane was this tall.
   const { paneHeight, lineH } = await page.evaluate(() => {
     const content = document.querySelector<HTMLElement>("[data-live-content]")!;
     const row = content.querySelector<HTMLElement>(":scope > div:not([aria-hidden])")!;
     return { paneHeight: content.parentElement!.clientHeight, lineH: row.getBoundingClientRect().height };
   });
   const keysHeight = (await keys.boundingBox())!.height;
-  expect(firstResize.rows).toBe(Math.floor((paneHeight + keysHeight) / lineH));
+  const gapHandedOver = barBefore - (await typingBar.boundingBox())!.height;
+  expect(firstResize.rows).toBe(Math.floor((paneHeight + keysHeight - gapHandedOver) / lineH));
 });
 
-test("until the socket opens the typing bar holds its place but a tap does nothing", async ({ page }) => {
+test("until the socket opens the typing bar holds its place, off the screen edge, but a tap does nothing", async ({
+  page,
+}) => {
   const { openLive } = await holdLiveOpen(page);
   const bar = page.getByRole("button", { name: "Message pinch-test", exact: true });
   await expect(bar).toHaveAttribute("aria-disabled", "true");
+  // No key row yet, so the bar keeps the row's 0.375rem gap above the bottom edge (Chromium reports no inset to add).
+  const box = (await bar.boundingBox())!;
+  expect(page.viewportSize()!.height - (box.y + box.height), "gap between the bar and the screen edge").toBeCloseTo(
+    6,
+    0,
+  );
   // Playwright waits for an aria-disabled element to become enabled, so force the tap the user can still make.
   await bar.tap({ force: true });
   await expect(page.locator(INPUT)).not.toBeFocused();
@@ -156,4 +167,54 @@ test("until the socket opens the typing bar holds its place but a tap does nothi
   await expect(bar).not.toHaveAttribute("aria-disabled");
   await bar.tap();
   await expect(page.locator(INPUT)).toBeFocused();
+});
+
+test("at a password prompt the bar hides what is typed, and none of it stays once the prompt is gone", async ({
+  page,
+}) => {
+  const handle = await mockTerminalApis(page);
+  await page.route("**/api/sessions/*/ensure", (r) => r.fulfill({ json: { ok: true } }));
+  await openLiveSession(page, handle, { mobile: true, settings: { autoOpenKeyboard: false } });
+  const prompt = "kate@build-01's password: ";
+  await handle.pushLiveFrame({
+    content: `$ ssh build-01\n${prompt}\n`,
+    rows: 24,
+    history: 0,
+    cursor: { x: prompt.length, y: 1 },
+  });
+
+  const bar = page.getByRole("button", {
+    name: "Message pinch-test. Typing is hidden at a password prompt",
+    exact: true,
+  });
+  const line = page.getByTestId("terminal-typing-line");
+  await bar.tap();
+  await expect(page.locator(INPUT)).toBeFocused();
+  await page.keyboard.type("hunter2");
+  await expect(line).toHaveText("Hidden while a password is typed");
+  // ?livedebug's input trace, on in mocked tests, logs raw keystrokes for bug reports; nothing else may show them.
+  const shown = () =>
+    page.evaluate(() => {
+      const body = document.body.cloneNode(true) as HTMLElement;
+      for (const trace of body.querySelectorAll("[data-input-trace]")) trace.remove();
+      return body.textContent ?? "";
+    });
+  expect(await shown()).not.toContain("hunter2");
+  // The soft keyboard must not learn or suggest it: both hidden inputs keep prediction off.
+  for (const input of [page.locator(INPUT), page.locator("[data-keyboard-proxy]")]) {
+    await expect(input).toHaveAttribute("autocorrect", "off");
+    await expect(input).toHaveAttribute("autocapitalize", "off");
+    await expect(input).toHaveAttribute("autocomplete", "off");
+    await expect(input).toHaveAttribute("spellcheck", "false");
+  }
+
+  await handle.pushLiveFrame({ content: "$ ssh build-01\n$ \n", rows: 24, history: 0, cursor: { x: 2, y: 1 } });
+  await expect(page.getByRole("button", { name: "Message pinch-test", exact: true })).toBeVisible();
+  await expect(line).toHaveText("");
+  const values = await page
+    .locator(`${INPUT}, [data-keyboard-proxy]`)
+    .evaluateAll((els) => els.map((el) => (el as HTMLTextAreaElement).value));
+  expect(values.join("")).not.toContain("hunter2");
+  await page.keyboard.type("ls");
+  await expect(line).toHaveText("ls");
 });

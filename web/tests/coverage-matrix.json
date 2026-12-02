@@ -6765,14 +6765,19 @@
         "tests/terminal-typing-bar.spec.ts",
         "tests/mobile-keyboard.spec.ts",
         "src/components/__tests__/LiveTerminalView.keyboardResume.test.tsx",
-        "src/lib/__tests__/typedLine.test.ts"
+        "src/components/__tests__/TerminalTypingBar.test.tsx",
+        "src/components/live-terminal/useTerminalInput.test.ts",
+        "src/lib/__tests__/typedLine.test.ts",
+        "src/lib/__tests__/secretPrompt.test.ts"
       ],
       "components": [
         "web/src/components/TerminalTypingBar.tsx",
         "web/src/components/LiveTerminalView.tsx",
-        "web/src/lib/typedLine.ts"
+        "web/src/components/live-terminal/useTerminalInput.ts",
+        "web/src/lib/typedLine.ts",
+        "web/src/lib/secretPrompt.ts"
       ],
-      "notes": "On a phone, a 44px 'Message <Session>' bar above the key bar replaces the keyboard button: a tap opens the keyboard inside the gesture, and a Close keyboard button shows while it's up. While the Agent waits it reads 'Reply to <Session>' with an amber outline and never opens the keyboard by itself. It is there, disabled, before the socket opens, so tmux's first size leaves room for it. While the keyboard is up the bar shows the line typed so far, which Enter, a special key or closing the keyboard clears. #6433."
+      "notes": "On a phone, a 44px 'Message <Session>' bar above the key bar replaces the keyboard button: a tap opens the keyboard inside the gesture, and a Close keyboard button shows while it's up. While the Agent waits it reads 'Reply to <Session>' with an amber outline and never opens the keyboard by itself. It is there, disabled, before the socket opens, so tmux's first size leaves room for it. While the keyboard is up the bar shows the line typed so far, which Enter, a special key, closing the keyboard or another window taking control clears. At a password prompt on the cursor row (sudo, ssh, passwd, su, gpg, verification codes) it shows that typing is hidden, keeps nothing typed, and the hidden inputs drop it when the prompt ends. With no key row below it, before the socket opens, the bar keeps the row's gap above the screen edge plus the home-indicator inset. #6433, #6470."
     },
     {
       "id": "settings.search-empty-state",

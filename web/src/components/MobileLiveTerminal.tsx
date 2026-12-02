@@ -104,6 +104,8 @@ export interface MobileLiveTerminalProps {
   keyboardOpen: boolean;
   /** What the pane received from the keyboard, for the typing bar. */
   onTyped?: (event: TypedLineEvent) => void;
+  /** App's keyboard proxy holds focus for this terminal, as auto-open leaves it after a Session tap. */
+  onProxyFocusChange?: (focused: boolean) => void;
   /** Names where typing goes, since the typing bar shows the typed text instead while the keyboard is open. */
   inputDescription?: string;
 }
@@ -159,6 +161,7 @@ export function MobileLiveTerminal({
   chatStyle,
   keyboardOpen,
   onTyped,
+  onProxyFocusChange,
   inputDescription,
 }: MobileLiveTerminalProps) {
   const inputDescriptionId = useId();
@@ -741,6 +744,7 @@ export function MobileLiveTerminal({
     // A hardware keyboard never occludes, so it keeps focus for the next line.
     onSubmit: chatStyle && coarse && keyboardOpen ? dismissSoftKeyboard : undefined,
     onTyped,
+    onProxyFocusChange,
   });
 
   const cursorRow = connected && !reading ? live.row : -1;

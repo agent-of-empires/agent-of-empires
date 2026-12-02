@@ -32,6 +32,7 @@ export function useTerminalInput({
   onTabEscape,
   onSubmit,
   onTyped,
+  onProxyFocusChange,
 }: {
   active: boolean;
   inputRef: RefObject<HTMLTextAreaElement | null>;
@@ -48,18 +49,22 @@ export function useTerminalInput({
   onSubmit?: () => void;
   /** What the pane received, for the typing bar's copy of the line; a refused send reports nothing. */
   onTyped?: (event: TypedLineEvent) => void;
+  /** App's keyboard proxy gained or lost focus while this terminal receives its input. */
+  onProxyFocusChange?: (focused: boolean) => void;
 }) {
   const composingRef = useRef(false);
   const activeRef = useRef(active);
   const onTabEscapeRef = useRef(onTabEscape);
   const onSubmitRef = useRef(onSubmit);
   const onTypedRef = useRef(onTyped);
+  const onProxyFocusChangeRef = useRef(onProxyFocusChange);
   useLayoutEffect(() => {
     activeRef.current = active;
     onTabEscapeRef.current = onTabEscape;
     onSubmitRef.current = onSubmit;
     onTypedRef.current = onTyped;
-  }, [active, onTabEscape, onSubmit, onTyped]);
+    onProxyFocusChangeRef.current = onProxyFocusChange;
+  }, [active, onTabEscape, onSubmit, onTyped, onProxyFocusChange]);
   const typed = useCallback((event: TypedLineEvent) => onTypedRef.current?.(event), []);
   const clearTyped = useCallback((sent: boolean) => sent && onTypedRef.current?.({ type: "clear" }), []);
 
@@ -85,7 +90,8 @@ export function useTerminalInput({
     (data: string): "sent" | "ctrl" | "refused" => {
       const ctrl = ctrlActiveRef.current ? controlCode(data) : null;
       if (ctrl == null) return sendData(data) ? "sent" : "refused";
-      sendData(ctrl);
+      // A refused chord sent nothing, so Ctrl stays latched and the line is unchanged.
+      if (!sendData(ctrl)) return "refused";
       clearCtrl();
       return "ctrl";
     },
@@ -231,7 +237,10 @@ export function useTerminalInput({
     const proxy = document.querySelector<HTMLTextAreaElement>("[data-keyboard-proxy]");
     if (!proxy) return;
     const unregister = registerMobileKeyboardProxyReceiver(handleProxyInput);
+    const focusChanged = (focused: boolean) => () => onProxyFocusChangeRef.current?.(focused);
     const listeners: [string, EventListener, boolean?][] = [
+      ["focus", focusChanged(true)],
+      ["blur", focusChanged(false)],
       ["keydown", onKeyDownCapture as EventListener, true],
       ["keydown", onKeyDown as EventListener],
       ["paste", onPaste as EventListener],
@@ -240,7 +249,9 @@ export function useTerminalInput({
       ["compositionend", onCompositionEnd],
     ];
     for (const [type, fn, capture] of listeners) proxy.addEventListener(type, fn, capture);
+    if (document.activeElement === proxy) onProxyFocusChangeRef.current?.(true);
     return () => {
+      onProxyFocusChangeRef.current?.(false);
       unregister();
       for (const [type, fn, capture] of listeners) proxy.removeEventListener(type, fn, capture);
     };

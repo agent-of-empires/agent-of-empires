@@ -70,12 +70,14 @@ describe("useTerminalInput typed line", () => {
     let accept = true;
     const sendData = vi.fn((_data: string) => accept);
     const onTyped = vi.fn();
+    const ctrl = { current: false };
+    const clearCtrl = vi.fn(() => (ctrl.current = false));
     const { result } = renderHook(() =>
       useTerminalInput({
         active: true,
         inputRef: { current: input },
-        ctrlActiveRef: { current: false },
-        clearCtrl: () => {},
+        ctrlActiveRef: ctrl,
+        clearCtrl,
         sendData,
         sendPaste: () => accept,
         uploadPastedImage: async () => null,
@@ -90,6 +92,10 @@ describe("useTerminalInput typed line", () => {
     const key = (init: KeyboardEventInit) => result.current.onKeyDown(new KeyboardEvent("keydown", init));
     const compose = (data: string) =>
       result.current.onCompositionUpdate(new CompositionEvent("compositionupdate", { data }));
+    const ctrlChord = (text: string) => {
+      ctrl.current = true;
+      type(text);
+    };
     const cases: [string, boolean, () => void, unknown[]][] = [
       ["a typed letter", true, () => type("a"), [{ type: "edit", deleted: 0, data: "a" }]],
       ["a refused edit", false, () => type("b"), []],
@@ -99,6 +105,8 @@ describe("useTerminalInput typed line", () => {
       ["an arrow", true, () => key({ key: "ArrowUp" }), [{ type: "clear" }]],
       ["Ctrl+C", true, () => key({ key: "c", ctrlKey: true }), [{ type: "clear" }]],
       ["an IME composition", true, () => compose("ほ"), [{ type: "composing", text: "ほ" }]],
+      ["a virtual-Ctrl chord", true, () => ctrlChord("c"), [{ type: "clear" }]],
+      ["a refused virtual-Ctrl chord", false, () => ctrlChord("d"), []],
     ];
     for (const [name, accepted, act, events] of cases) {
       accept = accepted;
@@ -108,6 +116,36 @@ describe("useTerminalInput typed line", () => {
         onTyped.mock.calls.map(([e]) => e),
         name,
       ).toEqual(events);
+      if (name.includes("virtual-Ctrl"))
+        expect(ctrl.current, `${name}: Ctrl stays latched only if refused`).toBe(!accepted);
+      ctrl.current = false;
     }
+  });
+});
+
+describe("useTerminalInput keyboard proxy focus", () => {
+  it("reports App's proxy gaining and losing focus while this terminal receives its input", () => {
+    const proxy = document.createElement("textarea");
+    proxy.setAttribute("data-keyboard-proxy", "");
+    document.body.append(proxy);
+    proxy.focus();
+    const onProxyFocusChange = vi.fn();
+    const { unmount } = renderHook(() =>
+      useTerminalInput({
+        active: true,
+        inputRef: { current: null },
+        ctrlActiveRef: { current: false },
+        clearCtrl: () => {},
+        sendData: () => true,
+        sendPaste: () => true,
+        uploadPastedImage: async () => null,
+        captureWriteAdmission: () => () => true,
+        onProxyFocusChange,
+      }),
+    );
+    proxy.blur();
+    proxy.focus();
+    unmount();
+    expect(onProxyFocusChange.mock.calls.map(([f]) => f)).toEqual([true, false, true, false]);
   });
 });

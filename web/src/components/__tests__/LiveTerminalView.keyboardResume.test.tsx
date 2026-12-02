@@ -7,18 +7,20 @@ import { LiveTerminalView } from "../LiveTerminalView";
 import { makeSession } from "./fixtures";
 import type { SessionResponse } from "../../lib/types";
 import type { TypedLineEvent } from "../../lib/typedLine";
+import type { LiveFrame } from "../../hooks/useLiveTerminal";
+import { HIDDEN_INPUT_SENTINEL } from "../../lib/hiddenInputDiff";
 import { stubMatchMedia } from "../../hooks/__tests__/fixtures";
 
-const live = vi.hoisted(() => ({ connected: true }));
+const live = vi.hoisted(() => ({ connected: true, isOwner: true, frame: null as unknown }));
 vi.mock("../../hooks/useLiveTerminal", () => ({
   useLiveTerminal: () => ({
     state: {
       connected: live.connected,
       reconnecting: false,
       retryCount: 0,
-      frame: null,
+      frame: live.frame,
       reading: false,
-      isOwner: true,
+      isOwner: live.isOwner,
       ownerKnown: true,
       transport: null,
       stats: { frames: 0, patches: 0, wireBytes: 0, resyncs: 0 },
@@ -37,20 +39,26 @@ vi.mock("../../lib/api", () => ({
   isStartRefusal: () => false,
   pasteImage: vi.fn(),
 }));
-const terminal = vi.hoisted(() => ({ onTyped: (_event: TypedLineEvent) => {} }));
+const terminal = vi.hoisted(() => ({
+  onTyped: (_event: TypedLineEvent) => {},
+  onProxyFocusChange: (_focused: boolean) => {},
+}));
 vi.mock("../MobileLiveTerminal", () => ({
   MobileLiveTerminal: ({
     inputRef,
     onInputFocusChange,
     onTyped,
+    onProxyFocusChange,
     inputDescription,
   }: {
     inputRef: RefObject<HTMLTextAreaElement | null>;
     onInputFocusChange: (focused: boolean) => void;
     onTyped: (event: TypedLineEvent) => void;
+    onProxyFocusChange: (focused: boolean) => void;
     inputDescription?: string;
   }) => {
     terminal.onTyped = onTyped;
+    terminal.onProxyFocusChange = onProxyFocusChange;
     return (
       <textarea
         aria-label="Live terminal input"
@@ -388,6 +396,160 @@ describe("LiveTerminalView typing bar", () => {
       rerender(view("second", true));
       rerender(view("second"));
       expect(line(), "back from view-only").toBe("");
+    } finally {
+      live.connected = true;
+    }
+  });
+});
+
+/** A one-screen frame whose cursor sits at the end of `row`, the last line. */
+function frameAt(row: string, cursor = true): LiveFrame {
+  const lines = ["$ ssh build-01", row];
+  return {
+    content: lines.join("\n") + "\n",
+    lines,
+    rows: lines.length,
+    history: 0,
+    cursor: cursor ? { x: row.length, y: lines.length - 1 } : null,
+    altScreen: false,
+    mouse: false,
+    mouseSgr: false,
+    wrapped: [],
+  } as unknown as LiveFrame;
+}
+
+describe("LiveTerminalView typing bar at a password prompt", () => {
+  afterEach(() => {
+    live.frame = null;
+    live.isOwner = true;
+  });
+
+  it("hides and keeps nothing typed at the prompt, holds through a frame without a cursor, and starts over after", async () => {
+    const view = () => (
+      <LiveTerminalView
+        readOnly={false}
+        session={makeSession({ status: "Running" })}
+        surface="paired-host"
+        terminalIndex={0}
+      />
+    );
+    const { rerender } = render(view());
+    const bar = await screen.findByRole("button", { name: "Message row title" });
+    const input = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Live terminal input" });
+    const line = () => screen.queryByTestId("terminal-typing-line")?.textContent;
+    const typed = (event: TypedLineEvent) => act(() => terminal.onTyped(event));
+    act(() => bar.click());
+    typed({ type: "edit", deleted: 0, data: "sudo ls" });
+
+    live.frame = frameAt("[sudo] password for kate:");
+    input.value = HIDDEN_INPUT_SENTINEL + "sudo ls";
+    rerender(view());
+    expect(line(), "the prompt starts the line over").toBe("Hidden while a password is typed");
+    expect(input.value, "the textarea drops what was typed").toBe(HIDDEN_INPUT_SENTINEL);
+    typed({ type: "edit", deleted: 0, data: "hunter2" });
+    typed({ type: "paste", text: "hunter2" });
+    expect(screen.getByRole("button", { name: "Message row title. Typing is hidden at a password prompt" })).toBe(bar);
+    expect(document.body.textContent, "typed at the prompt").not.toContain("hunter2");
+
+    live.frame = frameAt("[sudo] password for kate:", false);
+    rerender(view());
+    expect(line(), "a frame without a reliable cursor keeps the mask").toBe("Hidden while a password is typed");
+
+    input.value = HIDDEN_INPUT_SENTINEL + "hunter2";
+    live.frame = frameAt("$ ");
+    rerender(view());
+    expect(line(), "leaving the prompt").toBe("");
+    expect(input.value, "leaving drops the textarea's copy").toBe(HIDDEN_INPUT_SENTINEL);
+    typed({ type: "edit", deleted: 0, data: "ls" });
+    expect(line()).toBe("ls");
+  });
+
+  it.each([
+    ["the foreground terminal drops App's proxy copy too", true, HIDDEN_INPUT_SENTINEL],
+    ["a background terminal leaves App's proxy to the foreground one", false, HIDDEN_INPUT_SENTINEL + "sudo ls"],
+  ])("at the prompt, %s", async (name, active, proxyAfter) => {
+    const proxy = document.createElement("textarea");
+    proxy.setAttribute("data-keyboard-proxy", "");
+    document.body.appendChild(proxy);
+    try {
+      const view = () => (
+        <LiveTerminalView
+          readOnly={false}
+          active={active}
+          session={makeSession({ status: "Running" })}
+          surface="paired-host"
+          terminalIndex={0}
+        />
+      );
+      const { rerender } = render(view());
+      await screen.findByRole("button", { name: "Message row title" });
+      const input = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Live terminal input" });
+      proxy.value = HIDDEN_INPUT_SENTINEL + "sudo ls";
+      input.value = HIDDEN_INPUT_SENTINEL + "sudo ls";
+      live.frame = frameAt("[sudo] password for kate:");
+      rerender(view());
+      expect(input.value, `${name}: its own textarea`).toBe(HIDDEN_INPUT_SENTINEL);
+      expect(proxy.value, `${name}: App's proxy`).toBe(proxyAfter);
+    } finally {
+      proxy.remove();
+    }
+  });
+
+  it("starts the line over when another window takes control", async () => {
+    const view = () => (
+      <LiveTerminalView
+        readOnly={false}
+        session={makeSession({ status: "Running" })}
+        surface="agent"
+        terminalIndex={0}
+      />
+    );
+    const { rerender } = render(view());
+    const bar = await screen.findByRole("button", { name: "Message row title" });
+    act(() => bar.click());
+    act(() => terminal.onTyped({ type: "edit", deleted: 0, data: "draft" }));
+    expect(screen.queryByTestId("terminal-typing-line")?.textContent).toBe("draft");
+    live.isOwner = false;
+    rerender(view());
+    live.isOwner = true;
+    rerender(view());
+    expect(screen.queryByTestId("terminal-typing-line")?.textContent).toBe("");
+  });
+
+  it("opens on typing through App's keyboard proxy, and its close button puts the proxy away", async () => {
+    render(
+      <LiveTerminalView
+        readOnly={false}
+        session={makeSession({ status: "Running" })}
+        surface="agent"
+        terminalIndex={0}
+      />,
+    );
+    await screen.findByRole("button", { name: "Message row title" });
+    const proxy = document.createElement("textarea");
+    proxy.setAttribute("data-keyboard-proxy", "");
+    document.body.append(proxy);
+    try {
+      proxy.focus();
+      act(() => terminal.onProxyFocusChange(true));
+      act(() => terminal.onTyped({ type: "edit", deleted: 0, data: "hi" }));
+      expect(screen.queryByTestId("terminal-typing-line")?.textContent).toBe("hi");
+      act(() => screen.getByRole("button", { name: "Close keyboard" }).click());
+      expect(document.activeElement).not.toBe(proxy);
+    } finally {
+      proxy.remove();
+    }
+  });
+});
+
+describe("LiveTerminalView typing bar without a key row", () => {
+  it("holds the bottom gap under the typing bar before the socket opens, while there is no key row yet", async () => {
+    live.connected = false;
+    try {
+      render(<LiveTerminalView readOnly={false} session={makeSession()} surface="agent" terminalIndex={0} />);
+      await screen.findByRole("button", { name: "Message row title" });
+      expect(document.querySelector("[data-terminal-toolbar]")).toBeNull();
+      expect(document.querySelector("[data-terminal-typing-bar]")!.hasAttribute("data-bottom-edge")).toBe(true);
     } finally {
       live.connected = true;
     }

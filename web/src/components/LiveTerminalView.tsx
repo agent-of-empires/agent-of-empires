@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useReducer, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { useIsCoarsePointer } from "../hooks/useIsCoarsePointer";
-import { useLiveTerminal } from "../hooks/useLiveTerminal";
+import { frameLines, useLiveTerminal } from "../hooks/useLiveTerminal";
 import { useMobileKeyboard } from "../hooks/useMobileKeyboard";
 import { MobileTerminalToolbar } from "./MobileTerminalToolbar";
 import { TerminalComposeSheet } from "./TerminalComposeSheet";
@@ -9,7 +9,10 @@ import { MobileLiveTerminal } from "./MobileLiveTerminal";
 import { TerminalTypingBar } from "./TerminalTypingBar";
 import { ArrowJoystick } from "./ArrowJoystick";
 import { useWebSettings } from "../hooks/useWebSettings";
-import { invalidateRetainedImeContext } from "../lib/mobileKeyboardProxy";
+import { invalidateRetainedImeContext, resetHiddenInput } from "../lib/mobileKeyboardProxy";
+import { isSecretPrompt } from "../lib/secretPrompt";
+import { stripAnsi } from "../lib/ansi";
+import { cursorLineIndex } from "../lib/liveMouse";
 import { EMPTY_TYPED_LINE, typedLineEventForKeys, typedLineReducer } from "../lib/typedLine";
 import { TerminalConnectionBanners } from "./TerminalConnectionBanners";
 import { SessionErrorPanel } from "./SessionErrorPanel";
@@ -140,13 +143,31 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const { keyboardHeight, keyboardOpen } = useMobileKeyboard(inputRef);
   const [inputFocused, setInputFocused] = useState(false);
+  const keyRowShown = !readOnly && coarse && live.state.connected;
+  const [proxyFocused, setProxyFocused] = useState(false);
   const [typedLine, onTyped] = useReducer(typedLineReducer, EMPTY_TYPED_LINE);
-  // A reconnect keeps the line, as tmux does; another Session or a view-only switch starts it over.
-  const typedScope = `${session.id}:${readOnly}`;
+  const notOwner = live.state.ownerKnown && !live.state.isOwner;
+  // A reconnect keeps the line, as tmux does; another Session, a view-only switch or another window taking
+  // control starts it over.
+  const typedScope = `${session.id}:${readOnly}:${notOwner}`;
   const [typedFor, setTypedFor] = useState(typedScope);
   if (typedScope !== typedFor) {
     setTypedFor(typedScope);
     onTyped({ type: "clear" });
+  }
+  // A password prompt on the cursor row hides the bar's copy of the line. A frame without a reliable cursor keeps
+  // the last answer, so a prompt stays masked until a frame shows it gone.
+  const frame = live.state.frame;
+  const frameRows = frame?.cursor ? (frame.lines ?? frameLines(frame.content)) : null;
+  const cursorRow =
+    frame?.cursor && frameRows
+      ? (frameRows[cursorLineIndex(frameRows.length, frame.rows, frame.cursor.y)] ?? "")
+      : null;
+  const [secretPrompt, setSecretPrompt] = useState(false);
+  const atSecretPrompt = cursorRow === null ? secretPrompt : isSecretPrompt(stripAnsi(cursorRow));
+  if (atSecretPrompt !== secretPrompt) {
+    setSecretPrompt(atSecretPrompt);
+    onTyped({ type: "mask", on: atSecretPrompt });
   }
   // A new policy object revokes write admission, so only these fences replace it.
   const policyRef = useRef({ readOnly, errorHeld, sessionId: session.id, surface, terminalIndex });
@@ -173,7 +194,6 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   }, [ctrlActive]);
   const [composeOpen, setComposeOpen] = useState(false);
 
-  const notOwner = live.state.ownerKnown && !live.state.isOwner;
   const viewOnly = !readOnly && live.state.connected && notOwner;
   // Take control hides the strip first, so the claim resizes the pane once, to the grid without it.
   const { claimAfterResize } = live;
@@ -333,6 +353,19 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     setInputFocused(focused);
     onTyped({ type: "clear" });
   }, []);
+  const onProxyFocusChange = useCallback((focused: boolean) => {
+    setProxyFocused(focused);
+    onTyped({ type: "clear" });
+  }, []);
+  // What was typed at a password prompt also sits in the hidden inputs as IME context: drop it on entering and on
+  // leaving, so none of it stays in the page. Only the foreground terminal may reset App's proxy.
+  const maskedRef = useRef(false);
+  useLayoutEffect(() => {
+    if (maskedRef.current === secretPrompt) return;
+    maskedRef.current = secretPrompt;
+    if (active) invalidateRetainedImeContext(inputRef.current);
+    else if (inputRef.current) resetHiddenInput(inputRef.current);
+  }, [secretPrompt, active]);
   const { settings: webSettings } = useWebSettings();
   const openCompose = useCallback(() => flushSync(() => setComposeOpen(true)), []);
   const closeCompose = useCallback((refocusTerminal: boolean) => {
@@ -501,7 +534,11 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     if (policyRef.current.readOnly) return;
     inputRef.current?.focus();
   }, []);
-  const closeKeyboard = useCallback(() => inputRef.current?.blur(), []);
+  const closeKeyboard = useCallback(() => {
+    inputRef.current?.blur();
+    const focused = document.activeElement;
+    if (focused instanceof HTMLElement && focused.matches("[data-keyboard-proxy]")) focused.blur();
+  }, []);
 
   if (errorHeld) return <SessionErrorPanel session={session} readOnly={readOnly} />;
 
@@ -619,6 +656,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
           chatStyle={surface === "agent"}
           keyboardOpen={keyboardOpen}
           onTyped={onTyped}
+          onProxyFocusChange={onProxyFocusChange}
           inputDescription={coarse ? `Message ${session.title}` : undefined}
         />
         {!readOnly && coarse && live.state.connected && webSettings.showArrowJoystick && (
@@ -644,14 +682,15 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
           title={session.title}
           disabled={!live.state.connected}
           waiting={surface === "agent" && session.status === "Waiting"}
-          keyboardOpen={inputFocused}
+          keyboardOpen={inputFocused || proxyFocused}
           typed={typedLine}
           onOpen={openKeyboard}
           onClose={closeKeyboard}
+          bottomEdge={!keyRowShown}
         />
       )}
 
-      {!readOnly && coarse && live.state.connected && (
+      {keyRowShown && (
         <MobileTerminalToolbar
           keys={webSettings.mobileToolbarKeys}
           captureWriteAdmission={captureWriteAdmission}
