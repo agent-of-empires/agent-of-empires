@@ -239,7 +239,7 @@ impl Session {
                     if shared.adopted_turn_active.load(Ordering::Relaxed)
                         && (!self.carried_prompts.is_empty() || !self.pending_prompts.is_empty())
                     {
-                        self.pending_prompts.push_back(prompt);
+                        self.defer_to_carrier(prompt);
                         continue;
                     }
                     if self.run_prompt(prompt).await? {
@@ -365,6 +365,17 @@ impl Session {
             }
         }
         Ok(())
+    }
+
+    /// Moves a prompt queued behind the adopted turn to the shared carrier, so a
+    /// second restart still sees it. Tokens are per client, so it loses its own.
+    fn defer_to_carrier(&mut self, mut prompt: PromptInput) {
+        prompt.token = 0;
+        let mut deferred: Vec<_> = self.pending_prompts.drain(..).collect();
+        deferred.push(prompt);
+        if let Err(deferred) = self.carried_prompts.try_extend(deferred) {
+            self.pending_prompts.extend(deferred);
+        }
     }
 
     /// Ends an adopted turn with the runner's reported outcome. Returns `false`

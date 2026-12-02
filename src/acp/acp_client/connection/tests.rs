@@ -238,6 +238,17 @@ async fn cancel_under_flood() {
 /// new prompt sent meanwhile queues behind the carried one.
 #[tokio::test]
 async fn a_carried_prompt_waits_for_the_adopted_turn_to_settle() {
+    adopted_turn_with_carried_prompt(false).await;
+}
+
+/// A prompt queued behind the adopted turn lives on the shared carrier, so a
+/// second restart that takes it leaves nothing for this worker to send.
+#[tokio::test]
+async fn a_prompt_deferred_during_an_adopted_turn_is_taken_by_a_second_restart() {
+    adopted_turn_with_carried_prompt(true).await;
+}
+
+async fn adopted_turn_with_carried_prompt(second_restart: bool) {
     use super::super::lifecycle::TerminalClaim;
     use crate::acp::control_protocol::{self, ControlBody, PromptOutcome};
 
@@ -382,6 +393,15 @@ async fn a_carried_prompt_waits_for_the_adopted_turn_to_settle() {
         log.lock().unwrap().is_empty(),
         "a new prompt must not supersede the adopted turn"
     );
+    let held = carried.take();
+    assert_eq!(
+        held.iter().map(PromptInput::text).collect::<Vec<_>>(),
+        ["b", "c"]
+    );
+    assert_eq!(held[1].token, 0);
+    if !second_restart {
+        carried.extend(held);
+    }
     let complete = |id| ControlBody::PromptCompleted {
         prompt_req_id: id,
         outcome: PromptOutcome::Completed {
@@ -392,6 +412,35 @@ async fn a_carried_prompt_waits_for_the_adopted_turn_to_settle() {
     control_protocol::write_frame(&mut *write.lock().await, &complete(7))
         .await
         .unwrap();
+    if second_restart {
+        let stopped = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Event::Stopped { .. } =
+                    event_rx.recv().await.expect("the connection is alive")
+                {
+                    break;
+                }
+            }
+        })
+        .await;
+        stopped.expect("the adopted turn ends");
+        let (flushed_tx, flushed_rx) = oneshot::channel();
+        cmd_tx
+            .send(ClientCmd::FlushForTest(flushed_tx))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), flushed_rx)
+            .await
+            .expect("the loop keeps serving commands")
+            .unwrap();
+        cmd_tx.send(ClientCmd::Shutdown).await.unwrap();
+        connection.await.unwrap();
+        let _ = done_tx.send(());
+        drop(write);
+        peer.abort();
+        assert_eq!(*log.lock().unwrap(), ["adopted turn completed"]);
+        return;
+    }
     tokio::time::timeout(Duration::from_secs(10), sent_rx.recv())
         .await
         .expect("the carried prompt is sent once the adopted turn settles");
