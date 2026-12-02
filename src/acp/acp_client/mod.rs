@@ -163,7 +163,8 @@ fn launch_profile(agent_key: &str, degraded: bool) -> &'static agent_profiles::A
 /// Resources and turn ownership survive replacement of the control connection.
 struct SessionState {
     /// Roots pinned once per session. `AcpClient::spawn` and `resume` pin them
-    /// before the agent runs, and each pin re-checks the recorded root identity.
+    /// before the agent runs; `verify_fs_root` rechecks the recorded root identity
+    /// on every launch and reattach.
     fs_roots: std::sync::OnceLock<FsPolicy>,
     terminals: TerminalManager,
     terminal_claim: Arc<TerminalClaim>,

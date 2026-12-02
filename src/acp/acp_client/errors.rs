@@ -26,7 +26,7 @@ pub enum AcpError {
     #[error("proxy launch config: {0}")]
     ProxyLaunchConfig(String),
     /// An fs root no longer opens the directory the sandbox container was created against.
-    #[error("fs root {path} is not the directory this session's container was created against; use Recreate container to rebuild it")]
+    #[error("fs root {path} is not the directory this session's container was created against; recreate it from the web dashboard (More > Recreate container)")]
     FsRootIdentityMismatch { path: PathBuf },
     #[error("transport error: {0}")]
     Transport(String),
