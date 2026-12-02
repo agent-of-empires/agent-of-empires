@@ -1,6 +1,6 @@
 // #1189: resolved theme payloads repaint the dashboard's CSS variables.
 
-import { test, expect } from "./helpers/mockedTest";
+import { test, expect, installDefaultMocks } from "./helpers/mockedTest";
 
 interface ResolvedThemePayload {
   name: string;
@@ -155,6 +155,7 @@ test("a theme picked in one window repaints another open window without navigati
   await page.goto("/");
   await expect.poll(() => readCssVar(page, "--color-surface-850")).toBe("#1c1c1e");
   const other = await context.newPage();
+  await installDefaultMocks(other);
   await stubTheme(other, { dracula: dracula() }, zinc("#1c1c20"));
   await other.goto("/");
   await expect.poll(() => readCssVar(other, "--color-surface-850")).toBe("#1c1c20");
