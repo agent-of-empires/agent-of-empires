@@ -149,56 +149,141 @@ test('run gathers live facts', async () => {
   }
 });
 
-test('rerun picks only the trusted guard job', async () => {
+test('needsGuard', () => {
+  const at = t => `2026-12-02T0${t}:00:00Z`;
+  const run = (status, startedAt, headSha = head) => ({ status, startedAt, headSha });
+  for (const [name, facts, reason] of [
+    ['no guard on head', { guardRuns: [] }, 'missing'],
+    ['guard only on an old head', { guardRuns: [run('COMPLETED', at(1), old)] }, 'missing'],
+    ['review after the guard started', { latestReviewAt: at(2), guardRuns: [run('COMPLETED', at(1))] }, 'stale'],
+    ['guard started after the review', { latestReviewAt: at(1), guardRuns: [run('COMPLETED', at(2))] }, null],
+    ['newest of several guards counts', { latestReviewAt: at(2),
+      guardRuns: [run('COMPLETED', at(1)), run('COMPLETED', at(3))] }, null],
+    ['no reviews', { latestReviewAt: null, guardRuns: [run('COMPLETED', at(1))] }, null],
+    ['running guard is left alone', { latestReviewAt: at(2), guardRuns: [run('IN_PROGRESS', at(1))] }, null],
+    ['draft', { isDraft: true, guardRuns: [] }, null],
+  ]) assert.equal(guard.needsGuard({ isDraft: false, headRefOid: head, latestReviewAt: null, ...facts }), reason, name);
+});
+
+test('rerun keeps a trusted guard result on the head', async () => {
+  const guardPath = '.github/workflows/self-merge-guard.yml';
   const runs = {
     1: { path: '.github/workflows/spoof.yml', event: 'pull_request' },
-    2: { path: '.github/workflows/self-merge-guard.yml', event: 'pull_request_target' },
-    3: { path: '.github/workflows/self-merge-guard.yml', event: 'pull_request' },
+    2: { path: guardPath, event: 'pull_request_target' },
+    3: { path: guardPath, event: 'pull_request' },
   };
+  const stale = { latestReviewAt: '2026-12-02T02:00:00Z', startedAt: '2026-12-02T01:00:00Z' };
+  const fresh = { latestReviewAt: '2026-12-02T01:00:00Z', startedAt: '2026-12-02T02:00:00Z' };
+  const relay = { event: 'workflow_run', workflow: 'Self-merge guard relay' };
+  const ci = { event: 'workflow_run', workflow: 'CI' };
+  const sweep = { event: 'schedule' };
   const cases = [
-    { name: 'skips spoof, reruns trusted', checks: [{ id: 10, run: 1 }, { id: 20, run: 2 }], rerun: [20] },
-    { name: 'skips PR-run copy of the guard', checks: [{ id: 30, run: 3 }], rerun: [] },
-    { name: 'waits for a running guard run', checks: [{ id: 20, run: 2, status: 'in_progress', finishes: 2 }], rerun: [20], polls: 2 },
-    { name: 'gives up after the deadline', checks: [{ id: 20, run: 2, status: 'in_progress', finishes: 99 }], rerun: [], failed: true },
-    { name: 'other app', checks: [{ id: 20, run: 2, app: 'evil' }], rerun: [] },
-    { name: 'none', checks: [], rerun: [] },
+    { name: 'skips spoof, reruns trusted', ...relay, checks: [{ id: 20, run: 2 }, { id: 10, run: 1 }], rerun: [20] },
+    { name: 'posts when only a PR-run copy exists', ...relay, checks: [{ id: 30, run: 3 }], posted: ['failure'] },
+    { name: 'posts when no guard ran', ...relay, checks: [], posted: ['failure'] },
+    { name: 'posts a pass', ...relay, checks: [], approved: true, posted: ['success'] },
+    { name: 'reposts over its own result', ...relay, checks: [{ id: 40, posted: true }, { id: 20, run: 2 }], posted: ['failure'] },
+    { name: 'skips a foreign API check', ...relay, checks: [{ id: 50, foreign: true }, { id: 20, run: 2 }], rerun: [20] },
+    { name: 'other app ignored', ...relay, checks: [{ id: 20, run: 2, app: 'evil' }], posted: ['failure'] },
+    { name: 'waits for a running guard run', ...relay, checks: [{ id: 20, run: 2, busy: 2 }], rerun: [20], polls: 2 },
+    { name: 'waits for a newer attempt', ...relay, checks: [{ id: 20, run: 2, attemptBehind: 1 }], rerun: [20], polls: 1 },
+    { name: 'retries a superseded attempt', ...relay, checks: [{ id: 20, run: 2, refuse: 1 }], rerun: [20], polls: 1 },
+    { name: 'gives up after the deadline', ...relay, checks: [{ id: 20, run: 2, busy: 99 }], warned: true },
+    { name: 'no PR at the head', ...relay, prHead: old, checks: [{ id: 20, run: 2 }] },
+    { name: 'CI refreshes a stale head', ...ci, ...stale, checks: [{ id: 20, run: 2 }], rerun: [20] },
+    { name: 'CI leaves a current head', ...ci, ...fresh, checks: [{ id: 20, run: 2 }] },
+    { name: 'CI posts for a head without a guard', ...ci, ...fresh, checks: [], posted: ['failure'] },
+    { name: 'sweep refreshes a stale head', ...sweep, ...stale, checks: [{ id: 20, run: 2 }], rerun: [20] },
+    { name: 'sweep skips drafts', ...sweep, draft: true, checks: [] },
+    { name: 'sweep does not wait on a busy run', ...sweep, ...stale, checks: [{ id: 20, run: 2, refuse: 1 }] },
   ];
-  for (const { name, checks, rerun, polls = 0, failed = false } of cases) {
+  for (const { name, event, workflow, checks, prHead = head, draft = false, approved = false,
+    latestReviewAt = null, startedAt = '2026-12-02T01:00:00Z', rerun = [], posted = [], polls = 0,
+    warned = false } of cases) {
     const rerunJobs = [];
+    const posts = [];
     let clock = 0;
     let slept = 0;
-    let message = null;
+    let warning = null;
     const reads = {};
-    // Jobs always report completed; only their run may still be open.
+    const refusals = {};
+    const byJob = id => checks.find(c => c.id === id);
     const workflowRun = runId => {
       const c = checks.find(x => x.run === runId);
       reads[runId] = (reads[runId] ?? 0) + 1;
-      const done = !c?.status || reads[runId] > c.finishes;
-      return { id: runId, ...runs[runId], status: done ? 'completed' : c.status };
+      const done = !c.busy || reads[runId] > c.busy;
+      const attempt = 1 + (c.attemptBehind && reads[runId] <= c.attemptBehind ? 1 : 0);
+      return { id: runId, ...runs[runId], status: done ? 'completed' : 'in_progress', run_attempt: attempt };
+    };
+    const prNode = {
+      number: 1, isDraft: draft, headRefOid: prHead,
+      reviews: { nodes: latestReviewAt ? [{ submittedAt: latestReviewAt }] : [] },
+      commits: { nodes: [{ commit: { oid: prHead, checkSuites: { nodes: checks.length
+        ? [{ checkRuns: { nodes: [{ status: 'COMPLETED', startedAt }] } }] : [] } } }] },
     };
     const github = {
       rest: {
-        checks: { listForRef: () => {} },
+        pulls: {
+          list: () => {}, listReviews: () => {}, listFiles: () => {},
+          get: async () => ({ data: { user: { login: 'dave' }, title: 'fix: x', head: { sha: prHead }, changed_files: 1 } }),
+        },
+        repos: { getCollaboratorPermissionLevel: async () => ({ data: { permission: 'write' } }) },
+        checks: {
+          listForRef: () => {},
+          create: async args => {
+            assert.equal(args.head_sha, head);
+            assert.equal(args.external_id, 'self-merge-guard-posted');
+            posts.push(args.conclusion);
+          },
+        },
         actions: {
-          getJobForWorkflowRun: async ({ job_id }) =>
-            ({ data: { id: job_id, run_id: checks.find(c => c.id === job_id).run, status: 'completed' } }),
+          getJobForWorkflowRun: async ({ job_id }) => {
+            const c = byJob(job_id);
+            if (c.posted || c.foreign) throw Object.assign(new Error('Not Found'), { status: 404 });
+            return { data: { id: job_id, run_id: c.run, run_attempt: 1 } };
+          },
           getWorkflowRun: async ({ run_id }) => ({ data: workflowRun(run_id) }),
-          reRunJobForWorkflowRun: async ({ job_id }) => { rerunJobs.push(job_id); },
+          reRunJobForWorkflowRun: async ({ job_id }) => {
+            const c = byJob(job_id);
+            refusals[job_id] = (refusals[job_id] ?? 0) + 1;
+            if (c.refuse && refusals[job_id] <= c.refuse) {
+              throw new Error('Only jobs from the current attempt can be re-run');
+            }
+            rerunJobs.push(job_id);
+          },
         },
       },
-      paginate: async (_fn, args) => {
+      paginate: async (fn, args) => {
+        if (fn === github.rest.pulls.list) return [{ number: 1, head: { sha: prHead } }];
+        if (fn === github.rest.pulls.listFiles) return [{ filename: 'src/main.rs' }];
+        if (fn === github.rest.pulls.listReviews) return approved ? [review('alice', 'APPROVED')] : [];
         assert.equal(args.ref, head);
         assert.equal(args.check_name, 'Self-merge guard');
-        return checks.map(c => ({ id: c.id, app: { slug: c.app ?? 'github-actions' } }));
+        assert.equal(args.filter, 'all');
+        return checks.map(c => ({ id: c.id, app: { slug: c.app ?? 'github-actions' },
+          external_id: c.posted ? 'self-merge-guard-posted' : 'job' }));
+      },
+      graphql: async query => {
+        if (query.includes('reviewThreads')) {
+          return { repository: { pullRequest: { reviewDecision: approved ? 'APPROVED' : 'REVIEW_REQUIRED',
+            reviewThreads: { nodes: [], pageInfo: { hasNextPage: false } } } } };
+        }
+        if (query.includes('pullRequests(')) {
+          return { repository: { pullRequests: { nodes: [prNode], pageInfo: { hasNextPage: false } } } };
+        }
+        return { repository: { pullRequest: prNode } };
       },
     };
-    const context = { repo: { owner: 'o', repo: 'r' }, payload: { workflow_run: { head_sha: head } } };
+    const context = { eventName: event, repo: { owner: 'o', repo: 'r' },
+      payload: event === 'schedule' ? {} : { workflow_run: { head_sha: head, name: workflow } } };
     await guard.rerun({
-      github, context, core: { info() {}, setFailed: m => { message = m; } },
+      github, context, codeowners,
+      core: { info() {}, warning: m => { warning = m; }, setFailed: m => assert.fail(m) },
       sleep: async ms => { slept++; clock += ms; }, now: () => clock,
     });
     assert.deepEqual(rerunJobs, rerun, name);
-    assert.equal(message !== null, failed, name);
-    if (!failed) assert.equal(slept, polls, name);
+    assert.deepEqual(posts, posted, name);
+    assert.equal(warning !== null, warned, name);
+    if (!warned) assert.equal(slept, polls, name);
   }
 });

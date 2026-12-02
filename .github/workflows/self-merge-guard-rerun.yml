@@ -1,26 +1,46 @@
 name: Self-merge guard rerun
 
+# Keeps a current Self-merge guard result on every open PR head; see rerun()
+# in .github/scripts/self-merge-guard.cjs. The sweep covers events that never
+# reach the relay, such as reviews on a PR whose test merge commit predates
+# the relay workflow.
+
 on:
   # Default-branch code only; reads no artifacts or PR code.
   workflow_run: # zizmor: ignore[dangerous-triggers]
-    workflows: [Self-merge guard relay]
+    workflows: [Self-merge guard relay, CI]
     types: [completed]
+  schedule:
+    - cron: '*/20 * * * *'
 
 permissions:
   contents: read
   actions: write
-  checks: read
+  checks: write
+  pull-requests: read
+
+# One run per head at a time, so two re-runs cannot race for one attempt.
+concurrency:
+  group: self-merge-guard-rerun-${{ github.event.workflow_run.head_sha || 'sweep' }}
+  cancel-in-progress: false
 
 jobs:
   rerun:
     name: Re-run self-merge guard
+    if: >-
+      github.event_name == 'schedule' ||
+      github.event.workflow_run.event == 'pull_request' ||
+      github.event.workflow_run.event == 'pull_request_review'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-          sparse-checkout: .github/scripts
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/scripts/
+            /.github/CODEOWNERS
       - uses: actions/github-script@v9.0.0
         with:
           script: |

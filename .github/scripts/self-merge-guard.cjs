@@ -14,6 +14,10 @@ const LANE_EXCLUDED_TEAMS = ['@agent-of-empires/protected', '@agent-of-empires/r
 // configs decide what the required bot reviews look at.
 const GUARDED_PATHS = ['.github/workflows/self-merge-guard', '.github/scripts/self-merge-guard',
   '.github/rulesets/', '.github/CODEOWNERS', '.coderabbit.yaml', '.tessl-code-review.yml'];
+const RELAY_NAME = 'Self-merge guard relay';
+const ACTIONS_APP_ID = 15368;
+// Marks results the rerun workflow posts for heads without a guard job.
+const POSTED_ID = 'self-merge-guard-posted';
 const RERUN_DEADLINE_MS = 4 * 60 * 1000;
 const RERUN_POLL_MS = 10 * 1000;
 const DECISIONS = ['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'];
@@ -121,16 +125,9 @@ async function reviewState(github, context, number) {
   return { reviewDecision, unresolvedThreads };
 }
 
-// `codeowners` defaults to the trusted base checkout's copy.
-async function run({ github, context, core, codeowners = fs.readFileSync('.github/CODEOWNERS', 'utf8') }) {
-  const number = context.eventName === 'merge_group'
-    ? queuedPr(context.payload.merge_group.head_ref)
-    : context.payload.pull_request.number;
-  if (number === null) {
-    core.setFailed(`Unrecognized merge group ref ${context.payload.merge_group.head_ref}`);
-    return;
-  }
-  // Read live state: a re-run reuses the original event payload.
+
+// Evaluates PR `number` from live state; a re-run reuses the original payload.
+async function check(github, context, number, codeowners) {
   const params = { ...context.repo, pull_number: number, per_page: 100 };
   const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: number });
   const reviews = await github.paginate(github.rest.pulls.listReviews, params);
@@ -159,6 +156,21 @@ async function run({ github, context, core, codeowners = fs.readFileSync('.githu
     codeowners,
     ...await reviewState(github, context, number),
   });
+  return { pr, failures };
+}
+
+const readCodeowners = () => fs.readFileSync('.github/CODEOWNERS', 'utf8');
+
+// `codeowners` defaults to the trusted base checkout's copy.
+async function run({ github, context, core, codeowners = readCodeowners() }) {
+  const number = context.eventName === 'merge_group'
+    ? queuedPr(context.payload.merge_group.head_ref)
+    : context.payload.pull_request.number;
+  if (number === null) {
+    core.setFailed(`Unrecognized merge group ref ${context.payload.merge_group.head_ref}`);
+    return;
+  }
+  const { failures } = await check(github, context, number, codeowners);
   if (failures.length) {
     core.setFailed(`${CHECK_NAME} not satisfied:\n- ${failures.join('\n- ')}`);
   } else {
@@ -166,36 +178,177 @@ async function run({ github, context, core, codeowners = fs.readFileSync('.githu
   }
 }
 
-// Re-runs the trusted guard job on the reviewed head. Same-named check runs
-// from other workflows are skipped by path and event.
-async function rerun({ github, context, core, sleep = ms => new Promise(r => setTimeout(r, ms)), now = Date.now }) {
-  const ref = context.payload.workflow_run.head_sha;
-  const checks = await github.paginate(github.rest.checks.listForRef, {
-    ...context.repo, ref, check_name: CHECK_NAME, filter: 'latest', per_page: 100,
-  });
-  for (const check of checks) {
-    if (check.app?.slug !== 'github-actions') continue;
-    // An Actions job's id is its check run's id.
-    const { data: job } = await github.rest.actions.getJobForWorkflowRun({ ...context.repo, job_id: check.id });
-    const { data: guardRun } = await github.rest.actions.getWorkflowRun({ ...context.repo, run_id: job.run_id });
-    if (guardRun.path !== WORKFLOW_PATH || guardRun.event !== 'pull_request_target') continue;
-    // A running guard may have read reviews before this one landed. Wait for
-    // its run, not just the job: GitHub refuses re-runs while the run is open.
-    let current = guardRun;
-    const deadline = now() + RERUN_DEADLINE_MS;
-    while (current.status !== 'completed') {
-      if (now() >= deadline) {
-        core.setFailed(`Guard run ${guardRun.id} did not finish; re-run the guard job by hand.`);
-        return;
-      }
-      await sleep(RERUN_POLL_MS);
-      ({ data: current } = await github.rest.actions.getWorkflowRun({ ...context.repo, run_id: job.run_id }));
-    }
-    await github.rest.actions.reRunJobForWorkflowRun({ ...context.repo, job_id: job.id });
-    core.info(`Re-ran guard job ${job.id} for ${ref}.`);
-    return;
-  }
-  core.info(`No trusted guard job found for ${ref}.`);
+// Whether an open PR needs a fresh guard result: none on its head, or every
+// one started before its latest review. A running guard will be revisited.
+function needsGuard({ isDraft, headRefOid, latestReviewAt, guardRuns }) {
+  if (isDraft) return null;
+  const runs = guardRuns.filter(r => r.headSha === headRefOid);
+  if (!runs.length) return 'missing';
+  if (runs.some(r => r.status !== 'COMPLETED')) return null;
+  const started = Math.max(...runs.map(r => Date.parse(r.startedAt)));
+  return latestReviewAt && Date.parse(latestReviewAt) > started ? 'stale' : null;
 }
 
-module.exports = Object.assign(run, { evaluate, queuedPr, ownersOf, rerun });
+const PR_FIELDS = `
+  number isDraft headRefOid
+  reviews(last: 1) { nodes { submittedAt } }
+  commits(last: 1) { nodes { commit { oid
+    checkSuites(first: 50, filterBy: { appId: ${ACTIONS_APP_ID} }) { nodes {
+      checkRuns(last: 1, filterBy: { checkName: "${CHECK_NAME}" }) { nodes { status startedAt } }
+    } }
+  } } }`;
+
+function guardFacts(node) {
+  const commit = node.commits.nodes[0]?.commit;
+  return {
+    number: node.number,
+    isDraft: node.isDraft,
+    headRefOid: node.headRefOid,
+    latestReviewAt: node.reviews.nodes[0]?.submittedAt ?? null,
+    guardRuns: (commit?.checkSuites.nodes ?? []).flatMap(s => s.checkRuns.nodes)
+      .map(r => ({ ...r, headSha: commit.oid })),
+  };
+}
+
+async function openPrFacts(github, context) {
+  const facts = [];
+  let cursor = null;
+  do {
+    const { repository } = await github.graphql(`
+      query($owner: String!, $repo: String!, $cursor: String) {
+        repository(owner: $owner, name: $repo) {
+          pullRequests(states: OPEN, first: 50, after: $cursor) {
+            nodes { ${PR_FIELDS} }
+            pageInfo { hasNextPage endCursor }
+          }
+        }
+      }`, { ...context.repo, cursor });
+    const { nodes, pageInfo } = repository.pullRequests;
+    facts.push(...nodes.map(guardFacts));
+    cursor = pageInfo.hasNextPage ? pageInfo.endCursor : null;
+  } while (cursor);
+  return facts;
+}
+
+// The newest guard result on `sha` this workflow trusts: a pull_request_target
+// job of the guard workflow, or a result `post` wrote. Same-named runs from
+// other workflows are skipped.
+async function trustedGuard(github, context, sha) {
+  const checks = await github.paginate(github.rest.checks.listForRef, {
+    ...context.repo, ref: sha, check_name: CHECK_NAME, filter: 'all', per_page: 100,
+  });
+  for (const check of checks.sort((a, b) => b.id - a.id)) {
+    if (check.app?.slug !== 'github-actions') continue;
+    if (check.external_id === POSTED_ID) return { posted: check };
+    // An Actions job's id is its check run's id.
+    let job;
+    try {
+      ({ data: job } = await github.rest.actions.getJobForWorkflowRun({ ...context.repo, job_id: check.id }));
+    } catch (error) {
+      if (error.status === 404) continue;
+      throw error;
+    }
+    const { data: run } = await github.rest.actions.getWorkflowRun({ ...context.repo, run_id: job.run_id });
+    if (run.path === WORKFLOW_PATH && run.event === 'pull_request_target') return { job, run };
+  }
+  return {};
+}
+
+// Publishes a trusted result for a head no guard job has run on, such as a
+// PR opened before the guard existed or one whose events run stale workflows.
+async function post(github, context, core, number, sha, codeowners) {
+  const { pr, failures } = await check(github, context, number, codeowners);
+  if (pr.head.sha !== sha) {
+    core.info(`PR #${number} moved past ${sha}; its push runs the guard.`);
+    return;
+  }
+  await github.rest.checks.create({
+    ...context.repo,
+    name: CHECK_NAME,
+    head_sha: sha,
+    external_id: POSTED_ID,
+    status: 'completed',
+    conclusion: failures.length ? 'failure' : 'success',
+    output: failures.length
+      ? { title: `${CHECK_NAME} not satisfied`, summary: failures.map(f => `- ${f}`).join('\n') }
+      : { title: `${CHECK_NAME} satisfied`, summary: 'Evaluated by the self-merge guard rerun workflow.' },
+  });
+  core.info(`Posted ${CHECK_NAME} for #${number} at ${sha}.`);
+}
+
+// Gives `sha` a guard result that read the current reviews. GitHub refuses
+// re-runs while the run is open or of a superseded attempt, so with `wait`
+// this polls until the newest trusted job can be re-run; without it, a busy
+// run is left to the next sweep.
+async function refresh({ github, context, core, number, sha, wait, codeowners, sleep, now }) {
+  const deadline = now() + RERUN_DEADLINE_MS;
+  for (;;) {
+    const { job, run } = await trustedGuard(github, context, sha);
+    if (!job) {
+      await post(github, context, core, number, sha, codeowners);
+      return;
+    }
+    if (run.status === 'completed' && job.run_attempt === run.run_attempt) {
+      try {
+        await github.rest.actions.reRunJobForWorkflowRun({ ...context.repo, job_id: job.id });
+        core.info(`Re-ran guard job ${job.id} for #${number} at ${sha}.`);
+        return;
+      } catch (error) {
+        if (!/current attempt|already running|cannot be re-?run/i.test(error.message)) throw error;
+      }
+    }
+    if (!wait) {
+      core.info(`Guard run ${run.id} for #${number} is busy; the next sweep revisits it.`);
+      return;
+    }
+    if (now() >= deadline) {
+      core.warning(`Guard run ${run.id} for #${number} did not settle; the next sweep revisits it.`);
+      return;
+    }
+    await sleep(RERUN_POLL_MS);
+  }
+}
+
+async function prFacts(github, context, number) {
+  const { repository } = await github.graphql(`
+    query($owner: String!, $repo: String!, $number: Int!) {
+      repository(owner: $owner, name: $repo) { pullRequest(number: $number) { ${PR_FIELDS} } }
+    }`, { ...context.repo, number });
+  return guardFacts(repository.pullRequest);
+}
+
+// Entry point of self-merge-guard-rerun.yml. A relay run means a review
+// changed, so its head is always refreshed; a CI run or the sweep refreshes
+// only heads `needsGuard` selects.
+async function rerun({ github, context, core, codeowners = readCodeowners(),
+  sleep = ms => new Promise(r => setTimeout(r, ms)), now = Date.now }) {
+  const opts = { github, context, core, codeowners, sleep, now };
+  if (context.eventName === 'schedule') {
+    const errors = [];
+    for (const facts of await openPrFacts(github, context)) {
+      const reason = needsGuard(facts);
+      if (!reason) continue;
+      core.info(`#${facts.number}: guard result ${reason} at ${facts.headRefOid}.`);
+      try {
+        await refresh({ ...opts, number: facts.number, sha: facts.headRefOid, wait: false });
+      } catch (error) {
+        errors.push(`#${facts.number}: ${error.message}`);
+      }
+    }
+    if (errors.length) core.setFailed(`Sweep failed for:\n- ${errors.join('\n- ')}`);
+    return;
+  }
+  const { head_sha: sha, name } = context.payload.workflow_run;
+  const prs = await github.paginate(github.rest.pulls.list, { ...context.repo, state: 'open', per_page: 100 });
+  const matching = prs.filter(pr => pr.head.sha === sha);
+  if (!matching.length) core.info(`No open PR has head ${sha}.`);
+  for (const { number } of matching) {
+    if (name !== RELAY_NAME && !needsGuard(await prFacts(github, context, number))) {
+      core.info(`#${number} has a current guard result at ${sha}.`);
+      continue;
+    }
+    await refresh({ ...opts, number, sha, wait: true });
+  }
+}
+
+module.exports = Object.assign(run, { evaluate, queuedPr, ownersOf, needsGuard, rerun });
