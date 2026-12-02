@@ -127,7 +127,8 @@ login in `analysis`.
 List every open groom-ready finding after steps 1 to 3:
 `tessl finding list --project $PROJECT --tag groom-ready --state open --json`,
 following `--after` cursors. Also list the findings for a maintainer: open
-findings, not tagged `groom-ready`, whose last analysis line that starts
+findings, not tagged `groom-ready`, `access` or `codeql-review` and not
+describing a security vulnerability, whose last analysis line that starts
 with `Triage ` reads `Triage <date>: for a person - <reason>`. The
 findings-triage loop writes that line. Read them with
 `tessl finding list --project $PROJECT --state open --json`, following
