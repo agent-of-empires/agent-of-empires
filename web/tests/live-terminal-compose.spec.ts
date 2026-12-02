@@ -155,13 +155,22 @@ test.describe("Live terminal mobile controls", () => {
         const below = [...document.querySelectorAll("[data-terminal-toolbar], [data-live-control-strip]")].map(
           (bar) => bar.getBoundingClientRect().top,
         );
-        return { leftGap: own.left - area.left, bottom: own.bottom, areaBottom: area.bottom, below };
+        return {
+          leftGap: own.left - area.left,
+          top: own.top,
+          bottom: own.bottom,
+          areaTop: area.top,
+          areaBottom: area.bottom,
+          below,
+        };
       });
       return { ...r, clearOfBars: r.below.every((top) => r.bottom <= top) };
     };
     await expect.poll(async () => (await placed()).leftGap).toBe(8);
     const dropped = await placed();
-    expect(dropped.bottom).toBeLessThanOrEqual(dropped.areaBottom);
+    // Dropped below the area, it rests on the left side's floor: an 8px gap above the area's bottom.
+    expect(dropped.areaBottom - dropped.bottom).toBe(8);
+    expect(dropped.top).toBeGreaterThanOrEqual(dropped.areaTop);
     expect(dropped.below.length).toBeGreaterThan(0);
     expect(dropped.clearOfBars).toBe(true);
 

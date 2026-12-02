@@ -209,9 +209,13 @@ export function ArrowJoystick({ onArrow }: { onArrow: (sequence: string) => void
     if (originRef.current?.pointerId === e.pointerId) endGesture();
   };
 
-  // Before the first measure, the stored spot from the corner; the box is measured on mount.
+  // Before the first measure, the stored spot from the corner; the box is measured on mount. A pad being moved is
+  // drawn inside the area, which can shrink mid-move when the soft keyboard opens.
+  const inside = (value: number, size: number) => Math.max(0, Math.min(size - JOYSTICK_SIZE_PX, value));
   const position =
-    drag ?? (box ? placeJoystick(spot, box) : { [spot.side]: JOYSTICK_EDGE_GAP_PX, bottom: spot.bottom });
+    drag && box
+      ? { left: inside(drag.left, box.width), top: inside(drag.top, box.height) }
+      : (drag ?? (box ? placeJoystick(spot, box) : { [spot.side]: JOYSTICK_EDGE_GAP_PX, bottom: spot.bottom }));
 
   return (
     <div

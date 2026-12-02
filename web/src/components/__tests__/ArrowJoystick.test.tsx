@@ -320,6 +320,17 @@ describe("ArrowJoystick placement", () => {
     expect(j.onArrow).not.toHaveBeenCalled();
   });
 
+  it("a pad being moved stays inside an area that shrinks mid-move", () => {
+    const j = mountPlaced();
+    j.down();
+    j.wait(JOYSTICK_LONG_PRESS_MS);
+    expect(j.place()).toEqual({ left: 334, top: 392 });
+    j.resize(300);
+    expect(j.place()).toEqual({ left: 334, top: 252 });
+    j.move(-100, 900);
+    expect(j.place()).toEqual({ left: 0, top: 252 });
+  });
+
   it("on release it snaps to the nearer side at the dropped height, and remembers it", () => {
     const j = mountPlaced();
     j.down();
