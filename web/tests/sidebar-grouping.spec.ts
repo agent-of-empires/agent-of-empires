@@ -310,7 +310,7 @@ test.describe("sidebar view menu and Groups slices (#5896)", () => {
     await expect(item("sidebar-view-group-project")).toBeFocused();
     await expect(item("sidebar-view-group-project")).toHaveAttribute("tabindex", "-1");
 
-    // One View options menu holds grouping, sorting and the filter; the arrows walk all of it.
+    // One List options menu holds grouping, sorting and the filter; the arrows walk all of it.
     await page.keyboard.press("ArrowDown");
     await expect(item("sidebar-view-group-group")).toBeFocused();
     await page.keyboard.press("End");
