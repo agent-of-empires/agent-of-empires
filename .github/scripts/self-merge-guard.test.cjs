@@ -49,12 +49,17 @@ test('evaluate', () => {
     { name: 'scoped test passes', facts: { title: 'test(e2e): x' }, failures: 0 },
     { name: 'docs passes', facts: { title: 'docs: x' }, failures: 0 },
     { name: 'scoped docs passes', facts: { title: 'docs(cli): x' }, failures: 0 },
-    { name: 'breaking fix fails', facts: { title: 'fix!: x' }, failures: 1 },
-    { name: 'breaking scoped test fails', facts: { title: 'test(e2e)!: x' }, failures: 1 },
-    { name: 'breaking docs fails', facts: { title: 'docs!: x' }, failures: 1 },
-    { name: 'non-lane type fails', facts: { title: 'feat: x' }, failures: 1 },
-    { name: 'prefix lookalike fails', facts: { title: 'fixup: x' }, failures: 1 },
-    { name: 'other lookalikes fail', facts: { title: 'tests: x' }, failures: 1 },
+    { name: 'breaking fix is outside the lane', facts: { title: 'fix!: x', reviews: [] }, failures: 0 },
+    { name: 'breaking scoped test is outside the lane', facts: { title: 'test(e2e)!: x', reviews: [] }, failures: 0 },
+    { name: 'breaking docs is outside the lane', facts: { title: 'docs!: x', reviews: [] }, failures: 0 },
+    { name: 'non-lane type passes', facts: { title: 'feat: x', reviews: [] }, failures: 0 },
+    { name: 'prefix lookalike passes', facts: { title: 'fixup: x', reviews: [] }, failures: 0 },
+    { name: 'other lookalikes pass', facts: { title: 'tests: x', reviews: [] }, failures: 0 },
+    { name: 'non-lane with changes requested and no approval passes',
+      facts: { title: 'feat: x', reviews: [review('carol', 'CHANGES_REQUESTED')], unresolvedThreads: 2, files: ['Cargo.toml'] },
+      failures: 0 },
+    { name: 'lane PR missing a bot review fails with the bot named',
+      facts: { reviews: [bots[0]] }, failures: 1, message: /tessl-reviewer\[bot\] has no standing review/ },
     { name: 'stale bot review fails', facts: { reviews: [bots[0], review('tessl-reviewer[bot]', 'COMMENTED', old)] }, failures: 1 },
     { name: 'dismissed bot review fails', facts: { reviews: [bots[0], review('tessl-reviewer[bot]', 'DISMISSED')] }, failures: 1 },
     { name: 'bot changes requested fails', facts: { reviews: [bots[0], bots[1], review('tessl-reviewer[bot]', 'CHANGES_REQUESTED')] }, failures: 1 },
@@ -71,29 +76,54 @@ test('evaluate', () => {
     { name: 'truncated file list fails', facts: { listedFiles: 3000, changedFiles: 3001 }, failures: 1 },
     { name: 'approval passes a truncated file list',
       facts: { ...approval, listedFiles: 3000, changedFiles: 3001 }, failures: 0 },
-    { name: 'approval passes non-lane title, threads and protected paths',
-      facts: { ...approval, title: 'feat: x', unresolvedThreads: 3, files: ['Cargo.toml'] }, failures: 0 },
-    { name: 'approval needs the ruleset decision', facts: { ...approval, title: 'feat: x', reviewDecision: 'REVIEW_REQUIRED' }, failures: 3 },
+    { name: 'approval passes threads and protected paths',
+      facts: { ...approval, unresolvedThreads: 3, files: ['Cargo.toml'] }, failures: 0 },
+    { name: 'approval needs the ruleset decision', facts: { ...approval, reviewDecision: 'REVIEW_REQUIRED' }, failures: 2 },
     { name: 'approval on old head does not count',
-      facts: { title: 'feat: x', reviewDecision: 'APPROVED', reviews: [...bots, review('alice', 'APPROVED', old)] }, failures: 1 },
+      facts: { reviewDecision: 'APPROVED', reviews: [review('alice', 'APPROVED', old)] }, failures: 2 },
     { name: 'approval without write does not count',
-      facts: { title: 'feat: x', reviewDecision: 'APPROVED', reviews: [...bots, review('bob', 'APPROVED')] }, failures: 1 },
+      facts: { reviewDecision: 'APPROVED', reviews: [review('bob', 'APPROVED')] }, failures: 2 },
     { name: 'later changes requested overrides approval',
-      facts: { title: 'feat: x', reviews: [...bots, review('alice', 'APPROVED'), review('alice', 'CHANGES_REQUESTED')] }, failures: 2 },
+      facts: { reviews: [...bots, review('alice', 'APPROVED'), review('alice', 'CHANGES_REQUESTED')] }, failures: 1 },
     { name: 'later comment keeps approval',
-      facts: { ...approval, title: 'feat: x', reviews: [review('alice', 'APPROVED'), review('alice', 'COMMENTED')] }, failures: 0 },
+      facts: { ...approval, reviews: [review('alice', 'APPROVED'), review('alice', 'COMMENTED')] }, failures: 0 },
     { name: 'approval still fails on another changes request',
       facts: { ...approval, reviews: [review('alice', 'APPROVED'), review('carol', 'CHANGES_REQUESTED')] }, failures: 1 },
-    { name: 'other author needs approval even on a lane PR', facts: { author: 'dave' }, failures: 1 },
+    { name: 'other author passes without approval', facts: { author: 'dave', reviews: [] }, failures: 0 },
     { name: 'other author passes with approval', facts: { ...approval, author: 'dave' }, failures: 0 },
+    { name: 'self-merger enqueuing a non-lane PR needs approval',
+      facts: { author: 'dave', reviews: [], enqueuer: 'Seluj78' }, failures: 1, message: /code-owner approval/ },
+    { name: 'another enqueuer passes a non-lane PR', facts: { author: 'dave', reviews: [], enqueuer: 'njbrake' }, failures: 0 },
+    { name: 'no enqueuer passes a non-lane PR', facts: { author: 'dave', reviews: [] }, failures: 0 },
+    { name: 'self-merger enqueuing an approved non-lane PR passes',
+      facts: { ...approval, author: 'dave', enqueuer: 'Seluj78' }, failures: 0 },
+    { name: 'non-lane PR changing a workflow needs approval',
+      facts: { author: 'dave', reviews: [], files: ['.github/workflows/ci.yml'] }, failures: 2,
+      message: /\.github\/workflows\/ci\.yml changes CI or the guard/ },
+    { name: 'approved non-lane workflow change passes',
+      facts: { ...approval, author: 'dave', files: ['.github/workflows/ci.yml'] }, failures: 0 },
+    { name: 'non-lane PR changing src passes', facts: { author: 'dave', reviews: [], files: ['src/main.rs'] }, failures: 0 },
+    { name: 'non-lane rename from a workflow needs approval',
+      facts: { author: 'dave', reviews: [], files: ['docs/ci.yml', '.github/workflows/ci.yml'] }, failures: 2 },
+    { name: 'non-lane guard script change needs approval',
+      facts: { author: 'dave', reviews: [], files: ['.github/scripts/self-merge-guard.cjs'] }, failures: 2,
+      message: /self-merge-guard\.cjs changes CI or the guard/ },
+    { name: 'non-lane PR with a truncated file list needs approval',
+      facts: { author: 'dave', reviews: [], listedFiles: 3000, changedFiles: 3001 }, failures: 2,
+      message: /only 3000 of 3001 changed files/ },
+    { name: 'approved non-lane PR with a truncated file list passes',
+      facts: { ...approval, author: 'dave', listedFiles: 3000, changedFiles: 3001 }, failures: 0 },
+    { name: 'enqueued non-lane workflow change reports one approval line',
+      facts: { author: 'dave', reviews: [], enqueuer: 'Seluj78', files: ['.github/workflows/ci.yml'] }, failures: 2 },
   ];
-  for (const { name, facts, failures } of cases) {
+  for (const { name, facts, failures, message } of cases) {
     const result = guard.evaluate({
       author: 'Seluj78', title: 'fix: x', headSha: head, reviews: bots, writers: new Set(['alice']),
       reviewDecision: 'REVIEW_REQUIRED', unresolvedThreads: 0, files: ['src/main.rs'], listedFiles: 1, changedFiles: 1,
       codeowners, ...facts,
     });
     assert.equal(result.length, failures, `${name}: ${result.join('; ')}`);
+    if (message) assert.match(result.join('; '), message, name);
   }
 });
 
@@ -113,23 +143,26 @@ test('run gathers live facts', async () => {
   const approved = { reviews: [review('alice', 'APPROVED')], decision: 'APPROVED' };
   const cases = [
     { name: 'queued fix lane', eventName: 'merge_group', fails: null },
-    { name: 'queued non-lane without approval', eventName: 'merge_group', title: 'feat: x', fails: /title/ },
+    { name: 'queued non-lane without approval', eventName: 'merge_group', title: 'feat: x', fails: null },
     { name: 'queued approval on PR head, not group sha', eventName: 'merge_group', title: 'feat: x', ...approved, fails: null },
+    { name: 'queued non-lane by the self-merger without approval', eventName: 'merge_group', actor: 'Seluj78',
+      author: 'someone', fails: /code-owner approval/ },
     { name: 'unparseable queue ref', eventName: 'merge_group', headRef: 'refs/heads/main', fails: /Unrecognized/ },
-    { name: 'other author without approval', author: 'someone', fails: /code-owner approval/ },
+    { name: 'other author without approval', author: 'someone', fails: null, info: /not in the self-merge lane/ },
     { name: 'other author with approval', author: 'someone', ...approved, fails: null },
-    { name: 'writer approval', title: 'feat: x', ...approved, fails: null },
-    { name: 'reader approval', title: 'feat: x', ...approved, permission: 'read', fails: /title[\s\S]*coderabbitai/ },
+    { name: 'writer approval', ...approved, fails: null },
+    { name: 'reader approval', ...approved, permission: 'read', fails: /coderabbitai/ },
     { name: 'renamed out of a protected path', files: [{ filename: 'src/x.rs', previous_filename: 'Cargo.toml' }], fails: /Cargo.toml/ },
     { name: 'file list shorter than changed_files', changedFiles: 2, fails: /only 1 of 2/ },
     { name: 'resolved threads', threads: [[{ isResolved: true }], []], fails: null },
     { name: 'unresolved on page 2', threads: [[{ isResolved: true }], [{ isResolved: false }]], fails: /1 review thread/ },
   ];
   const queueRef = `refs/heads/gh-readonly-queue/main/pr-1-${'d'.repeat(40)}`;
-  for (const { name, eventName = 'pull_request_target', headRef = queueRef, author = 'Seluj78', title = 'fix: x',
+  for (const { name, eventName = 'pull_request_target', actor, headRef = queueRef, author = 'Seluj78', title = 'fix: x',
     reviews = bots, decision = 'REVIEW_REQUIRED', permission = 'write', threads = [[]],
-    files = [{ filename: 'src/main.rs' }], changedFiles = files.length, fails } of cases) {
+    files = [{ filename: 'src/main.rs' }], changedFiles = files.length, fails, info } of cases) {
     let message = null;
+    let note = '';
     const pages = [...threads];
     const github = {
       rest: {
@@ -148,65 +181,189 @@ test('run gathers live facts', async () => {
         } } } };
       },
     };
-    const context = { eventName, repo: { owner: 'o', repo: 'r' }, payload: eventName === 'merge_group'
+    const context = { eventName, actor, repo: { owner: 'o', repo: 'r' }, payload: eventName === 'merge_group'
       ? { merge_group: { head_ref: headRef, head_sha: 'd'.repeat(40) } }
       : { pull_request: { number: 1 } } };
-    await guard({ github, context, codeowners, core: { info() {}, setFailed: m => { message = m; } } });
+    await guard({ github, context, codeowners, core: { info: m => { note += m; }, setFailed: m => { message = m; } } });
     if (fails) assert.match(message ?? '', fails, name);
     else assert.equal(message, null, name);
+    if (info) assert.match(note, info, name);
   }
 });
 
-test('rerun picks only the trusted guard job', async () => {
+test('needsGuard', () => {
+  const at = t => `2026-12-02T0${t}:00:00Z`;
+  const run = (status, startedAt, headSha = head, trust = { path: '.github/workflows/self-merge-guard.yml',
+    event: 'pull_request_target' }) => ({ status, startedAt, headSha, ...trust });
+  for (const [name, facts, reason] of [
+    ['no guard on head', { guardRuns: [] }, 'missing'],
+    ['only untrusted guards on head', { latestReviewAt: at(1), guardRuns: [
+      run('COMPLETED', at(2), head, { path: '.github/workflows/self-merge-guard.yml', event: 'pull_request' }),
+      run('IN_PROGRESS', at(2), head, { path: '.github/workflows/spoof.yml', event: 'pull_request_target' }),
+    ] }, 'missing'],
+    ['posted result counts', { latestReviewAt: at(1),
+      guardRuns: [run('COMPLETED', at(2), head, { externalId: 'self-merge-guard-posted' })] }, null],
+    ['guard only on an old head', { guardRuns: [run('COMPLETED', at(1), old)] }, 'missing'],
+    ['review after the guard started', { latestReviewAt: at(2), guardRuns: [run('COMPLETED', at(1))] }, 'stale'],
+    ['guard started after the review', { latestReviewAt: at(1), guardRuns: [run('COMPLETED', at(2))] }, null],
+    ['newest of several guards counts', { latestReviewAt: at(2),
+      guardRuns: [run('COMPLETED', at(1)), run('COMPLETED', at(3))] }, null],
+    ['no reviews', { latestReviewAt: null, guardRuns: [run('COMPLETED', at(1))] }, null],
+    ['running guard is left alone', { latestReviewAt: at(2), guardRuns: [run('IN_PROGRESS', at(1))] }, null],
+    ['draft', { isDraft: true, guardRuns: [] }, null],
+  ]) assert.equal(guard.needsGuard({ isDraft: false, headRefOid: head, latestReviewAt: null, ...facts }), reason, name);
+});
+
+test('a dismissal after the guard started makes the result stale', () => {
+  const node = { number: 1, isDraft: false, headRefOid: head, commits: { nodes: [] },
+    latestReviews: { nodes: [{ submittedAt: '2026-12-02T01:00:00Z' }] },
+    timelineItems: { nodes: [{ createdAt: '2026-12-02T03:00:00Z' }] } };
+  const facts = guard.guardFacts(node);
+  assert.equal(facts.latestReviewAt, '2026-12-02T03:00:00Z');
+  const guardRuns = [{ status: 'COMPLETED', startedAt: '2026-12-02T02:00:00Z', headSha: head,
+    path: '.github/workflows/self-merge-guard.yml', event: 'pull_request_target' }];
+  assert.equal(guard.needsGuard({ ...facts, guardRuns }), 'stale');
+});
+
+test('the newest review time counts even when it is not the last node', () => {
+  const node = { number: 1, isDraft: false, headRefOid: head, commits: { nodes: [] },
+    latestReviews: { nodes: [{ submittedAt: '2026-12-02T03:00:00Z' }, { submittedAt: '2026-12-02T01:00:00Z' }] },
+    timelineItems: { nodes: [] } };
+  const facts = guard.guardFacts(node);
+  assert.equal(facts.latestReviewAt, '2026-12-02T03:00:00Z');
+  const guardRuns = [{ status: 'COMPLETED', startedAt: '2026-12-02T02:00:00Z', headSha: head,
+    path: '.github/workflows/self-merge-guard.yml', event: 'pull_request_target' }];
+  assert.equal(guard.needsGuard({ ...facts, guardRuns }), 'stale');
+});
+
+test('rerun keeps a trusted guard result on the head', async () => {
+  const guardPath = '.github/workflows/self-merge-guard.yml';
   const runs = {
-    1: { path: '.github/workflows/spoof.yml', event: 'pull_request' },
-    2: { path: '.github/workflows/self-merge-guard.yml', event: 'pull_request_target' },
-    3: { path: '.github/workflows/self-merge-guard.yml', event: 'pull_request' },
+    1: { path: '.github/workflows/spoof.yml', event: 'pull_request_target' },
+    2: { path: guardPath, event: 'pull_request_target' },
+    3: { path: guardPath, event: 'pull_request' },
   };
+  const stale = { latestReviewAt: '2026-12-02T02:00:00Z', startedAt: '2026-12-02T01:00:00Z' };
+  const fresh = { latestReviewAt: '2026-12-02T01:00:00Z', startedAt: '2026-12-02T02:00:00Z' };
+  const relay = { event: 'workflow_run', workflow: 'Self-merge guard relay' };
+  const ci = { event: 'workflow_run', workflow: 'CI' };
+  const sweep = { event: 'schedule' };
   const cases = [
-    { name: 'skips spoof, reruns trusted', checks: [{ id: 10, run: 1 }, { id: 20, run: 2 }], rerun: [20] },
-    { name: 'skips PR-run copy of the guard', checks: [{ id: 30, run: 3 }], rerun: [] },
-    { name: 'waits for a running guard run', checks: [{ id: 20, run: 2, status: 'in_progress', finishes: 2 }], rerun: [20], polls: 2 },
-    { name: 'gives up after the deadline', checks: [{ id: 20, run: 2, status: 'in_progress', finishes: 99 }], rerun: [], failed: true },
-    { name: 'other app', checks: [{ id: 20, run: 2, app: 'evil' }], rerun: [] },
-    { name: 'none', checks: [], rerun: [] },
+    { name: 'skips spoof, reruns trusted', ...relay, checks: [{ id: 60, run: 1 }, { id: 20, run: 2 }], rerun: [20] },
+    { name: 'posts when only a PR-run copy exists', ...relay, checks: [{ id: 30, run: 3 }], posted: ['failure'] },
+    { name: 'posts when no guard ran', ...relay, checks: [], posted: ['failure'] },
+    { name: 'posts a pass', ...relay, checks: [], approved: true, posted: ['success'] },
+    { name: 'skips posting when the head moves during the reads', ...relay, checks: [], movesAfter: 1 },
+    { name: 'reposts over its own result', ...relay, checks: [{ id: 40, posted: true }, { id: 20, run: 2 }], posted: ['failure'] },
+    { name: 'skips a foreign API check', ...relay, checks: [{ id: 50, foreign: true }, { id: 20, run: 2 }], rerun: [20] },
+    { name: 'other app ignored', ...relay, checks: [{ id: 20, run: 2, app: 'evil' }], posted: ['failure'] },
+    { name: 'waits for a running guard run', ...relay, checks: [{ id: 20, run: 2, busy: 2 }], rerun: [20], polls: 2 },
+    { name: 'waits for a newer attempt', ...relay, checks: [{ id: 20, run: 2, attemptBehind: 1 }], rerun: [20], polls: 1 },
+    { name: 'retries a superseded attempt', ...relay, checks: [{ id: 20, run: 2, refuse: 1 }], rerun: [20], polls: 1 },
+    { name: 'posts when a re-run is refused for good', ...relay, checks: [{ id: 20, run: 2, final: true }], posted: ['failure'] },
+    { name: 'gives up after the deadline', ...relay, checks: [{ id: 20, run: 2, busy: 99 }], warned: true },
+    { name: 'no PR at the head', ...relay, prHead: old, checks: [{ id: 20, run: 2 }] },
+    { name: 'CI refreshes a stale head', ...ci, ...stale, checks: [{ id: 20, run: 2 }], rerun: [20] },
+    { name: 'CI leaves a current head', ...ci, ...fresh, checks: [{ id: 20, run: 2 }] },
+    { name: 'CI posts for a head without a guard', ...ci, ...fresh, checks: [], posted: ['failure'] },
+    { name: 'CI posts over a current untrusted guard', ...ci, ...fresh, checks: [{ id: 30, run: 3 }], posted: ['failure'] },
+    { name: 'sweep refreshes a stale head', ...sweep, ...stale, checks: [{ id: 20, run: 2 }], rerun: [20] },
+    { name: 'sweep skips drafts', ...sweep, draft: true, checks: [] },
+    { name: 'sweep does not wait on a busy run', ...sweep, ...stale, checks: [{ id: 20, run: 2, refuse: 1 }] },
   ];
-  for (const { name, checks, rerun, polls = 0, failed = false } of cases) {
+  for (const { name, event, workflow, checks, prHead = head, draft = false, approved = false,
+    latestReviewAt = null, startedAt = '2026-12-02T01:00:00Z', rerun = [], posted = [], polls = 0,
+    warned = false, movesAfter = Infinity } of cases) {
     const rerunJobs = [];
+    const posts = [];
     let clock = 0;
     let slept = 0;
-    let message = null;
-    const reads = {};
-    // Jobs always report completed; only their run may still be open.
+    let warning = null;
+    const reads = { pr: 0 };
+    const refusals = {};
+    const byJob = id => checks.find(c => c.id === id);
     const workflowRun = runId => {
       const c = checks.find(x => x.run === runId);
       reads[runId] = (reads[runId] ?? 0) + 1;
-      const done = !c?.status || reads[runId] > c.finishes;
-      return { id: runId, ...runs[runId], status: done ? 'completed' : c.status };
+      const done = !c.busy || reads[runId] > c.busy;
+      const attempt = 1 + (c.attemptBehind && reads[runId] <= c.attemptBehind ? 1 : 0);
+      return { id: runId, ...runs[runId], status: done ? 'completed' : 'in_progress', run_attempt: attempt };
+    };
+    const prNode = {
+      number: 1, isDraft: draft, headRefOid: prHead,
+      latestReviews: { nodes: latestReviewAt ? [{ submittedAt: latestReviewAt }] : [] },
+      timelineItems: { nodes: [] },
+      commits: { nodes: [{ commit: { oid: prHead, checkSuites: { nodes: checks.filter(c => !c.app).map(c => ({
+        workflowRun: c.run ? { event: runs[c.run].event, file: { path: runs[c.run].path } } : null,
+        checkRuns: { nodes: [{ status: 'COMPLETED', startedAt, externalId: c.posted ? 'self-merge-guard-posted' : null }] },
+      })) } } }] },
     };
     const github = {
       rest: {
-        checks: { listForRef: () => {} },
+        pulls: {
+          list: () => {}, listReviews: () => {}, listFiles: () => {},
+          get: async () => ({ data: { user: { login: 'Seluj78' }, title: 'fix: x',
+            head: { sha: ++reads.pr > movesAfter ? old : prHead }, changed_files: 1 } }),
+        },
+        repos: { getCollaboratorPermissionLevel: async () => ({ data: { permission: 'write' } }) },
+        checks: {
+          listForRef: () => {},
+          create: async args => {
+            assert.equal(args.head_sha, head);
+            assert.equal(args.external_id, 'self-merge-guard-posted');
+            assert.ok(Date.parse(args.started_at) <= Date.now(), 'started_at');
+            posts.push(args.conclusion);
+          },
+        },
         actions: {
-          getJobForWorkflowRun: async ({ job_id }) =>
-            ({ data: { id: job_id, run_id: checks.find(c => c.id === job_id).run, status: 'completed' } }),
+          getJobForWorkflowRun: async ({ job_id }) => {
+            const c = byJob(job_id);
+            if (c.posted || c.foreign) throw Object.assign(new Error('Not Found'), { status: 404 });
+            return { data: { id: job_id, run_id: c.run, run_attempt: 1 } };
+          },
           getWorkflowRun: async ({ run_id }) => ({ data: workflowRun(run_id) }),
-          reRunJobForWorkflowRun: async ({ job_id }) => { rerunJobs.push(job_id); },
+          reRunJobForWorkflowRun: async ({ job_id }) => {
+            const c = byJob(job_id);
+            refusals[job_id] = (refusals[job_id] ?? 0) + 1;
+            if (c.refuse && refusals[job_id] <= c.refuse) {
+              throw new Error('Only jobs from the current attempt can be re-run');
+            }
+            if (c.final) throw Object.assign(new Error('Unable to re-run a run created over a month ago'), { status: 403 });
+            rerunJobs.push(job_id);
+          },
         },
       },
-      paginate: async (_fn, args) => {
+      paginate: async (fn, args) => {
+        if (fn === github.rest.pulls.list) return [{ number: 1, head: { sha: prHead } }];
+        if (fn === github.rest.pulls.listFiles) return [{ filename: 'src/main.rs' }];
+        if (fn === github.rest.pulls.listReviews) return approved ? [review('alice', 'APPROVED')] : [];
         assert.equal(args.ref, head);
         assert.equal(args.check_name, 'Self-merge guard');
-        return checks.map(c => ({ id: c.id, app: { slug: c.app ?? 'github-actions' } }));
+        assert.equal(args.filter, 'all');
+        return checks.map(c => ({ id: c.id, app: { slug: c.app ?? 'github-actions' },
+          external_id: c.posted ? 'self-merge-guard-posted' : 'job' }));
+      },
+      graphql: async query => {
+        if (query.includes('reviewThreads')) {
+          return { repository: { pullRequest: { reviewDecision: approved ? 'APPROVED' : 'REVIEW_REQUIRED',
+            reviewThreads: { nodes: [], pageInfo: { hasNextPage: false } } } } };
+        }
+        if (query.includes('pullRequests(')) {
+          return { repository: { pullRequests: { nodes: [prNode], pageInfo: { hasNextPage: false } } } };
+        }
+        return { repository: { pullRequest: prNode } };
       },
     };
-    const context = { repo: { owner: 'o', repo: 'r' }, payload: { workflow_run: { head_sha: head } } };
+    const context = { eventName: event, repo: { owner: 'o', repo: 'r' },
+      payload: event === 'schedule' ? {} : { workflow_run: { head_sha: head, name: workflow } } };
     await guard.rerun({
-      github, context, core: { info() {}, setFailed: m => { message = m; } },
+      github, context, codeowners,
+      core: { info() {}, warning: m => { warning = m; }, setFailed: m => assert.fail(m) },
       sleep: async ms => { slept++; clock += ms; }, now: () => clock,
     });
     assert.deepEqual(rerunJobs, rerun, name);
-    assert.equal(message !== null, failed, name);
-    if (!failed) assert.equal(slept, polls, name);
+    assert.deepEqual(posts, posted, name);
+    assert.equal(warning !== null, warned, name);
+    if (!warned) assert.equal(slept, polls, name);
   }
 });
