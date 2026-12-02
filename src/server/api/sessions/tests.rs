@@ -18726,6 +18726,141 @@ host_only = true
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn a_host_only_agent_declared_after_the_early_check_keeps_a_stop_after_retirement() {
+    use std::os::unix::fs::PermissionsExt;
+    for (label, status, dormant) in [
+        ("stopped", Status::Stopped, false),
+        ("dormant", Status::Idle, true),
+    ] {
+        let home = crate::session::test_support::isolate_app_dir();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let project = tempfile::tempdir().unwrap();
+        crate::session::test_support::install_agent_plugin(
+            "acme.host-only",
+            r#"id = "acme.host-only"
+name = "Host only"
+version = "1.0.0"
+api_version = 21
+
+[[agent_integrations]]
+tool = "hostplug"
+command = "hostplug"
+
+[agent_integrations.launch]
+host_only = true
+"#,
+        );
+        // The early check sees an override, so `hostplug` is not host-only yet.
+        crate::session::config::update_config(|c| {
+            c.session
+                .agent_command_override
+                .insert("hostplug".into(), "true".into());
+        })
+        .unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        for binary in ["docker", "podman", "container"] {
+            let script = bin.path().join(binary);
+            std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let _path = crate::session::test_support::path_prepended(bin.path());
+        let mut row = Instance::new("host-only-wait", project.path().to_str().unwrap());
+        row.source_profile = "default".into();
+        row.tool = "claude".into();
+        row.view = crate::session::View::Structured;
+        row.status = status;
+        row.idle_dormant_since = dormant.then(crate::time::Timestamp::now);
+        row.sandbox_info = Some(crate::session::SandboxInfo {
+            provider: None,
+            enabled: true,
+            container_id: Some("host-only-wait-container".into()),
+            image: "ubuntu:latest".to_string(),
+            container_name: "host-only-wait-test".to_string(),
+            extra_env: None,
+            custom_instruction: None,
+            before_start_env: Vec::new(),
+            before_start_hook_env: Vec::new(),
+            container_workdir: None,
+        });
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        std::fs::write(
+            crate::process::worker_registry::workers_dir()
+                .unwrap()
+                .join(format!("{}.stop", row.id)),
+            br#"{"pid":1,"generation":1,"token":"stop-token"}"#,
+        )
+        .unwrap();
+        let intent_before = crate::process::worker_registry::stop_intent(&row.id)
+            .unwrap()
+            .expect("the seeded stop intent");
+
+        let (entered, release) = lifecycle::launch_hook_gate::arm(
+            &row.id,
+            lifecycle::launch_hook_gate::Stage::AfterResumeRetirement,
+        );
+        let restart = tokio::spawn({
+            let state = state.clone();
+            let id = row.id.clone();
+            async move {
+                lifecycle::prepare_agent_session(
+                    state,
+                    id,
+                    Ok(None),
+                    lifecycle::AgentPreparation::Restart,
+                    Some(Arc::new(crate::daemon::RestartSessionBody {
+                        tool: Some("hostplug".into()),
+                        ..Default::default()
+                    })),
+                )
+                .await
+            }
+        });
+        entered
+            .await
+            .expect("the resume waits after retiring the original worker");
+        crate::session::config::update_config(|c| {
+            c.session.agent_command_override.remove("hostplug");
+        })
+        .unwrap();
+        release.send(()).unwrap();
+
+        let response = restart.await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT, "{label}");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"], "host_only_agent_in_sandbox", "{label}");
+        assert!(
+            body["message"]
+                .as_str()
+                .unwrap()
+                .contains("Nothing changed"),
+            "{label}: {body}"
+        );
+        assert_eq!(
+            crate::process::worker_registry::stop_intent(&row.id)
+                .unwrap()
+                .as_ref(),
+            Some(&intent_before),
+            "{label}: the stop was consumed"
+        );
+        let stored = crate::session::Storage::open_unwatched("default")
+            .unwrap()
+            .load()
+            .unwrap();
+        assert_eq!(stored[0].status, status, "{label}");
+        assert_eq!(stored[0].idle_dormant_since.is_some(), dormant, "{label}");
+        assert_eq!(stored[0].tool, "claude", "{label}");
+        drop(home);
+    }
+}
+
 /// A peer shelves the stored row after the early check, while the restart waits for its locks.
 #[cfg(unix)]
 async fn shelved_after_the_early_check_gets_the_shelved_refusal(structured: bool) {

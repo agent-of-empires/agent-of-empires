@@ -1871,6 +1871,7 @@ pub(crate) async fn resume_structured_stop(
     let probe_state = state.clone();
     let probe_profile = expected.source_profile.clone();
     let probe_id = expected.id.clone();
+    let probe_restart = restart.clone();
     let expected_generation = expected.lifecycle_generation;
     let (native, observed_stop) = tokio::task::spawn_blocking(move || {
         let native = crate::server::session_store::NativeSessionStore::open(
@@ -1888,21 +1889,8 @@ pub(crate) async fn resume_structured_stop(
             .ok_or(crate::session::SessionGone)?;
         row.ensure_startable()?;
         // Before the stop is consumed: the early check ran on an unlocked row.
-        if let Some(body) = &restart {
-            let mut target_row = row.clone();
-            if let Some(target) = body
-                .profile
-                .as_deref()
-                .filter(|target| *target != row.source_profile)
-            {
-                target_row.source_profile = target.into();
-            }
-            if let Some(message) = host_only_refusal(&target_row, body) {
-                return Err(LifecycleTargetError::HostOnlyRefused(format!(
-                    "{message} Nothing changed."
-                ))
-                .into());
-            }
+        if let Some(body) = &probe_restart {
+            resume_host_only_check(&row, body)?;
         }
         anyhow::ensure!(row.is_structured(), LifecycleTargetError::NotStructured);
         if row.terminal_handoff.is_some()
@@ -1936,6 +1924,8 @@ pub(crate) async fn resume_structured_stop(
         tracing::warn!(target: "http.api.sessions", session = %expected.id, %error, "resume requires original retirement");
         api_error(StatusCode::CONFLICT, "teardown_pending", "The original structured worker is still stopping")
     })?;
+    #[cfg(test)]
+    launch_hook_gate::pause(&expected.id, launch_hook_gate::Stage::AfterResumeRetirement).await;
     tokio::task::spawn_blocking(move || {
         let _title = crate::session::acquire_session_title_lock(&expected.id)?;
         let _lifecycle = native
@@ -1952,6 +1942,10 @@ pub(crate) async fn resume_structured_stop(
                 row.lifecycle_generation == expected.lifecycle_generation,
                 crate::session::LifecycleReservationError::Superseded
             );
+            // The retirement wait may have outlasted the first check; refuse before the stop is consumed.
+            if let Some(body) = &restart {
+                resume_host_only_check(row, body)?;
+            }
             // Retirement above, plus exact row/token comparison, excludes newer stops.
             worker_registry::admit_resume(&expected.id, ResumeAuthority::Explicit, &observed_stop)?;
             row.resume_structured_after_retirement(expected.lifecycle_generation)?;
@@ -1962,6 +1956,27 @@ pub(crate) async fn resume_structured_stop(
     .map_err(anyhow::Error::from)
     .and_then(|result| result)
     .map_err(|error| structured_lifecycle_error(state, error))
+}
+
+/// Refuses a host-only destination before a resume changes anything.
+fn resume_host_only_check(
+    row: &Instance,
+    body: &crate::daemon::RestartSessionBody,
+) -> Result<(), LifecycleTargetError> {
+    let mut target_row = row.clone();
+    if let Some(target) = body
+        .profile
+        .as_deref()
+        .filter(|target| *target != row.source_profile)
+    {
+        target_row.source_profile = target.into();
+    }
+    match host_only_refusal(&target_row, body) {
+        Some(message) => Err(LifecycleTargetError::HostOnlyRefused(format!(
+            "{message} Nothing changed."
+        ))),
+        None => Ok(()),
+    }
 }
 
 // The caller retains namespace, submission, and instance exclusion.
@@ -4222,6 +4237,8 @@ pub(super) mod launch_hook_gate {
         BeforeHooks,
         /// After a structured restart stopped its worker, before the worker thread rechecks.
         AfterTeardown,
+        /// After a resume retired the original worker, before the second transaction.
+        AfterResumeRetirement,
     }
 
     type Gate = (
