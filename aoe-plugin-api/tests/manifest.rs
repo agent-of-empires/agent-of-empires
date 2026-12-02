@@ -1392,18 +1392,11 @@ fn agent_profile_is_validated() {
 
 #[test]
 fn oversized_profile_regex_reports_only_the_length_error() {
-    let body = PROFILE.replace("\"(^|/)", &format!("\"{}", "(a+)+".repeat(60)));
+    // The prefix would also trip the stacked-group and inline-flag scanners.
+    let body = PROFILE.replace("\"(^|/)", &format!("\"(?i){}", "(a+)+".repeat(60)));
     let errors = invalid(35, &body);
-    assert!(
-        errors.iter().any(|e| e.contains("1..=256 bytes")),
-        "{errors:?}"
-    );
-    assert!(
-        !errors
-            .iter()
-            .any(|e| e.contains("must not repeat a group") || e.contains("at most")),
-        "{errors:?}"
-    );
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("1..=256 bytes"), "{errors:?}");
 }
 
 #[test]
