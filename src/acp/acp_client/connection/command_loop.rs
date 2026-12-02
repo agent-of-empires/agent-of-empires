@@ -181,8 +181,8 @@ impl Session {
                     acp_internal_error("native session is not established".into())
                 })?;
             let cancel_deadline = *shared.cancel_deadline.lock().unwrap();
-            // Carried and fallback prompts go first so later messages cannot overtake them,
-            // but only after an adopted turn settles: a prompt sent now would supersede it.
+            // Carried and fallback prompts go first. They wait while an adopted turn is
+            // outstanding, since sending now would supersede it; new prompts queue behind them.
             let queued = if shared.adopted_turn_active.load(Ordering::Relaxed) {
                 None
             } else {
@@ -234,6 +234,12 @@ impl Session {
                 Some(ClientCmd::Prompt(prompt)) => {
                     // A replacement worker owns it now.
                     if shared.pre_assignment.is_handed_off(prompt.token) {
+                        continue;
+                    }
+                    if shared.adopted_turn_active.load(Ordering::Relaxed)
+                        && (!self.carried_prompts.is_empty() || !self.pending_prompts.is_empty())
+                    {
+                        self.pending_prompts.push_back(prompt);
                         continue;
                     }
                     if self.run_prompt(prompt).await? {
