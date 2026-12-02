@@ -18728,10 +18728,33 @@ host_only = true
 #[tokio::test]
 #[serial_test::serial]
 async fn a_host_only_agent_declared_after_the_early_check_keeps_a_stop_after_retirement() {
+    use lifecycle::launch_hook_gate::Stage;
     use std::os::unix::fs::PermissionsExt;
-    for (label, status, dormant) in [
-        ("stopped", Status::Stopped, false),
-        ("dormant", Status::Idle, true),
+    for (label, stage, status, dormant) in [
+        (
+            "stopped after retirement",
+            Stage::AfterResumeRetirement,
+            Status::Stopped,
+            false,
+        ),
+        (
+            "dormant after retirement",
+            Stage::AfterResumeRetirement,
+            Status::Idle,
+            true,
+        ),
+        (
+            "stopped before reservation",
+            Stage::BeforeReservation,
+            Status::Stopped,
+            false,
+        ),
+        (
+            "dormant before reservation",
+            Stage::BeforeReservation,
+            Status::Idle,
+            true,
+        ),
     ] {
         let home = crate::session::test_support::isolate_app_dir();
         let _reload = crate::plugin::ReloadRegistryOnDrop;
@@ -18797,10 +18820,7 @@ host_only = true
             .unwrap()
             .expect("the seeded stop intent");
 
-        let (entered, release) = lifecycle::launch_hook_gate::arm(
-            &row.id,
-            lifecycle::launch_hook_gate::Stage::AfterResumeRetirement,
-        );
+        let (entered, release) = lifecycle::launch_hook_gate::arm(&row.id, stage);
         let restart = tokio::spawn({
             let state = state.clone();
             let id = row.id.clone();
@@ -18818,9 +18838,7 @@ host_only = true
                 .await
             }
         });
-        entered
-            .await
-            .expect("the resume waits after retiring the original worker");
+        entered.await.expect("the restart waits at the stage");
         crate::session::config::update_config(|c| {
             c.session.agent_command_override.remove("hostplug");
         })

@@ -1866,16 +1866,31 @@ pub(crate) async fn stop_structured_with_commit(
     finish_structured_user_stop(state, id, committed).await
 }
 
+/// A stop the restart reservation consumes, so any refusal before it keeps the stop.
+struct PendingResume {
+    observed_stop: Option<crate::process::worker_registry::StopIntent>,
+}
+
 /// Explicit resume consumes only the stop observed before original retirement.
 pub(crate) async fn resume_structured_stop(
     state: &Arc<AppState>,
     expected: Instance,
-    restart: Option<Arc<crate::daemon::RestartSessionBody>>,
 ) -> Result<Instance, axum::response::Response> {
+    begin_structured_resume(state, expected, None)
+        .await
+        .map(|(row, _)| row)
+}
+
+/// With `restart`, the stop is left for the restart reservation to consume.
+async fn begin_structured_resume(
+    state: &Arc<AppState>,
+    expected: Instance,
+    restart: Option<Arc<crate::daemon::RestartSessionBody>>,
+) -> Result<(Instance, Option<PendingResume>), axum::response::Response> {
     use crate::process::worker_registry::{self, ResumeAuthority};
     use crate::session::SessionStore;
     if expected.status != Status::Stopped && !expected.is_idle_dormant() {
-        return Ok(expected);
+        return Ok((expected, None));
     }
     let probe_state = state.clone();
     let probe_profile = expected.source_profile.clone();
@@ -1935,6 +1950,9 @@ pub(crate) async fn resume_structured_stop(
     })?;
     #[cfg(test)]
     launch_hook_gate::pause(&expected.id, launch_hook_gate::Stage::AfterResumeRetirement).await;
+    if restart.is_some() {
+        return Ok((expected, Some(PendingResume { observed_stop })));
+    }
     tokio::task::spawn_blocking(move || {
         let _title = crate::session::acquire_session_title_lock(&expected.id)?;
         let _lifecycle = native
@@ -1951,14 +1969,10 @@ pub(crate) async fn resume_structured_stop(
                 row.lifecycle_generation == expected.lifecycle_generation,
                 crate::session::LifecycleReservationError::Superseded
             );
-            // The retirement wait may have outlasted the first check; refuse before the stop is consumed.
-            if let Some(body) = &restart {
-                resume_host_only_check(row, body)?;
-            }
             // Retirement above, plus exact row/token comparison, excludes newer stops.
             worker_registry::admit_resume(&expected.id, ResumeAuthority::Explicit, &observed_stop)?;
             row.resume_structured_after_retirement(expected.lifecycle_generation)?;
-            Ok(row.clone())
+            Ok((row.clone(), None))
         })
     })
     .await
@@ -2706,6 +2720,7 @@ fn reserve_structured_restart(
     expected_generation: Option<u64>,
     body: &crate::daemon::RestartSessionBody,
     restart_origin: RestartOrigin,
+    pending: Option<PendingResume>,
 ) -> anyhow::Result<(crate::server::session_store::NativeSessionStore, Instance)> {
     use crate::session::SessionStore;
     let native = crate::server::session_store::NativeSessionStore::open(
@@ -2729,6 +2744,10 @@ fn reserve_structured_restart(
             && expected_generation.is_none_or(|expected| expected == probe.lifecycle_generation),
         crate::session::LifecycleReservationError::Superseded
     );
+    if pending.is_some() {
+        // Checks below see the row as resumed; only the reservation write resumes it.
+        probe.resume_structured_after_retirement(instance.lifecycle_generation)?;
+    }
     // Decided on the durable row, before the reservation and before the worker stops.
     if let Some(message) = account_swap_refusal(&probe, body) {
         return Err(LifecycleTargetError::AccountSwapRefused(message).into());
@@ -2813,10 +2832,25 @@ fn reserve_structured_restart(
             row.lifecycle_generation == instance.lifecycle_generation,
             crate::session::LifecycleReservationError::Superseded
         );
+        let resumes_stop = pending.is_some()
+            && row.lifecycle_reservation_is_owned(
+                LifecycleOperation::Stop,
+                instance.lifecycle_generation,
+            );
         if matches!(row.status, Status::Creating | Status::Deleting)
-            || row.has_fresh_lifecycle_reservation(crate::time::Timestamp::now())
+            || (row.has_fresh_lifecycle_reservation(crate::time::Timestamp::now()) && !resumes_stop)
         {
             return Err(LifecycleTargetError::Busy.into());
+        }
+        if let Some(pending) = &pending {
+            use crate::process::worker_registry::{self, ResumeAuthority};
+            row.resume_structured_after_retirement(instance.lifecycle_generation)?;
+            // Last, so every refusal above keeps the stop.
+            worker_registry::admit_resume(
+                &instance.id,
+                ResumeAuthority::Explicit,
+                &pending.observed_stop,
+            )?;
         }
         row.try_acquire_lifecycle_reservation(
             LifecycleOperation::Launch,
@@ -3529,20 +3563,24 @@ async fn prepare_agent_session_inner(
     }
     // Failover is excluded: the reaper never picks a stopped or dormant row, so one found here
     // is an owner stop that automatic work must not consume.
+    let mut pending_resume = None;
     if instance.is_structured()
         && matches!(restart_origin, RestartOrigin::Explicit)
         && (instance.status == Status::Stopped || instance.is_idle_dormant())
     {
-        instance = match resume_structured_stop(&state, instance, restart.clone()).await {
-            Ok(instance) => instance,
-            Err(response) => return response,
-        };
+        (instance, pending_resume) =
+            match begin_structured_resume(&state, instance, restart.clone()).await {
+                Ok(resumed) => resumed,
+                Err(response) => return response,
+            };
     }
     let structured = instance.is_structured();
     if structured && restart.is_some() {
         let worker_state = state.clone();
         let candidate = instance.clone();
         let restart_body = restart.clone().expect("restart body");
+        #[cfg(test)]
+        launch_hook_gate::pause(&id, launch_hook_gate::Stage::BeforeReservation).await;
         let reserved = tokio::task::spawn_blocking(move || {
             reserve_structured_restart(
                 worker_state,
@@ -3550,6 +3588,7 @@ async fn prepare_agent_session_inner(
                 expected_generation,
                 &restart_body,
                 restart_origin,
+                pending_resume,
             )
         })
         .await;
@@ -4229,6 +4268,8 @@ pub(super) mod launch_hook_gate {
         AfterTeardown,
         /// After a resume retired the original worker, before the second transaction.
         AfterResumeRetirement,
+        /// Before a structured restart takes its reservation.
+        BeforeReservation,
     }
 
     type Gate = (
@@ -4946,6 +4987,7 @@ mod durable_stop_tests {
                 None,
                 &crate::daemon::RestartSessionBody::default(),
                 RestartOrigin::Explicit,
+                None,
             )
         })
         .await
