@@ -3004,7 +3004,19 @@
         "web/src/components/sidebar/SidebarViewMenu.tsx",
         "web/src/components/plugin/PluginSlots.tsx"
       ],
-      "notes": "A facet no row matches shows \"No matching sessions\"."
+      "notes": "A facet no row matches shows \"No Sessions match\" and names the plugin filters."
+    },
+    {
+      "id": "sidebar.filter-bar",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": ["tests/sidebar-filter-bar.spec.ts"],
+      "components": [
+        "web/src/components/WorkspaceSidebar.tsx",
+        "web/src/components/sidebar/GroupLists.tsx",
+        "web/src/components/sidebar/SidebarGroupHeader.tsx"
+      ],
+      "notes": "The result line, header counts that follow the filter, Needs you's global count, the empty state, Escape kept from the app, focus after Clear text and Clear all, Clear all clearing a plugin facet, and 44px phone targets."
     },
     {
       "id": "plugins.link-navigation",
