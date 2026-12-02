@@ -1459,6 +1459,11 @@ impl Instance {
         }
     }
 
+    /// Adopts the workdir of this session's live container without persisting it.
+    pub(crate) fn adopt_live_container_workdir(&mut self) {
+        self.reconcile_container_workdir(&containers::DockerContainer::from_session_id(&self.id));
+    }
+
     /// Get the container working directory for this instance.
     /// The working directory a `docker exec` into this session's sandbox must
     /// chdir to. Pinned to what the container was actually created with

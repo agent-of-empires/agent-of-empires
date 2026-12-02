@@ -822,15 +822,30 @@ async fn terminal_plan(
             }
         }
         // The launch refuses an earlier conversation it cannot attest, after retirement, unless
-        // it adopts a live pane first. A sandbox has no execution identity until its container
-        // exists, so the switch attests it after the pre-flight builds one.
-        TerminalPlan::ResumesEarlier if !instance.is_sandboxed() => {
-            let instance = instance.clone();
+        // it adopts a live pane first.
+        TerminalPlan::ResumesEarlier => {
+            let mut instance = instance.clone();
             let launchable = tokio::task::spawn_blocking(move || {
-                instance
+                if instance
                     .tmux_session()
                     .is_ok_and(|session| session.exists_live() && !session.is_pane_dead())
-                    || instance.terminal_resume_attested()
+                {
+                    return true;
+                }
+                if instance.is_sandboxed() {
+                    // A row that owes no launch has nothing to attest. A stopped container's
+                    // store is unreadable until it starts, so the switch attests it after the
+                    // pre-flight.
+                    if instance.ensure_startable().is_err()
+                        || !crate::containers::DockerContainer::from_session_id(&instance.id)
+                            .is_running()
+                            .unwrap_or(false)
+                    {
+                        return true;
+                    }
+                    instance.adopt_live_container_workdir();
+                }
+                instance.terminal_resume_attested()
             })
             .await
             .unwrap_or(false);
@@ -4951,6 +4966,51 @@ mod tests {
             .find(|r| r.id == row.id)
             .unwrap();
         assert_eq!(stored.view, View::Terminal);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_running_sandbox_whose_conversation_cannot_be_attested_is_reported_and_refused(
+    ) -> anyhow::Result<()> {
+        let home = crate::session::test_support::isolate_app_dir();
+        let project = home.path().join("project");
+        std::fs::create_dir_all(&project)?;
+        let row = legacy_codex_sandbox_row(&project, "01a1bbfe-4006-73e2-849e-139baf24402c");
+        let _runtime = crate::session::install_running_codex_sandbox(
+            home.path(),
+            &row,
+            "/workspace/project",
+            None,
+        );
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state =
+            crate::server::test_support::build_native_test_app_state(vec![row.clone()]).await;
+
+        let response = acp_terminal_check(State(state.clone()), Path(row.id.clone())).await;
+        let (status, body) = response_json(response).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["context"], "blocked", "{body}");
+        assert_eq!(body["reason"], "resume_unverifiable", "{body}");
+
+        let response = acp_disable(
+            State(state.clone()),
+            Path(row.id.clone()),
+            axum::body::Bytes::new(),
+        )
+        .await
+        .into_response();
+        let (status, body) = response_json(response).await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"], "resume_unverifiable", "{body}");
+        let stored = crate::session::Storage::open_unwatched("default")?
+            .load()?
+            .into_iter()
+            .find(|r| r.id == row.id)
+            .unwrap();
+        assert_eq!(stored.view, View::Structured);
+        assert!(stored.terminal_handoff.is_none());
         Ok(())
     }
 
