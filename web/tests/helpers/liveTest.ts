@@ -155,7 +155,21 @@ export const test = base.extend<LiveFixtures>({
   serveAcp: async ({ spawnServe }, use) => use(await spawnServe({ acp: true })),
   page: async ({ page }, use, testInfo) => {
     const started = await startCoverage(page);
+    // The daemon sends a CSP on every response; a violation means the SPA broke it.
+    await page.addInitScript(() => {
+      const w = window as unknown as { __cspViolations: string[] };
+      w.__cspViolations = [];
+      document.addEventListener("securitypolicyviolation", (ev) => {
+        w.__cspViolations.push(`${ev.violatedDirective} ${ev.blockedURI}`);
+      });
+    });
     await use(page);
+    if (!page.isClosed()) {
+      const violations = await page
+        .evaluate(() => (window as unknown as { __cspViolations?: string[] }).__cspViolations ?? [])
+        .catch(() => []);
+      expect(violations, "CSP violations").toEqual([]);
+    }
     await stopAndWriteCoverage(page, testInfo.titlePath.join(" > "), started);
   },
 });
