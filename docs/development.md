@@ -28,6 +28,9 @@ The aoe-agent contract test needs `npm ci` in `acp-worker/aoe-agent` and skips
 without it. Set `AOE_REQUIRE_AOE_AGENT_TESTS=1` in a job that installs those
 dependencies to fail instead of skip.
 
+CI sets `AOE_REQUIRE_TOOLS=1`: a test that would skip for a missing tmux, node,
+jq, python3 or ACP shim fails instead. Local runs keep skipping.
+
 The process-inspection executor test is ignored by default on Linux because it
 requires Python 3 and private user, mount and PID namespaces. Run it explicitly
 on a host that supports `unshare`:
