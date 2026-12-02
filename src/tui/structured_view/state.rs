@@ -50,6 +50,9 @@ pub struct StructuredViewState {
     /// make the highlighted request diverge from the request the keys resolve.
     pub selected_approval: Option<String>,
     pub ws: Option<WsHandle>,
+    /// True once a reduced state has arrived since the socket last dropped or
+    /// lagged. Gates actions with side effects the Daemon may have outdated.
+    pub snapshot_fresh: bool,
     /// Toast banner that appears briefly above the composer, e.g.
     /// "prompt sent" or an HTTP error.
     pub toast: Option<ToastBanner>,
@@ -460,6 +463,7 @@ impl StructuredViewState {
             scroll_anchor: RefCell::new(None),
             selected_approval: None,
             ws,
+            snapshot_fresh: false,
             toast: None,
             dismissed_notices: HashSet::new(),
             notice_policy: NoticePolicy::default(),
