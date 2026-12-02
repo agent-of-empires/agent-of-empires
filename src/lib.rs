@@ -32,7 +32,6 @@ pub(crate) mod test_diag;
 /// Shared exclusion for the participating server/session environment guards.
 #[cfg(any(test, debug_assertions))]
 pub(crate) mod test_env_lock;
-#[cfg(any(test, debug_assertions))]
 #[doc(hidden)]
 pub mod test_require;
 pub use aoe_daemon_client::time;
