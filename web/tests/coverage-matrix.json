@@ -5714,6 +5714,14 @@
       "components": ["web/src/components/acp/StructuredView.tsx"]
     },
     {
+      "id": "acp.story.queue-clear-reconcile",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": ["src/hooks/useAcpSession.test.ts"],
+      "components": ["web/src/hooks/useAcpSession.ts"],
+      "notes": "Bulk clearQueue() bumps queueMutations and tracks the bulk DELETE so overlapping or stale listServerQueue() responses wait and re-list instead of restoring cleared rows (#6279)."
+    },
+    {
       "id": "acp.story.queue-recall-arrow",
       "kind": "vitest",
       "risk": "medium",
