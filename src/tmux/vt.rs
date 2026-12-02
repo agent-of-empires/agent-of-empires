@@ -6361,7 +6361,8 @@ mod tests {
     /// tmux only learned to re-emit OSC 8 from `capture-pane -e` in 3.4 (its
     /// CHANGES lists "Add support for OSC 8 hyperlinks" under 3.3a -> 3.4), and
     /// aoe supports older tmux on the capture fallback. Skip rather than fail
-    /// there (a missing tmux still fails under `AOE_REQUIRE_TOOLS=1`): the test is about aoe's handling of what tmux gives it.
+    /// there (a missing tmux still fails under `AOE_REQUIRE_TOOLS=1`): the test
+    /// is about aoe's handling of what tmux gives it.
     fn tmux_reemits_hyperlinks() -> bool {
         let out = crate::tmux::tmux_command().arg("-V").output();
         let Some(out) = out.ok().filter(|out| out.status.success()) else {

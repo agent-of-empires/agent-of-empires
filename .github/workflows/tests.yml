@@ -330,14 +330,19 @@ jobs:
       - name: Build tests (bare core)
         if: matrix.leg == 'bare-core'
         run: cargo test --no-default-features --features vendored,e2e-tests --test e2e --no-run
-      # Each term runs alone so a renamed one fails instead of being masked.
+      # nextest runs one process per test, and the e2e harness only de-duplicates
+      # ports within one process, so this stays on `cargo test`. The list check
+      # fails a renamed term instead of letting it run zero tests.
       - name: Cargo test (bare core, selected e2e)
         if: matrix.leg == 'bare-core' && github.event_name != 'push'
         run: |
+          set -euo pipefail
+          e2e=(cargo test --no-default-features --features 'vendored,e2e-tests' --test e2e)
           for term in 'cli::' 'new_session::'; do
-            cargo nextest run --no-default-features --features vendored,e2e-tests --test e2e \
-              --no-tests=fail --test-threads=3 -E "test($term)"
+            "${e2e[@]}" -- --list "$term" | grep ': test$' >/dev/null \
+              || { echo "no e2e tests match '$term'"; exit 1; }
           done
+          "${e2e[@]}" -- --test-threads=3 cli:: new_session::
       # Folded in from a former standalone `hook-privdrop` job. That job existed
       # only to build a lib test binary it could re-run under sudo, which meant a
       # third full compile of the crate at a third feature set (~1.7 min) plus
