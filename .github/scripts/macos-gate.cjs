@@ -44,7 +44,7 @@ function sensitiveFile(files, queue) {
   return files.find(f =>
     sensitivePath(f.filename, queue) || sensitivePath(f.previous_filename, queue) ||
     // Only Rust and TOML hold the cfg; binaries have no patch.
-    (!f.patch && /\.(rs|toml)$/.test(f.filename)) ||
+    (!f.patch && [f.filename, f.previous_filename].some(n => /\.(rs|toml)$/.test(n))) ||
     f.patch?.split('\n').some(line =>
       /^[+-](?![+-]{2} )/.test(line) &&
       (CFG.test(line) || (CLIENT_PORTABLE.includes(f.filename) && NOT_PORTABLE.test(line)))));
