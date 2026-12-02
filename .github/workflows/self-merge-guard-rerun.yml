@@ -15,7 +15,6 @@ on:
 
 permissions:
   contents: read
-  actions: write
   checks: write
   pull-requests: read
 
@@ -26,7 +25,7 @@ jobs:
       github.event_name == 'schedule' ||
       github.event.workflow_run.event == 'pull_request' ||
       github.event.workflow_run.event == 'pull_request_review'
-    # One run at a time, so two posts or re-runs cannot race. Job level, so
+    # One run at a time, so two posts cannot race. Job level, so
     # runs that skip the job never cancel a pending one. The queue keeps one
     # pending run; the next sweep recovers a dropped one's head.
     concurrency:
