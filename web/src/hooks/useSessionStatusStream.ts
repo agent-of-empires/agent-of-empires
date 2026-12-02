@@ -18,10 +18,16 @@ export interface SessionStatusStreamHandlers {
 
 const SOUND_EVENTS: readonly string[] = ["waiting", "idle", "error"];
 
+/** Null while the stream is open. */
+export interface StreamOutage {
+  /** When the stream went down, or the page loaded before it first opened; it names the outage until it reopens. */
+  since: number;
+  /** When its grace started: a Daemon that answers again restarts it, as time spent unreachable is the banner's. */
+  graceFrom: number;
+}
+
 export interface SessionStatusStream {
-  /** When the stream last went down (or the page loaded, before it first opens); null while it is open. A Daemon
-   *  that answers again restarts it, as time spent unreachable is the unreachable banner's. */
-  closedSince: number | null;
+  outage: StreamOutage | null;
   /** Drops the socket and redials at once with the backoff reset, then refetches the list. */
   reconnect: () => void;
 }
@@ -29,7 +35,10 @@ export interface SessionStatusStream {
 /** Applies server-pushed status moves as they happen; the polled list stays authoritative for everything else. */
 export function useSessionStatusStream(handlers: SessionStatusStreamHandlers): SessionStatusStream {
   const handlersRef = useLatestRef(handlers);
-  const { state: closedSince, setState: setClosedSince } = useSnapshotStore<number | null>(() => Date.now());
+  const { state: outage, setState: setOutage } = useSnapshotStore<StreamOutage | null>(() => {
+    const now = Date.now();
+    return { since: now, graceFrom: now };
+  });
   const redialRef = useRef<() => void>(() => {});
   const reachableRef = useRef<() => void>(() => {});
   const serverDown = useServerDown();
@@ -49,7 +58,7 @@ export function useSessionStatusStream(handlers: SessionStatusStreamHandlers): S
       );
       ws = socket;
       socket.onopen = () => {
-        if (!stopped && ws === socket) setClosedSince(() => null);
+        if (!stopped && ws === socket) setOutage(() => null);
       };
       socket.onmessage = (e) => {
         if (stopped || ws !== socket) return;
@@ -90,7 +99,7 @@ export function useSessionStatusStream(handlers: SessionStatusStreamHandlers): S
 
     const markClosed = () => {
       const now = Date.now();
-      setClosedSince((since) => since ?? now);
+      setOutage((o) => o ?? { since: now, graceFrom: now });
     };
 
     const redial = () => {
@@ -105,7 +114,7 @@ export function useSessionStatusStream(handlers: SessionStatusStreamHandlers): S
     redialRef.current = redial;
     reachableRef.current = () => {
       const now = Date.now();
-      setClosedSince((since) => (since === null ? null : now));
+      setOutage((o) => (o === null ? null : { ...o, graceFrom: now }));
       // Otherwise it would wait out a backoff of up to 10s.
       if (timer !== undefined) redial();
     };
@@ -116,7 +125,7 @@ export function useSessionStatusStream(handlers: SessionStatusStreamHandlers): S
       clearTimeout(timer);
       ws?.close();
     };
-  }, [handlersRef, setClosedSince]);
+  }, [handlersRef, setOutage]);
 
   useEffect(() => {
     if (!serverDown) reachableRef.current();
@@ -127,5 +136,5 @@ export function useSessionStatusStream(handlers: SessionStatusStreamHandlers): S
     handlersRef.current.onResync();
   }, [handlersRef]);
 
-  return { closedSince, reconnect };
+  return { outage, reconnect };
 }

@@ -24,17 +24,20 @@ describe("useLiveUpdatesStatus", () => {
     vi.useRealTimers();
   });
 
-  const mount = (closedSince: number | null) =>
-    renderHook(({ closedSince }) => useLiveUpdatesStatus(closedSince), { initialProps: { closedSince } });
+  const down = (since: number, graceFrom = since) => ({ outage: { since, graceFrom } });
+  const mount = (since: number | null) =>
+    renderHook(({ outage }) => useLiveUpdatesStatus(outage), {
+      initialProps: since === null ? { outage: null } : down(since),
+    });
 
   it("shows once the stream has been down for the grace, and clears when it is open", () => {
     const view = mount(null);
-    view.rerender({ closedSince: Date.now() });
+    view.rerender(down(Date.now()));
     act(() => void vi.advanceTimersByTime(DELAYED_AFTER_MS - 1));
     expect(view.result.current.delayed).toBe(false);
     act(() => void vi.advanceTimersByTime(1));
     expect(view.result.current.delayed).toBe(true);
-    view.rerender({ closedSince: null });
+    view.rerender({ outage: null });
     expect(view.result.current.delayed).toBe(false);
   });
 
@@ -52,10 +55,24 @@ describe("useLiveUpdatesStatus", () => {
     expect(view.result.current.delayed).toBe(false);
     act(() => void vi.advanceTimersByTime(60_000));
     expect(view.result.current.delayed).toBe(false);
-    view.rerender({ closedSince: null });
-    view.rerender({ closedSince: Date.now() });
+    view.rerender({ outage: null });
+    view.rerender(down(Date.now()));
     act(() => void vi.advanceTimersByTime(DELAYED_AFTER_MS));
     expect(view.result.current.delayed).toBe(true);
+  });
+
+  it("a restarted grace waits again, and a Dismiss holds through it for the same outage", () => {
+    const since = Date.now();
+    const view = mount(since);
+    act(() => void vi.advanceTimersByTime(DELAYED_AFTER_MS));
+    view.rerender(down(since, Date.now()));
+    expect(view.result.current.delayed).toBe(false);
+    act(() => void vi.advanceTimersByTime(DELAYED_AFTER_MS));
+    expect(view.result.current.delayed).toBe(true);
+    act(() => view.result.current.dismiss());
+    view.rerender(down(since, Date.now()));
+    act(() => void vi.advanceTimersByTime(DELAYED_AFTER_MS));
+    expect(view.result.current.delayed).toBe(false);
   });
 
   it("leaves an unreachable Daemon to its banner", () => {

@@ -668,7 +668,7 @@ function AppContent({
     [cancelCue, applyPushedStatus],
   );
   const statusStream = useSessionStatusStream({ onStatus: onPushedStatus, onSoundDue, onResync: refreshSessions });
-  const liveUpdates = useLiveUpdatesStatus(statusStream.closedSince);
+  const liveUpdates = useLiveUpdatesStatus(statusStream.outage);
   // Shown in focus mode too: the focused session's sounds are blocked like any other.
   useEffect(() => onSoundBlocked(() => toastBus.handler?.info("Click anywhere on this page to turn on sounds.")), []);
 
