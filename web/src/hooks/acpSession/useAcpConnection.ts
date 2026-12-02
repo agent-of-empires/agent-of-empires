@@ -326,6 +326,7 @@ export function useAcpConnection(
         case "heartbeat":
           return;
         case "lagged":
+          setSnapshotSeen(false);
           dispatch({
             kind: "lagged",
             skipped: (data as { skipped?: number }).skipped ?? 0,
@@ -481,12 +482,15 @@ export function useAcpConnection(
           if (!isCurrentDial()) closeQuietly(ws);
         };
         ws.onerror = () => {
-          if (isCurrentDial()) setStatus("error");
+          if (!isCurrentDial()) return;
+          setStatus("error");
+          setSnapshotSeen(false);
         };
         ws.onclose = () => {
           clearTimeout(handshakeTimer);
           if (!isCurrentDial()) return;
           setStatus("closed");
+          setSnapshotSeen(false);
           wsRef.current = null;
           scheduleReconnect();
         };
