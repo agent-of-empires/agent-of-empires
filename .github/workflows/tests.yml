@@ -191,19 +191,27 @@ jobs:
           cargo nextest run --features web,e2e-tests --test e2e --no-tests=fail \
             -E 'test(=live_vt_revocation_e2e::stale_pending_vt_arm_is_fenced_after_disconnect)'
       # Run Web-only regressions omitted by core-rest. Keep e2e-tests to reuse
-      # this leg's artifacts. no-tests=fail turns a renamed filter into a
-      # failure instead of a green run that executed nothing.
+      # this leg's artifacts. Each term runs alone: no-tests=fail only trips on
+      # an empty union, so a renamed term in an `|` filter would pass silently.
       - name: Cargo test (web-gated integration blocks)
         if: matrix.leg == 'web-e2e' && github.event_name != 'push'
         run: |
-          cargo nextest run --features web,e2e-tests --test integration --no-tests=fail \
-            -E 'test(daemon_core_web_optional) | test(plugin_install)'
+          for term in daemon_core_web_optional plugin_install; do
+            cargo nextest run --features web,e2e-tests --test integration --no-tests=fail \
+              -E "test($term)"
+          done
       # Pull requests run the web-gated lib tests that core-rest cannot build.
+      # Each term runs alone so a renamed one fails instead of being masked.
       - name: Cargo test (web-gated lib blocks)
         if: matrix.leg == 'web-e2e' && github.event_name == 'pull_request'
         run: |
-          cargo nextest run --features web,e2e-tests --lib --no-tests=fail \
-            -E 'test(server::assets::) | test(=tui::dialogs::serve::tests::held_work_leaves_keys_clicks_ticks_and_render_usable) | test(=session::config::tests::web_plugin_changes_do_not_cross_lifecycle_transactions) | test(=tui::dialogs::serve::render::tests::a_withdrawn_funnel_shows_why_instead_of_a_qr_code) | test(=tui::dialogs::serve::render::tests::a_half_published_read_opens_active_with_the_unknown_notice)'
+          for term in 'server::assets::' \
+            '=tui::dialogs::serve::tests::held_work_leaves_keys_clicks_ticks_and_render_usable' \
+            '=session::config::tests::web_plugin_changes_do_not_cross_lifecycle_transactions' \
+            '=tui::dialogs::serve::render::tests::a_withdrawn_funnel_shows_why_instead_of_a_qr_code' \
+            '=tui::dialogs::serve::render::tests::a_half_published_read_opens_active_with_the_unknown_notice'; do
+            cargo nextest run --features web,e2e-tests --lib --no-tests=fail -E "test($term)"
+          done
       # The merge queue runs the whole web-featured lib suite, so a test gated
       # behind `web` cannot be dropped by a stale hand-written list.
       - name: Cargo test (web lib, full suite)
@@ -304,11 +312,14 @@ jobs:
       - name: Build tests (bare core)
         if: matrix.leg == 'bare-core'
         run: cargo test --no-default-features --features vendored,e2e-tests --test e2e --no-run
+      # Each term runs alone so a renamed one fails instead of being masked.
       - name: Cargo test (bare core, selected e2e)
         if: matrix.leg == 'bare-core' && github.event_name != 'push'
         run: |
-          cargo nextest run --no-default-features --features vendored,e2e-tests --test e2e \
-            --no-tests=fail --test-threads=3 -E 'test(cli::) | test(new_session::)'
+          for term in 'cli::' 'new_session::'; do
+            cargo nextest run --no-default-features --features vendored,e2e-tests --test e2e \
+              --no-tests=fail --test-threads=3 -E "test($term)"
+          done
       # Folded in from a former standalone `hook-privdrop` job. That job existed
       # only to build a lib test binary it could re-run under sudo, which meant a
       # third full compile of the crate at a third feature set (~1.7 min) plus
