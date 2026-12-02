@@ -196,14 +196,16 @@ async fn aoe_agent_streams_stub_reply_and_stops() {
     let mut events: Vec<Event> = Vec::new();
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     while std::time::Instant::now() < deadline {
-        if let Ok(Some(event)) =
-            tokio::time::timeout(Duration::from_millis(500), client.next_event()).await
-        {
-            let stopped = matches!(event, Event::Stopped { .. });
-            events.push(event);
-            if stopped {
-                break;
+        match tokio::time::timeout(Duration::from_millis(500), client.next_event()).await {
+            Ok(Some(event)) => {
+                let stopped = matches!(event, Event::Stopped { .. });
+                events.push(event);
+                if stopped {
+                    break;
+                }
             }
+            Ok(None) => break,
+            Err(_) => {}
         }
     }
 
