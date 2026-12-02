@@ -78,11 +78,13 @@ export function installFetchErrorToasts(): void {
     // A 401 or a rotation answers the token the request carried, not one saved while it was in flight.
     const sentToken = sameOrigin ? getToken() : null;
     // X-Request-Id correlates a devtools entry with the backend `http.request` span.
-    let patchedInit = attachAuthHeader(sameOrigin, sentToken, init);
+    // `init.headers` replaces a Request's own headers, as in fetch.
+    const baseHeaders = init?.headers ?? (input instanceof Request ? input.headers : undefined);
+    let patchedInit = attachAuthHeader(sameOrigin, sentToken, init, baseHeaders);
     if (sameOrigin && isApi) {
       try {
         const requestId = newRandomId();
-        const h = new Headers(patchedInit?.headers ?? init?.headers);
+        const h = new Headers(patchedInit?.headers ?? baseHeaders);
         if (!h.has("X-Request-Id")) {
           h.set("X-Request-Id", requestId);
         }
@@ -109,8 +111,7 @@ export function installFetchErrorToasts(): void {
           handleTokenAuthFailure();
         }
       }
-      // `init.headers` replaces a Request's own headers, as in fetch.
-      const sent = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+      const sent = new Headers(baseHeaders);
       if (res.status === 403 && isApi && !sent.has(INLINE_ELEVATION_HEADER)) {
         try {
           const data = (await res.clone().json()) as { error?: unknown };
@@ -191,6 +192,7 @@ function attachAuthHeader(
   sameOrigin: boolean,
   token: string | null,
   init: RequestInit | undefined,
+  baseHeaders: HeadersInit | undefined,
 ): RequestInit | undefined {
   if (!sameOrigin) return init;
   let bindingSecret: string | null = null;
@@ -201,7 +203,7 @@ function attachAuthHeader(
   }
   if (!token && !bindingSecret) return init;
 
-  const headers = new Headers(init?.headers);
+  const headers = new Headers(baseHeaders);
   if (token && !headers.has("Authorization")) {
     headers.set("Authorization", `Bearer ${token}`);
   }

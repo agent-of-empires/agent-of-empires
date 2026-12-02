@@ -168,6 +168,25 @@ describe("installFetchErrorToasts", () => {
       }
     });
 
+    it.each<[string, string | null, string | null]>([
+      ["no credentials", null, null],
+      ["credentials", "tok", "binding-secret"],
+    ])("keeps a Request input's own headers with %s and no init", async (_name, token, secret) => {
+      storedToken = token;
+      bindingSecret = secret;
+      await install();
+      original.mockResolvedValue(json(200, {}));
+      const req = new Request(`${window.location.origin}/api/sessions`, {
+        method: "POST",
+        headers: { Authorization: "Bearer own", "Content-Type": "application/json" },
+      });
+      await window.fetch(req);
+      const headers = sentHeaders();
+      expect(headers.get("Authorization")).toBe("Bearer own");
+      expect(headers.get("Content-Type")).toBe("application/json");
+      expect(headers.get("X-Request-Id")).toBeTruthy();
+    });
+
     it("leaves cross-origin requests untouched", async () => {
       storedToken = "tok";
       await install();
