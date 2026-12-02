@@ -218,6 +218,7 @@ function curateCityhallSchema(schema: SettingsFieldDescriptor[]): SettingsFieldD
     if (!tab || !CITYHALL_TAB_IDS.has(tab)) return false;
     if (d.section === "theme") return !CITYHALL_THEME_HIDDEN.includes(d.field);
     if (d.section === "session") return CITYHALL_SESSION_FIELDS.includes(d.field);
+    if (d.section === "mcp") return false;
     return true;
   });
 }
@@ -919,7 +920,24 @@ export function SettingsView({
           </>
         );
       case "mcp":
-        return <McpServers readOnly={cityhall} />;
+        return (
+          <div className="space-y-6">
+            {!cityhall &&
+              (schemaGuard() ??
+                (settings ? (
+                  <SchemaSection
+                    section="mcp"
+                    schema={schema}
+                    focusRequest={focusRequest}
+                    values={settings.mcp ?? {}}
+                    onSaveField={sendSave}
+                  />
+                ) : (
+                  <div className="text-sm text-text-dim">Loading settings...</div>
+                )))}
+            <McpServers readOnly={cityhall} />
+          </div>
+        );
       case "skills":
         return <SkillsManager readOnly={readOnly || cityhall} />;
       case "suggestions":

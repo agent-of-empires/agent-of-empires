@@ -2,9 +2,9 @@
 
 use super::FieldDescriptor;
 use crate::session::config::{
-    AcpConfig, AuthConfig, DiffConfig, LoggingConfig, SandboxConfig, ServeConfig, SessionConfig,
-    SkillsConfig, SystemdSettings, TelemetryConfig, ThemeConfig, TmuxConfig, UpdatesConfig,
-    WebConfig, WorktreeConfig,
+    AcpConfig, AuthConfig, DiffConfig, LoggingConfig, McpConfig, SandboxConfig, ServeConfig,
+    SessionConfig, SkillsConfig, SystemdSettings, TelemetryConfig, ThemeConfig, TmuxConfig,
+    UpdatesConfig, WebConfig, WorktreeConfig,
 };
 use crate::sound::SoundConfig;
 use crate::status_hooks::StatusHookConfig;
@@ -33,6 +33,7 @@ fn build_schema() -> Vec<FieldDescriptor> {
     out.extend(SoundConfig::settings_descriptors());
     out.extend(StatusHookConfig::settings_descriptors());
     out.extend(WebConfig::settings_descriptors());
+    out.extend(McpConfig::settings_descriptors());
     out.extend(AuthConfig::settings_descriptors());
     out.extend(ServeConfig::settings_descriptors());
     out.extend(AcpConfig::settings_descriptors());
@@ -295,6 +296,7 @@ mod tests {
             "logging.output",
             "logging.rotation",
             "logging.show_spans",
+            "mcp.enabled",
             "session.session_id_poller_max_threads",
             "systemd.enabled",
             "systemd.memory_max",
@@ -302,7 +304,6 @@ mod tests {
             "systemd.survive_daemon_restart",
             "systemd.tasks_max",
             "tmux.socket_name",
-            "web.mcp_enabled",
             "web.notifications_enabled",
             "web.notify_on_error",
             "web.notify_on_idle",

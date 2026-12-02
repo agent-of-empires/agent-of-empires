@@ -692,7 +692,7 @@ pub(crate) async fn start_server(
 
     let mcp_session_secret = mcp_session_secret(
         crate::session::get_app_dir(),
-        mcp_endpoints_wanted(config.web.mcp_enabled, crate::plugin::registry().all()),
+        mcp_endpoints_wanted(config.mcp.enabled, crate::plugin::registry().all()),
     );
 
     let acp_events_tx = broadcast::channel(ACP_CHANNEL_CAPACITY).0;
@@ -1082,6 +1082,7 @@ pub(crate) async fn start_server(
             &allowed_hosts,
             allow_plaintext_remote,
             plugin_socket_probe(plugin_socket.is_some()),
+            config.mcp.enabled,
             mcp_session_secret.clone(),
         );
     }
@@ -1177,6 +1178,7 @@ pub(crate) async fn start_server(
         push: push_state,
         push_enabled,
         web_config: config.web.clone(),
+        mcp_config: config.mcp.clone(),
         web_presence: std::sync::Mutex::new(std::collections::HashMap::new()),
         sleep_inhibit_snapshot: std::sync::atomic::AtomicU8::new(0),
         telemetry_usage_seen: crate::telemetry::usage_signals::UsageSeenCounters::new(),
@@ -1794,6 +1796,7 @@ fn record_daemon_endpoint(
     allowed_hosts: &[String],
     allow_plaintext_remote: bool,
     sandbox_socket: Option<fn(&str) -> crate::server::daemon_endpoint::SandboxSocket>,
+    mcp: bool,
     secret: Option<Arc<crate::server::session_credential::McpSessionSecret>>,
 ) {
     use crate::server::daemon_endpoint::{
@@ -1803,6 +1806,7 @@ fn record_daemon_endpoint(
         host_url: host_url_for(addr, allow_plaintext_remote),
         sandbox_url: sandbox_url_for(addr, allowed_hosts, allow_plaintext_remote),
         sandbox_socket,
+        mcp,
         secret,
     }));
 }
@@ -1879,6 +1883,7 @@ mod tests {
             &allowed,
             true,
             None,
+            true,
             Some(secret.clone()),
         );
         let endpoint = daemon_endpoint().expect("recorded");
@@ -1895,6 +1900,7 @@ mod tests {
             &allowed,
             false,
             None,
+            true,
             Some(secret.clone()),
         );
         let endpoint = daemon_endpoint().expect("recorded");
@@ -1905,6 +1911,7 @@ mod tests {
             &allowed,
             false,
             None,
+            true,
             Some(secret),
         );
         let endpoint = daemon_endpoint().expect("recorded");
@@ -1916,6 +1923,7 @@ mod tests {
             &allowed,
             true,
             None,
+            true,
             None,
         );
         assert!(daemon_endpoint().is_none(), "no secret clears the endpoint");

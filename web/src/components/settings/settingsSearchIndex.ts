@@ -18,6 +18,7 @@ export const SECTION_TO_TAB: Record<string, TabId> = {
   logging: "logging",
   web: "notifications",
   acp: "structured-view",
+  mcp: "mcp",
 };
 
 /** The tab that renders a field: its section's, unless the field is shown on another tab. */
