@@ -13,9 +13,11 @@ permissions:
   contents: read
   pull-requests: read
 
+# A re-run joins this group, so only a first attempt may cancel others;
+# otherwise re-runs of two runs on one head cancel each other.
 concurrency:
   group: self-merge-guard-${{ github.event.pull_request.number || github.ref }}-${{ github.event.pull_request.head.sha }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.run_attempt == 1 }}
 
 jobs:
   guard:
