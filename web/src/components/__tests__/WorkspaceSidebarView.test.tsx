@@ -1,13 +1,14 @@
 // @vitest-environment jsdom
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, renderHook, screen, within } from "@testing-library/react";
+import { useKeyboardShortcuts, type ShortcutActions } from "../../hooks/useKeyboardShortcuts";
 
 import { WorkspaceSidebar } from "../WorkspaceSidebar";
 import { SessionActionProvider } from "../sidebar/SessionActionProvider";
-import { buildNestedSidebarGroups } from "../../lib/sidebarGroups";
+import { buildNestedSidebarGroups, buildSessionGroups } from "../../lib/sidebarGroups";
 import { compareWorkspacesByCustomOrder } from "../../lib/sidebarSort";
-import type { SessionResponse, Workspace } from "../../lib/types";
+import type { RepoGroup, SessionResponse, Workspace } from "../../lib/types";
 import { makeSession, makeWorkspace, sidebarProps, stubFetch } from "./fixtures";
 
 type Props = React.ComponentProps<typeof WorkspaceSidebar>;
@@ -206,6 +207,126 @@ describe("the Needs you filter", () => {
     renderSidebar([ws("calm")]);
     toggleFilter();
     fireEvent.click(screen.getByTestId("sidebar-filter-needs-you"));
-    expect(screen.getByText("Nothing needs you")).toBeTruthy();
+    expect(screen.getByText("No Sessions match")).toBeTruthy();
+    expect(screen.getByText("Nothing is waiting for you.")).toBeTruthy();
+  });
+});
+
+describe("the filter bar", () => {
+  const input = () => screen.getByTestId("sidebar-filter-input") as HTMLInputElement;
+  const type = (value: string) => fireEvent.change(input(), { target: { value } });
+
+  it("says how many Sessions show, and Clear all brings back the full list", () => {
+    renderSidebar([ws("alpha"), ws("beta"), ws("gamma", { status: "Waiting" })]);
+    toggleFilter();
+    expect(screen.queryByTestId("sidebar-filter-result")).toBeNull();
+    type("alpha");
+    // dnd-kit keeps its own status live region, so the line is found by id and checked for its role.
+    const result = () => screen.getByTestId("sidebar-filter-result");
+    expect(result().getAttribute("role")).toBe("status");
+    expect(result().textContent).toBe("1 of 3 Sessions");
+    fireEvent.click(screen.getByTestId("sidebar-filter-needs-you"));
+    expect(result().textContent).toBe("0 of 3 Sessions");
+    fireEvent.click(screen.getByTestId("sidebar-filter-clear-all"));
+    expect(input().value).toBe("");
+    expect(screen.getByTestId("sidebar-filter-needs-you").getAttribute("aria-pressed")).toBe("false");
+    expect(titles()).toHaveLength(3);
+    expect(screen.queryByTestId("sidebar-filter-result")).toBeNull();
+  });
+
+  it("names the filters when nothing matches, and Clear filters restores the list", () => {
+    renderSidebar([ws("alpha"), ws("beta")]);
+    toggleFilter();
+    type("deploy");
+    expect(titles()).toHaveLength(0);
+    expect(screen.getByText("No Sessions match")).toBeTruthy();
+    expect(screen.getByText("Nothing is named or on a branch with \u201cdeploy\u201d.")).toBeTruthy();
+    expect(screen.queryByTestId("sidebar-projects-section")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Clear filters" }));
+    expect(titles()).toHaveLength(2);
+    expect(screen.getByTestId("sidebar-projects-section")).toBeTruthy();
+  });
+
+  it("leaves the Projects section out while the filter shows Sessions but no Project", () => {
+    renderSidebar([ws("alpha"), ws("beta")]);
+    toggleFilter();
+    type("alpha");
+    expect(titles()).toHaveLength(1);
+    expect(screen.queryByTestId("sidebar-projects-section")).toBeNull();
+    fireEvent.click(screen.getByTestId("sidebar-filter-clear-all"));
+    expect(screen.getByTestId("sidebar-projects-section")).toBeTruthy();
+  });
+
+  it("keeps a Project the text matches, with no empty state", () => {
+    const project: RepoGroup = {
+      id: "/repos/deploy-tools",
+      repoPath: "/repos/deploy-tools",
+      displayName: "deploy-tools",
+      remoteOwner: null,
+      remoteOwnerKey: null,
+      workspaces: [],
+      status: "idle",
+      collapsed: false,
+      registeredProjects: [{ name: "deploy-tools", path: "/repos/deploy-tools", scope: "global" }],
+    };
+    renderSidebar([ws("alpha")], { savedProjects: [project] });
+    toggleFilter();
+    type("deploy");
+    expect(screen.queryByTestId("sidebar-filter-empty")).toBeNull();
+    expect(within(screen.getByTestId("sidebar-projects-section")).getByText("deploy-tools")).toBeTruthy();
+  });
+
+  it("counts Needs you over every Session, whatever the text hides", () => {
+    renderSidebar([ws("calm"), ws("waiting", { status: "Waiting" }), ws("broken", { status: "Error" })]);
+    toggleFilter();
+    const count = () => screen.getByTestId("sidebar-filter-needs-you-count").textContent;
+    expect(count()).toBe("2");
+    type("calm");
+    expect(count()).toBe("2");
+  });
+
+  it("gives a header the count and pill of the rows it shows, collapsed or not", () => {
+    for (const collapsed of [false, true]) {
+      const workspaces = [ws("calm"), ws("waiting", { status: "Waiting" })];
+      const groups = buildSessionGroups(workspaces, {
+        idleDecayWindowMs: 60_000,
+        compareWorkspace: compareWorkspacesByCustomOrder(workspaces.map((w) => w.id)),
+        isCollapsed: () => collapsed,
+      });
+      renderSidebar(workspaces, { groups });
+      const header = () => screen.getAllByTestId("sidebar-group-header")[0]!;
+      expect(titles()).toHaveLength(collapsed ? 0 : 2);
+      expect(within(header()).getByTestId("sidebar-group-session-count").textContent).toBe("(2)");
+      expect(within(header()).queryByTestId("sidebar-group-attention-badge")).not.toBeNull();
+      toggleFilter();
+      type("calm");
+      expect(within(header()).getByTestId("sidebar-group-session-count").textContent).toBe("(1)");
+      expect(within(header()).queryByTestId("sidebar-group-attention-badge")).toBeNull();
+      cleanup();
+    }
+  });
+
+  it("clears the text on the first Escape and hides the bar on the next, keeping the app's Escape out", () => {
+    const onEscape = vi.fn();
+    renderHook(() => useKeyboardShortcuts(() => ({ onEscape }) as unknown as ShortcutActions));
+    renderSidebar([ws("alpha"), ws("beta")]);
+    toggleFilter();
+    type("alpha");
+    fireEvent.keyDown(input(), { key: "Escape" });
+    expect(input().value).toBe("");
+    expect(titles()).toHaveLength(2);
+    fireEvent.keyDown(input(), { key: "Escape" });
+    expect(screen.queryByTestId("sidebar-filter-input")).toBeNull();
+    expect(onEscape).not.toHaveBeenCalled();
+  });
+
+  it("clears only the text from its clear button, keeping focus in the field", () => {
+    renderSidebar([ws("alpha"), ws("beta")]);
+    toggleFilter();
+    type("alpha");
+    fireEvent.click(screen.getByRole("button", { name: "Clear text" }));
+    expect(input().value).toBe("");
+    expect(document.activeElement).toBe(input());
+    expect(screen.queryByRole("button", { name: "Clear text" })).toBeNull();
   });
 });

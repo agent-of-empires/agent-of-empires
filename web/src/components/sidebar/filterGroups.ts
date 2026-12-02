@@ -52,6 +52,21 @@ export function filterNested(groups: NestedSidebarGroup[], keep: RowFilter): Nes
     .filter((ng) => ng.subgroups.length > 0);
 }
 
+/** Rows a list of groups shows above the footer, counted as its headers count them. */
+export function shownRowCount(groups: SidebarGroup[]): number {
+  return groups.reduce((n, g) => n + g.workspaces.filter((v) => !workspaceIsSunk(v.workspace)).length, 0);
+}
+
+/** The empty filtered list's sentence, naming the filters that are on. */
+export function noMatchSentence(query: string, needsYou: boolean, pluginFilters: boolean): string {
+  const clauses = [
+    ...(query ? [`is named or on a branch with \u201c${query}\u201d`] : []),
+    ...(pluginFilters ? ["matches the plugin filters"] : []),
+  ];
+  if (clauses.length === 0) return needsYou ? "Nothing is waiting for you." : "Nothing matches.";
+  return `${needsYou ? "Nothing waiting for you" : "Nothing"} ${clauses.join(" and ")}.`;
+}
+
 /** The subgroups the Repository grouping renders: a collapsed repo hides every subgroup under it. */
 export function visibleSubgroups(groups: NestedSidebarGroup[], expandAll: boolean): SidebarGroup[] {
   return groups.flatMap((ng) => (expandAll || !ng.repo.collapsed ? ng.subgroups : []));

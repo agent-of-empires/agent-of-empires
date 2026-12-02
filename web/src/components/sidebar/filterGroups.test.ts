@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { type NestedSidebarGroup, type SidebarGroup, type SidebarWorkspaceView } from "../../lib/sidebarGroups";
 import type { Workspace } from "../../lib/types";
-import { renderedOrder, sunkViews, visibleSubgroups } from "./filterGroups";
+import { noMatchSentence, renderedOrder, shownRowCount, sunkViews, visibleSubgroups } from "./filterGroups";
 
 type SessionStub = {
   id: string;
@@ -127,5 +127,35 @@ describe("visible parents", () => {
     ] as NestedSidebarGroup[];
     expect(visibleSubgroups(nested, false).map((g) => g.id)).toEqual(["feature"]);
     expect(visibleSubgroups(nested, true).map((g) => g.id)).toEqual(["feature", "fix"]);
+  });
+});
+
+describe("the filter bar's counts and sentence", () => {
+  it("counts each shown row above the footer, a workspace sliced into two Groups twice", () => {
+    const live = (key: string, id: string): SidebarWorkspaceView => ({
+      key,
+      workspace: workspace(id, [{ id: `s-${id}` }]),
+    });
+    const groups = [
+      group("a", [live("a::w1", "w1"), archived("a", "w2", "s-w2")]),
+      group("b", [live("b::w1", "w1"), live("b::w3", "w3")]),
+    ];
+    expect(shownRowCount(groups)).toBe(3);
+    expect(shownRowCount([])).toBe(0);
+  });
+
+  it.each<[string, boolean, boolean, string]>([
+    ["deploy", false, false, "Nothing is named or on a branch with \u201cdeploy\u201d."],
+    ["", true, false, "Nothing is waiting for you."],
+    ["deploy", true, false, "Nothing waiting for you is named or on a branch with \u201cdeploy\u201d."],
+    ["", false, true, "Nothing matches the plugin filters."],
+    [
+      "deploy",
+      true,
+      true,
+      "Nothing waiting for you is named or on a branch with \u201cdeploy\u201d and matches the plugin filters.",
+    ],
+  ])("names what is on: %j, Needs you %j, plugin filters %j", (query, needsYou, plugin, sentence) => {
+    expect(noMatchSentence(query, needsYou, plugin)).toBe(sentence);
   });
 });
