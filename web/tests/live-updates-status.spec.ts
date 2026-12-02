@@ -1,7 +1,7 @@
 import type { Page, WebSocketRoute } from "@playwright/test";
 import { test, expect } from "./helpers/mockedTest";
 import { mockStaticApis } from "./helpers/apiMocks";
-import { mockSessionsList } from "./helpers/sessions";
+import { mockSessionsList, sessionResponse } from "./helpers/sessions";
 import { DELAYED_AFTER_MS } from "../src/hooks/useLiveUpdatesStatus";
 
 const TEXT = "Live updates are delayed";
@@ -71,11 +71,11 @@ async function recordEvidence(page: Page) {
 }
 
 /** The sessions poll answers while the status stream's upgrade is refused until `accept()`. */
-async function streamRefused(page: Page) {
+async function streamRefused(page: Page, sessions: ReturnType<typeof sessionResponse>[] = []) {
   const stream = { dials: 0, refuse: true, open: [] as WebSocketRoute[] };
   await recordEvidence(page);
   await mockStaticApis(page);
-  await mockSessionsList(page, () => []);
+  await mockSessionsList(page, () => sessions);
   await page.routeWebSocket(/\/api\/sessions\/status\/ws$/, async (ws) => {
     stream.dials++;
     if (stream.refuse) await ws.close();
@@ -164,5 +164,24 @@ test.describe("Live updates delayed", () => {
     await page.keyboard.press("Enter");
     await expect(dot).toHaveCount(0);
     expect(await page.evaluate(() => document.activeElement?.closest("header") !== null)).toBe(true);
+  });
+
+  test("on a phone with an active Session, Dismiss hands focus past the hidden desktop controls", async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await streamRefused(page, [sessionResponse({ id: "s-1", title: "alpha", project_path: "/repo" })]);
+    await page.goto("/session/s-1");
+    const dot = page.getByRole("button", { name: TEXT });
+    await expect(dot).toBeVisible({ timeout: SHOWN_WITHIN });
+    // The case under test: a desktop-only control follows the notice in the header, rendered but hidden.
+    await expect(page.getByTestId("right-dock-toggle")).toBeAttached();
+    await expect(page.getByTestId("right-dock-toggle")).toBeHidden();
+
+    await dot.press("Enter");
+    await page.getByRole("dialog", { name: TEXT }).getByRole("button", { name: "Dismiss" }).focus();
+    await page.keyboard.press("Enter");
+    await expect(dot).toHaveCount(0);
+    const focused = page.locator("header :focus");
+    await expect(focused).toHaveCount(1);
+    await expect(focused).toBeVisible();
   });
 });

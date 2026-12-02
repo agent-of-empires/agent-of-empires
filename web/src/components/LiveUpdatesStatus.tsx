@@ -1,4 +1,4 @@
-import { type RefObject, useId, useLayoutEffect, useRef, useState } from "react";
+import { type Ref, useCallback, useId, useLayoutEffect, useRef, useState } from "react";
 import { X } from "lucide-react";
 import { useIsWideViewport } from "../hooks/useIsWideViewport";
 import { BUTTON_INLINE, MENU, MENU_PHONE } from "../lib/surfaces";
@@ -14,21 +14,28 @@ export interface LiveUpdatesStatusProps {
   onDismiss: () => void;
 }
 
-/** The notice goes when dismissed or reconnected; focus inside it moves to the next header control, not the body. */
+/** The notice goes when dismissed or reconnected; focus inside it moves to the next visible header control, not
+ *  the body. */
 function useFocusHandOff() {
-  const rootRef = useRef<HTMLDivElement>(null);
-  useLayoutEffect(() => {
-    const root = rootRef.current;
-    return () => {
+  // The root mounted last: crossing the breakpoint swaps it, and a cleared ref must not erase it before cleanup.
+  const lastRoot = useRef<HTMLDivElement | null>(null);
+  const rootRef = useCallback((el: HTMLDivElement | null) => {
+    if (el) lastRoot.current = el;
+  }, []);
+  useLayoutEffect(
+    () => () => {
+      const root = lastRoot.current;
       if (!root?.contains(document.activeElement)) return;
       const scope = root.closest("header") ?? document.body;
+      // A phone renders desktop-only controls hidden; focus() on one would drop focus to the body.
       const others = [...scope.querySelectorAll<HTMLElement>("button:not([disabled]), a[href]")].filter(
-        (el) => !root.contains(el),
+        (el) => !root.contains(el) && el.getClientRects().length > 0,
       );
       const next = others.find((el) => root.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING);
       (next ?? others.at(-1))?.focus();
-    };
-  }, []);
+    },
+    [],
+  );
   return rootRef;
 }
 
@@ -59,11 +66,7 @@ export function LiveUpdatesStatus({ onReconnect, onDismiss }: LiveUpdatesStatusP
 }
 
 /** A phone keeps the header's controls in view: a dot that opens the notice. */
-function PhoneStatus({
-  rootRef,
-  onReconnect,
-  onDismiss,
-}: LiveUpdatesStatusProps & { rootRef: RefObject<HTMLDivElement | null> }) {
+function PhoneStatus({ rootRef, onReconnect, onDismiss }: LiveUpdatesStatusProps & { rootRef: Ref<HTMLDivElement> }) {
   const [open, setOpen] = useState(false);
   const buttonRef = useRef<HTMLButtonElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);

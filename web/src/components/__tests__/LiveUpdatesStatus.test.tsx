@@ -1,16 +1,26 @@
 // @vitest-environment jsdom
 
 import { useState } from "react";
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, renderHook, screen, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act, cleanup, fireEvent, render, renderHook, screen, within } from "@testing-library/react";
 
 import { stubMatchMedia } from "../../hooks/__tests__/fixtures";
 import { useKeyboardShortcuts, type ShortcutActions } from "../../hooks/useKeyboardShortcuts";
 import { LiveUpdatesStatus } from "../LiveUpdatesStatus";
 
+// jsdom lays nothing out, so every element has no box; give one to all but a display:none element, as a browser
+// would for a control its breakpoint hides.
+beforeEach(() => {
+  vi.spyOn(Element.prototype, "getClientRects").mockImplementation(function (this: Element) {
+    const rects = getComputedStyle(this).display === "none" ? [] : [new DOMRect(0, 0, 1, 1)];
+    return Object.assign(rects, { item: (i: number) => rects[i] ?? null }) as unknown as DOMRectList;
+  });
+});
+
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
   Reflect.deleteProperty(window, "matchMedia");
 });
 
@@ -61,16 +71,45 @@ describe("LiveUpdatesStatus", () => {
   });
 
   // Dismiss removes the notice, as App stops rendering it; focus must not fall to the page body.
-  function HeaderWithNotice() {
+  function HeaderWithNotice({ hiddenNext = false }: { hiddenNext?: boolean }) {
     const [shown, setShown] = useState(true);
     return (
       <header>
         <button type="button">Before</button>
         {shown && <LiveUpdatesStatus onReconnect={() => {}} onDismiss={() => setShown(false)} />}
+        {/* A desktop-only control an active Session renders, hidden on a phone. */}
+        {hiddenNext && (
+          <button type="button" style={{ display: "none" }}>
+            Terminal
+          </button>
+        )}
         <button type="button">More</button>
       </header>
     );
   }
+
+  const dismissFromPhone = () => {
+    fireEvent.click(screen.getByRole("button", { name: "Live updates are delayed" }));
+    const dismiss = screen.getByRole("button", { name: "Dismiss" });
+    dismiss.focus();
+    fireEvent.click(dismiss);
+  };
+
+  it("phone with an active Session: skips a hidden desktop control for the next visible one", () => {
+    render(<HeaderWithNotice hiddenNext />);
+    dismissFromPhone();
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "More" }));
+  });
+
+  it("after crossing the breakpoint, hands focus off from the notice mounted now", () => {
+    const viewport = stubMatchMedia(true, "(min-width: 768px)");
+    render(<HeaderWithNotice />);
+    expect(screen.getByRole("status").textContent).toContain("Live updates are delayed");
+    act(() => viewport.set(false));
+    dismissFromPhone();
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "More" }));
+  });
 
   it.each([
     ["wide", true],
