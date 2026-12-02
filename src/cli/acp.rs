@@ -185,7 +185,9 @@ pub enum AcpCommands {
         session: String,
         /// Cancel only if the turn that began at this event seq is still
         /// running (the `turn_seq` of the session state); otherwise exit
-        /// nonzero and change nothing.
+        /// nonzero and change nothing. The Daemon checks the turn before
+        /// it forwards the cancel, so a turn that ends and is replaced
+        /// during that write can still receive it.
         #[arg(long, value_name = "SEQ")]
         if_turn_seq: Option<u64>,
     },
