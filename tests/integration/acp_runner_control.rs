@@ -1339,6 +1339,7 @@ async fn resumed_client_uses_reset_committed_after_reattach() {
     use agent_of_empires::acp::state::Event;
 
     let Some(python3) = find_python3() else {
+        agent_of_empires::test_require::skip_or_fail("python3 not found for fake ACP agent");
         return;
     };
     let scratch = Scratch::new("reset-resume");
@@ -1509,6 +1510,7 @@ async fn streaming_during_reattach_does_not_overflow_pending_replay() {
     use agent_of_empires::acp::state::Event;
 
     let Some(python3) = find_python3() else {
+        agent_of_empires::test_require::skip_or_fail("python3 not found for fake ACP agent");
         return;
     };
     let scratch = Scratch::new("stream-reattach");
@@ -1674,6 +1676,7 @@ async fn resumed_prompt_completes_only_for_its_own_runner_request() {
     use agent_of_empires::acp::state::Event;
 
     let Some(python3) = find_python3() else {
+        agent_of_empires::test_require::skip_or_fail("python3 not found for fake ACP agent");
         return;
     };
     for old_first in [true, false] {
