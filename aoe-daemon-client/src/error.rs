@@ -471,8 +471,8 @@ pub enum TerminalSwitchReason {
     CommandSelectorConflict,
     /// Refusal only: a sandboxed Session's container did not start, so the switch never began.
     SandboxStartFailed,
-    /// With `blocked`: the Session stores a conversation that Terminal view would resume,
-    /// but its launch cannot attest it and refuses to replace it.
+    /// With `starts_fresh`: the Session stores a conversation that Terminal view would resume,
+    /// but its launch cannot attest it, so only a `fresh` switch replaces it.
     ResumeUnverifiable,
 }
 

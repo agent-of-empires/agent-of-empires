@@ -33,6 +33,8 @@ const FRESH_WHY: Partial<Record<TerminalSwitchReason, string>> = {
   no_conversation_yet: "There is no conversation to carry over yet.",
   conversation_not_bound: "This session's conversation isn't linked to the agent's saved history.",
   sandboxed: "This session runs in a sandbox, which can't carry its conversation into the terminal.",
+  resume_unverifiable:
+    "This session's earlier conversation can't be verified in the agent's saved history, so it can't be resumed in the terminal.",
 };
 
 function blockedBody(check: TerminalCheck): string {

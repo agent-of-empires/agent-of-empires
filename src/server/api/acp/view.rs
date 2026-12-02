@@ -742,7 +742,8 @@ fn handoff_context(
         (
             TerminalPlan::StartsFresh(
                 reason @ (TerminalSwitchReason::ConversationNotBound
-                | TerminalSwitchReason::Sandboxed),
+                | TerminalSwitchReason::Sandboxed
+                | TerminalSwitchReason::ResumeUnverifiable),
             ),
             None,
         ) => Err(reason),
@@ -852,7 +853,7 @@ async fn terminal_plan(
             if launchable {
                 plan
             } else {
-                TerminalPlan::Blocked(TerminalSwitchReason::ResumeUnverifiable)
+                TerminalPlan::StartsFresh(TerminalSwitchReason::ResumeUnverifiable)
             }
         }
         plan => plan,
@@ -4731,7 +4732,7 @@ mod tests {
             (
                 &codex_stored,
                 StatusCode::OK,
-                serde_json::json!({"context": "blocked", "reason": "resume_unverifiable"}),
+                serde_json::json!({"context": "starts_fresh", "reason": "resume_unverifiable"}),
             ),
             (
                 &unborn,
@@ -4874,37 +4875,70 @@ mod tests {
         Ok(())
     }
 
+    /// Without `fresh`, the switch refuses a stored conversation the launch cannot attest;
+    /// with it, the Terminal launch starts a new one.
     #[tokio::test]
     #[serial_test::serial]
-    async fn a_stored_conversation_the_launch_cannot_attest_refuses_the_switch(
+    async fn a_stored_conversation_the_launch_cannot_attest_switches_only_to_a_fresh_one(
     ) -> anyhow::Result<()> {
         let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_app_state(|state| {
+            state.has_acknowledged_agent_hooks = true
+        })?;
+        crate::session::config::update_config(|config| {
+            config
+                .session
+                .agent_command_override
+                .insert("codex".into(), "sleep".into());
+            config
+                .session
+                .agent_extra_args
+                .insert("codex".into(), "60".into());
+        })?;
         let project = tempfile::tempdir()?;
         let mut row = structured_claude_row("unverifiable", project.path().to_str().unwrap(), None);
         row.tool = "codex".into();
         row.agent_name = Some("codex".into());
         row.agent_session_id = Some("codex-thread".into());
+        let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(
+            crate::tmux::Session::generate_name(&row.id, &row.title),
+        );
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
         let state =
             crate::server::test_support::build_native_test_app_state(vec![row.clone()]).await;
+        let switch = |body: &'static [u8]| {
+            let state = state.clone();
+            let id = row.id.clone();
+            async move {
+                let response =
+                    acp_disable(State(state), Path(id), axum::body::Bytes::from_static(body))
+                        .await
+                        .into_response();
+                response_json(response).await
+            }
+        };
+        let stored = || -> anyhow::Result<Instance> {
+            Ok(crate::session::Storage::open_unwatched("default")?
+                .load()?
+                .into_iter()
+                .find(|r| r.id == row.id)
+                .unwrap())
+        };
 
-        let response = acp_disable(
-            State(state.clone()),
-            Path(row.id.clone()),
-            axum::body::Bytes::new(),
-        )
-        .await
-        .into_response();
-        let (status, body) = response_json(response).await?;
-        assert_eq!(status, StatusCode::CONFLICT, "{body}");
-        assert_eq!(body["error"], "resume_unverifiable", "{body}");
-        let stored = crate::session::Storage::open_unwatched("default")?
-            .load()?
-            .into_iter()
-            .find(|r| r.id == row.id)
-            .unwrap();
-        assert_eq!(stored.view, View::Structured);
-        assert!(stored.terminal_handoff.is_none());
+        for body in [&b""[..], br#"{"conversation":"continue"}"#] {
+            let (status, json) = switch(body).await?;
+            assert_eq!(status, StatusCode::CONFLICT, "{json}");
+            assert_eq!(json["error"], "resume_unverifiable", "{json}");
+            let stored = stored()?;
+            assert_eq!(stored.view, View::Structured);
+            assert!(stored.terminal_handoff.is_none());
+        }
+
+        let (status, json) = switch(br#"{"conversation":"fresh"}"#).await?;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let stored = stored()?;
+        assert_eq!(stored.view, View::Terminal);
+        assert_ne!(stored.agent_session_id.as_deref(), Some("codex-thread"));
         Ok(())
     }
 
@@ -4991,7 +5025,7 @@ mod tests {
         let response = acp_terminal_check(State(state.clone()), Path(row.id.clone())).await;
         let (status, body) = response_json(response).await?;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["context"], "blocked", "{body}");
+        assert_eq!(body["context"], "starts_fresh", "{body}");
         assert_eq!(body["reason"], "resume_unverifiable", "{body}");
 
         let response = acp_disable(
