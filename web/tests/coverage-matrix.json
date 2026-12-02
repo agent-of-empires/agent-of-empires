@@ -136,6 +136,7 @@
       "specs": [
         "tests/diff-scope.spec.ts",
         "src/components/diff/__tests__/DiffScopePicker.test.tsx",
+        "src/components/diff/__tests__/DiffFileViewer.retry.test.tsx",
         "src/hooks/useDiffFiles.test.ts",
         "src/hooks/useDiffFilesRefetch.test.ts",
         "src/hooks/useFileContents.test.ts",
