@@ -1603,8 +1603,9 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            lifecycle_rows, 7,
-            "completed agents age out; recent task pairs stay for the shell panel"
+            lifecycle_rows, 5,
+            "completed agents and a reused id's superseded pair age out; \
+             other recent task pairs stay for the shell panel"
         );
         let mut state = AcpState::new(AcpSessionId("s-1".into()), AgentName("claude".into()), None);
         for (seq, event) in store.replay_from("s-1", 0) {
@@ -1895,6 +1896,52 @@ mod tests {
             e,
             Event::BackgroundTaskStarted { task_id, .. } if task_id == "shell"
         )));
+    }
+
+    /// One id reused past the cap must not crowd an older distinct task out of
+    /// the kept starts: the fold keeps one record per id.
+    #[test]
+    fn a_reused_task_id_does_not_displace_an_older_finished_task() {
+        use crate::acp::state::{AcpSessionId, AcpState, AgentName, MAX_FINISHED_BACKGROUND_TASKS};
+
+        let (_tmp, store) = open_store(3);
+        let mut seq = 0;
+        let mut record = |event: Event| {
+            seq += 1;
+            store.record("s-1", seq, &event).unwrap();
+        };
+        let mut run = |id: &str| {
+            record(Event::BackgroundTaskStarted {
+                task_id: id.into(),
+                tool_call_id: None,
+                description: Some("make build".into()),
+                workflow: None,
+                started_at: None,
+            });
+            record(Event::BackgroundTaskFinished {
+                task_id: id.into(),
+                status: None,
+                exit_code: None,
+                ended_at: None,
+            });
+        };
+        run("older");
+        for _ in 0..MAX_FINISHED_BACKGROUND_TASKS + 1 {
+            run("reused");
+        }
+        for _ in 0..150 {
+            record(Event::AgentMessageChunk {
+                text: "x".into(),
+                message_id: None,
+            });
+        }
+
+        let mut state = AcpState::new(AcpSessionId("s-1".into()), AgentName("claude".into()), None);
+        for (seq, event) in store.replay_from("s-1", 0) {
+            state.apply_event(seq, event).unwrap();
+        }
+        assert!(state.background_tasks.iter().any(|t| t.task_id == "older"));
+        assert!(state.background_tasks.iter().any(|t| t.task_id == "reused"));
     }
 
     /// Nothing guarantees an adapter task id stays unique for a session, so a

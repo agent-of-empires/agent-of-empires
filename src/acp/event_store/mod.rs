@@ -561,6 +561,7 @@ fn prune_completed_background_work(
             )
         };
         // Open starts are pinned, so they do not count toward the kept ones.
+        // Only an id's latest start counts: the fold keeps one record per id.
         let keep = crate::acp::state::MAX_FINISHED_BACKGROUND_TASKS;
         let kept: String = kept_groups
             .iter()
@@ -570,6 +571,12 @@ fn prune_completed_background_work(
                        SELECT recent.seq FROM {events} AS recent
                        WHERE recent.session_id = ?1 AND recent.discriminant = '{start}'
                          AND {group} AND {}
+                         AND NOT EXISTS (
+                           SELECT 1 FROM {events} AS later
+                           WHERE later.session_id = ?1 AND later.discriminant = '{start}'
+                             AND later.seq > recent.seq
+                             AND json_extract(later.event_json, '$.{start}.{id}') =
+                                 json_extract(recent.event_json, '$.{start}.{id}'))
                        ORDER BY recent.seq DESC LIMIT {keep})",
                     closed("recent")
                 )
