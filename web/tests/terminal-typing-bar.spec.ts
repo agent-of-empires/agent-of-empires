@@ -1,5 +1,6 @@
-// On a phone, the typing bar above the key bar says where typing goes and opens the keyboard (#6433). It turns
-// amber while the Agent waits for a reply, and never opens the keyboard by itself.
+// On a phone, the typing bar above the key bar says where typing goes and opens the keyboard (#6433). While the
+// keyboard is open it shows the line being typed. It turns amber while the Agent waits for a reply, and never opens
+// the keyboard by itself.
 
 import { devices, type Page } from "@playwright/test";
 import { test, expect } from "./helpers/mockedTest";
@@ -28,6 +29,39 @@ test("the typing bar sits above the key bar, opens the keyboard on a tap, and cl
   await close.tap();
   await expect(page.locator(INPUT)).not.toBeFocused();
   await expect(close).toHaveCount(0);
+});
+
+test("while the keyboard is open the bar shows the typed line, which Enter clears", async ({ page }) => {
+  const handle = await mockTerminalApis(page);
+  await page.route("**/api/sessions/*/ensure", (r) => r.fulfill({ json: { ok: true } }));
+  await openLiveSession(page, handle, { mobile: true, settings: { autoOpenKeyboard: false } });
+
+  const bar = page.getByRole("button", { name: "Message pinch-test", exact: true });
+  const line = page.getByTestId("terminal-typing-line");
+  await bar.tap();
+  await expect(page.locator(INPUT)).toBeFocused();
+  await expect(line).toHaveText("");
+
+  await page.keyboard.type("hello");
+  await expect(line).toHaveText("hello");
+  await expect(bar).not.toContainText("Message pinch-test");
+  // Its name stays put while typing; the focused input reads the keystrokes.
+  await expect(page.getByRole("button", { name: "Message pinch-test", exact: true })).toBeVisible();
+  await page.keyboard.press("Backspace");
+  await expect(line).toHaveText("hell");
+  await page.keyboard.press("Enter");
+  await expect(line).toHaveText("");
+
+  await page.locator(INPUT).evaluate((el) => {
+    const data = new DataTransfer();
+    data.setData("text/plain", "one\ntwo");
+    el.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
+  });
+  await expect(line).toHaveText("2 lines · two");
+
+  await page.getByRole("button", { name: "Close keyboard" }).tap();
+  await expect(line).toHaveCount(0);
+  await expect(bar).toContainText("Message pinch-test");
 });
 
 test("a Waiting Session's bar reads Reply to, outlined amber, and leaves the keyboard closed", async ({ page }) => {

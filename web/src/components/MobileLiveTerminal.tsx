@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, RefObject } from "react";
 import type { AnsiSegment } from "../lib/ansi";
 import {
@@ -12,6 +12,7 @@ import {
 } from "../lib/liveTermLines";
 import { cursorLineIndex, pointerPaneCell, unwrapPointer } from "../lib/liveMouse";
 import type { LiveFrame, LiveStats } from "../hooks/useLiveTerminal";
+import type { TypedLineEvent } from "../lib/typedLine";
 import { useWebSettings } from "../hooks/useWebSettings";
 import { useIsCoarsePointer } from "../hooks/useIsCoarsePointer";
 import { useTerminalGestureBoundary } from "../hooks/useTerminalGestureBoundary";
@@ -101,6 +102,10 @@ export interface MobileLiveTerminalProps {
   chatStyle: boolean;
   /** The soft keyboard occludes the viewport; defers the row latch so keyboard-shrunk rows never reach tmux. */
   keyboardOpen: boolean;
+  /** What the pane received from the keyboard, for the typing bar. */
+  onTyped?: (event: TypedLineEvent) => void;
+  /** Names where typing goes, since the typing bar shows the typed text instead while the keyboard is open. */
+  inputDescription?: string;
 }
 
 /** Heights behind the iOS standalone bottom band: the app root should reach `screen` in portrait. */
@@ -153,7 +158,10 @@ export function MobileLiveTerminal({
   onInputFocusChange,
   chatStyle,
   keyboardOpen,
+  onTyped,
+  inputDescription,
 }: MobileLiveTerminalProps) {
+  const inputDescriptionId = useId();
   const { settings, update } = useWebSettings();
   const coarse = useIsCoarsePointer();
   const fontKey = coarse ? "mobileFontSize" : "desktopFontSize";
@@ -732,6 +740,7 @@ export function MobileLiveTerminal({
     onTabEscape,
     // A hardware keyboard never occludes, so it keeps focus for the next line.
     onSubmit: chatStyle && coarse && keyboardOpen ? dismissSoftKeyboard : undefined,
+    onTyped,
   });
 
   const cursorRow = connected && !reading ? live.row : -1;
@@ -868,6 +877,7 @@ export function MobileLiveTerminal({
       <textarea
         ref={inputRef}
         aria-label="Live terminal input"
+        aria-describedby={inputDescription ? inputDescriptionId : undefined}
         readOnly={readOnly}
         className="absolute bottom-2 left-2 w-px h-px opacity-0"
         // iOS draws the caret ignoring opacity; caret-color hides it.
@@ -888,8 +898,14 @@ export function MobileLiveTerminal({
         onKeyDown={(e) => input.onKeyDown(e.nativeEvent)}
         onPaste={(e) => input.onPaste(e.nativeEvent)}
         onCompositionStart={() => input.onCompositionStart()}
+        onCompositionUpdate={(e) => input.onCompositionUpdate(e.nativeEvent)}
         onCompositionEnd={() => input.onCompositionEnd()}
       />
+      {inputDescription && (
+        <span id={inputDescriptionId} hidden>
+          {inputDescription}
+        </span>
+      )}
     </div>
   );
 }

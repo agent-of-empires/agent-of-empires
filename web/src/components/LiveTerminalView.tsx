@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useReducer, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { useIsCoarsePointer } from "../hooks/useIsCoarsePointer";
 import { useLiveTerminal } from "../hooks/useLiveTerminal";
@@ -10,6 +10,7 @@ import { TerminalTypingBar } from "./TerminalTypingBar";
 import { ArrowJoystick } from "./ArrowJoystick";
 import { useWebSettings } from "../hooks/useWebSettings";
 import { invalidateRetainedImeContext } from "../lib/mobileKeyboardProxy";
+import { EMPTY_TYPED_LINE, typedLineEventForKeys, typedLineReducer } from "../lib/typedLine";
 import { TerminalConnectionBanners } from "./TerminalConnectionBanners";
 import { SessionErrorPanel } from "./SessionErrorPanel";
 import { Spinner } from "./Dialog";
@@ -139,6 +140,14 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const { keyboardHeight, keyboardOpen } = useMobileKeyboard(inputRef);
   const [inputFocused, setInputFocused] = useState(false);
+  const [typedLine, onTyped] = useReducer(typedLineReducer, EMPTY_TYPED_LINE);
+  // A reconnect keeps the line, as tmux does; another Session or a view-only switch starts it over.
+  const typedScope = `${session.id}:${readOnly}`;
+  const [typedFor, setTypedFor] = useState(typedScope);
+  if (typedScope !== typedFor) {
+    setTypedFor(typedScope);
+    onTyped({ type: "clear" });
+  }
   // A new policy object revokes write admission, so only these fences replace it.
   const policyRef = useRef({ readOnly, errorHeld, sessionId: session.id, surface, terminalIndex });
   useLayoutEffect(() => {
@@ -290,17 +299,40 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   const sendArrow = useCallback(
     (sequence: string) => {
       invalidateRetainedImeContext(inputRef.current);
-      sendDataOrReport(sequence);
+      if (sendDataOrReport(sequence)) onTyped({ type: "clear" });
     },
     [sendDataOrReport],
   );
   const submitCompose = useCallback(
     (text: string, submit: boolean) => {
       invalidateRetainedImeContext(inputRef.current);
-      return sendPasteOrReport(text, submit);
+      const ok = sendPasteOrReport(text, submit);
+      if (ok) onTyped(submit ? { type: "clear" } : { type: "paste", text });
+      return ok;
     },
     [sendPasteOrReport],
   );
+  const sendToolbarKeys = useCallback(
+    (data: string) => {
+      const ok = sendDataOrReport(data);
+      if (ok) onTyped(typedLineEventForKeys(data));
+      return ok;
+    },
+    [sendDataOrReport],
+  );
+  const sendToolbarPaste = useCallback(
+    (text: string, submit: boolean) => {
+      const ok = sendPasteOrReport(text, submit);
+      if (ok) onTyped(submit ? { type: "clear" } : { type: "paste", text });
+      return ok;
+    },
+    [sendPasteOrReport],
+  );
+  // The pane line may change while the keyboard is closed, so each open starts from an empty bar.
+  const onInputFocusChange = useCallback((focused: boolean) => {
+    setInputFocused(focused);
+    onTyped({ type: "clear" });
+  }, []);
   const { settings: webSettings } = useWebSettings();
   const openCompose = useCallback(() => flushSync(() => setComposeOpen(true)), []);
   const closeCompose = useCallback((refocusTerminal: boolean) => {
@@ -583,9 +615,11 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
           ctrlActiveRef={ctrlActiveRef}
           clearCtrl={clearCtrl}
           inputRef={inputRef}
-          onInputFocusChange={setInputFocused}
+          onInputFocusChange={onInputFocusChange}
           chatStyle={surface === "agent"}
           keyboardOpen={keyboardOpen}
+          onTyped={onTyped}
+          inputDescription={coarse ? `Message ${session.title}` : undefined}
         />
         {!readOnly && coarse && live.state.connected && webSettings.showArrowJoystick && (
           <ArrowJoystick onArrow={sendArrow} />
@@ -611,6 +645,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
           disabled={!live.state.connected}
           waiting={surface === "agent" && session.status === "Waiting"}
           keyboardOpen={inputFocused}
+          typed={typedLine}
           onOpen={openKeyboard}
           onClose={closeKeyboard}
         />
@@ -620,8 +655,8 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
         <MobileTerminalToolbar
           keys={webSettings.mobileToolbarKeys}
           captureWriteAdmission={captureWriteAdmission}
-          sendData={sendDataOrReport}
-          sendPaste={sendPasteOrReport}
+          sendData={sendToolbarKeys}
+          sendPaste={sendToolbarPaste}
           onCompose={openCompose}
           inputElRef={inputRef}
           keyboardOpen={inputFocused}

@@ -62,3 +62,52 @@ describe("useTerminalInput Tab escape", () => {
     }
   });
 });
+
+describe("useTerminalInput typed line", () => {
+  it("reports what reached the pane for the typing bar, and nothing for a refused send", () => {
+    const input = document.createElement("textarea");
+    document.body.append(input);
+    let accept = true;
+    const sendData = vi.fn((_data: string) => accept);
+    const onTyped = vi.fn();
+    const { result } = renderHook(() =>
+      useTerminalInput({
+        active: true,
+        inputRef: { current: input },
+        ctrlActiveRef: { current: false },
+        clearCtrl: () => {},
+        sendData,
+        sendPaste: () => accept,
+        uploadPastedImage: async () => null,
+        captureWriteAdmission: () => () => true,
+        onTyped,
+      }),
+    );
+    const type = (text: string) => {
+      input.value += text;
+      input.dispatchEvent(new Event("input"));
+    };
+    const key = (init: KeyboardEventInit) => result.current.onKeyDown(new KeyboardEvent("keydown", init));
+    const compose = (data: string) =>
+      result.current.onCompositionUpdate(new CompositionEvent("compositionupdate", { data }));
+    const cases: [string, boolean, () => void, unknown[]][] = [
+      ["a typed letter", true, () => type("a"), [{ type: "edit", deleted: 0, data: "a" }]],
+      ["a refused edit", false, () => type("b"), []],
+      ["Enter", true, () => key({ key: "Enter" }), [{ type: "clear" }]],
+      ["a refused Enter", false, () => key({ key: "Enter" }), []],
+      ["Escape", true, () => key({ key: "Escape" }), [{ type: "clear" }]],
+      ["an arrow", true, () => key({ key: "ArrowUp" }), [{ type: "clear" }]],
+      ["Ctrl+C", true, () => key({ key: "c", ctrlKey: true }), [{ type: "clear" }]],
+      ["an IME composition", true, () => compose("ほ"), [{ type: "composing", text: "ほ" }]],
+    ];
+    for (const [name, accepted, act, events] of cases) {
+      accept = accepted;
+      onTyped.mockClear();
+      act();
+      expect(
+        onTyped.mock.calls.map(([e]) => e),
+        name,
+      ).toEqual(events);
+    }
+  });
+});

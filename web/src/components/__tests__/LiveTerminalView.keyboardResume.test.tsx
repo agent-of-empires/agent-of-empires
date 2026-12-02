@@ -2,16 +2,18 @@
 
 import type { ComponentProps, RefObject } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { LiveTerminalView } from "../LiveTerminalView";
 import { makeSession } from "./fixtures";
 import type { SessionResponse } from "../../lib/types";
+import type { TypedLineEvent } from "../../lib/typedLine";
 import { stubMatchMedia } from "../../hooks/__tests__/fixtures";
 
+const live = vi.hoisted(() => ({ connected: true }));
 vi.mock("../../hooks/useLiveTerminal", () => ({
   useLiveTerminal: () => ({
     state: {
-      connected: true,
+      connected: live.connected,
       reconnecting: false,
       retryCount: 0,
       frame: null,
@@ -35,21 +37,30 @@ vi.mock("../../lib/api", () => ({
   isStartRefusal: () => false,
   pasteImage: vi.fn(),
 }));
+const terminal = vi.hoisted(() => ({ onTyped: (_event: TypedLineEvent) => {} }));
 vi.mock("../MobileLiveTerminal", () => ({
   MobileLiveTerminal: ({
     inputRef,
     onInputFocusChange,
+    onTyped,
+    inputDescription,
   }: {
     inputRef: RefObject<HTMLTextAreaElement | null>;
     onInputFocusChange: (focused: boolean) => void;
-  }) => (
-    <textarea
-      aria-label="Live terminal input"
-      ref={inputRef}
-      onFocus={() => onInputFocusChange(true)}
-      onBlur={() => onInputFocusChange(false)}
-    />
-  ),
+    onTyped: (event: TypedLineEvent) => void;
+    inputDescription?: string;
+  }) => {
+    terminal.onTyped = onTyped;
+    return (
+      <textarea
+        aria-label="Live terminal input"
+        aria-description={inputDescription}
+        ref={inputRef}
+        onFocus={() => onInputFocusChange(true)}
+        onBlur={() => onInputFocusChange(false)}
+      />
+    );
+  },
 }));
 
 const FULL_HEIGHT = 800;
@@ -310,5 +321,75 @@ describe("LiveTerminalView typing bar", () => {
     act(() => screen.getByRole("button", { name: "Close keyboard" }).click());
     expect(document.activeElement).not.toBe(input);
     expect(screen.queryByRole("button", { name: "Close keyboard" })).toBeNull();
+  });
+
+  it("shows the typed line while the keyboard is open, keeps its name, and starts empty on each open", async () => {
+    render(
+      <LiveTerminalView
+        readOnly={false}
+        session={makeSession({ status: "Running" })}
+        surface="agent"
+        terminalIndex={0}
+      />,
+    );
+    const bar = await screen.findByRole("button", { name: "Message row title" });
+    const input = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Live terminal input" });
+    const line = () => screen.queryByTestId("terminal-typing-line");
+    const typed = (event: TypedLineEvent) => act(() => terminal.onTyped(event));
+
+    act(() => bar.click());
+    expect(line()?.textContent).toBe("");
+    typed({ type: "edit", deleted: 0, data: "fix the tests" });
+    expect(line()?.textContent).toBe("fix the tests");
+    expect(line()?.getAttribute("aria-hidden"), "the focused input already reads each keystroke").toBe("true");
+    expect(bar.textContent).not.toContain("Message row title");
+    expect(screen.getByRole("button", { name: "Message row title" })).toBe(bar);
+    typed({ type: "paste", text: "one\ntwo" });
+    expect(line()?.textContent).toBe("2 lines · two");
+    typed({ type: "clear" });
+    expect(line()?.textContent).toBe("");
+
+    typed({ type: "edit", deleted: 0, data: "draft" });
+    act(() => screen.getByRole("button", { name: "Close keyboard" }).click());
+    expect(line()).toBeNull();
+    expect(bar.textContent).toBe("❯Message row title");
+    act(() => bar.click());
+    expect(line()?.textContent, "a reopened keyboard starts empty").toBe("");
+    expect(input.getAttribute("aria-description")).toBe("Message row title");
+  });
+
+  it("keeps the typed line across a reconnect, and starts it over for another Session or after view-only", async () => {
+    const view = (id: string, readOnly = false) => (
+      <LiveTerminalView
+        readOnly={readOnly}
+        session={makeSession({ id, status: "Running" })}
+        surface="agent"
+        terminalIndex={0}
+      />
+    );
+    const { rerender } = render(view("first"));
+    const bar = await screen.findByRole("button", { name: "Message row title" });
+    act(() => bar.click());
+    const line = () => screen.queryByTestId("terminal-typing-line")?.textContent;
+    const draft = () => act(() => terminal.onTyped({ type: "edit", deleted: 0, data: "draft" }));
+    try {
+      draft();
+      live.connected = false;
+      rerender(view("first"));
+      live.connected = true;
+      rerender(view("first"));
+      expect(line(), "tmux keeps the line across a reconnect").toBe("draft");
+
+      // Another Session shows its starting panel until its ensure answers, then the bar again.
+      rerender(view("second"));
+      await waitFor(() => expect(line(), "another Session").toBe(""));
+
+      draft();
+      rerender(view("second", true));
+      rerender(view("second"));
+      expect(line(), "back from view-only").toBe("");
+    } finally {
+      live.connected = true;
+    }
   });
 });

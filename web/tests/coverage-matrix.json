@@ -6755,10 +6755,15 @@
       "specs": [
         "tests/terminal-typing-bar.spec.ts",
         "tests/mobile-keyboard.spec.ts",
-        "src/components/__tests__/LiveTerminalView.keyboardResume.test.tsx"
+        "src/components/__tests__/LiveTerminalView.keyboardResume.test.tsx",
+        "src/lib/__tests__/typedLine.test.ts"
       ],
-      "components": ["web/src/components/TerminalTypingBar.tsx", "web/src/components/LiveTerminalView.tsx"],
-      "notes": "On a phone, a 44px 'Message <Session>' bar above the key bar replaces the keyboard button: a tap opens the keyboard inside the gesture, and a Close keyboard button shows while it's up. While the Agent waits it reads 'Reply to <Session>' with an amber outline and never opens the keyboard by itself. It is there, disabled, before the socket opens, so tmux's first size leaves room for it. #6433."
+      "components": [
+        "web/src/components/TerminalTypingBar.tsx",
+        "web/src/components/LiveTerminalView.tsx",
+        "web/src/lib/typedLine.ts"
+      ],
+      "notes": "On a phone, a 44px 'Message <Session>' bar above the key bar replaces the keyboard button: a tap opens the keyboard inside the gesture, and a Close keyboard button shows while it's up. While the Agent waits it reads 'Reply to <Session>' with an amber outline and never opens the keyboard by itself. It is there, disabled, before the socket opens, so tmux's first size leaves room for it. While the keyboard is up the bar shows the line typed so far, which Enter, a special key or closing the keyboard clears. #6433."
     }
   ]
 }
