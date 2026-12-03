@@ -70,7 +70,7 @@ pub(super) struct Shared {
     pub(super) terminal_claim: Arc<TerminalClaim>,
     /// A turn adopted mid-flight on resume, which no local prompt owns
     /// (#2899).
-    pub(super) adopted_turn_active: AtomicBool,
+    pub(super) adopted_turn_active: Arc<AtomicBool>,
     /// While set, the per-prompt watchdog owns idle detection.
     pub(super) prompt_in_flight: Arc<AtomicBool>,
     /// Bumped before each prompt so stale lifecycle envelopes are discarded.
@@ -146,7 +146,7 @@ impl Shared {
             first_event_after_attach: AtomicBool::new(false),
             prompt_sent_since_attach: AtomicBool::new(false),
             terminal_claim: state.terminal_claim.clone(),
-            adopted_turn_active: AtomicBool::new(false),
+            adopted_turn_active: pre_assignment.adopted_turn.clone(),
             prompt_in_flight,
             prompt_epoch: AtomicU64::new(0),
             lifecycle_tx,

@@ -1,7 +1,8 @@
 //! Prompts accepted before the session is assigned. A restart takes them once;
 //! the old worker then skips them.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::sync::Mutex;
 
 use super::commands::PromptInput;
@@ -17,6 +18,8 @@ pub(super) struct PreAssignment {
     /// Tokens a force stop dropped; this client's loop skips them.
     discarded: Mutex<Vec<u64>>,
     next_token: AtomicU64,
+    /// A turn adopted on resume is outstanding. Shared with the connection.
+    pub(super) adopted_turn: Arc<AtomicBool>,
 }
 
 impl PreAssignment {
@@ -30,6 +33,7 @@ impl PreAssignment {
             }),
             discarded: Mutex::new(Vec::new()),
             next_token: AtomicU64::new(1),
+            adopted_turn: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -123,6 +127,17 @@ impl CarriedPrompts {
             return Err(prompts);
         }
         state.prompts.extend(prompts);
+        Ok(())
+    }
+
+    /// Appends `prompt` only while the list is open and holds a prompt, so it
+    /// stays behind the carried ones; otherwise hands it back.
+    pub(crate) fn append_if_queued(&self, prompt: PromptInput) -> Result<(), PromptInput> {
+        let mut state = self.0.lock().expect("carried prompts mutex");
+        if state.closed || state.prompts.is_empty() {
+            return Err(prompt);
+        }
+        state.prompts.push(prompt);
         Ok(())
     }
 
@@ -296,6 +311,23 @@ mod tests {
         carried.close_and_clear();
         let back = carried.try_extend(vec![input("c")]).unwrap_err();
         assert_eq!(back.iter().map(text).collect::<Vec<_>>(), ["c"]);
+        assert!(carried.is_empty());
+    }
+
+    #[test]
+    fn append_if_queued_needs_an_open_non_empty_list() {
+        let carried = CarriedPrompts::default();
+        let back = carried.append_if_queued(input("a")).unwrap_err();
+        assert_eq!(text(&back), "a");
+        assert!(carried.is_empty());
+
+        let carried = CarriedPrompts::for_test(&["a"]);
+        assert!(carried.append_if_queued(input("b")).is_ok());
+        assert_eq!(carried.take_texts_for_test(), ["a", "b"]);
+
+        let carried = CarriedPrompts::for_test(&["a"]);
+        carried.close_and_clear();
+        assert!(carried.append_if_queued(input("b")).is_err());
         assert!(carried.is_empty());
     }
 }
