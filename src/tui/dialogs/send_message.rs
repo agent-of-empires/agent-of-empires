@@ -139,6 +139,27 @@ impl SendMessageDialog {
         self.text_area.insert_str(text);
     }
 
+    /// True while the dialog holds no text.
+    pub fn is_empty(&self) -> bool {
+        self.text_area.lines().iter().all(String::is_empty)
+    }
+
+    /// Puts `text` on its own line above what the dialog holds, keeping the cursor on the
+    /// character it was on.
+    pub fn prepend_line(&mut self, text: &str) {
+        self.restore_armed = false;
+        let ratatui_textarea::DataCursor(row, col) = self.text_area.cursor();
+        let before = self.text_area.lines().len();
+        self.text_area
+            .move_cursor(ratatui_textarea::CursorMove::Jump(0, 0));
+        self.text_area.insert_str(text);
+        self.text_area.insert_newline();
+        let row = row + self.text_area.lines().len() - before;
+        let jump = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
+        self.text_area
+            .move_cursor(ratatui_textarea::CursorMove::Jump(jump(row), jump(col)));
+    }
+
     pub fn render(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
         // 2 for borders + 1 per content line, min 3 (single line), max 12,
         // capped to viewport so the popover never paints under the iOS soft

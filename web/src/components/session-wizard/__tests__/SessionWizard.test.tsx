@@ -27,7 +27,8 @@ import type { SuggestionPrepared } from "../../../lib/types";
 import { useAgentDisplayNames } from "../../../lib/agentDisplayName";
 import { startPendingCreates } from "../../../lib/pendingCreates";
 import type { AgentInfo, DockerStatusResponse } from "../../../lib/types";
-import { SANDBOX_IMAGE_PULLED_EVENT } from "../../../lib/sandboxImageEvents";
+import { SANDBOX_IMAGE_PULLED_EVENT, SANDBOX_IMAGE_PULL_STARTED_EVENT } from "../../../lib/sandboxImageEvents";
+import { RUNNING_RECHECK_MS } from "../useSandboxImageRowStatus";
 
 const createSession = vi.fn();
 const onOpenSettingsTab = vi.fn();
@@ -109,7 +110,11 @@ afterEach(() => {
   localStorage.clear();
 });
 
-function renderWizard(prefill: WizardPrefill = { path: "/tmp/proj", tool: "claude" }, servedProfile = "default") {
+function renderWizard(
+  prefill: WizardPrefill = { path: "/tmp/proj", tool: "claude" },
+  servedProfile = "default",
+  canFixStructuredView = false,
+) {
   const onCreated = vi.fn();
   const onClose = vi.fn();
   const onCreatedInBackground = vi.fn();
@@ -122,6 +127,7 @@ function renderWizard(prefill: WizardPrefill = { path: "/tmp/proj", tool: "claud
       onCreated={onCreated}
       onCreatedInBackground={onCreatedInBackground}
       prefill={prefill}
+      canFixStructuredView={canFixStructuredView}
     />,
   );
   return { onCreated, onClose, onCreatedInBackground };
@@ -476,8 +482,9 @@ describe("SessionWizard rows", () => {
   });
   const viewSwitch = () => screen.getByRole("radio", { name: "Structured view" }) as HTMLButtonElement;
 
-  const noAdapter = [agent("claude", { acp_create_ready: false })];
+  const noAdapter = [agent("claude", { display_name: "Claude Code", acp_create_ready: false })];
   const cards = /plan, tool calls and diffs as cards/;
+  const notInstalled = /^Claude Code's ACP adapter isn't installed where the Daemon runs\./;
   const viewGates: [
     string,
     string,
@@ -487,14 +494,36 @@ describe("SessionWizard rows", () => {
     RegExp,
   ][] = [
     ["claude", "claude", undefined, {}, false, cards],
-    ["aider", "aider", [agent("aider", { acp_capable: false })], {}, true, /no ACP adapter/],
-    ["custom", "helper", [agent("helper", { kind: "custom", acp_capable: false })], {}, true, /needs agent_acp_cmd/],
-    ["not allowed", "claude", [agent("claude", { acp_allowed: false })], {}, true, /not on the allowed agents list/],
-    ["adapter missing", "claude", noAdapter, {}, true, /ACP adapter not installed/],
+    [
+      "aider",
+      "aider",
+      [agent("aider", { display_name: "Aider", acp_capable: false })],
+      {},
+      true,
+      /^Aider has no ACP adapter, so it runs in Terminal view\.$/,
+    ],
+    // Named by display_name, not the registry name.
+    [
+      "custom",
+      "helper",
+      [agent("helper", { display_name: "Helper Bot", kind: "custom", acp_capable: false })],
+      {},
+      true,
+      /^Helper Bot has no Structured view command\.$/,
+    ],
+    [
+      "not allowed",
+      "claude",
+      [agent("claude", { display_name: "Claude Code", acp_allowed: false })],
+      {},
+      true,
+      /^Structured view isn't allowed for Claude Code on this machine\.$/,
+    ],
+    ["adapter missing", "claude", noAdapter, {}, true, notInstalled],
     ["adapter missing, Sandbox on", "claude", noAdapter, { sandboxEnabled: true }, false, cards],
     ["adapter missing, command override", "claude", noAdapter, { commandOverride: "my-wrapper acp" }, false, cards],
     // The list is loaded for the selected Profile, so its flag answers for that Profile.
-    ["adapter missing, other Profile", "claude", noAdapter, { profile: "other" }, true, /ACP adapter not installed/],
+    ["adapter missing, other Profile", "claude", noAdapter, { profile: "other" }, true, notInstalled],
     // A Profile hook that installs the adapter makes the create ready though it isn't installed yet.
     [
       "installed by a Profile hook",
@@ -505,7 +534,7 @@ describe("SessionWizard rows", () => {
       cards,
     ],
   ];
-  it.each(viewGates)("gates the structured view: %s", async (_label, tool, agents, setup, disabled, summary) => {
+  it.each(viewGates)("gates the structured view: %s", async (_label, tool, agents, setup, disabled, text) => {
     if (agents) vi.mocked(fetchProfileAgents).mockResolvedValueOnce(agents);
     const { commandOverride, ...prefill } = setup;
     renderWizard({ path: "/tmp/proj", tool, ...prefill });
@@ -516,15 +545,97 @@ describe("SessionWizard rows", () => {
       fireEvent.click(screen.getByRole("button", { name: "Done" }));
     }
     await waitFor(() => expect(viewSwitch().disabled).toBe(disabled));
-    expect(screen.getByTestId("wizard-view-row").textContent).toMatch(summary);
-    // A reason cut off at md stays readable on hover.
+    const summary = disabled ? /^Terminal view only$/ : text;
+    // A summary cut off at md stays readable on hover.
     expect(screen.getByTestId("wizard-view-row").querySelector("[title]")?.getAttribute("title")).toMatch(summary);
-    // Screen readers hear the reason with the group.
     const describedBy = screen.getByRole("radiogroup", { name: "View" }).getAttribute("aria-describedby");
     expect(document.getElementById(describedBy ?? "")?.textContent).toMatch(summary);
+    // The reason has its own line, and screen readers hear it with the disabled radio.
+    const reason = screen.queryByTestId("wizard-structured-reason");
+    expect(reason?.textContent ?? null).toEqual(disabled ? expect.stringMatching(text) : null);
+    const radioNote = document.getElementById(viewSwitch().getAttribute("aria-describedby") ?? "");
+    expect(radioNote?.textContent ?? null).toEqual(disabled ? expect.stringMatching(text) : null);
     // Terminal view is what an agent without Structured view gets.
     const terminal = screen.getByRole("radio", { name: "Terminal view" });
     expect(terminal.getAttribute("aria-checked")).toBe(String(disabled));
+  });
+
+  const fixCases: [string, AgentInfo, string | null][] = [
+    ["not allowed", agent("claude", { acp_allowed: false }), "Change in Settings"],
+    [
+      "adapter missing",
+      agent("claude", { acp_create_ready: false, acp_install_command: "npm i -g acp-claude (then `claude acp`)" }),
+      "Show install command",
+    ],
+    ["adapter missing, no known command", agent("claude", { acp_create_ready: false }), null],
+    ["custom", agent("claude", { kind: "custom", acp_capable: false }), null],
+    ["no adapter", agent("claude", { acp_capable: false }), null],
+  ];
+  it.each(fixCases)("offers a fix only where this dashboard can act: %s", async (_label, a, button) => {
+    for (const canFix of [true, false]) {
+      vi.mocked(fetchProfileAgents).mockResolvedValueOnce([a]);
+      renderWizard(undefined, "default", canFix);
+      const reason = await screen.findByTestId("wizard-structured-reason");
+      expect(
+        within(reason)
+          .queryAllByRole("button")
+          .map((b) => b.textContent),
+      ).toEqual(canFix && button ? [button] : []);
+      expect(reason.textContent?.includes("terminal app's Settings")).toBe(canFix && a.kind === "custom");
+      cleanup();
+    }
+  });
+
+  it("Change in Settings closes the wizard on the allowed Agents field", async () => {
+    vi.mocked(fetchProfileAgents).mockResolvedValueOnce([agent("claude", { acp_allowed: false })]);
+    const { onClose } = renderWizard(undefined, "default", true);
+    fireEvent.click(await screen.findByRole("button", { name: "Change in Settings" }));
+    expect(onClose).toHaveBeenCalled();
+    expect(onOpenSettingsTab).toHaveBeenCalledWith("structured-view", "acp.allowed_agents");
+  });
+
+  it("shows the install command with Copy, without its trailing note", async () => {
+    vi.mocked(fetchProfileAgents).mockResolvedValueOnce([
+      agent("claude", { acp_create_ready: false, acp_install_command: "npm i -g acp-claude (then `claude acp`)" }),
+    ]);
+    renderWizard(undefined, "default", true);
+    const toggle = await screen.findByRole("button", { name: "Show install command" });
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByTestId("wizard-structured-install-command")).toBeNull();
+    fireEvent.click(toggle);
+    expect(screen.getByTestId("wizard-structured-install-command").textContent).toBe("npm i -g acp-claude");
+    expect(screen.getByText("then `claude acp`")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Copy" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Hide install command" }).getAttribute("aria-expanded")).toBe("true");
+  });
+
+  const missing = (name: string, overrides: Partial<AgentInfo> = {}) =>
+    agent(name, { acp_create_ready: false, acp_install_command: `npm i -g acp-${name}`, ...overrides });
+  const installCommand = () => screen.queryByTestId("wizard-structured-install-command");
+  const showInstall = async () => fireEvent.click(await screen.findByRole("button", { name: "Show install command" }));
+
+  // A Profile switch closes its panel first, so its settings land with the form up.
+  it("collapses the install command when the Profile's settings switch the Agent", async () => {
+    vi.mocked(fetchProfiles).mockResolvedValueOnce([
+      { name: "alpha", is_default: true },
+      { name: "beta", is_default: false },
+    ]);
+    vi.mocked(fetchProfileAgents).mockResolvedValue([missing("claude"), missing("aider")]);
+    let answerBeta!: (settings: Awaited<ReturnType<typeof fetchSettings>>) => void;
+    onTestFinished(() => void vi.mocked(fetchSettings).mockReset().mockResolvedValue({}));
+    vi.mocked(fetchSettings).mockImplementation((profile) =>
+      profile === "beta"
+        ? new Promise((resolve) => (answerBeta = resolve))
+        : Promise.resolve({ session: { default_tool: "claude" } } as never),
+    );
+    renderWizard({ path: "/tmp/proj" }, "alpha", true);
+    fireEvent.click(await screen.findByText("Profile"));
+    fireEvent.click(screen.getByRole("radio", { name: /beta/ }));
+    await showInstall();
+    expect(installCommand()?.textContent).toBe("npm i -g acp-claude");
+    await act(async () => answerBeta({ session: { default_tool: "aider" } } as never));
+    await screen.findByText(/^aider's ACP adapter isn't installed/);
+    expect(installCommand(), "claude's open disclosure carried over to aider").toBeNull();
   });
 
   it("asks for the selected project's readiness, which counts its repository hooks", async () => {
@@ -537,7 +648,7 @@ describe("SessionWizard rows", () => {
     await waitFor(() => expect(createSession).toHaveBeenCalled());
     expect(fetchProfileAgents).toHaveBeenCalledWith("default", { path: "/tmp/proj", scratch: false });
     expect(payload()).toMatchObject({ view: "structured" });
-    expect(screen.getByTestId("wizard-view-row").textContent).not.toMatch(/ACP adapter not installed/);
+    expect(screen.queryByTestId("wizard-structured-reason")).toBeNull();
   });
 
   it("keeps Structured view selectable while the new project's readiness is pending", async () => {
@@ -1673,6 +1784,7 @@ describe("SessionWizard Sandbox image status", () => {
       image: "ghcr.io/x/sb:1",
       state: "available",
       remote_digest: "sha256:b",
+      pull: { state: "idle" },
     } as never);
     renderWizard();
     const row = screen.getByTestId("wizard-sandbox-row");
@@ -1692,6 +1804,7 @@ describe("SessionWizard Sandbox image status", () => {
     vi.mocked(fetchSandboxImageStatus).mockResolvedValueOnce({
       image: "ghcr.io/x/sb:2",
       state: "current",
+      pull: { state: "idle" },
     } as never);
     renderWizard();
     await waitFor(() => expect(vi.mocked(fetchSandboxImageStatus)).toHaveBeenCalled());
@@ -1708,6 +1821,7 @@ describe("SessionWizard Pull latest image first", () => {
     dismissed: false,
     pull_blocked: null,
     pull_command: `docker pull ${IMAGE}`,
+    pull: { state: "idle" },
   };
   afterEach(() => {
     vi.mocked(fetchDockerStatus)
@@ -1747,8 +1861,121 @@ describe("SessionWizard Pull latest image first", () => {
     await launch();
     await waitFor(() => expect(createSession).toHaveBeenCalledOnce());
     expect(payload(0).pull_latest_image).toBe(checked || undefined);
-    // Only a create that pulled tells the update banner to ask again.
+    // Only a create that pulled tells the update banner to ask again, naming the image its row showed.
     await waitFor(() => expect(pulled).toHaveBeenCalledTimes(checked ? 1 : 0));
+    if (checked) expect((pulled.mock.calls[0][0] as CustomEvent).detail, "the pulled image").toBe(IMAGE);
+  });
+
+  describe("while the image downloads", () => {
+    const RUNNING = {
+      ...UPDATE,
+      state: "current",
+      pull: { state: "running", phase: "downloading", layers_done: 3, layers_known: 7 },
+    };
+    const choice = (name: string) => screen.findByRole("radio", { name: new RegExp(`^${name}`) });
+
+    it("offers Wait, by default, and Launch joins the download and says it waits", async () => {
+      const started = vi.fn();
+      window.addEventListener(SANDBOX_IMAGE_PULL_STARTED_EVENT, started);
+      onTestFinished(() => window.removeEventListener(SANDBOX_IMAGE_PULL_STARTED_EVENT, started));
+      let resolve!: (v: unknown) => void;
+      createSession.mockReturnValueOnce(new Promise((r) => (resolve = r)));
+      vi.mocked(fetchCreateProgress).mockResolvedValue({ stage: "pulling_image", hook: null, output: [] });
+      onTestFinished(() => {
+        resolve({ ok: true, session: { id: "s1" } });
+        vi.mocked(fetchCreateProgress).mockResolvedValue(null);
+      });
+      open(RUNNING);
+      const group = await screen.findByRole("radiogroup", { name: "Sandbox image" });
+      expect(group.textContent).toContain(
+        "An update is downloading (3 of 7 layers). This Session starts on the new image when it finishes.",
+      );
+      expect(((await choice("Wait for the update")) as HTMLInputElement).checked).toBe(true);
+      expect(screen.queryByRole("checkbox", { name: "Pull latest image first" })).toBeNull();
+      await launch();
+      await waitFor(() => expect(createSession).toHaveBeenCalledOnce());
+      expect(payload(0).pull_latest_image).toBe(true);
+      expect(started).toHaveBeenCalledOnce();
+      await screen.findByText("Waiting for the sandbox image update…", undefined, { timeout: 3000 });
+    });
+
+    it("says a resend pulls on its own once the download it would have joined has ended", async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      onTestFinished(() => {
+        vi.useRealTimers();
+        vi.mocked(fetchCreateProgress).mockResolvedValue(null);
+      });
+      let current: object = RUNNING;
+      open(RUNNING);
+      vi.mocked(fetchSandboxImageStatus).mockImplementation(async (image) =>
+        image === IMAGE ? (current as never) : null,
+      );
+      await choice("Wait for the update");
+      // Every response to the first send is lost, so its outcome is unknown.
+      createSession.mockResolvedValue({ ok: false, error: "Network error: offline", network: true });
+      await launch();
+      await vi.advanceTimersByTimeAsync(60_000);
+      await waitFor(() => expect(screen.getByText(/may still be created/)).toBeTruthy());
+      // The download ends before the user resends.
+      current = { ...UPDATE, state: "current", pull: { state: "done" } };
+      await vi.advanceTimersByTimeAsync(RUNNING_RECHECK_MS * 2);
+      createSession.mockReturnValue(new Promise(() => {}));
+      vi.mocked(fetchCreateProgress).mockResolvedValue({ stage: "pulling_image", hook: null, output: [] });
+      const sent = createSession.mock.calls.length;
+      await launch();
+      await waitFor(() => expect(createSession).toHaveBeenCalledTimes(sent + 1));
+      expect(payload(sent).pull_latest_image).toBe(true);
+      await screen.findByText("Pulling latest image...", undefined, { timeout: 3000 });
+      expect(screen.queryByText("Waiting for the sandbox image update…")).toBeNull();
+    });
+
+    it("says a network retry pulls on its own once the download it would have joined has ended", async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      onTestFinished(() => {
+        vi.useRealTimers();
+        vi.mocked(fetchCreateProgress).mockResolvedValue(null);
+      });
+      let current: object = RUNNING;
+      open(RUNNING);
+      vi.mocked(fetchSandboxImageStatus).mockImplementation(async (image) =>
+        image === IMAGE ? (current as never) : null,
+      );
+      await choice("Wait for the update");
+      let loseFirst: (result: object) => void = () => {};
+      createSession.mockImplementationOnce(() => new Promise((resolve) => (loseFirst = resolve)));
+      createSession.mockReturnValue(new Promise(() => {}));
+      vi.mocked(fetchCreateProgress).mockResolvedValue({ stage: "pulling_image", hook: null, output: [] });
+      await launch();
+      await screen.findByText("Waiting for the sandbox image update…", undefined, { timeout: 3000 });
+      // The download ends while the first send is out, and then its answer is lost.
+      current = { ...UPDATE, state: "current", pull: { state: "done" } };
+      await vi.advanceTimersByTimeAsync(RUNNING_RECHECK_MS * 2);
+      loseFirst({ ok: false, error: "Network error: offline", network: true });
+      await vi.advanceTimersByTimeAsync(2_000);
+      await waitFor(() => expect(createSession).toHaveBeenCalledTimes(2));
+      await screen.findByText("Pulling latest image...", undefined, { timeout: 3000 });
+      expect(screen.queryByText("Waiting for the sandbox image update…")).toBeNull();
+    });
+
+    it("Start now launches on the current image without joining", async () => {
+      const started = vi.fn();
+      window.addEventListener(SANDBOX_IMAGE_PULL_STARTED_EVENT, started);
+      onTestFinished(() => window.removeEventListener(SANDBOX_IMAGE_PULL_STARTED_EVENT, started));
+      open(RUNNING);
+      fireEvent.click(await choice("Start now on the current image"));
+      await launch();
+      await waitFor(() => expect(createSession).toHaveBeenCalledOnce());
+      expect(payload(0).pull_latest_image).toBeUndefined();
+      expect(started).not.toHaveBeenCalled();
+    });
+  });
+
+  it("shows no image option at all when the image is current and nothing downloads", async () => {
+    open({ ...UPDATE, state: "current" });
+    const row = screen.getByTestId("wizard-sandbox-row");
+    await waitFor(() => expect(row.textContent).toContain(IMAGE));
+    expect(screen.queryByTestId("wizard-pull-latest")).toBeNull();
+    expect(screen.queryByTestId("wizard-wait-for-update")).toBeNull();
   });
 
   it("unchecking it launches with the current image", async () => {
@@ -1958,7 +2185,7 @@ describe("SessionWizard create failures", () => {
     expect(createSession).toHaveBeenCalledOnce();
     expect(screen.queryByTestId("create-failure")).toBeNull();
     expect(screen.getByRole("switch", { name: "Run in a safe container" }).getAttribute("aria-checked")).toBe("false");
-    expect(screen.getByTestId("wizard-view-row").textContent).toContain("ACP adapter not installed");
+    expect(screen.getByTestId("wizard-structured-reason").textContent).toContain("ACP adapter isn't installed");
     await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("radio", { name: "Terminal view" })));
   });
 

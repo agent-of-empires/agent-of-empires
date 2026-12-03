@@ -8,7 +8,7 @@ Maintainer reference for how `agent-of-empires` ships: stable releases cut from 
 
 In the merge queue, the `Release PR Up To Date` step of CI's `Quick checks` job fails the release PR if commits that need a changelog entry landed after its last refresh. The push that landed them refreshes the release PR (or dispatch `release-plz.yml`); re-approve it, then queue it again. It blocks only while `Quick checks` is a required status check in the `main` ruleset.
 
-Until #5504 moves it to a GitHub App, `RELEASE_TOKEN` is a personal access token of @njbrake, so the release PR is authored by him and must be approved by another member of `@agent-of-empires/protected`, since it changes `Cargo.toml` and `Cargo.lock`.
+Until #5504 moves it to a GitHub App, `RELEASE_TOKEN` is a personal access token of @njbrake, so the release PR is authored by him and must be approved by another member of `@agent-of-empires/protected`, since it changes the workspace member `Cargo.toml` files.
 
 Configuration lives in `release-plz.toml`: only `agent-of-empires` is tagged, versions come from `v*` tags, and nothing is published to crates.io. The workspace crates share its version, so a change confined to a workspace member still bumps the release and appears in its changelog. The changelog groups commits by conventional-commit type; `pr-title-check.yml` keeps PR titles, which become squash-commit subjects, within those types.
 

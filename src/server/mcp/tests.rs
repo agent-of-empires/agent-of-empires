@@ -17,7 +17,7 @@ fn app_with_state(
         vecs(&["localhost"]),
         Vec::new(),
         Some(TOKEN.to_string()),
-        |state| state.web_config.mcp_enabled = mcp_enabled,
+        |state| state.mcp_config.enabled = mcp_enabled,
     );
     (test_support::build_router_for_test(state.clone()), state)
 }
@@ -62,7 +62,7 @@ fn mcp_session_secret_state_configured(
         Vec::new(),
         token.map(str::to_string),
         |state| {
-            state.web_config.mcp_enabled = true;
+            state.mcp_config.enabled = true;
             state.mcp_session_secret = Some(secret_for_state);
             configure(state);
         },
@@ -315,7 +315,7 @@ async fn login_wall_answers_mcp_with_401_not_a_redirect() {
             Vec::new(),
             token.map(str::to_string),
             |state| {
-                state.web_config.mcp_enabled = true;
+                state.mcp_config.enabled = true;
                 state.login_manager = std::sync::Arc::new(crate::server::login::LoginManager::new(
                     Some("passphrase"),
                 ));
@@ -429,7 +429,7 @@ async fn read_only_reads_work_but_cityhall_denies_mcp() {
             Vec::new(),
             Some(TOKEN.to_string()),
             |state| {
-                state.web_config.mcp_enabled = true;
+                state.mcp_config.enabled = true;
                 state.read_only = true;
                 state.cityhall_mode = cityhall;
             },
@@ -953,7 +953,7 @@ async fn seeded_app(
         Vec::new(),
         Some(TOKEN.to_string()),
         |state| {
-            state.web_config.mcp_enabled = true;
+            state.mcp_config.enabled = true;
             state.read_only = read_only;
         },
     );
@@ -1201,27 +1201,50 @@ async fn read_output_pages_a_structured_transcript() {
     assert!(raw.get("text").is_none(), "{raw}");
 }
 
-/// `/mcp` has no read-only layer, so the mutating tools refuse themselves; reading stays open.
+/// Tools that work on a read-only server. Every other tool must refuse with `read_only`, so a
+/// new tool lands in one list or the other.
+const READ_ONLY_OK: &[&str] = &[
+    "list_sessions",
+    "whoami",
+    "read_output",
+    "wait_for",
+    "list_approvals",
+];
+
+/// Arguments that satisfy a mutating tool's schema, so a refusal comes from the read-only gate.
+fn mutating_tool_args(tool: &str, id: &str) -> Value {
+    match tool {
+        "create_session" => json!({"path": "/tmp", "tool": "claude", "view": "structured"}),
+        "send" => json!({"session_id": id, "message": "hi"}),
+        "send_to_parent" => json!({"message": "hi"}),
+        "suggest_session" => json!({"title": "t", "prompt": "p", "reason": "r"}),
+        "approve" => json!({"session_id": id, "nonce": "n", "decision": "allow"}),
+        other => panic!("{other} is neither in READ_ONLY_OK nor given arguments here"),
+    }
+}
+
+/// `/mcp` has no read-only layer, so each mutating tool refuses itself; reading stays open.
 #[tokio::test]
 #[serial_test::serial]
-async fn mutating_tools_refuse_while_read_only() {
+async fn every_tool_outside_the_allowlist_refuses_while_read_only() {
     let _guard = crate::session::test_support::isolate_app_dir();
     let id = "mcp-read-only";
     let (app, state) = seeded_app(vec![structured_session(id)], true).await;
-    let refused = [
-        ("send", json!({"session_id": id, "message": "hi"})),
-        (
-            "create_session",
-            json!({"path": "/tmp", "tool": "claude", "view": "structured"}),
-        ),
-        (
-            "approve",
-            json!({"session_id": id, "nonce": "n", "decision": "allow"}),
-        ),
-    ];
-    for (tool, arguments) in refused {
-        let result = call_result(&app, tool, arguments).await;
-        assert_eq!(error_code(&result), Some("read_only"), "{tool}: {result}");
+    let tools = all_tools();
+    for allowed in READ_ONLY_OK {
+        assert!(
+            tools.iter().any(|tool| tool.name == *allowed),
+            "{allowed} in READ_ONLY_OK is not a tool"
+        );
+    }
+    for tool in tools.iter().filter(|t| !READ_ONLY_OK.contains(&&*t.name)) {
+        let result = call_result(&app, &tool.name, mutating_tool_args(&tool.name, id)).await;
+        assert_eq!(
+            error_code(&result),
+            Some("read_only"),
+            "{}: {result}",
+            tool.name
+        );
         assert_eq!(
             result["structuredContent"]["message"],
             crate::server::api::READ_ONLY_MESSAGE
@@ -1277,7 +1300,7 @@ async fn create_session_stores_a_structured_prompt_and_its_parent() {
         Some(TOKEN.to_string()),
         false,
         |state| {
-            state.web_config.mcp_enabled = true;
+            state.mcp_config.enabled = true;
             state.mcp_session_secret = Some(state_secret);
         },
         |supervisor| supervisor.with_launcher(launcher),
@@ -1357,6 +1380,155 @@ async fn create_session_stores_a_structured_prompt_and_its_parent() {
         let row = rows.iter().find(|row| row.id == id).unwrap();
         assert_eq!(row.parent_session_id.as_deref(), parent, "{caller} {extra}");
         assert_eq!(row.group_path, group, "{caller} {extra}");
+    }
+}
+
+/// A scoped caller's `create_session` always makes the caller the parent, also where the
+/// unscoped fallback would leave the new session top-level (an explicit group).
+#[tokio::test]
+#[serial_test::serial]
+async fn scoped_create_session_always_makes_the_caller_the_parent() {
+    let _guard = crate::session::test_support::isolate_app_dir();
+    let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
+    crate::session::purge_owners::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
+    crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
+    crate::session::config::update_app_state(|state| {
+        state.has_acknowledged_agent_hooks = true;
+    })
+    .expect("acknowledge the agent hook paths");
+    crate::session::Storage::new_unwatched("test").unwrap();
+    let mut caller = Instance::new("caller", "/tmp/aoe-mcp-scoped-caller");
+    caller.id = "caller".into();
+    caller.source_profile = "test".into();
+    caller.group_path = "team".into();
+    let mut kid = Instance::new("kid", "/tmp/aoe-mcp-scoped-kid");
+    kid.id = "kid".into();
+    kid.source_profile = "test".into();
+    kid.parent_session_id = Some("caller".into());
+    let mut boxed = Instance::new("boxed", "/tmp/aoe-mcp-scoped-boxed");
+    boxed.id = "boxed".into();
+    boxed.source_profile = "test".into();
+    boxed.sandbox_info = Some(
+        serde_json::from_value(json!({
+            "enabled": true, "image": "img", "container_name": "boxed",
+        }))
+        .unwrap(),
+    );
+    test_support::seed_instances_on_disk_for_test(
+        "test",
+        vec![caller.clone(), kid.clone(), boxed.clone()],
+    );
+    let (launcher, _launches) = test_support::counting_failing_launcher();
+    let secret = std::sync::Arc::new(
+        crate::server::session_credential::McpSessionSecret::load_or_generate(
+            &crate::session::get_app_dir()
+                .unwrap()
+                .join("mcp_session_secret"),
+        )
+        .unwrap(),
+    );
+    let state_secret = secret.clone();
+    let state = test_support::build_test_app_state_impl(
+        vec![caller, kid, boxed],
+        vecs(&["localhost"]),
+        Vec::new(),
+        Some(TOKEN.to_string()),
+        false,
+        |state| {
+            state.mcp_config.enabled = true;
+            state.mcp_session_secret = Some(state_secret);
+        },
+        |supervisor| supervisor.with_launcher(launcher),
+    );
+    test_support::refresh_canonical_metadata_for_test(&state).await;
+    let app = test_support::build_router_for_test(state.clone());
+    let project = tempfile::tempdir().unwrap();
+    let bearer = secret.scoped_mcp_credential_for("caller");
+
+    let boxed_bearer = secret.scoped_mcp_credential_for("boxed");
+    let (status, message) = rpc_with_headers(
+        &app,
+        Some(&boxed_bearer),
+        &[("x-aoe-session", "boxed")],
+        tools_call(
+            20,
+            "create_session",
+            json!({
+                "path": project.path(), "tool": "claude", "view": "structured",
+                "sandbox": false, "yolo_mode": true,
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let refused = message.unwrap()["result"].clone();
+    assert_eq!(error_code(&refused), Some("out_of_scope"), "{refused}");
+    assert!(
+        state
+            .instances
+            .read()
+            .await
+            .iter()
+            .all(|row| row.parent_session_id.as_deref() != Some("boxed")),
+        "a sandboxed caller started nothing"
+    );
+
+    for (n, extra) in [json!({}), json!({"group": "reviews"})]
+        .into_iter()
+        .enumerate()
+    {
+        let mut arguments = json!({
+            "path": project.path(), "tool": "claude", "view": "structured", "title": "spawned",
+        });
+        arguments
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let (status, message) = rpc_with_headers(
+            &app,
+            Some(&bearer),
+            &[("x-aoe-session", "caller")],
+            tools_call(1 + n as i64, "create_session", arguments),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let created = message.unwrap()["result"].clone();
+        assert_ne!(created["isError"], json!(true), "{extra}: {created}");
+        let id = created["structuredContent"]["session"]["id"]
+            .as_str()
+            .unwrap();
+        let rows = state.instances.read().await;
+        let row = rows.iter().find(|row| row.id == id).unwrap();
+        assert_eq!(row.parent_session_id.as_deref(), Some("caller"), "{extra}");
+    }
+
+    // A sub-session caller cannot parent anything, whether it names no parent or itself.
+    let kid_bearer = secret.scoped_mcp_credential_for("kid");
+    for (n, extra) in [json!({}), json!({"parent_session_id": "kid"})]
+        .into_iter()
+        .enumerate()
+    {
+        let mut arguments = json!({
+            "path": project.path(), "tool": "claude", "view": "structured", "title": "spawned",
+        });
+        arguments
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let (status, message) = rpc_with_headers(
+            &app,
+            Some(&kid_bearer),
+            &[("x-aoe-session", "kid")],
+            tools_call(10 + n as i64, "create_session", arguments),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let refused = message.unwrap()["result"].clone();
+        assert_eq!(
+            refused["structuredContent"]["code"],
+            json!("parent_is_sub_session"),
+            "{extra}: {refused}"
+        );
     }
 }
 
@@ -2486,5 +2658,322 @@ async fn mcp_send_attributes_the_authenticated_calling_session() {
                 _ => None,
             });
         assert_eq!(origin_session, Some(expected), "{text}");
+    }
+}
+
+/// The scoped credential passes the passphrase login on `/mcp` from a remote address, which no
+/// other session credential does, and names its session.
+#[tokio::test]
+async fn scoped_credential_passes_the_passphrase_wall_on_mcp_only() {
+    let inst = session_in("caller", "work", None);
+    let id = inst.id.clone();
+    let (state, secret) = mcp_session_secret_state_configured(vec![inst], None, |state| {
+        state.login_manager =
+            std::sync::Arc::new(crate::server::login::LoginManager::new(Some("passphrase")));
+    });
+    let app = test_support::build_router_for_test(state);
+    let scoped = secret.scoped_mcp_credential_for(&id);
+    let plain = secret.credential_for(&id);
+    let derived = secret.plugin_server_credential_for("plug", "srv", &id);
+
+    let remote = |uri: &str, bearer: &str| {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(header::HOST, "localhost")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .header("MCP-Protocol-Version", "2026-07-28")
+            .header("Mcp-Method", "tools/call")
+            .header("Mcp-Name", "whoami")
+            .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+            .header("x-aoe-session", &id)
+            .body(axum::body::Body::from(modern_whoami_body()))
+            .unwrap();
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                [203, 0, 113, 7],
+                5555,
+            ))));
+        req
+    };
+
+    let resp = app.clone().oneshot(remote("/mcp", &scoped)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        structured_content("whoami", &body["result"])["session"]["id"],
+        id
+    );
+
+    for (what, uri, bearer) in [
+        ("plain credential on /mcp", "/mcp", &plain),
+        ("plugin credential on /mcp", "/mcp", &derived),
+        (
+            "scoped credential on the REST API",
+            "/api/sessions",
+            &scoped,
+        ),
+    ] {
+        let resp = app.clone().oneshot(remote(uri, bearer)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{what}");
+    }
+
+    let mut other = session_in("other", "work", None);
+    other.trash();
+    let (state, secret) = mcp_session_secret_state_configured(vec![other.clone()], None, |state| {
+        state.login_manager =
+            std::sync::Arc::new(crate::server::login::LoginManager::new(Some("passphrase")));
+    });
+    let app = test_support::build_router_for_test(state);
+    let bearer = secret.scoped_mcp_credential_for(&other.id);
+    let mut req = remote("/mcp", &bearer);
+    req.headers_mut()
+        .insert("x-aoe-session", other.id.parse().unwrap());
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::UNAUTHORIZED,
+        "a trashed session's credential is suspended"
+    );
+}
+
+/// A caller holding only its scoped credential reaches its own session and the ones it
+/// started, and nothing else.
+#[tokio::test]
+#[serial_test::serial]
+async fn scoped_credential_is_confined_to_its_own_session_tree() {
+    let _guard = crate::session::test_support::isolate_app_dir();
+    std::fs::write(
+        crate::session::get_app_dir()
+            .unwrap()
+            .join("workspace-ordering.json"),
+        br#"{"order":["manual-last"],"repositories":["/seeded-repo"]}"#,
+    )
+    .unwrap();
+    crate::session::Storage::new_unwatched("default")
+        .unwrap()
+        .update(|_instances, groups| {
+            groups.push(aoe_daemon_client::Group::new(
+                "seeded-group",
+                "seeded-group",
+            ));
+            Ok(())
+        })
+        .unwrap();
+    let caller = session_in("caller", "work", None);
+    let mut child = session_in("child", "work", Some(&caller.id));
+    child.idempotency_key = Some("own-key".into());
+    let mut other = session_in("other", "work", None);
+    other.idempotency_key = Some("foreign-key".into());
+    let mut trashed = session_in("trashed", "work", None);
+    trashed.trash();
+    let (caller_id, child_id, other_id) = (caller.id.clone(), child.id.clone(), other.id.clone());
+    let (state, secret) =
+        mcp_session_secret_state(vec![caller, child, other, trashed], Some(TOKEN));
+    test_support::refresh_canonical_metadata_for_test(&state).await;
+    let app = test_support::build_router_for_test(state);
+    let bearer = secret.scoped_mcp_credential_for(&caller_id);
+    let headers = [("x-aoe-session", caller_id.as_str())];
+
+    let call = |name: &'static str, arguments: Value| {
+        let (app, bearer) = (app.clone(), bearer.clone());
+        async move {
+            let (status, message) = rpc_with_headers(
+                &app,
+                Some(&bearer),
+                &headers,
+                tools_call(1, name, arguments),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{name}");
+            message.unwrap()["result"].clone()
+        }
+    };
+    let code = |result: &Value| error_code(result).map(str::to_string);
+
+    let (_, listed) = rpc_with_headers(
+        &app,
+        Some(&bearer),
+        &headers,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+    )
+    .await;
+    let names: Vec<String> = listed.unwrap()["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_string())
+        .collect();
+    assert!(names.contains(&"whoami".to_string()), "{names:?}");
+    assert!(names.contains(&"create_session".to_string()), "{names:?}");
+    assert!(!names.contains(&"suggest_session".to_string()), "{names:?}");
+
+    let listed = call("list_sessions", json!({})).await;
+    let ids: Vec<String> = listed["structuredContent"]["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        ids,
+        std::slice::from_ref(&child_id),
+        "defaults to the caller's children"
+    );
+    let envelope = &listed["structuredContent"];
+    assert_eq!(envelope["workspace_ordering"], json!([]), "{envelope}");
+    assert_eq!(envelope["repository_order"], json!([]), "{envelope}");
+    assert_eq!(envelope["group_order"], json!({}), "{envelope}");
+    assert_eq!(envelope["trashed_count"], json!(0), "{envelope}");
+
+    let (_, unconfined) = rpc(&app, Some(TOKEN), tools_call(9, "list_sessions", json!({}))).await;
+    let unconfined = unconfined.unwrap();
+    let unconfined = &unconfined["result"]["structuredContent"];
+    assert_eq!(unconfined["trashed_count"], json!(1), "{unconfined}");
+    assert!(
+        unconfined["workspace_ordering"]
+            .as_array()
+            .is_some_and(|order| !order.is_empty()),
+        "{unconfined}"
+    );
+    assert_eq!(
+        unconfined["repository_order"],
+        json!(["/seeded-repo"]),
+        "{unconfined}"
+    );
+    assert!(
+        unconfined["group_order"]
+            .as_object()
+            .is_some_and(|profiles| profiles
+                .values()
+                .any(|groups| groups == &json!(["seeded-group"]))),
+        "{unconfined}"
+    );
+
+    let refused = call("list_sessions", json!({"children_of": other_id})).await;
+    assert_eq!(code(&refused).as_deref(), Some("out_of_scope"), "{refused}");
+
+    for tool in ["read_output", "wait_for", "list_approvals"] {
+        let refused = call(tool, json!({"session_id": other_id})).await;
+        assert_eq!(code(&refused).as_deref(), Some("out_of_scope"), "{tool}");
+    }
+    let approvals = call("list_approvals", json!({"session_id": child_id})).await;
+    assert_ne!(approvals["isError"], json!(true), "{approvals}");
+    assert_eq!(
+        approvals["structuredContent"]["approvals"],
+        json!([]),
+        "{approvals}"
+    );
+    let waited = call("wait_for", json!({"session_id": child_id, "timeout_s": 1})).await;
+    assert_ne!(waited["isError"], json!(true), "{waited}");
+    assert!(
+        waited["structuredContent"]["status"].is_string(),
+        "{waited}"
+    );
+    let output = call("read_output", json!({"session_id": child_id})).await;
+    assert_eq!(
+        code(&output).as_deref(),
+        Some("not_running"),
+        "the child's stopped pane is reached, not refused by scope: {output}"
+    );
+    let refused = call("send", json!({"session_id": other_id, "message": "hi"})).await;
+    assert_eq!(code(&refused).as_deref(), Some("out_of_scope"));
+    let refused = call(
+        "approve",
+        json!({"session_id": other_id, "nonce": "n", "decision": "allow"}),
+    )
+    .await;
+    assert_eq!(code(&refused).as_deref(), Some("out_of_scope"));
+
+    let refused = call("suggest_session", json!({"title": "t", "prompt": "p"})).await;
+    assert_eq!(code(&refused).as_deref(), Some("out_of_scope"), "{refused}");
+
+    let refused = call(
+        "create_session",
+        json!({"path": "/repo", "tool": "claude", "parent_session_id": other_id}),
+    )
+    .await;
+    assert_eq!(code(&refused).as_deref(), Some("out_of_scope"), "{refused}");
+
+    let replay = call(
+        "create_session",
+        json!({"path": "/repo", "tool": "claude", "idempotency_key": "foreign-key"}),
+    )
+    .await;
+    assert_eq!(code(&replay).as_deref(), Some("out_of_scope"), "{replay}");
+    let own_replay = call(
+        "create_session",
+        json!({"path": "/repo", "tool": "claude", "idempotency_key": "own-key"}),
+    )
+    .await;
+    assert_ne!(own_replay["isError"], json!(true), "{own_replay}");
+    assert_eq!(
+        own_replay["structuredContent"]["session"]["id"],
+        json!(child_id),
+        "{own_replay}"
+    );
+    assert_eq!(
+        own_replay["structuredContent"]["fresh"],
+        json!(false),
+        "{own_replay}"
+    );
+
+    let adopted = call("create_session", json!({"path": "/repo", "tool": "claude"})).await;
+    assert_ne!(
+        code(&adopted).as_deref(),
+        Some("out_of_scope"),
+        "an omitted parent becomes the caller: {adopted}"
+    );
+}
+
+/// The daemon-wide token and the plain session credential keep their full reach.
+#[tokio::test]
+async fn unscoped_callers_still_reach_every_session() {
+    let caller = session_in("caller", "work", None);
+    let other = session_in("other", "work", None);
+    let foreign_child = session_in("foreign-child", "work", Some(&other.id));
+    let (caller_id, other_id, foreign_child_id) = (
+        caller.id.clone(),
+        other.id.clone(),
+        foreign_child.id.clone(),
+    );
+    let (app, secret) = app_with_mcp_session_secret(vec![caller, other, foreign_child]);
+    let plain = secret.credential_for(&caller_id);
+
+    for (token, headers) in [
+        (TOKEN.to_string(), Vec::new()),
+        (plain, vec![("x-aoe-session", caller_id.as_str())]),
+    ] {
+        let (_, message) = rpc_with_headers(
+            &app,
+            Some(&token),
+            &headers,
+            tools_call(1, "list_sessions", json!({"children_of": other_id})),
+        )
+        .await;
+        let result = message.unwrap()["result"].clone();
+        assert_ne!(result["isError"], json!(true), "{result}");
+        let envelope = &result["structuredContent"];
+        let ids: Vec<&str> = envelope["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            [foreign_child_id.as_str()],
+            "a caller that is not confined lists another tree's children: {result}"
+        );
+        assert!(
+            envelope["workspace_ordering"]
+                .as_array()
+                .is_some_and(|order| !order.is_empty()),
+            "the orderings stay for a caller that is not confined: {result}"
+        );
     }
 }

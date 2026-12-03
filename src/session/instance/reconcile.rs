@@ -59,9 +59,7 @@ impl Instance {
         }
         // Any capture that reads the hook sidecar publishes into it; the backend
         // list that used to gate this is only part of that answer.
-        if !self.capture_reads_hook_sidecar()
-            || !matches!(self.resume_intent, ResumeIntent::Default)
-        {
+        if !self.capture_reads_hook_sidecar() {
             return Ok(());
         }
         let Some(observation) = super::execution::hook_session_observation(
@@ -72,6 +70,9 @@ impl Instance {
             return Ok(());
         };
         let fresh = &observation.sid;
+        if !self.recovers_launch_child(Some(fresh)) {
+            return Ok(());
+        }
         let binding = self.observed_binding(&observation);
         if Some(fresh) == self.agent_session_id.as_ref() && self.agent_session_binding == binding {
             return Ok(());
@@ -89,6 +90,7 @@ impl Instance {
         match commit.outcome {
             SidWrite::Applied => {
                 self.apply_conversation_observation(&observation);
+                self.settle_recovered_fork();
                 self.resume_probe_failed_sid = commit.failed_sid;
             }
             // Nothing was written in any of these arms: a peer wrote between
@@ -363,4 +365,37 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    #[serial]
+    fn reconcile_sidecar_recovers_a_pending_fork_child_but_not_its_parent() {
+        for (published, child) in [(SIDECAR_TEST_FRESH_UUID, true), (FORK_PARENT, false)] {
+            let temp = tempdir().unwrap();
+            let _home_guard = crate::session::test_support::isolate_home(temp.path());
+            let profile = "sidecar-fork";
+            let mut inst = Instance::new("fork", "/tmp/x");
+            inst.source_profile = profile.to_string();
+            inst.tool = "claude".to_string();
+            inst.resume_intent = ResumeIntent::Fork {
+                from: FORK_PARENT.to_string(),
+            };
+            let storage = seeded(profile, &inst);
+            let dir = write_sidecar(&inst.id, published);
+
+            inst.reconcile_sidecar_into_disk().unwrap();
+
+            std::fs::remove_dir_all(&dir).ok();
+            let disk = disk_row(&storage, &inst.id);
+            for row in [&inst, &disk] {
+                assert_eq!(row.resume_intent.is_default(), child, "{published}");
+                assert_eq!(
+                    row.agent_session_id.as_deref(),
+                    child.then_some(published),
+                    "{published}"
+                );
+            }
+        }
+    }
+
+    const FORK_PARENT: &str = "018f47a6-7b80-7cc3-98a2-37b5f486b2a1";
 }

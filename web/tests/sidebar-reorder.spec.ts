@@ -513,6 +513,25 @@ test.describe("Groups headers", () => {
     expect(handle.puts).toEqual([]);
   });
 
+  test("a CityHall client under Newest first gets no draggable Group header", async ({ page }) => {
+    const handle = await openDesktop(page, grouped, {
+      groupOrder,
+      cityhall: true,
+      view: { group_by: "group", sort: "newest" },
+    });
+    await waitForResponseBody(page, "/api/about");
+    await expect.poll(() => names(page), { timeout: 8_000 }).toEqual(["gamma", "beta", "alpha"]);
+    await expect(page.locator("[data-testid='sidebar-group-header'][data-draggable='true']")).toHaveCount(0);
+    await dragHeader(page, 2, 0);
+    await observeFor(page, 500, async () => {
+      expect(handle.viewPatches).toEqual([]);
+      expect(handle.reorders).toEqual([]);
+      await expect(page.getByText("Couldn't switch to Custom")).toBeHidden();
+    });
+    expect(handle.viewPatches).toEqual([]);
+    expect(handle.reorders).toEqual([]);
+  });
+
   test("a read-only viewer gets no draggable Group header", async ({ page }) => {
     await openDesktop(page, grouped, { groupOrder, readOnly: true, view: { group_by: "group", sort: "custom" } });
     await waitForResponseBody(page, "/api/about");

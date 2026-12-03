@@ -52,22 +52,50 @@ export function filterNested(groups: NestedSidebarGroup[], keep: RowFilter): Nes
     .filter((ng) => ng.subgroups.length > 0);
 }
 
+type Session = Workspace["sessions"][number];
+
+/** Sessions of the rows above the footer, as an expanded row lists them (archived and snoozed siblings of a live
+ *  Session included), or only those `keep` accepts. A Groups slice holds only its Group's Sessions, so a workspace
+ *  spanning Groups counts each Session once. */
+export function shownSessionCount(groups: SidebarGroup[], keep: (s: Session) => boolean = () => true): number {
+  return groups.reduce(
+    (n, g) =>
+      n +
+      g.workspaces.reduce(
+        (m, v) => (workspaceIsSunk(v.workspace) ? m : m + v.workspace.sessions.filter(keep).length),
+        0,
+      ),
+    0,
+  );
+}
+
+/** The empty filtered list's sentence, naming the filters that are on. */
+export function noMatchSentence(query: string, needsYou: boolean, pluginFilters: boolean): string {
+  const clauses = [
+    ...(query ? [`matches \u201c${query}\u201d`] : []),
+    ...(pluginFilters ? ["passes the plugin filters"] : []),
+  ];
+  if (clauses.length === 0) return needsYou ? "Nothing is waiting for you." : "Nothing matches.";
+  return `${needsYou ? "Nothing waiting for you" : "Nothing"} ${clauses.join(" and ")}.`;
+}
+
 /** The subgroups the Repository grouping renders: a collapsed repo hides every subgroup under it. */
 export function visibleSubgroups(groups: NestedSidebarGroup[], expandAll: boolean): SidebarGroup[] {
   return groups.flatMap((ng) => (expandAll || !ng.repo.collapsed ? ng.subgroups : []));
 }
 
 /** Footer order: archived rows newest archived first, then snoozed rows soonest wake first, then the rest newest
- *  accessed first. A snooze time is when it wakes, so it never competes with an archive time. */
+ *  accessed first. Trashed sessions do not contribute to the order. */
 function sinkRank(ws: Workspace): [bucket: number, key: number] {
+  const sessions = ws.sessions.filter((s) => s.trashed_at == null);
   const times = (pick: (s: Workspace["sessions"][number]) => string | null | undefined) =>
-    ws.sessions.flatMap((s) => {
+    sessions.flatMap((s) => {
       const ms = Date.parse(pick(s) ?? "");
       return Number.isFinite(ms) ? [ms] : [];
     });
   // An empty list gives -Infinity from max and Infinity from min, so an unparsable time sorts last.
-  if (ws.sessions.some((s) => s.archived_at != null)) return [0, -Math.max(...times((s) => s.archived_at))];
-  if (ws.sessions.some((s) => s.snoozed_until != null)) return [1, Math.min(...times((s) => s.snoozed_until))];
+  if (sessions.some((s) => s.archived_at != null)) return [0, -Math.max(...times((s) => s.archived_at))];
+  if (sessions.some((s) => s.snoozed_until != null)) return [1, Math.min(...times((s) => s.snoozed_until))];
   return [2, -Math.max(...times((s) => s.last_accessed_at))];
 }
 

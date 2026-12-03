@@ -111,7 +111,7 @@ fn autostart_with_remote_in_config_requires_a_passphrase() {
     std::fs::create_dir_all(&app).unwrap();
     std::fs::write(
         app.join("config.toml"),
-        "[web]\nmcp_enabled = true\n[serve]\nremote = true\n",
+        "[mcp]\nenabled = true\n[serve]\nremote = true\n",
     )
     .unwrap();
 
