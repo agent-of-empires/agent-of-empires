@@ -277,7 +277,7 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
 
   const done = configuredCount(steps);
   const percent = Math.round((done / steps.length) * 100);
-  const needsMachine = step.key !== "theme_telemetry" && step.key !== "project";
+  const needsMachine = step.key !== "theme_telemetry" && step.key !== "project" && step.key !== "first_session";
   const needsSchema = step.key === "worktrees" || step.key === "sandbox" || step.key === "notifications";
   const blocked =
     (step.required && !step.configured) ||
@@ -289,7 +289,7 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
 
   const rail = <SetupRail steps={steps} current={index} onSelect={goTo} />;
   const leaveLink = (
-    <button type="button" onClick={() => void leave()} className={BUTTON_INLINE}>
+    <button type="button" onClick={() => void leave()} disabled={busy} className={BUTTON_INLINE}>
       Go to dashboard <ArrowRight size={12} />
     </button>
   );
@@ -302,10 +302,6 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
             <span className="font-semibold">aoe</span>
             <span className="text-text-secondary">Setup</span>
           </div>
-          <p className="text-sm text-text-secondary">
-            Building blocks for your own software factory. It runs on this machine, drives the agent CLIs you already
-            use, and needs no account.
-          </p>
           <div className="flex justify-between text-xs text-text-secondary">
             <span>
               {done} of {steps.length} done
@@ -383,7 +379,15 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
                 onAgentsChecked={onAgentsChecked}
               />
             )}
-            {step.key === "project" && <ProjectStep profile={profile} onAdded={() => void markConfigured("project")} />}
+            {step.key === "project" && (
+              <ProjectStep
+                profile={profile}
+                onAdded={(path) =>
+                  // The first session starts in the Project added here.
+                  void updateSetup({ project_path: path }).then(() => markConfigured("project"))
+                }
+              />
+            )}
             {machine !== null && step.key === "worktrees" && (
               <WorktreesStep schema={schema} values={values("worktree")} onSaveField={saveField} />
             )}
@@ -406,6 +410,7 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
                 projectPath={status.project_path ?? null}
                 scratch={scratch}
                 hooksApproved={status.agent_hooks_acknowledged}
+                disabled={busy}
               />
             )}
             {error && (

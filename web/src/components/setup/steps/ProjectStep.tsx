@@ -6,7 +6,7 @@ import { GhostButton, PANEL, Section } from "../ui";
 
 interface Props {
   profile: string;
-  onAdded: () => void;
+  onAdded: (path: string) => void;
 }
 
 export function ProjectStep({ profile, onAdded }: Props) {
@@ -35,7 +35,7 @@ export function ProjectStep({ profile, onAdded }: Props) {
     }
     setAdding(false);
     setLoads((n) => n + 1);
-    onAdded();
+    onAdded(path);
   };
 
   if (projects === null) return <p className="text-sm text-text-dim">Loading Projects…</p>;
