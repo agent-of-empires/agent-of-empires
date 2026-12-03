@@ -499,7 +499,7 @@ async fn a_cityhall_daemon_refuses_reads_with_the_typed_cityhall_mode() {
     let log = std::fs::File::create(&log_path).unwrap();
     let mut foreground = Foreground(
         fixture
-            .command(&["serve", "--foreground", "--core-only", "--cityhall"])
+            .command(&["serve", "--core-only", "--cityhall"])
             .env("NOTIFY_SOCKET", &notify_path)
             .stdout(Stdio::null())
             .stderr(log)

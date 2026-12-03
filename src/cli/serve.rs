@@ -207,9 +207,10 @@ pub struct ServeArgs {
     pub passphrase_stdin: bool,
 
     /// Do not open the dashboard in the default browser at startup.
-    /// It never opens in a build with no dashboard bundle, under --remote or
-    /// --tailnet, or when no browser the user could see is reachable: over SSH
-    /// without a forwarded display, or on Linux/BSD with no display server.
+    /// It never opens in a build with no dashboard bundle, under --daemon,
+    /// --remote or --tailnet, or when no browser the user could see is
+    /// reachable: over SSH without a forwarded display, or on Linux/BSD with no
+    /// display server.
     /// `BROWSER` overrides that check on platforms whose launcher reads it,
     /// which excludes macOS.
     #[arg(long)]
@@ -328,9 +329,10 @@ impl ServeArgs {
         self.tunnel_url = non_blank(configured.tunnel_url);
     }
 
-    /// Whether startup should try to open the dashboard in a browser.
+    /// Whether startup should try to open the dashboard in a browser. The
+    /// deprecated `--daemon` keeps its old contract of never opening one.
     fn opens_browser(&self) -> bool {
-        !self.no_open
+        !self.no_open && !self.daemon
     }
 
     /// Returns the selected port or the build default (8081 in debug, 8080 in release).
@@ -1157,9 +1159,20 @@ pub struct ServeUrl {
 }
 
 /// The URL a browser on this machine can open: the "localhost" alternate, or a
-/// primary that is itself loopback.
+/// primary whose host is loopback.
 fn loopback_url(urls: &[ServeUrl]) -> Option<String> {
-    let loopback = |url: &str| url.contains("://127.0.0.1") || url.contains("://localhost");
+    use crate::server::ip_discovery::{classify_host, IpKind};
+    let loopback = |url: &str| {
+        let authority = url.split_once("://").map_or(url, |(_, rest)| rest);
+        let authority = authority.split(['/', '?']).next().unwrap_or_default();
+        let host = match authority.strip_prefix('[') {
+            Some(v6) => v6.split(']').next().unwrap_or_default(),
+            None => authority
+                .rsplit_once(':')
+                .map_or(authority, |(host, _)| host),
+        };
+        classify_host(host) == IpKind::Loopback
+    };
     urls.iter()
         .find(|u| {
             u.label.as_deref() == Some("localhost") || (u.label.is_none() && loopback(&u.url))
@@ -1844,12 +1857,12 @@ pub async fn run(profile: &str, mut args: ServeArgs, startup: Option<ServeStartu
 
     if args.daemon {
         eprintln!(
-            "Note: --daemon is now the default and will be removed; drop it. \
-             --foreground keeps aoe in this terminal."
+            "Note: --daemon is now the default and will be removed; drop it, adding \
+             --no-open to keep the browser closed. --foreground keeps aoe in this terminal."
         );
     }
     // systemd waits for READY=1 from its main PID, so a unit stays in the foreground.
-    let supervised = std::env::var_os("NOTIFY_SOCKET").is_some();
+    let supervised = std::env::var_os("NOTIFY_SOCKET").is_some_and(|path| !path.is_empty());
     if !args.foreground && !args.daemon_child && !supervised {
         drop(serve_lock);
         start_daemon(profile, &args, &transaction, true).await?;
@@ -3254,6 +3267,10 @@ mod tests {
                 Some("http://127.0.0.1:8080/?token=t"),
             ),
             (
+                vec![url(None, "http://[::1]:8080/?token=t")],
+                Some("http://[::1]:8080/?token=t"),
+            ),
+            (
                 vec![
                     url(None, "http://192.168.1.2:8080/"),
                     url(Some("localhost"), "http://localhost:8080/"),
@@ -3919,7 +3936,11 @@ mod tests {
     #[test]
     fn serve_opens_the_browser_unless_no_open() {
         use clap::Parser;
-        for (extra, want) in [(&[][..], true), (&["--no-open"], false)] {
+        for (extra, want) in [
+            (&[][..], true),
+            (&["--no-open"], false),
+            (&["--daemon"], false),
+        ] {
             let mut argv = vec!["aoe", "serve"];
             argv.extend(extra);
             let Some(crate::cli::Commands::Serve(args)) =
