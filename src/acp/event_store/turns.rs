@@ -1603,9 +1603,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            lifecycle_rows, 5,
-            "completed agents and a reused id's superseded pair age out; \
-             other recent task pairs stay for the shell panel"
+            lifecycle_rows, 7,
+            "completed agents age out; recent task pairs stay for the shell panel"
         );
         let mut state = AcpState::new(AcpSessionId("s-1".into()), AgentName("claude".into()), None);
         for (seq, event) in store.replay_from("s-1", 0) {
@@ -1942,6 +1941,78 @@ mod tests {
         }
         assert!(state.background_tasks.iter().any(|t| t.task_id == "older"));
         assert!(state.background_tasks.iter().any(|t| t.task_id == "reused"));
+    }
+
+    /// An id restarting after the cap evicted an older task must not hand that
+    /// task's slot back: a cold replay has to match the live fold.
+    #[test]
+    fn a_restarted_task_id_keeps_its_finished_slot_and_the_evicted_stays_gone() {
+        use crate::acp::state::{AcpSessionId, AcpState, AgentName, MAX_FINISHED_BACKGROUND_TASKS};
+
+        let (_tmp, store) = open_store(3);
+        let mut seq = 0;
+        let mut events = Vec::new();
+        let ids: Vec<String> = (0..=MAX_FINISHED_BACKGROUND_TASKS)
+            .map(|i| format!("t{i}"))
+            .collect();
+        for id in &ids {
+            events.push(Event::BackgroundTaskStarted {
+                task_id: id.clone(),
+                tool_call_id: None,
+                description: Some("make build".into()),
+                workflow: None,
+                started_at: None,
+            });
+            events.push(Event::BackgroundTaskFinished {
+                task_id: id.clone(),
+                status: None,
+                exit_code: None,
+                ended_at: None,
+            });
+        }
+        let newest = ids.last().unwrap().clone();
+        events.push(Event::BackgroundTaskStarted {
+            task_id: newest.clone(),
+            tool_call_id: None,
+            description: Some("make build".into()),
+            workflow: None,
+            started_at: None,
+        });
+        for _ in 0..150 {
+            events.push(Event::AgentMessageChunk {
+                text: "x".into(),
+                message_id: None,
+            });
+        }
+        let fresh = || AcpState::new(AcpSessionId("s-1".into()), AgentName("claude".into()), None);
+        let mut live = fresh();
+        for event in events {
+            seq += 1;
+            live.apply_event(seq, event.clone()).unwrap();
+            store.record("s-1", seq, &event).unwrap();
+        }
+        let mut cold = fresh();
+        for (seq, event) in store.replay_from("s-1", 0) {
+            cold.apply_event(seq, event).unwrap();
+        }
+
+        let task_ids = |state: &AcpState| -> std::collections::BTreeSet<String> {
+            state
+                .background_tasks
+                .iter()
+                .map(|t| t.task_id.clone())
+                .collect()
+        };
+        assert!(
+            !task_ids(&live).contains(&ids[0]),
+            "the live fold evicts the oldest"
+        );
+        assert_eq!(task_ids(&cold), task_ids(&live));
+        assert!(cold
+            .background_tasks
+            .iter()
+            .any(|t| t.task_id == newest
+                && t.status == crate::acp::state::BackgroundTaskStatus::Running));
     }
 
     /// Nothing guarantees an adapter task id stays unique for a session, so a
