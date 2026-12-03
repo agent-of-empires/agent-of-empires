@@ -1455,9 +1455,15 @@ inherits-claude = "claude"
         seqs: std::sync::OnceLock<std::sync::Arc<SeqMap>>,
         seen: std::sync::Mutex<Vec<(u64, bool)>>,
         durable: Arc<VecSink>,
+        notified: tokio::sync::Notify,
+        stale_nonces: std::sync::Mutex<Vec<Nonce>>,
     }
 
     impl BroadcastSink for LockProbeSink {
+        fn unresolved_approval_nonces(&self, _session_id: &str) -> Vec<Nonce> {
+            self.stale_nonces.lock().unwrap().clone()
+        }
+
         fn publish(&self, session_id: &str, seq: u64, _event: &AcpEventData) {
             let counter = super::super::sequence_slot(self.seqs.get().unwrap(), session_id);
             let Ok(current) = counter.try_lock() else {
@@ -1469,7 +1475,9 @@ inherits-claude = "claude"
         }
         fn publish_persisted(&self, session_id: &str, seq: u64, data: &AcpEventData) -> bool {
             self.publish(session_id, seq, data);
-            self.durable.publish_persisted(session_id, seq, data)
+            let persisted = self.durable.publish_persisted(session_id, seq, data);
+            self.notified.notify_one();
+            persisted
         }
     }
 
@@ -1532,5 +1540,60 @@ inherits-claude = "claude"
             *sink.seen.lock().unwrap(),
             [(1, true), (2, true), (3, true)]
         );
+    }
+
+    fn assert_allocated(sink: &LockProbeSink, site: &str) {
+        let seen = sink.seen.lock().unwrap();
+        assert!(!seen.is_empty(), "{site} published nothing");
+        assert!(
+            seen.iter().all(|(_, allocated)| *allocated),
+            "{site}: {seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_worker_event_through_the_drain_runs_under_its_sessions_seq_lock() {
+        let sink = std::sync::Arc::new(LockProbeSink::default());
+        let sup = Supervisor::new(std::sync::Arc::clone(&sink));
+        assert!(sink.seqs.set(std::sync::Arc::clone(&sup.next_seqs)).is_ok());
+        sup.test_insert_worker("s-1").await;
+        let lease = sup.running_lease("s-1").unwrap();
+        let (events, inbound) = tokio::sync::mpsc::channel(1);
+        let drain = sup.start_drain_task("s-1".into(), lease, inbound, None);
+        events
+            .send(crate::acp::event_sender::SdkEvent::Data(
+                AcpEventData::from_host(Event::AgentMessageChunk {
+                    text: "hi".into(),
+                    message_id: None,
+                }),
+            ))
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), sink.notified.notified())
+            .await
+            .expect("the drain never published");
+        drain.abort();
+        assert_allocated(&sink, "drain");
+    }
+
+    #[tokio::test]
+    async fn a_teardown_publish_runs_under_its_sessions_seq_lock() {
+        let sink = std::sync::Arc::new(LockProbeSink::default());
+        let sup = Supervisor::new(std::sync::Arc::clone(&sink)).with_native_admission();
+        assert!(sink.seqs.set(std::sync::Arc::clone(&sup.next_seqs)).is_ok());
+        sup.complete_unowned_fenced_handoff("s-1", false)
+            .await
+            .unwrap();
+        assert_allocated(&sink, "teardown");
+    }
+
+    #[tokio::test]
+    async fn an_orphan_cleanup_publish_runs_under_its_sessions_seq_lock() {
+        let sink = std::sync::Arc::new(LockProbeSink::default());
+        let sup = Supervisor::new(std::sync::Arc::clone(&sink));
+        assert!(sink.seqs.set(std::sync::Arc::clone(&sup.next_seqs)).is_ok());
+        *sink.stale_nonces.lock().unwrap() = vec![Nonce("n".into())];
+        sup.cancel_orphaned_requests("s-1");
+        assert_allocated(&sink, "orphan cleanup");
     }
 }
