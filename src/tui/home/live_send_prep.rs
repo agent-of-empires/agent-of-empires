@@ -4,33 +4,16 @@
 use super::*;
 
 impl HomeView {
-    /// Whether the agent row is in a live status with its tmux pane up, so a
-    /// revive cascade (`ensure_pane_ready` / `prepare_live_send`) is expected
-    /// to be a fast no-op.
-    ///
-    /// `Unknown` counts: it is what an agent-pane adapter that has not
-    /// classified the screen yet reports, and those panes are exactly the ones
-    /// live send now attaches. Liveness still comes from `exists()`, so a
-    /// stale cache can only cost the toast.
-    ///
-    /// The `EnterLiveSend` / `SendMessage` handlers use this to skip the
-    /// "Reviving session..." toast frame for warm sessions: the toast claims a
-    /// bottom bar row, and for the frame(s) it is on screen the bottom-anchored
-    /// preview paints its content one row up (68 cached rows into 67 visible),
-    /// then drops back when the toast clears. On a warm entry that hop is the
-    /// only thing the toast ever shows the user; how long it lingers depends on
-    /// how slow the readiness re-checks happen to be, which is why it reads as
-    /// an intermittent "cursor jiggle" on live-view entry. Cold paths (dead
-    /// pane, Docker start, agent splash) keep the toast: there the feedback is
-    /// real and the reflow unavoidable.
-    ///
-    /// `exists()` is cache-backed, so a stale cache can misclassify a
-    /// just-died pane as warm; the only cost is a missing toast over a
-    /// slower-than-expected revive, never a broken entry.
+    /// Skip the revival toast when the agent pane is already up. An `Error`
+    /// can describe either the last request or the process: use the daemon's
+    /// pane observation to tell them apart.
     pub fn agent_pane_is_warm(&self, session_id: &str) -> bool {
         let Some(inst) = self.get_instance(session_id) else {
             return false;
         };
+        if inst.status == crate::session::Status::Error {
+            return inst.agent_pane.state == crate::session::PanePresence::Alive;
+        }
         if !matches!(
             inst.status,
             crate::session::Status::Running

@@ -746,7 +746,6 @@ fn warm_predicates_stay_cold_without_a_live_pane() {
     for status in [
         crate::session::Status::Stopped,
         crate::session::Status::Starting,
-        crate::session::Status::Error,
     ] {
         env.view.set_instance_status(&id, status);
         assert!(
@@ -755,9 +754,22 @@ fn warm_predicates_stay_cold_without_a_live_pane() {
         );
     }
 
-    // An unclassified status with the pane actually up is warm: that is the
-    // steady state of an agent whose status adapter has not classified its
-    // screen, and live send attaches those rows.
+    use crate::session::{AuxiliaryObservation, AuxiliaryTarget, PanePresence};
+    env.view
+        .set_instance_status(&id, crate::session::Status::Error);
+    for state in [
+        PanePresence::Dead,
+        PanePresence::Unknown,
+        PanePresence::Alive,
+    ] {
+        env.view
+            .mutate_instance(&id, |inst| inst.agent_pane.state = state);
+        assert_eq!(
+            env.view.live_entry_is_warm(&id),
+            state == PanePresence::Alive
+        );
+    }
+
     for status in [
         crate::session::Status::Unknown,
         crate::session::Status::Idle,
@@ -771,7 +783,6 @@ fn warm_predicates_stay_cold_without_a_live_pane() {
         );
     }
 
-    use crate::session::{AuxiliaryObservation, AuxiliaryTarget, PanePresence};
     env.view
         .set_instance_status(&id, crate::session::Status::Stopped);
     env.view.pending_live_send_target = crate::tui::home::live_send::LiveSendTarget::Terminal;
