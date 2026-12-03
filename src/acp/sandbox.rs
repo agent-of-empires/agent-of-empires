@@ -498,7 +498,8 @@ case "$1" in
         find_resource "$target" || exit 1
         id=${resource##*/}
         if [ "$#" -eq 3 ]; then
-            printf '[{"Id":"%s","State":{"Running":true},"Mounts":[]}]\n' "$id"
+            mounts=$(cat "$resource/mounts" 2>/dev/null || echo '[]')
+            printf '[{"Id":"%s","State":{"Running":true},"Mounts":%s}]\n' "$id" "$mounts"
         else
             case "$4" in
                 '{{.Id}}') printf '%s\n' "$id" ;;
@@ -754,6 +755,52 @@ esac
             runtime.path().join("resources").join("old").exists(),
             "the refused replacement leaves the old container"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
+    async fn a_reused_container_is_judged_at_its_live_workdir_not_a_stale_pin() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_config(|config| {
+            config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+        })
+        .unwrap();
+        let (runtime, _path) = construction_runtime();
+        let project = runtime.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let mut instance = construction_instance(&project);
+        instance.sandbox_info.as_mut().unwrap().container_workdir = Some("/stale".into());
+        let _hooks = ConstructionHookCleanup(instance.id.clone());
+        let name = instance
+            .sandbox_info
+            .as_ref()
+            .unwrap()
+            .container_name
+            .clone();
+        seed_running_resource(runtime.path(), "old", &name);
+        let resource = runtime.path().join("resources/old");
+        std::fs::write(resource.join("workdir"), "/live").unwrap();
+        let bind = |source: &str, target: &str| {
+            format!(r#"{{"Type":"bind","Source":"{source}","Destination":"{target}","RW":true}}"#)
+        };
+        std::fs::write(
+            resource.join("mounts"),
+            format!(
+                "[{},{}]",
+                bind(&project.to_string_lossy(), "/live"),
+                bind("/nonexistent/elsewhere", "/stale")
+            ),
+        )
+        .unwrap();
+        let (_state, store) = native(&instance).await;
+        tokio::task::spawn_blocking(move || {
+            instance.ensure_workspace_mount_is_project(&*store, false)
+        })
+        .await
+        .unwrap()
+        .unwrap();
     }
 
     #[cfg(unix)]
