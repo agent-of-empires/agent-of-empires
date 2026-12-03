@@ -366,6 +366,10 @@ pub async fn patch_setup(
             }
             if app.setup_finished || app.setup_deferred || patch.welcome_seen == Some(true) {
                 app.has_seen_welcome = true;
+                // Otherwise the TUI's first launch opens the changelog of every release.
+                if app.last_seen_version.is_none() {
+                    app.last_seen_version = Some(env!("CARGO_PKG_VERSION").to_string());
+                }
             }
         })?;
         Ok(Ok(()))
@@ -579,6 +583,10 @@ mod tests {
         assert!(
             app.has_seen_welcome,
             "leaving web setup ends the TUI welcome too"
+        );
+        assert_eq!(
+            app.last_seen_version.as_deref(),
+            Some(env!("CARGO_PKG_VERSION"))
         );
 
         crate::session::update_app_state(|app| app.setup_finished = true).unwrap();
