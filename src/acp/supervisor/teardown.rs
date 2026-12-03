@@ -657,7 +657,11 @@ impl<S: BroadcastSink> Supervisor<S> {
             deadline,
             false,
             None,
-            true,
+            StopPolicy {
+                cancel_pending: true,
+                terminal: StopTerminal::Publish,
+                keeps_carried: false,
+            },
         )
         .await
     }
@@ -678,6 +682,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         }
         self.shutdown_and_wait_with_pending_cancellation(
             session_id,
+            "user_stopped",
             deadline,
             false,
             None,
