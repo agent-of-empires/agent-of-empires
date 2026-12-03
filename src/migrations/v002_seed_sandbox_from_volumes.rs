@@ -106,12 +106,18 @@ impl Deadline {
     }
 }
 
-/// Check whether a named Docker volume exists.
+/// Check whether a named Docker volume exists. Only Docker's "No such volume"
+/// confirms absence; any other failure is an error, so the import stays owed.
 fn volume_exists(deadline: &Deadline, name: &str) -> Result<bool> {
-    Ok(deadline
-        .docker(&["volume", "inspect", name])?
-        .status
-        .success())
+    let output = deadline.docker(&["volume", "inspect", name])?;
+    if output.status.success() {
+        return Ok(true);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if stderr.to_lowercase().contains("no such volume") {
+        return Ok(false);
+    }
+    bail!("Failed to inspect volume {name}: {}", stderr.trim())
 }
 
 /// Find a container image available locally to use for volume extraction.
@@ -444,8 +450,9 @@ mod tests {
 
     /// A fake `docker` steered by files in its own dir: `vols/<name>/` is an
     /// existing volume and its content, `hang-<name>` and `fail-<name>` make
-    /// its extraction hang or fail, `no-image` hides alpine, and `pull-ok`
-    /// lets `docker pull` succeed. `HOME` is a fresh dir.
+    /// its extraction hang or fail, `no-image` hides alpine, `pull-ok` lets
+    /// `docker pull` succeed, and `inspect-error` fails `volume inspect` with
+    /// no "No such volume". `HOME` is a fresh dir.
     fn fake_volumes() -> (TempDir, TempDir, EnvGuard) {
         let bin = TempDir::new().unwrap();
         let home = TempDir::new().unwrap();
@@ -456,7 +463,9 @@ mod tests {
 d=$(dirname "$0")
 case "$1" in
 info) exit 0;;
-volume) [ -d "$d/vols/$3" ];;
+volume)
+  [ -e "$d/inspect-error" ] && { echo "Cannot connect to the Docker daemon" >&2; exit 1; }
+  [ -d "$d/vols/$3" ] || { echo "Error: No such volume: $3" >&2; exit 1; };;
 image) [ ! -e "$d/no-image" ] && [ "$3" = alpine ];;
 images) exit 0;;
 pull) [ -e "$d/pull-ok" ];;
@@ -630,6 +639,27 @@ esac
 
     #[test]
     #[serial]
+    fn a_failed_volume_inspect_stays_owed_but_an_absent_volume_does_not() {
+        let app = TempDir::new().unwrap();
+        let (bin, _home, _guard) = fake_volumes();
+        volume(bin.path(), "aoe-claude-auth", &[("a", "1")]);
+        std::fs::write(bin.path().join("inspect-error"), "").unwrap();
+
+        run_in(app.path(), TEST_IMPORT, TEST_IMPORT).unwrap();
+        assert_eq!(marker(app.path()).as_deref(), Some("1"));
+
+        std::fs::remove_file(bin.path().join("inspect-error")).unwrap();
+        retry_in(app.path(), true, TEST_IMPORT, TEST_IMPORT).unwrap();
+        assert_eq!(marker(app.path()), None);
+
+        std::fs::write(app.path().join(PENDING_FILE), "1").unwrap();
+        std::fs::remove_dir_all(bin.path().join("vols")).unwrap();
+        retry_in(app.path(), true, TEST_IMPORT, TEST_IMPORT).unwrap();
+        assert_eq!(marker(app.path()), None, "absent volumes owe nothing");
+    }
+
+    #[test]
+    #[serial]
     fn a_timed_out_probe_defers_the_import_to_a_later_start() {
         let app = TempDir::new().unwrap();
         let (bin, guard) = fake_docker(
@@ -660,7 +690,7 @@ esac
 
         // `docker info` answers, no volume exists, and alpine is local.
         let (_bin, _guard) = fake_docker(
-            "case \"$1\" in info) exit 0;; image) [ \"$3\" = alpine ];; *) exit 1;; esac",
+            "case \"$1\" in info) exit 0;; image) [ \"$3\" = alpine ];; volume) echo 'Error: No such volume' >&2; exit 1;; *) exit 1;; esac",
         );
         retry_in(app.path(), false, Duration::from_secs(5), TEST_IMPORT).unwrap();
         assert_eq!(marker(app.path()), None);
