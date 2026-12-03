@@ -3224,6 +3224,7 @@ function AppContent({
                     onEditProjectSettings={handleEditProjectSettings}
                     savedProjects={sidebar.savedProjects}
                     projects={projects}
+                    hasProjects={sidebar.hasProjects}
                     onAddProject={handleAddProject}
                     onEditProject={handleEditProject}
                     onRemoveProject={handleRemoveProject}

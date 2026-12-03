@@ -75,8 +75,10 @@ export function DashboardSuggestions({
     );
   if (!snapshot || snapshot.providers.length === 0 || !snapshot.prefs.homepage) return null;
   // A new install has nothing to suggest yet, so the section waits for its first item, unless setup just finished
-  // and its heading takes the focus.
-  if (snapshot.items.length === 0 && !focusHeading) return null;
+  // and its heading takes the focus, or a failure explains why the list is empty.
+  const failing =
+    !!notice || loadFailed || refreshFailed || snapshot.providers.some((p) => p.enabled && p.status === "error");
+  if (snapshot.items.length === 0 && !focusHeading && !failing) return null;
 
   const active = snapshot.items.filter((item) => !item.dismissed);
   const rows = active.slice(0, wide ? 3 : 2);

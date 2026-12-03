@@ -152,9 +152,13 @@ describe("DashboardSuggestions", () => {
     expect(screen.queryByRole("button", { name: /Turn/ })).toBeNull();
   });
 
-  it("shows a provider error instead of claiming there is nothing to suggest", async () => {
+  // An empty list still shows the error that explains it.
+  it.each([
+    ["a dismissed item", [GONE]],
+    ["no items", []],
+  ])("shows a provider error instead of claiming there is nothing to suggest, with %s", async (_name, items) => {
     fetchSuggestions.mockResolvedValue({
-      ...snap([GONE]),
+      ...snap(items),
       providers: [
         {
           id: "github",
