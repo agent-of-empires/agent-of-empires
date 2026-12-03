@@ -16,13 +16,13 @@ The dashboard ships in release binaries. Source builds need the `web` Cargo feat
 ## Starting the server
 
 ```bash
-aoe serve                       # Localhost only (default)
+aoe serve                       # Localhost only (default); opens the dashboard in your browser
 aoe serve --remote              # Remote over HTTPS (Tailscale Funnel, else Cloudflare quick tunnel)
 aoe serve --tailnet             # HTTPS at https://<machine>.<tailnet>.ts.net, reachable only inside your tailnet
 aoe serve --host 0.0.0.0        # LAN/VPN bind; plain-HTTP peers get 426 unless --dangerously-allow-plaintext-remote
 aoe serve --daemon              # Run in the background (--stop to stop it)
 aoe daemon start                # Same; also stop, status, restart
-aoe serve --open                # Open the URL in a browser when ready
+aoe serve --no-open             # Do not open a browser
 aoe serve --remote --read-only  # Monitor without sending keystrokes
 ```
 
@@ -34,18 +34,21 @@ Connections also replaces the home screen when the local Daemon answers but can'
 - **Restarting**: the restart is running, with its progress. `q` waits for it; `Ctrl+C` still quits.
 - **Restart failed**: the dialog shows the error, and `r` reconnects to check where the Daemon stands.
 
-The Daemon prints a URL carrying an auth token. Open it in a browser; the token becomes a cookie on first visit.
+The Daemon prints a URL carrying an auth token and opens it in your default browser; the token becomes a cookie on first visit.
 
 When a poll expires, the dashboard aborts its request and shows the server as
 unreachable while retaining the last session list and workspace order. A later
 successful poll restores the online state; **Try again** on the banner reloads
 at once. An installed dashboard that loads with no connection shows the last
 copy of the app it fetched, with that banner, or a page with **Try again** if it
-has none yet. A save acknowledgement alone does not
+has none yet. When only the live status stream is down and the Daemon still answers,
+the header says **Live updates are delayed** instead: the session list keeps
+refreshing, and status changes and their sounds follow that refresh rather than
+arriving at once. **Reconnect** retries the stream without reloading the page. A save acknowledgement alone does not
 clear a cancelled notification choice; it is reconciled against the
 affected session's canonical mutation result.
 
-`--open` is suppressed with `--daemon`, `--remote`, SSH without a forwarded `DISPLAY`, or a Linux/BSD host without a display server. `BROWSER` overrides that visibility check where the platform launcher supports it, not on macOS. Preview links use the same rules.
+The browser does not open with `--no-open`, `--daemon`, `--remote`, a build without the dashboard bundle, SSH without a forwarded `DISPLAY`, or a Linux/BSD host without a display server. `BROWSER` overrides that visibility check where the platform launcher supports it, not on macOS. Preview links use the same rules.
 
 ### Private API and recovery
 
@@ -201,7 +204,7 @@ The local TUI and local `aoe acp` commands use the owner-verified Unix API, not 
 
 ### Running under systemd or launchd
 
-`aoe daemon start|stop|status|restart` are the `aoe serve --daemon|--stop|--status|--restart` controls. To let the OS own the daemon instead, run foreground `aoe serve` from a service unit, with no `--daemon` and no exposure flags. Substitute the absolute path from `command -v aoe`.
+`aoe daemon start|stop|status|restart` are the `aoe serve --daemon|--stop|--status|--restart` controls. To let the OS own the daemon instead, run foreground `aoe serve --no-open` from a service unit, with no `--daemon` and no exposure flags. Substitute the absolute path from `command -v aoe`.
 
 `~/.config/systemd/user/aoe.service`, enabled with `systemctl --user enable --now aoe.service`:
 
@@ -211,7 +214,7 @@ Description=Agent of Empires daemon
 
 [Service]
 Type=notify
-ExecStart=/path/to/aoe serve
+ExecStart=/path/to/aoe serve --no-open
 Restart=on-failure
 KillMode=process
 
@@ -229,7 +232,7 @@ WantedBy=default.target
 <plist version="1.0">
 <dict>
   <key>Label</key><string>com.agentofempires.daemon</string>
-  <key>ProgramArguments</key><array><string>/path/to/aoe</string><string>serve</string></array>
+  <key>ProgramArguments</key><array><string>/path/to/aoe</string><string>serve</string><string>--no-open</string></array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
 </dict>

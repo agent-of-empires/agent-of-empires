@@ -65,7 +65,7 @@ aoe serve                  # localhost only
 aoe serve --remote         # reachable from your phone over HTTPS
 ```
 
-Open the printed URL for the same sessions, live terminals and controls. See the [web dashboard guide](guides/web-dashboard.md).
+`aoe serve` opens the dashboard in your browser, with the same sessions, live terminals and controls; with `--remote`, open the printed URL on your other device. See the [web dashboard guide](guides/web-dashboard.md).
 
 ## Next steps
 

@@ -1670,6 +1670,17 @@ mod tests {
     async fn sandboxed_cli_create_runs_on_create_and_rolls_back_only_itself() {
         use crate::session::{LifecycleOperation, LifecycleReservationError, Storage};
         use std::os::unix::fs::PermissionsExt;
+        /// Waits for `marker` with no deadline: the create ending first fails instead.
+        async fn until_marked(
+            marker: &std::path::Path,
+            create: &tokio::task::JoinHandle<anyhow::Result<()>>,
+            what: &str,
+        ) {
+            while !marker.exists() {
+                assert!(!create.is_finished(), "{what}: the create ended first");
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
         // The fake runtime's answer to `pull`: None when the create asks for none.
         for (label, hook, skip, pull) in [
             ("no hook", None, false, None),
@@ -1740,15 +1751,17 @@ mod tests {
                 Some("finish") => {
                     nix::unistd::mkfifo(&pull_gate, nix::sys::stat::Mode::S_IRWXU).unwrap();
                     format!(
-                        "echo $$ > '{}'; read _ < '{}'; touch '{}'; exit 0",
+                        "echo $$ > '{}'; read _ < '{}'; : > '{}'; exit 0",
                         pulling.display(),
                         pull_gate.display(),
                         pull_exited.display()
                     )
                 }
                 Some("block") => format!(
-                    "echo $$ > '{}'; i=0; until [ $i -ge 1200 ]; do sleep 0.05; i=$((i+1)); done",
-                    pulling.display()
+                    "echo $$ > '{}'; i=0; until [ $i -ge 1200 ]; do sleep 0.05; i=$((i+1)); done; \
+                     : > '{}'",
+                    pulling.display(),
+                    pull_exited.display()
                 ),
                 Some(answer) => answer.to_string(),
                 None => "exit 0".to_string(),
@@ -1876,14 +1889,7 @@ mod tests {
                 async move { spawn_structured_session(&service, spec).await.map(|_| ()) }
             });
             if label == "slow hook" {
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-                while !started.exists() {
-                    assert!(
-                        std::time::Instant::now() < deadline,
-                        "the hook never started"
-                    );
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                }
+                until_marked(&started, &create, "the hook never started").await;
                 let peer = Storage::open_unwatched(profile).unwrap().update(|rows, _| {
                     rows.iter_mut()
                         .find(|row| row.title == "hooked")
@@ -1904,14 +1910,7 @@ mod tests {
             }
             let mut pull_pid = None;
             if matches!(label, "cancelled pull" | "pull finishes as it is cancelled") {
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-                while !pulling.exists() {
-                    assert!(
-                        std::time::Instant::now() < deadline,
-                        "the pull never started"
-                    );
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                }
+                until_marked(&pulling, &create, "the pull never started").await;
                 assert_eq!(
                     progress.stage(),
                     crate::server::create_progress::CreateStage::PullingImage
@@ -1926,6 +1925,7 @@ mod tests {
                     .id;
                 assert!(state.session_service.cancel_creation(&id));
                 if pull == Some("finish") {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
                     // A blocking open would hang forever if the grace kill already took the reader.
                     use std::io::Write as _;
                     use std::os::unix::fs::OpenOptionsExt as _;
@@ -1955,10 +1955,9 @@ mod tests {
                         .to_string(),
                 );
             }
-            let result = tokio::time::timeout(std::time::Duration::from_secs(30), create)
-                .await
-                .expect("a cancel stops the pull well before its own 60 s loop ends")
-                .unwrap();
+            // Unbounded: every fake command ends on its own, and an ignored cancel lets the
+            // blocking pull run out, which the cancelled case asserts against.
+            let result = create.await.unwrap();
             let log = std::fs::read_to_string(&calls).unwrap_or_default();
             let rows = Storage::open_unwatched(profile).unwrap().load().unwrap();
             for peer in &peers {
@@ -2039,6 +2038,10 @@ mod tests {
                             .unwrap()
                             .success();
                         assert!(!alive, "the cancelled pull is still running");
+                        assert!(
+                            !pull_exited.exists(),
+                            "the pull ran out its own loop: the cancel never stopped it"
+                        );
                     }
                 }
                 if label != "failing hook" {

@@ -1,16 +1,11 @@
 import { memo, useId, useRef, useState } from "react";
 import { Folder } from "lucide-react";
-import { archivableWorkspaces, type SidebarGroup } from "../../lib/sidebarGroups";
+import { archivableWorkspaces, type SidebarGroup, type SidebarWorkspaceView } from "../../lib/sidebarGroups";
 import { SCRATCH_GROUP_ID } from "../../hooks/useRepoGroups";
 import { STATUS_DOT_CLASS } from "../../lib/session";
 import { usePluginAttention } from "../../lib/pluginUiContext";
 import { useUnreadIndicatorEnabled } from "../../lib/unreadIndicator";
-import {
-  attentionBadgeText,
-  workspaceAttentionCount,
-  workspaceErrorCount,
-  workspaceIsSunk,
-} from "../../lib/sidebarSort";
+import { attentionBadgeText, workspaceAttentionCount, workspaceErrorCount } from "../../lib/sidebarSort";
 import { useSidebarCompact } from "../../lib/sidebarCompact";
 import { OFFLINE_TITLE } from "../../lib/connectionState";
 import { ContextMenu, MenuItem, MenuSeparator } from "../ContextMenu";
@@ -20,11 +15,16 @@ import { GROUP_DOT_STATE, MARK_MEANING, meaningText } from "../../lib/sidebarMar
 import { useContextMenu } from "../useContextMenu";
 import { FoldChevron, PlusIcon } from "../icons";
 import { DISABLED_ICON_BUTTON } from "./styles";
+import { rowSessionCount, type SessionTest } from "./filterGroups";
 import { NAV_ITEM, onSidebarArrowKey, refocusNearbyWhenRemoved } from "./keyboardNav";
 import type { DragHandleProps } from "./types";
 
 interface Props {
   group: SidebarGroup;
+  /** The rows the list shows under this header, which its counts and pills follow; defaults to every row. */
+  rows?: SidebarWorkspaceView[];
+  /** Which Sessions the count includes; every Session when unset. */
+  countSession?: SessionTest;
   hasActiveChild: boolean;
   onClick: () => void;
   onNewSession: () => void;
@@ -78,13 +78,13 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
     </Tooltip>
   );
 
-  // Sunk workspaces render in the footer, so they do not count toward the visible total.
-  const sessionCount = group.workspaces.filter((v) => !workspaceIsSunk(v.workspace)).length;
-  const attentionCount = group.workspaces.reduce(
+  const shown = props.rows ?? group.workspaces;
+  const sessionCount = rowSessionCount(shown, props.countSession);
+  const attentionCount = shown.reduce(
     (n, v) => n + workspaceAttentionCount(v.workspace, pluginAttention, unreadCounts),
     0,
   );
-  const errorCount = group.workspaces.reduce((n, v) => n + workspaceErrorCount(v.workspace), 0);
+  const errorCount = shown.reduce((n, v) => n + workspaceErrorCount(v.workspace), 0);
 
   return (
     <>
