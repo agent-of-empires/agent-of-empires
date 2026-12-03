@@ -53,20 +53,18 @@ export function filterNested(groups: NestedSidebarGroup[], keep: RowFilter): Nes
 }
 
 type Session = Workspace["sessions"][number];
+export type SessionTest = (s: Session) => boolean;
 
 /** Sessions of the rows above the footer, as an expanded row lists them (archived and snoozed siblings of a live
  *  Session included), or only those `keep` accepts. A Groups slice holds only its Group's Sessions, so a workspace
  *  spanning Groups counts each Session once. */
-export function shownSessionCount(groups: SidebarGroup[], keep: (s: Session) => boolean = () => true): number {
-  return groups.reduce(
-    (n, g) =>
-      n +
-      g.workspaces.reduce(
-        (m, v) => (workspaceIsSunk(v.workspace) ? m : m + v.workspace.sessions.filter(keep).length),
-        0,
-      ),
-    0,
-  );
+export function rowSessionCount(rows: SidebarWorkspaceView[], keep: SessionTest = () => true): number {
+  return rows.reduce((n, v) => (workspaceIsSunk(v.workspace) ? n : n + v.workspace.sessions.filter(keep).length), 0);
+}
+
+/** `rowSessionCount` over every group's rows. */
+export function shownSessionCount(groups: SidebarGroup[], keep?: SessionTest): number {
+  return groups.reduce((n, g) => n + rowSessionCount(g.workspaces, keep), 0);
 }
 
 /** The empty filtered list's sentence, naming the filters that are on. */
