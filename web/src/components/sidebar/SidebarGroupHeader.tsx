@@ -199,28 +199,37 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
           >
             {group.displayName}
           </span>
-          {otherAttention > 0 && (
-            <Tooltip text={attentionBadgeText(otherAttention, errorCount)}>
-              <span
-                className="shrink-0 min-w-[1.25rem] rounded-full bg-status-error px-1.5 text-[11px] font-semibold leading-[1.25rem] tabular-nums text-white text-center"
-                data-testid="sidebar-group-attention-badge"
-                aria-label={`${otherAttention} needing attention`}
-              >
-                {otherAttention}
-              </span>
-            </Tooltip>
-          )}
-          {waitingCount > 0 && (
-            <Tooltip text={`${waitingCount} waiting for you`}>
-              <span
-                className="shrink-0 inline-flex items-center gap-1 h-[18px] rounded-full bg-status-waiting/15 px-1.5 text-[11px] font-medium tabular-nums text-status-waiting"
-                data-testid="sidebar-group-waiting-badge"
-              >
-                <span aria-hidden="true" className="size-1.5 rounded-full bg-status-waiting" />
-                <span aria-hidden="true">{waitingCount}</span>
-                <span className="sr-only">{waitingCount} waiting for you</span>
-              </span>
-            </Tooltip>
+          {/* The compact rail fits one badge's width, so there both stack and the amber one drops its dot. */}
+          {(otherAttention > 0 || waitingCount > 0) && (
+            <span className={compact ? "shrink-0 flex flex-col items-end gap-0.5" : "contents"}>
+              {otherAttention > 0 && (
+                <Tooltip text={attentionBadgeText(otherAttention, errorCount)}>
+                  <span
+                    className="shrink-0 min-w-[1.25rem] rounded-full bg-status-error px-1.5 text-[11px] font-semibold leading-[1.25rem] tabular-nums text-white text-center"
+                    data-testid="sidebar-group-attention-badge"
+                    aria-label={`${otherAttention} needing attention`}
+                  >
+                    {otherAttention}
+                  </span>
+                </Tooltip>
+              )}
+              {waitingCount > 0 && (
+                <Tooltip text={`${waitingCount} waiting for you`}>
+                  <span
+                    className={`shrink-0 rounded-full bg-status-waiting/15 px-1.5 text-[11px] tabular-nums text-status-waiting ${
+                      compact
+                        ? "min-w-[1.25rem] font-semibold leading-[1.25rem] text-center"
+                        : "inline-flex items-center gap-1 h-[18px] font-medium"
+                    }`}
+                    data-testid="sidebar-group-waiting-badge"
+                  >
+                    {!compact && <span aria-hidden="true" className="size-1.5 rounded-full bg-status-waiting" />}
+                    <span aria-hidden="true">{waitingCount}</span>
+                    <span className="sr-only">{waitingCount} waiting for you</span>
+                  </span>
+                </Tooltip>
+              )}
+            </span>
           )}
           {!compact && (
             <span
