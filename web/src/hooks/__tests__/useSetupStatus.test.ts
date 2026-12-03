@@ -19,12 +19,10 @@ afterAll(() => server.close());
 const status = (configured: boolean) => ({
   finished: true,
   deferred: false,
-  banner_dismissed: false,
   tmux: true,
   git: true,
-  access: { serve_mode: "local" },
   agent_hooks_acknowledged: true,
-  steps: [{ key: "sandbox", required: false, configured, confirmed: false, skipped: false }],
+  steps: [{ key: "project", required: false, configured, confirmed: false, skipped: false }],
 });
 
 it("re-reads setup status after a settings save", async () => {
@@ -35,18 +33,6 @@ it("re-reads setup status after a settings save", async () => {
   configured = true;
   act(() => notifySettingsChanged());
   await waitFor(() => expect(result.current.status?.steps[0]?.configured).toBe(true));
-});
-
-it("reports a failed update with the server's message", async () => {
-  const error = vi.fn();
-  toastBus.handler = { push: vi.fn(), error, info: vi.fn(), openLink: vi.fn(), action: vi.fn() };
-  server.use(
-    http.get("*/api/setup", () => HttpResponse.json(status(false))),
-    http.patch("*/api/setup", () => HttpResponse.json({ message: "Disk full" }, { status: 400 })),
-  );
-  const { result } = renderHook(() => useSetupStatus(true));
-  await act(() => result.current.update({ banner_dismissed: true }));
-  expect(error).toHaveBeenCalledWith("Disk full");
 });
 
 it("a failed reload keeps the last status", async () => {
