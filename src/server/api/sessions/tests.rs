@@ -19305,7 +19305,7 @@ async fn a_failover_over_a_leftover_runner_continues_the_interrupted_prompt() {
             runner.wait().unwrap();
             worker_registry::save(&record).unwrap();
 
-            lifecycle::failover_account_swap(&state, &row.id, "b", head, row.lifecycle_generation)
+            lifecycle::failover_account_swap(state, &row.id, "b", head, row.lifecycle_generation)
                 .await
                 .expect("nothing moved the row");
 
