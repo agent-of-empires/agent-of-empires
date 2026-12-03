@@ -4,7 +4,7 @@ import { StrictMode, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 
-import { SessionWizard, type WizardPrefill } from "../SessionWizard";
+import { MORE_OPTIONS_KEY, SessionWizard, type WizardPrefill } from "../SessionWizard";
 import { initialData } from "../wizardReducer";
 import {
   fetchProfileAgents,
@@ -88,6 +88,8 @@ beforeEach(() => {
     .mockReset()
     .mockResolvedValue([agent("claude")]);
   localStorage.clear();
+  // Most cases drive the folded rows; the More options cases start folded.
+  localStorage.setItem(MORE_OPTIONS_KEY, "1");
   createSession.mockResolvedValue({ ok: true, session: { id: "s1" } });
   reviewCreationTrust.mockResolvedValue({
     ok: true,
@@ -172,7 +174,7 @@ describe("SessionWizard native import late defaults", () => {
       );
       vi.mocked(fetchProfileAgents).mockResolvedValueOnce([agent("claude", { acp_installed: true })]);
       renderWizard({ path: "/tmp/proj", worktreeEnabled: true, sandboxEnabled: true });
-      fireEvent.click(screen.getByText("Project"));
+      fireEvent.click(screen.getByTestId("wizard-project-row"));
       fireEvent.click(await screen.findByRole("button", { name: "Import session" }));
       fireEvent.click((await screen.findByText("Native title")).closest("button")!);
       await act(async () => {
@@ -754,10 +756,12 @@ describe("SessionWizard rows", () => {
     expect(toggle().getAttribute("aria-checked")).toBe("false");
   });
 
-  it("opens the project picker with no project, and returns to the form on a pick", async () => {
+  it("opens the project picker from its chip, and returns to the form on a pick", async () => {
     renderWizard({});
+    fireEvent.click(screen.getByTestId("wizard-project-row"));
     fireEvent.click((await screen.findByText("/tmp/proj")).closest("button")!);
-    expect(screen.getByTestId("wizard-project-row").textContent).toContain("/tmp/proj");
+    expect(screen.getByTestId("wizard-project-row").textContent).toBe("Project: proj");
+    expect(screen.getByTestId("wizard-project-row").title).toBe("/tmp/proj");
   });
 
   describe("profile", () => {
@@ -1260,6 +1264,7 @@ describe("SessionWizard served-profile authority", () => {
     const view = render(
       <SessionWizard onOpenSettingsTab={onOpenSettingsTab} onClose={() => {}} onCreated={() => {}} />,
     );
+    fireEvent.click(screen.getByTestId("wizard-project-row"));
     await waitFor(() => expect(fetchProfiles).toHaveBeenCalled());
     expect(fetchSettings).not.toHaveBeenCalled();
     expect(fetchProjects).not.toHaveBeenCalled();
@@ -2745,18 +2750,27 @@ describe("SessionWizard initial prompt", () => {
     expect(payload().initial_prompt).toBeUndefined();
   });
 
-  it("opens the project picker for an unresolved suggestion instead of restoring the last project", async () => {
+  it("asks for a project for an unresolved suggestion instead of restoring the last project", async () => {
     localStorage.setItem("aoe-new-session-last-project", "/other/last");
     const prepared = { title: "Fix it", initial_prompt: "do it", project: null } as unknown as SuggestionPrepared;
     renderWizard(toWizardPrefill(prepared, { label: "GitHub", title: "Fix it", url: "" }));
-    fireEvent.click((await screen.findByText("/tmp/proj")).closest("button")!);
-    expect(screen.getByTestId("wizard-project-row").textContent).toContain("/tmp/proj");
-    expect(screen.getByTestId("wizard-project-row").textContent).not.toContain("/other/last");
+    expect(screen.getByTestId("wizard-project-row").textContent).toBe("Project: Choose a project");
+    expect((screen.getByLabelText("Prompt") as HTMLTextAreaElement).value).toBe("do it");
   });
 
-  it("omits initial_prompt when the field is blank", async () => {
-    renderWizard();
-    fireEvent.change(screen.getByLabelText("Prompt"), { target: { value: "  " } });
+  it.each([
+    ["keeps a failed create's prompt", "fix it", "fix it"],
+    ["shows no prompt for a failed plain create", "", null],
+  ])("a reopened form %s", (_label, prompt, shown) => {
+    const failure = { code: "create_failed", stage: "preparing", message: "boom", reference: null } as const;
+    const data = { ...initialData, path: "/tmp/proj", tool: "claude", initialPrompt: prompt };
+    render(<SessionWizard servedProfile="default" onClose={vi.fn()} onCreated={vi.fn()} restore={{ data, failure }} />);
+    expect((screen.queryByLabelText("Prompt") as HTMLTextAreaElement | null)?.value ?? null).toBe(shown);
+  });
+
+  it("shows no prompt on a plain open and sends none", async () => {
+    renderWizard({ path: "/tmp/proj", tool: "claude" });
+    expect(screen.queryByLabelText("Prompt")).toBeNull();
     await launch();
     await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
     expect(payload().initial_prompt).toBeUndefined();
@@ -2905,7 +2919,7 @@ describe("SessionWizard suggestion source", () => {
       source: { ...source, text: "issue body" },
     });
     const row = screen.getByTestId("wizard-issue-text-row");
-    expect(row.textContent).toContain("Add the GitHub issue to the prompt. Not checked by AoE.");
+    expect(row.textContent).toContain("Not checked by AoE.");
     expect(screen.getByTestId("wizard-source").textContent).not.toContain("issue body");
     expect((screen.getByLabelText("Prompt") as HTMLTextAreaElement).value).toBe("draft");
     await launch();
@@ -2953,5 +2967,83 @@ describe("SessionWizard suggestion source", () => {
     cleanup();
     renderWizard();
     expect(screen.queryByTestId("wizard-source")).toBeNull();
+  });
+});
+
+describe("SessionWizard More options", () => {
+  const toggle = () => screen.getByTestId("wizard-more-options");
+  const unfolded = () => toggle().getAttribute("aria-expanded") === "true";
+  beforeEach(() => localStorage.removeItem(MORE_OPTIONS_KEY));
+
+  it("folds the advanced rows on first use and keeps them unfolded once opened", async () => {
+    renderWizard();
+    expect(unfolded()).toBe(false);
+    expect(screen.queryByRole("switch", { name: "Yolo mode" })).toBeNull();
+    expect(screen.queryByLabelText("Title")).toBeNull();
+    fireEvent.click(toggle());
+    await screen.findByRole("switch", { name: "Yolo mode" });
+    cleanup();
+
+    renderWizard();
+    expect(unfolded()).toBe(true);
+    expect(screen.getByRole("switch", { name: "Yolo mode" })).toBeTruthy();
+  });
+
+  it("sends the folded rows' values", async () => {
+    renderWizard();
+    fireEvent.click(toggle());
+    fireEvent.click(await screen.findByRole("switch", { name: "Yolo mode" }));
+    fireEvent.change(screen.getByLabelText("Group"), { target: { value: "work" } });
+    fireEvent.click(toggle());
+    expect(screen.queryByRole("switch", { name: "Yolo mode" })).toBeNull();
+    expect(toggle().textContent).toContain("yolo, group work");
+    await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+    expect(payload()).toMatchObject({ yolo_mode: true, group: "work" });
+  });
+
+  it.each([
+    [[], false],
+    [
+      [
+        { name: "default", is_default: true },
+        { name: "work", is_default: false },
+      ],
+      true,
+    ],
+  ])("names a prefilled Profile beside the toggle only when there is a Profile row (%#)", async (profiles, named) => {
+    vi.mocked(fetchProfiles).mockResolvedValueOnce(profiles);
+    renderWizard({ path: "/tmp/proj", tool: "claude", profile: "default" });
+    await waitFor(() => expect(fetchProfiles).toHaveBeenCalled());
+    await act(async () => {});
+    expect(toggle().textContent?.includes("profile default")).toBe(named);
+  });
+
+  it.each<[string, WizardPrefill, boolean]>([
+    ["a plain project", { path: "/tmp/proj", tool: "claude" }, false],
+    ["a title", { path: "/tmp/proj", tool: "claude", title: "Fix it" }, false],
+    ["Yolo mode", { path: "/tmp/proj", tool: "claude", yoloMode: true }, true],
+    ["a preset's sandbox", { path: "/tmp/proj", tool: "claude", useSandbox: true }, true],
+    ["a preset's worktree", { path: "/tmp/proj", tool: "claude", useWorktree: true }, true],
+    ["a group", { path: "/tmp/proj", tool: "claude", group: "work" }, true],
+    ["Terminal view", { path: "/tmp/proj", tool: "claude", useStructuredView: false }, true],
+  ])("unfolds for a prefill with %s: %s", (_label, prefill, expected) => {
+    renderWizard(prefill);
+    expect(unfolded()).toBe(expected);
+  });
+
+  it("unfolds when a create failure blames the sandbox", async () => {
+    vi.mocked(fetchDockerStatus).mockResolvedValueOnce({ available: true, runtime: "docker", runtime_name: "Docker" });
+    createSession.mockResolvedValueOnce({
+      ok: false,
+      error: "Docker isn't running",
+      failure: { code: "sandbox_unavailable", stage: "starting_container", message: "Docker isn't running" },
+    });
+    renderWizard();
+    expect(unfolded()).toBe(false);
+    await launch();
+    await screen.findByTestId("create-failure");
+    expect(unfolded()).toBe(true);
+    expect(screen.getByTestId("wizard-sandbox-row")).toBeTruthy();
   });
 });

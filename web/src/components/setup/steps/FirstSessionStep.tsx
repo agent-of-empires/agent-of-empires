@@ -37,7 +37,7 @@ export function FirstSessionStep({ projectPath, scratch, hooksApproved, onAllowH
         </div>
       )}
       <p className="text-sm text-text-secondary">
-        Start session opens the new-session form. Pick the agent, write the first prompt, then launch.
+        Start session opens the new-session form. Pick the agent and launch, then give it its first task in the session.
       </p>
     </div>
   );

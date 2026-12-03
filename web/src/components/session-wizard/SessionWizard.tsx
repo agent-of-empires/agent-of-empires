@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useReducer, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import type {
   CreateFailure,
@@ -7,6 +7,7 @@ import type {
   SessionResponse,
   CreationTrustFingerprint,
   GroupInfo,
+  ProjectOverrides,
 } from "../../lib/types";
 import { setAgentNames } from "../../lib/agentDisplayName";
 import {
@@ -67,7 +68,7 @@ import { GroupCombobox } from "./steps/GroupCombobox";
 import { CreateFailureBox } from "./CreateFailureBox";
 import { failureFields, failureView, type FailureAction } from "./createFailureView";
 import { CreateProgressView } from "./CreateProgressView";
-import { FieldRow, NavRow, PanelHeader, ROW_INPUT, RowGroup, SegmentedRow, SwitchRow } from "./WizardRows";
+import { ChipButton, FieldRow, NavRow, PanelHeader, ROW_INPUT, RowGroup, SegmentedRow, SwitchRow } from "./WizardRows";
 import { LaunchFooter } from "./LaunchFooter";
 import { agentsView, initialData, reducer, type WizardData } from "./wizardReducer";
 import { slugifyBranch } from "./sessionNames";
@@ -87,8 +88,26 @@ import { DIALOG_BODY } from "../../lib/surfaces";
 const LAST_USED_TOOL_KEY = "aoe-acp-last-tool";
 const LAST_USED_INSTRUCTION_KEY = "aoe-new-session-last-instruction";
 
-// Path of the last launched session, seeded into a plain open. Absolute paths only.
+// Path of the last launched session, seeded into a plain open: an absolute path, or
+// LAST_PROJECT_SCRATCH so a user who works in Scratch isn't sent back to a project each time.
 const LAST_USED_PROJECT_KEY = "aoe-new-session-last-project";
+const LAST_PROJECT_SCRATCH = "scratch";
+
+// Per-browser view state: once unfolded, the advanced rows stay unfolded on later opens.
+export const MORE_OPTIONS_KEY = "aoe-new-session-more-options";
+
+/** A prefill that turns on a setting the folded rows hold, so the user sees it before launching. */
+function prefillSetsHiddenRow(prefill: WizardPrefill | undefined): boolean {
+  if (!prefill) return false;
+  return !!(
+    prefill.yoloMode ||
+    prefill.sandboxEnabled ||
+    prefill.useSandbox ||
+    prefill.useWorktree ||
+    prefill.group ||
+    prefill.useStructuredView === false
+  );
+}
 
 // Validated against the loaded agents list, since another install may have written it.
 function loadLastUsedTool(): string {
@@ -102,7 +121,7 @@ export interface WizardPrefill {
   sandboxEnabled?: boolean;
   profile?: string;
   group?: string;
-  initialTab?: "recent" | "browse" | "clone";
+  initialTab?: "recent" | "browse";
   scratch?: boolean;
   /** The registered project's worktree override for `path`; `undefined` means none. */
   worktreeEnabled?: boolean;
@@ -132,20 +151,23 @@ export interface WizardPrefill {
 }
 
 function initialWizardData(prefill: WizardPrefill | undefined, nameOnly: boolean): WizardData {
-  const lastProject = safeGetItem(LAST_USED_PROJECT_KEY) ?? "";
+  // A name-only wizard's path is derived server-side, so it is never seeded.
+  const lastProject = nameOnly ? "" : (safeGetItem(LAST_USED_PROJECT_KEY) ?? "");
   const base = {
     ...initialData,
-    // A name-only wizard's path is derived server-side, so it is never seeded.
-    path: !nameOnly && lastProject.startsWith("/") ? lastProject : "",
+    path: lastProject.startsWith("/") ? lastProject : "",
+    scratch: lastProject === LAST_PROJECT_SCRATCH,
     tool: loadLastUsedTool(),
     baseTool: loadLastUsedTool(),
     customInstruction: safeGetItem(LAST_USED_INSTRUCTION_KEY) ?? "",
   };
   if (!prefill) return base;
+  // A prefill without a path (group-only) keeps the remembered project; a tab-only one asks for one.
+  const keepsLast = !prefill.path && !prefill.initialTab;
+  const scratch = prefill.scratch ?? (keepsLast && base.scratch);
   return {
     ...base,
-    // A prefill without a path (group-only) keeps the remembered project; a tab-only one opens the picker.
-    path: prefill.scratch ? "" : prefill.path || (prefill.initialTab ? "" : base.path),
+    path: scratch ? "" : prefill.path || (keepsLast ? base.path : ""),
     tool: prefill.tool || base.tool,
     baseTool: prefill.tool || base.tool,
     // A prefilled agent is a choice for this session; the project's own must not replace it.
@@ -158,17 +180,16 @@ function initialWizardData(prefill: WizardPrefill | undefined, nameOnly: boolean
     initialPrompt: nameOnly ? "" : (prefill.initialPrompt ?? ""),
     title: prefill.title ?? "",
     worktreeBranch: prefill.title ? slugifyBranch(prefill.title) : base.worktreeBranch,
-    scratch: prefill.scratch ?? false,
-    useWorktree: prefill.scratch ? false : (prefill.worktreeEnabled ?? base.useWorktree),
+    scratch,
+    useWorktree: scratch ? false : (prefill.worktreeEnabled ?? base.useWorktree),
     // Seeded here rather than dispatched so APPLY_PROFILE_DEFAULTS cannot clobber it.
-    projectWorktreeOverride: prefill.scratch ? undefined : prefill.worktreeEnabled,
-    extraRepoPaths: prefill.scratch ? [] : base.extraRepoPaths,
+    projectWorktreeOverride: scratch ? undefined : prefill.worktreeEnabled,
+    extraRepoPaths: scratch ? [] : base.extraRepoPaths,
     ...(prefill.useStructuredView !== undefined && {
       useStructuredView: prefill.useStructuredView,
       structuredViewDirty: true,
     }),
-    ...(prefill.useWorktree !== undefined &&
-      !prefill.scratch && { useWorktree: prefill.useWorktree, worktreeDirty: true }),
+    ...(prefill.useWorktree !== undefined && !scratch && { useWorktree: prefill.useWorktree, worktreeDirty: true }),
     ...(prefill.useSandbox !== undefined && { sandboxEnabled: prefill.useSandbox, sandboxDirty: true }),
   };
 }
@@ -295,6 +316,52 @@ interface Props {
 
 const NO_GROUPS: GroupInfo[] = [];
 
+/** The rows a first session can leave at their defaults, folded under one toggle. */
+function MoreOptions({
+  open,
+  onToggle,
+  summary,
+  children,
+}: {
+  open: boolean;
+  onToggle: () => void;
+  /** The folded settings that are on, so a hidden choice is never a surprise. */
+  summary: string;
+  children: ReactNode;
+}) {
+  const id = useId();
+  return (
+    <div>
+      <button
+        type="button"
+        data-testid="wizard-more-options"
+        aria-expanded={open}
+        aria-controls={open ? id : undefined}
+        onClick={onToggle}
+        className="flex w-full min-h-11 md:min-h-8 items-center gap-2 px-1 text-left text-[15px] md:text-sm text-text-secondary hover:text-text-primary cursor-pointer transition-colors"
+      >
+        <svg className={`w-3 h-3 shrink-0 ${open ? "rotate-90" : ""}`} viewBox="0 0 12 12" aria-hidden="true">
+          <path
+            d="M4.5 2l4.5 4-4.5 4"
+            stroke="currentColor"
+            strokeWidth="1.5"
+            fill="none"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </svg>
+        <span className="shrink-0">More options</span>
+        {!open && summary && <span className="min-w-0 truncate text-[13px] md:text-xs text-text-dim">{summary}</span>}
+      </button>
+      {open && (
+        <div id={id} className="mt-2 space-y-3">
+          {children}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function SourceStrip({ source }: { source: NonNullable<WizardPrefill["source"]> }) {
   return (
     <div
@@ -336,6 +403,14 @@ export function SessionWizard({
   // The form is seeded once, so a later prefill (a slow Start with changes) must not swap its provenance.
   const [prefill] = useState(openedWith);
   const issueText = prefill?.source?.text ?? restore?.issueText;
+  // Only a suggestion brings a first prompt; a plain New Session leaves the ask to the running session.
+  const [showPrompt] = useState(
+    () =>
+      !nameOnly &&
+      (restore
+        ? !!restore.data.initialPrompt.trim() || !!restore.suggestion
+        : !!(prefill?.initialPrompt || prefill?.source || prefill?.template)),
+  );
   const [state, dispatch] = useReducer(reducer, {
     data: restore?.data ?? initialWizardData(prefill, nameOnly),
     servedProfile: servedProfile ?? "",
@@ -354,10 +429,15 @@ export function SessionWizard({
     dockerChecked: false,
   });
 
-  // No project yet is the TUI's focused Path field: open straight on the picker.
-  const [panel, setPanel] = useState<Panel | null>(() =>
-    !restore && !nameOnly && (prefill?.initialTab || (!state.data.path && !state.data.scratch)) ? "project" : null,
+  const [panel, setPanel] = useState<Panel | null>(null);
+  const [moreOpen, setMoreOpen] = useState(
+    () => safeGetItem(MORE_OPTIONS_KEY) === "1" || (!restore && prefillSetsHiddenRow(prefill)),
   );
+  const toggleMore = () => {
+    safeSetItem(MORE_OPTIONS_KEY, moreOpen ? "0" : "1");
+    setMoreOpen(!moreOpen);
+  };
+  const [hiddenRowNeeded, setHiddenRowNeeded] = useState(false);
   // A Retry found the Container runtime still down after a sandbox_unavailable failure.
   const [runtimeDown, setRuntimeDown] = useState(false);
   const [rechecking, setRechecking] = useState(false);
@@ -641,6 +721,44 @@ export function SessionWizard({
     dispatch({ type: "SET_FIELD", field, value });
   }, []);
 
+  const adoptSavedProject = (overrides: ProjectOverrides | null | undefined, path: string) => {
+    const key = normalizeProjectPathKey(path);
+    if (overrides === null) {
+      // Unknown, not "none": a resolution that exists for this very project stays. Otherwise
+      // another project's overrides are dropped and Launch waits for this one to load.
+      if (key === normalizeProjectPathKey(dataRef.current.path) && knownResolutionRef.current === key) return;
+      knownResolutionRef.current = null;
+      dispatch({ type: "SEED_PROJECT_OVERRIDES", overrides: undefined });
+      setRegistryUnresolved(true);
+      return;
+    }
+    // Only a successful lookup replaces what an earlier, slower one may still report.
+    resolutionRef.current += 1;
+    knownResolutionRef.current = key;
+    setRegistryUnresolved(false);
+    dispatch({ type: "SEED_PROJECT_OVERRIDES", overrides });
+  };
+
+  // With nothing remembered and a single registered Project, that Project is the obvious choice.
+  useEffect(() => {
+    const d = dataRef.current;
+    if (nameOnly || restore || d.path || d.scratch || d.importAcpSessionId || prefill?.initialTab) return;
+    const profile = d.profile || servedProfile;
+    if (!profile) return;
+    let cancelled = false;
+    void fetchProjects({ profile }).then((projects) => {
+      const [only, ...others] = projects ?? [];
+      const now = dataRef.current;
+      if (cancelled || !only || others.length > 0 || now.path || now.scratch) return;
+      handleChange("path", only.path);
+      adoptSavedProject(only.overrides, only.path);
+    });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [servedProfile]);
+
   const handleApplyProfileDefaults = useCallback((defaults: ProfileDefaults & { commandMaps?: CommandMaps }) => {
     const { commandMaps: maps, ...rest } = defaults;
     if (maps) setCommandMaps(maps);
@@ -849,7 +967,8 @@ export function SessionWizard({
         dispatch({ type: "SUBMIT_SUCCESS" });
         if (isAcpCapable(agents.find((a) => a.name === tool)?.acp_capable)) safeSetItem(LAST_USED_TOOL_KEY, tool);
         safeSetItem(LAST_USED_INSTRUCTION_KEY, body.custom_instruction ?? "");
-        if (body.path.startsWith("/")) safeSetItem(LAST_USED_PROJECT_KEY, body.path);
+        if (body.scratch) safeSetItem(LAST_USED_PROJECT_KEY, LAST_PROJECT_SCRATCH);
+        else if (body.path.startsWith("/")) safeSetItem(LAST_USED_PROJECT_KEY, body.path);
         for (const w of result.session?.warnings ?? []) toastBus.handler?.error(w);
         // An empty image is the Daemon's default, which only the banner's status resolves.
         if (body.pull_latest_image) notifySandboxImagePulled(body.sandbox_image || undefined);
@@ -913,10 +1032,12 @@ export function SessionWizard({
     // A seeded default can leave the sandbox on while it is unavailable; the server would reject it.
     const blocked = runtimeUp ? (isHostOnly ? hostOnlyReason : null) : sandboxBlocked;
     if (d.sandboxEnabled && blocked) {
+      setMoreOpen(true);
       dispatch({ type: "SUBMIT_ERROR", error: `Sandbox unavailable: ${blocked}. Turn it off to launch.` });
       return;
     }
     if (d.useWorktree && worktreeBlocked) {
+      setMoreOpen(true);
       dispatch({ type: "SUBMIT_ERROR", error: `Worktree unavailable: ${worktreeBlocked}. Turn it off to launch.` });
       return;
     }
@@ -1051,6 +1172,8 @@ export function SessionWizard({
         return;
       }
       case "change_image":
+        // Back from the panel lands on the Sandbox row, so it must be unfolded.
+        setMoreOpen(true);
         setPanel("sandbox");
         return;
       case "choose_project":
@@ -1132,10 +1255,41 @@ export function SessionWizard({
     structured: structuredOn,
   });
   const pullOfferRef = useLatestRef(pullOffer);
+  // The folded rows unfold when one of them must be seen to launch: a failure that blames the
+  // sandbox, a switch left on that can't launch, or a deleted Profile to pick again.
+  const needsHiddenRow =
+    !nameOnly &&
+    ((!!state.failure && failureFields(state.failure).some((f) => f !== "path")) ||
+      (d.sandboxEnabled && state.dockerChecked && !!sandboxBlocked) ||
+      (d.useWorktree && !!worktreeBlocked) ||
+      agentsStatus === "missing");
+  if (needsHiddenRow !== hiddenRowNeeded) {
+    setHiddenRowNeeded(needsHiddenRow);
+    if (needsHiddenRow) setMoreOpen(true);
+  }
   // Locked on without touching the stored value, so another agent gets it back.
   const alwaysYolo = (structuredOn ? selectedAgent?.acp_always_yolo : selectedAgent?.always_yolo) === true;
+  // The Daemon types a first prompt only into an agent it knows: not a custom command or an override.
+  const promptUndeliverable =
+    showPrompt &&
+    !structuredOn &&
+    !!d.initialPrompt.trim() &&
+    (selectedAgent?.kind === "custom" || !!d.commandOverride);
   const agentCustomized = !!(d.extraArgs || d.commandOverride || d.customInstruction);
   const openPanel = (next: Panel) => () => setPanel(next);
+  // A deleted Profile needs a way out even when only one other is left.
+  const profileRowShown = state.profiles.length > 1 || agentsStatus === "missing";
+  const foldedSummary = [
+    profileRowShown && d.profile && `profile ${d.profile}`,
+    d.extraRepoPaths.length > 0 && "extra repos",
+    d.structuredViewOffered && !structuredOn && "terminal view",
+    (alwaysYolo || d.yoloMode) && "yolo",
+    d.useWorktree && "worktree",
+    d.sandboxEnabled && "sandbox",
+    d.group && `group ${d.group}`,
+  ]
+    .filter(Boolean)
+    .join(", ");
   const effectiveProfile = d.profile || servedProfile;
 
   const renderPanel = (p: Panel) => {
@@ -1149,23 +1303,7 @@ export function SessionWizard({
             onChange={handleChange}
             initialTab={prefill?.initialTab}
             agents={agents}
-            onSelectSavedProject={(overrides, path) => {
-              const key = normalizeProjectPathKey(path);
-              if (overrides === null) {
-                // Unknown, not "none": a resolution that exists for this very project stays. Otherwise
-                // another project's overrides are dropped and Launch waits for this one to load.
-                if (key === normalizeProjectPathKey(d.path) && knownResolutionRef.current === key) return;
-                knownResolutionRef.current = null;
-                dispatch({ type: "SEED_PROJECT_OVERRIDES", overrides: undefined });
-                setRegistryUnresolved(true);
-                return;
-              }
-              // Only a successful lookup replaces what an earlier, slower one may still report.
-              resolutionRef.current += 1;
-              knownResolutionRef.current = key;
-              setRegistryUnresolved(false);
-              dispatch({ type: "SEED_PROJECT_OVERRIDES", overrides });
-            }}
+            onSelectSavedProject={adoptSavedProject}
             onPicked={() => setPanel(null)}
           />
         );
@@ -1204,8 +1342,8 @@ export function SessionWizard({
       <input
         id="wizard-title"
         type="text"
-        // A keyboard user lands on the title once the project is known, like the TUI.
-        autoFocus={hasFinePointer()}
+        // The only field of a name-only form.
+        autoFocus={hasFinePointer() && nameOnly}
         value={d.title}
         onChange={(e) => handleChange("title", e.target.value)}
         placeholder="Auto-generated if empty"
@@ -1220,224 +1358,240 @@ export function SessionWizard({
     <div className="space-y-4">
       {prefill?.source && <SourceStrip source={prefill.source} />}
       <RowGroup>
-        {/* A deleted Profile needs a way out even when only one other is left. */}
-        {(state.profiles.length > 1 || agentsStatus === "missing") && (
-          <NavRow
-            label="Profile"
-            value={`${d.profile || "Server default"}${d.profile && d.profileDirty ? " (custom)" : ""}`}
-            onOpen={openPanel("profile")}
-          />
+        {showPrompt && (
+          <>
+            <label htmlFor="wizard-initial-prompt" className="sr-only">
+              Prompt
+            </label>
+            <textarea
+              id="wizard-initial-prompt"
+              value={d.initialPrompt}
+              onChange={(e) => handleChange("initialPrompt", e.target.value)}
+              autoFocus={hasFinePointer()}
+              rows={4}
+              className={`${ROW_INPUT} block resize-y px-4 md:px-3`}
+            />
+          </>
         )}
-        <NavRow
-          label="Project"
-          testId="wizard-project-row"
-          value={
-            d.scratch ? (
-              "Scratch folder"
-            ) : d.path ? (
-              <>
-                {basename(d.path)} <span className="text-text-dim">{d.path}</span>
-                {failed?.row === "project" && <span className="text-status-error"> · {failed.cue}</span>}
-              </>
-            ) : (
-              ""
-            )
-          }
-          placeholder="Choose a project"
-          highlight={failed?.row === "project" ? "error" : !d.scratch && !d.path}
-          onOpen={openPanel("project")}
-        />
-        {d.path && !d.scratch && (
-          <NavRow
-            label="Extra repos"
-            value={d.extraRepoPaths.map(basename).join(", ")}
-            placeholder="none"
-            onOpen={openPanel("repos")}
-          />
+        {promptUndeliverable && (
+          <p data-testid="wizard-prompt-undeliverable" className="px-4 md:px-3 pb-2 text-[11px] text-status-warning">
+            {selectedAgent?.kind === "custom" ? "A custom agent" : "An agent with a command override"} won't receive
+            this prompt; type it in the session once it starts.
+          </p>
         )}
-        {titleRow}
-        <NavRow
-          label="Agent"
-          testId="wizard-agent-row"
-          value={`${d.tool}${agentCustomized ? " (customized)" : ""}`}
-          onOpen={openPanel("agent")}
-        />
-      </RowGroup>
-
-      <RowGroup>
-        {d.structuredViewOffered && (
-          <SegmentedRow
-            label="View"
-            testId="wizard-view-row"
-            groupRef={viewGroupRef}
-            value={structuredOn ? "structured" : "terminal"}
-            onChange={(v) => handleChange("useStructuredView", v === "structured")}
-            options={[
-              {
-                value: "structured",
-                label: "Structured",
-                name: "Structured view",
-                disabled: !!structuredBlocked,
-              },
-              { value: "terminal", label: "Terminal", name: "Terminal view" },
-            ]}
-            summary={
-              structuredBlocked
-                ? "Terminal view only"
-                : d.useStructuredView
-                  ? "plan, tool calls and diffs as cards"
-                  : "the Agent's own terminal UI"
-            }
-            note={
-              structuredBlocked && (
-                <StructuredViewReason
-                  key={d.tool}
-                  block={structuredBlocked}
-                  name={selectedAgent?.display_name ?? d.tool}
-                  installCommand={selectedAgent?.acp_install_command}
-                  canFix={canFixStructuredView}
-                  onOpenSettings={() => {
-                    onClose();
-                    onOpenSettingsTab("structured-view", "acp.allowed_agents");
-                  }}
-                />
+        {prefill?.template && onEditPreset && (
+          <p data-testid="wizard-template" className="px-4 md:px-3 pb-2 text-[11px] text-text-dim">
+            From the {prefill.source?.kindLabel ?? prefill.template.criterion} preset
+            {" \u00b7 "}
+            <button type="button" onClick={() => onEditPreset(prefill.template!)} className={BUTTON_INLINE}>
+              Edit preset
+            </button>
+          </p>
+        )}
+        <div
+          className={`flex flex-wrap items-center gap-2 px-4 md:px-3 pb-3 md:pb-2${showPrompt ? "" : " pt-3 md:pt-2"}`}
+        >
+          <ChipButton
+            label="Project"
+            testId="wizard-project-row"
+            autoFocus={hasFinePointer() && !showPrompt}
+            title={d.scratch ? undefined : d.path || undefined}
+            value={
+              d.scratch ? (
+                "Scratch"
+              ) : d.path ? (
+                <>
+                  {basename(d.path)}
+                  {failed?.row === "project" && <span className="text-status-error"> · {failed.cue}</span>}
+                </>
+              ) : (
+                ""
               )
             }
+            placeholder="Choose a project"
+            highlight={failed?.row === "project" ? "error" : !d.scratch && !d.path}
+            onOpen={openPanel("project")}
           />
-        )}
-        <SwitchRow
-          label="Yolo mode"
-          switchLabel="Yolo mode"
-          testId="wizard-yolo-row"
-          checked={alwaysYolo || d.yoloMode}
-          onChange={(v) => handleChange("yoloMode", v)}
-          disabled={alwaysYolo}
-          summary={
-            agentsStatus !== "ready"
-              ? "checking the agent…"
-              : alwaysYolo
-                ? `always on for ${d.tool}`
-                : d.yoloMode
-                  ? "skips permission prompts"
-                  : "asks before running commands"
-          }
-        />
-        <SwitchRow
-          label="Worktree"
-          switchLabel="Create a worktree"
-          testId="wizard-worktree-row"
-          // A blocked switch left on still shows on and can be turned off; it is what the create sends.
-          checked={d.useWorktree}
-          onChange={(v) => handleChange("useWorktree", v)}
-          disabled={!!worktreeBlocked && !d.useWorktree}
-          summary={worktreeBlocked ?? (d.useWorktree ? worktreeSummary(d) : "run in the repo folder")}
-          onConfigure={!worktreeBlocked && d.useWorktree ? openPanel("worktree") : undefined}
-          info={
-            <WorktreeInfo
-              onOpenSettings={() => {
-                onClose();
-                onOpenSettingsTab("worktree");
-              }}
-            />
-          }
-        />
-        <SwitchRow
-          label="Sandbox"
-          switchLabel="Run in a safe container"
-          testId="wizard-sandbox-row"
-          checked={d.sandboxEnabled}
-          onChange={(v) => handleChange("sandboxEnabled", v)}
-          disabled={!!sandboxBlocked && !d.sandboxEnabled}
-          highlight={failed?.row === "sandbox" ? "error" : undefined}
-          summary={
-            sandboxBlocked == null && d.sandboxEnabled ? (
-              <SandboxImageSummary cue={sandboxCue} status={imageStatus?.label ?? null} image={d.sandboxImage} />
-            ) : (
-              <>
-                {sandboxCue && <span className="text-status-error">{sandboxCue} · </span>}
-                {sandboxBlocked ?? "run on the host"}
-              </>
-            )
-          }
-          onConfigure={!sandboxBlocked && d.sandboxEnabled ? openPanel("sandbox") : undefined}
-        />
-        <FieldRow label="Group" htmlFor="wizard-group">
-          <GroupCombobox
-            id="wizard-group"
-            value={d.group}
-            onChange={(v) => handleChange("group", v)}
-            groups={state.groupsFor === groupsKey ? state.groups : NO_GROUPS}
+          <ChipButton
+            label="Agent"
+            testId="wizard-agent-row"
+            value={`${d.tool}${agentCustomized ? " (customized)" : ""}`}
+            onOpen={openPanel("agent")}
           />
-        </FieldRow>
-        <FieldRow label="Prompt" htmlFor="wizard-initial-prompt">
-          <textarea
-            id="wizard-initial-prompt"
-            value={d.initialPrompt}
-            onChange={(e) => handleChange("initialPrompt", e.target.value)}
-            placeholder="Sent to the agent once it is ready"
-            rows={2}
-            className={`${ROW_INPUT} resize-y`}
-          />
-          {prefill?.template && onEditPreset && (
-            <p data-testid="wizard-template" className="pb-2 text-[11px] text-text-dim">
-              From the {prefill.source?.kindLabel ?? prefill.template.criterion} preset
-              {" \u00b7 "}
-              <button type="button" onClick={() => onEditPreset(prefill.template!)} className={BUTTON_INLINE}>
-                Edit preset
-              </button>
-            </p>
-          )}
-        </FieldRow>
+        </div>
         {issueText && (
-          <div data-testid="wizard-issue-text-row" className="[&>div]:border-b-0">
+          <div data-testid="wizard-issue-text-row" className="border-t border-surface-700/40 [&>div]:border-b-0">
             <SwitchRow
               label="Issue text"
               switchLabel="Add the issue text to the prompt"
               checked={d.includeIssueText}
               onChange={(v) => handleChange("includeIssueText", v)}
             />
-            <p className="px-4 pb-2 md:px-3 text-[13px] md:text-xs text-text-dim">
-              Add the GitHub issue to the prompt. Not checked by AoE.
-            </p>
+            <p className="px-4 pb-2 md:px-3 text-[13px] md:text-xs text-text-dim">Not checked by AoE.</p>
           </div>
         )}
       </RowGroup>
-      {pullOffer?.running && (
-        <div ref={pullLatestRef} className="mt-3">
-          <WaitForUpdateChoice
-            progress={pullOffer.running}
-            wait={pullLatestChecked(pullOffer, d.pullLatestImage)}
-            onChange={(wait) => handleChange("pullLatestImage", wait)}
-          />
-        </div>
-      )}
-      {pullOffer && !pullOffer.running && (
-        <div ref={pullLatestRef} className="mt-3 flex flex-col gap-1" data-testid="wizard-pull-latest">
-          <label className={`flex items-center gap-2 ${pullOffer.command ? "" : "cursor-pointer"}`}>
-            <input
-              type="checkbox"
-              className="accent-brand-600"
-              checked={pullLatestChecked(pullOffer, d.pullLatestImage)}
-              disabled={!!pullOffer.command}
-              onChange={(e) => handleChange("pullLatestImage", e.target.checked)}
-              aria-describedby="wizard-pull-latest-hint"
+
+      <MoreOptions open={moreOpen} onToggle={toggleMore} summary={foldedSummary}>
+        <RowGroup>
+          {profileRowShown && (
+            <NavRow
+              label="Profile"
+              value={`${d.profile || "Server default"}${d.profile && d.profileDirty ? " (custom)" : ""}`}
+              onOpen={openPanel("profile")}
             />
-            <span className={`text-sm ${pullOffer.command ? "text-text-dim" : "text-text-secondary"}`}>
-              Pull latest image first
-            </span>
-          </label>
-          <div id="wizard-pull-latest-hint" className="pl-6 text-xs text-text-secondary" aria-live="polite">
-            {pullOffer.command ? (
-              <>
-                <CopyCommand command={pullOffer.command} />
-                <span className="block">{PULL_GATED_HINT}</span>
-              </>
-            ) : (
-              PULL_LATEST_HINT
-            )}
+          )}
+          {d.path && !d.scratch && (
+            <NavRow
+              label="Extra repos"
+              value={d.extraRepoPaths.map(basename).join(", ")}
+              placeholder="none"
+              onOpen={openPanel("repos")}
+            />
+          )}
+          {titleRow}
+          {d.structuredViewOffered && (
+            <SegmentedRow
+              label="View"
+              testId="wizard-view-row"
+              groupRef={viewGroupRef}
+              value={structuredOn ? "structured" : "terminal"}
+              onChange={(v) => handleChange("useStructuredView", v === "structured")}
+              options={[
+                {
+                  value: "structured",
+                  label: "Structured",
+                  name: "Structured view",
+                  disabled: !!structuredBlocked,
+                },
+                { value: "terminal", label: "Terminal", name: "Terminal view" },
+              ]}
+              summary={
+                structuredBlocked
+                  ? "Terminal view only"
+                  : d.useStructuredView
+                    ? "plan, tool calls and diffs as cards"
+                    : "the Agent's own terminal UI"
+              }
+              note={
+                structuredBlocked && (
+                  <StructuredViewReason
+                    key={d.tool}
+                    block={structuredBlocked}
+                    name={selectedAgent?.display_name ?? d.tool}
+                    installCommand={selectedAgent?.acp_install_command}
+                    canFix={canFixStructuredView}
+                    onOpenSettings={() => {
+                      onClose();
+                      onOpenSettingsTab("structured-view", "acp.allowed_agents");
+                    }}
+                  />
+                )
+              }
+            />
+          )}
+          <SwitchRow
+            label="Yolo mode"
+            switchLabel="Yolo mode"
+            testId="wizard-yolo-row"
+            checked={alwaysYolo || d.yoloMode}
+            onChange={(v) => handleChange("yoloMode", v)}
+            disabled={alwaysYolo}
+            summary={
+              agentsStatus !== "ready"
+                ? "checking the agent…"
+                : alwaysYolo
+                  ? `always on for ${d.tool}`
+                  : d.yoloMode
+                    ? "skips permission prompts"
+                    : "asks before running commands"
+            }
+          />
+          <SwitchRow
+            label="Worktree"
+            switchLabel="Create a worktree"
+            testId="wizard-worktree-row"
+            // A blocked switch left on still shows on and can be turned off; it is what the create sends.
+            checked={d.useWorktree}
+            onChange={(v) => handleChange("useWorktree", v)}
+            disabled={!!worktreeBlocked && !d.useWorktree}
+            summary={worktreeBlocked ?? (d.useWorktree ? worktreeSummary(d) : "run in the repo folder")}
+            onConfigure={!worktreeBlocked && d.useWorktree ? openPanel("worktree") : undefined}
+            info={
+              <WorktreeInfo
+                onOpenSettings={() => {
+                  onClose();
+                  onOpenSettingsTab("worktree");
+                }}
+              />
+            }
+          />
+          <SwitchRow
+            label="Sandbox"
+            switchLabel="Run in a safe container"
+            testId="wizard-sandbox-row"
+            checked={d.sandboxEnabled}
+            onChange={(v) => handleChange("sandboxEnabled", v)}
+            disabled={!!sandboxBlocked && !d.sandboxEnabled}
+            highlight={failed?.row === "sandbox" ? "error" : undefined}
+            summary={
+              sandboxBlocked == null && d.sandboxEnabled ? (
+                <SandboxImageSummary cue={sandboxCue} status={imageStatus?.label ?? null} image={d.sandboxImage} />
+              ) : (
+                <>
+                  {sandboxCue && <span className="text-status-error">{sandboxCue} · </span>}
+                  {sandboxBlocked ?? "run on the host"}
+                </>
+              )
+            }
+            onConfigure={!sandboxBlocked && d.sandboxEnabled ? openPanel("sandbox") : undefined}
+          />
+          <FieldRow label="Group" htmlFor="wizard-group">
+            <GroupCombobox
+              id="wizard-group"
+              value={d.group}
+              onChange={(v) => handleChange("group", v)}
+              groups={state.groupsFor === groupsKey ? state.groups : NO_GROUPS}
+            />
+          </FieldRow>
+        </RowGroup>
+        {pullOffer?.running && (
+          <div ref={pullLatestRef}>
+            <WaitForUpdateChoice
+              progress={pullOffer.running}
+              wait={pullLatestChecked(pullOffer, d.pullLatestImage)}
+              onChange={(wait) => handleChange("pullLatestImage", wait)}
+            />
           </div>
-        </div>
-      )}
+        )}
+        {pullOffer && !pullOffer.running && (
+          <div ref={pullLatestRef} className="flex flex-col gap-1" data-testid="wizard-pull-latest">
+            <label className={`flex items-center gap-2 ${pullOffer.command ? "" : "cursor-pointer"}`}>
+              <input
+                type="checkbox"
+                className="accent-brand-600"
+                checked={pullLatestChecked(pullOffer, d.pullLatestImage)}
+                disabled={!!pullOffer.command}
+                onChange={(e) => handleChange("pullLatestImage", e.target.checked)}
+                aria-describedby="wizard-pull-latest-hint"
+              />
+              <span className={`text-sm ${pullOffer.command ? "text-text-dim" : "text-text-secondary"}`}>
+                Pull latest image first
+              </span>
+            </label>
+            <div id="wizard-pull-latest-hint" className="pl-6 text-xs text-text-secondary" aria-live="polite">
+              {pullOffer.command ? (
+                <>
+                  <CopyCommand command={pullOffer.command} />
+                  <span className="block">{PULL_GATED_HINT}</span>
+                </>
+              ) : (
+                PULL_LATEST_HINT
+              )}
+            </div>
+          </div>
+        )}
+      </MoreOptions>
     </div>
   );
 
@@ -1457,6 +1611,7 @@ export function SessionWizard({
       panelProps={{
         ref: panelRef,
         "data-testid": "session-wizard",
+        "data-no-bare-shortcuts": true,
         role: "dialog",
         "aria-modal": true,
         "aria-labelledby": "session-wizard-title",
@@ -1544,6 +1699,7 @@ export function SessionWizard({
               (unknownOutcome ? UNKNOWN_OUTCOME_ERROR : null)
             }
             onSubmit={() => void handleSubmit()}
+            onChooseProject={!nameOnly && !d.scratch && !d.path && !unknownOutcome ? openPanel("project") : undefined}
             nameOnly={nameOnly}
             defaultsReady={formReady && !(d.sandboxEnabled && !state.dockerChecked)}
             onBackground={creating && onCreatedInBackground ? handleBackground : undefined}

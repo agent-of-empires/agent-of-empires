@@ -11,7 +11,7 @@ export const SETUP_STEP_INFO: Record<SetupStepKey, SetupStepInfo> = {
   project: { title: "Folder", lead: "Pick a repo to work in, or skip to start in a scratch folder." },
   first_session: {
     title: "First session",
-    lead: "Start a session in that folder. You write its first prompt in the next form.",
+    lead: "Start a session in that folder, then give the agent its first task.",
   },
 };
 

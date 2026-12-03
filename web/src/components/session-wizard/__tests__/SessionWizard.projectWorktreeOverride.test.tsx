@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 import { fetchProfileAgents } from "../../../lib/api";
-import { SessionWizard, type WizardPrefill } from "../SessionWizard";
+import { MORE_OPTIONS_KEY, SessionWizard, type WizardPrefill } from "../SessionWizard";
 import { agent } from "./fixtures";
 
 async function clickLaunch(getByText: (m: RegExp) => HTMLElement) {
@@ -36,7 +36,6 @@ vi.mock("../../../lib/api", () => ({
   fetchSessions: vi.fn().mockResolvedValue({ sessions: [] }),
   getHomePath: vi.fn().mockResolvedValue(null),
   browseFilesystem: vi.fn().mockResolvedValue({ entries: [], has_more: false, ok: false }),
-  cloneRepo: vi.fn(),
   listImportableSessions: vi.fn().mockResolvedValue({ ok: true, sessions: [], truncated: false }),
   fetchProjects: (...args: unknown[]) => fetchProjects(...args),
   createSession: (...args: unknown[]) => createSession(...args),
@@ -66,6 +65,7 @@ describe("SessionWizard prefill.worktreeEnabled (project override on quick-creat
   beforeEach(() => {
     vi.clearAllMocks();
     localStorage.clear();
+    localStorage.setItem(MORE_OPTIONS_KEY, "1");
     createSession.mockResolvedValue({ ok: true, session: { id: "s1" } });
     fetchProjects.mockResolvedValue([]);
     fetchDockerStatus.mockResolvedValue({ available: false, runtime: "docker", runtime_name: "Docker" });
@@ -121,6 +121,7 @@ describe("project agent on the remembered last-used path", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     localStorage.clear();
+    localStorage.setItem(MORE_OPTIONS_KEY, "1");
     localStorage.setItem("aoe-new-session-last-project", "/repo/alpha");
     createSession.mockResolvedValue({ ok: true, session: { id: "s1" } });
     fetchDockerStatus.mockResolvedValue({ available: false, runtime: "docker", runtime_name: "Docker" });
@@ -161,6 +162,7 @@ describe("project sandbox override on the remembered last-used path", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     localStorage.clear();
+    localStorage.setItem(MORE_OPTIONS_KEY, "1");
     localStorage.setItem("aoe-new-session-last-project", "/repo/alpha");
     createSession.mockResolvedValue({ ok: true, session: { id: "s1" } });
     fetchSettings.mockResolvedValue({ sandbox: { enabled_by_default: false } });
@@ -202,7 +204,7 @@ describe("project sandbox override on the remembered last-used path", () => {
       const launchButton = () => getByText(/Launch session/).closest("button") as HTMLButtonElement;
       await waitFor(() => expect(launchButton().disabled).toBe(false));
 
-      fireEvent.click(await findByText("Project"));
+      fireEvent.click(await screen.findByTestId("wizard-project-row"));
       await waitFor(() => expect(fetchProjects).toHaveBeenCalledTimes(2));
       fireEvent.click((await findByText("/repo/alpha")).closest("button")!);
       await clickLaunch(getByText);
@@ -219,7 +221,7 @@ describe("project sandbox override on the remembered last-used path", () => {
       expect((getByText(/Launch session/).closest("button") as HTMLButtonElement).disabled).toBe(true);
       expect(createSession).not.toHaveBeenCalled();
 
-      fireEvent.click(await findByText("Project"));
+      fireEvent.click(await screen.findByTestId("wizard-project-row"));
       fireEvent.click((await findByText("/repo/alpha")).closest("button")!);
       await clickLaunch(getByText);
 
@@ -236,7 +238,7 @@ describe("project sandbox override on the remembered last-used path", () => {
         fetchRecentProjects.mockResolvedValue(recent("/repo/alpha"));
         const view = renderWizard();
         await waitFor(() => expect(fetchProjects).toHaveBeenCalledTimes(1));
-        fireEvent.click(await view.findByText("Project"));
+        fireEvent.click(await view.findByTestId("wizard-project-row"));
         await waitFor(() => expect(fetchProjects).toHaveBeenCalledTimes(2));
         fireEvent.click((await view.findByText("/repo/alpha")).closest("button")!);
         await view.findByText(UNRESOLVED);
@@ -282,7 +284,7 @@ describe("project sandbox override on the remembered last-used path", () => {
       const { getByText, findByText } = renderWizard();
       await waitFor(() => expect(fetchProjects).toHaveBeenCalledTimes(1));
 
-      fireEvent.click(await findByText("Project"));
+      fireEvent.click(await screen.findByTestId("wizard-project-row"));
       fireEvent.click((await findByText("/repo/beta")).closest("button")!);
       await act(async () => failInitial(null));
       await clickLaunch(getByText);
@@ -299,7 +301,7 @@ describe("project sandbox override on the remembered last-used path", () => {
       const launchButton = () => getByText(/Launch session/).closest("button") as HTMLButtonElement;
       await waitFor(() => expect(launchButton().disabled).toBe(false));
 
-      fireEvent.click(await findByText("Project"));
+      fireEvent.click(await screen.findByTestId("wizard-project-row"));
       fireEvent.click((await findByText("/repo/beta")).closest("button")!);
 
       await findByText(UNRESOLVED);
@@ -513,9 +515,8 @@ describe("project sandbox override on the remembered last-used path", () => {
       fireEvent.click(getByRole("switch", { name: "Yolo mode" }));
       await act(async () => initialSettings.resolve({ sandbox: { enabled_by_default: false } }));
 
-      fireEvent.click(getByText("Project"));
+      fireEvent.click(screen.getByTestId("wizard-project-row"));
       fireEvent.click(await findByText("Scratch"));
-      fireEvent.click(await findByText("Use a scratch folder"));
       await clickLaunch(getByText);
 
       await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
@@ -632,7 +633,7 @@ describe("project sandbox override on the remembered last-used path", () => {
 
       await pickProfile(findByText, /^b/);
       await waitFor(() => expect(fetchProjects).toHaveBeenCalledWith({ profile: "b" }));
-      fireEvent.click(await findByText("Project"));
+      fireEvent.click(await screen.findByTestId("wizard-project-row"));
       fireEvent.click((await findByText("/repo/beta")).closest("button")!);
       await act(async () => b.resolve(both(true)));
       await clickLaunch(getByText);

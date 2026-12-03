@@ -171,5 +171,6 @@ test("Start session finishes setup and opens the new-session form", async ({ pag
   await expect(page).toHaveURL(/\/$/);
   const form = page.getByTestId("session-wizard");
   await expect(form).toBeVisible();
-  await expect(form.getByLabel("Prompt", { exact: true })).toHaveValue("");
+  await expect(form.getByTestId("wizard-project-row")).toBeFocused();
+  await expect(form.getByLabel("Prompt", { exact: true })).toHaveCount(0);
 });
