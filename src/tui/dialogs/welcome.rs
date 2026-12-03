@@ -447,14 +447,8 @@ impl WelcomeDialog {
             frame.render_widget(
                 Paragraph::new(Line::from(vec![
                     Span::styled(format!("{check} "), heading(self.focus == Field::Trust)),
-                    Span::styled(
-                        format!(
-                            "Skip {}'s \"trust this folder?\" prompt ",
-                            self.context.agent
-                        ),
-                        text,
-                    ),
-                    Span::styled("(for code you trust)", dim),
+                    Span::styled("Skip the \"trust this folder?\" prompt ", text),
+                    Span::styled("(in every session folder)", dim),
                 ])),
                 rect,
             );
@@ -514,13 +508,17 @@ impl WelcomeDialog {
             Surface::Browser => "[Enter Open browser →]",
         };
         let skip_rect = Rect {
-            width: skip.chars().count() as u16,
+            width: (skip.chars().count() as u16).min(footer.width),
             ..footer
         };
-        let start_width = start.chars().count() as u16;
+        // Right-aligned, but never over Skip: a narrow footer clips Start instead, so each
+        // click target is the label drawn there.
+        let start_x = (footer.x + footer.width.saturating_sub(start.chars().count() as u16))
+            .max(skip_rect.right() + 1)
+            .min(footer.right());
         let start_rect = Rect {
-            x: footer.x + footer.width.saturating_sub(start_width),
-            width: start_width,
+            x: start_x,
+            width: footer.right() - start_x,
             ..footer
         };
         frame.render_widget(Paragraph::new(skip).style(dim), skip_rect);
@@ -772,6 +770,31 @@ mod tests {
             };
             assert_eq!(ended, ends, "{keys:?}");
             assert_eq!(d.telemetry_answer(), answer, "dnt={dnt} {keys:?}");
+        }
+    }
+
+    /// A narrow footer clips Start rather than drawing it over Skip, so a click lands on
+    /// the action shown under the pointer.
+    #[test]
+    fn start_and_skip_never_share_a_click_target() {
+        use ratatui::backend::TestBackend;
+        for width in [26, 40, 80] {
+            let mut d = dialog(true, false);
+            let mut terminal = Terminal::new(TestBackend::new(width, 40)).unwrap();
+            terminal
+                .draw(|frame| d.render(frame, frame.area(), &Theme::default()))
+                .unwrap();
+            let rect = |target| d.targets.iter().find(|(t, _)| *t == target).unwrap().1;
+            let (skip, start) = (rect(Target::Skip), rect(Target::Start));
+            assert!(!skip.intersects(start), "width {width}: {skip:?} {start:?}");
+            for (col, ends) in [(skip.right() - 1, "cancel"), (start.x, "submit")] {
+                let ended = match d.handle_click(col, start.y) {
+                    Some(DialogResult::Cancel) => "cancel",
+                    Some(DialogResult::Submit(_)) => "submit",
+                    _ => "none",
+                };
+                assert_eq!(ended, ends, "width {width} col {col}");
+            }
         }
     }
 }

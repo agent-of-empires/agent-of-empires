@@ -23,41 +23,41 @@ async fn patch_setup(body: serde_json::Value) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-/// Record first-run answers without blocking the UI. A failure only means the welcome
-/// shows again next launch.
+/// Record first-run answers without blocking the UI. A failure is only logged: the
+/// local state file already ended first run, and the web setup asks again.
 pub(crate) fn report(body: serde_json::Value) {
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         return;
     };
     runtime.spawn(async move {
         if let Err(error) = patch_setup(body).await {
-            tracing::warn!(target: "tui.first_run", "saving first-run answers failed: {error}");
+            tracing::warn!(target: "tui.first_run", %error, "saving first-run answers failed");
         }
     });
 }
 
-/// Write settings the Daemon reads through its settings API.
-async fn patch_settings(patch: serde_json::Value) -> Result<(), String> {
+/// Write settings the Daemon reads through its settings API, into `profile`'s layer.
+async fn patch_settings(profile: &str, patch: serde_json::Value) -> Result<(), String> {
     crate::acp::client::locate_daemon()
         .await
         .map_err(|e| e.to_string())?
         .daemon_client()
         .map_err(|e| e.to_string())?
-        .patch_settings(&patch)
+        .patch_settings(Some(profile), &patch)
         .await
         .map_err(|e| e.to_string())
 }
 
-/// Turn on `session.pre_trust_agent_folders`, the setting the agent's trust prompt asks
-/// about. Sent before the first session can be created.
-pub(crate) fn enable_pre_trust() {
+/// Turn on `session.pre_trust_agent_folders` in `profile`, the profile the first session
+/// starts in.
+pub(crate) fn enable_pre_trust(profile: String) {
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         return;
     };
     runtime.spawn(async move {
         let patch = serde_json::json!({ "session": { "pre_trust_agent_folders": true } });
-        if let Err(error) = patch_settings(patch).await {
-            tracing::warn!(target: "tui.first_run", "turning on pre-trust failed: {error}");
+        if let Err(error) = patch_settings(&profile, patch).await {
+            tracing::warn!(target: "tui.first_run", %error, "turning on pre-trust failed");
         }
     });
 }

@@ -385,12 +385,20 @@ impl DaemonClient {
         self.request_json(self.http.get(url)).await
     }
 
-    /// `PATCH /api/settings`: the daemon routes each leaf to its owning layer.
-    pub async fn patch_settings(&self, patch: &serde_json::Value) -> Result<(), DaemonClientError> {
-        let url = self
+    /// `PATCH /api/settings`: the daemon routes each leaf to its owning layer. `profile`
+    /// names the profile layer; `None` means the daemon's served profile.
+    pub async fn patch_settings(
+        &self,
+        profile: Option<&str>,
+        patch: &serde_json::Value,
+    ) -> Result<(), DaemonClientError> {
+        let mut url = self
             .sessions_url
             .join("settings")
             .map_err(|_| DaemonClientError::Transport)?;
+        if let Some(profile) = profile {
+            url.query_pairs_mut().append_pair("profile", profile);
+        }
         let mut response = self
             .request_response(self.http.patch(url).json(patch))
             .await?;

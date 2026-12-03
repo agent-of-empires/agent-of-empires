@@ -403,6 +403,7 @@ async fn run(req: &Req) -> Res {
         Req::PreTrust { .. } => Res::PreTrusted(
             client
                 .patch_settings(
+                    None,
                     &serde_json::json!({ "session": { "pre_trust_agent_folders": true } }),
                 )
                 .await
