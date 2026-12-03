@@ -14,7 +14,7 @@ import {
 } from "../helpers/aoeServe";
 import { postPrompt, startAcpSession, waitForReplayContains, waitForStructuredView } from "../helpers/acp";
 import { gitEnv, initWorkingRepo } from "../helpers/gitFixture";
-import { keepMoreOptionsOpen } from "../helpers/wizard";
+import { keepMoreOptionsOpen, showMoreOptions } from "../helpers/wizard";
 
 const PALETTE_PLACEHOLDER = "Search actions, sessions, settings…";
 
@@ -183,7 +183,7 @@ test.describe("scratch sessions", () => {
 
     const wizard = page.locator('[data-testid="session-wizard"]');
     await expect(wizard).toBeVisible({ timeout: 10_000 });
-    await expect(wizard.getByText("Scratch session")).toBeVisible();
+    await expect(wizard.getByTestId("wizard-project-row")).toContainText("Scratch folder");
     // Launch and its shortcut stay disabled until the profile defaults settle.
     await expect(wizard.getByRole("button", { name: /Launch session/ })).toBeEnabled({ timeout: 10_000 });
     await page.keyboard.press("ControlOrMeta+Enter");
@@ -212,6 +212,7 @@ test("the wizard's Worktree settings link lands on Settings › Worktree with a 
   await page.getByRole("button", { name: "New session", exact: true }).first().click();
   const wizard = page.getByTestId("session-wizard");
   await pickScratch(wizard);
+  await showMoreOptions(page);
   await wizard.getByRole("button", { name: "What's a worktree?" }).click();
   await page
     .getByRole("dialog", { name: "What's a worktree?" })
