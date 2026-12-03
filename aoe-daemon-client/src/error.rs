@@ -902,8 +902,6 @@ mod tests {
             SessionTrashed,
             DiffBaseSuperseded,
             AccountSwapUnavailable,
-            HostOnlyAgentInSandbox,
-            HostOnlyAgentWorkerStopped,
             ModelPinned,
             UnknownAgent,
             ProviderPluginInactive,
