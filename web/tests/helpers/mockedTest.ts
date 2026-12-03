@@ -17,11 +17,12 @@ import { test as base, expect, type Page } from "@playwright/test";
 import { collectPageErrors } from "./pageErrors";
 import { startCoverage, stopAndWriteCoverage } from "./coverageCapture";
 
-// Unmocked /api requests per fixture page; installDefaultMocks clears the page's list.
+// Unmocked /api requests per fixture page; installDefaultMocks drops those recorded while it runs.
 const unmockedByPage = new WeakMap<Page, string[]>();
 
 /** Default answers for the shell's boot calls. Call again after `page.unrouteAll()` or on an extra page. */
 export async function installDefaultMocks(page: Page) {
+  const reset = unmockedByPage.get(page)?.length ?? 0;
   // Inert, real-shaped answers for the endpoints the shell polls on every boot. A spec that wants another
   // answer routes it itself (later routes win).
   const inert = (path: string | RegExp, json: unknown, headers?: Record<string, string>) =>
@@ -126,7 +127,7 @@ export async function installDefaultMocks(page: Page) {
     }),
   );
   // Requests polled while routes were being reset hit the catch-all; they are not the spec's.
-  unmockedByPage.get(page)?.splice(0);
+  unmockedByPage.get(page)?.splice(reset);
 }
 
 export const test = base.extend<{ allowUnmockedApi: boolean }>({
