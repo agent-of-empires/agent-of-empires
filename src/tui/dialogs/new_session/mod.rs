@@ -44,6 +44,10 @@ const SANDBOX_HOOK_ENV_FIELD: usize = 2;
 
 pub(super) const FIELD_HELP: &[FieldHelp] = &[
     FieldHelp {
+        name: "Prompt",
+        description: "First message for the agent; Enter launches, Ctrl+O opens a multi-line editor",
+    },
+    FieldHelp {
         name: "Scratch",
         description: "Ctrl+T from any field: run in a fresh scratch dir (no project path needed)",
     },
@@ -60,9 +64,12 @@ pub(super) const FIELD_HELP: &[FieldHelp] = &[
         description: "Working directory for the session",
     },
     FieldHelp {
-        name: "Tool",
-        description:
-            "Which AI tool to use (1-9 to pick, Ctrl+P to configure command and extra args)",
+        name: "Agent",
+        description: "Which agent to run (1-9 to pick, Ctrl+P to configure command and extra args)",
+    },
+    FieldHelp {
+        name: "More options",
+        description: "Space or Enter folds or unfolds the rows below; the choice is remembered",
     },
     FieldHelp {
         name: "Structured",
@@ -210,6 +217,12 @@ pub struct NewSessionDialog {
     pub(super) group: Input,
     pub(super) tool_index: usize,
     pub(super) focused_field: usize,
+    /// More options is unfolded, showing the rows after it.
+    pub(super) more_options: bool,
+    /// The fold the user picked here, which the next dialog opens with.
+    more_options_choice: Option<bool>,
+    /// The agent last launched from this dialog, preselected unless the project names its own.
+    last_tool: Option<String>,
     pub(super) available_tools: Vec<String>,
     /// Set by a direct tool choice, so a later path pick keeps the user's choice.
     pub(super) tool_dirty: bool,
@@ -501,16 +514,27 @@ fn build_inherited_settings(sandbox: &SandboxConfig) -> Vec<(String, String)> {
     settings
 }
 
+/// The first of `candidates` that is installed, else the first tool.
+fn first_available(available: &[String], candidates: [Option<&str>; 3]) -> usize {
+    candidates
+        .into_iter()
+        .flatten()
+        .find_map(|tool| available.iter().position(|t| t == tool))
+        .unwrap_or(0)
+}
+
 /// Row index per main-form field, resolved by
 /// [`NewSessionDialog::field_indices`].
 pub(super) struct FieldIndices {
-    pub profile: usize,
+    pub prompt: usize,
     pub path: usize,
-    pub title: usize,
     pub tool: usize,
+    pub issue_text: usize,
+    pub more: usize,
+    pub title: usize,
+    pub profile: usize,
     pub structured: usize,
     pub yolo: usize,
-    pub issue_text: usize,
     pub worktree: usize,
     pub sandbox: usize,
     pub group: usize,
@@ -525,13 +549,15 @@ impl FieldIndices {
     /// Where the row at `index` in the `before` layout sits now, or `None` if it is hidden.
     fn follow(&self, before: &FieldIndices, index: usize) -> Option<usize> {
         [
-            (before.profile, self.profile),
+            (before.prompt, self.prompt),
             (before.path, self.path),
-            (before.title, self.title),
             (before.tool, self.tool),
+            (before.issue_text, self.issue_text),
+            (before.more, self.more),
+            (before.title, self.title),
+            (before.profile, self.profile),
             (before.structured, self.structured),
             (before.yolo, self.yolo),
-            (before.issue_text, self.issue_text),
             (before.worktree, self.worktree),
             (before.sandbox, self.sandbox),
             (before.group, self.group),
@@ -570,13 +596,22 @@ impl NewSessionDialog {
                     (None, true, None)
                 }
             };
-        let default_tool = initial_overrides
-            .as_ref()
-            .and_then(|o| o.default_tool.as_deref())
-            .or(config.session.default_tool.as_deref());
-        let tool_index = default_tool
-            .and_then(|tool| available_tools.iter().position(|t| t == tool))
-            .unwrap_or(0);
+        let app_state = load_config()
+            .ok()
+            .flatten()
+            .map(|c| c.app_state)
+            .unwrap_or_default();
+        let last_tool = app_state.new_session_last_tool;
+        let tool_index = first_available(
+            &available_tools,
+            [
+                initial_overrides
+                    .as_ref()
+                    .and_then(|o| o.default_tool.as_deref()),
+                last_tool.as_deref(),
+                config.session.default_tool.as_deref(),
+            ],
+        );
 
         let is_default_tool_host_only = available_tools
             .get(tool_index)
@@ -642,6 +677,9 @@ impl NewSessionDialog {
             group: Input::default(),
             tool_index,
             focused_field: 0,
+            more_options: app_state.new_session_more_options.unwrap_or(false),
+            more_options_choice: None,
+            last_tool,
             available_tools,
             existing_groups,
             group_picker: ListPicker::new("Select Group"),
@@ -850,9 +888,17 @@ impl NewSessionDialog {
     }
 
     fn reset_yolo(&mut self) {
-        self.yolo_mode = self.yolo_choice.unwrap_or(self.yolo_mode_default)
-            || (self.selected_tool_always_yolo()
-                && (self.structured_enabled || self.selected_declared_agent().is_none()));
+        self.yolo_mode = self.yolo_choice.unwrap_or(self.yolo_mode_default) || self.yolo_locked();
+    }
+
+    /// The agent always runs in Yolo mode in the chosen view.
+    fn yolo_locked(&self) -> bool {
+        self.selected_tool_always_yolo()
+            && (self.structured_enabled || self.selected_declared_agent().is_none())
+    }
+
+    fn effective_yolo(&self) -> bool {
+        self.yolo_mode || self.yolo_locked()
     }
 
     fn toggle_yolo(&mut self) {
@@ -913,12 +959,6 @@ impl NewSessionDialog {
         }
     }
 
-    /// Move focus to the title field, for "new from selection" where the path
-    /// is already filled.
-    pub fn focus_title(&mut self) {
-        self.focused_field = self.title_field();
-    }
-
     #[cfg(test)]
     pub fn path_value(&self) -> &str {
         self.path.value()
@@ -926,6 +966,7 @@ impl NewSessionDialog {
 
     #[cfg(test)]
     pub fn focus_group(&mut self) {
+        self.more_options = true;
         self.focused_field = self.field_indices().group;
     }
 
@@ -1045,15 +1086,12 @@ impl NewSessionDialog {
             return;
         };
         if !self.tool_dirty {
-            let tool = overrides
-                .as_ref()
-                .and_then(|o| o.default_tool.as_deref())
-                .or(config.session.default_tool.as_deref());
-            // No resolvable default falls back the way construction does, rather than keeping the
-            // agent of the project this path replaced.
-            let index = tool
-                .and_then(|tool| self.available_tools.iter().position(|t| t == tool))
-                .unwrap_or(0);
+            // Falls back the way construction does, rather than keeping the agent of the project
+            // this path replaced.
+            let index = self.default_tool_index(
+                overrides.as_ref().and_then(|o| o.default_tool.as_deref()),
+                &config,
+            );
             self.select_tool_index(index);
         }
         let host_only = self.selected_tool_host_only();
@@ -1232,15 +1270,14 @@ impl NewSessionDialog {
         )
     }
 
-    /// Index of the path field, which precedes title. Shifts by one when the
-    /// profile picker occupies field 0.
-    /// Which main-form row each field occupies. The layout is dynamic: a lone
-    /// profile or tool hides its cycler, a host-only agent drops the sandbox
-    /// and worktree rows, and a non-ACP tool drops the structured toggle.
+    /// Which main-form row each field occupies. The layout is dynamic: folded More options
+    /// hides every row after it, a lone profile or tool hides its cycler, a host-only agent
+    /// drops the sandbox and worktree rows, and a non-ACP tool drops the structured toggle.
     /// Hidden fields get [`FieldIndices::ABSENT`], which no focus index can
     /// equal, so callers compare without special-casing.
     pub(super) fn field_indices(&self) -> FieldIndices {
         let is_host_only = self.selected_tool_host_only();
+        let open = self.more_options;
         let mut next = 0;
         let mut take = |present: bool| {
             if !present {
@@ -1251,17 +1288,98 @@ impl NewSessionDialog {
             index
         };
         FieldIndices {
-            profile: take(self.has_profile_selection()),
+            prompt: take(true),
             path: take(true),
-            title: take(true),
             tool: take(self.available_tools.len() > 1),
-            structured: take(self.structured_capable),
-            yolo: take(!self.selected_tool_always_yolo()),
             issue_text: take(self.has_issue_text()),
-            worktree: take(!is_host_only),
-            sandbox: take(self.docker_available && !is_host_only),
-            group: take(true),
+            more: take(true),
+            title: take(open),
+            profile: take(open && self.has_profile_selection()),
+            structured: take(open && self.structured_capable),
+            yolo: take(open && !self.selected_tool_always_yolo()),
+            worktree: take(open && !is_host_only),
+            sandbox: take(open && self.docker_available && !is_host_only),
+            group: take(open),
             count: next,
+        }
+    }
+
+    /// The agent the form starts on: the project's own, then the one last launched here, then
+    /// the configured default.
+    fn default_tool_index(
+        &self,
+        project_tool: Option<&str>,
+        config: &crate::session::Config,
+    ) -> usize {
+        first_available(
+            &self.available_tools,
+            [
+                project_tool,
+                self.last_tool.as_deref(),
+                config.session.default_tool.as_deref(),
+            ],
+        )
+    }
+
+    /// What the folded rows would launch with that a glance at the form would miss: the view
+    /// when it differs from the configured one, and every option that is on or filled in.
+    pub(super) fn folded_summary(&self) -> String {
+        let title = self.title.value().trim();
+        let group = self.group.value().trim();
+        let view = (self.structured_capable && self.structured_enabled != self.structured_default)
+            .then_some(if self.structured_enabled {
+                "structured view"
+            } else {
+                "terminal view"
+            });
+        let host_only = self.selected_tool_host_only();
+        [
+            (!title.is_empty()).then(|| format!("title {title}")),
+            self.has_profile_selection()
+                .then(|| format!("profile {}", self.selected_profile())),
+            view.map(str::to_string),
+            self.effective_yolo().then(|| "yolo on".to_string()),
+            (self.worktree_enabled && !self.scratch && !host_only)
+                .then(|| "worktree on".to_string()),
+            (self.sandbox_enabled && !host_only).then(|| "sandbox on".to_string()),
+            (!group.is_empty()).then(|| format!("group {group}")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(", ")
+    }
+
+    /// Fold or unfold More options as the user asked, remembered for the next dialog.
+    fn set_more_options(&mut self, open: bool) {
+        self.more_options = open;
+        self.more_options_choice = Some(open);
+    }
+
+    /// Saves what the next dialog opens with: the fold picked here and, on launch, the agent.
+    pub fn remember_choices(&self, launched_tool: Option<&str>) {
+        if self.more_options_choice.is_none() && launched_tool.is_none() {
+            return;
+        }
+        let result = update_app_state(|state| {
+            if let Some(open) = self.more_options_choice {
+                state.new_session_more_options = Some(open);
+            }
+            if let Some(tool) = launched_tool {
+                state.new_session_last_tool = Some(tool.to_string());
+            }
+        });
+        if let Err(e) = result {
+            tracing::warn!(target: "tui.dialog", "Failed to save New Session choices: {e}");
+        }
+    }
+
+    /// Unfolds More options to show the row an error blames, without changing the remembered fold.
+    fn reveal(&mut self, field: impl Fn(&FieldIndices) -> usize) {
+        self.more_options = true;
+        let index = field(&self.field_indices());
+        if index != FieldIndices::ABSENT {
+            self.focused_field = index;
         }
     }
 
@@ -1274,10 +1392,6 @@ impl NewSessionDialog {
 
     fn path_field(&self) -> usize {
         self.field_indices().path
-    }
-
-    fn title_field(&self) -> usize {
-        self.field_indices().title
     }
 
     /// Re-resolve defaults on a profile change, preserving what the user
@@ -1294,13 +1408,10 @@ impl NewSessionDialog {
             ProjectOverridesLookup::Known(overrides) => overrides,
             ProjectOverridesLookup::Unknown => None,
         };
-        let default_tool = overrides
-            .as_ref()
-            .and_then(|o| o.default_tool.as_deref())
-            .or(config.session.default_tool.as_deref());
-        self.tool_index = default_tool
-            .and_then(|tool| self.available_tools.iter().position(|t| t == tool))
-            .unwrap_or(0);
+        self.tool_index = self.default_tool_index(
+            overrides.as_ref().and_then(|o| o.default_tool.as_deref()),
+            &config,
+        );
 
         self.yolo_mode_default = config.session.yolo_mode_default;
         self.yolo_mode = self.yolo_mode_default;
@@ -1386,6 +1497,9 @@ impl NewSessionDialog {
             group: Input::default(),
             tool_index,
             focused_field: 0,
+            more_options: false,
+            more_options_choice: None,
+            last_tool: None,
             available_tools: tools,
             existing_groups: Vec::new(),
             group_picker: ListPicker::new("Select Group"),
@@ -1477,6 +1591,9 @@ impl NewSessionDialog {
             group: Input::default(),
             tool_index: 0,
             focused_field: 0,
+            more_options: false,
+            more_options_choice: None,
+            last_tool: None,
             available_tools: tools.iter().map(|s| s.to_string()).collect(),
             existing_groups: Vec::new(),
             group_picker: ListPicker::new("Select Group"),
@@ -1722,7 +1839,9 @@ impl NewSessionDialog {
     fn activate_focused_field(&mut self) {
         let fields = self.field_indices();
 
-        if self.focused_field == fields.profile {
+        if self.focused_field == fields.more {
+            self.set_more_options(!self.more_options);
+        } else if self.focused_field == fields.profile {
             if self.available_profiles.len() > 1 && !self.structured_fork() {
                 self.profile_index = (self.profile_index + 1) % self.available_profiles.len();
                 self.reload_config_defaults();
@@ -1835,12 +1954,7 @@ impl NewSessionDialog {
                 self.refresh_path_agent_config(&config);
                 // The project's agent leaves with the project; a hand-picked one stays.
                 if !self.tool_dirty {
-                    let index = config
-                        .session
-                        .default_tool
-                        .as_deref()
-                        .and_then(|tool| self.available_tools.iter().position(|t| t == tool))
-                        .unwrap_or(0);
+                    let index = self.default_tool_index(None, &config);
                     self.select_tool_index(index);
                 }
                 self.seed_sandbox(&config, None);
@@ -1901,13 +2015,22 @@ impl NewSessionDialog {
         }
 
         match key.code {
-            KeyCode::Char('?') => {
+            // On the Prompt row `?` is text.
+            KeyCode::Char('?') if self.focused_field != fields.prompt => {
                 self.show_help = true;
                 DialogResult::Continue
             }
             KeyCode::Esc => {
                 self.error_message = None;
                 DialogResult::Cancel
+            }
+            KeyCode::Enter | KeyCode::Char(' ') if self.focused_field == fields.more => {
+                self.set_more_options(!self.more_options);
+                DialogResult::Continue
+            }
+            KeyCode::Left | KeyCode::Right if self.focused_field == fields.more => {
+                self.set_more_options(key.code == KeyCode::Right);
+                DialogResult::Continue
             }
             KeyCode::Enter => {
                 self.error_message = None;
@@ -2055,16 +2178,8 @@ impl NewSessionDialog {
                 DialogResult::Continue
             }
             _ => {
-                if self.focused_field != fields.profile
-                    && self.focused_field != fields.tool
-                    && self.focused_field != fields.worktree
-                    && self.focused_field != fields.sandbox
-                    && self.focused_field != fields.yolo
-                    && self.focused_field != fields.issue_text
-                    && self.focused_field != fields.structured
-                {
-                    self.current_input_mut()
-                        .handle_event(&crossterm::event::Event::Key(key));
+                if let Some(input) = self.focused_text_input() {
+                    input.handle_event(&crossterm::event::Event::Key(key));
                     self.error_message = None;
                     if self.focused_field == self.path_field() {
                         self.path_invalid_flash_until = None;
@@ -2568,18 +2683,27 @@ impl NewSessionDialog {
         self.apply_structured_default();
     }
 
-    fn current_input_mut(&mut self) -> &mut Input {
+    /// The main-form text row under focus, if focus is on one.
+    fn focused_text_input(&mut self) -> Option<&mut Input> {
         let fields = self.field_indices();
         match self.focused_field {
-            n if n == fields.title => &mut self.title,
-            n if n == fields.path => &mut self.path,
-            n if n == fields.group => &mut self.group,
-            _ => &mut self.title,
+            n if n == fields.prompt => Some(&mut self.prompt),
+            n if n == fields.title => Some(&mut self.title),
+            n if n == fields.path => Some(&mut self.path),
+            n if n == fields.group => Some(&mut self.group),
+            _ => None,
         }
     }
 
     pub fn handle_paste(&mut self, text: &str) {
-        if self.prompt_editor {
+        let main_form = !(self.tool_config_mode
+            || self.worktree_config_mode
+            || self.sandbox_config_mode
+            || self.env_editing_input.is_some()
+            || self.hook_env.editing_input.is_some()
+            || self.workspace_repo_editing_input.is_some());
+        // The prompt keeps a pasted text's line breaks, on its row as in the editor.
+        if self.prompt_editor || (main_form && self.focused_field == self.field_indices().prompt) {
             for ch in text.replace("\r\n", "\n").replace('\r', "\n").chars() {
                 self.prompt.handle(tui_input::InputRequest::InsertChar(ch));
             }
@@ -2602,11 +2726,10 @@ impl NewSessionDialog {
         } else if self.sandbox_config_mode && self.sandbox_focused_field == 0 {
             &mut self.sandbox_image
         } else {
-            let fields = self.field_indices();
-            if ![fields.title, fields.path, fields.group].contains(&self.focused_field) {
+            let Some(input) = self.focused_text_input() else {
                 return;
-            }
-            self.current_input_mut()
+            };
+            input
         };
         super::paste_into_input(target, text);
     }
@@ -2651,6 +2774,7 @@ impl NewSessionDialog {
             crate::session::builder::structured::validate_structured_choice(&choice, &config)
         {
             self.error_message = Some(e.to_string());
+            self.reveal(|fields| fields.structured);
             return false;
         }
         true
@@ -2697,9 +2821,7 @@ impl NewSessionDialog {
             workspace: !self.scratch && self.worktree_enabled && self.workspace_effective(),
             sandbox: self.sandbox_enabled,
             sandbox_image: self.sandbox_image.value().trim().to_string(),
-            yolo_mode: self.yolo_mode
-                || (self.selected_tool_always_yolo()
-                    && (self.structured_enabled || self.selected_declared_agent().is_none())),
+            yolo_mode: self.effective_yolo(),
             extra_env: if self.sandbox_enabled && self.extra_env_overridden {
                 self.extra_env.clone()
             } else {

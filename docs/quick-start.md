@@ -44,7 +44,7 @@ A **project** is a saved path for starting sessions without retyping it: `aoe pr
 aoe add . -w feat/my-feature -b
 ```
 
-Each session gets its own branch and directory. In the TUI, enable Worktree in the `n` dialog. Omit `-b` to attach to an existing branch. Deleting the session offers to remove worktrees AoE created. See [Worktrees](guides/worktrees.md).
+Each session gets its own branch and directory. In the TUI, enable Worktree under **More options** in the `n` dialog. Omit `-b` to attach to an existing branch. Deleting the session offers to remove worktrees AoE created. See [Worktrees](guides/worktrees.md).
 
 ## Sandboxes, agents and the structured view
 

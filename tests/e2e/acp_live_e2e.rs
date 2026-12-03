@@ -677,18 +677,16 @@ fn wizard_created_structured_session_opens_structured_view() {
     h.wait_for_runtime_ready();
     h.send_keys("n");
     h.wait_for(" New Session ");
+    // Prompt has focus: Tab to Path, then Shift+Tab twice wraps to the folded More options.
+    h.send_keys("Tab");
     h.send_keys("C-u");
     h.type_text(project.to_str().unwrap());
+    h.send_keys("BTab");
+    h.send_keys("BTab");
+    h.send_keys("Space");
+    h.wait_for("▾ More options");
     h.send_keys("Tab");
     h.type_text("wizstruct");
-    // Arrows mark the focused Tool row when several tools are installed.
-    h.send_keys("Tab");
-    if h.capture_screen()
-        .lines()
-        .any(|line| line.contains("Tool:") && line.contains('←'))
-    {
-        h.send_keys("Tab");
-    }
     h.assert_screen_contains("[x] Structured view");
     h.send_keys("Enter");
 

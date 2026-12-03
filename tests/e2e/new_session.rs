@@ -22,7 +22,8 @@ fn test_ctrl_p_browse_dir_picker_renders_as_full_overlay() {
     h.wait_for("No sessions yet");
     h.send_keys("n");
     h.wait_for(" New Session ");
-    // Path is the default focused field; Ctrl+P opens the dir picker.
+    // Prompt has focus; Ctrl+P on Path opens the dir picker.
+    h.send_keys("Tab");
     h.send_keys("C-p");
     h.wait_for("Browse:");
     let screen = h.capture_screen();
@@ -40,6 +41,23 @@ fn test_ctrl_p_browse_dir_picker_renders_as_full_overlay() {
         screen.contains("Enter open/select"),
         "dir picker should render its full hint line\nscreen:\n{screen}"
     );
+}
+
+/// From the focused Prompt row, replace the Path with `path`.
+fn enter_path(h: &TuiTestHarness, path: &str) {
+    h.send_keys("Tab");
+    h.send_keys("C-u");
+    h.type_text(path);
+}
+
+/// From the Path row, unfold More options and focus Title, its first row. More options is the
+/// last row while folded, so Shift+Tab from Prompt wraps to it.
+fn focus_title_row(h: &TuiTestHarness) {
+    h.send_keys("BTab");
+    h.send_keys("BTab");
+    h.send_keys("Space");
+    h.wait_for("▾ More options");
+    h.send_keys("Tab");
 }
 
 /// Submit the new session dialog, handling the "Path does not exist. Create?"
@@ -129,10 +147,8 @@ fn test_creating_stub_appears_during_hook_execution() {
 
     // Open new session dialog and fill in the path.
     h.send_keys("n");
-    h.wait_for("Title");
-    // Tab from Title to Path field.
-    h.send_keys("Tab");
-    h.type_text(project.to_str().unwrap());
+    h.wait_for(" New Session ");
+    enter_path(&h, project.to_str().unwrap());
     submit_new_session_dialog(&h);
 
     // The dialog should close and a Creating stub should appear in the list.
@@ -156,9 +172,8 @@ fn test_creating_stub_cancelled_with_ctrl_c() {
 
     // Create a session with a slow hook.
     h.send_keys("n");
-    h.wait_for("Title");
-    h.send_keys("Tab");
-    h.type_text(project.to_str().unwrap());
+    h.wait_for(" New Session ");
+    enter_path(&h, project.to_str().unwrap());
     submit_new_session_dialog(&h);
 
     h.wait_for_timeout("Creating...", Duration::from_secs(10));
@@ -186,9 +201,8 @@ fn test_creating_blocks_second_session_creation() {
 
     // Start creating a session.
     h.send_keys("n");
-    h.wait_for("Title");
-    h.send_keys("Tab");
-    h.type_text(project.to_str().unwrap());
+    h.wait_for(" New Session ");
+    enter_path(&h, project.to_str().unwrap());
     submit_new_session_dialog(&h);
 
     h.wait_for_timeout("Creating...", Duration::from_secs(10));
@@ -221,9 +235,8 @@ fn test_quit_during_creation_shows_confirm() {
 
     // Start creating a session.
     h.send_keys("n");
-    h.wait_for("Title");
-    h.send_keys("Tab");
-    h.type_text(project.to_str().unwrap());
+    h.wait_for(" New Session ");
+    enter_path(&h, project.to_str().unwrap());
     submit_new_session_dialog(&h);
 
     h.wait_for_timeout("Creating...", Duration::from_secs(10));
@@ -290,9 +303,8 @@ async fn test_quit_creation_waits_for_cancellation_admission_before_exit() {
     );
     let mut connection = RuntimeConnection::connect(&endpoint, None).await.unwrap();
     h.send_keys("n");
-    h.wait_for("Title");
-    h.send_keys("Tab");
-    h.type_text(project.to_str().unwrap());
+    h.wait_for(" New Session ");
+    enter_path(&h, project.to_str().unwrap());
     submit_new_session_dialog(&h);
     let id = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
@@ -397,9 +409,8 @@ fn test_new_session_enters_live_mode_when_configured() {
     h.wait_for_runtime_ready();
 
     h.send_keys("n");
-    h.wait_for("Title");
-    h.send_keys("Tab");
-    h.type_text(project.to_str().unwrap());
+    h.wait_for(" New Session ");
+    enter_path(&h, project.to_str().unwrap());
     submit_new_session_dialog(&h);
 
     // A tmux-attach dispatch would replace the whole screen, so the footer
@@ -468,9 +479,8 @@ fn test_a_typed_title_names_the_agent_session() {
     let title = "O'Brien's plan";
     h.send_keys("n");
     h.wait_for(" New Session ");
-    h.send_keys("C-u");
-    h.type_text(project.to_str().unwrap());
-    h.send_keys("Tab");
+    enter_path(&h, project.to_str().unwrap());
+    focus_title_row(&h);
     h.type_text(title);
     h.wait_for(&format!("Title: {title}"));
     submit_new_session_dialog(&h);
@@ -513,7 +523,7 @@ fn test_new_from_selection_starts_on_the_selected_sessions_agent() {
         h.wait_for(" New Session ");
         let screen = h.capture_screen();
         let tool_row = screen.lines().find_map(|line| {
-            let rest = &line[line.find("Tool: [")? + "Tool: [".len()..];
+            let rest = &line[line.find("Agent: [")? + "Agent: [".len()..];
             let (digit, rest) = rest.split_once("] ")?;
             digit.parse::<u8>().ok()?;
             Some(rest.to_lowercase())
@@ -526,8 +536,8 @@ fn test_new_from_selection_starts_on_the_selected_sessions_agent() {
             "N on the {row} row should show {label} on the numbered tool row\nscreen:\n{screen}"
         );
         assert!(
-            screen.contains("Group: work"),
-            "N on the {row} row should show the work group\nscreen:\n{screen}"
+            screen.contains("group work"),
+            "N on the {row} row should name the work group under More options\nscreen:\n{screen}"
         );
         h.send_keys("Escape");
         h.wait_for_absent(" New Session ", Duration::from_secs(5));
@@ -562,9 +572,8 @@ fn test_a_failing_on_create_hook_offers_create_without_setup() {
     let title = "setup-skipped";
     h.send_keys("n");
     h.wait_for(" New Session ");
-    h.send_keys("C-u");
-    h.type_text(project.to_str().unwrap());
-    h.send_keys("Tab");
+    enter_path(&h, project.to_str().unwrap());
+    focus_title_row(&h);
     h.type_text(title);
     h.wait_for(&format!("Title: {title}"));
     submit_new_session_dialog(&h);

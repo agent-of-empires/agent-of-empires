@@ -40,6 +40,40 @@ fn label_row(rect: Rect) -> Rect {
     }
 }
 
+/// A main-form toggle: `Label: [x] text`, accented while on.
+fn checkbox_line(
+    label: &'static str,
+    on: bool,
+    text: &'static str,
+    focused: bool,
+    theme: &Theme,
+) -> Line<'static> {
+    let label_style = if focused {
+        Style::default().fg(theme.accent).underlined()
+    } else {
+        Style::default().fg(theme.text)
+    };
+    let (checkbox, checkbox_style, text_style) = if on {
+        (
+            "[x]",
+            Style::default().fg(theme.accent).bold(),
+            Style::default().fg(theme.accent),
+        )
+    } else {
+        (
+            "[ ]",
+            Style::default().fg(theme.dimmed),
+            Style::default().fg(theme.dimmed),
+        )
+    };
+    Line::from(vec![
+        Span::styled(label, label_style),
+        Span::raw(" "),
+        Span::styled(checkbox, checkbox_style),
+        Span::styled(text, text_style),
+    ])
+}
+
 /// Hoverable rows of a config overlay: list entries first, since the list
 /// field's own rect spans them, then each field's label row.
 fn overlay_hover_rects(entries: &[(usize, Rect)], fields: &[(usize, Rect)]) -> Vec<Rect> {
@@ -154,57 +188,42 @@ impl NewSessionDialog {
             return;
         }
 
-        let has_profile_selection = self.has_profile_selection();
         let has_tool_selection = self.available_tools.len() > 1;
-        let is_host_only = self.selected_tool_host_only();
-        let has_sandbox = self.docker_available && !is_host_only;
-        let has_yolo = !self.selected_tool_always_yolo();
-        let has_issue_text = self.has_issue_text();
-        let has_structured = self.structured_capable;
+        let fields = self.field_indices();
         let dialog_width = 80;
         // Captured before the loop below shadows `area` per field, or the
         // centered pickers anchor to whichever row it last held.
         let full_area = area;
         // A profile description adds a line under the name; computed once so
         // the constraint and the renderer agree on the height.
-        let profile_field_height: u16 =
-            if has_profile_selection && self.selected_profile_description().is_some() {
-                3
-            } else {
-                2
-            };
+        let profile_field_height: u16 = if self.selected_profile_description().is_some() {
+            2
+        } else {
+            1
+        };
 
         let mut constraints = Vec::new();
         if self.prompt_origin.is_some() {
-            constraints.push(Constraint::Length(2)); // From line
+            constraints.push(Constraint::Length(2)); // From and attribution lines
         }
-        if has_profile_selection {
-            constraints.push(Constraint::Length(profile_field_height)); // Profile
+        // Prompt, Path and Agent; the Agent row shows even when there is nothing to pick.
+        constraints.extend([Constraint::Length(1); 3]);
+        for (field, height) in [
+            (fields.issue_text, 1),
+            (fields.more, 1),
+            (fields.title, 1),
+            (fields.profile, profile_field_height),
+            (fields.structured, 1),
+            (fields.yolo, 1),
+            (fields.worktree, 1),
+            (fields.sandbox, 1),
+            (fields.group, 1),
+        ] {
+            if field != super::FieldIndices::ABSENT {
+                constraints.push(Constraint::Length(height));
+            }
         }
-        constraints.extend([
-            Constraint::Length(2), // Title
-            Constraint::Length(2), // Path
-            Constraint::Length(2), // Tool (always shown, interactive or not)
-        ]);
-        if has_structured {
-            constraints.push(Constraint::Length(2)); // Structured view checkbox
-        }
-        if has_yolo {
-            constraints.push(Constraint::Length(2)); // YOLO mode checkbox
-        }
-        if has_issue_text {
-            constraints.push(Constraint::Length(2)); // Issue text checkbox
-        }
-        if !is_host_only {
-            constraints.push(Constraint::Length(2)); // Worktree Branch
-        }
-        if has_sandbox {
-            constraints.push(Constraint::Length(2)); // Sandbox checkbox (summary only)
-        }
-        constraints.push(Constraint::Length(2)); // Group
-        if self.shows_prompt_line() {
-            constraints.push(Constraint::Length(1)); // Prompt line
-        }
+        constraints.push(Constraint::Length(1)); // Spacer
 
         // Inner width is 76: dialog width less borders and margin. The hint
         // line reserves 2 rows so per-field hints wrap instead of truncating.
@@ -245,65 +264,57 @@ impl NewSessionDialog {
 
         let mut ci = 0; // chunk index
 
-        let fields = self.field_indices();
-
         if let Some(origin) = &self.prompt_origin {
             let from = format!(
                 "From {} · {} · {}",
                 origin.provider, origin.source_ref, origin.reason
             );
-            let line = Line::styled(prompt_display(&from), Style::default().fg(theme.dimmed));
-            frame.render_widget(Paragraph::new(line), chunks[ci]);
+            let lines = vec![
+                Line::styled(prompt_display(&from), Style::default().fg(theme.dimmed)),
+                self.attribution_line(theme),
+            ];
+            frame.render_widget(Paragraph::new(lines), chunks[ci]);
             ci += 1;
         }
 
-        if has_profile_selection {
-            let area = chunks[ci];
-            self.render_profile_field(frame, area, theme);
-            self.focusable_rects.push((0, area));
-            ci += 1;
-        }
+        // Newlines from the Ctrl+O editor show as one cell each, so the cursor still lines up.
+        let prompt_focused = self.focused_field == fields.prompt;
+        let shown = Input::new(prompt_display(self.prompt.value()));
+        let shown = if prompt_focused {
+            shown.with_cursor(self.prompt.cursor())
+        } else {
+            shown.with_cursor(0)
+        };
+        let area = chunks[ci];
+        render_text_field(
+            frame,
+            area,
+            "Prompt:",
+            &shown,
+            prompt_focused,
+            Some("(optional first message for the agent)"),
+            theme,
+        );
+        self.focusable_rects.push((fields.prompt, area));
+        ci += 1;
 
-        // Path precedes title: pick the directory before naming the session.
-        let path_field_idx = self.path_field();
-        let path_placeholder = if self.focused_field == path_field_idx {
+        let path_placeholder = if self.focused_field == fields.path {
             Some("(Ctrl+P to browse directories)")
         } else {
             None
         };
         let area = chunks[ci];
         self.render_path_field(frame, area, path_placeholder, theme);
-        self.focusable_rects.push((path_field_idx, area));
+        self.focusable_rects.push((fields.path, area));
         ci += 1;
 
-        let area = chunks[ci];
-        let title_focused = self.focused_field == fields.title;
-        // A long prefilled title reads from its start until the field is focused.
-        let title = if title_focused {
-            self.title.clone()
-        } else {
-            self.title.clone().with_cursor(0)
-        };
-        render_text_field(
-            frame,
-            area,
-            "Title:",
-            &title,
-            title_focused,
-            Some("(random civ)"),
-            theme,
-        );
-        self.focusable_rects.push((fields.title, area));
-        ci += 1;
-
-        // Always shown, interactive or read-only. Cycler and suffix ordering
-        // are shared with the Restart dialog.
+        // Cycler and suffix ordering are shared with the Restart dialog.
         let is_tool_focused = has_tool_selection && self.focused_field == fields.tool;
         let selected_tool = self.available_tools[self.tool_index].as_str();
         let shown_tool = crate::agents::labels_for(selected_tool)
             .map_or_else(|| selected_tool.to_owned(), |labels| labels.0);
         let mut tool_spans = tool_cycler_spans(
-            "Tool:",
+            "Agent:",
             &shown_tool,
             self.tool_index,
             self.available_tools.len(),
@@ -327,134 +338,85 @@ impl NewSessionDialog {
         }
         ci += 1;
 
-        if has_structured {
-            let is_focused = self.focused_field == fields.structured;
-            let label_style = if is_focused {
-                Style::default().fg(theme.accent).underlined()
+        if fields.issue_text != super::FieldIndices::ABSENT {
+            let line = checkbox_line(
+                "Issue text:",
+                self.issue_text_enabled,
+                " Add the GitHub issue to the prompt. Not checked by AoE.",
+                self.focused_field == fields.issue_text,
+                theme,
+            );
+            ci = self.push_row(frame, &chunks, ci, fields.issue_text, line);
+        }
+
+        let line = self.more_options_line(self.focused_field == fields.more, theme);
+        ci = self.push_row(frame, &chunks, ci, fields.more, line);
+
+        if fields.title != super::FieldIndices::ABSENT {
+            let area = chunks[ci];
+            let title_focused = self.focused_field == fields.title;
+            // A long prefilled title reads from its start until the field is focused.
+            let title = if title_focused {
+                self.title.clone()
             } else {
-                Style::default().fg(theme.text)
+                self.title.clone().with_cursor(0)
             };
-            let checkbox = if self.structured_enabled {
-                "[x]"
-            } else {
-                "[ ]"
-            };
-            let checkbox_style = if self.structured_enabled {
-                Style::default().fg(theme.accent).bold()
-            } else {
-                Style::default().fg(theme.dimmed)
-            };
-            let text_style = if self.structured_enabled {
-                Style::default().fg(theme.accent)
-            } else {
-                Style::default().fg(theme.dimmed)
-            };
-            let mut spans = vec![
-                Span::styled("Structured:", label_style),
-                Span::raw(" "),
-                Span::styled(checkbox, checkbox_style),
-                Span::styled(" Structured view instead of terminal", text_style),
-            ];
+            render_text_field(
+                frame,
+                area,
+                "Title:",
+                &title,
+                title_focused,
+                Some("(random civ)"),
+                theme,
+            );
+            self.focusable_rects.push((fields.title, area));
+            ci += 1;
+        }
+
+        if fields.profile != super::FieldIndices::ABSENT {
+            let area = chunks[ci];
+            self.render_profile_field(frame, area, fields.profile, theme);
+            self.focusable_rects.push((fields.profile, area));
+            ci += 1;
+        }
+
+        if fields.structured != super::FieldIndices::ABSENT {
+            let mut line = checkbox_line(
+                "Structured:",
+                self.structured_enabled,
+                " Structured view instead of terminal",
+                self.focused_field == fields.structured,
+                theme,
+            );
             if self.structured_enabled {
-                spans.push(Span::styled(
+                line.push_span(Span::styled(
                     "  (runs under aoe serve)",
                     Style::default().fg(theme.dimmed),
                 ));
             }
-            let area = chunks[ci];
-            frame.render_widget(Paragraph::new(Line::from(spans)), area);
-            self.focusable_rects.push((fields.structured, area));
-            ci += 1;
+            ci = self.push_row(frame, &chunks, ci, fields.structured, line);
         }
 
-        if has_yolo {
-            let is_yolo_focused = self.focused_field == fields.yolo;
-            let yolo_label_style = if is_yolo_focused {
-                Style::default().fg(theme.accent).underlined()
-            } else {
-                Style::default().fg(theme.text)
-            };
-
-            let yolo_checkbox = if self.yolo_mode { "[x]" } else { "[ ]" };
-            let yolo_checkbox_style = if self.yolo_mode {
-                Style::default().fg(theme.accent).bold()
-            } else {
-                Style::default().fg(theme.dimmed)
-            };
-
-            let yolo_line = Line::from(vec![
-                Span::styled("YOLO Mode:", yolo_label_style),
-                Span::raw(" "),
-                Span::styled(yolo_checkbox, yolo_checkbox_style),
-                Span::styled(
-                    " Skip permission prompts",
-                    if self.yolo_mode {
-                        Style::default().fg(theme.accent)
-                    } else {
-                        Style::default().fg(theme.dimmed)
-                    },
-                ),
-            ]);
-            let area = chunks[ci];
-            frame.render_widget(Paragraph::new(yolo_line), area);
-            self.focusable_rects.push((fields.yolo, area));
-            ci += 1;
+        if fields.yolo != super::FieldIndices::ABSENT {
+            let line = checkbox_line(
+                "YOLO Mode:",
+                self.yolo_mode,
+                " Skip permission prompts",
+                self.focused_field == fields.yolo,
+                theme,
+            );
+            ci = self.push_row(frame, &chunks, ci, fields.yolo, line);
         }
 
-        if has_issue_text {
-            let focused = self.focused_field == fields.issue_text;
-            let on = self.issue_text_enabled;
-            let label_style = if focused {
-                Style::default().fg(theme.accent).underlined()
-            } else {
-                Style::default().fg(theme.text)
-            };
-            let state_style = if on {
-                Style::default().fg(theme.accent)
-            } else {
-                Style::default().fg(theme.dimmed)
-            };
-            let line = Line::from(vec![
-                Span::styled("Issue text:", label_style),
-                Span::raw(" "),
-                Span::styled(if on { "[x]" } else { "[ ]" }, state_style),
-                Span::styled(
-                    " Add the GitHub issue to the prompt. Not checked by AoE.",
-                    state_style,
-                ),
-            ]);
-            let area = chunks[ci];
-            frame.render_widget(Paragraph::new(line), area);
-            self.focusable_rects.push((fields.issue_text, area));
-            ci += 1;
-        }
-
-        if !is_host_only {
-            let is_wt_focused = self.focused_field == fields.worktree;
-            let label_style = if is_wt_focused {
-                Style::default().fg(theme.accent).underlined()
-            } else {
-                Style::default().fg(theme.text)
-            };
-            let checkbox = if self.worktree_enabled { "[x]" } else { "[ ]" };
-            let checkbox_style = if self.worktree_enabled {
-                Style::default().fg(theme.accent).bold()
-            } else {
-                Style::default().fg(theme.dimmed)
-            };
-            let text_style = if self.worktree_enabled {
-                Style::default().fg(theme.accent)
-            } else {
-                Style::default().fg(theme.dimmed)
-            };
-
-            let mut spans = vec![
-                Span::styled("Worktree:", label_style),
-                Span::raw(" "),
-                Span::styled(checkbox, checkbox_style),
-                Span::styled(" Create worktree", text_style),
-            ];
-
+        if fields.worktree != super::FieldIndices::ABSENT {
+            let mut line = checkbox_line(
+                "Worktree:",
+                self.worktree_enabled,
+                " Create worktree",
+                self.focused_field == fields.worktree,
+                theme,
+            );
             if self.worktree_enabled {
                 let name = self.worktree_branch.value().trim();
                 let branch_mode = if self.create_new_branch {
@@ -474,90 +436,55 @@ impl NewSessionDialog {
                     (false, Some(l)) => Some(format!("  ({}, {}, {})", name, branch_mode, l)),
                 };
                 if let Some(summary) = summary {
-                    spans.push(Span::styled(summary, Style::default().fg(theme.dimmed)));
+                    line.push_span(Span::styled(summary, Style::default().fg(theme.dimmed)));
                 }
-            }
-
-            if self.worktree_enabled {
-                spans.push(Span::styled(
+                line.push_span(Span::styled(
                     "  (Ctrl+P to configure)",
                     Style::default().fg(theme.dimmed),
                 ));
             }
-
-            let area = chunks[ci];
-            frame.render_widget(Paragraph::new(Line::from(spans)), area);
-            self.focusable_rects.push((fields.worktree, area));
-            ci += 1;
+            ci = self.push_row(frame, &chunks, ci, fields.worktree, line);
         }
 
-        if has_sandbox {
-            let is_sandbox_focused = self.focused_field == fields.sandbox;
-            let sandbox_label_style = if is_sandbox_focused {
-                Style::default().fg(theme.accent).underlined()
-            } else {
-                Style::default().fg(theme.text)
-            };
-
-            let checkbox = if self.sandbox_enabled { "[x]" } else { "[ ]" };
-            let checkbox_style = if self.sandbox_enabled {
-                Style::default().fg(theme.accent).bold()
-            } else {
-                Style::default().fg(theme.dimmed)
-            };
-
-            let mut spans = vec![
-                Span::styled("Sandbox:", sandbox_label_style),
-                Span::raw(" "),
-                Span::styled(checkbox, checkbox_style),
-                Span::styled(
-                    " Run in container",
-                    if self.sandbox_enabled {
-                        Style::default().fg(theme.accent)
-                    } else {
-                        Style::default().fg(theme.dimmed)
-                    },
-                ),
-            ];
-
+        if fields.sandbox != super::FieldIndices::ABSENT {
+            let mut line = checkbox_line(
+                "Sandbox:",
+                self.sandbox_enabled,
+                " Run in container",
+                self.focused_field == fields.sandbox,
+                theme,
+            );
             if self.sandbox_enabled {
-                spans.push(Span::styled(
+                line.push_span(Span::styled(
                     "  (Ctrl+P to configure)",
                     Style::default().fg(theme.dimmed),
                 ));
             }
+            ci = self.push_row(frame, &chunks, ci, fields.sandbox, line);
+        }
 
+        if fields.group != super::FieldIndices::ABSENT {
+            let group_placeholder =
+                if !self.existing_groups.is_empty() && self.focused_field == fields.group {
+                    Some("(Ctrl+P to browse groups)")
+                } else {
+                    None
+                };
             let area = chunks[ci];
-            frame.render_widget(Paragraph::new(Line::from(spans)), area);
-            self.focusable_rects.push((fields.sandbox, area));
+            render_text_field_with_ghost(
+                frame,
+                area,
+                "Group:",
+                &self.group,
+                self.focused_field == fields.group,
+                group_placeholder,
+                self.group_ghost_text(),
+                theme,
+            );
+            self.focusable_rects.push((fields.group, area));
             ci += 1;
         }
-
-        // Group (always visible, at the bottom before hints)
-        let group_placeholder =
-            if !self.existing_groups.is_empty() && self.focused_field == fields.group {
-                Some("(Ctrl+P to browse groups)")
-            } else {
-                None
-            };
-        let area = chunks[ci];
-        render_text_field_with_ghost(
-            frame,
-            area,
-            "Group:",
-            &self.group,
-            self.focused_field == fields.group,
-            group_placeholder,
-            self.group_ghost_text(),
-            theme,
-        );
-        self.focusable_rects.push((fields.group, area));
-        ci += 1;
-
-        if self.shows_prompt_line() {
-            frame.render_widget(Paragraph::new(self.prompt_line(theme)), chunks[ci]);
-            ci += 1;
-        }
+        ci += 1; // Spacer
 
         // Hints/errors (last chunk)
         let hint_chunk = ci;
@@ -599,11 +526,7 @@ impl NewSessionDialog {
             let mut hint_spans = Vec::new();
             hint_spans.push(Span::styled("Tab", Style::default().fg(theme.hint)));
             hint_spans.push(Span::raw(" next  "));
-            if has_tool_selection {
-                hint_spans.push(Span::styled("←/→", Style::default().fg(theme.hint)));
-                hint_spans.push(Span::raw(" tool  "));
-            }
-            if self.focused_field == self.path_field() {
+            if self.focused_field == fields.path {
                 if self.ghost_text().is_some() {
                     hint_spans.push(Span::styled("→", Style::default().fg(theme.hint)));
                     hint_spans.push(Span::raw(" accept  "));
@@ -624,6 +547,8 @@ impl NewSessionDialog {
                 hint_spans.push(Span::raw(" groups  "));
             }
             if self.focused_field == fields.tool {
+                hint_spans.push(Span::styled("←/→", Style::default().fg(theme.hint)));
+                hint_spans.push(Span::raw(" agent  "));
                 let last = self.available_tools.len().min(9);
                 hint_spans.push(Span::styled(
                     format!("1-{last}"),
@@ -643,7 +568,7 @@ impl NewSessionDialog {
             // about to type a path can see "you can skip this entirely with
             // Ctrl+T". When scratch is already on, the chip flips to the
             // undo verb and styles as accent so it reads as the active state.
-            let path_focused = self.focused_field == self.path_field();
+            let path_focused = self.focused_field == fields.path;
             let (scratch_key_style, scratch_label) = if self.scratch {
                 (
                     Style::default().fg(theme.accent).bold(),
@@ -657,10 +582,20 @@ impl NewSessionDialog {
             hint_spans.push(Span::styled("Ctrl+T", scratch_key_style));
             hint_spans.push(Span::raw(scratch_label));
 
-            hint_spans.push(Span::styled("Enter", Style::default().fg(theme.hint)));
-            hint_spans.push(Span::raw(" create  "));
-            hint_spans.push(Span::styled("?", Style::default().fg(theme.hint)));
-            hint_spans.push(Span::raw(" help  "));
+            let (enter, verb) = match (self.focused_field == fields.more, self.more_options) {
+                (false, _) => ("Enter", " launch  "),
+                (true, false) => ("Enter/Space", " unfold  "),
+                (true, true) => ("Enter/Space", " fold  "),
+            };
+            hint_spans.push(Span::styled(enter, Style::default().fg(theme.hint)));
+            hint_spans.push(Span::raw(verb));
+            hint_spans.push(Span::styled("Ctrl+O", Style::default().fg(theme.hint)));
+            hint_spans.push(Span::raw(" long prompt  "));
+            // On the Prompt row `?` is text.
+            if self.focused_field != fields.prompt {
+                hint_spans.push(Span::styled("?", Style::default().fg(theme.hint)));
+                hint_spans.push(Span::raw(" help  "));
+            }
             hint_spans.push(Span::styled("Esc", Style::default().fg(theme.hint)));
             hint_spans.push(Span::raw(" cancel"));
             frame.render_widget(
@@ -702,31 +637,19 @@ impl NewSessionDialog {
         }
     }
 
-    /// A blank session has no first turn to name; Ctrl+O still opens the editor.
-    fn shows_prompt_line(&self) -> bool {
-        self.prompt_origin.is_some() || !self.prompt.value().trim().is_empty()
-    }
-
-    /// The one line above the footer: where the prompt came from, or what it is.
-    fn prompt_line(&self, theme: &Theme) -> Line<'static> {
+    /// Under the From line: whose prompt this is, and the Ctrl+O editor that shows its source.
+    fn attribution_line(&self, theme: &Theme) -> Line<'static> {
         let dim = Style::default().fg(theme.dimmed);
-        let key = Style::default().fg(theme.hint);
-        let value = self.prompt.value();
-        let (text, verb) = match (&self.prompt_origin, value.trim().is_empty()) {
-            (Some(origin), false) => (
+        let Some(origin) = &self.prompt_origin else {
+            return Line::default();
+        };
+        let (text, verb) = if self.prompt.value().trim().is_empty() {
+            ("Prompt: none".to_string(), " view source")
+        } else {
+            (
                 format!("Prompt from {}, not checked by AoE", origin.provider),
                 " view or edit",
-            ),
-            (None, false) => {
-                let first = value.lines().next().unwrap_or_default();
-                let more = if value.contains('\n') {
-                    " \u{2026}"
-                } else {
-                    ""
-                };
-                (format!("Prompt: {first}{more}"), " edit")
-            }
-            (_, true) => ("Prompt: none".to_string(), " add"),
+            )
         };
         Line::from(vec![
             Span::styled(
@@ -734,17 +657,56 @@ impl NewSessionDialog {
                 dim,
             ),
             Span::styled(" \u{b7} ", dim),
-            Span::styled("Ctrl+O", key),
+            Span::styled("Ctrl+O", Style::default().fg(theme.hint)),
             Span::styled(verb, dim),
         ])
     }
 
-    fn render_profile_field(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
+    /// `▸ More options · <what differs>` folded, `▾ More options` unfolded.
+    fn more_options_line(&self, focused: bool, theme: &Theme) -> Line<'static> {
+        let label_style = if focused {
+            Style::default().fg(theme.accent).underlined()
+        } else {
+            Style::default().fg(theme.text)
+        };
+        let arrow = if self.more_options { "▾ " } else { "▸ " };
+        let mut spans = vec![
+            Span::styled(arrow, Style::default().fg(theme.dimmed)),
+            Span::styled("More options", label_style),
+        ];
+        let summary = self.folded_summary();
+        if !self.more_options && !summary.is_empty() {
+            spans.push(Span::styled(
+                format!(
+                    " \u{b7} {}",
+                    crate::tui::components::truncate_to_width(&summary, 58)
+                ),
+                Style::default().fg(theme.dimmed),
+            ));
+        }
+        Line::from(spans)
+    }
+
+    /// Draws a one-line row into the next chunk and registers it for focus.
+    fn push_row(
+        &mut self,
+        frame: &mut Frame,
+        chunks: &[Rect],
+        ci: usize,
+        field: usize,
+        line: Line<'static>,
+    ) -> usize {
+        frame.render_widget(Paragraph::new(line), chunks[ci]);
+        self.focusable_rects.push((field, chunks[ci]));
+        ci + 1
+    }
+
+    fn render_profile_field(&self, frame: &mut Frame, area: Rect, field: usize, theme: &Theme) {
         let spans = profile_cycler_spans(
             "Profile:",
             self.selected_profile(),
             self.available_profiles.len(),
-            self.focused_field == 0,
+            self.focused_field == field,
             theme,
         );
 
@@ -1445,8 +1407,8 @@ impl NewSessionDialog {
 
         let dialog_width: u16 = HELP_DIALOG_WIDTH;
         let has_profile_selection = self.has_profile_selection();
-        // Base fields: Scratch, Title, Path, YOLO, Worktree, Group + close hint
-        let base_height: u16 = 20;
+        // Base fields: Prompt, Scratch, Title, Path, More options, YOLO, Worktree, Group + close hint
+        let base_height: u16 = 26;
         let dialog_height: u16 = base_height
             + if has_profile_selection { 3 } else { 0 }
             + if has_tool_selection { 3 } else { 0 }
@@ -1475,7 +1437,7 @@ impl NewSessionDialog {
         for help in FIELD_HELP {
             let show = match help.name {
                 "Profile" => has_profile_selection,
-                "Tool" => has_tool_selection,
+                "Agent" => has_tool_selection,
                 "YOLO Mode" => !self.selected_tool_always_yolo(),
                 "Issue text" => self.has_issue_text(),
                 "Sandbox" => has_sandbox,

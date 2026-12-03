@@ -2200,7 +2200,9 @@ impl HomeView {
                 if self.is_creation_pending() {
                     self.cancel_creation();
                 } else {
-                    self.new_dialog = None;
+                    if let Some(dialog) = self.new_dialog.take() {
+                        dialog.remember_choices(None);
+                    }
                     // Backing out of `n` with a selection is the most contextual
                     // moment for the new-from-selection tip; queue it (a no-op until
                     // earned). Submit skips the pop so creation isn't interrupted and
@@ -3880,7 +3882,6 @@ impl HomeView {
                 list_profiles_for_display().unwrap_or_else(|_| vec![current_profile.clone()]);
             let mut dialog =
                 NewSessionDialog::new(tools, existing_groups, &current_profile, profiles);
-            let has_prefilled_path = prefill_path.is_some();
             if let Some(path) = prefill_path {
                 dialog.set_path(path);
             }
@@ -3894,12 +3895,6 @@ impl HomeView {
                 .and_then(|id| self.get_instance(id))
             {
                 dialog.inherit_session(inst);
-            }
-            // Skip to the title whenever the path is genuinely prefilled, inherited or
-            // borrowed, so the user lands on naming. Only an empty group leaves focus on
-            // the default cwd to be confirmed.
-            if has_prefilled_path {
-                dialog.focus_title();
             }
             self.new_dialog = Some(dialog);
             // The user just used N, so they've discovered it; suppress the tip
@@ -4182,7 +4177,6 @@ impl HomeView {
         // than the configured default; otherwise a Codex parent would land on claude.
         dialog.set_tool(&tool);
         dialog.set_fork_from(seed);
-        dialog.focus_title();
         self.new_dialog = Some(dialog);
     }
 
