@@ -577,6 +577,16 @@ impl serde::Serialize for GroupOrder<'_> {
 pub(crate) struct SessionsView {
     snapshot: Arc<crate::server::runtime::PublishedSnapshot>,
     filter: SessionFilter,
+    confined: bool,
+}
+
+impl SessionsView {
+    /// Drops everything in the envelope that describes sessions beyond the filtered rows: the
+    /// workspace, repository and group orders and the trashed count cover every session.
+    pub(crate) fn confined(mut self) -> Self {
+        self.confined = true;
+        self
+    }
 }
 
 impl serde::Serialize for SessionsView {
@@ -591,16 +601,31 @@ impl serde::Serialize for SessionsView {
             trashed_count: usize,
         }
         let rows = &self.snapshot.value.contents.sessions;
+        let contents = &self.snapshot.value.contents;
+        let (workspace_ordering, repository_order, profiles): (&[String], &[String], &[_]) =
+            if self.confined {
+                (&[], &[], &[])
+            } else {
+                (
+                    &contents.workspace_ordering,
+                    &contents.repository_order,
+                    &contents.profiles,
+                )
+            };
         Envelope {
             sessions: ScopedSessions {
                 rows,
                 filter: &self.filter,
             },
-            workspace_ordering: &self.snapshot.value.contents.workspace_ordering,
-            repository_order: &self.snapshot.value.contents.repository_order,
+            workspace_ordering,
+            repository_order,
             sidebar_view: &self.snapshot.value.contents.sidebar_view,
-            group_order: GroupOrder(&self.snapshot.value.contents.profiles),
-            trashed_count: rows.iter().filter(|row| row.trashed_at.is_some()).count(),
+            group_order: GroupOrder(profiles),
+            trashed_count: if self.confined {
+                0
+            } else {
+                rows.iter().filter(|row| row.trashed_at.is_some()).count()
+            },
         }
         .serialize(serializer)
     }
@@ -623,6 +648,7 @@ pub(crate) async fn list_sessions_envelope(
     Ok(SessionsView {
         snapshot: state.runtime.snapshot(state).await?,
         filter,
+        confined: false,
     })
 }
 
@@ -1540,6 +1566,7 @@ mod workspace_ordering_tests {
             created_without_setup: false,
             has_managed_worktree: false,
             has_cleanable_worktree: false,
+            has_worktree: false,
             tie_workdir_to_name: false,
             smart_rename: crate::session::smart_rename::SmartRenameState::Inactive,
             default_name: false,

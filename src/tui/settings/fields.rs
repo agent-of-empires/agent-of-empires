@@ -39,6 +39,7 @@ pub enum SettingsCategory {
     Hooks,
     Web,
     Acp,
+    Mcp,
     Diff,
     Logging,
     Plugins,
@@ -63,6 +64,7 @@ impl SettingsCategory {
             Self::Hooks => "Lifecycle Hooks",
             Self::Web => "Web",
             Self::Acp => "ACP",
+            Self::Mcp => "MCP",
             Self::Diff => "Diff",
             Self::Logging => "Logging",
             Self::Plugins => "Plugins",
@@ -88,6 +90,7 @@ impl SettingsCategory {
             Self::Hooks => "Lifecycle Hooks",
             Self::Web => "Web",
             Self::Acp => "Acp",
+            Self::Mcp => "Mcp",
             Self::Diff => "Diff",
             Self::Telemetry => "Telemetry",
             Self::Logging => "Logging",
@@ -1497,6 +1500,25 @@ mod tests {
         assert!(rows[find(&rows, "__section.Keybinds")]
             .description
             .contains("strict"));
+    }
+
+    #[test]
+    fn mcp_tab_lists_its_global_only_field_under_global_scope_only() {
+        let profile = ProfileConfig::default();
+        assert_eq!(
+            idents(&build(
+                SettingsCategory::Mcp,
+                SettingsScope::Global,
+                &profile
+            )),
+            ["mcp.enabled"]
+        );
+        for scope in [SettingsScope::Profile, SettingsScope::Repo] {
+            assert!(
+                build(SettingsCategory::Mcp, scope, &profile).is_empty(),
+                "{scope:?}"
+            );
+        }
     }
 
     #[test]

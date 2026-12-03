@@ -13,9 +13,15 @@ import type { SessionResponse } from "../lib/types";
  * The list omits the trash, but a trashed session still owns its drafts, comments and layout. When the trash is not
  * empty the ids therefore come from one complete `state=all` snapshot: two scoped reads could straddle a
  * restore and miss the session in both. A failed read skips the sweep. The locally known ids are added after
- * that read, so a session created meanwhile is not swept.
+ * that read, so a session created meanwhile is not swept. A failed first session list settles as loaded with no
+ * sessions, so `error` holds the sweep back.
  */
-export function useOrphanSweep(sessions: SessionResponse[], sessionsLoaded: boolean, trashedCount: number) {
+export function useOrphanSweep(
+  sessions: SessionResponse[],
+  sessionsLoaded: boolean,
+  error: boolean,
+  trashedCount: number,
+) {
   const swept = useRef(false);
   const latest = useRef(sessions);
   useEffect(() => {
@@ -23,7 +29,7 @@ export function useOrphanSweep(sessions: SessionResponse[], sessionsLoaded: bool
   }, [sessions]);
   useEffect(() => {
     /* eslint-disable react-you-might-not-need-an-effect/no-event-handler -- one-shot when the first list settles */
-    if (swept.current || !sessionsLoaded) return;
+    if (swept.current || !sessionsLoaded || error) return;
     swept.current = true;
     const hasTrash = trashedCount > 0;
     void (async () => {
@@ -40,5 +46,5 @@ export function useOrphanSweep(sessions: SessionResponse[], sessionsLoaded: bool
       sweepOrphanDiffScopes(ids);
     })();
     /* eslint-enable react-you-might-not-need-an-effect/no-event-handler */
-  }, [sessionsLoaded, sessions, trashedCount]);
+  }, [sessionsLoaded, error, sessions, trashedCount]);
 }

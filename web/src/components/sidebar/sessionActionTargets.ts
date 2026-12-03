@@ -57,7 +57,8 @@ const ELIGIBLE: Record<SessionAction, (s: SessionResponse, archived: boolean) =>
   start: (s, archived) => s.status === "Stopped" && !archived && !s.trashed_at,
   recreateContainer: canRecreateContainer,
   fork: (s) => isStructured(s) && !!s.acp_session_id && !!s.acp_can_fork,
-  switchAgent: isStructured,
+  // A terminal row restarts on the new tool through the Daemon, so it is not offered once sunk (#4033).
+  switchAgent: (s, archived) => isStructured(s) || (!archived && !s.trashed_at),
   // A running failover is already swapping the account, so a manual restart would race it.
   switchAccount: (s, archived) => isStructured(s) && !archived && !s.trashed_at && !s.rate_limit_failover_to,
   switchView: (s) => isStructured(s) || (!!s.acp_capable && !s.structured_view_off),

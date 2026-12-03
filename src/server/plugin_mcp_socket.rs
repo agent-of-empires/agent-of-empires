@@ -515,7 +515,7 @@ mod linux {
             assert!(!head.contains("x-evil"), "{head}");
         }
 
-        /// `/mcp` stays off: the socket serves plugins regardless of `web.mcp_enabled`.
+        /// `/mcp` stays off: the socket serves plugins regardless of `mcp.enabled`.
         fn state(prior: Vec<Instance>, cityhall: bool) -> (Arc<AppState>, Arc<McpSessionSecret>) {
             let dir = tempfile::tempdir().unwrap();
             let secret =
@@ -526,7 +526,7 @@ mod linux {
                 Vec::new(),
                 Some(TOKEN.to_string()),
                 |state| {
-                    state.web_config.mcp_enabled = false;
+                    state.mcp_config.enabled = false;
                     state.mcp_session_secret = Some(secret.clone());
                     state.cityhall_mode = cityhall;
                 },

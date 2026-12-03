@@ -435,8 +435,8 @@ async fn config(profile: &str) -> Result<()> {
     }
     let entry = client_entry(&super::serve::read_serve_urls())?;
     let configured = crate::session::config::profile_config::resolve_config_or_warn(profile)
-        .web
-        .mcp_enabled;
+        .mcp
+        .enabled;
     match probe_mcp(&entry).await {
         RouteProbe::Rejected(status) => bail!(rejected_message(&entry, status)),
         RouteProbe::PlaintextRefused => bail!(plaintext_refused_message(&entry)),
@@ -523,7 +523,7 @@ fn unsupported_auth(launch: &ServeLaunch) -> Option<String> {
 enum RouteProbe {
     /// The route exists and accepted the credential.
     Served,
-    /// The daemon has no `/mcp` route: it started with `web.mcp_enabled` off.
+    /// The daemon has no `/mcp` route: it started with `mcp.enabled` off.
     Absent,
     /// The daemon refused the credential the entry carries.
     Rejected(reqwest::StatusCode),
@@ -578,7 +578,7 @@ async fn probe_mcp(entry: &ClientEntry) -> RouteProbe {
     }
 }
 
-/// The stderr note for a probe result, given the `web.mcp_enabled` value in `config.toml`.
+/// The stderr note for a probe result, given the `mcp.enabled` value in `config.toml`.
 /// The daemon reads that setting only at startup, so the two can disagree until a restart.
 fn route_notice(probe: &RouteProbe, configured: bool) -> Option<String> {
     match (probe, configured) {
@@ -586,32 +586,32 @@ fn route_notice(probe: &RouteProbe, configured: bool) -> Option<String> {
         | (RouteProbe::Rejected(_), _)
         | (RouteProbe::PlaintextRefused, _) => None,
         (RouteProbe::Served, false) => Some(
-            "note: the running daemon serves /mcp, but config.toml now turns web.mcp_enabled \
+            "note: the running daemon serves /mcp, but config.toml now turns mcp.enabled \
              off, so the route goes away at the next daemon restart."
                 .into(),
         ),
         (RouteProbe::Absent, true) => Some(
             "warning: the running daemon does not serve /mcp. It started before \
-             web.mcp_enabled was turned on, and reads the setting only at startup.\n\
+             mcp.enabled was turned on, and reads the setting only at startup.\n\
              Apply it with: aoe serve --restart"
                 .into(),
         ),
         (RouteProbe::Absent, false) => Some(
-            "warning: the running daemon does not serve /mcp because web.mcp_enabled is off.\n\
-             Turn it on in Settings or set `[web] mcp_enabled = true` in config.toml, then \
+            "warning: the running daemon does not serve /mcp because mcp.enabled is off.\n\
+             Turn it on in Settings or set `[mcp] enabled = true` in config.toml, then \
              run: aoe serve --restart"
                 .into(),
         ),
         (RouteProbe::RateLimited, configured) => Some(format!(
             "warning: the daemon is rate-limiting authentication from this address after \
              repeated failed attempts, so this command could not confirm it serves /mcp. \
-             config.toml has web.mcp_enabled {}, which the daemon applies only at startup.\n\
+             config.toml has mcp.enabled {}, which the daemon applies only at startup.\n\
              Wait for the lockout to clear (up to 15 minutes), then run aoe mcp config again.",
             if configured { "on" } else { "off" }
         )),
         (RouteProbe::Unverified, configured) => Some(format!(
             "warning: could not confirm that the daemon serves /mcp. config.toml has \
-             web.mcp_enabled {}, which the daemon applies only at startup.",
+             mcp.enabled {}, which the daemon applies only at startup.",
             if configured { "on" } else { "off" }
         )),
     }
@@ -930,7 +930,7 @@ mod tests {
         assert!(on_since.contains("started before"), "{on_since}");
         assert!(on_since.contains("aoe serve --restart"), "{on_since}");
         let off = notice(RouteProbe::Absent, false);
-        assert!(off.contains("web.mcp_enabled is off"), "{off}");
+        assert!(off.contains("mcp.enabled is off"), "{off}");
         assert!(off.contains("aoe serve --restart"), "{off}");
         let unknown = notice(RouteProbe::Unverified, true);
         assert!(unknown.contains("could not confirm"), "{unknown}");

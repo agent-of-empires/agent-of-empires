@@ -52,14 +52,14 @@ describe("Session menu tiers", () => {
         [{ status: "Idle" }],
         {},
         "Idle · Terminal view",
-        `${quick} | rename | stop | ${more} edit-group add-project | ${tail}`,
+        `${quick} | rename | stop | ${more} switch-agent | edit-group add-project | ${tail}`,
       ],
       [
         "stopped",
         [{ status: "Stopped" }],
         {},
         "Stopped · Terminal view",
-        `${quick} | rename | start | ${more} edit-group add-project | ${tail}`,
+        `${quick} | rename | start | ${more} switch-agent | edit-group add-project | ${tail}`,
       ],
       // Recreate container sits last in More, after its own separator.
       [
@@ -67,7 +67,7 @@ describe("Session menu tiers", () => {
         [{ status: "Running", is_sandboxed: true }],
         {},
         "Running · Terminal view",
-        `${quick} | rename | stop | ${more} edit-group add-project | recreate-container | ${tail}`,
+        `${quick} | rename | stop | ${more} switch-agent | edit-group add-project | recreate-container | ${tail}`,
       ],
       [
         "structured, can fork",
@@ -85,7 +85,7 @@ describe("Session menu tiers", () => {
         ],
         {},
         "2 Sessions",
-        `${quick} | rename | stop | ${more} edit-group add-project | ${tail}`,
+        `${quick} | rename | stop | ${more} switch-agent | edit-group add-project | ${tail}`,
       ],
       // Read-only hides every write action and leaves no stray separator; the window entries stay.
       ["read-only", [{ status: "Idle" }], { readOnly: true }, "Idle · Terminal view", `${more} notify`],

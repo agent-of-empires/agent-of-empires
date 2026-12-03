@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import type { ReactNode, RefObject } from "react";
 import { House } from "lucide-react";
 import { TOUR_ANCHORS, tourAnchor } from "../../lib/tourSteps";
 import type { SidebarGroupBy, SidebarSort } from "../../lib/sidebarView";
@@ -30,6 +30,7 @@ export function SidebarToolbar({
   filterOpen,
   filterActive,
   onToggleFilter,
+  viewTriggerRef,
   headingAnchored = false,
   phoneMenu,
   onHome,
@@ -55,6 +56,7 @@ export function SidebarToolbar({
   /** A filter applies while its panel is closed, such as Needs you. */
   filterActive: boolean;
   onToggleFilter: () => void;
+  viewTriggerRef?: RefObject<HTMLButtonElement | null>;
   /** The title carries the tour's sidebar step, for a list that fills the screen. */
   headingAnchored?: boolean;
   /** The app's ⋯, which a phone's title row carries. */
@@ -113,6 +115,7 @@ export function SidebarToolbar({
             facetsActive={facetsActive}
             facetOpen={facetOpen}
             onToggleFacets={onToggleFacets}
+            triggerRef={viewTriggerRef}
           />
           {phoneMenu && <div className="md:hidden ml-2">{phoneMenu}</div>}
         </>

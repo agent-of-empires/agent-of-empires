@@ -1069,7 +1069,7 @@ fn event_kind(json: &str) -> &str {
 }
 
 #[cfg(test)]
-pub(super) mod test_support {
+pub(crate) mod test_support {
     use super::*;
     use tempfile::TempDir;
 
@@ -1154,7 +1154,7 @@ pub(super) mod test_support {
     }
 
     // Stored projection data only; no runtime Native capability is constructed.
-    pub(in crate::acp::event_store) fn record_projection(
+    pub(crate) fn record_projection(
         store: &EventStore,
         session_id: &str,
         first_seq: u64,
