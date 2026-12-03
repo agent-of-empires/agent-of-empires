@@ -10,8 +10,7 @@ import { TerminalTypingBar } from "./TerminalTypingBar";
 import { ArrowJoystick } from "./ArrowJoystick";
 import { useWebSettings } from "../hooks/useWebSettings";
 import { invalidateRetainedImeContext, resetHiddenInput } from "../lib/mobileKeyboardProxy";
-import { isSecretPrompt } from "../lib/secretPrompt";
-import { stripAnsi } from "../lib/ansi";
+import { isSecretPromptAt } from "../lib/secretPrompt";
 import { cursorLineIndex } from "../lib/liveMouse";
 import { EMPTY_TYPED_LINE, typedLineEventForKeys, typedLineReducer } from "../lib/typedLine";
 import { TerminalConnectionBanners } from "./TerminalConnectionBanners";
@@ -157,16 +156,20 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     setTypedFor(typedScope);
     onTyped({ type: "clear" });
   }
-  // A password prompt on the cursor row hides the bar's copy of the line. A frame without a reliable cursor keeps
+  // A password prompt ending at the cursor hides the bar's copy of the line. A frame without a reliable cursor keeps
   // the last answer, so a prompt stays masked until a frame shows it gone.
   const frame = live.state.frame;
   const frameRows = frame?.cursor ? (frame.lines ?? frameLines(frame.content)) : null;
-  const cursorRow =
-    frame?.cursor && frameRows
-      ? (frameRows[cursorLineIndex(frameRows.length, frame.rows, frame.cursor.y)] ?? "")
-      : null;
   const [secretPrompt, setSecretPrompt] = useState(false);
-  const atSecretPrompt = cursorRow === null ? secretPrompt : isSecretPrompt(stripAnsi(cursorRow));
+  const atSecretPrompt =
+    frame?.cursor && frameRows
+      ? isSecretPromptAt(
+          frameRows,
+          frame.wrapped,
+          cursorLineIndex(frameRows.length, frame.rows, frame.cursor.y),
+          typedLine,
+        )
+      : secretPrompt;
   if (atSecretPrompt !== secretPrompt) {
     setSecretPrompt(atSecretPrompt);
     onTyped({ type: "mask", on: atSecretPrompt });

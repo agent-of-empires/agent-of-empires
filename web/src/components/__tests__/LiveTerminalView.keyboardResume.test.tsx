@@ -402,19 +402,19 @@ describe("LiveTerminalView typing bar", () => {
   });
 });
 
-/** A one-screen frame whose cursor sits at the end of `row`, the last line. */
-function frameAt(row: string, cursor = true): LiveFrame {
-  const lines = ["$ ssh build-01", row];
+/** A one-screen frame whose cursor sits at the end of `row`, the last line; `wrapAt` soft-wraps `row` there. */
+function frameAt(row: string, cursor = true, wrapAt?: number): LiveFrame {
+  const lines = ["$ ssh build-01", ...(wrapAt ? [row.slice(0, wrapAt), row.slice(wrapAt)] : [row])];
   return {
     content: lines.join("\n") + "\n",
     lines,
     rows: lines.length,
     history: 0,
-    cursor: cursor ? { x: row.length, y: lines.length - 1 } : null,
+    cursor: cursor ? { x: lines.at(-1)!.length, y: lines.length - 1 } : null,
     altScreen: false,
     mouse: false,
     mouseSgr: false,
-    wrapped: [],
+    wrapped: wrapAt ? [1] : [],
   } as unknown as LiveFrame;
 }
 
@@ -462,6 +462,39 @@ describe("LiveTerminalView typing bar at a password prompt", () => {
     expect(input.value, "leaving drops the textarea's copy").toBe(HIDDEN_INPUT_SENTINEL);
     typed({ type: "edit", deleted: 0, data: "ls" });
     expect(line()).toBe("ls");
+  });
+
+  it("judges the whole wrapped line at the cursor, and not what the bar shows as typed", async () => {
+    const view = () => (
+      <LiveTerminalView
+        readOnly={false}
+        session={makeSession({ status: "Running" })}
+        surface="paired-host"
+        terminalIndex={0}
+      />
+    );
+    const { rerender } = render(view());
+    const bar = await screen.findByRole("button", { name: "Message row title" });
+    act(() => bar.click());
+    const line = () => screen.queryByTestId("terminal-typing-line")?.textContent;
+    const typed = (data: string) => act(() => terminal.onTyped({ type: "edit", deleted: 0, data }));
+    const cases: [string, string, number | undefined, string][] = [
+      [
+        "a prompt wrapped over two rows",
+        "Enter passphrase for key '/home/kate/.ssh/id_ed25519':",
+        40,
+        "Hidden while a password is typed",
+      ],
+      ["a typed line ending in password:", "$ echo password:", undefined, "echo password:"],
+    ];
+    for (const [name, row, wrapAt, shown] of cases) {
+      live.frame = frameAt("$ ");
+      rerender(view());
+      typed("echo password:");
+      live.frame = frameAt(row, true, wrapAt);
+      rerender(view());
+      expect(line(), name).toBe(shown);
+    }
   });
 
   it.each([
