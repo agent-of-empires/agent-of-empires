@@ -60,7 +60,7 @@ test.describe("Command palette", () => {
     await page.goto("/");
     await page.getByTestId("sidebar-new-session").first().click();
     await expect(page.getByRole("heading", { name: "New session" })).toBeVisible();
-    await page.getByPlaceholder("Type to filter...").click();
+    await page.getByTestId("session-wizard").getByLabel("Prompt", { exact: true }).click();
     await page.keyboard.press("ControlOrMeta+k");
     await expect(page.getByPlaceholder("Search actions, sessions, settings…")).toBeVisible();
   });

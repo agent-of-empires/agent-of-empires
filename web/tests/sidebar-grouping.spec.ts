@@ -195,7 +195,7 @@ test.describe("sidebar group header + (#5498)", () => {
       .click();
 
     const w = wizard(page);
-    await expect(w.getByTestId("wizard-project-row")).toContainText("/tmp/remembered");
+    await expect(w.getByTestId("wizard-project-row")).toHaveAttribute("title", "/tmp/remembered");
     await launch(page);
     await expect.poll(() => created.length).toBe(1);
     expect(created[0]).toMatchObject({ path: "/tmp/remembered", group: "feature" });

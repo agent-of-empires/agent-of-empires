@@ -29,7 +29,7 @@ test.describe("essentials", () => {
   test("the form shows one row per field; worktree details open in a panel", async ({ page }) => {
     await startWizard(page, WORKTREE_ON);
     const w = wizard(page);
-    await expect(w.getByTestId("wizard-project-row")).toContainText("/tmp/example");
+    await expect(w.getByTestId("wizard-project-row")).toHaveAttribute("title", "/tmp/example");
     await expect(w.getByPlaceholder("Auto-generated if empty")).toHaveValue("");
     await expect(w.getByTestId("wizard-agent-row")).toContainText("claude");
     await expect(wizard(page).getByRole("radio", { name: "Structured view" })).toHaveAttribute("aria-checked", "true");
@@ -98,10 +98,10 @@ test.describe("essentials", () => {
     await groupHeader.getByRole("button", { name: /New session in /i }).click();
     await expect(page.getByRole("heading", { name: "New session" })).toBeVisible();
     // Scoped: the sidebar row behind the modal shows the same path.
-    await expect(wizard(page).getByTestId("wizard-project-row")).toContainText("/tmp/example");
+    await expect(wizard(page).getByTestId("wizard-project-row")).toHaveAttribute("title", "/tmp/example");
     await expect(wizard(page).getByRole("button", { name: /Launch session/ })).toBeEnabled();
-    // Like the TUI, a known project skips straight to the title.
-    await expect(wizard(page).getByPlaceholder("Auto-generated if empty")).toBeFocused();
+    // The prompt takes focus even with More options unfolded.
+    await expect(wizard(page).getByLabel("Prompt", { exact: true })).toBeFocused();
   });
 
   test("wizard overlay outranks the z-50 tooltip layer on mobile", async ({ page }) => {
@@ -140,7 +140,7 @@ test.describe("modal focus", () => {
       .getByRole("button", { name: /New session in /i });
     await opener.click();
     const w = wizard(page);
-    await expect(w.getByPlaceholder("Auto-generated if empty")).toBeFocused();
+    await expect(w.getByLabel("Prompt", { exact: true })).toBeFocused();
     const insideWizard = () => page.evaluate(() => !!document.activeElement?.closest('[data-testid="session-wizard"]'));
 
     // Focus left behind the overlay enters the wizard on Tab.
@@ -291,6 +291,7 @@ test.describe("mobile", () => {
     await page.goto("/");
     await expect(page.getByTestId("sidebar-session-row").first()).toBeAttached();
     await openWizard(page);
+    await openPanel(page, "Project");
     const box = (await wizard(page).boundingBox())!;
     expect(box.y).toBeGreaterThanOrEqual(0);
     await expect(wizard(page).getByRole("button", { name: "Done" })).toBeInViewport();
@@ -369,7 +370,7 @@ test.describe("agents and presets", () => {
     await page.reload();
     await openWizard(page);
     // The launched project is remembered too, so the form opens directly.
-    await expect(wizard(page).getByTestId("wizard-project-row")).toContainText("/tmp/example");
+    await expect(wizard(page).getByTestId("wizard-project-row")).toHaveAttribute("title", "/tmp/example");
     await expect(wizard(page).getByTestId("wizard-agent-row")).toContainText("codex");
   });
 
