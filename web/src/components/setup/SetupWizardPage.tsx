@@ -423,9 +423,9 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
                 scratch={scratch}
                 hooksApproved={status.agent_hooks_acknowledged}
                 onAllowHooks={async () => {
-                  if (!(await approveAgentHooks())) return false;
-                  await refresh();
-                  return true;
+                  const error = await approveAgentHooks();
+                  if (error === null) await refresh();
+                  return error;
                 }}
               />
             )}

@@ -40,8 +40,8 @@ fn print_status(profile: &str) -> Result<()> {
         println!("Agent hooks: approved for this installation");
     } else {
         println!("Agent hooks: not approved");
-        println!("  Run `aoe hooks approve` to let AoE write them, or accept the");
-        println!("  dialog the TUI shows when you create a host session.");
+        println!("  Run `aoe hooks approve`, answer the `aoe serve` prompt, or click Allow");
+        println!("  in the TUI or web dashboard when a launch asks.");
     }
     print_disclosure(profile);
     Ok(())
@@ -90,7 +90,7 @@ fn installs_hooks(profile: &str) -> bool {
 }
 
 /// Asks once in an interactive `aoe serve`, so a dashboard launch never stops on
-/// unapproved hooks. Enter accepts; the web can still approve later.
+/// unapproved hooks. Enter accepts; end of input declines, and the web can still approve later.
 pub fn offer_approval(profile: &str) -> Result<()> {
     use std::io::{BufRead, IsTerminal, Write};
     if !std::io::stdin().is_terminal() || approved()? || !installs_hooks(profile) {
@@ -102,7 +102,10 @@ pub fn offer_approval(profile: &str) -> Result<()> {
     );
     std::io::stdout().flush()?;
     let mut answer = String::new();
-    std::io::stdin().lock().read_line(&mut answer)?;
+    if std::io::stdin().lock().read_line(&mut answer)? == 0 {
+        println!();
+        return Ok(());
+    }
     if matches!(
         answer.trim().to_ascii_lowercase().as_str(),
         "" | "y" | "yes"
