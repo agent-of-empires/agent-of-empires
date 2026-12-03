@@ -14,6 +14,7 @@ pub mod slash;
 pub mod state;
 
 use std::io::Stdout;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -356,15 +357,12 @@ pub async fn run_for_endpoint(
     crate::tui::app::e2e_render_ack(true)?;
 
     let mut prev_wake: Option<Instant> = None;
-    let mut frame_at: Option<Instant> = None;
     loop {
         // Expire before waking: input or WS frames can starve the sleep arm.
         let expired = expire_toast(&mut state, &mut toast_deadline);
-        let working = next_frame(&mut frame_at, state.is_working());
-        let wake = next_wake(&state, toast_deadline, working);
+        let wake = next_wake(&state, toast_deadline);
         if expired || repaint_due(prev_wake, Instant::now()) {
             redraw(terminal, theme, &mut state)?;
-            frame_at = None;
         }
         prev_wake = wake;
         tokio::select! {
@@ -431,10 +429,8 @@ pub async fn run_for_endpoint(
                 }
             } => {
                 expire_toast(&mut state, &mut toast_deadline);
-                frame_at = None;
                 // A deadline that elapses during this redraw repaints next pass.
-                let working = next_frame(&mut frame_at, state.is_working());
-                prev_wake = next_wake(&state, toast_deadline, working);
+                prev_wake = next_wake(&state, toast_deadline);
                 redraw(terminal, theme, &mut state)?;
             }
         }
@@ -1123,28 +1119,28 @@ pub(super) fn handle_hover(state: &mut StructuredViewState, col: u16, row: u16) 
 /// cadence.
 pub(crate) const WORKING_FRAME: Duration = Duration::from_millis(120);
 
-/// The pending animation frame, or none when the view is idle. Reusing the
-/// stored instant keeps events that paint nothing, such as pointer motion over
-/// an unchanged target, from pushing the frame out; the caller clears it after
-/// painting one.
-pub(crate) fn next_frame(frame_at: &mut Option<Instant>, working: bool) -> Option<Instant> {
-    if !working {
-        *frame_at = None;
-        return None;
-    }
-    Some(*frame_at.get_or_insert_with(|| Instant::now() + WORKING_FRAME))
+/// Frame boundaries are counted from one origin so a pass that paints nothing,
+/// such as pointer motion over an unchanged target, hands on the boundary it
+/// found instead of scheduling one further out.
+static FRAME_ORIGIN: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+/// The next working frame after `now`.
+fn next_working_frame(now: Instant) -> Instant {
+    let windows =
+        now.saturating_duration_since(*FRAME_ORIGIN).as_millis() / WORKING_FRAME.as_millis();
+    let frames = u32::try_from(windows).unwrap_or(u32::MAX);
+    *FRAME_ORIGIN + WORKING_FRAME.saturating_mul(frames) + WORKING_FRAME
 }
 
 /// The earliest instant the view changes without an event: the toast clearing,
 /// a notice timing out, a wakeup badge changing, or the next working frame.
 /// Shared with the embedded variant.
-fn next_wake(
-    state: &StructuredViewState,
-    toast_deadline: Option<Instant>,
-    working: Option<Instant>,
-) -> Option<Instant> {
+fn next_wake(state: &StructuredViewState, toast_deadline: Option<Instant>) -> Option<Instant> {
     let notice = state.next_notice_deadline().map(Instant::from_std);
     let wakeup = state.next_wakeup_deadline().map(Instant::from_std);
+    let working = state
+        .is_working()
+        .then(|| next_working_frame(Instant::now()));
     [toast_deadline, notice, wakeup, working]
         .into_iter()
         .flatten()
@@ -2210,15 +2206,10 @@ mod tests {
     #[test]
     fn working_view_wakes_on_the_spinner_frame() {
         let mut state = test_state();
-        let mut frame_at = None;
-        assert_eq!(
-            next_frame(&mut frame_at, state.is_working()),
-            None,
-            "an idle view never wakes"
-        );
+        assert_eq!(next_wake(&state, None), None, "an idle view never wakes");
 
         state.transcript.turn_active = true;
-        let wake = next_frame(&mut frame_at, state.is_working()).expect("a working view repaints");
+        let wake = next_wake(&state, None).expect("a working view repaints");
         assert!(
             wake.saturating_duration_since(Instant::now()) <= WORKING_FRAME,
             "the spinner frame is due within one interval"
@@ -2227,29 +2218,28 @@ mod tests {
         state.transcript.turn_active = false;
         state.transcript.background_agent_active = true;
         assert!(
-            next_frame(&mut frame_at, state.is_working()).is_some(),
+            next_wake(&state, None).is_some(),
             "a background sub-agent animates too"
         );
     }
 
-    /// A pass that paints nothing, such as pointer motion over an unchanged
-    /// target, must hand on the frame it found instead of scheduling a new one.
+    /// A pass that paints nothing must hand on the boundary it found. Parking
+    /// the frame on `now` would let a stream of such passes starve the spinner.
     #[test]
-    fn an_unpainted_pass_keeps_the_pending_frame() {
-        let mut frame_at = None;
-        let first = next_frame(&mut frame_at, true).expect("working schedules a frame");
+    fn the_working_frame_stays_on_its_boundary() {
+        let origin = *FRAME_ORIGIN;
+        let boundary = origin + WORKING_FRAME * 10;
+        assert_eq!(next_working_frame(boundary), origin + WORKING_FRAME * 11);
         assert_eq!(
-            next_frame(&mut frame_at, true),
-            Some(first),
-            "the deadline does not slide"
+            next_working_frame(boundary + Duration::from_millis(119)),
+            origin + WORKING_FRAME * 11,
+            "a pass inside the window keeps the boundary"
         );
-
         assert_eq!(
-            next_frame(&mut frame_at, false),
-            None,
-            "an idle view holds no frame"
+            next_working_frame(boundary + WORKING_FRAME),
+            origin + WORKING_FRAME * 12,
+            "an elapsed window moves to the next boundary"
         );
-        assert_eq!(frame_at, None, "and forgets the one it had");
     }
 
     #[test]

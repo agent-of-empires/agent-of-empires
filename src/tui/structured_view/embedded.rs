@@ -382,8 +382,6 @@ impl Drop for RetainedView {
 pub struct EmbeddedView {
     state: StructuredViewState,
     toast_deadline: Option<Instant>,
-    /// The pending working-animation frame, cleared once a frame is painted.
-    frame_at: Option<Instant>,
     plugin_rx: tokio::sync::mpsc::Receiver<PluginPoll>,
     session_info_rx: tokio::sync::mpsc::Receiver<super::ViewSideInfo>,
     /// Preview vs. interactive. A view streams into the preview pane as soon as
@@ -406,7 +404,6 @@ impl EmbeddedView {
         let mut view = Self {
             state,
             toast_deadline: None,
-            frame_at: None,
             plugin_rx,
             session_info_rx,
             active: false,
@@ -445,7 +442,6 @@ impl EmbeddedView {
                 None,
             ),
             toast_deadline: None,
-            frame_at: None,
             plugin_rx: tokio::sync::mpsc::channel(1).1,
             session_info_rx: tokio::sync::mpsc::channel(1).1,
             active: false,
@@ -651,17 +647,14 @@ impl EmbeddedView {
 
     /// When the view next changes without an event (toast or notice expiry, or
     /// the next working frame).
-    pub fn next_deadline(&mut self) -> Option<std::time::Instant> {
-        let working = super::next_frame(&mut self.frame_at, self.state.is_working());
-        super::next_wake(&self.state, self.toast_deadline, working).map(Instant::into_std)
+    pub fn next_deadline(&self) -> Option<std::time::Instant> {
+        super::next_wake(&self.state, self.toast_deadline).map(Instant::into_std)
     }
 
-    /// Housekeeping run when [`Self::next_deadline`] passes: expire the toast,
-    /// surface the next queued plugin notification, and let the pass that paints
-    /// schedule the next working frame. Returns `true` when something visible
-    /// changed.
+    /// Housekeeping run when [`Self::next_deadline`] passes:
+    /// expire the toast and surface the next queued plugin
+    /// notification. Returns `true` when something visible changed.
     pub fn tick(&mut self) -> bool {
-        self.frame_at = None;
         super::expire_toast(&mut self.state, &mut self.toast_deadline)
     }
 
