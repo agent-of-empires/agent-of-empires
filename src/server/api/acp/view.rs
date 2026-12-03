@@ -901,6 +901,7 @@ async fn agent_terminal_plan(
             TerminalContextResume::Available
                 | TerminalContextResume::RuntimeCheckRequired
                 | TerminalContextResume::ForkPending
+                | TerminalContextResume::PreviousFailure
         );
     if !instance.acp_transcript_cli_resumable(agent) {
         return Ok(if resumes_earlier {
@@ -4894,6 +4895,16 @@ mod tests {
     #[serial_test::serial]
     async fn a_stored_conversation_the_launch_cannot_attest_switches_only_to_a_fresh_one(
     ) -> anyhow::Result<()> {
+        // The launch retries a stored ID after a failed probe, so the check does too.
+        for probe_failed in [false, true] {
+            unattested_conversation_switches_only_to_a_fresh_one(probe_failed).await?;
+        }
+        Ok(())
+    }
+
+    async fn unattested_conversation_switches_only_to_a_fresh_one(
+        probe_failed: bool,
+    ) -> anyhow::Result<()> {
         let _home = crate::session::test_support::isolate_app_dir();
         crate::session::config::update_app_state(|state| {
             state.has_acknowledged_agent_hooks = true
@@ -4913,6 +4924,9 @@ mod tests {
         row.tool = "codex".into();
         row.agent_name = Some("codex".into());
         row.agent_session_id = Some("codex-thread".into());
+        if probe_failed {
+            row.resume_probe_failed_sid = row.agent_session_id.clone();
+        }
         let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(
             crate::tmux::Session::generate_name(&row.id, &row.title),
         );
