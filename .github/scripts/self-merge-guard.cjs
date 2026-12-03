@@ -265,16 +265,10 @@ const PR_FIELDS = `
   number isDraft headRefOid author { login } labels(first: 100) { nodes { name } }
   latestReviews(first: 100) { nodes { submittedAt } }
   comments(first: 100) { nodes { ${COMMENT_TIMES} } pageInfo { hasNextPage endCursor } }
-  timelineItems(last: 1, itemTypes: [REVIEW_DISMISSED_EVENT]) { nodes { ... on ReviewDismissedEvent { createdAt } } }
-  commits(last: 1) { nodes { commit { oid
-    checkSuites(first: 50, filterBy: { appId: ${ACTIONS_APP_ID} }) { nodes {
-      workflowRun { event file { path } }
-      checkRuns(last: 1, filterBy: { checkName: "${CHECK_NAME}" }) { nodes { status startedAt } }
-    } }
-  } } }`;
+  timelineItems(last: 1, itemTypes: [REVIEW_DISMISSED_EVENT]) { nodes { ... on ReviewDismissedEvent { createdAt } } }`;
 
-function guardFacts(node) {
-  const commit = node.commits.nodes[0]?.commit;
+// Facts of PR `node`, whose head carries the Actions check suites `suites`.
+function guardFacts(node, suites = []) {
   return {
     number: node.number,
     isDraft: node.isDraft,
@@ -283,20 +277,36 @@ function guardFacts(node) {
     latestReviewAt: [...node.latestReviews.nodes.map(n => n.submittedAt), node.timelineItems.nodes[0]?.createdAt,
       ...node.comments.nodes.filter(c => actor(c.author) === CODERABBIT).map(c => c.lastEditedAt ?? c.createdAt)]
       .filter(Boolean).sort((a, b) => Date.parse(b) - Date.parse(a))[0] ?? null,
-    guardRuns: (commit?.checkSuites.nodes ?? []).flatMap(s => s.checkRuns.nodes.map(r => ({
-      ...r, headSha: commit.oid, event: s.workflowRun?.event, path: s.workflowRun?.file?.path,
+    guardRuns: suites.flatMap(s => s.checkRuns.nodes.map(r => ({
+      ...r, headSha: node.headRefOid, event: s.workflowRun?.event, path: s.workflowRun?.file?.path,
     }))),
   };
 }
 
+// Read per head: nested in a page of PRs, these suites exceed GraphQL's resource limits.
+async function headSuites(github, context, sha) {
+  const { repository } = await github.graphql(`
+    query($owner: String!, $repo: String!, $sha: GitObjectID!) {
+      repository(owner: $owner, name: $repo) { object(oid: $sha) { ... on Commit {
+        checkSuites(first: 50, filterBy: { appId: ${ACTIONS_APP_ID} }) { nodes {
+          workflowRun { event file { path } }
+          checkRuns(last: 1, filterBy: { checkName: "${CHECK_NAME}" }) { nodes { status startedAt } }
+        } }
+      } } }
+    }`, { ...context.repo, sha });
+  return repository.object?.checkSuites.nodes ?? [];
+}
+
 // guardFacts of `node` once its comments past the first page are read, so a
-// CodeRabbit summary on any page counts, as it does in issueComments.
+// CodeRabbit summary on any page counts, as it does in issueComments. A draft
+// needs no guard result, so its suites are not read.
 async function pagedGuardFacts(github, context, node) {
   const { nodes, pageInfo } = node.comments;
   const rest = pageInfo.hasNextPage
     ? await pageComments(github, context, node.number, COMMENT_TIMES, pageInfo.endCursor)
     : [];
-  return guardFacts({ ...node, comments: { nodes: [...nodes, ...rest] } });
+  const suites = node.isDraft ? [] : await headSuites(github, context, node.headRefOid);
+  return guardFacts({ ...node, comments: { nodes: [...nodes, ...rest] } }, suites);
 }
 
 async function openPrFacts(github, context) {
