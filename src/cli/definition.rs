@@ -331,7 +331,8 @@ impl Commands {
             return self;
         };
         let argv: &[&str] = match command {
-            DaemonCommands::Start => &["serve"],
+            // A service-style start, like the deprecated `--daemon`: no browser tab.
+            DaemonCommands::Start => &["serve", "--no-open"],
             DaemonCommands::Stop => &["serve", "--stop"],
             DaemonCommands::Status => &["serve", "--status"],
             DaemonCommands::Restart => &["serve", "--restart"],

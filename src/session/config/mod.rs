@@ -313,7 +313,7 @@ pub struct LoggingConfig {
         options = "file:file,stdout:stdout",
         global_only,
         advanced,
-        summary = "The console only works when you run aoe serve in a terminal. The terminal app and the background Daemon always use the file."
+        summary = "The console only works when you run aoe serve --foreground in a terminal. The terminal app and the background Daemon always use the file."
     )]
     pub output: SinkKind,
 

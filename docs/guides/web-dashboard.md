@@ -21,7 +21,7 @@ aoe serve --remote              # Remote over HTTPS (Tailscale Funnel, else Clou
 aoe serve --tailnet             # HTTPS at https://<machine>.<tailnet>.ts.net, reachable only inside your tailnet
 aoe serve --host 0.0.0.0        # LAN/VPN bind; plain-HTTP peers get 426 unless --dangerously-allow-plaintext-remote
 aoe serve --foreground          # Stay in this terminal instead of the background (--stop stops either)
-aoe daemon start                # Same; also stop, status, restart
+aoe daemon start                # Background start without opening a browser; also stop, status, restart
 aoe serve --no-open             # Do not open a browser
 aoe serve --remote --read-only  # Monitor without sending keystrokes
 ```
@@ -48,7 +48,7 @@ arriving at once. **Reconnect** retries the stream without reloading the page. A
 clear a cancelled notification choice; it is reconciled against the
 affected session's canonical mutation result.
 
-The browser does not open with `--no-open`, `--remote` or `--tailnet`, a build without the dashboard bundle, SSH without a forwarded `DISPLAY`, or a Linux/BSD host without a display server. `BROWSER` overrides that visibility check where the platform launcher supports it, not on macOS. Preview links use the same rules.
+The browser does not open with `--no-open`, the deprecated `--daemon`, `--remote` or `--tailnet`, a build without the dashboard bundle, SSH without a forwarded `DISPLAY`, or a Linux/BSD host without a display server. `BROWSER` overrides that visibility check where the platform launcher supports it, not on macOS. Preview links use the same rules.
 
 ### Private API and recovery
 
@@ -204,7 +204,7 @@ The local TUI and local `aoe acp` commands use the owner-verified Unix API, not 
 
 ### Running under systemd or launchd
 
-`aoe daemon start|stop|status|restart` are the `aoe serve`, `--stop`, `--status` and `--restart` controls. `aoe serve` starts the Daemon in the background; `--daemon` is deprecated and does nothing extra. To let the OS own the daemon instead, run `aoe serve --foreground --no-open` from a service unit, with no exposure flags. Substitute the absolute path from `command -v aoe`.
+`aoe daemon start|stop|status|restart` are the `aoe serve`, `--stop`, `--status` and `--restart` controls. `aoe serve` starts the Daemon in the background; the deprecated `--daemon` does the same without opening a browser. To let the OS own the daemon instead, run `aoe serve --foreground --no-open` from a service unit, with no exposure flags. Substitute the absolute path from `command -v aoe`.
 
 `~/.config/systemd/user/aoe.service`, enabled with `systemctl --user enable --now aoe.service`:
 
