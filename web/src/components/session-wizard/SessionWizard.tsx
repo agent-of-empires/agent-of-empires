@@ -17,6 +17,7 @@ import {
   fetchProjects,
   fetchSettings,
   createSession,
+  approveAgentHooks,
   reviewCreationTrust,
   fetchCreateBootId,
   fetchCreateProgress,
@@ -1062,6 +1063,10 @@ export function SessionWizard({
       case "try_again":
         await handleSubmit();
         return;
+      case "allow_hooks":
+        // False when a passphrase prompt opened; the box stays for the retry.
+        if (await approveAgentHooks()) await handleSubmit();
+        return;
       case "create_without_setup":
         // A new key: the server answers a reused key with the failed create's stored result.
         await handleSubmit({}, false, { skipOnCreate: true });
@@ -1090,7 +1095,7 @@ export function SessionWizard({
   const resendBlocked = (action: FailureAction) => {
     if (action === "change_image" || action === "choose_project") return false;
     // Retry checks the runtime itself, and Launch without Sandbox doesn't need it.
-    const resendsSandbox = action === "try_again" || action === "create_without_setup";
+    const resendsSandbox = action === "try_again" || action === "create_without_setup" || action === "allow_hooks";
     return !canResend || (resendsSandbox && d.sandboxEnabled && !state.dockerChecked);
   };
   const selectedAgent = agents.find((a) => a.name === d.tool);

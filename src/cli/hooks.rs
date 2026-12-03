@@ -64,6 +64,54 @@ fn approve(profile: &str) -> Result<()> {
     Ok(())
 }
 
+/// Built-in, custom and plugin-declared agents, once each.
+fn tool_names<'a>(
+    config: &'a crate::session::config::Config,
+    declared_tools: &'a [String],
+) -> Vec<&'a str> {
+    let mut names = crate::agents::agent_names();
+    names.extend(config.session.custom_agents.keys().map(String::as_str));
+    names.extend(declared_tools.iter().map(String::as_str));
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
+/// Whether any agent this profile can launch would get hooks written.
+fn installs_hooks(profile: &str) -> bool {
+    let profile = crate::session::config::effective_profile(profile);
+    let config = crate::session::config::profile_config::resolve_config_or_warn(&profile);
+    let declared_tools =
+        crate::plugin::agent_integration::hook_declaring_tools(&crate::plugin::registry());
+    collect_disclosures(&config, tool_names(&config, &declared_tools))
+        .0
+        .iter()
+        .any(|(_, disclosure)| !disclosure.settings_paths.is_empty())
+}
+
+/// Asks once in an interactive `aoe serve`, so a dashboard launch never stops on
+/// unapproved hooks. Enter accepts; the web can still approve later.
+pub fn offer_approval(profile: &str) -> Result<()> {
+    use std::io::{BufRead, IsTerminal, Write};
+    if !std::io::stdin().is_terminal() || approved()? || !installs_hooks(profile) {
+        return Ok(());
+    }
+    print!(
+        "Let aoe add status hooks to your agents' settings so it can tell when a session \
+         needs you? (`aoe hooks status` lists the files) [Y/n] "
+    );
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().lock().read_line(&mut answer)?;
+    if matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "" | "y" | "yes"
+    ) {
+        update_app_state(|state| state.has_acknowledged_agent_hooks = true)?;
+    }
+    Ok(())
+}
+
 /// The disclosure of every tool that installs hooks or declares a trust file, and
 /// the tools that resolved to no agent. A configured tool that resolves to no agent
 /// is kept by name: the user cannot otherwise tell "no extra agent" from "an agent I
@@ -111,13 +159,8 @@ fn print_disclosure(profile: &str) {
     let config = crate::session::config::profile_config::resolve_config_or_warn(&profile);
     let declared_tools =
         crate::plugin::agent_integration::hook_declaring_tools(&crate::plugin::registry());
-    let mut tool_names = crate::agents::agent_names();
-    tool_names.extend(config.session.custom_agents.keys().map(String::as_str));
-    tool_names.extend(declared_tools.iter().map(String::as_str));
-    tool_names.sort_unstable();
-    tool_names.dedup();
-
-    let (disclosures, unresolved) = collect_disclosures(&config, tool_names);
+    let (disclosures, unresolved) =
+        collect_disclosures(&config, tool_names(&config, &declared_tools));
 
     let status_hooks_active = disclosures
         .iter()

@@ -68,8 +68,12 @@ pub(crate) async fn hand_off_to_browser(profile: &str, handoff: BrowserHandoff) 
             if !profile.is_empty() {
                 command.args(["--profile", profile]);
             }
-            // The handoff opens the setup page itself.
-            command.args(["serve", "--no-open"]).status()
+            // The handoff opens the page itself, and the dashboard asks about hooks at
+            // launch, so serve neither opens a tab nor prompts.
+            command
+                .args(["serve", "--no-open"])
+                .stdin(std::process::Stdio::null())
+                .status()
         });
         match started {
             Ok(status) if status.success() => {}
