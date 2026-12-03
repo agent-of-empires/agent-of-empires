@@ -173,6 +173,7 @@ last_seen_version = "{version}"
 
         helper('ssh', SSH)
         helper('fake-agent', f"from pathlib import Path\nPath({str(root / 'agent-invoked')!r}).touch()\nraise SystemExit(99)\n")
+        helper('claude', f"import sys\nfrom pathlib import Path\nif sys.argv[1:] == ['--version']:\n    print('2.0.0 (fixture)')\nelse:\n    Path({str(root / 'agent-invoked')!r}).touch()\n    raise SystemExit(99)\n")
         helper('wl-paste', f"import sys\nfrom pathlib import Path\nwith Path({str(root / 'paste-reads')!r}).open('ab') as log: log.write(b'read\\n')\nsys.stdout.buffer.write(b'\\x89PNG\\r\\n\\x1a\\nfixture')\n")
         helper('wl-copy', f"import sys\nfrom pathlib import Path\nPath({str(root / 'copied')!r}).write_bytes(sys.stdin.buffer.read())\n")
         terminal_fixture = root / 'terminal.py'
@@ -413,7 +414,7 @@ while True:
             print('PASS: full native SSH home, session switching, dialogs/cancel, local PNG upload without Enter, selection copy, non-live clipboard gates, PTY resize, clean quit, daemon survives, no local migrations or model calls')
         except BaseException:
             print('PTY screen:\n' + screen(), file=sys.stderr)
-            print('Pane status: ' + tmux('display-message', '-p', '-t', 'fixture:0.0', '#{pane_dead}:#{pane_dead_status}'), file=sys.stderr)
+            print('Pane status: ' + tmux('display-message', '-p', '-t', 'fixture:0.0', '#{pane_dead}:#{pane_dead_status}:#{pane_dead_signal}'), file=sys.stderr)
             daemon_log.flush()
             print('Daemon log:\n' + (root / 'daemon.log').read_text()[-6000:], file=sys.stderr)
             raise
