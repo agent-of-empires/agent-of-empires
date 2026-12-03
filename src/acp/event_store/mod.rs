@@ -38,31 +38,17 @@ const NON_SUBSTANTIVE_EVENT_DISCRIMINANTS: &[&str] = &[
     "AuthStatusUpdated",
 ];
 
-/// Selects the shell starts among task starts (`recent` is the start row).
-const SHELL_START: &str =
-    "json_extract(recent.event_json, '$.BackgroundTaskStarted.workflow') IS NULL";
-const WORKFLOW_START: &str =
-    "json_extract(recent.event_json, '$.BackgroundTaskStarted.workflow') IS NOT NULL";
-
-/// Background work as its (start, end, id field, kept groups) events. Teardown
-/// and cold folds find open work by pairing them, so the retention prune pins
-/// both halves, and [`prune_completed_background_work`] drops a pair once it
-/// ends, except the newest ended starts of each kept group, so the shell panel
-/// survives a reload and workflows cannot displace shells.
-const BACKGROUND_WORK_EVENTS: &[(&str, &str, &str, &[&str])] = &[
-    (
-        "BackgroundTaskStarted",
-        "BackgroundTaskFinished",
-        "task_id",
-        &[SHELL_START, WORKFLOW_START],
-    ),
+/// Background work as its (start, end, id field) events. Teardown and cold
+/// folds find open work by pairing them, so the retention prune pins both
+/// halves, and [`prune_completed_background_work`] drops a pair once it ends.
+/// Background tasks are pruned by [`prune_background_tasks`] instead.
+const BACKGROUND_WORK_EVENTS: &[(&str, &str, &str)] = &[
     (
         "BackgroundAgentLaunched",
         "BackgroundAgentCompleted",
         "agent_id",
-        &[],
     ),
-    ("WorkflowRunStarted", "WorkflowRunFinished", "run_id", &[]),
+    ("WorkflowRunStarted", "WorkflowRunFinished", "run_id"),
 ];
 
 /// How often (in seqs) a session's completed background work is swept, which
@@ -70,8 +56,8 @@ const BACKGROUND_WORK_EVENTS: &[(&str, &str, &str, &[&str])] = &[
 const COMPLETED_WORK_SWEEP_INTERVAL: u64 = 64;
 
 /// Rows the retention prune keeps: the non-substantive events above, plus the
-/// background work events of [`BACKGROUND_WORK_EVENTS`] and a run's latest
-/// progress (one row per run, see [`replace_run_progress`]).
+/// background work and task events and a run's latest progress (one row per
+/// run, see [`replace_run_progress`]).
 const RETENTION_PINNED_EVENT_DISCRIMINANTS: &[&str] = &[
     "AvailableCommandsUpdated",
     "ModesAvailable",
@@ -542,50 +528,18 @@ fn prune_completed_background_work(
         warn!(target: "acp.event_store", "prune run progress {session_id}: {e}");
         return;
     }
-    for (start, end, id, kept_groups) in BACKGROUND_WORK_EVENTS {
+    for (start, end, id) in BACKGROUND_WORK_EVENTS {
         // An end closes only the starts before it: ids may be reused.
-        let closed = |started: &str| {
-            format!(
-                "EXISTS (
-                   SELECT 1 FROM {events} AS ended
-                   WHERE ended.session_id = ?1 AND ended.discriminant = '{end}'
-                     AND ended.seq > {started}.seq
-                     AND json_extract(ended.event_json, '$.{end}.{id}') =
-                         json_extract({started}.event_json, '$.{start}.{id}'))"
-            )
-        };
-        // Open starts are pinned, so they do not count toward the kept ones.
-        // Only an id's latest closed start counts: the fold keeps one record per id.
-        let keep = crate::acp::state::MAX_FINISHED_BACKGROUND_TASKS;
-        let kept: String = kept_groups
-            .iter()
-            .map(|group| {
-                format!(
-                    "AND started.seq NOT IN (
-                       SELECT recent.seq FROM {events} AS recent
-                       WHERE recent.session_id = ?1 AND recent.discriminant = '{start}'
-                         AND {group} AND {}
-                         AND NOT EXISTS (
-                           SELECT 1 FROM {events} AS later
-                           WHERE later.session_id = ?1 AND later.discriminant = '{start}'
-                             AND later.seq > recent.seq
-                             AND json_extract(later.event_json, '$.{start}.{id}') =
-                                 json_extract(recent.event_json, '$.{start}.{id}')
-                             AND {})
-                       ORDER BY recent.seq DESC LIMIT {keep})",
-                    closed("recent"),
-                    closed("later")
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n               ");
         let delete_started = format!(
             "DELETE FROM {events} AS started
              WHERE started.session_id = ?1 AND started.seq <= ?2
                AND started.discriminant = '{start}'
-               {kept}
-               AND {}",
-            closed("started")
+               AND EXISTS (
+                   SELECT 1 FROM {events} AS ended
+                   WHERE ended.session_id = ?1 AND ended.discriminant = '{end}'
+                     AND ended.seq > started.seq
+                     AND json_extract(ended.event_json, '$.{end}.{id}') =
+                         json_extract(started.event_json, '$.{start}.{id}'))"
         );
         let delete_ended = format!(
             "DELETE FROM {events} AS ended
@@ -605,6 +559,69 @@ fn prune_completed_background_work(
             }
         }
     }
+    if let Err(e) = prune_background_tasks(conn, schema, session_id, cutoff) {
+        warn!(target: "acp.event_store", "prune background tasks {session_id}: {e:#}");
+    }
+}
+
+/// Folds the task events up to `cutoff` with the live fold and deletes every
+/// one of them except the latest start of each task it keeps, and the finish
+/// of that run once closed, so replaying the log rebuilds the same tasks.
+fn prune_background_tasks(
+    conn: &Connection,
+    schema: &events::Schema,
+    session_id: &str,
+    cutoff: i64,
+) -> Result<()> {
+    let events = schema.events_table();
+    let task_events = "('BackgroundTaskStarted', 'BackgroundTaskFinished')";
+    let rows: Vec<(i64, String)> = conn
+        .prepare(&format!(
+            "SELECT seq, event_json FROM {events}
+             WHERE session_id = ?1 AND seq <= ?2 AND discriminant IN {task_events}
+             ORDER BY seq"
+        ))?
+        .query_map(rusqlite::params![session_id, cutoff], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut state = super::state::AcpState::default();
+    let mut starts = std::collections::HashMap::new();
+    let mut finishes = std::collections::HashMap::new();
+    for (seq, json) in rows {
+        let event = decode(&json).with_context(|| format!("decode task event {seq}"))?;
+        match &event {
+            Event::BackgroundTaskStarted { task_id, .. } => {
+                starts.insert(task_id.clone(), seq);
+                finishes.remove(task_id);
+            }
+            Event::BackgroundTaskFinished { task_id, .. }
+                if state.background_tasks.iter().any(|t| {
+                    t.task_id == *task_id && t.status == super::state::BackgroundTaskStatus::Running
+                }) =>
+            {
+                finishes.insert(task_id.clone(), seq);
+            }
+            _ => {}
+        }
+        state.apply_event(seq as u64, event)?;
+    }
+    let kept: Vec<i64> = state
+        .background_tasks
+        .iter()
+        .flat_map(|t| [starts.get(&t.task_id), finishes.get(&t.task_id)])
+        .flatten()
+        .copied()
+        .collect();
+    conn.execute(
+        &format!(
+            "DELETE FROM {events}
+             WHERE session_id = ?1 AND seq <= ?2 AND discriminant IN {task_events}
+               AND seq NOT IN (SELECT value FROM json_each(?3))"
+        ),
+        rusqlite::params![session_id, cutoff, serde_json::to_string(&kept)?],
+    )?;
+    Ok(())
 }
 
 /// A `RateLimit`'s JSON stamped as inheriting its reset, see `record_inherited_rate_limit`.
