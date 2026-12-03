@@ -1033,7 +1033,21 @@ impl NewSessionDialog {
         }
     }
 
-    #[cfg(test)]
+    /// Whether a typed prompt would go unsent: the Daemon types a first prompt only
+    /// into a terminal agent that launches its own program, never a custom command,
+    /// a shell or an override.
+    pub(super) fn prompt_undeliverable(&self) -> bool {
+        if (self.structured_enabled && self.structured_capable)
+            || self.prompt.value().trim().is_empty()
+        {
+            return false;
+        }
+        let mut probe = crate::session::Instance::new("", "/");
+        probe.tool = self.selected_tool().to_string();
+        probe.command = self.command_override.value().trim().to_string();
+        probe.expects_shell() || !probe.launches_agent_itself()
+    }
+
     pub fn selected_tool(&self) -> &str {
         self.available_tools
             .get(self.tool_index)

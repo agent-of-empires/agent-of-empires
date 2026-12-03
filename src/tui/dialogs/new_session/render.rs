@@ -324,6 +324,13 @@ impl NewSessionDialog {
         );
         let has_config =
             !self.extra_args.value().is_empty() || !self.command_override.value().is_empty();
+        // Ahead of the focus hints, which the dialog's width may clip.
+        if self.prompt_undeliverable() {
+            tool_spans.push(Span::styled(
+                "  won't receive the prompt",
+                Style::default().fg(theme.waiting),
+            ));
+        }
         tool_spans.extend(tool_row_suffix_spans(
             selected_tool,
             has_config,
