@@ -820,7 +820,14 @@ export function SettingsView({
               }
             />
             {!cityhall &&
-              (schemaGuard() ?? <PluginSettingsSections schema={schema} settings={settings} onSaveField={sendSave} />)}
+              (schemaGuard() ?? (
+                <PluginSettingsSections
+                  schema={schema}
+                  settings={settings}
+                  onSaveField={sendSave}
+                  focusRequest={focusRequest}
+                />
+              ))}
           </div>
         );
 

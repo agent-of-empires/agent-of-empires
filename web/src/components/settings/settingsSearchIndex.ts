@@ -20,9 +20,11 @@ export const SECTION_TO_TAB: Record<string, TabId> = {
   mcp: "mcp",
 };
 
-/** The tab that renders a field: its `web_tab` when the dashboard knows it, else its section's. */
+/** The tab that renders a field: its `web_tab` when the dashboard knows it, else its section's.
+ *  Virtual `plugin:<id>` sections render on the plugins tab. */
 export function tabOf(d: Pick<SettingsFieldDescriptor, "section" | "web_tab">): TabId | undefined {
-  return isTabId(d.web_tab) ? d.web_tab : SECTION_TO_TAB[d.section];
+  if (isTabId(d.web_tab)) return d.web_tab;
+  return d.section.startsWith("plugin:") ? "plugins" : SECTION_TO_TAB[d.section];
 }
 
 /** Names of `section` fields rendered on `tab`. */

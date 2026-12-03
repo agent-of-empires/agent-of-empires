@@ -64,6 +64,16 @@ describe("buildSettingsSearchIndex", () => {
     expect(index).toEqual([]);
   });
 
+  it("indexes plugin:<id> sections on the plugins tab", () => {
+    const index = settings(
+      buildSettingsSearchIndex(
+        [descriptor({ section: "plugin:demo", field: "api_url", label: "API URL" })],
+        [...SIDEBAR, tab("plugins", "Plugins")],
+      ),
+    );
+    expect(index.map((h) => `${h.section}:${h.tab}`)).toEqual(["plugin:demo:plugins"]);
+  });
+
   it("honors a known web_tab and falls back to the section tab for an unknown one", () => {
     const index = settings(
       buildSettingsSearchIndex(

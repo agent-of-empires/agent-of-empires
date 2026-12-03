@@ -50,6 +50,7 @@ const SCHEMA: SettingsFieldDescriptor[] = [
   field("telemetry", "enabled", { kind: "toggle" }, { policy: "allow" }, false),
   field("web", "auto_open_diff_pane", { kind: "toggle" }, { policy: "allow" }, false, "panels"),
   field("serve", "funnel_port", { kind: "text" }, { policy: "allow" }),
+  field("plugin:demo", "api_url", { kind: "text" }, { policy: "allow" }),
   field("status_hooks", "on_idle", { kind: "text" }, { policy: "allow" }),
 ];
 
@@ -69,7 +70,7 @@ async function render(overrides: Partial<Parameters<typeof useSettingsCommands>[
   const hook = renderHook((args: Parameters<typeof useSettingsCommands>[0]) => useSettingsCommands(args), {
     initialProps: { open: true, readOnly: false, onOpenSettingsTab, ...overrides },
   });
-  await waitFor(() => expect(hook.result.current.length).toBe(7));
+  await waitFor(() => expect(hook.result.current.length).toBe(8));
   const action = (id: string) => hook.result.current.find((a) => a.id === id);
   await waitFor(() =>
     expect(action("setting:worktree.auto_cleanup")?.subtitle).toBe(
@@ -172,6 +173,8 @@ describe("useSettingsCommands", () => {
     expect(onOpenSettingsTab).toHaveBeenCalledWith("telemetry");
     action("setting:serve.funnel_port")?.perform();
     expect(onOpenSettingsTab).toHaveBeenCalledWith("updates");
+    action("setting:plugin:demo.api_url")?.perform();
+    expect(onOpenSettingsTab).toHaveBeenCalledWith("plugins");
     expect(action("setting:status_hooks.on_idle")).toBeUndefined();
     expect(updateSettings).not.toHaveBeenCalled();
   });
