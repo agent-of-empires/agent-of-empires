@@ -1054,6 +1054,10 @@ impl Instance {
             // Nothing to re-decide, and nothing to re-derive from: the checks
             // below read the capture we deliberately did not take.
             self.detection.rule = Some("screen_unchanged");
+            // A pane that dies draws nothing, so its exited agent's footer is caught here.
+            if is_dead && !self.has_command_override() {
+                self.agent_mode = None;
+            }
             return;
         }
 
@@ -1551,6 +1555,19 @@ provider_versions = ["^18"]
             inst.agent_mode.as_deref(),
             Some("auto mode on"),
             "reachable again: the mode is still there"
+        );
+
+        // A pane that dies draws nothing new, so the poll skips the capture; the mode still goes.
+        settle(&mut inst);
+        let dead_unchanged = tmux::PaneMetadata {
+            pane_dead: true,
+            ..claude.clone()
+        };
+        poll(&mut inst, &dead_unchanged);
+        assert_eq!(
+            (inst.detection.rule, inst.agent_mode.as_deref()),
+            (Some("screen_unchanged"), None),
+            "dead without new output"
         );
 
         // A rule that says Running decides the status, not whose footer is on screen.
