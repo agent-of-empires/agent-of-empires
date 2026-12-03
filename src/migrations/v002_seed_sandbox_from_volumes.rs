@@ -179,6 +179,24 @@ fn extract_volume_to_temp(
     Ok(tmp)
 }
 
+/// Write `from` to `target` through a staged file in its directory, renamed
+/// into place once complete, so an interrupted copy leaves no partial file.
+fn publish_file(
+    from: &mut impl std::io::Read,
+    permissions: std::fs::Permissions,
+    target: &Path,
+) -> Result<()> {
+    let dir = target.parent().context("target has no parent")?;
+    let mut staged = tempfile::NamedTempFile::new_in(dir)?;
+    std::io::copy(from, &mut staged)?;
+    staged.as_file().set_permissions(permissions)?;
+    staged.as_file().sync_all()?;
+    staged
+        .persist(target)
+        .with_context(|| format!("Failed to publish {}", target.display()))?;
+    Ok(())
+}
+
 /// Merge files from src into dest, skipping files that already exist in dest.
 /// This preserves any files that sync_agent_config has already placed. An
 /// empty file is the mountpoint a store keeps for a shared credential and is
@@ -214,7 +232,8 @@ fn merge_into(src: &Path, dest: &Path, files_only: bool) -> Result<u32> {
         if metadata.is_dir() {
             count += merge_into(&entry.path(), &target, false)?;
         } else if existing.is_none_or(|m| m.is_file() && m.len() == 0) {
-            std::fs::copy(entry.path(), &target)?;
+            let mut file = std::fs::File::open(entry.path())?;
+            publish_file(&mut file, metadata.permissions(), &target)?;
             count += 1;
         }
     }
@@ -427,6 +446,36 @@ mod tests {
         assert_eq!(read("a/b/deep.txt"), "src deep");
         assert_eq!(read("both.txt"), "dest both");
         assert_eq!(merge_into(src.path(), dest.path(), false).unwrap(), 0);
+    }
+
+    struct FailingReader(bool);
+
+    impl std::io::Read for FailingReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if std::mem::replace(&mut self.0, true) {
+                return Err(std::io::Error::other("interrupted"));
+            }
+            buf[..4].copy_from_slice(b"part");
+            Ok(4)
+        }
+    }
+
+    #[test]
+    fn an_interrupted_copy_leaves_no_file_and_a_retry_fills_it() {
+        let dest = TempDir::new().unwrap();
+        let target = dest.path().join("auth.json");
+        let permissions = std::fs::Permissions::from_mode(0o600);
+
+        publish_file(&mut FailingReader(false), permissions.clone(), &target).unwrap_err();
+        assert_eq!(std::fs::read_dir(dest.path()).unwrap().count(), 0);
+
+        publish_file(&mut &b"complete"[..], permissions, &target).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "complete");
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(std::fs::read_dir(dest.path()).unwrap().count(), 1);
     }
 
     /// Puts a fake `docker` running `body` first on PATH.
