@@ -16,11 +16,9 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// and record it into [`crate::acp::option_catalog`].
 pub async fn probe_agent(agent: &str) -> anyhow::Result<bool> {
     // Registry agents only.
-    let registry = AgentRegistry::with_defaults();
-    let Some(row) = registry.resolved(agent) else {
+    let Some(mut spec) = in_proc_spec(&AgentRegistry::with_defaults(), agent) else {
         return Ok(false);
     };
-    let mut spec = row.spec.clone();
     // Absent adapter would just ENOENT at exec; skip the spawn entirely.
     if !crate::cli::acp::command_present(&spec.command) {
         return Ok(false);
@@ -69,7 +67,7 @@ pub async fn probe_agent(agent: &str) -> anyhow::Result<bool> {
         artifact_dir: None,
         proxy: None,
         degraded: None,
-        adapter_compat: row.proxy.as_ref().and_then(|proxy| proxy.adapter.clone()),
+        adapter_compat: None,
         claude_store_pin: None,
         provider_routing: Vec::new(),
         mcp_credentials: Default::default(),
@@ -103,6 +101,13 @@ pub async fn probe_agent(agent: &str) -> anyhow::Result<bool> {
     Ok(recorded)
 }
 
+/// The adapter spec to probe, or `None` for an unknown agent or one behind a proxy: the
+/// in-proc probe has no proxy, so it would report the direct adapter's catalog.
+fn in_proc_spec(registry: &AgentRegistry, agent: &str) -> Option<crate::acp::AgentSpec> {
+    let row = registry.resolved(agent)?;
+    row.proxy.is_none().then(|| row.spec.clone())
+}
+
 /// Drain events until the first non-empty `ConfigOptionsUpdated`, record it, and
 /// return `true`.
 async fn drain_first_snapshot(client: &mut AcpClient, agent: &str) -> bool {
@@ -121,4 +126,29 @@ async fn drain_first_snapshot(client: &mut AcpClient, agent: &str) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::acp::acp_client::{ProxyFailurePolicy, ProxySpec};
+
+    #[test]
+    fn proxy_row_is_not_probed_in_proc() {
+        let mut registry = AgentRegistry::with_snapshot(
+            &crate::plugin::PluginRegistry::from_test_plugins(Vec::new()),
+        );
+        assert!(in_proc_spec(&registry, "codex").is_some());
+        assert!(in_proc_spec(&registry, "no-such-agent").is_none());
+        registry.agents.get_mut("codex").unwrap().proxy = Some(ProxySpec {
+            plugin_id: "p".into(),
+            command: "/bin/proxy".into(),
+            args: Vec::new(),
+            failure_policy: ProxyFailurePolicy::Refuse,
+            display_name: "P".into(),
+            compat: Default::default(),
+            adapter: None,
+        });
+        assert!(in_proc_spec(&registry, "codex").is_none());
+    }
 }
