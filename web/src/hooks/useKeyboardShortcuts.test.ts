@@ -55,6 +55,23 @@ describe("useKeyboardShortcuts", () => {
     unmount();
   });
 
+  it.each<[string, KeyboardEventInit, ActionName | null]>([
+    ["a bare letter does nothing", { key: "n" }, null],
+    ["Escape still closes it", { key: "Escape" }, "onEscape"],
+    ["a modifier shortcut still works", { key: "k", metaKey: true, ctrlKey: true }, "onPalette"],
+  ])("inside a form that blocks bare shortcuts, %s", (_label, init, expected) => {
+    const { actions, unmount } = mount();
+    const form = document.createElement("div");
+    form.setAttribute("data-no-bare-shortcuts", "true");
+    const button = document.createElement("button");
+    form.append(button);
+    document.body.append(form);
+    dispatch(button, init);
+    for (const [name, fn] of Object.entries(actions)) expect(fn, name).toHaveBeenCalledTimes(name === expected ? 1 : 0);
+    form.remove();
+    unmount();
+  });
+
   it.each<[string, KeyboardEventInit, ActionName | null, ActionName | null]>([
     [
       "Ctrl+Alt+B toggles the right panel, not the sidebar",
