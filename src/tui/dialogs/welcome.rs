@@ -404,8 +404,8 @@ impl WelcomeDialog {
             frame.render_widget(
                 Paragraph::new(Line::from(vec![
                     Span::styled(format!("{check} "), heading(self.focus == Field::Trust)),
-                    Span::styled("Skip the \"trust this folder?\" prompt ", text),
-                    Span::styled("(in every session folder)", dim),
+                    Span::styled("Skip \"trust this folder?\" ", text),
+                    Span::styled("(every folder, runs its own hooks)", dim),
                 ])),
                 rect,
             );
