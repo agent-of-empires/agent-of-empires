@@ -65,12 +65,12 @@ fn build_steps(inputs: &SetupInputs, app: &AppStateConfig) -> Vec<SetupStep> {
     STEPS
         .iter()
         .map(|(key, required)| {
-            // A required step is only ever done by being configured.
-            let confirmed = !required && confirmed.contains(key);
+            // Confirming a required step records that the user saw it; only config sets it up.
+            let confirmed = confirmed.contains(key);
             SetupStep {
                 key: key.to_string(),
                 required: *required,
-                configured: confirmed || step_configured(key, inputs),
+                configured: (confirmed && !required) || step_configured(key, inputs),
                 confirmed,
                 skipped: skipped.contains(key),
             }
@@ -88,11 +88,22 @@ fn known_steps(stored: &[String]) -> Vec<&'static str> {
 }
 
 /// Validate a client-sent optional step key.
+fn known_step(key: &str) -> Result<String, String> {
+    STEPS
+        .iter()
+        .any(|(step, _)| *step == key)
+        .then(|| key.to_string())
+        .ok_or_else(|| format!("unknown setup step '{key}'"))
+}
+
 fn optional_step(key: &str) -> Result<String, String> {
-    match STEPS.iter().find(|(step, _)| *step == key) {
-        None => Err(format!("unknown setup step '{key}'")),
-        Some((_, true)) => Err(format!("setup step '{key}' is required")),
-        Some(_) => Ok(key.to_string()),
+    let key = known_step(key)?;
+    match STEPS
+        .iter()
+        .any(|(step, required)| *step == key && *required)
+    {
+        true => Err(format!("setup step '{key}' is required")),
+        false => Ok(key),
     }
 }
 
@@ -226,7 +237,7 @@ pub async fn patch_setup(
     let validate = |key: &Option<String>| key.as_deref().map(optional_step).transpose();
     let (skip, confirm, unskip) = match (
         validate(&patch.skip_step),
-        validate(&patch.confirm_step),
+        patch.confirm_step.as_deref().map(known_step).transpose(),
         validate(&patch.unskip_step),
     ) {
         (Ok(skip), Ok(confirm), Ok(unskip)) => (skip, confirm, unskip),
@@ -309,12 +320,17 @@ mod tests {
             setup_confirmed_steps: vec!["project".into(), "agents".into()],
             ..Default::default()
         };
-        let configured: Vec<_> = build_steps(&SetupInputs::default(), &app)
-            .into_iter()
-            .filter(|s| s.configured)
-            .map(|s| s.key)
-            .collect();
-        assert_eq!(configured, ["project"]);
+        let steps = build_steps(&SetupInputs::default(), &app);
+        let keys = |pick: fn(&SetupStep) -> bool| -> Vec<String> {
+            steps
+                .iter()
+                .filter(|s| pick(s))
+                .map(|s| s.key.clone())
+                .collect()
+        };
+        assert_eq!(keys(|s| s.configured), ["project"]);
+        // The required Agent step remembers being seen, without counting as set up.
+        assert_eq!(keys(|s| s.confirmed), ["agents", "project"]);
     }
 
     #[test]
@@ -323,6 +339,8 @@ mod tests {
         for bad in ["agents", "Project", "", "sandbox"] {
             assert!(optional_step(bad).is_err(), "{bad}");
         }
+        assert_eq!(known_step("agents"), Ok("agents".to_string()));
+        assert!(known_step("sandbox").is_err());
     }
 
     #[test]
@@ -385,6 +403,12 @@ mod tests {
             send(serde_json::json!({ "skip_step": "agents" })).await,
             StatusCode::BAD_REQUEST
         );
+        // A required step can't be skipped, but Next on it records the choice.
+        assert_eq!(
+            send(serde_json::json!({ "confirm_step": "agents" })).await,
+            StatusCode::NO_CONTENT
+        );
+        crate::session::update_app_state(|app| app.setup_confirmed_steps.clear()).unwrap();
 
         assert_eq!(
             send(serde_json::json!({ "confirm_step": "project" })).await,

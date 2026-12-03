@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { http, HttpResponse } from "msw";
 import { setupServer } from "msw/node";
 import { useSetupStatus } from "../../../hooks/useSetupStatus";
@@ -46,7 +46,7 @@ beforeEach(() => {
 });
 
 const KEYS: SetupStepKey[] = ["agents", "project", "first_session"];
-const status = (configured: SetupStepKey[] = []): SetupStatus => ({
+const status = (configured: SetupStepKey[] = [], confirmed: SetupStepKey[] = []): SetupStatus => ({
   finished: false,
   deferred: false,
   tmux: true,
@@ -56,7 +56,7 @@ const status = (configured: SetupStepKey[] = []): SetupStatus => ({
     key,
     required: key === "agents",
     configured: configured.includes(key),
-    confirmed: false,
+    confirmed: confirmed.includes(key),
     skipped: false,
   })),
 });
@@ -273,7 +273,18 @@ it.each([
   fireEvent.click(await enabled("Next"));
   await screen.findByRole("heading", { name: "Folder" });
   expect(consent).toEqual(sent);
-  expect(patches).toEqual([]);
+  // A detected agent counts as chosen only once Next is pressed on it.
+  expect(patches).toEqual([{ confirm_step: "agents" }]);
+});
+
+it.each([
+  { name: "a detected agent nobody picked yet", confirmed: [] as SetupStepKey[], heading: "Agent", note: "Required" },
+  { name: "an agent picked with Next", confirmed: ["agents"] as SetupStepKey[], heading: "Folder", note: "Done" },
+])("setup opens past Agent only for $name", async ({ confirmed, heading, note }) => {
+  renderPage(status(["agents"], confirmed));
+  expect(await screen.findByRole("heading", { name: heading, exact: true })).toBeTruthy();
+  const rail = screen.getByRole("navigation", { name: "Setup steps" });
+  expect(within(rail).getByRole("button", { name: /Agent/ }).textContent).toContain(note);
 });
 
 it("an unanswered usage-counts line rides along on the step setup opens on, until Next answers it", async () => {
@@ -284,7 +295,7 @@ it("an unanswered usage-counts line rides along on the step setup opens on, unti
       return HttpResponse.json({ enabled: true, responded: true, do_not_track: false });
     }),
   );
-  renderPage(status(["agents"]));
+  renderPage(status(["agents"], ["agents"]));
   expect(await screen.findByRole("heading", { name: "Folder" })).toBeTruthy();
   fireEvent.click(await screen.findByRole("checkbox", { name: /Share anonymous usage counts/ }));
   fireEvent.click(await enabled("Next"));
@@ -367,7 +378,7 @@ it(
       const reloadStarted = new Promise<void>((resolve) => (started = resolve));
       server.use(
         http.get("*/api/setup", () => {
-          if (++reads !== 2) return HttpResponse.json(status(["agents"]));
+          if (++reads !== 2) return HttpResponse.json(status(["agents"], ["agents"]));
           started();
           return new Promise<Response>(() => {});
         }),

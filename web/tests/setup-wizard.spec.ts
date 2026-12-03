@@ -96,13 +96,14 @@ test("a fresh install lands on /setup without the dashboard flashing first", asy
   await installSetupMocks(page);
   await page.goto("/");
   await expect(page).toHaveURL(/\/setup$/);
-  await expect(page.getByRole("heading", { name: "Folder" })).toBeVisible();
+  // An agent found on PATH isn't a choice yet, so setup opens on Agent.
+  await expect(page.getByRole("heading", { name: "Agent", exact: true })).toBeVisible();
   expect(await dashboardSeen(page)).toBe(false);
 
-  // The rail jumps to any step; Skip is hidden on the required one.
-  await page.getByRole("navigation", { name: "Setup steps" }).getByRole("button", { name: /Agent/ }).click();
-  await expect(page.getByRole("heading", { name: "Agent", exact: true })).toBeVisible();
+  // Skip is hidden on the required step, and the rail jumps to any other.
   await expect(page.getByRole("button", { name: "Skip for now" })).toHaveCount(0);
+  await page.getByRole("navigation", { name: "Setup steps" }).getByRole("button", { name: /Folder/ }).click();
+  await expect(page.getByRole("heading", { name: "Folder" })).toBeVisible();
 });
 
 test("the usage-counts line stays beside Next under a long agent list", async ({ page }) => {
@@ -144,7 +145,7 @@ test("on a phone the rail folds into a step sheet", async ({ page }) => {
   await page.setViewportSize({ width: 375, height: 812 });
   await installSetupMocks(page);
   await page.goto("/setup");
-  await expect(page.getByText("Step 2 of 3", { exact: true })).toBeVisible();
+  await expect(page.getByText("Step 1 of 3", { exact: true })).toBeVisible();
   const stepsButton = page.getByRole("button", { name: "Steps" });
   const sheet = page.getByRole("dialog", { name: "Setup steps" });
   // Escape closes the sheet and focus returns to its opener.

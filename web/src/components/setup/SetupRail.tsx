@@ -1,9 +1,9 @@
 import { Check, Minus } from "lucide-react";
 import type { SetupStep } from "../../lib/api";
-import { SETUP_STEP_INFO } from "../../lib/setup";
+import { SETUP_STEP_INFO, stepDone } from "../../lib/setup";
 
 function stepNote(step: SetupStep): { text: string; tone: string } {
-  if (step.configured) return { text: "Done", tone: "text-status-running" };
+  if (stepDone(step)) return { text: "Done", tone: "text-status-running" };
   if (step.skipped) return { text: "Skipped", tone: "text-text-dim" };
   return { text: step.required ? "Required" : "Optional", tone: "text-text-dim" };
 }
