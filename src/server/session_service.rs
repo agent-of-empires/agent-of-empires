@@ -1454,16 +1454,16 @@ impl SessionService {
             }
             None => true,
         };
-        let forwarded = if receiver_ready {
-            let eligible = matches!(
+        // A journaled prompt consumes the claim even when its receiver rotated.
+        let eligible = receiver_ready
+            && matches!(
                 published.disposition,
                 crate::acp::supervisor::PromptDisposition::Forward
-            ) && takes_default_instructions(text, synthesized, origin);
-            self.with_default_instructions(id, text, published.seq.is_some(), eligible)
-                .await
-        } else {
-            text.to_string()
-        };
+            )
+            && takes_default_instructions(text, synthesized, origin);
+        let forwarded = self
+            .with_default_instructions(id, text, published.seq.is_some(), eligible)
+            .await;
         let forwarded = forwarded.as_str();
         let outcome = if !receiver_ready {
             Err(crate::acp::supervisor::SupervisorError::spawn_cancelled(id))
@@ -4179,6 +4179,73 @@ mod tests {
             .test_flush_worker_commands(id)
             .await;
         assert_eq!(*fx.prompts.lock().unwrap(), ["one", "two"]);
+        crate::process::worker_registry::delete(id).ok();
+    }
+
+    /// A first prompt journaled before its classified receiver goes away
+    /// consumes the claim, so the retry reaches the next worker raw.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn default_instructions_consumed_when_the_receiver_goes_after_publish() {
+        use std::time::Duration;
+        let id = "receiver-lost";
+        let fx = instructions_fixture(id, false).await;
+        let published = Arc::new(tokio::sync::Barrier::new(2));
+        fx.service
+            .acp_supervisor
+            .test_gate_prompt_publish(Arc::clone(&published));
+        let send = tokio::spawn({
+            let service = Arc::clone(&fx.service);
+            async move {
+                service
+                    .send_classified_turn(
+                        &SessionCaller::User,
+                        id,
+                        SendTurnRequest {
+                            resume_authority:
+                                crate::process::worker_registry::ResumeAuthority::Automatic,
+                            text: "one",
+                            attachments: &[],
+                            woke_idle_dormant: false,
+                            prompt_ids: Vec::new(),
+                            synthesized: false,
+                            no_revive: false,
+                            origin: crate::daemon::PromptOrigin::Unknown,
+                            origin_session: None,
+                        },
+                        Some(crate::acp::supervisor::Classified {
+                            agent: "claude".into(),
+                            profile: &crate::acp::agent_profiles::CLAUDE,
+                        }),
+                    )
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(10), published.wait())
+            .await
+            .unwrap();
+        fx.service.acp_supervisor.test_remove_worker(id).await;
+        tokio::time::timeout(Duration::from_secs(10), published.wait())
+            .await
+            .unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(10), send)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(outcome, Err(ref e) if e.published()));
+        assert!(fx.prompts.lock().unwrap().is_empty());
+
+        let prompts = fx
+            .service
+            .acp_supervisor
+            .test_insert_worker_prompt_recording(id)
+            .await;
+        send_text(&fx.service, id, "one").await;
+        fx.service
+            .acp_supervisor
+            .test_flush_worker_commands(id)
+            .await;
+        assert_eq!(*prompts.lock().unwrap(), ["one"]);
         crate::process::worker_registry::delete(id).ok();
     }
 
