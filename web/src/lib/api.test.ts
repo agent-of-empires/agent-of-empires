@@ -1417,6 +1417,12 @@ describe("installAgentAdapter", () => {
     ],
     ["refusal", json({ error: "not_installable", message: "Can't." }, 400), { message: "Can't.", retry: false }],
     ["silent refusal", new Response("", { status: 500 }), { message: "Server returned 500", retry: false }],
+    [
+      "failed npm run",
+      json({ error: "install_failed", message: "npm ci failed." }, 500),
+      { message: "npm ci failed.", retry: true },
+    ],
+    ["proxy timeout", new Response("", { status: 524 }), { message: "Server returned 524", retry: true }],
   ])("maps %s", async (_name, response, expected) => {
     fetchSpy.mockResolvedValueOnce(response);
     expect(await api.installAgentAdapter("my agent")).toEqual(expected);
