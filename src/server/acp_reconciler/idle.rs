@@ -232,11 +232,9 @@ async fn persist_dormant(state: &AppState, profile: &str, id: &str, dormant: boo
 async fn awaits_background_wake(state: &AppState, id: &str) -> bool {
     let store = Arc::clone(&state.acp_event_store);
     let id = id.to_string();
-    tokio::task::spawn_blocking(move || {
-        store.latest_active_monitor(&id).is_some() || store.latest_pending_wakeup(&id).is_some()
-    })
-    .await
-    .unwrap_or(true)
+    tokio::task::spawn_blocking(move || store.awaits_background_wake(&id).unwrap_or(true))
+        .await
+        .unwrap_or(true)
 }
 
 /// Shuts down idle workers and marks them dormant so the resume pass skips
