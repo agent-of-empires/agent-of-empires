@@ -254,7 +254,7 @@ test('needsGuard', () => {
 });
 
 test('a dismissal after the guard started makes the result stale', () => {
-  const node = { number: 1, isDraft: false, headRefOid: head, commits: { nodes: [] },
+  const node = { number: 1, isDraft: false, headRefOid: head,
     latestReviews: { nodes: [{ submittedAt: '2026-12-02T01:00:00Z' }] }, comments: { nodes: [] },
     timelineItems: { nodes: [{ createdAt: '2026-12-02T03:00:00Z' }] } };
   const facts = guard.guardFacts(node);
@@ -265,7 +265,7 @@ test('a dismissal after the guard started makes the result stale', () => {
 });
 
 test('the newest review time counts even when it is not the last node', () => {
-  const node = { number: 1, isDraft: false, headRefOid: head, commits: { nodes: [] },
+  const node = { number: 1, isDraft: false, headRefOid: head,
     latestReviews: { nodes: [{ submittedAt: '2026-12-02T03:00:00Z' }, { submittedAt: '2026-12-02T01:00:00Z' }] },
     comments: { nodes: [] }, timelineItems: { nodes: [] } };
   const facts = guard.guardFacts(node);
@@ -277,7 +277,7 @@ test('the newest review time counts even when it is not the last node', () => {
 
 test('a coderabbit summary edit after the guard started makes the result stale', () => {
   const bot = { __typename: 'Bot', login: 'coderabbitai' };
-  const node = { number: 1, isDraft: false, headRefOid: head, commits: { nodes: [] }, timelineItems: { nodes: [] },
+  const node = { number: 1, isDraft: false, headRefOid: head, timelineItems: { nodes: [] },
     latestReviews: { nodes: [{ submittedAt: '2026-12-02T01:00:00Z' }] },
     comments: { nodes: [
       { author: bot, createdAt: '2026-12-01T00:00:00Z', lastEditedAt: '2026-12-02T03:00:00Z' },
@@ -394,11 +394,11 @@ test('rerun keeps a trusted guard result on the head', async () => {
       latestReviews: { nodes: latestReviewAt ? [{ submittedAt: latestReviewAt }] : [] },
       comments: { nodes: commentPages[0], pageInfo: { hasNextPage: commentPages.length > 1, endCursor: 'p1' } },
       timelineItems: { nodes: [] },
-      commits: { nodes: [{ commit: { oid: prHead, checkSuites: { nodes: checks.filter(c => !c.app && !c.posted).map(c => ({
-        workflowRun: c.run ? { event: runs[c.run].event, file: { path: runs[c.run].path } } : null,
-        checkRuns: { nodes: [{ status: c.busy ? 'IN_PROGRESS' : 'COMPLETED', startedAt }] },
-      })) } } }] },
     };
+    const suites = checks.filter(c => !c.app && !c.posted).map(c => ({
+      workflowRun: c.run ? { event: runs[c.run].event, file: { path: runs[c.run].path } } : null,
+      checkRuns: { nodes: [{ status: c.busy ? 'IN_PROGRESS' : 'COMPLETED', startedAt }] },
+    }));
     const github = {
       rest: {
         pulls: { list: () => {} },
@@ -436,7 +436,12 @@ test('rerun keeps a trusted guard result on the head', async () => {
         return checks.map(c => ({ id: c.id, app: { slug: c.app ?? 'github-actions' },
           external_id: c.posted ? 'self-merge-guard-posted' : 'job', started_at: c.started ?? '2000-01-01T00:00:00Z' }));
       },
-      graphql: async (query, { cursor }) => {
+      graphql: async (query, { cursor, sha }) => {
+        if (query.includes('object(oid:')) {
+          assert.ok(!draft, `${name}: a draft's suites are read`);
+          assert.equal(sha, prHead, name);
+          return { repository: { object: { checkSuites: { nodes: suites } } } };
+        }
         if (query.includes('comments(first: 100, after')) {
           assert.equal(cursor, 'p1');
           return { repository: { pullRequest: { comments: { nodes: commentPages.slice(1).flat(),
