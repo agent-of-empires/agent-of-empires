@@ -4327,6 +4327,7 @@ mod tests {
             host_url: Some("http://127.0.0.1:4321".into()),
             sandbox_url: None,
             sandbox_socket: None,
+            mcp: false,
             secret: secret.clone(),
         });
 

@@ -560,6 +560,28 @@ async fn actionable_cached(
 const CARGO_UPDATE_COMMAND: &str =
     "cargo install --git https://github.com/agent-of-empires/agent-of-empires aoe";
 const NIX_UPDATE_COMMAND: &str = "nix profile upgrade agent-of-empires";
+const INSTALL_SCRIPT_URL: &str =
+    "https://raw.githubusercontent.com/agent-of-empires/agent-of-empires/main/scripts/install.sh";
+
+/// The install-script line for an install of unknown origin: into the directory of
+/// `binary_path` when known, on the channel `current_version` is on.
+fn install_script_command(binary_path: Option<&Path>, current_version: &str) -> String {
+    let dir = binary_path
+        .and_then(Path::parent)
+        .map(|dir| {
+            format!(
+                "INSTALL_DIR={} ",
+                shell_words::quote(&dir.display().to_string())
+            )
+        })
+        .unwrap_or_default();
+    let channel = if crate::update::is_nightly(current_version) {
+        " -s -- --channel nightly"
+    } else {
+        ""
+    };
+    format!("curl -fsSL {INSTALL_SCRIPT_URL} | {dir}bash{channel}")
+}
 
 /// How this install updates, as `/api/system/update-status` reports it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -596,34 +618,98 @@ impl InstallKind {
     }
 }
 
-static INSTALL_KIND: tokio::sync::OnceCell<InstallKind> = tokio::sync::OnceCell::const_new();
+/// The running binary's install as detected once: its kind plus what the kind alone can't say,
+/// which Homebrew owns it and where an unrecognised binary lives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedInstall {
+    pub kind: InstallKind,
+    brew: Option<PathBuf>,
+    binary_path: Option<PathBuf>,
+}
 
-/// The running binary's install method, detected once per process (it shells out to `brew`).
+impl From<&InstallMethod> for DetectedInstall {
+    fn from(method: &InstallMethod) -> Self {
+        let (brew, binary_path) = match method {
+            InstallMethod::Homebrew { brew } => (Some(brew.clone()), None),
+            InstallMethod::Unknown { binary_path } => (None, Some(binary_path.clone())),
+            _ => (None, None),
+        };
+        DetectedInstall {
+            kind: InstallKind::from(method),
+            brew,
+            binary_path,
+        }
+    }
+}
+
+impl DetectedInstall {
+    fn unknown() -> Self {
+        DetectedInstall {
+            kind: InstallKind::Unknown,
+            brew: None,
+            binary_path: None,
+        }
+    }
+
+    /// What to run on the Daemon's machine to update while update checks are off, where a bare
+    /// `aoe update` finds nothing to do. It targets this install: its own `brew`, its own
+    /// directory, the channel it is on.
+    pub fn update_command_without_checks(&self, current_version: &str) -> String {
+        let nightly = crate::update::is_nightly(current_version);
+        match self.kind {
+            InstallKind::Release if nightly => "aoe update --channel nightly".to_string(),
+            InstallKind::Release => "aoe update --channel stable".to_string(),
+            InstallKind::Homebrew => {
+                let brew = self.brew.as_deref().unwrap_or(Path::new("brew"));
+                format!(
+                    "{} upgrade aoe",
+                    shell_words::quote(&brew.display().to_string())
+                )
+            }
+            InstallKind::Cargo => CARGO_UPDATE_COMMAND.to_string(),
+            InstallKind::Nix => NIX_UPDATE_COMMAND.to_string(),
+            InstallKind::Unknown => {
+                install_script_command(self.binary_path.as_deref(), current_version)
+            }
+        }
+    }
+}
+
+static INSTALL: tokio::sync::OnceCell<DetectedInstall> = tokio::sync::OnceCell::const_new();
+
+/// The running binary's install, detected once per process (it shells out to `brew`).
 /// A detection error counts as unknown.
-pub async fn install_kind() -> InstallKind {
-    install_kind_detached(&INSTALL_KIND, || {
-        detect_install_method().map_or(InstallKind::Unknown, |method| InstallKind::from(&method))
+pub async fn detected_install() -> DetectedInstall {
+    detect_once(&INSTALL, || {
+        detect_install_method().map_or_else(
+            |_| DetectedInstall::unknown(),
+            |m| DetectedInstall::from(&m),
+        )
     })
     .await
 }
 
+pub async fn install_kind() -> InstallKind {
+    detected_install().await.kind
+}
+
 /// In its own task for the same reason as [`actionable_detached`]: a dropped request must not
 /// abandon a detection that is already running.
-async fn install_kind_detached(
-    cell: &'static tokio::sync::OnceCell<InstallKind>,
-    detect: impl FnOnce() -> InstallKind + Send + 'static,
-) -> InstallKind {
+async fn detect_once(
+    cell: &'static tokio::sync::OnceCell<DetectedInstall>,
+    detect: impl FnOnce() -> DetectedInstall + Send + 'static,
+) -> DetectedInstall {
     tokio::spawn(async move {
-        *cell
-            .get_or_init(|| async {
-                tokio::task::spawn_blocking(detect)
-                    .await
-                    .unwrap_or(InstallKind::Unknown)
-            })
-            .await
+        cell.get_or_init(|| async {
+            tokio::task::spawn_blocking(detect)
+                .await
+                .unwrap_or_else(|_| DetectedInstall::unknown())
+        })
+        .await
+        .clone()
     })
     .await
-    .unwrap_or(InstallKind::Unknown)
+    .unwrap_or_else(|_| DetectedInstall::unknown())
 }
 
 /// `brew` is the install's own Homebrew, so a second prefix on PATH is never updated instead.
@@ -683,10 +769,11 @@ fn print_cargo_refusal() {
 }
 
 fn unknown_refusal_message(binary_path: &Path) -> String {
+    let line = install_script_command(Some(binary_path), env!("CARGO_PKG_VERSION"));
     format!(
         "Couldn't determine how aoe was installed at {}.\n\
          Reinstall with:\n\
-         \n    curl -fsSL https://raw.githubusercontent.com/agent-of-empires/agent-of-empires/main/scripts/install.sh | bash\n",
+         \n    {line}\n",
         binary_path.display()
     )
 }
@@ -897,6 +984,101 @@ mod tests {
         );
     }
 
+    #[test]
+    fn checks_off_command_targets_the_detected_install() {
+        let stable = "1.2.3";
+        let nightly = "1.2.3-nightly.20261203";
+        let fetch = "curl -fsSL https://raw.githubusercontent.com/agent-of-empires/agent-of-empires/main/scripts/install.sh";
+        let cases = [
+            (
+                InstallMethod::Tarball {
+                    binary_path: PathBuf::from("/home/u/.local/bin/aoe"),
+                },
+                "aoe update --channel stable",
+                "aoe update --channel nightly",
+            ),
+            (
+                InstallMethod::Homebrew {
+                    brew: PathBuf::from("/usr/local/bin/brew"),
+                },
+                "/usr/local/bin/brew upgrade aoe",
+                "/usr/local/bin/brew upgrade aoe",
+            ),
+            (
+                InstallMethod::Homebrew {
+                    brew: PathBuf::from("brew"),
+                },
+                "brew upgrade aoe",
+                "brew upgrade aoe",
+            ),
+            (
+                InstallMethod::Cargo,
+                CARGO_UPDATE_COMMAND,
+                CARGO_UPDATE_COMMAND,
+            ),
+            (InstallMethod::Nix, NIX_UPDATE_COMMAND, NIX_UPDATE_COMMAND),
+            (
+                InstallMethod::Unknown {
+                    binary_path: PathBuf::from("/opt/aoe/bin/aoe"),
+                },
+                &format!("{fetch} | INSTALL_DIR=/opt/aoe/bin bash"),
+                &format!("{fetch} | INSTALL_DIR=/opt/aoe/bin bash -s -- --channel nightly"),
+            ),
+            (
+                InstallMethod::Unknown {
+                    binary_path: PathBuf::from("/opt/my aoe/aoe"),
+                },
+                &format!("{fetch} | INSTALL_DIR='/opt/my aoe' bash"),
+                &format!("{fetch} | INSTALL_DIR='/opt/my aoe' bash -s -- --channel nightly"),
+            ),
+        ];
+        for (method, on_stable, on_nightly) in cases {
+            let install = DetectedInstall::from(&method);
+            assert_eq!(
+                install.update_command_without_checks(stable),
+                on_stable,
+                "{method:?}"
+            );
+            assert_eq!(
+                install.update_command_without_checks(nightly),
+                on_nightly,
+                "{method:?}"
+            );
+        }
+        assert_eq!(
+            DetectedInstall::unknown().update_command_without_checks(stable),
+            install_script_command(None, stable)
+        );
+    }
+
+    #[test]
+    fn unknown_refusal_and_checks_off_command_name_the_same_install_line() {
+        let binary = Path::new("/opt/my aoe/aoe");
+        let line = DetectedInstall::from(&InstallMethod::Unknown {
+            binary_path: binary.to_path_buf(),
+        })
+        .update_command_without_checks(env!("CARGO_PKG_VERSION"));
+        assert!(line.contains("INSTALL_DIR='/opt/my aoe'"), "{line}");
+        assert!(unknown_refusal_message(binary).contains(&format!("    {line}\n")));
+    }
+
+    #[test]
+    fn shell_quoting_survives_a_round_trip() {
+        for dir in [
+            "/opt/aoe/bin",
+            "/opt/my aoe",
+            "/opt/it's",
+            "/opt/$HOME/\"x\"",
+        ] {
+            let line = install_script_command(Some(&Path::new(dir).join("aoe")), "1.2.3");
+            let words = shell_words::split(&line).unwrap();
+            assert!(
+                words.contains(&format!("INSTALL_DIR={dir}")),
+                "{dir}: {words:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_cancelled_request_still_caches_its_probe() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -978,29 +1160,32 @@ mod tests {
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
 
         let first_calls = calls.clone();
-        let first = tokio::spawn(install_kind_detached(cell, move || {
+        let first = tokio::spawn(detect_once(cell, move || {
             entered_tx.send(()).unwrap();
             release_rx.recv().unwrap();
             first_calls.fetch_add(1, Ordering::SeqCst);
-            InstallKind::Cargo
+            DetectedInstall::from(&InstallMethod::Cargo)
         }));
         entered_rx.await.unwrap();
         first.abort();
         assert!(first.await.unwrap_err().is_cancelled());
 
         let second_calls = calls.clone();
-        let second = tokio::spawn(install_kind_detached(cell, move || {
+        let second = tokio::spawn(detect_once(cell, move || {
             second_calls.fetch_add(1, Ordering::SeqCst);
-            InstallKind::Nix
+            DetectedInstall::from(&InstallMethod::Nix)
         }));
         release_tx.send(()).unwrap();
         assert_eq!(
             second.await.unwrap(),
-            InstallKind::Cargo,
+            DetectedInstall::from(&InstallMethod::Cargo),
             "the first detection's answer"
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1, "one detection ran");
-        assert_eq!(cell.get(), Some(&InstallKind::Cargo));
+        assert_eq!(
+            cell.get(),
+            Some(&DetectedInstall::from(&InstallMethod::Cargo))
+        );
     }
 
     #[test]

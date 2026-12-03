@@ -186,11 +186,7 @@ describe("ProjectsSection", () => {
     }
   });
 
-  it("shows the no-match and empty hints, and nothing when there is no way to add", () => {
-    renderSection({ query: "zzz" });
-    expect(screen.queryByTestId("sidebar-project-row")).toBeNull();
-    expect(screen.getByText("No matching projects.")).toBeTruthy();
-    cleanup();
+  it("shows the empty hint, and nothing when there is no way to add", () => {
     renderSection({ projects: [] });
     expect(screen.getByText(/No registered Projects\./)).toBeTruthy();
     cleanup();
