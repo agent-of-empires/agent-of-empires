@@ -181,7 +181,7 @@ pub(crate) async fn ensure_container_for_session_with_request_env(
             crate::containers::DockerContainer::from_session_id(id).discard()
         })?;
         let (container, created) = instance
-            .ensure_container_with_hook_in(
+            .ensure_acp_container_with_hook_in(
                 &*store,
                 &tokio_util::sync::CancellationToken::new(),
                 None,
@@ -507,6 +507,7 @@ case "$1" in
                 *sandbox-store-generation*) cat "$resource/generation" ;;
                 *agent-tool*) cat "$resource/agent" ;;
                 *mount-fingerprint*) cat "$resource/fingerprint" ;;
+                *shared-credential-mounts*) cat "$resource/shared" 2>/dev/null || true ;;
                 '{{json .Config.Labels}}')
                     if [ -e "$resource/root" ]; then
                         printf '{"com.agent-of-empires.workspace-root":"%s"}\n' "$(cat "$resource/root")"
@@ -753,6 +754,107 @@ esac
             runtime.path().join("resources").join("old").exists(),
             "the refused replacement leaves the old container"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
+    async fn a_pending_store_move_replaces_only_a_stopped_container() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_config(|config| {
+            config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+            config.sandbox.extra_volumes = vec!["/nonexistent/elsewhere:/workspace/project".into()];
+        })
+        .unwrap();
+        let (runtime, _path) = construction_runtime();
+        let project = runtime.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let mut instance = construction_instance(&project);
+        instance.sandbox_store_generation -= 1;
+        let _hooks = ConstructionHookCleanup(instance.id.clone());
+        let name = instance
+            .sandbox_info
+            .as_ref()
+            .unwrap()
+            .container_name
+            .clone();
+        seed_running_resource(runtime.path(), "old", &name);
+        let (_state, store) = native(&instance).await;
+        let preflight = |instance: Instance, store: Arc<NativeSessionStore>| async move {
+            tokio::task::spawn_blocking(move || {
+                instance.ensure_workspace_mount_is_project(&*store, false)
+            })
+            .await
+            .unwrap()
+        };
+
+        // The move leaves a running container alone, so it is reused as built.
+        preflight(instance.clone(), store.clone()).await.unwrap();
+        std::fs::write(runtime.path().join("resources/old/running"), "false").unwrap();
+        let error = preflight(instance, store).await.unwrap_err().to_string();
+        assert!(error.contains("extra_volumes"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
+    async fn a_shared_credential_replacement_is_checked_before_the_container_is_removed() {
+        let app = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_config(|config| {
+            config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+            config.sandbox.extra_volumes = vec!["/nonexistent/elsewhere:/workspace/project".into()];
+        })
+        .unwrap();
+        let claude = app.path().join(".claude");
+        std::fs::create_dir_all(&claude).unwrap();
+        std::fs::write(
+            claude.join(".credentials.json"),
+            crate::session::sandbox_login::claude::fixtures::credential(u64::MAX / 2),
+        )
+        .unwrap();
+        let (runtime, _path) = construction_runtime();
+        let project = runtime.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let mut instance = construction_instance(&project);
+        instance.tool = "claude".into();
+        let _hooks = ConstructionHookCleanup(instance.id.clone());
+        let name = instance
+            .sandbox_info
+            .as_ref()
+            .unwrap()
+            .container_name
+            .clone();
+        // Built before its agent shared a credential file: the label is empty.
+        seed_running_resource(runtime.path(), "old", &name);
+        std::fs::write(runtime.path().join("resources/old/running"), "false").unwrap();
+        let (_state, store) = native(&instance).await;
+
+        let acp_store = store.clone();
+        let mut acp = instance.clone();
+        let error = tokio::task::spawn_blocking(move || {
+            acp.ensure_acp_container_with_hook_in(
+                &*acp_store,
+                &tokio_util::sync::CancellationToken::new(),
+                None,
+                Instance::mint_before_start_env,
+            )
+        })
+        .await
+        .unwrap()
+        .err()
+        .expect("the ACP launch is refused")
+        .to_string();
+        assert!(error.contains("extra_volumes"), "{error}");
+        assert!(
+            runtime.path().join("resources/old").exists(),
+            "the refused replacement leaves the old container"
+        );
+
+        let (_built, _container, created) = construct_for_test(store, instance).await;
+        assert!(created, "a non-ACP launch still replaces it");
+        assert!(!runtime.path().join("resources/old").exists());
     }
 
     #[cfg(unix)]

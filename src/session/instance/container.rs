@@ -501,7 +501,30 @@ impl Instance {
         store: &dyn SessionStore,
         cancel: &tokio_util::sync::CancellationToken,
         launch_generation: Option<u64>,
+        run_hook: impl BeforeStartHook,
+    ) -> Result<(containers::DockerContainer, bool)> {
+        self.ensure_container_guarded(store, cancel, launch_generation, run_hook, false)
+    }
+
+    /// [`Self::ensure_container_with_hook_in`] for ACP, which refuses to replace a
+    /// container with one whose workspace mount is not the project.
+    pub(crate) fn ensure_acp_container_with_hook_in(
+        &mut self,
+        store: &dyn SessionStore,
+        cancel: &tokio_util::sync::CancellationToken,
+        launch_generation: Option<u64>,
+        run_hook: impl BeforeStartHook,
+    ) -> Result<(containers::DockerContainer, bool)> {
+        self.ensure_container_guarded(store, cancel, launch_generation, run_hook, true)
+    }
+
+    fn ensure_container_guarded(
+        &mut self,
+        store: &dyn SessionStore,
+        cancel: &tokio_util::sync::CancellationToken,
+        launch_generation: Option<u64>,
         mut run_hook: impl BeforeStartHook,
+        acp_workspace_guard: bool,
     ) -> Result<(containers::DockerContainer, bool)> {
         let launch_config = store.launch_configuration(self.repo_config_path())?;
         let global_config = &launch_config.global;
@@ -704,6 +727,9 @@ impl Instance {
                 // refreshes.
                 recreate = container.shared_credential_mounts_match(&config)? == Some(false);
                 if recreate {
+                    if acp_workspace_guard {
+                        self.ensure_config_mounts_project(&config)?;
+                    }
                     checkpoint()?;
                     container.remove(false)?;
                 } else {
@@ -1680,9 +1706,11 @@ impl Instance {
     /// points elsewhere can never match, and recreating with the same configuration
     /// fails the same way. Checked before any container is touched, from the mounts of
     /// a container that will be reused, or else the config a create or replacement would
-    /// use (`replacing`, a pending store move, another agent's tool or a changed store generation), by path: an
-    /// override whose source is absent or unreadable still counts. An unknown mount
-    /// (a legacy or unlabeled container) is not a conflict.
+    /// use (`replacing`, another agent's tool, a changed store generation, or a pending
+    /// store move on a stopped container), by path: an override whose source is absent
+    /// or unreadable still counts. An unknown mount (a legacy or unlabeled container)
+    /// is not a conflict. A shared-credential replacement depends on the built config,
+    /// so [`Self::ensure_acp_container_with_hook_in`] checks it where it removes.
     pub(crate) fn ensure_workspace_mount_is_project(
         &self,
         store: &dyn SessionStore,
@@ -1709,7 +1737,7 @@ impl Instance {
         // A replacement discards the old container, so its planned mount decides.
         let replaced = replacing
             || (exists
-                && (self.sandbox_store_move_pending()
+                && ((self.sandbox_store_move_pending() && !container.is_running()?)
                     || container.agent_tool_matches(&self.container_agent_identity()?)?
                         == Some(false)
                     || (!container.is_running()?
@@ -1728,6 +1756,21 @@ impl Instance {
                 Self::workspace_mount_source(&volumes, &working_dir)
             }
         };
+        self.ensure_mount_source_is_project(mounted)
+    }
+
+    /// [`Self::ensure_workspace_mount_is_project`] for a config already built.
+    fn ensure_config_mounts_project(
+        &self,
+        config: &crate::containers::ContainerConfig,
+    ) -> Result<()> {
+        self.ensure_mount_source_is_project(Self::workspace_mount_source(
+            &config.volumes,
+            &config.working_dir,
+        ))
+    }
+
+    fn ensure_mount_source_is_project(&self, mounted: Option<std::path::PathBuf>) -> Result<()> {
         let Some(mounted) = mounted else {
             return Ok(());
         };
