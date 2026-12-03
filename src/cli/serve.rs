@@ -282,7 +282,7 @@ impl ServeArgs {
             Some(mode) => mode,
             None => {
                 let config = crate::session::config::Config::load()?;
-                if config.web.mcp_enabled && !crate::cli::graft::web_disabled(&config) {
+                if config.mcp.enabled && !crate::cli::graft::web_disabled(&config) {
                     LaunchMode::Tcp
                 } else {
                     LaunchMode::CoreOnly
@@ -5224,8 +5224,7 @@ mod tests {
             std::fs::write(crate::session::config::config_path().unwrap(), toml).unwrap();
         }
 
-        const CONFIG: &str =
-            "[web]\nmcp_enabled = true\n[serve]\nremote = true\nno_tailscale = true\n";
+        const CONFIG: &str = "[mcp]\nenabled = true\n[serve]\nremote = true\nno_tailscale = true\n";
 
         #[test]
         #[serial]
