@@ -1,6 +1,6 @@
 //! First-run setup state, shared by the web wizard and the TUI welcome. Step progress is
 //! derived from real configuration on every read; `state.toml` only records which steps
-//! were skipped or confirmed, the first-run goal, and whether setup was finished, deferred,
+//! were skipped or confirmed, the first session's folder, and whether setup was finished, deferred,
 //! or its banner dismissed. Finishing or deferring on either surface ends first run on both.
 
 use std::sync::Arc;
@@ -111,8 +111,6 @@ pub struct SetupStatus {
     pub deferred: bool,
     pub banner_dismissed: bool,
     pub steps: Vec<SetupStep>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub goal: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_path: Option<String>,
     /// Host sessions of most agents need this approval, which is only granted on the
@@ -264,7 +262,6 @@ pub async fn get_setup(State(state): State<Arc<AppState>>) -> impl IntoResponse 
             deferred: app.setup_deferred,
             banner_dismissed: app.setup_banner_dismissed,
             steps: build_steps(&inputs, &app),
-            goal: app.setup_goal.clone(),
             project_path: app.setup_project_path.clone(),
             agent_hooks_acknowledged: app.has_acknowledged_agent_hooks,
             tmux: crate::tmux::is_tmux_available(),
@@ -291,8 +288,6 @@ pub struct SetupPatch {
     finished: Option<bool>,
     deferred: Option<bool>,
     banner_dismissed: Option<bool>,
-    /// An empty string clears it.
-    goal: Option<String>,
     /// An empty string clears it.
     project_path: Option<String>,
     /// The TUI welcome was answered without finishing setup, as when it hands off to the
@@ -365,9 +360,6 @@ pub async fn patch_setup(
             }
             if let Some(dismissed) = patch.banner_dismissed {
                 app.setup_banner_dismissed = dismissed;
-            }
-            if let Some(goal) = patch.goal {
-                app.setup_goal = cleared(goal);
             }
             if let Some(path) = patch.project_path {
                 app.setup_project_path = cleared(path);
@@ -629,28 +621,22 @@ mod tests {
             ["worktrees"]
         );
 
-        // The first-run goal is trimmed, kept across unrelated patches, and cleared by a blank.
-        for (body, goal, path) in [
+        // The first session's folder is trimmed, kept across unrelated patches, and cleared by
+        // a blank.
+        for (body, path) in [
             (
-                serde_json::json!({ "goal": "  Fix the login test ", "project_path": "/src/app" }),
-                Some("Fix the login test"),
+                serde_json::json!({ "project_path": " /src/app " }),
                 Some("/src/app"),
             ),
             (
                 serde_json::json!({ "banner_dismissed": false }),
-                Some("Fix the login test"),
                 Some("/src/app"),
             ),
-            (
-                serde_json::json!({ "goal": " ", "project_path": "" }),
-                None,
-                None,
-            ),
+            (serde_json::json!({ "project_path": "" }), None),
         ] {
             assert_eq!(send(body.clone()).await, StatusCode::NO_CONTENT);
-            let app = AppStateConfig::load().unwrap();
-            assert_eq!(app.setup_goal.as_deref(), goal, "{body}");
-            assert_eq!(app.setup_project_path.as_deref(), path, "{body}");
+            let path_now = AppStateConfig::load().unwrap().setup_project_path;
+            assert_eq!(path_now.as_deref(), path, "{body}");
         }
     }
 
