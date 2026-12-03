@@ -111,7 +111,7 @@ export function deriveRowModel(
     needsAttention,
     attentionHint:
       status === "Waiting"
-        ? "waiting for your input"
+        ? "waiting for you"
         : status === "Error"
           ? "needs attention (error)"
           : "needs your attention",

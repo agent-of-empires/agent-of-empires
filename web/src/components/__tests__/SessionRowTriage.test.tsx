@@ -537,3 +537,25 @@ describe("SessionRow mark tooltips", () => {
     if (over.status === "Error") expect(glyph.getAttribute("aria-label")).toBe("Error · needs attention (error)");
   });
 });
+
+describe("a row waiting for you", () => {
+  it("is tinted and bold, says so to a screen reader, and keeps only its branch on the phone line", () => {
+    // (case, session, row options, waiting, bold, phone line): an unread label is bold of its own.
+    const cases: [string, Partial<SessionResponse>, { unread?: boolean } | undefined, boolean, boolean, string][] = [
+      ["waiting", { status: "Waiting" }, undefined, true, true, "feat/cart"],
+      ["running", { status: "Running" }, undefined, false, false, "Running · feat/cart"],
+      ["in error", { status: "Error" }, undefined, false, false, "Needs attention (error) · feat/cart"],
+      ["unread idle", { status: "Idle", unread: true }, { unread: true }, false, true, "Idle · feat/cart"],
+    ];
+    for (const [name, over, options, waiting, bold, line] of cases) {
+      renderRow(makeWorkspace("w", [makeSession(over)], { branch: "feat/cart" }), options);
+      const row = testId("sidebar-session-row")!;
+      expect(row.className.includes("bg-status-waiting/12"), name).toBe(waiting);
+      expect(row.querySelector(".truncate")!.parentElement!.className.includes("font-semibold"), name).toBe(bold);
+      expect(screen.queryByRole("link", { name: /, waiting for you/ }) !== null, name).toBe(waiting);
+      expect(testId("sidebar-status-glyph")!.getAttribute("aria-hidden"), name).toBe(waiting ? "true" : null);
+      expect(testId("sidebar-row-status-line")!.textContent, name).toBe(line);
+      cleanup();
+    }
+  });
+});

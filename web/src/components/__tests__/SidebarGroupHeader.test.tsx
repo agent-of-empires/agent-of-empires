@@ -103,45 +103,60 @@ describe("SidebarGroupHeader", () => {
     expect(text("sidebar-group-session-count")).toBe(count);
   });
 
+  // (case, workspaces, red badge, its tooltip, amber waiting count): Waiting has its own pill.
   it.each([
     [
       "Waiting and Error sessions",
       views(workspace("a", ["Waiting", "Running"]), workspace("b", ["Error"])),
-      "2",
-      "2 Sessions need attention · 1 has an error",
+      "1",
+      "1 Session has an error",
+      "1",
     ],
     [
       "mixed, with two errors",
       views(workspace("a", ["Waiting", "Error"]), workspace("b", ["Error"])),
-      "3",
-      "3 Sessions need attention · 2 have errors",
+      "2",
+      "2 Sessions have errors",
+      "1",
     ],
-    ["one Error session", views(workspace("b", ["Error"])), "1", "1 Session has an error"],
+    ["one Error session", views(workspace("b", ["Error"])), "1", "1 Session has an error", undefined],
     [
       "only Error sessions",
       views(workspace("a", ["Error", "Idle"]), workspace("b", ["Error"])),
       "2",
       "2 Sessions have errors",
+      undefined,
     ],
-    ["only Waiting sessions", views(workspace("a", ["Waiting", "Waiting"])), "2", "2 Sessions need attention"],
+    ["only Waiting sessions", views(workspace("a", ["Waiting", "Waiting"])), undefined, undefined, "2"],
     // An archived Error session counts toward neither.
     [
       "Waiting plus an archived Error",
       views(workspace("a", ["Waiting"]), workspace("arch", ["Error"], "archived")),
+      undefined,
+      undefined,
       "1",
-      "1 Session needs attention",
     ],
-    ["nothing needing attention", views(workspace("w1", idle(3))), undefined, undefined],
+    ["nothing needing attention", views(workspace("w1", idle(3))), undefined, undefined, undefined],
     // Sunk wins over Waiting.
     [
       "waiting but archived sessions",
       views(workspace("arch", ["Waiting", "Waiting"], "archived")),
       undefined,
       undefined,
+      undefined,
     ],
-  ])("attention badge for %s is %s", (_n, workspaces, badge, tooltip) => {
+  ])("attention badges for %s", (_n, workspaces, badge, tooltip, waiting) => {
     renderHeader({ group: group({ workspaces }) });
     expect(text("sidebar-group-attention-badge")).toBe(badge);
+    const pill = screen.queryByTestId("sidebar-group-waiting-badge");
+    expect(pill?.querySelector(".sr-only")?.textContent).toBe(waiting && `${waiting} waiting for you`);
+    // Inside the header's button, so a collapsed group still shows it and names it.
+    if (waiting) {
+      expect(pill!.closest("button")?.getAttribute("aria-expanded")).not.toBeNull();
+      fireEvent.mouseEnter(pill!.parentElement!);
+      expect(screen.getByRole("tooltip").textContent).toBe(`${waiting} waiting for you`);
+      fireEvent.mouseLeave(pill!.parentElement!);
+    }
     if (tooltip) {
       fireEvent.mouseEnter(screen.getByTestId("sidebar-group-attention-badge").parentElement!);
       expect(screen.getByRole("tooltip").textContent).toBe(tooltip);
