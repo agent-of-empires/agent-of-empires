@@ -183,6 +183,36 @@ fn the_prompt_row_and_the_ctrl_o_editor_edit_one_prompt() {
     );
 }
 
+/// The Agent row warns when the Daemon would not type the prompt into what launches.
+#[test]
+fn the_agent_row_warns_when_the_prompt_would_go_unsent() {
+    // (command, prompt, warns)
+    for (command, prompt, warns) in [
+        ("", "fix it", false),
+        ("claude", "fix it", false),
+        ("bash", "fix it", true),
+        ("my-wrapper --flag", "fix it", true),
+        ("bash", "", false),
+    ] {
+        let mut dialog = single_tool_dialog();
+        dialog.command_override = Input::new(command.to_string());
+        type_str(&mut dialog, prompt);
+        let screen = screen_of(&mut dialog, 120, 40);
+        assert_eq!(
+            screen.contains("won't receive the prompt"),
+            warns,
+            "{command:?} {prompt:?}\n{screen}"
+        );
+    }
+    // The focused Agent row's hints never crowd it out.
+    let mut dialog = multi_tool_dialog();
+    type_str(&mut dialog, "fix it");
+    dialog.command_override = Input::new("bash".to_string());
+    focus(&mut dialog, |f| f.tool);
+    let screen = screen_of(&mut dialog, 120, 40);
+    assert!(screen.contains("won't receive the prompt"), "{screen}");
+}
+
 #[test]
 fn a_pasted_prompt_keeps_its_newlines_but_other_fields_stay_single_line() {
     for editor in [false, true] {
