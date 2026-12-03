@@ -5139,6 +5139,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
     async fn the_pre_flight_never_removes_the_running_source_container() -> anyhow::Result<()> {
