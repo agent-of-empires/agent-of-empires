@@ -46,11 +46,11 @@ fn wait_for_file(path: &PathBuf, needles: &[&str]) -> String {
     }
 }
 
-/// Start in the terminal: the new-session form opens with the goal as its
-/// prompt, and first run ends on both surfaces through the setup record.
+/// Start in the terminal: the new-session form opens, and first run ends on both
+/// surfaces through the setup record.
 #[test]
 #[parallel]
-fn welcome_start_opens_the_form_with_the_goal_and_ends_first_run() {
+fn welcome_start_opens_the_form_and_ends_first_run() {
     require_tmux!();
 
     let mut h = TuiTestHarness::new("welcome_start");
@@ -59,21 +59,13 @@ fn welcome_start_opens_the_form_with_the_goal_and_ends_first_run() {
     h.spawn_tui();
 
     h.wait_for("Welcome to Agent of Empires");
-    h.assert_screen_contains("What do you want to get done first?");
     h.assert_screen_contains("Here in the terminal");
-    h.type_text("fix the flaky test");
-    h.wait_for("fix the flaky test");
     h.send_keys("Enter");
 
     h.wait_for("New Session");
-    h.wait_for("Prompt: fix the flaky test");
     wait_for_file(
         &app_file(&h, "state.toml"),
-        &[
-            "has_seen_welcome = true",
-            "setup_finished = true",
-            "setup_goal = \"fix the flaky test\"",
-        ],
+        &["has_seen_welcome = true", "setup_finished = true"],
     );
     wait_for_file(
         &app_file(&h, "config.toml"),

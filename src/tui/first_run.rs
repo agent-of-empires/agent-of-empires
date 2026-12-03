@@ -7,7 +7,6 @@ use std::path::Path;
 /// What the welcome screen passes to the web setup when the user picks the browser.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BrowserHandoff {
-    pub goal: String,
     pub project_path: String,
 }
 
@@ -91,7 +90,6 @@ fn setup_url(url: &str) -> Option<String> {
 /// loopback, and open the web setup on the first-session step.
 pub(crate) async fn hand_off_to_browser(profile: &str, handoff: BrowserHandoff) {
     if let Err(error) = patch_setup(serde_json::json!({
-        "goal": handoff.goal,
         "project_path": handoff.project_path,
         "welcome_seen": true,
     }))
