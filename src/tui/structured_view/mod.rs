@@ -1193,20 +1193,30 @@ async fn apply_ws_burst(
 
 /// Apply the WS messages already queued, up to [`WS_COALESCE_MAX`], so a burst
 /// costs one redraw. Stops after a turn end, whose queue refresh awaits the
-/// daemon, so input is serviced before the rest.
+/// daemon, so input is serviced before the rest. Returns true when the queue
+/// was seen empty or the channel closed, false when it stopped early.
 async fn apply_ready_ws_messages(
     state: &mut StructuredViewState,
     toast_deadline: &mut Option<Instant>,
-) {
+) -> bool {
     for _ in 0..WS_COALESCE_MAX {
-        let Some(ws) = state.ws.as_mut() else { break };
-        let Some(Some(msg)) = ws.recv().now_or_never() else {
-            break;
+        let Some(ws) = state.ws.as_mut() else {
+            return true;
+        };
+        let Some(next) = ws.recv().now_or_never() else {
+            return true;
+        };
+        let Some(msg) = next else {
+            state.ws = None;
+            state.snapshot_fresh = false;
+            state.in_flight = false;
+            return true;
         };
         if apply_ws_message(state, toast_deadline, msg).await {
-            break;
+            return false;
         }
     }
+    false
 }
 
 /// Async pull from the structured view WebSocket. Pends forever with no ws
@@ -1596,11 +1606,11 @@ async fn accept_choice(state: &mut StructuredViewState, toast_deadline: &mut Opt
     if url_open_selected(state) {
         // The biased loop handles input before queued WS messages, so a
         // pending disconnect or lag must land before Open is trusted.
-        apply_ready_ws_messages(state, toast_deadline).await;
+        let settled = apply_ready_ws_messages(state, toast_deadline).await;
         if !url_open_selected(state) {
             return;
         }
-        if !state.snapshot_fresh {
+        if !settled || !state.snapshot_fresh {
             set_toast(
                 state,
                 toast_deadline,
@@ -3058,6 +3068,76 @@ mod tests {
             tx.send(queued).await.unwrap();
             press_open(&mut state).await;
             assert!(!state.snapshot_fresh);
+            assert_open_refused(&state, &hook);
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn url_open_refuses_after_a_ready_eof() {
+        let dir = tempfile::tempdir().unwrap();
+        let hook = OpenHook::new(&dir);
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let mut state = offline_state();
+        state.ws = Some(crate::acp::client::WsHandle::for_test(rx));
+        apply_ws_message(&mut state, &mut None, reduced_state_frame()).await;
+        assert!(state.snapshot_fresh);
+        open_url_picker(&mut state);
+
+        drop(tx);
+        press_open(&mut state).await;
+        assert!(state.ws.is_none());
+        assert!(!state.snapshot_fresh);
+        assert_open_refused(&state, &hook);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn url_open_defers_when_the_drain_stops_before_the_queue_is_empty() {
+        use crate::acp::state::{AcpSessionId, AcpState, AgentName};
+        let dir = tempfile::tempdir().unwrap();
+        let hook = OpenHook::new(&dir);
+        // Keeps the pending URL request, so the picker survives the frame.
+        let turn_frame = |seq| {
+            let mut acp =
+                AcpState::new(AcpSessionId("s-1".into()), AgentName("claude".into()), None);
+            acp.pending_elicitations = vec![crate::acp::elicitations::Elicitation {
+                nonce: crate::acp::approvals::Nonce("n-1".into()),
+                message: "Sign in".into(),
+                title: None,
+                description: None,
+                tool_call_id: None,
+                kind: crate::acp::elicitations::ElicitationKind::Url {
+                    url: "https://example.com/auth?x=1".into(),
+                    elicitation_id: "el-1".into(),
+                },
+                requested_at: crate::time::Timestamp::now(),
+                resolved: None,
+            }];
+            Ok(WsMessage::ReducedState {
+                seq,
+                state: Box::new(acp),
+                unchanged: Vec::new(),
+            })
+        };
+        // (frames queued before the invalidation, whether a turn ends on the first)
+        for (harmless, turn_ends) in [(0, true), (WS_COALESCE_MAX, false)] {
+            let (tx, rx) = tokio::sync::mpsc::channel(WS_COALESCE_MAX + 4);
+            let mut state = offline_state();
+            state.ws = Some(crate::acp::client::WsHandle::for_test(rx));
+            apply_ws_message(&mut state, &mut None, reduced_state_frame()).await;
+            open_url_picker(&mut state);
+            state.transcript.turn_active = turn_ends;
+            for seq in 0..harmless.max(1) {
+                tx.send(turn_frame(seq as u64 + 2)).await.unwrap();
+            }
+            tx.send(Err(WsError::Transport)).await.unwrap();
+            // Sending spent tokio's cooperative budget, which would make a
+            // ready recv report pending.
+            tokio::task::yield_now().await;
+
+            press_open(&mut state).await;
+            assert!(state.snapshot_fresh, "the invalidation is still queued");
             assert_open_refused(&state, &hook);
         }
     }
