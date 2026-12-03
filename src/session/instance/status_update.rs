@@ -3610,7 +3610,8 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
 
         const PROVIDER_ERROR: &str = "Provider rejected this request: quota exceeded";
         const WRAPPED_CAPTION: &str = " Dismissed when you\n send your next\n message.";
-        const MULTILINE_ERROR: &str = "Provider rejected this request:\n  quota exceeded\n\n  retry after reset\n  account remains blocked";
+        const MULTILINE_ERROR: &str =
+            "Provider rejected this request:\n  quota exceeded\n\n  retry after reset\n  account remains blocked";
         for (message, caption, footer_rows) in [
             (
                 PROVIDER_ERROR,
