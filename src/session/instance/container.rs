@@ -496,6 +496,8 @@ impl Instance {
             .map(|(container, _)| container)
     }
 
+    /// A Structured session refuses to replace a container with one whose
+    /// workspace mount is not the project; a Terminal session does not.
     pub(crate) fn ensure_container_with_hook_in(
         &mut self,
         store: &dyn SessionStore,
@@ -503,19 +505,8 @@ impl Instance {
         launch_generation: Option<u64>,
         run_hook: impl BeforeStartHook,
     ) -> Result<(containers::DockerContainer, bool)> {
-        self.ensure_container_guarded(store, cancel, launch_generation, run_hook, false)
-    }
-
-    /// [`Self::ensure_container_with_hook_in`] for ACP, which refuses to replace a
-    /// container with one whose workspace mount is not the project.
-    pub(crate) fn ensure_acp_container_with_hook_in(
-        &mut self,
-        store: &dyn SessionStore,
-        cancel: &tokio_util::sync::CancellationToken,
-        launch_generation: Option<u64>,
-        run_hook: impl BeforeStartHook,
-    ) -> Result<(containers::DockerContainer, bool)> {
-        self.ensure_container_guarded(store, cancel, launch_generation, run_hook, true)
+        let guard = self.is_structured();
+        self.ensure_container_guarded(store, cancel, launch_generation, run_hook, guard)
     }
 
     fn ensure_container_guarded(
@@ -1710,7 +1701,7 @@ impl Instance {
     /// store move on a stopped container), by path: an override whose source is absent
     /// or unreadable still counts. An unknown mount (a legacy or unlabeled container)
     /// is not a conflict. A shared-credential replacement depends on the built config,
-    /// so [`Self::ensure_acp_container_with_hook_in`] checks it where it removes.
+    /// so [`Self::ensure_container_with_hook_in`] checks it where it removes.
     pub(crate) fn ensure_workspace_mount_is_project(
         &self,
         store: &dyn SessionStore,
