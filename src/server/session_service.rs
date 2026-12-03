@@ -1446,12 +1446,12 @@ impl SessionService {
                 },
             )
             .await;
+        let journaled = published.seq.is_some();
         // Spawned before any await, so a dropped request cannot skip the claim.
         let claim = tokio::spawn({
             let service = Arc::clone(self);
             let (id, text) = (id.to_string(), text.to_string());
             let epoch = receiver.as_ref().map(|(_, _, epoch)| *epoch);
-            let journaled = published.seq.is_some();
             let forward = matches!(
                 published.disposition,
                 crate::acp::supervisor::PromptDisposition::Forward
@@ -1466,16 +1466,16 @@ impl SessionService {
                     }
                     None => true,
                 };
-                // A journaled prompt consumes the claim even when its receiver rotated;
-                // one neither journaled nor delivered leaves it for its retry.
-                if !journaled && !receiver_ready {
+                // A journaled prompt claims even when its receiver rotated; an
+                // unjournaled one claims only once the worker accepts it.
+                if !journaled {
                     return (receiver_ready, text);
                 }
                 let eligible = receiver_ready
                     && forward
                     && takes_default_instructions(&text, synthesized, origin);
                 let forwarded = service
-                    .with_default_instructions(&id, &text, journaled, eligible)
+                    .with_default_instructions(&id, &text, eligible)
                     .await;
                 (receiver_ready, forwarded)
             }
@@ -1519,6 +1519,9 @@ impl SessionService {
                 },
             }
         };
+        if !journaled && outcome.is_ok() {
+            self.consume_default_instructions_after_acceptance(id).await;
+        }
         if receiver.is_some() && outcome.is_err() {
             if let Some(seq) = published.last_seq {
                 self.acp_supervisor
@@ -1536,12 +1539,11 @@ impl SessionService {
     }
 
     /// `text` with the configured default instructions prepended when it is the
-    /// session's first prompt, `eligible` and `journaled`; `text` unchanged
-    /// otherwise.
+    /// session's first prompt and `eligible`; `text` unchanged otherwise.
     ///
     /// The first prompt of any kind consumes `default_instructions_sent`, set or
-    /// not, so a later setting, retention pruning or a failed journal append
-    /// never reaches a running session, and only the claim's winner prepends. A
+    /// not, so a later setting or retention pruning never reaches a running
+    /// session, and only the claim's winner prepends. A
     /// failed claim write keeps the flag consumed in memory rather than undoing
     /// it and retries the write on later prompts until it lands. A daemon restart
     /// after a failed write and before a retry lands loses the claim, so the
@@ -1551,7 +1553,6 @@ impl SessionService {
         self: &Arc<Self>,
         id: &str,
         text: &str,
-        journaled: bool,
         eligible: bool,
     ) -> String {
         if self.persist_unpersisted_claim(id).await {
@@ -1591,10 +1592,6 @@ impl SessionService {
         if !(eligible && matches!(claim, Some((true, true)))) {
             return text.to_string();
         }
-        if !journaled {
-            tracing::warn!(target: "server.session_service", session = %id, "default instructions skipped: prompt not persisted");
-            return text.to_string();
-        }
         let loaded = tokio::task::spawn_blocking(move || {
             crate::session::resolve_config_with_repo_or_warn(&profile, &project_path)
                 .session
@@ -1608,6 +1605,16 @@ impl SessionService {
                 text.to_string()
             }
         }
+    }
+
+    /// Consumes `default_instructions_sent` for an unjournaled prompt the worker
+    /// accepted; owned, so a dropped request cannot skip it. A request dropped
+    /// during the send itself can leave the flag for one later prompt.
+    pub(crate) async fn consume_default_instructions_after_acceptance(self: &Arc<Self>, id: &str) {
+        let (service, id) = (Arc::clone(self), id.to_string());
+        let consumed =
+            tokio::spawn(async move { service.with_default_instructions(&id, "", false).await });
+        let _ = consumed.await;
     }
 
     /// Whether `id` has a claim write pending; if so, re-sets the consumed flag
@@ -4165,7 +4172,7 @@ mod tests {
     }
 
     /// A prompt whose journal append fails still reaches the worker raw and
-    /// consumes the flag, so the next journaled prompt is not prefixed.
+    /// consumes the flag once accepted, so the next prompt is not prefixed.
     #[tokio::test]
     #[serial_test::serial]
     async fn default_instructions_consumed_when_the_journal_append_fails() {
@@ -4206,19 +4213,21 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn default_instructions_when_the_receiver_goes_after_publish() {
-        // (session id, journaled, retry payload)
+        // (session id, journaled, classified, retry payload)
         let cases = [
-            ("receiver-lost", true, "one"),
-            ("receiver-lost-unjournaled", false, "Be terse.\n\none"),
+            ("receiver-lost", true, true, "one"),
+            ("receiver-lost-unjournaled", false, true, "Be terse.\n\none"),
+            ("worker-lost-unjournaled", false, false, "Be terse.\n\none"),
         ];
-        for (id, journaled, expected) in cases {
-            default_instructions_after_the_receiver_goes(id, journaled, expected).await;
+        for (id, journaled, classified, expected) in cases {
+            default_instructions_after_the_receiver_goes(id, journaled, classified, expected).await;
         }
     }
 
     async fn default_instructions_after_the_receiver_goes(
         id: &'static str,
         journaled: bool,
+        classified: bool,
         expected: &str,
     ) {
         use std::time::Duration;
@@ -4255,7 +4264,7 @@ mod tests {
                             origin: crate::daemon::PromptOrigin::Unknown,
                             origin_session: None,
                         },
-                        Some(crate::acp::supervisor::Classified {
+                        classified.then(|| crate::acp::supervisor::Classified {
                             agent: "claude".into(),
                             profile: &crate::acp::agent_profiles::CLAUDE,
                         }),
@@ -4386,14 +4395,38 @@ mod tests {
         crate::process::worker_registry::delete(id).ok();
     }
 
-    /// A send dropped after publishing and before its claim starts still
-    /// claims, so the next prompt stays raw.
+    /// A send dropped while its claim is parked still claims, so the next
+    /// prompt stays raw. An unjournaled prompt claims only after the worker
+    /// accepted it, so the claim cannot land without a delivery.
     #[tokio::test]
     #[serial_test::serial]
-    async fn default_instructions_stay_consumed_when_the_send_drops_before_the_claim() {
+    async fn default_instructions_stay_consumed_when_the_send_drops_mid_claim_wait() {
+        // (session id, journaled, delivered prompts)
+        let cases: [(&str, bool, &[&str]); 2] = [
+            ("claim-cancel-early", true, &["two"]),
+            ("claim-cancel-unjournaled", false, &["one", "two"]),
+        ];
+        for (id, journaled, expected) in cases {
+            default_instructions_when_the_send_drops(id, journaled, expected).await;
+        }
+    }
+
+    async fn default_instructions_when_the_send_drops(
+        id: &'static str,
+        journaled: bool,
+        expected: &[&str],
+    ) {
         use std::time::Duration;
-        let id = "claim-cancel-early";
         let fx = instructions_fixture(id, false).await;
+        if !journaled {
+            fx.store
+                .hold_writer()
+                .execute_batch(
+                    "CREATE TRIGGER refuse_prompts BEFORE INSERT ON acp_events
+                     BEGIN SELECT RAISE(ABORT, 'journal down'); END",
+                )
+                .unwrap();
+        }
         let published = Arc::new(tokio::sync::Barrier::new(2));
         fx.service
             .acp_supervisor
@@ -4432,12 +4465,18 @@ mod tests {
         .expect("the claim lands on disk");
         *fx.service.instances.write().await = fx.storage.load().unwrap();
 
+        if !journaled {
+            fx.store
+                .hold_writer()
+                .execute_batch("DROP TRIGGER refuse_prompts")
+                .unwrap();
+        }
         send_text(&fx.service, id, "two").await;
         fx.service
             .acp_supervisor
             .test_flush_worker_commands(id)
             .await;
-        assert_eq!(*fx.prompts.lock().unwrap(), ["two"]);
+        assert_eq!(*fx.prompts.lock().unwrap(), expected, "{id}");
         crate::process::worker_registry::delete(id).ok();
     }
 

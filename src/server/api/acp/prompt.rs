@@ -774,31 +774,43 @@ pub async fn acp_prompt_diff_comments(
             req.assembled_markdown.clone(),
         )
         .await;
-    let eligible = crate::server::session_service::takes_default_instructions(
-        &req.assembled_markdown,
-        false,
-        crate::daemon::PromptOrigin::Dashboard,
-    );
-    // Spawned before any await, so a dropped request cannot skip the claim.
-    let claim = tokio::spawn({
-        let service = Arc::clone(&state.session_service);
-        let (id, markdown) = (id.clone(), req.assembled_markdown.clone());
-        async move {
-            service
-                .with_default_instructions(&id, &markdown, journaled, eligible)
-                .await
-        }
-    });
-    // Only a panic in the claim task fails the join; send the raw text.
-    let text = claim
-        .await
-        .unwrap_or_else(|_| req.assembled_markdown.clone());
+    let text = if journaled {
+        let eligible = crate::server::session_service::takes_default_instructions(
+            &req.assembled_markdown,
+            false,
+            crate::daemon::PromptOrigin::Dashboard,
+        );
+        // Spawned before any await, so a dropped request cannot skip the claim.
+        let claim = tokio::spawn({
+            let service = Arc::clone(&state.session_service);
+            let (id, markdown) = (id.clone(), req.assembled_markdown.clone());
+            async move {
+                service
+                    .with_default_instructions(&id, &markdown, eligible)
+                    .await
+            }
+        });
+        // Only a panic in the claim task fails the join; send the raw text.
+        claim
+            .await
+            .unwrap_or_else(|_| req.assembled_markdown.clone())
+    } else {
+        req.assembled_markdown.clone()
+    };
     match state
         .acp_supervisor
         .send_prompt(&id, &text, &req.assembled_markdown, &[])
         .await
     {
-        Ok(()) => StatusCode::ACCEPTED.into_response(),
+        Ok(()) => {
+            if !journaled {
+                state
+                    .session_service
+                    .consume_default_instructions_after_acceptance(&id)
+                    .await;
+            }
+            StatusCode::ACCEPTED.into_response()
+        }
         Err(SupervisorError::UnknownSession(_)) if needs_resume => worker_not_ready(),
         Err(e) => supervisor_error_response("prompt failed", &e),
     }

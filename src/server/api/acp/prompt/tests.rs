@@ -1373,7 +1373,7 @@ async fn diff_comments_take_the_default_instructions_once() {
     assert_eq!(
         state
             .session_service
-            .with_default_instructions(&id, "two", true, true)
+            .with_default_instructions(&id, "two", true)
             .await,
         "two"
     );
@@ -1387,53 +1387,93 @@ async fn diff_comments_take_the_default_instructions_once() {
 }
 
 /// A first diff-comments message whose journal append fails goes out raw and
-/// still consumes the flag, so the next prompt is not prefixed either.
+/// consumes the flag once the worker accepts it; one the worker never gets
+/// leaves the flag for the next prompt.
 #[tokio::test]
 #[serial_test::serial]
-async fn diff_comments_unjournaled_send_raw_and_consume_the_default_instructions() {
-    let _app_dir = crate::session::test_support::isolate_app_dir();
-    crate::session::config::update_config(|c| {
-        c.session.default_instructions = Some("Be terse.".into());
-    })
-    .unwrap();
-    let id = "sess-diff-unjournaled".to_string();
-    let state = structured_state(&id, true).await;
-    let prompts = state
-        .acp_supervisor
-        .test_insert_worker_prompt_recording(&id)
-        .await;
-    state
-        .acp_event_store
-        .hold_writer()
-        .execute_batch(
-            "CREATE TRIGGER refuse_prompts BEFORE INSERT ON acp_events
-             BEGIN SELECT RAISE(ABORT, 'journal down'); END",
-        )
+async fn diff_comments_unjournaled_consume_the_default_instructions_on_delivery() {
+    // (session id, lose the worker after publish, status, delivered, next prompt)
+    let cases: [(&str, bool, StatusCode, &[&str], &str); 2] = [
+        (
+            "sess-diff-unjournaled",
+            false,
+            StatusCode::ACCEPTED,
+            &["review this"],
+            "two",
+        ),
+        (
+            "sess-diff-unjournaled-lost",
+            true,
+            StatusCode::NOT_FOUND,
+            &[],
+            "Be terse.\n\ntwo",
+        ),
+    ];
+    for (id, lose_worker, status, delivered, next) in cases {
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_config(|c| {
+            c.session.default_instructions = Some("Be terse.".into());
+        })
         .unwrap();
-
-    let response = acp_prompt_diff_comments(
-        State(Arc::clone(&state)),
-        Path(id.clone()),
-        diff_req("review this"),
-    )
-    .await
-    .into_response();
-    assert_eq!(response.status(), StatusCode::ACCEPTED);
-    state
-        .acp_event_store
-        .hold_writer()
-        .execute_batch("DROP TRIGGER refuse_prompts")
-        .unwrap();
-    assert_eq!(
+        let id = id.to_string();
+        let state = structured_state(&id, true).await;
+        let prompts = state
+            .acp_supervisor
+            .test_insert_worker_prompt_recording(&id)
+            .await;
         state
-            .session_service
-            .with_default_instructions(&id, "two", true, true)
-            .await,
-        "two"
-    );
+            .acp_event_store
+            .hold_writer()
+            .execute_batch(
+                "CREATE TRIGGER refuse_prompts BEFORE INSERT ON acp_events
+                 BEGIN SELECT RAISE(ABORT, 'journal down'); END",
+            )
+            .unwrap();
+        let published_gate = Arc::new(tokio::sync::Barrier::new(2));
+        state
+            .acp_supervisor
+            .test_gate_prompt_publish(Arc::clone(&published_gate));
+        let handler = tokio::spawn({
+            let (state, id) = (Arc::clone(&state), id.clone());
+            async move {
+                acp_prompt_diff_comments(State(state), Path(id), diff_req("review this"))
+                    .await
+                    .into_response()
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(10), published_gate.wait())
+            .await
+            .unwrap();
+        if lose_worker {
+            state.acp_supervisor.test_remove_worker(&id).await;
+        }
+        tokio::time::timeout(Duration::from_secs(10), published_gate.wait())
+            .await
+            .unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(10), handler)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), status, "{id}");
+        state
+            .acp_event_store
+            .hold_writer()
+            .execute_batch("DROP TRIGGER refuse_prompts")
+            .unwrap();
+        assert_eq!(
+            state
+                .session_service
+                .with_default_instructions(&id, "two", true)
+                .await,
+            next,
+            "{id}"
+        );
 
-    state.acp_supervisor.test_flush_worker_commands(&id).await;
-    assert_eq!(*prompts.lock().unwrap(), ["review this"]);
+        if !lose_worker {
+            state.acp_supervisor.test_flush_worker_commands(&id).await;
+        }
+        assert_eq!(*prompts.lock().unwrap(), delivered, "{id}");
+    }
 }
 
 /// A diff-comments request dropped after publishing and while its claim write
@@ -1504,7 +1544,7 @@ async fn diff_comments_dropped_after_publish_still_claim_the_default_instruction
     assert_eq!(
         state
             .session_service
-            .with_default_instructions(&id, "two", true, true)
+            .with_default_instructions(&id, "two", true)
             .await,
         "two"
     );
