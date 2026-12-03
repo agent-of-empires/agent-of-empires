@@ -1527,7 +1527,7 @@ impl SessionService {
     /// failed claim write keeps the flag consumed in memory rather than undoing
     /// it and retries the write on later prompts until it lands. A daemon restart
     /// after a failed write and before a retry lands loses the claim, so the
-    /// next prompt can take the instructions once. Migration v071 sets the flag on
+    /// next prompt can take the instructions once. Migration v072 sets the flag on
     /// sessions that predate it.
     pub(crate) async fn with_default_instructions(
         self: &Arc<Self>,
@@ -3989,7 +3989,7 @@ mod tests {
             ("/compact", "retained-cmd", false, &["/compact", "two"]),
             // A driven reset forwards no prompt, but still consumes the flag.
             ("/clear", "retained-clear", false, &["two"]),
-            // A session that predates the setting arrives with the flag set (v071).
+            // A session that predates the setting arrives with the flag set (v072).
             ("one", "retained-legacy", true, &["one", "two"]),
         ];
         for (first, id, sent, expected) in cases {
