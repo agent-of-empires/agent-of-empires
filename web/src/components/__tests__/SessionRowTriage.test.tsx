@@ -542,12 +542,13 @@ describe("a row waiting for you", () => {
   it("is tinted, bold and amber, says so to a screen reader, and keeps only its branch on the phone line", () => {
     // (case, sessions, row options, waiting, bold, phone line, glyph hidden, amber title): an unread label is bold
     // and unread-coloured of its own. The row's status is its first live Session's, so a Waiting one behind a
-    // Running or unread fresh-Idle one cues the row but leaves the phone line and glyph to the one shown; Error
-    // isn't live, so a later Waiting one is the one shown.
+    // Running one, or an unread fresh-Idle one while Idle decay keeps it live, cues the row but leaves the phone
+    // line and glyph to the one shown. Error isn't live, nor is Idle with Idle decay off (the default), so there
+    // the later Waiting one is the one shown.
     type Case = [
       string,
       Partial<SessionResponse>[],
-      { unread?: boolean } | undefined,
+      { unread?: boolean; idleDecayWindowMs?: number } | undefined,
       boolean,
       boolean,
       string,
@@ -581,9 +582,18 @@ describe("a row waiting for you", () => {
       ],
       ["in error, then waiting", [{ status: "Error" }, waitingNext], undefined, true, true, "feat/cart", true, true],
       [
-        "unread fresh idle, then waiting",
+        "unread fresh idle, then waiting, Idle decay off",
         [{ status: "Idle", unread: true, idle_entered_at: inMinutes(0) }, waitingNext],
-        // Idle decay on, so the fresh Idle Session is live and shown first.
+        { unread: true },
+        true,
+        true,
+        "feat/cart",
+        true,
+        true,
+      ],
+      [
+        "unread fresh idle, then waiting, Idle decay on",
+        [{ status: "Idle", unread: true, idle_entered_at: inMinutes(0) }, waitingNext],
         { unread: true, idleDecayWindowMs: 3_600_000 },
         true,
         true,
