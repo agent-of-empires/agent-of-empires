@@ -3403,6 +3403,143 @@ mod tests {
         }
     }
 
+    /// #6085 (4788373100): a permanent purge that lands while a failed Retry's rollback is between
+    /// releasing the rows and storing its startup error leaves the purged topic empty, and a row
+    /// that later comes back under the same id still publishes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    #[serial_test::serial]
+    async fn a_rollback_resuming_after_a_purge_leaves_its_topic_deleted() {
+        use crate::acp::supervisor::SupervisorError;
+        use retry_test_gate::BlockingGate;
+        use std::time::{Duration, Instant};
+        let temp = tempfile::tempdir().expect("tempdir");
+        let _app_dir = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let errors = |state: &Arc<AppState>, id: &str| -> usize {
+            state
+                .acp_event_store
+                .replay_from(id, 0)
+                .into_iter()
+                .filter(|(_, event)| matches!(event, crate::acp::Event::AgentStartupError { .. }))
+                .count()
+        };
+        let purge = |state: &Arc<AppState>, id: &str| {
+            let (state, id) = (state.clone(), id.to_string());
+            tokio::task::spawn_blocking(move || {
+                crate::server::api::sessions::forget_purged_structured(&state, &id)
+            })
+        };
+        async fn fail(state: &Arc<AppState>, id: &str) {
+            RetryStartingGuard::begin(state, id, RetryOrigin::ResumedStop, NO_LAUNCH)
+                .await
+                .expect("a resumed stop starts")
+                .fail(
+                    "codex",
+                    &SupervisorError::Acp(crate::acp::acp_client::AcpError::Spawn("boom".into())),
+                );
+        }
+        async fn until(what: &str, mut done: impl FnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !done() {
+                assert!(Instant::now() < deadline, "{what}");
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        }
+        for case in [
+            "before-it-fetches-the-counter",
+            "after-it-allocates",
+            "behind-a-queued-error",
+            "the-id-comes-back",
+        ] {
+            let mut inst = stopped_structured_instance();
+            inst.status = Status::Idle;
+            let id = inst.id.clone();
+            let state = test_support::build_test_app_state(vec![inst]);
+            state.acp_supervisor.hydrate_seqs([(id.clone(), 5)]);
+            let remove_row = || async { state.instances.write().await.retain(|i| i.id != id) };
+            match case {
+                "before-it-fetches-the-counter" | "after-it-allocates" => {
+                    // `#fetch`: rows released, before the counter is looked up. `#queue`: the
+                    // claim passed and the seq is allocated, before the error is queued.
+                    let at = if case == "after-it-allocates" {
+                        "queue"
+                    } else {
+                        "fetch"
+                    };
+                    let (gate, entered) = BlockingGate::arm(&format!("{id}#{at}"));
+                    fail(&state, &id).await;
+                    tokio::time::timeout(Duration::from_secs(10), entered)
+                        .await
+                        .unwrap_or_else(|_| panic!("{case}: the rollback parks"))
+                        .expect("gate open");
+                    remove_row().await;
+                    purge(&state, &id)
+                        .await
+                        .expect("purge task")
+                        .expect("purged");
+                    gate.release();
+                    drained(&state).await;
+                    assert_eq!(
+                        errors(&state, &id),
+                        0,
+                        "{case}: the purged topic stays empty"
+                    );
+                }
+                "behind-a-queued-error" => {
+                    let (entered_tx, entered) = std::sync::mpsc::sync_channel::<()>(1);
+                    let (release, held) = std::sync::mpsc::sync_channel::<()>(1);
+                    state.acp_supervisor.test_run_on_writer(move || {
+                        entered_tx.send(()).expect("test waits");
+                        let _ = held.recv_timeout(Duration::from_secs(30));
+                    });
+                    entered
+                        .recv_timeout(Duration::from_secs(10))
+                        .expect("the writer is held");
+                    fail(&state, &id).await;
+                    // Queued: allocated, and the counter released after queueing.
+                    until("the error is queued", || {
+                        state.acp_supervisor.latest_seq(&id) == 6
+                            && !state.acp_supervisor.test_seq_counter_held(&id)
+                    })
+                    .await;
+                    remove_row().await;
+                    let deletes = state.acp_supervisor.test_topic_deletes();
+                    let purging = purge(&state, &id);
+                    until("the purge deletes or queues its delete", || {
+                        purging.is_finished() || state.acp_supervisor.test_topic_deletes() > deletes
+                    })
+                    .await;
+                    release.send(()).expect("the writer is held");
+                    purging.await.expect("purge task").expect("purged");
+                    drained(&state).await;
+                    assert_eq!(
+                        errors(&state, &id),
+                        0,
+                        "{case}: the purged topic stays empty"
+                    );
+                }
+                "the-id-comes-back" => {
+                    remove_row().await;
+                    purge(&state, &id)
+                        .await
+                        .expect("purge task")
+                        .expect("purged");
+                    let mut back = stopped_structured_instance();
+                    back.id = id.clone();
+                    back.status = Status::Idle;
+                    state.instances.write().await.push(back);
+                    fail(&state, &id).await;
+                    drained(&state).await;
+                    assert_eq!(
+                        errors(&state, &id),
+                        1,
+                        "{case}: the returned row's error is stored"
+                    );
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
     /// #6208: a failed Retry's rollback releases `instances` before it waits on the session's
     /// seq counter, and allocates its startup error under the owner lock only while it still
     /// owns an unsettled row. So a later Retry's watermark, read under that lock, is at or above

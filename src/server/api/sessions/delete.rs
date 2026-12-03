@@ -364,14 +364,26 @@ pub(super) async fn finish_committed_purge<S: crate::session::SessionStore + 'st
             )?;
             store.check_available()?;
             if structured {
-                state.acp_supervisor.forget_session(id)?;
-                state.acp_event_store.delete_session(id);
+                forget_purged_structured(&state, id)?;
             }
             prune_unused_session_locks(&state, id);
             Ok(())
         })
     })
     .await?)
+}
+
+/// Forget a permanently removed Structured view session and delete its events. A failed Retry's
+/// rollback that resumes afterwards no longer owns the row, and anything it already allocated is
+/// refused by the writer, so neither can recreate the deleted topic.
+pub(crate) fn forget_purged_structured(state: &AppState, id: &str) -> anyhow::Result<()> {
+    state
+        .retry_starting
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(id);
+    state.acp_supervisor.purge_session(id)?;
+    Ok(())
 }
 
 fn cleanup_abandoned_native(state: Arc<AppState>, instance: Instance) -> anyhow::Result<()> {
@@ -391,8 +403,7 @@ fn cleanup_abandoned_native(state: Arc<AppState>, instance: Instance) -> anyhow:
         "session identity was reused before abandoned runtime cleanup"
     );
     if instance.is_structured() {
-        state.acp_supervisor.forget_session(&instance.id)?;
-        state.acp_event_store.delete_session(&instance.id);
+        forget_purged_structured(&state, &instance.id)?;
     }
     prune_unused_session_locks(&state, &instance.id);
     crate::session::deletion::cleanup_abandoned_session(instance);
