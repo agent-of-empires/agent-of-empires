@@ -1799,10 +1799,9 @@ pub struct SessionConfig {
     pub live_send_leader: String,
 
     /// How the TUI activates an existing terminal-mode session when you press
-    /// Enter or double-click its row. `Tmux` (default) opens the tmux attach
-    /// view. `LiveSend` enters live-send mode, so the home list stays visible
-    /// and keystrokes go to the agent. Terminal/Tool views and acp sessions
-    /// ignore this setting.
+    /// Enter or double-click its row; Tab does the other. `LiveSend` (default)
+    /// keeps the home list visible and sends keystrokes to the agent. `Tmux`
+    /// opens the tmux attach view. Acp sessions ignore this setting.
     #[serde(default)]
     #[setting(
         label = "Open a Session with",
@@ -2223,14 +2222,11 @@ impl NoticePolicy {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AttachMode {
-    /// Attach to the session's tmux pane (the historical behavior; the
-    /// user lands inside tmux with the agent running).
-    #[default]
+    /// Attach to the session's tmux pane; the user lands inside tmux.
     Tmux,
-    /// Enter live-send mode against the session's pane: the agent runs
-    /// in the background, the TUI stays on the home view, and
-    /// keystrokes pipe straight to the agent. Users who never want to
-    /// see a raw tmux session pick this.
+    /// Enter live-send mode against the session's pane: the TUI stays on the
+    /// home view and keystrokes pipe straight to the agent.
+    #[default]
     LiveSend,
 }
 
@@ -4572,15 +4568,6 @@ pub fn load_config() -> Result<Option<Config>> {
         return Ok(None);
     }
     Ok(Some(Config::load()?))
-}
-
-/// Whether `config.toml` itself names `[section] key`, rather than `Config` filling in
-/// its default.
-pub(crate) fn config_file_sets(section: &str, key: &str) -> Result<bool> {
-    Ok(Config::load_raw_table()?
-        .get(section)
-        .and_then(toml::Value::as_table)
-        .is_some_and(|table| table.contains_key(key)))
 }
 
 /// Atomically read-modify-write global `config.toml`, excluding `app_state`.

@@ -126,6 +126,14 @@ pub(super) async fn apply_published(view: &mut HomeView, state: &Arc<AppState>) 
     assert!(view.session_feed.receipt_applied(&snapshot.cursor));
 }
 
+/// Pins Enter to tmux attach, for tests of that path now that live mode is the default.
+pub(super) fn pin_tmux_attach() {
+    crate::session::config::update_config(|config| {
+        config.session.default_attach_mode = crate::session::AttachMode::Tmux;
+    })
+    .unwrap();
+}
+
 pub(super) fn payload_bytes(profile: &str) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
     fn bytes(path: &std::path::Path) -> Option<Vec<u8>> {
         match std::fs::read(path) {
