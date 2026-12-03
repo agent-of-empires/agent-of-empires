@@ -2161,19 +2161,6 @@ impl HomeView {
         if matches!(result, DialogResult::Continue) {
             return None;
         }
-        // The welcome recommends live mode without asking, so it never replaces a mode
-        // config.toml already names. Checked before any other write serializes the file.
-        if matches!(result, DialogResult::Submit(_)) {
-            let saved = update_config(|config| {
-                if !crate::session::config::config_file_sets("session", "default_attach_mode")? {
-                    config.session.default_attach_mode = crate::session::AttachMode::LiveSend;
-                }
-                anyhow::Ok(())
-            });
-            if let Err(e) = saved.and_then(|inner| inner) {
-                tracing::warn!(target: "tui.input", "Failed to save the attach mode: {e}");
-            }
-        }
         if let Some(opt_in) = self
             .welcome_dialog
             .take()
