@@ -207,6 +207,12 @@ impl CarriedPrompts {
     }
 
     #[cfg(test)]
+    pub(crate) fn texts_for_test(&self) -> Vec<String> {
+        let state = self.0.lock().expect("carried prompts mutex");
+        state.prompts.iter().map(PromptInput::text).collect()
+    }
+
+    #[cfg(test)]
     pub(crate) fn take_texts_for_test(&self) -> Vec<String> {
         self.take().iter().map(PromptInput::text).collect()
     }
