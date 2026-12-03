@@ -60,6 +60,8 @@ impl<S: BroadcastSink> Supervisor<S> {
             recovery: None,
             #[cfg(test)]
             respawn_published_gate: None,
+            #[cfg(test)]
+            respawn_lease_hook: None,
         };
         crate::task_util::spawn_supervised(
             "supervisor.drain",
@@ -88,6 +90,8 @@ struct Drain<S> {
     recovery: Option<Recovery>,
     #[cfg(test)]
     respawn_published_gate: Option<Arc<tokio::sync::Barrier>>,
+    #[cfg(test)]
+    respawn_lease_hook: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl<S> Drain<S> {
@@ -855,12 +859,22 @@ impl<S: BroadcastSink> Drain<S> {
                 self.drop_handle(lease, None).await;
                 return None;
             }
-            let begun = lock_recover(&self.lifecycle).begin_respawn(lease);
-            if let Ok((next, _)) = &begun {
-                // A Restart sees the new lease only with its carrier attached.
-                if let Some(carried) = lease.carried_prompts() {
-                    next.set_carried_prompts(carried);
+            // One guard publishes the lease and its carrier: a lifecycle reader sees both or neither.
+            let begun = {
+                let mut lifecycle_guard = lock_recover(&self.lifecycle);
+                let begun = lifecycle_guard.begin_respawn(lease);
+                if let Ok((next, _)) = &begun {
+                    #[cfg(test)]
+                    if let Some(hook) = &self.respawn_lease_hook {
+                        hook();
+                    }
+                    if let Some(carried) = lease.carried_prompts() {
+                        next.set_carried_prompts(carried);
+                    }
                 }
+                begun
+            };
+            if let Ok((next, _)) = &begun {
                 workers
                     .get_mut(session_id)
                     .expect("matching handle checked above")
@@ -2324,6 +2338,52 @@ mod tests {
         assert!(respawn.await.unwrap());
         assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(restart.carried().take_texts_for_test(), ["queued"]);
+    }
+
+    /// A lifecycle reader (Restart or Force End take the carrier under the
+    /// lifecycle mutex) never sees the respawn lease with an empty carrier.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_lifecycle_reader_cannot_see_the_respawn_lease_before_its_carrier() {
+        let (_home, _tmp) = isolate_home();
+        let id = "s-respawn-one-guard";
+        let (sink, _store, _rx, _store_tmp) = channel_sink();
+        let control =
+            Arc::new(crate::acp::runner_lifecycle::test_support::FakeProcessControl::default());
+        control.alive(4343);
+        let (launcher, _launches) = crate::server::test_support::counting_failing_launcher();
+        let sup = Arc::new(
+            Supervisor::new(sink)
+                .with_process_control(control)
+                .with_launcher(launcher),
+        );
+        let config = runner_config(worker_registry::socket_path_for(id).unwrap());
+        let lease = install_respawn_lease(&sup, &config, id).await;
+        lease.set_carried_prompts(crate::acp::acp_client::CarriedPrompts::for_test(&[
+            "queued",
+        ]));
+        // None: the reader would block on the mutex; Some: what it saw once it got in.
+        let seen = Arc::new(std::sync::Mutex::new(None::<Option<bool>>));
+        let mut drain = recovery_test_drain(&sup, id);
+        drain.respawn_lease_hook = Some({
+            let lifecycle = Arc::clone(&sup.lifecycle);
+            let seen = Arc::clone(&seen);
+            Box::new(move || {
+                let carrier = lifecycle.try_lock().ok().map(|table| {
+                    table
+                        .current_lease(id)
+                        .is_some_and(|current| current.carried_prompts().is_some())
+                });
+                *seen.lock().unwrap() = Some(carrier);
+            })
+        });
+        assert!(drain.respawn(&lease, config).await.is_none());
+        let seen = seen.lock().unwrap().take().expect("hook ran");
+        assert_ne!(
+            seen,
+            Some(false),
+            "reader saw the new lease with no carrier"
+        );
     }
 
     /// The teardown pass, before the respawn or during its append, neither
@@ -4243,6 +4303,7 @@ mod tests {
             recovery: None,
             #[cfg(test)]
             respawn_published_gate: None,
+            respawn_lease_hook: None,
         }
     }
 
