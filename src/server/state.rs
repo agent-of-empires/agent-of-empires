@@ -177,7 +177,7 @@ pub struct AppState {
     pub token_manager: Arc<TokenManager>,
     pub login_manager: Arc<login::LoginManager>,
     /// Signs session-scoped `/mcp` and plugin endpoint credentials (`X-AoE-Session` + HMAC
-    /// bearer). `None` when neither `mcp_enabled` nor an installed `mcp.serve` plugin needs it,
+    /// bearer). `None` when neither `mcp.enabled` nor an installed `mcp.serve` plugin needs it,
     /// or the secret failed to load. Present does not mean `/mcp` is mounted.
     pub mcp_session_secret: Option<Arc<super::session_credential::McpSessionSecret>>,
     pub passkey_manager: Arc<super::passkeys::PasskeyManager>,
@@ -314,6 +314,8 @@ pub struct AppState {
     /// Snapshot of the resolved WebConfig at startup. Consumed by the
     /// push consumer task to evaluate per-event-type defaults.
     pub web_config: crate::session::config::WebConfig,
+    /// Snapshot of the resolved McpConfig at startup.
+    pub mcp_config: crate::session::config::McpConfig,
     /// Broadcasts acp events to subscribed WebSocket clients. The
     /// channel carries `(session_id, serialized event JSON)` frames so
     /// clients can filter by session. Empty when no clients are

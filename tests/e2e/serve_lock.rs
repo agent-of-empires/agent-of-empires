@@ -82,6 +82,7 @@ fn direct_serve_upgrades_legacy_policy_under_its_existing_transaction() {
         } else {
             Some(Foreground(h.spawn_cli(&[
                 "serve",
+                "--no-open",
                 "--port",
                 &port_arg,
                 "--no-auth",

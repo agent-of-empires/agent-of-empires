@@ -94,7 +94,7 @@ export function ProjectsSection({
       {expanded && visible.length === 0 && !compact && (
         // A phone keeps the list to sessions; the add button says the rest.
         <p className="px-3 py-2 text-[12px] text-text-dim max-md:hidden">
-          {query ? "No matching projects." : "No registered Projects. Add one to keep a repo handy without a session."}
+          No registered Projects. Add one to keep a repo handy without a session.
         </p>
       )}
     </div>

@@ -302,6 +302,12 @@ pub struct AuthenticatedBrowserSession(pub String);
 #[derive(Clone, Debug)]
 pub struct AuthenticatedCallerSession(pub String);
 
+/// Request extension marking a `/mcp` request that authenticated with the scoped credential
+/// injected into a session's `aoe` entry. It skips the passphrase login, so the tools confine
+/// its [`AuthenticatedCallerSession`] to itself and the sessions it started.
+#[derive(Clone, Copy, Debug)]
+pub struct ScopedMcpCaller;
+
 /// Request extension marking a request to a plugin MCP endpoint
 /// `/mcp/plugins/{plugin}/{server}`. `session` is the calling session when it authenticated
 /// with its derived per-plugin-server credential, `None` for the daemon-wide bearer.
@@ -358,7 +364,7 @@ async fn session_is_live(state: &AppState, session_id: &str) -> bool {
 /// `/mcp/plugins/...`, which take the derived credential of [`live_plugin_caller`] instead.
 fn session_credential_claim_for_mcp(state: &AppState, request: &Request) -> Option<String> {
     let path = request.uri().path();
-    if !state.web_config.mcp_enabled
+    if !state.mcp_config.enabled
         || !is_mcp_path(path)
         || path == "/mcp/plugins"
         || path.starts_with("/mcp/plugins/")
@@ -366,6 +372,30 @@ fn session_credential_claim_for_mcp(state: &AppState, request: &Request) -> Opti
         return None;
     }
     session_credential_claim(state, request)
+}
+
+/// The session id a request to exactly `/mcp` claims via `X-AoE-Session`, if its bearer is
+/// that session's scoped credential. Does not check that the session is live. Owned for the
+/// same reason as [`plugin_credential_claim`].
+fn scoped_mcp_claim(state: &AppState, request: &Request) -> Option<String> {
+    if !state.mcp_config.enabled || request.uri().path() != "/mcp" {
+        return None;
+    }
+    let secret = state.mcp_session_secret.as_ref()?;
+    let session_id = request.headers().get(SESSION_HEADER)?.to_str().ok()?;
+    let presented = extract_tokens(request)
+        .into_iter()
+        .find(|(_, source)| *source == TokenSource::Bearer)
+        .map(|(value, _)| value)?;
+    secret
+        .verify_scoped_mcp(session_id, presented)
+        .then(|| session_id.to_string())
+}
+
+fn attach_scoped_caller(request: &mut Request, session_id: String) {
+    let extensions = request.extensions_mut();
+    extensions.insert(AuthenticatedCallerSession(session_id));
+    extensions.insert(ScopedMcpCaller);
 }
 
 /// `(plugin, server, session)` of a plugin endpoint request whose bearer is the credential
@@ -447,6 +477,12 @@ async fn attach_resolved_caller(
     if let Some(caller) = plugin_caller.or_else(|| daemon_plugin_caller(request.uri().path())) {
         request.extensions_mut().insert(caller);
         return;
+    }
+    if let Some(claimed) = scoped_mcp_claim(state, request) {
+        if session_is_live(state, &claimed).await {
+            attach_scoped_caller(request, claimed);
+            return;
+        }
     }
     let Some(claimed) = session_credential_claim_for_mcp(state, request) else {
         return;
@@ -578,6 +614,21 @@ async fn run_passphrase_wall(
         log_plugin_credential_accepted(client_ip, &path, &caller);
         request.extensions_mut().insert(caller);
         return next.run(request).await;
+    }
+
+    // The scoped credential of a live session is confined to that session's own tree by the
+    // `/mcp` tools, so, like a plugin credential, it skips the login on `/mcp` alone.
+    if let Some(claimed) = scoped_mcp_claim(state, &request) {
+        if session_is_live(state, &claimed).await {
+            tracing::debug!(
+                target: "auth",
+                ip = %client_ip,
+                session = %claimed,
+                "scoped /mcp credential accepted past the passphrase wall"
+            );
+            attach_scoped_caller(&mut request, claimed);
+            return next.run(request).await;
+        }
     }
 
     if is_login_session_exempt(&path) {
@@ -816,6 +867,15 @@ pub async fn auth_middleware(
         plugin_caller = Some(caller);
     }
 
+    let mut scoped_caller = false;
+    if let Some(claimed) = scoped_mcp_claim(&state, &request) {
+        if session_is_live(&state, &claimed).await {
+            matched_source = Some(TokenSource::SessionCredential);
+            caller_session = Some(claimed);
+            scoped_caller = true;
+        }
+    }
+
     if let Some(claimed_session_id) = session_credential_claim_for_mcp(&state, &request) {
         if session_is_live(&state, &claimed_session_id).await {
             matched_source = Some(TokenSource::SessionCredential);
@@ -887,7 +947,7 @@ pub async fn auth_middleware(
             .into_response();
     };
 
-    let plugin_credential = plugin_caller.is_some();
+    let plugin_credential = plugin_caller.is_some() || scoped_caller;
     // Token valid: record success, stamp owner, record device. A plugin credential proves no
     // token, so it neither resets the IP's token budget nor makes its caller a token holder.
     if !plugin_credential {
@@ -912,9 +972,13 @@ pub async fn auth_middleware(
         request.extensions_mut().insert(Principal::TokenHolder);
     }
     if let Some(session_id) = caller_session {
-        request
-            .extensions_mut()
-            .insert(AuthenticatedCallerSession(session_id));
+        if scoped_caller {
+            attach_scoped_caller(&mut request, session_id);
+        } else {
+            request
+                .extensions_mut()
+                .insert(AuthenticatedCallerSession(session_id));
+        }
     }
     let path = request.uri().path().to_string();
     if let Some(caller) = &plugin_caller {

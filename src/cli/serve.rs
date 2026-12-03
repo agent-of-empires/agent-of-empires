@@ -40,7 +40,7 @@ impl AuthMode {
 #[derive(Args)]
 pub struct ServeArgs {
     /// Serve the private local API without opening TCP or a dashboard.
-    #[arg(long, conflicts_with_all = ["remote", "tailnet", "behind_proxy", "port", "host", "auth", "no_auth", "open", "passphrase", "passphrase_stdin", "allowed_host", "allowed_origin"])]
+    #[arg(long, conflicts_with_all = ["remote", "tailnet", "behind_proxy", "port", "host", "auth", "no_auth", "no_open", "passphrase", "passphrase_stdin", "allowed_host", "allowed_origin"])]
     pub core_only: bool,
 
     /// Port to listen on. Falls back to the `AOE_SERVE_PORT` environment
@@ -175,7 +175,7 @@ pub struct ServeArgs {
     /// would change daemon state (`--stop`, `--daemon`, `--remote`, `--tailnet`) or
     /// the bind config of a fresh daemon (`--no-auth`, `--auth`,
     /// `--behind-proxy`, `--read-only`, `--passphrase`, `--passphrase-stdin`, `--port`,
-    /// `--tunnel-name`, `--no-tailscale`, `--tunnel-url`, `--funnel-port`, `--open`,
+    /// `--tunnel-name`, `--no-tailscale`, `--tunnel-url`, `--funnel-port`, `--no-open`,
     /// `--allowed-host`, `--allowed-origin`).
     /// Clap reports the misuse instead of silently ignoring the extras.
     #[arg(
@@ -184,7 +184,7 @@ pub struct ServeArgs {
             "stop", "daemon", "remote", "tailnet", "restart",
             "no_auth", "auth", "behind_proxy", "dangerously_allow_plaintext_remote",
             "read_only", "cityhall", "passphrase", "passphrase_stdin", "port",
-            "tunnel_name", "no_tailscale", "tunnel_url", "funnel_port", "open",
+            "tunnel_name", "no_tailscale", "tunnel_url", "funnel_port", "no_open",
             "allowed_host", "allowed_origin",
         ],
     )]
@@ -201,14 +201,14 @@ pub struct ServeArgs {
     #[arg(long, conflicts_with = "passphrase")]
     pub passphrase_stdin: bool,
 
-    /// Open the dashboard URL in the default browser during Daemon startup.
-    /// Ignored in a build with no dashboard bundle, under --daemon or --remote,
-    /// and whenever no browser the user could see is reachable: over SSH
+    /// Do not open the dashboard in the default browser at startup.
+    /// It never opens in a build with no dashboard bundle, under --daemon or
+    /// --remote, or when no browser the user could see is reachable: over SSH
     /// without a forwarded display, or on Linux/BSD with no display server.
-    /// `BROWSER` overrides the check on platforms whose launcher reads it,
+    /// `BROWSER` overrides that check on platforms whose launcher reads it,
     /// which excludes macOS.
     #[arg(long)]
-    pub open: bool,
+    pub no_open: bool,
 
     /// Internal marker for a detached child; selects daemon logging.
     #[arg(long, hide = true)]
@@ -226,7 +226,7 @@ pub struct ServeArgs {
             "stop", "status", "daemon", "daemon_child", "core_only", "remote", "tailnet", "rollback",
             "no_auth", "auth", "behind_proxy", "dangerously_allow_plaintext_remote",
             "read_only", "cityhall", "passphrase", "passphrase_stdin", "port", "host",
-            "tunnel_name", "no_tailscale", "tunnel_url", "funnel_port", "open",
+            "tunnel_name", "no_tailscale", "tunnel_url", "funnel_port", "no_open",
             "allowed_host", "allowed_origin",
         ],
     )]
@@ -237,7 +237,7 @@ pub struct ServeArgs {
         "stop", "status", "restart", "daemon", "daemon_child", "core_only",
         "remote", "tailnet", "no_auth", "auth", "behind_proxy", "read_only", "cityhall",
         "passphrase", "passphrase_stdin", "port", "host", "tunnel_name", "no_tailscale",
-        "tunnel_url", "funnel_port", "open", "allowed_host", "allowed_origin",
+        "tunnel_url", "funnel_port", "no_open", "allowed_host", "allowed_origin",
     ])]
     pub rollback: bool,
 }
@@ -282,7 +282,7 @@ impl ServeArgs {
             Some(mode) => mode,
             None => {
                 let config = crate::session::config::Config::load()?;
-                if config.web.mcp_enabled && !crate::cli::graft::web_disabled(&config) {
+                if config.mcp.enabled && !crate::cli::graft::web_disabled(&config) {
                     LaunchMode::Tcp
                 } else {
                     LaunchMode::CoreOnly
@@ -321,6 +321,11 @@ impl ServeArgs {
         self.no_tailscale = configured.no_tailscale;
         self.tunnel_name = non_blank(configured.tunnel_name);
         self.tunnel_url = non_blank(configured.tunnel_url);
+    }
+
+    /// Whether startup should try to open the dashboard in a browser.
+    fn opens_browser(&self) -> bool {
+        !self.no_open
     }
 
     /// Returns the selected port or the build default (8081 in debug, 8080 in release).
@@ -847,7 +852,7 @@ impl ServeLaunch {
             status: false,
             passphrase,
             passphrase_stdin: false,
-            open: false,
+            no_open: false,
             daemon_child: false,
             read_acquisition: false,
             restart: false,
@@ -1871,7 +1876,7 @@ pub async fn run(profile: &str, mut args: ServeArgs, startup: Option<ServeStartu
             passphrase: args.passphrase.as_deref(),
             behind_proxy: args.behind_proxy,
             allow_plaintext_remote: args.dangerously_allow_plaintext_remote,
-            open_browser: args.open,
+            open_browser: args.opens_browser(),
             extra_allowed_hosts: args.allowed_host.clone(),
             extra_allowed_origins: args.allowed_origin.clone(),
         },
@@ -3839,6 +3844,21 @@ mod tests {
     }
 
     #[test]
+    fn serve_opens_the_browser_unless_no_open() {
+        use clap::Parser;
+        for (extra, want) in [(&[][..], true), (&["--no-open"], false)] {
+            let mut argv = vec!["aoe", "serve"];
+            argv.extend(extra);
+            let Some(crate::cli::Commands::Serve(args)) =
+                crate::cli::Cli::try_parse_from(argv).unwrap().command
+            else {
+                panic!("not serve");
+            };
+            assert_eq!(args.opens_browser(), want, "{extra:?}");
+        }
+    }
+
+    #[test]
     fn passphrase_stdin_flag_parses_and_conflicts_with_passphrase() {
         use clap::Parser;
         let parse = |extra: &[&str]| {
@@ -5224,8 +5244,7 @@ mod tests {
             std::fs::write(crate::session::config::config_path().unwrap(), toml).unwrap();
         }
 
-        const CONFIG: &str =
-            "[web]\nmcp_enabled = true\n[serve]\nremote = true\nno_tailscale = true\n";
+        const CONFIG: &str = "[mcp]\nenabled = true\n[serve]\nremote = true\nno_tailscale = true\n";
 
         #[test]
         #[serial]
