@@ -2904,6 +2904,11 @@ impl ProcessHandle {
     }
 
     pub(super) fn signal(&self, signal: i32) -> anyhow::Result<()> {
+        self.signal_delivered(signal).map(|_| ())
+    }
+
+    /// Whether the signal reached the live incarnation; false once it is gone.
+    pub(super) fn signal_delivered(&self, signal: i32) -> anyhow::Result<bool> {
         use std::os::fd::AsRawFd as _;
         let result = unsafe {
             libc::syscall(
@@ -2919,8 +2924,9 @@ impl ProcessHandle {
             if !process_disappeared(&error) {
                 return Err(error).context("signalling owned process handle");
             }
+            return Ok(false);
         }
-        Ok(())
+        Ok(true)
     }
 }
 

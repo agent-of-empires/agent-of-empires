@@ -2401,13 +2401,18 @@ impl ProcessHandle {
     }
 
     pub(super) fn signal(&self, signal: i32) -> anyhow::Result<()> {
+        self.signal_delivered(signal).map(|_| ())
+    }
+
+    /// Whether the signal reached the live incarnation; false for a stale token or a gone process.
+    pub(super) fn signal_delivered(&self, signal: i32) -> anyhow::Result<bool> {
         match signal_audit_token(self.initial_token, signal) {
-            Ok(()) => Ok(()),
+            Ok(()) => Ok(true),
             Err(error)
                 if error.raw_os_error() == Some(libc::ESRCH)
                     || (error.raw_os_error() == Some(libc::EPERM) && self.exited()?) =>
             {
-                Ok(())
+                Ok(false)
             }
             Err(error) => Err(error).context("signalling owned audit token"),
         }

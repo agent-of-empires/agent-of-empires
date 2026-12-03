@@ -1537,6 +1537,22 @@ mod captured_process_tests {
     }
 
     #[test]
+    fn a_handle_reports_delivery_only_to_a_live_incarnation() {
+        let mut child = waiting_child();
+        let pid = child.0.id();
+        let handle = platform::ProcessHandle::capture_descendant(
+            pid,
+            Instant::now() + Duration::from_secs(2),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(handle.signal_delivered(libc::SIGCONT).unwrap());
+        child.0.kill().unwrap();
+        child.0.wait().unwrap();
+        assert!(!handle.signal_delivered(libc::SIGCONT).unwrap());
+    }
+
+    #[test]
     fn single_process_capture_refuses_another_birth() {
         let child = waiting_child();
         let pid = child.0.id();
@@ -1854,39 +1870,46 @@ impl RunnerProcessGuard {
     }
 
     pub(crate) fn signal(&self, signal: i32) -> anyhow::Result<()> {
+        self.signal_reporting(signal).map(|_| ())
+    }
+
+    /// Signals the runner and returns the pids the per-process fallback actually delivered
+    /// to. Empty on the group path, which reports no per-process delivery.
+    fn signal_reporting(&self, signal: i32) -> anyhow::Result<Vec<u32>> {
+        let mut delivered = Vec::new();
         if self.obsolete {
-            return Ok(());
+            return Ok(delivered);
         }
         #[cfg(target_os = "linux")]
         if let Some(anchor) = &self.group_anchor {
-            return anchor.signal_group(signal);
+            anchor.signal_group(signal)?;
+            return Ok(delivered);
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             let mut members = self.members.lock();
             self.refresh(&mut members)?;
-            for (_, handle) in &members.processes {
-                handle.signal(signal)?;
+            for (identity, handle) in &members.processes {
+                if handle.signal_delivered(signal)? {
+                    delivered.push(identity.pid);
+                }
             }
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         anyhow::bail!("incarnation-bound runner signalling unsupported: {signal}");
-        Ok(())
+        Ok(delivered)
     }
 
-    /// Whether the last [`Self::signal`] reached `pid`: on the group path, if it is still in
-    /// the group; on the per-process fallback, if it is a tracked member, wherever its group.
+    /// Whether the group TERM already reached `pid`. The group path reports no delivery, so
+    /// it counts a child still in the group; a child that leaves while handling the TERM can
+    /// still get a second one. The fallback counts only pids it delivered to.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn signal_covers(&self, pid: u32) -> bool {
+    fn signal_covers(&self, pid: u32, delivered: &[u32]) -> bool {
         #[cfg(target_os = "linux")]
         if self.group_anchor.is_some() {
             return in_runner_group(pid, self.pid);
         }
-        self.members
-            .lock()
-            .processes
-            .iter()
-            .any(|(identity, _)| identity.pid == pid)
+        delivered.contains(&pid)
     }
 
     /// Parent-PID descendants of the attested runner, bound to their start identity. Taken
@@ -1993,13 +2016,13 @@ impl RunnerProcessGuard {
         };
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let (signal_descendants, descendants_executing) = (|_: i32| (), || false);
-        self.signal(libc::SIGTERM)?;
+        let term_delivered = self.signal_reporting(libc::SIGTERM)?;
         // Skip the direct TERM only for descendants the signal path just reached.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             *term_covered.borrow_mut() = descendants
                 .iter()
-                .map(|descendant| self.signal_covers(descendant.pid))
+                .map(|descendant| self.signal_covers(descendant.pid, &term_delivered))
                 .collect();
         }
         signal_descendants(libc::SIGTERM);
