@@ -904,6 +904,8 @@ mod tests {
             SessionArchived,
             SessionTrashed,
             DiffBaseSuperseded,
+            SetBaseRepoRefused,
+            SetBaseSelectionRefused,
             AccountSwapUnavailable,
             ModelPinned,
             UnknownAgent,
