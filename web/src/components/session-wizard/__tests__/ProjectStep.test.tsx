@@ -18,7 +18,6 @@ vi.mock("../../../lib/api", () => ({
   fetchSessions: vi.fn(),
   fetchRecentProjects: vi.fn(),
   fetchProjects: vi.fn(),
-  cloneRepo: vi.fn(),
   getHomePath: vi.fn(),
   browseFilesystem: vi.fn(),
   listImportableSessions: vi.fn(),
@@ -126,11 +125,10 @@ describe("initial focus", () => {
   });
 });
 
-describe("scratch tab", () => {
-  it("sets scratch and reports the pick", async () => {
+describe("scratch", () => {
+  it("picks a scratch folder in one click", async () => {
     const { onChange, onPicked } = renderStep();
     fireEvent.click(await screen.findByRole("button", { name: "Scratch" }));
-    fireEvent.click(screen.getByRole("button", { name: "Use a scratch folder" }));
     expect(onChange.mock.calls).toEqual([["scratch", true]]);
     expect(onPicked).toHaveBeenCalledTimes(1);
   });

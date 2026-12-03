@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 import { fetchProfileAgents } from "../../../lib/api";
-import { SessionWizard, type WizardPrefill } from "../SessionWizard";
+import { MORE_OPTIONS_KEY, SessionWizard, type WizardPrefill } from "../SessionWizard";
 import { agent } from "./fixtures";
 
 async function clickLaunch(getByText: (m: RegExp) => HTMLElement) {
@@ -36,7 +36,6 @@ vi.mock("../../../lib/api", () => ({
   fetchSessions: vi.fn().mockResolvedValue({ sessions: [] }),
   getHomePath: vi.fn().mockResolvedValue(null),
   browseFilesystem: vi.fn().mockResolvedValue({ entries: [], has_more: false, ok: false }),
-  cloneRepo: vi.fn(),
   listImportableSessions: vi.fn().mockResolvedValue({ ok: true, sessions: [], truncated: false }),
   fetchProjects: (...args: unknown[]) => fetchProjects(...args),
   createSession: (...args: unknown[]) => createSession(...args),
@@ -66,6 +65,7 @@ describe("SessionWizard prefill.worktreeEnabled (project override on quick-creat
   beforeEach(() => {
     vi.clearAllMocks();
     localStorage.clear();
+    localStorage.setItem(MORE_OPTIONS_KEY, "1");
     createSession.mockResolvedValue({ ok: true, session: { id: "s1" } });
     fetchProjects.mockResolvedValue([]);
     fetchDockerStatus.mockResolvedValue({ available: false, runtime: "docker", runtime_name: "Docker" });
@@ -121,6 +121,7 @@ describe("project agent on the remembered last-used path", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     localStorage.clear();
+    localStorage.setItem(MORE_OPTIONS_KEY, "1");
     localStorage.setItem("aoe-new-session-last-project", "/repo/alpha");
     createSession.mockResolvedValue({ ok: true, session: { id: "s1" } });
     fetchDockerStatus.mockResolvedValue({ available: false, runtime: "docker", runtime_name: "Docker" });
@@ -161,6 +162,7 @@ describe("project sandbox override on the remembered last-used path", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     localStorage.clear();
+    localStorage.setItem(MORE_OPTIONS_KEY, "1");
     localStorage.setItem("aoe-new-session-last-project", "/repo/alpha");
     createSession.mockResolvedValue({ ok: true, session: { id: "s1" } });
     fetchSettings.mockResolvedValue({ sandbox: { enabled_by_default: false } });
@@ -515,7 +517,6 @@ describe("project sandbox override on the remembered last-used path", () => {
 
       fireEvent.click(getByText("Project"));
       fireEvent.click(await findByText("Scratch"));
-      fireEvent.click(await findByText("Use a scratch folder"));
       await clickLaunch(getByText);
 
       await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));

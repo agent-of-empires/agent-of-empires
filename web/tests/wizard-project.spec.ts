@@ -1,4 +1,4 @@
-// Wizard project picker (#1219): Recent / Browse / Clone / Import tabs, extra repos, and scratch sessions (#1324).
+// Wizard project picker (#1219): Recent / Browse / Import tabs, extra repos, and scratch sessions (#1324).
 
 import type { Page } from "@playwright/test";
 import { test, expect } from "./helpers/mockedTest";
@@ -9,6 +9,7 @@ import {
   openPanel,
   openWizard,
   sessionStub,
+  showMoreOptions,
   startWizard,
   wizard,
 } from "./helpers/wizard";
@@ -144,12 +145,6 @@ test.describe("project tabs", () => {
       settled: (page: Page) => page.waitForRequest("**/api/filesystem/**"),
     },
     {
-      tab: "Clone URL",
-      field: (page: Page) => page.locator("#clone-url"),
-      // Native autoFocus would run in the commit that mounts the field.
-      settled: (page: Page) => expect(page.locator("#clone-url")).toBeVisible(),
-    },
-    {
       tab: "Import session",
       field: (page: Page) => page.getByLabel("Agent to import from"),
       // The picker lists sessions from the same effect flush as the focus guard.
@@ -184,25 +179,6 @@ test.describe("project tabs", () => {
       await expect(done).toBeFocused();
     });
   }
-
-  test("Clone tab gates the button on a non-blank URL and Advanced reveals destination + shallow", async ({ page }) => {
-    await startWizard(page, { project: false });
-    await openWizard(page);
-    await page.getByRole("button", { name: "Clone URL", exact: true }).click();
-    const cloneBtn = page.getByRole("button", { name: "Clone repository" });
-    const urlInput = page.locator("#clone-url");
-    await expect(urlInput).toBeFocused();
-    await expect(cloneBtn).toBeDisabled();
-    await urlInput.fill("https://github.com/user/repo.git");
-    await expect(cloneBtn).toBeEnabled();
-    await urlInput.fill("   ");
-    await expect(cloneBtn).toBeDisabled();
-
-    await expect(page.locator("#clone-dest")).toHaveCount(0);
-    await page.getByRole("button", { name: /Advanced/ }).click();
-    await expect(page.locator("#clone-dest")).toBeVisible();
-    await expect(page.locator("label", { hasText: "Shallow clone" }).locator("input[type=checkbox]")).toBeVisible();
-  });
 });
 
 test.describe("project new session", () => {
@@ -228,6 +204,7 @@ test.describe("project new session", () => {
       project: false,
     });
     await page.getByRole("button", { name: "New session in example" }).click();
+    await showMoreOptions(page);
     for (const label of ["Run in a safe container", "Yolo mode"]) {
       await expect(wizard(page).getByRole("switch", { name: label })).toHaveAttribute("aria-checked", "true");
     }
@@ -309,6 +286,16 @@ test.describe("search autofocus on touch", () => {
 });
 
 test.describe("scratch sessions", () => {
+  test("Scratch picks a scratch folder in one click and returns to the form", async ({ page }) => {
+    const created = await startWizard(page, { project: false });
+    await openWizard(page);
+    const w = wizard(page);
+    await w.getByRole("button", { name: "Scratch", exact: true }).click();
+    await expect(w.getByTestId("wizard-project-row")).toContainText("Scratch folder");
+    await launch(page);
+    await expect.poll(() => created[0]?.scratch).toBe(true);
+  });
+
   test("Cmd+Shift+N opens the wizard with scratch on; Cmd+Enter launches", async ({ page }) => {
     const created = await startWizard(page, { project: false });
     // The New session button doubles as a signal that the global shortcut handler is registered.
