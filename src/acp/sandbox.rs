@@ -994,6 +994,74 @@ esac
     #[tokio::test]
     #[serial_test::serial]
     #[serial_test::serial(hook_base)]
+    async fn a_structured_launch_refuses_a_conflicting_mount_before_it_removes_or_creates() {
+        for case in ["none", "another-tool", "stale-generation"] {
+            for structured in [true, false] {
+                let _app = crate::session::test_support::isolate_app_dir();
+                crate::session::config::update_config(|config| {
+                    config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+                    config.sandbox.extra_volumes =
+                        vec!["/nonexistent/elsewhere:/workspace/project".into()];
+                })
+                .unwrap();
+                let (runtime, _path) = construction_runtime();
+                let project = runtime.path().join("project");
+                std::fs::create_dir(&project).unwrap();
+                let mut instance = construction_instance(&project);
+                let _hooks = ConstructionHookCleanup(instance.id.clone());
+                let name = instance
+                    .sandbox_info
+                    .as_ref()
+                    .unwrap()
+                    .container_name
+                    .clone();
+                let old = runtime.path().join("resources/old");
+                if case != "none" {
+                    seed_running_resource(runtime.path(), "old", &name);
+                    std::fs::write(old.join("running"), "false").unwrap();
+                    match case {
+                        "another-tool" => std::fs::write(old.join("agent"), "another-tool"),
+                        _ => std::fs::write(old.join("generation"), "1"),
+                    }
+                    .unwrap();
+                }
+                let (_state, store) = native(&instance).await;
+                if !structured {
+                    instance.view = crate::session::View::Terminal;
+                }
+                let result = tokio::task::spawn_blocking(move || {
+                    instance
+                        .ensure_container_with_hook_in(
+                            &*store,
+                            &tokio_util::sync::CancellationToken::new(),
+                            None,
+                            Instance::mint_before_start_env,
+                        )
+                        .map(|(_, created)| created)
+                })
+                .await
+                .unwrap();
+                let label = format!("{case} structured={structured}");
+                if structured {
+                    let error = result.expect_err(&label).to_string();
+                    assert!(error.contains("extra_volumes"), "{label}: {error}");
+                    assert_eq!(old.exists(), case != "none", "{label}");
+                    let created = std::fs::read_dir(runtime.path().join("resources"))
+                        .unwrap()
+                        .count();
+                    assert_eq!(created, usize::from(case != "none"), "{label}");
+                } else {
+                    assert!(result.expect(&label), "{label}");
+                    assert!(!old.exists(), "{label}");
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
     async fn unpublished_sandbox_cleanup_preserves_resource_ownership() {
         for case in ["created", "reused", "replacement", "gone", "cleanup-fails"] {
             let _app = crate::session::test_support::isolate_app_dir();
