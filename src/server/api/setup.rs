@@ -405,7 +405,7 @@ mod tests {
                 "sandbox",
                 true,
             ),
-            ("[web]\nmcp_enabled = true\n", "notifications", false),
+            ("[mcp]\nenabled = true\n", "notifications", false),
             ("[web]\nnotify_on_idle = true\n", "notifications", true),
         ] {
             assert_eq!(

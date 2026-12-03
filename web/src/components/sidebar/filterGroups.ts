@@ -52,6 +52,31 @@ export function filterNested(groups: NestedSidebarGroup[], keep: RowFilter): Nes
     .filter((ng) => ng.subgroups.length > 0);
 }
 
+type Session = Workspace["sessions"][number];
+export type SessionTest = (s: Session) => boolean;
+
+/** Sessions of the rows above the footer, as an expanded row lists them (archived and snoozed siblings of a live
+ *  Session included), or only those `keep` accepts. A Groups slice holds only its Group's Sessions, so a workspace
+ *  spanning Groups counts each Session once. */
+export function rowSessionCount(rows: SidebarWorkspaceView[], keep: SessionTest = () => true): number {
+  return rows.reduce((n, v) => (workspaceIsSunk(v.workspace) ? n : n + v.workspace.sessions.filter(keep).length), 0);
+}
+
+/** `rowSessionCount` over every group's rows. */
+export function shownSessionCount(groups: SidebarGroup[], keep?: SessionTest): number {
+  return groups.reduce((n, g) => n + rowSessionCount(g.workspaces, keep), 0);
+}
+
+/** The empty filtered list's sentence, naming the filters that are on. */
+export function noMatchSentence(query: string, needsYou: boolean, pluginFilters: boolean): string {
+  const clauses = [
+    ...(query ? [`matches \u201c${query}\u201d`] : []),
+    ...(pluginFilters ? ["passes the plugin filters"] : []),
+  ];
+  if (clauses.length === 0) return needsYou ? "Nothing is waiting for you." : "Nothing matches.";
+  return `${needsYou ? "Nothing waiting for you" : "Nothing"} ${clauses.join(" and ")}.`;
+}
+
 /** The subgroups the Repository grouping renders: a collapsed repo hides every subgroup under it. */
 export function visibleSubgroups(groups: NestedSidebarGroup[], expandAll: boolean): SidebarGroup[] {
   return groups.flatMap((ng) => (expandAll || !ng.repo.collapsed ? ng.subgroups : []));

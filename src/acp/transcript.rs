@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 
 use super::elicitations::ElicitationAnswer;
 use super::state::{
-    notice_id, DiffComment, DiffPreview, Event, ToolCall, ToolOutputBlock, ARGS_CUT_MARKER,
+    notice_id, rate_limit_from_agent_text, DiffComment, DiffPreview, Event, ToolCall,
+    ToolOutputBlock, ARGS_CUT_MARKER,
 };
 use crate::daemon::PromptAttachmentRef;
 
@@ -190,6 +191,8 @@ pub struct TranscriptModel {
     open_message_group: Option<String>,
     /// ACP message id of the last chunk that carried one.
     last_message_id: Option<String>,
+    /// This turn has Agent message text, so a quota notice after it starts its own message.
+    turn_has_message_text: bool,
     /// The thought counterparts of `open_message_group` and `last_message_id`.
     open_thought_group: Option<String>,
     last_thought_id: Option<String>,
@@ -252,6 +255,9 @@ impl TranscriptModel {
             return;
         }
         self.last_seq = seq;
+        if let Event::AgentMessageChunk { text, .. } = event {
+            self.turn_has_message_text |= !text.trim().is_empty();
+        }
         match event {
             Event::ToolCallStarted { tool_call }
                 if !self.elicitation_tool_ids.contains(&tool_call.id) =>
@@ -292,6 +298,7 @@ impl TranscriptModel {
             Event::UserPromptSent { .. } | Event::UserDiffCommentsPrompt { .. } => {
                 self.last_message_id = None;
                 self.last_thought_id = None;
+                self.turn_has_message_text = false;
             }
             Event::Stopped { .. }
             | Event::AgentStartupError { .. }
@@ -326,13 +333,19 @@ impl TranscriptModel {
 
         match event {
             Event::AgentMessageChunk { text, message_id } => {
-                // Chunks without an id keep joining whatever message is open.
-                let message_start = message_id.is_some()
-                    && self.last_message_id.is_some()
-                    && self.last_message_id != *message_id;
+                // Chunks without an id keep joining whatever message is open, except a quota
+                // notice after Agent text, which would glue onto its last sentence. The matcher
+                // takes only a whole notice, so an ordinary chunk never splits.
+                let quota_notice =
+                    self.turn_has_message_text && rate_limit_from_agent_text(text).is_some();
+                let message_start = quota_notice
+                    || (message_id.is_some()
+                        && self.last_message_id.is_some()
+                        && self.last_message_id != *message_id);
                 if message_id.is_some() {
                     self.last_message_id = message_id.clone();
                 }
+                self.turn_has_message_text |= !text.trim().is_empty();
                 if message_start {
                     self.open_message_group = None;
                 }
@@ -953,6 +966,7 @@ impl TranscriptModel {
 
     fn begin_turn(&mut self) {
         self.last_message_id = None;
+        self.turn_has_message_text = false;
         self.last_thought_id = None;
         self.thought_start_pending = false;
         let steered_continuation = self.turn_active && self.steering;
@@ -2020,6 +2034,65 @@ mod tests {
             let groups: HashSet<_> = messages.iter().map(|r| &r.group_id).collect();
             assert_eq!(groups.len() == 1, one_group, "{label}");
         }
+    }
+
+    #[test]
+    fn a_quota_notice_after_agent_text_starts_its_own_message() {
+        let chunk = |text: &str, id: Option<&str>| Event::AgentMessageChunk {
+            text: text.into(),
+            message_id: id.map(Into::into),
+        };
+        let said = || chunk("I'll merge it once it reports.", None);
+        let notice = "You've hit your session limit \u{b7} resets 4:40pm (UTC)";
+        // (events, message_start per message row)
+        let cases: [(Vec<Event>, Vec<bool>); 7] = [
+            (vec![said(), chunk(notice, None)], vec![false, true]),
+            (vec![said(), chunk(notice, Some("m-a"))], vec![false, true]),
+            (
+                vec![chunk("Done.", Some("m-a")), chunk(notice, Some("m-a"))],
+                vec![false, true],
+            ),
+            // Split after the clause: the clause starts the message and the rest joins it.
+            (
+                vec![
+                    said(),
+                    chunk("You've hit your session limit", None),
+                    chunk(" \u{b7} resets 4:40pm (UTC)", None),
+                ],
+                vec![false, true, false],
+            ),
+            // Split inside the clause: neither part is a whole notice, so nothing splits.
+            (
+                vec![
+                    said(),
+                    chunk("You've hit your ", None),
+                    chunk("session limit \u{b7} resets 4:40pm (UTC)", None),
+                ],
+                vec![false, false, false],
+            ),
+            // A notice that opens the turn has nothing to stand apart from.
+            (vec![chunk(notice, None)], vec![false]),
+            (
+                vec![said(), prompt("next"), chunk(notice, None)],
+                vec![false, false],
+            ),
+        ];
+        for (events, starts) in cases {
+            let label = format!("{events:?}");
+            let got: Vec<bool> = fold(events)
+                .rows()
+                .iter()
+                .filter(|r| r.kind == TranscriptRowKind::Message)
+                .map(|r| r.message_start)
+                .collect();
+            assert_eq!(got, starts, "{label}");
+        }
+
+        // A fold that starts after the Agent's text, as a reconnect's does, still sets it apart.
+        let mut m = TranscriptModel::new();
+        m.observe_prior(1, &said());
+        m.apply_event(2, &chunk(notice, None));
+        assert!(m.rows()[0].message_start);
     }
 
     /// #5088: thought chunks fold into `thinking` rows with their own groups,
