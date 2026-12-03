@@ -106,7 +106,7 @@ test.describe("sidebar repo groups (#1220)", () => {
     await expect(page.locator(HEADER)).toHaveCount(2);
 
     await filter.fill("nonexistent-repo-xyz");
-    await expect(page.getByText(/No matches for/)).toBeVisible();
+    await expect(page.getByText("No Sessions match")).toBeVisible();
     await expect(page.locator(ROW)).toHaveCount(0);
   });
 

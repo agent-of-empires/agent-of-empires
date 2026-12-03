@@ -84,9 +84,10 @@ mod v068_reconcile_acp_lineages;
 mod v068_shared_sidebar_view;
 mod v069_shared_custom_order;
 mod v070_favorite_to_pin;
-// This bridge ran as v070 on the ACP lineage, before upstream claimed slot 70.
+mod v071_mcp_section;
+// This bridge ran as v070 on the ACP lineage before upstream claimed that slot.
 #[path = "v070_reconcile_acp_and_sidebar.rs"]
-mod v071_reconcile_acp_and_sidebar;
+mod v072_reconcile_acp_and_sidebar;
 
 /// Fixtures shared by migrations that rewrite agent hook files.
 #[cfg(test)]
@@ -127,7 +128,7 @@ use anyhow::{Context, Result};
 use std::fs;
 use tracing::{debug, info};
 
-const CURRENT_VERSION: u32 = 71;
+const CURRENT_VERSION: u32 = 72;
 const VERSION_FILE: &str = ".schema_version";
 
 /// Version, log name, and the one-time transformation to run.
@@ -360,10 +361,11 @@ const MIGRATIONS: &[Migration] = &[
     (68, "shared_sidebar_view", v068_shared_sidebar_view::run),
     (69, "shared_custom_order", v069_shared_custom_order::run),
     (70, "favorite_to_pin", v070_favorite_to_pin::run),
+    (71, "mcp_section", v071_mcp_section::run),
     (
-        71,
+        72,
         "reconcile_acp_and_sidebar",
-        v071_reconcile_acp_and_sidebar::run,
+        v072_reconcile_acp_and_sidebar::run,
     ),
 ];
 
@@ -571,7 +573,7 @@ fn run_migrations_inner(
                 // A v070 marker may mean the ACP bridge ran instead of Favorite-to-Pin.
                 // The upstream conversion is idempotent on completed rows. Its pending
                 // file, if present, reserves unfinished profiles for explicit recovery.
-                (71, _) if current == 70 => {
+                (72, _) if current >= 70 => {
                     run()?;
                     let app = crate::session::get_app_dir()?;
                     if !app.join(".v070_favorites_pending").try_exists()? {

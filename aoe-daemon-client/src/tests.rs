@@ -1153,3 +1153,20 @@ fn indeterminate_launch_never_reflects_private_probe_diagnostics() {
     };
     assert_eq!(committed.to_string(), public);
 }
+
+#[test]
+fn host_only_refusals_print_their_fixed_texts() {
+    let status = StatusCode::CONFLICT;
+    for (code, text) in [
+        (
+            ApiErrorCode::HostOnlyAgentInSandbox,
+            "That agent only runs on the host, without a sandbox or worktree; nothing changed",
+        ),
+        (
+            ApiErrorCode::HostOnlyAgentWorkerStopped,
+            "That agent only runs on the host, without a sandbox or worktree; the session's agent worker was stopped, restart the session to resume it",
+        ),
+    ] {
+        assert_eq!(daemon_status_message(status, Some(code), ""), text);
+    }
+}
