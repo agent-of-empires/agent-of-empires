@@ -35,7 +35,13 @@ test('ownersOf', () => {
     ['.github/workflows/release.yml', '@agent-of-empires/release'],
   ]) assert.deepEqual(guard.ownersOf(codeowners, file), [owner], file);
   const real = fs.readFileSync(path.join(__dirname, '..', 'CODEOWNERS'), 'utf8');
-  assert.deepEqual(guard.ownersOf(real, '.github/rulesets/main-review.json'), ['@agent-of-empires/protected']);
+  for (const [file, owner] of [
+    ['.github/rulesets/main-review.json', '@agent-of-empires/protected'],
+    ['web/package-lock.json', '@agent-of-empires/maintainers'],
+    ['acp-worker/adapters/pi-acp/package.json', '@agent-of-empires/maintainers'],
+    ['Cargo.lock', '@agent-of-empires/maintainers'],
+    ['aoe-plugin-api/Cargo.toml', '@agent-of-empires/protected'],
+  ]) assert.deepEqual(guard.ownersOf(real, file), [owner], file);
 });
 
 test('evaluate', () => {
@@ -86,6 +92,8 @@ test('evaluate', () => {
     { name: 'lane workflow change fails once', facts: { files: ['.github/workflows/ci.yml'] }, failures: 1,
       message: /ci\.yml changes CI or the guard/ },
     { name: 'guard path fails without CODEOWNERS', facts: { files: ['.github/rulesets/x.json'], codeowners: '' }, failures: 1 },
+    { name: 'root dependency files fail without protected owner',
+      facts: { files: ['Cargo.toml', 'Cargo.lock', 'flake.lock', 'web/package.json'], codeowners: '' }, failures: 3 },
     { name: 'bot review config fails', facts: { files: ['.coderabbit.yaml'] }, failures: 1 },
     { name: 'truncated file list fails', facts: { listedFiles: 3000, changedFiles: 3001 }, failures: 1 },
     { name: 'approval passes a truncated file list',

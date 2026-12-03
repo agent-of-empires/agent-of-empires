@@ -27,6 +27,8 @@ const LANE_EXCLUDED_TEAMS = ['@agent-of-empires/protected', '@agent-of-empires/r
 // configs decide what the required bot reviews look at.
 const GUARDED_PATHS = ['.github/workflows/self-merge-guard', '.github/scripts/self-merge-guard',
   '.github/rulesets/', '.github/CODEOWNERS', '.coderabbit.yaml', '.tessl-code-review.yml'];
+// Owned by maintainers so they can approve Dependabot bumps, but kept out of the lane.
+const SUPPLY_CHAIN_FILES = ['Cargo.toml', 'Cargo.lock', 'flake.lock'];
 const RELAY_NAME = 'Self-merge guard relay';
 const ACTIONS_APP_ID = 15368;
 // Marks results the rerun workflow posts for heads without a guard job.
@@ -118,7 +120,9 @@ function evaluate({ author, title, labels, headSha, reviews, comments, writers, 
   }
   if (unresolvedThreads > 0) failures.push(`${unresolvedThreads} review thread(s) unresolved`);
   for (const path of files.filter(p => !gated.includes(p))) {
-    const team = ownersOf(codeowners, path).find(o => LANE_EXCLUDED_TEAMS.includes(o));
+    const team = SUPPLY_CHAIN_FILES.includes(path)
+      ? 'the supply chain'
+      : ownersOf(codeowners, path).find(o => LANE_EXCLUDED_TEAMS.includes(o));
     if (team) failures.push(`${path} belongs to ${team} and needs approval`);
   }
   return failures;

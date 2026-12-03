@@ -26,8 +26,9 @@ code-owner review. The author or the approver squash-merges it. No PR needs
 once the `Self-merge guard` check passes: the title is `fix:`, `test:` or
 `docs:` (optionally scoped, never with `!`), CodeRabbit and Tessl have reviewed
 the head, no review thread is open, no human has requested changes, and no
-changed path belongs to the `protected` or `release` team or configures CI,
-the guard or a review bot. For a labeled PR the check lists what is missing.
+changed path belongs to the `protected` or `release` team, is the root
+`Cargo.toml`, `Cargo.lock` or `flake.lock`, or configures CI, the guard or a
+review bot. For a labeled PR the check lists what is missing.
 CodeRabbit posts no review when an incremental review finds nothing, so its own
 summary comment naming the head counts as its review; past its follow-up commit
 cap, comment `@coderabbitai review`. For every other PR the check passes and
@@ -43,7 +44,10 @@ checks live in `main-ci-and-queue.json` because @Seluj78 bypasses
 `main-review.json`, so checks there would be bypassed too.
 
 Protected and release paths are owned by the `protected` and `release` teams, so
-changes there need those teams' approval.
+changes there need those teams' approval. Dependency manifests and lockfiles
+(`web/`, `acp-worker/` and `website/` npm files, the root `Cargo.toml` and
+`Cargo.lock`, and `flake.lock`) belong to `maintainers`, so any maintainer can
+approve a Dependabot bump. Workspace member `Cargo.toml` files stay `protected`.
 
 ## Reviewing
 
