@@ -125,17 +125,14 @@ it("Start session sends the user back to the open required step instead of finis
   expect(onLeave).not.toHaveBeenCalled();
 });
 
-it("Start session saves the goal, finishes setup and opens the new-session form with it", async () => {
-  const current = { ...status(["agents"]), goal: "Fix the login test", project_path: "/src/app" };
-  const { onLeave } = renderPage(current, "/setup?step=first_session");
-  const box = screen.getByRole("textbox", { name: "What do you want to get done first?" }) as HTMLTextAreaElement;
-  expect(box.value).toBe("Fix the login test");
+it("Start session finishes setup and opens the new-session form in the first session's folder", async () => {
+  const { onLeave } = renderPage({ ...status(["agents"]), project_path: "/src/app" }, "/setup?step=first_session");
   expect(screen.getByText("/src/app")).toBeTruthy();
-  fireEvent.change(box, { target: { value: "  Fix the signup test " } });
+  expect(screen.queryByRole("textbox")).toBeNull();
   fireEvent.click(await enabled("Start session"));
   await waitFor(() => expect(onLeave).toHaveBeenCalled());
-  expect(patches).toEqual([{ goal: "  Fix the signup test " }, { finished: true }]);
-  expect(onLeave).toHaveBeenCalledWith({ path: "/src/app", initialPrompt: "Fix the signup test" });
+  expect(patches).toEqual([{ finished: true }]);
+  expect(onLeave).toHaveBeenCalledWith({ path: "/src/app" });
 });
 
 it("a Project added during setup becomes where the first session starts", async () => {
@@ -148,7 +145,7 @@ it("a Project added during setup becomes where the first session starts", async 
   await waitFor(() => expect(patches).toContainEqual({ project_path: "/src/app" }));
 });
 
-it("Start session locks the goal and Go to dashboard while it saves", async () => {
+it("Start session locks Go to dashboard while it saves", async () => {
   let release!: () => void;
   server.use(
     http.patch("*/api/setup", async ({ request }) => {
@@ -159,10 +156,7 @@ it("Start session locks the goal and Go to dashboard while it saves", async () =
   );
   renderPage({ ...status(["agents"]), project_path: "/src/app" }, "/setup?step=first_session");
   fireEvent.click(await enabled("Start session"));
-  await waitFor(() => expect(patches).toEqual([{ goal: "" }]));
-  expect(
-    (screen.getByRole("textbox", { name: "What do you want to get done first?" }) as HTMLTextAreaElement).disabled,
-  ).toBe(true);
+  await waitFor(() => expect(patches).toEqual([{ finished: true }]));
   expect((screen.getByRole("button", { name: /Go to dashboard/ }) as HTMLButtonElement).disabled).toBe(true);
   release();
 });
@@ -190,7 +184,7 @@ it("the first-session step points to the host for hook approval instead of grant
   expect(screen.queryByRole("checkbox")).toBeNull();
   fireEvent.click(await enabled("Start session"));
   await waitFor(() => expect(onLeave).toHaveBeenCalled());
-  expect(patches).toEqual([{ goal: "" }, { finished: true }]);
+  expect(patches).toEqual([{ finished: true }]);
 });
 
 it("Skip on the first-session step finishes setup without opening the form", async () => {

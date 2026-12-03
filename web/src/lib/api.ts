@@ -3839,9 +3839,7 @@ export interface SetupStatus {
   deferred: boolean;
   banner_dismissed: boolean;
   steps: SetupStep[];
-  /** What the user wants done first, from this wizard or the TUI welcome. */
-  goal?: string;
-  /** Where that first session starts. */
+  /** Where the first session starts, from this wizard or the TUI welcome. */
   project_path?: string;
   /** Agent hooks are approved; only the Daemon host grants that (`aoe hooks approve`). */
   agent_hooks_acknowledged: boolean;
@@ -3857,8 +3855,6 @@ export type SetupPatch = Partial<{
   finished: boolean;
   deferred: boolean;
   banner_dismissed: boolean;
-  /** An empty string clears it. */
-  goal: string;
   /** Where the first session starts. An empty string clears it. */
   project_path: string;
 }>;
