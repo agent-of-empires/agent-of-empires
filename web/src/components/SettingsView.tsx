@@ -186,13 +186,14 @@ const CITYHALL_THEME_HIDDEN = ["color_mode", "idle_decay_minutes"];
 // actually render. Without this, search lists every advanced field (type "yolo"
 // and the field appears with a badge naming a tab that is not in the sidebar),
 // and jumping to a hit lands on Theme because `activeTab` silently clamps. #7.
-function curateCityhallSchema(schema: SettingsFieldDescriptor[]): SettingsFieldDescriptor[] {
+export function curateCityhallSchema(schema: SettingsFieldDescriptor[]): SettingsFieldDescriptor[] {
   return schema.filter((d) => {
     const tab = tabOf(d);
     if (!tab || !CITYHALL_TAB_IDS.has(tab)) return false;
     if (d.section === "theme") return !CITYHALL_THEME_HIDDEN.includes(d.field);
     if (d.section === "session") return CITYHALL_SESSION_FIELDS.includes(d.field);
-    if (d.section === "mcp") return false;
+    // CityHall mounts no PluginSettingsSections, so a plugin field has no control to land on.
+    if (d.section === "mcp" || d.section.startsWith("plugin:")) return false;
     return true;
   });
 }
