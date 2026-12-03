@@ -2303,13 +2303,15 @@ mod tests {
     #[serial_test::serial]
     async fn a_restart_cancelling_a_respawn_picks_the_stop_terminal_with_the_transfer() {
         let (_home, _tmp) = isolate_home();
-        // (queued prompts, replacement refused, Stopped events in the store)
-        let cases: [(&str, &[&str], bool, usize); 3] = [
-            ("s-terminal-success", &["queued"], false, 0),
-            ("s-terminal-refused", &["queued"], true, 1),
-            ("s-terminal-empty", &[], false, 1),
+        // (queued prompts, the worker drains them mid-restart, replacement
+        // refused, Stopped events in the store)
+        let cases: [(&str, &[&str], bool, bool, usize); 4] = [
+            ("s-terminal-success", &["queued"], false, false, 0),
+            ("s-terminal-refused", &["queued"], false, true, 1),
+            ("s-terminal-empty", &[], false, false, 1),
+            ("s-terminal-drained", &["queued"], true, false, 1),
         ];
-        for (id, queued, refused, stopped) in cases {
+        for (id, queued, drained, refused, stopped) in cases {
             let (sink, store, _rx, _store_tmp) = channel_sink();
             let control =
                 Arc::new(crate::acp::runner_lifecycle::test_support::FakeProcessControl::default());
@@ -2341,13 +2343,26 @@ mod tests {
                 assert!(std::time::Instant::now() < deadline, "respawn never began");
                 tokio::task::yield_now().await;
             }
+            let carried_after: &[&str] = if drained { &[] } else { queued };
+            if drained {
+                // The command loop pops the carrier without the lifecycle lock.
+                let carrier = lease.carried_prompts().unwrap();
+                *sup.carrier_snapshot_hook.lock().unwrap() = Some(Box::new(move || {
+                    carrier.pop_front();
+                }));
+            }
             let restart = sup.try_begin_restart_with_reason(id).await.unwrap();
             let _stop = sup.begin_restart_stop_request(id, &restart).await;
             // The cancelled constructor has finished its teardown.
             assert!(respawn.await.unwrap());
             assert_eq!(
+                restart.carried().texts_for_test(),
+                carried_after,
+                "{id}: carried to the restart"
+            );
+            assert_eq!(
                 stopped_count(&store, id),
-                if queued.is_empty() { 1 } else { 0 },
+                if carried_after.is_empty() { 1 } else { 0 },
                 "{id}: before the replacement"
             );
             if refused {

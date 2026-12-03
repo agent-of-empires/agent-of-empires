@@ -305,6 +305,9 @@ pub struct Supervisor<S: BroadcastSink> {
     /// Runs once right after a stop empties the carried prompts.
     #[cfg(test)]
     carried_cleared_hook: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Runs once between a Restart's carrier snapshot and its transfer.
+    #[cfg(test)]
+    carrier_snapshot_hook: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Runs after a failed inline Stopped write, before its claim is reopened.
     #[cfg(test)]
     claim_reopen_hook: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -622,6 +625,8 @@ impl<S: BroadcastSink> Supervisor<S> {
             prompt_publish_gate: std::sync::Mutex::new(None),
             #[cfg(test)]
             carried_cleared_hook: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            carrier_snapshot_hook: std::sync::Mutex::new(None),
             #[cfg(test)]
             claim_reopen_hook: std::sync::Mutex::new(None),
             respawn_pending: Arc::default(),
@@ -1037,14 +1042,24 @@ impl<S: BroadcastSink> Supervisor<S> {
                         .and_then(|lease| lease.carried_prompts())
                         .filter(|carried| !carried.is_empty())
                 });
+                let original_terminal = terminal;
                 let terminal = if carried.is_some() {
                     StopTerminal::Handoff
                 } else {
                     terminal
                 };
                 let cancelled = lifecycle.request_stop(session_id, reason, terminal);
+                #[cfg(test)]
+                if let Some(hook) = self.carrier_snapshot_hook.lock().unwrap().take() {
+                    hook();
+                }
                 if let (true, Some(carry_to), Some(carried)) = (cancelled, carry_to, carried) {
-                    carry_to.extend(carried.take());
+                    let moved = carried.take();
+                    if moved.is_empty() {
+                        // The worker drained the carrier first: nothing ends the turn.
+                        lifecycle.request_stop(session_id, reason, original_terminal);
+                    }
+                    carry_to.extend(moved);
                 }
                 cancelled && !was_cancelled
             } else {
