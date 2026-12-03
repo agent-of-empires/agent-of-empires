@@ -833,14 +833,16 @@ async fn terminal_plan(
                 {
                     return true;
                 }
+                // A row that owes no launch has nothing to attest.
+                if instance.ensure_startable().is_err() {
+                    return true;
+                }
                 if instance.is_sandboxed() {
-                    // A row that owes no launch has nothing to attest. A stopped container's
-                    // store is unreadable until it starts, so the switch attests it after the
-                    // pre-flight.
-                    if instance.ensure_startable().is_err()
-                        || !crate::containers::DockerContainer::from_session_id(&instance.id)
-                            .is_running()
-                            .unwrap_or(false)
+                    // A stopped container's store is unreadable until it starts, so the switch
+                    // attests it after the pre-flight.
+                    if !crate::containers::DockerContainer::from_session_id(&instance.id)
+                        .is_running()
+                        .unwrap_or(false)
                     {
                         return true;
                     }
@@ -4950,6 +4952,64 @@ mod tests {
         let stored = stored()?;
         assert_eq!(stored.view, View::Terminal);
         assert_ne!(stored.agent_session_id.as_deref(), Some("codex-thread"));
+        Ok(())
+    }
+
+    /// An archived or trashed row owes no launch, so the switch keeps a stored conversation
+    /// the launch could not attest.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_row_that_owes_no_launch_keeps_an_unattested_conversation() -> anyhow::Result<()> {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir()?;
+        let row = |title: &str| {
+            let mut row = structured_claude_row(title, project.path().to_str().unwrap(), None);
+            row.tool = "codex".into();
+            row.agent_name = Some("codex".into());
+            row.agent_session_id = Some("codex-thread".into());
+            row
+        };
+        let mut archived = row("archived");
+        archived.archived_at = Some(crate::time::Timestamp::now());
+        let mut trashed = row("trashed");
+        trashed.trashed_at = Some(crate::time::Timestamp::now());
+        let rows = vec![archived, trashed];
+        crate::server::test_support::seed_instances_on_disk_for_test("default", rows.clone());
+        let state = crate::server::test_support::build_native_test_app_state(rows.clone()).await;
+
+        for row in &rows {
+            let checked = acp_terminal_check(State(state.clone()), Path(row.id.clone())).await;
+            let (status, checked) = response_json(checked).await?;
+            assert_eq!(status, StatusCode::OK, "{}: {checked}", row.title);
+            assert_eq!(checked["context"], "continues", "{}: {checked}", row.title);
+            assert_eq!(
+                checked["reason"], "earlier_conversation",
+                "{}: {checked}",
+                row.title
+            );
+
+            let response = acp_disable(
+                State(state.clone()),
+                Path(row.id.clone()),
+                axum::body::Bytes::new(),
+            )
+            .await
+            .into_response();
+            let (status, json) = response_json(response).await?;
+            assert_eq!(status, StatusCode::OK, "{}: {json}", row.title);
+            let stored = crate::session::Storage::open_unwatched("default")?
+                .load()?
+                .into_iter()
+                .find(|r| r.id == row.id)
+                .unwrap();
+            assert_eq!(stored.view, View::Terminal, "{}", row.title);
+            assert_eq!(
+                stored.agent_session_id.as_deref(),
+                Some("codex-thread"),
+                "{}",
+                row.title
+            );
+        }
         Ok(())
     }
 
