@@ -410,6 +410,7 @@ export interface ProjectOverrides {
   default_tool?: string;
   /** Values of plugin settings declared `per_project`, by plugin id then setting key. */
   plugin_settings?: Record<string, Record<string, unknown>>;
+  mcp_toggles?: Record<string, boolean>;
 }
 
 export interface ProjectInfo {

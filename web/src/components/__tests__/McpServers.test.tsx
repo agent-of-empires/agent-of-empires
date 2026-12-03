@@ -22,6 +22,7 @@ vi.mock("../../lib/api", () => ({
   createMcpServer: (name: string, input: McpServerInput) => createMcpServer(name, input),
   updateMcpServer: (name: string, input: McpServerInput) => updateMcpServer(name, input),
   deleteMcpServer: (name: string) => deleteMcpServer(name),
+  fetchMcpToggles: () => Promise.resolve({ rows: [], plugins: [] }),
 }));
 
 // Imported after the mock is registered.
@@ -32,6 +33,7 @@ function response(overrides: Partial<McpServersResponse> = {}): McpServersRespon
     agent: "claude",
     effective: [],
     keptOnRemoval: [],
+    disabled: [],
     conflicts: [],
     driftPaused: false,
     ...overrides,
@@ -205,6 +207,15 @@ describe("McpServers add / edit / delete", () => {
     await screen.findByText("fs");
     expect(screen.queryByText("Add server")).toBeNull();
     expect(screen.queryByLabelText("edit fs")).toBeNull();
+  });
+
+  it("lists a switched-off global server as Off and keeps its edit and delete", async () => {
+    fetchMcpServers.mockResolvedValue(response({ effective: [NATIVE], disabled: [OWNED] }));
+    render(<McpServers />);
+    const row = (await screen.findByLabelText("edit fs")).closest("[data-testid='mcp-server-row']") as HTMLElement;
+    expect(within(row).getByText("Off")).toBeTruthy();
+    expect(within(row).getByLabelText("delete fs")).toBeTruthy();
+    expect(screen.queryByText("No servers forwarded.")).toBeNull();
   });
 
   it("adds a stdio server with its env value and reloads", async () => {

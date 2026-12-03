@@ -12,6 +12,7 @@ async function openMcpSettings(page: Page) {
           agent: "claude",
           effective: [{ name: "github", transport: "stdio", command: "gh-mcp", provenance: "global" }],
           keptOnRemoval: [],
+          disabled: [],
           conflicts: [],
           driftPaused: false,
         },

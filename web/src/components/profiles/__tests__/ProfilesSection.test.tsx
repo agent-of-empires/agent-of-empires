@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, waitFor } from "@testing-library/react";
+import { fireEvent, render, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { ProfilesSection } from "../ProfilesSection";
 
@@ -25,6 +25,22 @@ function route(url: string, init?: RequestInit): Response {
   // Inherited hooks come from the machine-wide layer, not the effective view.
   if (url === "/api/settings?layer=machine") {
     return jsonResponse({ hooks: { on_launch: ["echo global"] } });
+  }
+  if (url.startsWith("/api/mcp/toggles?") && method === "GET") {
+    return jsonResponse({
+      rows: [
+        {
+          key: "docs",
+          plugin_id: null,
+          enabled: false,
+          decided_by: "profile",
+          shadowed_by: null,
+          unknown: false,
+          plugin_status: null,
+        },
+      ],
+      plugins: [],
+    });
   }
   if (method !== "GET") return jsonResponse({ ok: true });
   return new Response("", { status: 404 });
@@ -72,6 +88,15 @@ async function mountAndSelectWork(readOnly?: boolean) {
 }
 
 describe("ProfilesSection", () => {
+  it("toggles MCP servers in the selected profile's layer", async () => {
+    const api = await mountAndSelectWork();
+    const docs = await api.findByTestId("mcp-toggle-docs");
+    expect(fetchSpy.mock.calls.some(([u]) => String(u) === "/api/mcp/toggles?profile=work")).toBe(true);
+    expect(docs.textContent).toContain("Off, set here");
+    fireEvent.click(within(docs).getByRole("button", { name: "Inherit" }));
+    await expectBody("/api/mcp/toggles/profile", "PUT", { key: "docs", enabled: null, profile: "work" });
+  });
+
   it("shows the selected profile's hooks and saves a description with only `description` in the body", async () => {
     const api = await mountAndSelectWork();
     expect(api.getByText("default")).toBeTruthy();

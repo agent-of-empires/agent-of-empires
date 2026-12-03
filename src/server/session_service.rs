@@ -4581,6 +4581,7 @@ mod tests {
             import_acp_session_id: None,
             import_binding: None,
             fork_seed: None,
+            mcp_toggles: Default::default(),
             session_id: None,
             progress: None,
             cli: None,

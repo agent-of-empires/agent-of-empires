@@ -87,6 +87,7 @@ impl Instance {
             notify_on_waiting: None,
             notify_on_idle: None,
             notify_on_error: None,
+            mcp_toggles: Default::default(),
             callback_url: None,
             idempotency_key: None,
             base_branch_override: None,

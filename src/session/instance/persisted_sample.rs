@@ -105,6 +105,7 @@ pub(crate) fn instance() -> Value {
     let mut row = json!({
         "id": "abcd1234",
         "title": "title",
+        "mcp_toggles": {"docs": false},
         "terminal_scopes": scopes,
         "last_auto_title": "auto",
         "first_launch_names_agent": true,

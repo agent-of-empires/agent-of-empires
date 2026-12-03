@@ -103,6 +103,9 @@ This document contains the help content for the `aoe` command-line program.
 * [`aoe mcp add`↴](#aoe-mcp-add)
 * [`aoe mcp edit`↴](#aoe-mcp-edit)
 * [`aoe mcp remove`↴](#aoe-mcp-remove)
+* [`aoe mcp enable`↴](#aoe-mcp-enable)
+* [`aoe mcp disable`↴](#aoe-mcp-disable)
+* [`aoe mcp reset`↴](#aoe-mcp-reset)
 * [`aoe mcp config`↴](#aoe-mcp-config)
 * [`aoe skill`↴](#aoe-skill)
 * [`aoe skill list`↴](#aoe-skill-list)
@@ -1601,13 +1604,18 @@ Inspect the effective MCP server set (provenance, conflicts, drift)
 * `add` — Add an AoE-owned MCP server to the global mcp.json
 * `edit` — Edit an AoE-owned MCP server. Secrets you do not mention keep their stored value
 * `remove` — Remove an AoE-owned MCP server
+* `enable` — Turn an MCP server on. Sets the global default unless `-p/--profile`, `--project` or `--session` names a narrower layer
+* `disable` — Turn an MCP server off. Sets the global default unless `-p/--profile`, `--project` or `--session` names a narrower layer
+* `reset` — Clear a server's toggle in one layer so it inherits from the wider layers. Clears the global default unless `-p/--profile`, `--project` or `--session` names a narrower layer
 * `config` — Print an MCP client config for the running daemon's `/mcp` server, ready to paste into an agent's `mcpServers` (for example a Claude Code `.mcp.json`)
 
 
 
 ## `aoe mcp list`
 
-List the merged effective MCP server set with provenance, plus any conflicts and servers kept after removal from a native config
+List the merged effective MCP server set with provenance, plus any conflicts and servers kept after removal from a native config.
+
+Toggle state and plugin-served servers come from the local daemon. When it cannot answer, or `--daemon-url` names a remote one, the list prints without them and says why.
 
 **Usage:** `aoe mcp list [OPTIONS]`
 
@@ -1676,6 +1684,63 @@ Remove an AoE-owned MCP server
 ###### **Arguments:**
 
 * `<NAME>` — Name of the AoE-owned server to remove
+
+
+
+## `aoe mcp enable`
+
+Turn an MCP server on. Sets the global default unless `-p/--profile`, `--project` or `--session` names a narrower layer.
+
+Only `-p/--profile` on the command line selects the profile layer; `AGENT_OF_EMPIRES_PROFILE` never does. With `--project`, the profile names whose registered project is meant.
+
+**Usage:** `aoe mcp enable [OPTIONS] <KEY>`
+
+###### **Arguments:**
+
+* `<KEY>` — Server name as `aoe mcp list` shows it, or `plugin:<plugin id>/<server name>` for a plugin-served server
+
+###### **Options:**
+
+* `--project <PATH_OR_NAME>` — Write the layer of this registered project, given by path or name
+* `--session <ID>` — Write the layer of this session
+
+
+
+## `aoe mcp disable`
+
+Turn an MCP server off. Sets the global default unless `-p/--profile`, `--project` or `--session` names a narrower layer.
+
+Only `-p/--profile` on the command line selects the profile layer; `AGENT_OF_EMPIRES_PROFILE` never does. With `--project`, the profile names whose registered project is meant.
+
+**Usage:** `aoe mcp disable [OPTIONS] <KEY>`
+
+###### **Arguments:**
+
+* `<KEY>` — Server name as `aoe mcp list` shows it, or `plugin:<plugin id>/<server name>` for a plugin-served server
+
+###### **Options:**
+
+* `--project <PATH_OR_NAME>` — Write the layer of this registered project, given by path or name
+* `--session <ID>` — Write the layer of this session
+
+
+
+## `aoe mcp reset`
+
+Clear a server's toggle in one layer so it inherits from the wider layers. Clears the global default unless `-p/--profile`, `--project` or `--session` names a narrower layer.
+
+Only `-p/--profile` on the command line selects the profile layer; `AGENT_OF_EMPIRES_PROFILE` never does. With `--project`, the profile names whose registered project is meant.
+
+**Usage:** `aoe mcp reset [OPTIONS] <KEY>`
+
+###### **Arguments:**
+
+* `<KEY>` — Server name as `aoe mcp list` shows it, or `plugin:<plugin id>/<server name>` for a plugin-served server
+
+###### **Options:**
+
+* `--project <PATH_OR_NAME>` — Write the layer of this registered project, given by path or name
+* `--session <ID>` — Write the layer of this session
 
 
 

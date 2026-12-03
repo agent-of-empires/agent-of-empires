@@ -95,6 +95,10 @@ pub enum ApiErrorCode {
     WorktreeRestoreFailed,
     /// The profile's default snooze duration is out of range.
     InvalidSnoozeDuration,
+    SessionNotFound,
+    ProjectNotFound,
+    ProfileNotFound,
+    InvalidMcpToggleKey,
     TerminalSwitchRefused(TerminalSwitchReason),
 }
 
@@ -174,6 +178,10 @@ impl ApiErrorCode {
             Self::ProviderQueueFull => "provider_queue_full",
             Self::WorktreeRestoreFailed => "worktree_restore_failed",
             Self::InvalidSnoozeDuration => "invalid_snooze_duration",
+            Self::SessionNotFound => "session_not_found",
+            Self::ProjectNotFound => "project_not_found",
+            Self::ProfileNotFound => "profile_not_found",
+            Self::InvalidMcpToggleKey => "invalid_mcp_toggle_key",
             Self::TerminalSwitchRefused(reason) => reason.as_str(),
         }
     }
@@ -238,7 +246,11 @@ impl ApiErrorCode {
             | Self::SetBaseRepoRefused
             | Self::GroupSessionsRequired
             | Self::UnknownAgent
-            | Self::InvalidSnoozeDuration => StatusCode::BAD_REQUEST,
+            | Self::InvalidSnoozeDuration
+            | Self::InvalidMcpToggleKey => StatusCode::BAD_REQUEST,
+            Self::SessionNotFound | Self::ProjectNotFound | Self::ProfileNotFound => {
+                StatusCode::NOT_FOUND
+            }
             Self::SmartRenameSkipped => StatusCode::CONFLICT,
             Self::SmartRenameFailed
             | Self::PluginPreviewFailed
@@ -359,6 +371,10 @@ impl ApiErrorCode {
             b"provider_queue_full" => Self::ProviderQueueFull,
             b"worktree_restore_failed" => Self::WorktreeRestoreFailed,
             b"invalid_snooze_duration" => Self::InvalidSnoozeDuration,
+            b"session_not_found" => Self::SessionNotFound,
+            b"project_not_found" => Self::ProjectNotFound,
+            b"profile_not_found" => Self::ProfileNotFound,
+            b"invalid_mcp_toggle_key" => Self::InvalidMcpToggleKey,
             other => Self::TerminalSwitchRefused(
                 TerminalSwitchReason::ALL
                     .into_iter()
@@ -792,6 +808,32 @@ mod tests {
                 Some(ApiErrorCode::InvalidSnoozeDuration),
             ),
             (StatusCode::CONFLICT, "invalid_snooze_duration", false, None),
+            (
+                StatusCode::NOT_FOUND,
+                "session_not_found",
+                false,
+                Some(ApiErrorCode::SessionNotFound),
+            ),
+            (
+                StatusCode::NOT_FOUND,
+                "project_not_found",
+                false,
+                Some(ApiErrorCode::ProjectNotFound),
+            ),
+            (
+                StatusCode::NOT_FOUND,
+                "profile_not_found",
+                false,
+                Some(ApiErrorCode::ProfileNotFound),
+            ),
+            (StatusCode::BAD_REQUEST, "profile_not_found", false, None),
+            (
+                StatusCode::BAD_REQUEST,
+                "invalid_mcp_toggle_key",
+                false,
+                Some(ApiErrorCode::InvalidMcpToggleKey),
+            ),
+            (StatusCode::NOT_FOUND, "invalid_mcp_toggle_key", false, None),
         ] {
             let mut headers = HeaderMap::new();
             headers.insert(ERROR_CODE_HEADER, HeaderValue::from_static(value));
@@ -1015,6 +1057,10 @@ mod tests {
             HostOnlyAgentInSandbox,
             HostOnlyAgentWorkerStopped,
             InvalidSnoozeDuration,
+            SessionNotFound,
+            ProjectNotFound,
+            ProfileNotFound,
+            InvalidMcpToggleKey,
         ];
         all.extend(TerminalSwitchReason::ALL.map(TerminalSwitchRefused));
         let source = include_str!("error.rs");

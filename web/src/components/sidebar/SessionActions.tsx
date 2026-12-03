@@ -23,6 +23,7 @@ import type { RowModel } from "./rowModel";
 import { BulkTriageMenuItems, SingleRowMenuItems, type SingleRowActions } from "./SessionRowMenu";
 import type { SessionAction } from "./sessionActionTargets";
 import { RecreateContainerDialog } from "./RecreateContainerDialog";
+import { SessionMcpModal } from "./SessionMcpModal";
 import { SnoozeModal } from "./SnoozeModal";
 import { SwitchToolDialog } from "./SwitchToolDialog";
 import type { RowBulkApi, RowContextScope } from "./types";
@@ -47,6 +48,7 @@ export interface SessionActionHandlers {
   onUnreadToggle: (ws: Workspace, markUnread: boolean) => void;
   onIgnoreToggle: (sessionId: string, ignored: boolean) => void;
   onReclaimOwnership: (sessionId: string) => void;
+  canToggleMcp?: boolean;
 }
 
 export type SessionMenuState = { x: number; y: number; scope: RowContextScope };
@@ -83,6 +85,7 @@ export function SessionActionsMenu({
   const [modal, setModal] = useState<Modal>(null);
   const [recreating, setRecreating] = useState<SessionResponse | null>(null);
   const [switchingTool, setSwitchingTool] = useState<SessionResponse | null>(null);
+  const [mcpSession, setMcpSession] = useState<SessionResponse | null>(null);
   const owner = useSessionActions();
   const unreadEnabled = useUnreadIndicatorEnabled();
   // An installed dashboard on a phone cannot open a second window.
@@ -96,6 +99,7 @@ export function SessionActionsMenu({
     setModal,
     setRecreating,
     setSwitchingTool,
+    setMcpSession,
     () => {
       if (model.firstSession) owner.openAttach(model.firstSession);
     },
@@ -199,6 +203,15 @@ export function SessionActionsMenu({
           />,
           document.body,
         )}
+      {mcpSession &&
+        createPortal(
+          <SessionMcpModal
+            session={workspace.sessions.find((s) => s.id === mcpSession.id) ?? mcpSession}
+            onClose={() => setMcpSession(null)}
+            returnFocusTo={returnFocusTo}
+          />,
+          document.body,
+        )}
     </>
   );
 }
@@ -213,6 +226,7 @@ function buildRowActions(
   setModal: (m: Modal) => void,
   setRecreating: (session: SessionResponse) => void,
   setSwitchingTool: (session: SessionResponse) => void,
+  setMcpSession: (session: SessionResponse) => void,
   openAttach: () => void,
 ): Omit<SingleRowActions, "rename" | "notify"> {
   const after = (fn: () => unknown) => () => {
@@ -282,6 +296,7 @@ function buildRowActions(
     stop: afterTarget("stop", (s) => props.onStop?.(s.id)),
     start: afterTarget("start", (s) => props.onStart?.(s.id)),
     recreateContainer: afterTarget("recreateContainer", setRecreating),
+    mcpServers: props.canToggleMcp ? afterTarget("mcpServers", setMcpSession) : undefined,
     pin: () => props.onPinToggle(workspace, !model.effectivePinned),
     archive: after(() => props.onArchiveToggle(workspace, !model.effectiveArchived)),
     ignore: (sessionId: string) => {

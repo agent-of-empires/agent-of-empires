@@ -21,8 +21,16 @@ vi.mock("../../../lib/api", () => ({
   fetchPlugins: vi.fn(() => Promise.resolve(null)),
   fetchSuggestions: vi.fn(() => Promise.resolve(null)),
   fetchMcpServers: vi.fn(() =>
-    Promise.resolve({ agent: "claude", effective: [], keptOnRemoval: [], conflicts: [], driftPaused: false }),
+    Promise.resolve({
+      agent: "claude",
+      effective: [],
+      disabled: [],
+      keptOnRemoval: [],
+      conflicts: [],
+      driftPaused: false,
+    }),
   ),
+  fetchMcpToggles: vi.fn(() => Promise.resolve({ rows: [], plugins: [] })),
   fetchSettings: vi.fn(() => Promise.resolve({ mcp: { enabled: false } })),
   getSettingsSchema: vi.fn(() => Promise.resolve([MCP_ENABLED])),
   updateSettings: vi.fn(() => Promise.resolve("committed" as const)),

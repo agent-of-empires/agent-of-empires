@@ -90,6 +90,7 @@ pub(crate) struct StructuredSessionSpec {
     pub import_acp_session_id: Option<String>,
     pub import_binding: Option<crate::session::ConversationBinding>,
     pub fork_seed: Option<crate::session::ForkSeed>,
+    pub mcp_toggles: crate::session::mcp::mcp_toggle::McpToggles,
     /// Id the new Session takes, when the caller named it before creating.
     pub session_id: Option<String>,
     /// Where the web wizard polls this create's stage and hook output.
@@ -271,6 +272,7 @@ pub(crate) async fn spawn_structured_session(
             import_acp_session_id,
             import_binding,
             fork_seed,
+            mcp_toggles,
             session_id,
             progress,
             cli,
@@ -397,6 +399,7 @@ pub(crate) async fn spawn_structured_session(
         instance.created_by_plugin = created_by_plugin;
         instance.plugin_create_idempotency = plugin_create_idempotency;
         instance.suggestion = suggestion;
+        instance.mcp_toggles = mcp_toggles;
         instance.pending_initial_turn =
             pending_initial_turn.map(|(text, origin)| crate::session::PendingInitialTurn {
                 text,
@@ -1398,6 +1401,7 @@ mod tests {
             import_acp_session_id: None,
             import_binding: None,
             fork_seed: None,
+            mcp_toggles: Default::default(),
             session_id: None,
             progress: None,
             cli: None,
@@ -1553,6 +1557,7 @@ mod tests {
                 import_acp_session_id: None,
                 import_binding: None,
                 fork_seed: None,
+                mcp_toggles: Default::default(),
                 progress: None,
                 cli: None,
             };
@@ -1835,6 +1840,7 @@ mod tests {
                 import_acp_session_id: None,
                 import_binding: None,
                 fork_seed: None,
+                mcp_toggles: Default::default(),
                 session_id: None,
                 progress: Some(Arc::clone(&progress)),
                 cli: Some(crate::daemon::CliCreationOptions {

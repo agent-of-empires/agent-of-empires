@@ -2334,6 +2334,7 @@ function AppContent({
         onStart: handleStartSession,
         onSwitchView: handleSwitchView,
         onCreateSession: handleCreateSession,
+        canToggleMcp: !caps.cityhall,
       }}
     />
   );
@@ -3323,6 +3324,7 @@ function AppContent({
                     readOnly={caps.readOnly}
                     canArrangeView={!caps.cityhall}
                     canManageProjects={caps.canManageProjects}
+                    canToggleMcp={!caps.cityhall}
                     pluginSortRef={sidebar.pluginSortRef}
                     onPluginSortChange={sidebar.selectPluginSort}
                     suggestions={{

@@ -87,6 +87,7 @@ async function installCityHallMocks(page: Page) {
           agent: "claude",
           effective: [],
           keptOnRemoval: [{ name: "old", transport: "stdio", provenance: "kept" }],
+          disabled: [],
           conflicts: [{ name: "dup", agent: "claude", previous: "a", current: "b", fingerprint: "fp" }],
           driftPaused: false,
         },
