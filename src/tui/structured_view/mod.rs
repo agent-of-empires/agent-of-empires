@@ -1113,13 +1113,22 @@ pub(super) fn handle_hover(state: &mut StructuredViewState, col: u16, row: u16) 
     changed
 }
 
+/// Repaint interval while the working banner animates. Shorter than the frame
+/// itself, so no frame is skipped; the home list's spinners tick at the same
+/// cadence.
+pub(crate) const WORKING_FRAME: Duration = Duration::from_millis(120);
+
 /// The earliest instant the view changes without an event: the toast clearing,
-/// a notice timing out, or the wakeup badge changing. Shared with the embedded
-/// variant.
+/// a notice timing out, a wakeup badge changing, or the next working frame.
+/// Shared with the embedded variant.
 fn next_wake(state: &StructuredViewState, toast_deadline: Option<Instant>) -> Option<Instant> {
     let notice = state.next_notice_deadline().map(Instant::from_std);
     let wakeup = state.next_wakeup_deadline().map(Instant::from_std);
-    [toast_deadline, notice, wakeup].into_iter().flatten().min()
+    let working = state.is_working().then(|| Instant::now() + WORKING_FRAME);
+    [toast_deadline, notice, wakeup, working]
+        .into_iter()
+        .flatten()
+        .min()
 }
 
 /// Clear an elapsed toast, then let the next buffered plugin notification take
@@ -2176,6 +2185,26 @@ mod tests {
         assert!(expire_toast(&mut state, &mut deadline));
         assert!(state.toast.is_none());
         assert_eq!(deadline, None);
+    }
+
+    #[test]
+    fn working_view_wakes_on_the_spinner_frame() {
+        let mut state = test_state();
+        assert_eq!(next_wake(&state, None), None, "an idle view never wakes");
+
+        state.transcript.turn_active = true;
+        let wake = next_wake(&state, None).expect("a working view repaints");
+        assert!(
+            wake.saturating_duration_since(Instant::now()) <= WORKING_FRAME,
+            "the spinner frame is due within one interval"
+        );
+
+        state.transcript.turn_active = false;
+        state.transcript.background_agent_active = true;
+        assert!(
+            next_wake(&state, None).is_some(),
+            "a background sub-agent animates too"
+        );
     }
 
     #[test]

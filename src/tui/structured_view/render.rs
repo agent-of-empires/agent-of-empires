@@ -2,6 +2,7 @@
 //! status line, with pickers floating above the composer.
 
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -13,6 +14,7 @@ use similar::{ChangeTag, TextDiff};
 use aoe_plugin_api::UiSlot;
 
 use ansi_to_tui::IntoText;
+use rattles::presets::prelude as spinners;
 
 use super::input::{Focus, Intent};
 use super::reducer::{
@@ -1887,10 +1889,10 @@ fn render_status(
             Style::default().fg(color),
         ));
     }
-    if state.transcript.turn_active || state.transcript.background_agent_active {
+    if state.is_working() {
         let banner = state.transcript.status_text.as_deref().unwrap_or("working");
         spans.push(Span::styled(
-            format!("· ● {banner} "),
+            format!("· {} {banner} ", working_glyph()),
             Style::default().fg(theme.running),
         ));
     } else if state.ws.is_none() {
@@ -2009,6 +2011,16 @@ fn render_status(
     frame.render_widget(para, left_area);
 }
 
+/// The banner's frame cadence, as on the home list's running spinner.
+const WORKING_GLYPH: Duration = Duration::from_millis(220);
+
+/// A ticking frame rather than a static dot, so a turn that streams nothing for
+/// a while still reads as running. The view repaints while working (see
+/// `next_wake`).
+fn working_glyph() -> &'static str {
+    spinners::dots().set_interval(WORKING_GLYPH).current_frame()
+}
+
 const USAGE_WARN_PERCENT: u64 = 90;
 
 /// Rounded context-fill percentage, capped at 100 since agents can report
@@ -2079,6 +2091,10 @@ fn render_composer(
         format!(
             "Editing queued message {pos} of {total} (Enter=save, Esc=restore draft, ↑/↓=browse)"
         )
+    } else if active && state.is_working() {
+        // Steering and queueing both stay available mid-turn; say so where the
+        // user is typing instead of leaving the composer looking inert.
+        "Working · Enter steers or queues".to_string()
     } else if active {
         String::new()
     } else {
@@ -5089,6 +5105,25 @@ mod tests {
         for gone in ["task", "workflow", "wakeup", "monitor"] {
             assert!(!dump.contains(gone), "{gone:?} should be gone: {dump}");
         }
+    }
+
+    /// Steering and queueing stay open mid-turn; the composer says so instead of
+    /// looking inert while the agent works.
+    #[test]
+    fn composer_hints_that_enter_steers_or_queues_while_working() {
+        let mut state = test_state();
+        assert!(
+            !render_dump(&state, 80, 24).contains("steers or queues"),
+            "an idle composer keeps the row clear"
+        );
+
+        state.transcript.turn_active = true;
+        let dump = render_dump(&state, 80, 24);
+        assert!(dump.contains("Enter steers or queues"), "{dump}");
+
+        // A preview has no keyboard, so it makes no promise about Enter.
+        let rows = render_rows(&state, 80, 24, false);
+        assert!(!rows.concat().contains("steers or queues"));
     }
 
     #[test]
