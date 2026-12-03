@@ -897,8 +897,8 @@ pub struct AppStateConfig {
 
     /// True once the user has answered the telemetry opt-in prompt (in any
     /// surface, either by enabling or declining). Gates the one-time
-    /// standalone consent popup shown to users who completed the walkthrough
-    /// before telemetry existed, so it appears once and never again.
+    /// standalone consent popup shown to users past first run who were never
+    /// asked, so it appears once and never again.
     #[serde(default)]
     pub has_responded_to_telemetry: bool,
 
@@ -4572,6 +4572,15 @@ pub fn load_config() -> Result<Option<Config>> {
         return Ok(None);
     }
     Ok(Some(Config::load()?))
+}
+
+/// Whether `config.toml` itself names `[section] key`, rather than `Config` filling in
+/// its default.
+pub(crate) fn config_file_sets(section: &str, key: &str) -> Result<bool> {
+    Ok(Config::load_raw_table()?
+        .get(section)
+        .and_then(toml::Value::as_table)
+        .is_some_and(|table| table.contains_key(key)))
 }
 
 /// Atomically read-modify-write global `config.toml`, excluding `app_state`.

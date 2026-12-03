@@ -2154,9 +2154,25 @@ impl HomeView {
     /// Act on the first-run welcome. Any answer, even Skip, ends first run on both surfaces
     /// through the Daemon's setup record; Start opens the new-session form with the goal as
     /// its prompt, or hands off to the web setup.
-    fn apply_welcome_result(&mut self, result: DialogResult<WelcomeOutcome>) -> Option<Action> {
+    pub(super) fn apply_welcome_result(
+        &mut self,
+        result: DialogResult<WelcomeOutcome>,
+    ) -> Option<Action> {
         if matches!(result, DialogResult::Continue) {
             return None;
+        }
+        // The welcome recommends live mode without asking, so it never replaces a mode
+        // config.toml already names. Checked before any other write serializes the file.
+        if matches!(result, DialogResult::Submit(_)) {
+            let saved = update_config(|config| {
+                if !crate::session::config::config_file_sets("session", "default_attach_mode")? {
+                    config.session.default_attach_mode = crate::session::AttachMode::LiveSend;
+                }
+                anyhow::Ok(())
+            });
+            if let Err(e) = saved.and_then(|inner| inner) {
+                tracing::warn!(target: "tui.input", "Failed to save the attach mode: {e}");
+            }
         }
         if let Some(opt_in) = self
             .welcome_dialog
@@ -2184,13 +2200,7 @@ impl HomeView {
             }
         }
         if outcome.pre_trust {
-            crate::tui::first_run::enable_pre_trust();
-        }
-        // The welcome no longer asks how to attach; new users get the mode it recommended.
-        if let Err(e) = update_config(|config| {
-            config.session.default_attach_mode = crate::session::AttachMode::LiveSend;
-        }) {
-            tracing::warn!(target: "tui.input", "Failed to save the attach mode: {e}");
+            crate::tui::first_run::enable_pre_trust(self.config_profile());
         }
         let project_path = std::env::current_dir()
             .map(|p| p.to_string_lossy().into_owned())

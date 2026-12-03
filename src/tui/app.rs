@@ -402,8 +402,8 @@ impl App {
         } else if !app_state.has_responded_to_telemetry {
             self.home.show_telemetry_consent();
         }
-        // The welcome is marked seen once answered, through the Daemon, so quitting it
-        // brings it back next launch.
+        // The welcome is marked seen in the local state file once answered, so quitting
+        // it brings it back next launch.
         if app_state.last_seen_version.as_deref() != Some(version) {
             if let Err(error) = update_app_state(|state| {
                 state.last_seen_version = Some(version.to_string());
