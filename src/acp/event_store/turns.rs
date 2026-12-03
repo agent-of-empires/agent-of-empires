@@ -936,6 +936,53 @@ mod tests {
     use crate::acp::approvals::ApprovalDecision;
     use crate::acp::state::{BackgroundAgentStatus, WorkflowLaunch, WorkflowProgress, WorkflowRef};
 
+    fn task_started(id: &str, workflow: bool) -> Event {
+        Event::BackgroundTaskStarted {
+            task_id: id.into(),
+            tool_call_id: None,
+            description: Some("make build".into()),
+            workflow: workflow.then(|| WorkflowLaunch {
+                run_id: format!("run-{id}"),
+                name: "drafts".into(),
+                summary: None,
+                transcript_dir: String::new(),
+            }),
+            started_at: None,
+        }
+    }
+
+    fn task_finished(id: &str) -> Event {
+        Event::BackgroundTaskFinished {
+            task_id: id.into(),
+            status: None,
+            exit_code: None,
+            ended_at: None,
+        }
+    }
+
+    fn empty_state() -> crate::acp::state::AcpState {
+        use crate::acp::state::{AcpSessionId, AcpState, AgentName};
+        AcpState::new(AcpSessionId("s-1".into()), AgentName("claude".into()), None)
+    }
+
+    /// Records `events` on `s-1` from seq 1 and returns their live fold.
+    fn record_and_fold(store: &EventStore, events: Vec<Event>) -> crate::acp::state::AcpState {
+        let mut live = empty_state();
+        for (seq, event) in (1..).zip(events) {
+            store.record("s-1", seq, &event).unwrap();
+            live.apply_event(seq, event).unwrap();
+        }
+        live
+    }
+
+    fn fold_log(store: &EventStore) -> crate::acp::state::AcpState {
+        let mut state = empty_state();
+        for (seq, event) in store.replay_from("s-1", 0) {
+            state.apply_event(seq, event).unwrap();
+        }
+        state
+    }
+
     #[test]
     fn first_prompt_and_first_turn_context() {
         let (_tmp, store) = open_store(1000);
@@ -1603,8 +1650,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            lifecycle_rows, 7,
-            "completed agents age out; recent task pairs stay for the shell panel"
+            lifecycle_rows, 5,
+            "completed agents and replaced runs age out; finished tasks stay for the shell panel"
         );
         let mut state = AcpState::new(AcpSessionId("s-1".into()), AgentName("claude".into()), None);
         for (seq, event) in store.replay_from("s-1", 0) {
@@ -2013,6 +2060,105 @@ mod tests {
             .iter()
             .any(|t| t.task_id == newest
                 && t.status == crate::acp::state::BackgroundTaskStatus::Running));
+    }
+
+    /// An older open task that finishes after a newer id restarts takes the
+    /// slot that restart freed, as the live fold gives it.
+    #[test]
+    fn an_older_task_finishing_after_a_restart_keeps_its_slot() {
+        use crate::acp::state::MAX_FINISHED_BACKGROUND_TASKS;
+
+        let (_tmp, store) = open_store(3);
+        let ids: Vec<String> = (0..=MAX_FINISHED_BACKGROUND_TASKS)
+            .map(|i| format!("t{i}"))
+            .collect();
+        let newest = ids.last().unwrap();
+        let mut events = vec![task_started("older", false)];
+        for id in &ids {
+            events.extend([task_started(id, false), task_finished(id)]);
+        }
+        events.extend([task_started(newest, false), task_finished("older")]);
+        events.extend((0..150).map(|_| Event::AgentMessageChunk {
+            text: "x".into(),
+            message_id: None,
+        }));
+        let live = record_and_fold(&store, events);
+
+        assert!(live.background_tasks.iter().any(|t| t.task_id == "older"));
+        assert_eq!(fold_log(&store).background_tasks, live.background_tasks);
+    }
+
+    /// Replaying the pruned log rebuilds the live tasks at every cutoff, over a
+    /// pseudo-random history of reused ids, both kinds and stray finishes.
+    #[test]
+    fn pruned_task_log_replays_to_the_live_fold() {
+        let (_tmp, store) = open_store(0);
+        let mut rng: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = |n: u64| {
+            rng = rng
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (rng >> 33) % n
+        };
+        let events: Vec<Event> = (0..1200)
+            .map(|_| {
+                let id = format!("t{}", next(100));
+                if next(5) < 2 {
+                    task_started(&id, next(2) == 0)
+                } else {
+                    task_finished(&id)
+                }
+            })
+            .collect();
+        let cutoffs = [150, 400, 401, 800, 1100, 1200];
+        let mut live = empty_state();
+        let mut at_cutoff = Vec::new();
+        let mut evicted = [false; 2];
+        for (seq, event) in (1..).zip(events) {
+            store.record("s-1", seq, &event).unwrap();
+            let count = |state: &crate::acp::state::AcpState, workflow: bool| {
+                state
+                    .background_tasks
+                    .iter()
+                    .filter(|t| t.workflow == workflow)
+                    .count()
+            };
+            let before = [count(&live, false), count(&live, true)];
+            let finish = matches!(event, Event::BackgroundTaskFinished { .. });
+            live.apply_event(seq, event).unwrap();
+            for kind in [false, true] {
+                // Only eviction removes a record on a finish.
+                evicted[kind as usize] |= finish && count(&live, kind) < before[kind as usize];
+            }
+            if cutoffs.contains(&seq) {
+                at_cutoff.push(live.background_tasks.clone());
+            }
+        }
+        assert_eq!(evicted, [true, true], "the cap must fire for both kinds");
+
+        for (cutoff, expected) in cutoffs.into_iter().zip(at_cutoff) {
+            super::super::prune_background_tasks(
+                &store.conn(),
+                &store.schema,
+                "s-1",
+                cutoff as i64,
+            )
+            .unwrap();
+            let mut prefix = empty_state();
+            for (seq, event) in store.replay_through("s-1", 0, cutoff) {
+                prefix.apply_event(seq, event).unwrap();
+            }
+            assert_eq!(prefix.background_tasks, expected, "prefix at {cutoff}");
+            assert_eq!(
+                fold_log(&store).background_tasks,
+                live.background_tasks,
+                "full log after pruning at {cutoff}"
+            );
+        }
+        assert!(
+            store.replay_from("s-1", 0).len() < 1200,
+            "the prune must delete rows"
+        );
     }
 
     /// Nothing guarantees an adapter task id stays unique for a session, so a
