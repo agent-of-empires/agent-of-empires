@@ -18,7 +18,7 @@ use tracing::info;
 use super::access::{authority_from_url, resolve_access_policy};
 use super::acp_events::{acp_event_listener, seed_acp_statuses};
 use super::disk_watch::{disk_watcher_consumer, init_disk_watch_subscriptions};
-use super::ip_discovery::{local_published_hosts, IpKind};
+use super::ip_discovery::{classify_host, local_published_hosts, IpKind};
 use super::reload::load_all_instances;
 use super::router::build_router;
 use super::serve_snapshot::{
@@ -964,7 +964,7 @@ pub(crate) async fn start_server(
                 .map(|(kind, host)| (kind, make_url(&host)))
                 .collect()
         } else {
-            vec![(IpKind::Loopback, make_url(host))]
+            vec![(classify_host(host), make_url(host))]
         };
 
         // The daemon child's stdout is the log file, which must never hold the token.
@@ -1000,7 +1000,10 @@ pub(crate) async fn start_server(
             allow_plaintext_remote,
             &labeled_urls,
         ) {
-            maybe_open_browser(url);
+            // A text browser from `BROWSER` blocks until it exits, and its request
+            // waits on the serve loop started below.
+            let url = url.to_owned();
+            std::thread::spawn(move || maybe_open_browser(&url));
         }
 
         // serve.url: primary URL on line 1 (unlabeled, backward-compatible with any `head

@@ -201,7 +201,7 @@ The local TUI and local `aoe acp` commands use the owner-verified Unix API, not 
 
 ### Running under systemd or launchd
 
-`aoe daemon start|stop|status|restart` are the `aoe serve --daemon|--stop|--status|--restart` controls. To let the OS own the daemon instead, run foreground `aoe serve` from a service unit, with no `--daemon` and no exposure flags. Substitute the absolute path from `command -v aoe`.
+`aoe daemon start|stop|status|restart` are the `aoe serve --daemon|--stop|--status|--restart` controls. To let the OS own the daemon instead, run foreground `aoe serve --no-open` from a service unit, with no `--daemon` and no exposure flags. Substitute the absolute path from `command -v aoe`.
 
 `~/.config/systemd/user/aoe.service`, enabled with `systemctl --user enable --now aoe.service`:
 
@@ -211,7 +211,7 @@ Description=Agent of Empires daemon
 
 [Service]
 Type=notify
-ExecStart=/path/to/aoe serve
+ExecStart=/path/to/aoe serve --no-open
 Restart=on-failure
 KillMode=process
 
@@ -229,7 +229,7 @@ WantedBy=default.target
 <plist version="1.0">
 <dict>
   <key>Label</key><string>com.agentofempires.daemon</string>
-  <key>ProgramArguments</key><array><string>/path/to/aoe</string><string>serve</string></array>
+  <key>ProgramArguments</key><array><string>/path/to/aoe</string><string>serve</string><string>--no-open</string></array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
 </dict>
