@@ -5,10 +5,8 @@ import { useInlineMachineSave } from "../../hooks/useInlineMachineSave";
 import {
   fetchMachineSettings,
   fetchTelemetryStatus,
-  getSettingsSchema,
   setTelemetryConsent,
   updateSetup,
-  type ServerAbout,
   type SettingsResponse,
   type SetupStatus,
   type SetupStep,
@@ -16,24 +14,18 @@ import {
   approveAgentHooks,
 } from "../../lib/api";
 import { configuredCount, firstOpenIndex, openRequiredStep, SETUP_STEP_INFO } from "../../lib/setup";
-import type { SettingsFieldDescriptor } from "../../lib/types";
 import { SetupElevationBar } from "./SetupElevationBar";
 import { SetupRail } from "./SetupRail";
 import { GhostButton } from "./ui";
-import { AccessStep } from "./steps/AccessStep";
 import { AgentsStep } from "./steps/AgentsStep";
 import { FirstSessionStep } from "./steps/FirstSessionStep";
 import { ProjectStep } from "./steps/ProjectStep";
-import { SandboxStep } from "./steps/SandboxStep";
-import { ThemeTelemetryStep, type TelemetryLoad } from "./steps/ThemeTelemetryStep";
-import { WorktreesStep } from "./steps/WorktreesStep";
 import { BUTTON_INLINE } from "../../lib/surfaces";
 import type { WizardPrefill } from "../session-wizard/SessionWizard";
 import { CloseButton } from "../Dialog";
 
 interface Props {
   status: SetupStatus;
-  about: ServerAbout | null;
   profile: string;
   /** Re-read setup status; the page renders whatever the caller then passes back. */
   refresh: () => Promise<SetupStatus | null>;
@@ -42,10 +34,11 @@ interface Props {
 }
 
 type MachineValues = Partial<Record<string, Record<string, unknown>>>;
+type TelemetryLoad = "loading" | "loaded" | "failed";
 
 const RELOAD_FAILED = "Saved, but couldn't reload setup. Try again.";
 
-export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Props) {
+export function SetupWizardPage({ status, profile, refresh, onLeave }: Props) {
   const steps = status.steps;
   const [params] = useSearchParams();
   // Held by key: a status refresh can add or drop Worktrees and Sandbox around it.
@@ -67,7 +60,6 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
   const [share, setShare] = useState(false);
   const [doNotTrack, setDoNotTrack] = useState(false);
   const [telemetry, setTelemetry] = useState<TelemetryLoad>("loading");
-  const [telemetryChecks, setTelemetryChecks] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [sheetOpen, setSheetOpen] = useState(false);
@@ -75,22 +67,6 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
   // Latest save per `section.field`, so a reconciliation read can't undo a newer save of that field.
   const saves = useRef<Record<string, number>>({});
   const { save, elevation } = useInlineMachineSave();
-
-  useEffect(() => {
-    let live = true;
-    void getSettingsSchema().then((s) => {
-      if (!live) return;
-      if (s) setSchema(s);
-      setSchemaLoad(s ? "loaded" : "failed");
-    });
-    return () => {
-      live = false;
-    };
-  }, [schemaChecks]);
-  const retrySchema = () => {
-    setSchemaLoad("loading");
-    setSchemaChecks((n) => n + 1);
-  };
 
   useEffect(() => {
     let live = true;
@@ -122,11 +98,7 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
     return () => {
       live = false;
     };
-  }, [telemetryChecks]);
-  const retryTelemetry = () => {
-    setTelemetry("loading");
-    setTelemetryChecks((n) => n + 1);
-  };
+  }, []);
 
   // A modal <dialog> traps focus, makes the page inert, closes on Escape and restores focus.
   useEffect(() => {
@@ -225,13 +197,12 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
   const next = () =>
     run(async () => {
       let current = status;
-      // Saving the choice is what sets this step up; Next waits for the saved choice to load.
-      if (step.key === "theme_telemetry" && !doNotTrack) {
+      // Next answers the telemetry line, ticked or not, so no one asks again.
+      if (step.key === "agents" && telemetry === "loaded" && !doNotTrack) {
         if (!(await setTelemetryConsent(share))) {
-          setError("Couldn't save your telemetry choice. Try again.");
+          setError("Couldn't save your usage-counts choice. Try again.");
           return;
         }
-        current = (await refresh()) ?? status;
       }
       if (step.key === "first_session") {
         // With a repo but no recorded folder, the form opens on its picker, never a remembered project.
@@ -244,11 +215,7 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
         return;
       }
       // Next on an optional step keeps its defaults, which counts as set up.
-      if (
-        !step.required &&
-        step.key !== "theme_telemetry" &&
-        !current.steps.find((s) => s.key === step.key)?.configured
-      ) {
+      if (!step.required && !current.steps.find((s) => s.key === step.key)?.configured) {
         const result = await updateSetup({ confirm_step: step.key });
         if (!result.ok) {
           setError(result.message ?? "Couldn't save this step.");
@@ -285,13 +252,8 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
 
   const done = configuredCount(steps);
   const percent = Math.round((done / steps.length) * 100);
-  const needsMachine = step.key !== "theme_telemetry" && step.key !== "project" && step.key !== "first_session";
-  const needsSchema = step.key === "worktrees" || step.key === "sandbox" || step.key === "notifications";
-  const blocked =
-    (step.required && !step.configured) ||
-    (step.key === "theme_telemetry" && telemetry !== "loaded") ||
-    (needsMachine && machine === null) ||
-    (needsSchema && schemaLoad !== "loaded");
+  const needsMachine = step.key === "agents";
+  const blocked = (step.required && !step.configured) || (needsMachine && machine === null);
   const info = SETUP_STEP_INFO[step.key];
   const values = (section: string) => machine?.[section] ?? {};
 
@@ -350,15 +312,6 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
               <h1 className="text-2xl font-semibold">{info.title}</h1>
               <p className="text-sm text-text-secondary">{info.lead}</p>
             </header>
-            {step.key === "theme_telemetry" && (
-              <ThemeTelemetryStep
-                share={share}
-                onShareChange={setShare}
-                doNotTrack={doNotTrack}
-                telemetry={telemetry}
-                onRetryTelemetry={retryTelemetry}
-              />
-            )}
             {machine === null && needsMachine && !machineFailed && (
               <p className="text-sm text-text-dim">Loading settings…</p>
             )}
@@ -370,14 +323,6 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
                 <GhostButton onClick={retryMachine}>Check again</GhostButton>
               </div>
             )}
-            {needsSchema && schemaLoad === "failed" && (
-              <div className="flex items-center gap-3">
-                <p role="alert" className="text-sm text-status-error-text">
-                  Couldn't load the settings for this step.
-                </p>
-                <GhostButton onClick={retrySchema}>Check again</GhostButton>
-              </div>
-            )}
             {machine !== null && step.key === "agents" && (
               <AgentsStep
                 profile={profile}
@@ -386,6 +331,12 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
                 save={saveField}
                 onAgentsChecked={onAgentsChecked}
               />
+            )}
+            {step.key === "agents" && telemetry === "loaded" && !doNotTrack && (
+              <label className="flex items-center gap-2 text-sm text-text-secondary">
+                <input type="checkbox" checked={share} onChange={(e) => setShare(e.target.checked)} />
+                Share anonymous usage counts (never prompts or paths)
+              </label>
             )}
             {step.key === "project" && (
               <ProjectStep
@@ -400,21 +351,6 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
                   }
                   await markConfigured("project");
                 }}
-              />
-            )}
-            {machine !== null && step.key === "worktrees" && (
-              <WorktreesStep schema={schema} values={values("worktree")} onSaveField={saveField} />
-            )}
-            {machine !== null && step.key === "sandbox" && (
-              <SandboxStep schema={schema} values={values("sandbox")} onSaveField={saveField} />
-            )}
-            {machine !== null && step.key === "notifications" && (
-              <AccessStep
-                status={status}
-                about={about}
-                schema={schema}
-                values={values("web")}
-                onSaveField={saveField}
               />
             )}
             {step.key === "first_session" && (
