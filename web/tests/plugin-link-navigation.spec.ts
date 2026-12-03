@@ -97,25 +97,25 @@ test.describe("Plugin UI link navigation (#4089)", () => {
     await expect(page.getByTestId("sidebar-session-row").first()).toBeHidden();
   });
 
-  test.describe("modified click", () => {
-    // The popup opens a real tab that boots without mocks; only the navigation is under test.
-    test.use({ allowUnmockedApi: true });
+  test("a modified click on an internal link is not intercepted", async ({ page }) => {
+    await mockApis(page, UI_ENTRIES);
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto("/");
 
-    test("a modified click on an internal link is not intercepted", async ({ page }) => {
-      await mockApis(page, UI_ENTRIES);
-      await page.setViewportSize({ width: 1280, height: 800 });
-      await page.goto("/");
-
-      const [popup] = await Promise.all([
-        page.context().waitForEvent("page"),
-        page
-          .getByRole("link", { name: "acme: settings link", exact: true })
-          .click({ modifiers: [process.platform === "darwin" ? "Meta" : "Control"] }),
-      ]);
-      await expect(popup).toHaveURL(/\/settings$/);
-      // The click handler bailed out on the modifier key instead of calling
-      // preventDefault + router navigation, so the original tab never moved.
-      await expect(page).toHaveURL("/");
-    });
+    // Serve the popup an empty document so it never boots the app, which would call unmocked /api.
+    await page.context().route(
+      (url) => url.pathname === "/settings",
+      (r) => r.fulfill({ contentType: "text/html", body: "<!doctype html>" }),
+    );
+    const [popup] = await Promise.all([
+      page.context().waitForEvent("page"),
+      page
+        .getByRole("link", { name: "acme: settings link", exact: true })
+        .click({ modifiers: [process.platform === "darwin" ? "Meta" : "Control"] }),
+    ]);
+    await expect(popup).toHaveURL(/\/settings$/);
+    // The click handler bailed out on the modifier key instead of calling
+    // preventDefault + router navigation, so the original tab never moved.
+    await expect(page).toHaveURL("/");
   });
 });
