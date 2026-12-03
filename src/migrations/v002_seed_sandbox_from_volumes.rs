@@ -59,9 +59,7 @@ const VOLUME_MIGRATIONS: &[VolumeMigration] = &[
 
 enum Docker {
     Running,
-    /// No `docker` binary was found: nothing to import.
-    Missing,
-    /// `docker` did not run or `docker info` failed.
+    /// `docker` was not found, could not be run, or `docker info` failed.
     Failed,
     TimedOut,
 }
@@ -74,7 +72,6 @@ fn probe_docker(timeout: Duration) -> Docker {
         Ok(Some(o)) if o.status.success() => Docker::Running,
         Ok(Some(_)) => Docker::Failed,
         Ok(None) => Docker::TimedOut,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Docker::Missing,
         Err(_) => Docker::Failed,
     }
 }
@@ -315,10 +312,11 @@ fn attempt(
         Docker::Running => import(&Deadline::after(import_timeout))
             .err()
             .map(|error| format!("{error:#}")),
-        Docker::Missing => None,
-        // Without a marker, a failing daemon gives no sign of volumes to import.
+        // Without a marker, a missing or failing docker gives no sign of volumes to import.
         Docker::Failed if owed.is_none() => None,
-        Docker::Failed => Some("`docker info` failed".to_string()),
+        Docker::Failed => {
+            Some("`docker` was not found, could not be run, or `docker info` failed".to_string())
+        }
         Docker::TimedOut => Some(format!(
             "`docker info` did not answer within {probe_timeout:?}"
         )),
@@ -562,7 +560,7 @@ esac
 
     #[test]
     #[serial]
-    fn a_docker_that_cannot_spawn_keeps_an_owed_import_and_a_missing_one_clears_it() {
+    fn an_unrunnable_or_missing_docker_keeps_an_owed_import() {
         let app = TempDir::new().unwrap();
         let bin = TempDir::new().unwrap();
         // A directory named `docker` fails to spawn with an error other than NotFound.
@@ -575,7 +573,7 @@ esac
 
         std::fs::remove_dir(bin.path().join("docker")).unwrap();
         run_in(app.path(), TEST_IMPORT, TEST_IMPORT).unwrap();
-        assert_eq!(marker(app.path()), None);
+        assert_eq!(marker(app.path()).as_deref(), Some("3"));
     }
 
     #[test]
@@ -785,7 +783,7 @@ esac
 
     #[test]
     #[serial]
-    fn a_failing_docker_counts_once_owed_and_a_missing_one_drops_the_marker() {
+    fn a_failing_or_missing_docker_counts_once_owed_and_creates_no_marker() {
         let app = TempDir::new().unwrap();
         let (_bin, guard) = fake_docker("exit 1");
         run_in(app.path(), Duration::from_secs(5), TEST_IMPORT).unwrap();
@@ -799,7 +797,11 @@ esac
         let empty = TempDir::new().unwrap();
         let _path = EnvGuard::set(&[("PATH", empty.path())]);
         retry_in(app.path(), false, Duration::from_secs(5), TEST_IMPORT).unwrap();
-        assert_eq!(marker(app.path()), None);
+        assert_eq!(marker(app.path()).as_deref(), Some("3"));
+
+        std::fs::remove_file(app.path().join(PENDING_FILE)).unwrap();
+        run_in(app.path(), Duration::from_secs(5), TEST_IMPORT).unwrap();
+        assert_eq!(marker(app.path()), None, "missing docker, nothing owed");
     }
 
     #[test]
