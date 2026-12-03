@@ -2187,6 +2187,14 @@ describe("restartSession", () => {
     offline();
     expect(await api.restartSession("s1")).toEqual({ ok: false });
   });
+
+  it("sends only the chosen tool as the JSON body", async () => {
+    fetchSpy.mockResolvedValueOnce(empty());
+    expect(await api.restartSession("s1", { tool: "codex" })).toEqual({ ok: true });
+    const { url, init } = lastCall();
+    expect(url).toBe("/api/sessions/s1/restart");
+    expect(init).toMatchObject({ method: "POST", body: JSON.stringify({ tool: "codex" }) });
+  });
 });
 
 describe("account switching", () => {

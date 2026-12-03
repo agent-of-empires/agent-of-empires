@@ -2413,7 +2413,7 @@ impl HomeView {
                         ConfirmDialog::new(
                             "Turn on auto start",
                             &format!(
-                                "Auto start launches an agent on text written by others (issue and PR content) with no human check.{yolo}\n\nFrom the next refresh, new suggestions of this kind start with their preset, up to 3 per refresh and once each. A suggestion whose repo is not linked to one Project, or whose hooks need a review, stays a normal suggestion with a note.\n\nTurn it on?"
+                                "Auto start launches an agent on text written by others (issue and PR content) with no human check.{yolo}\n\nRight away, and after each refresh, this kind's suggestions start with their preset, up to 3 per refresh and once each. A suggestion with no single Start project, or whose hooks need a review, stays a normal suggestion with a note.\n\nTurn it on?"
                             ),
                             "suggestion_auto_start",
                         )

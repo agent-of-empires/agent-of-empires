@@ -85,6 +85,8 @@ export interface SessionResponse {
   has_managed_worktree: boolean;
   /** Delete has managed worktree state to clean up (single-repo or workspace). */
   has_cleanable_worktree?: boolean;
+  /** Any worktree or workspace, managed or not; host-only agents cannot run there. */
+  has_worktree?: boolean;
   /** Renaming also moves the worktree directory. */
   tie_workdir_to_name?: boolean;
   has_terminal: boolean;

@@ -738,12 +738,12 @@ select:focus-visible,
   outline-offset: 2px;
 }
 
-/* Terminal layers clear the home indicator, except around the mobile key row, which runs to the screen edge and
-   holds its own smaller clearance. */
+/* Terminal layers clear the home indicator, except around the mobile key row or, with no row, the typing bar: either
+   runs to the screen edge and holds its own clearance. */
 .home-indicator-clearance {
   padding-bottom: env(safe-area-inset-bottom);
 }
-.home-indicator-clearance:has([data-terminal-toolbar]) {
+.home-indicator-clearance:has([data-terminal-toolbar], [data-terminal-typing-bar][data-bottom-edge]) {
   padding-bottom: 0;
 }
 

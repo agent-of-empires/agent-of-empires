@@ -1,10 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { type NestedSidebarGroup, type SidebarGroup, type SidebarWorkspaceView } from "../../lib/sidebarGroups";
 import type { Workspace } from "../../lib/types";
-import { renderedOrder, sunkViews, visibleSubgroups } from "./filterGroups";
+import { noMatchSentence, renderedOrder, shownSessionCount, sunkViews, visibleSubgroups } from "./filterGroups";
 
 type SessionStub = {
   id: string;
+  status?: string;
   archived_at?: string;
   snoozed_until?: string;
   last_accessed_at?: string;
@@ -171,5 +172,36 @@ describe("visible parents", () => {
     ] as NestedSidebarGroup[];
     expect(visibleSubgroups(nested, false).map((g) => g.id)).toEqual(["feature"]);
     expect(visibleSubgroups(nested, true).map((g) => g.id)).toEqual(["feature", "fix"]);
+  });
+});
+
+describe("the filter bar's counts and sentence", () => {
+  it("counts the Sessions an expanded row lists: a row of two with an archived sibling, a workspace sliced into two Groups, and no footer row", () => {
+    const row = (key: string, id: string, sessions: SessionStub[]): SidebarWorkspaceView => ({
+      key,
+      workspace: workspace(id, sessions),
+    });
+    const groups = [
+      // w1's Group "a" slice holds two live Sessions and an archived sibling, which its expanded row lists; its
+      // Group "b" slice holds a fourth. w2 is archived only, so it sits in the footer.
+      group("a", [
+        row("a::w1", "w1", [{ id: "s1", status: "Waiting" }, { id: "s2" }, { id: "s3", archived_at: "2026-01-01" }]),
+        archived("a", "w2", "s-w2"),
+      ]),
+      group("b", [row("b::w1", "w1", [{ id: "s4", status: "Waiting" }])]),
+    ];
+    expect(shownSessionCount(groups)).toBe(4);
+    expect(shownSessionCount(groups, (s) => s.status === "Waiting")).toBe(2);
+    expect(shownSessionCount([])).toBe(0);
+  });
+
+  it.each<[string, boolean, boolean, string]>([
+    ["deploy", false, false, "Nothing matches \u201cdeploy\u201d."],
+    ["", true, false, "Nothing is waiting for you."],
+    ["deploy", true, false, "Nothing waiting for you matches \u201cdeploy\u201d."],
+    ["", false, true, "Nothing passes the plugin filters."],
+    ["deploy", true, true, "Nothing waiting for you matches \u201cdeploy\u201d and passes the plugin filters."],
+  ])("names what is on: %j, Needs you %j, plugin filters %j", (query, needsYou, plugin, sentence) => {
+    expect(noMatchSentence(query, needsYou, plugin)).toBe(sentence);
   });
 });

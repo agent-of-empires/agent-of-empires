@@ -18,8 +18,12 @@ use crate::plugin::suggestions::{self, PrepareRefusal, Preset, Provider};
 use axum::http::StatusCode;
 
 pub(crate) use auto::spawn as spawn_auto_start;
+
+/// A publish-driven pass, for tests that do not run the loop.
 #[cfg(test)]
-pub(crate) use auto::sweep as sweep_auto_start;
+pub(crate) async fn sweep_auto_start(state: &Arc<AppState>) {
+    auto::sweep(state, &mut auto::Allowance::default()).await;
+}
 
 /// Optional body of the routes that take none: the profile the caller selected
 /// its target under.
@@ -509,7 +513,8 @@ pub async fn update_suggestion_source(
     .into_response()
 }
 
-/// Turns auto start on or off for one kind. It acts from the next refresh on.
+/// Turns auto start on or off for one kind. Turning it on from off sweeps that
+/// kind now, before the next refresh, spending what the refresh has left.
 pub async fn put_suggestion_auto_start(
     State(state): State<Arc<AppState>>,
     body: Result<Json<AutoStartBody>, axum::extract::rejection::JsonRejection>,
@@ -568,12 +573,20 @@ pub async fn put_suggestion_auto_start(
         .await
     };
     match stored {
-        Ok(Ok(())) => Json(json!({
-            "provider_id": body.provider_id,
-            "criterion": body.criterion,
-            "auto_start": body.enabled.then(|| json!({ "cap": cap })),
-        }))
-        .into_response(),
+        Ok(Ok(turned_on)) => {
+            if turned_on {
+                // Wakes the auto-start loop for this kind alone. A cap change or
+                // a repeat must not sweep again: that would refill the refresh's
+                // allowance and start past the advertised cap.
+                host.wake_auto_start(body.provider_id.clone(), body.criterion.clone());
+            }
+            Json(json!({
+                "provider_id": body.provider_id,
+                "criterion": body.criterion,
+                "auto_start": body.enabled.then(|| json!({ "cap": cap })),
+            }))
+            .into_response()
+        }
         Ok(Err(error)) => internal(error),
         Err(error) => internal(error),
     }

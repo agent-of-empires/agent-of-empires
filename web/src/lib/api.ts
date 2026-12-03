@@ -36,6 +36,7 @@ import { clearDeviceBindingSecret, getOrCreateDeviceBindingSecret } from "./devi
 import { INLINE_ELEVATION_HEADER } from "./fetchInterceptor";
 import { scopeParam, type DiffScope } from "./diffScope";
 import { notifySuggestionsChanged } from "./suggestionEvents";
+import { newRandomId } from "./randomId";
 
 type Payload = Record<string, unknown>;
 
@@ -93,12 +94,19 @@ async function kindRequest<Ok>(
   return { kind: "error", message };
 }
 
-async function okWithMessage(url: string, init: RequestInit): Promise<{ ok: boolean; message?: string }> {
+async function okWithMessage(
+  url: string,
+  init: RequestInit,
+): Promise<{ ok: boolean; message?: string; code?: string }> {
   try {
     const res = await fetch(url, init);
     if (res.ok) return { ok: true };
     const payload = (await res.json().catch(() => null)) as Payload | null;
-    return { ok: false, message: stringField(payload, "message") };
+    return {
+      ok: false,
+      message: stringField(payload, "message"),
+      code: res.headers.get("AoE-Error-Code") ?? undefined,
+    };
   } catch {
     return { ok: false };
   }
@@ -680,7 +688,7 @@ export type SaveOutcome = "committed" | "rejected" | "uncertain";
 const POST_PERSIST_ERRORS = new Set(["partially_saved", "load_failed"]);
 
 // Stamps each settings PATCH so the server can drop one that commits after a newer edit of the same field.
-const writeTab = globalThis.crypto?.randomUUID?.() ?? Math.random().toString(36).slice(2);
+const writeTab = newRandomId();
 let writeSeq = 0;
 
 function saveOutcome({ ok, status, payload }: Reply): SaveOutcome {
@@ -3054,10 +3062,17 @@ export async function recreateSessionContainer(id: string): Promise<{ ok: boolea
   return okWithMessage(`/api/sessions/${encodeURIComponent(id)}/recreate-container`, { method: "POST" });
 }
 
-/** Restarts a session's Agent, replacing a running structured worker; the conversation resumes. */
-export async function restartSession(id: string): Promise<{ ok: boolean; message?: string }> {
+/** Restarts a session's Agent, replacing a running structured worker; the conversation resumes.
+ *  With `tool`, the session restarts on that tool instead. */
+export async function restartSession(
+  id: string,
+  opts?: { tool?: string },
+): Promise<{ ok: boolean; message?: string; code?: string }> {
   try {
-    return await okWithMessage(`/api/sessions/${encodeURIComponent(id)}/restart`, { method: "POST" });
+    return await okWithMessage(
+      `/api/sessions/${encodeURIComponent(id)}/restart`,
+      opts?.tool ? jsonInit("POST", { tool: opts.tool }) : { method: "POST" },
+    );
   } catch {
     return { ok: false };
   }

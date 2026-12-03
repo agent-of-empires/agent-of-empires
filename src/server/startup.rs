@@ -18,7 +18,7 @@ use tracing::info;
 use super::access::{authority_from_url, resolve_access_policy};
 use super::acp_events::{acp_event_listener, seed_acp_statuses};
 use super::disk_watch::{disk_watcher_consumer, init_disk_watch_subscriptions};
-use super::ip_discovery::{local_published_hosts, IpKind};
+use super::ip_discovery::{classify_host, local_published_hosts, IpKind};
 use super::reload::load_all_instances;
 use super::router::build_router;
 use super::serve_snapshot::{
@@ -692,7 +692,7 @@ pub(crate) async fn start_server(
 
     let mcp_session_secret = mcp_session_secret(
         crate::session::get_app_dir(),
-        mcp_endpoints_wanted(config.web.mcp_enabled, crate::plugin::registry().all()),
+        mcp_endpoints_wanted(config.mcp.enabled, crate::plugin::registry().all()),
     );
 
     let acp_events_tx = broadcast::channel(ACP_CHANNEL_CAPACITY).0;
@@ -948,13 +948,7 @@ pub(crate) async fn start_server(
         }
         None
     } else {
-        let make_url = |h: &str| {
-            if let Some(ref token) = auth_token {
-                format!("http://{}:{}/?token={}", h, port, token)
-            } else {
-                format!("http://{}:{}/", h, port)
-            }
-        };
+        let make_url = |h: &str| dashboard_url(h, local_port, auth_token.as_deref());
 
         // Collect labeled URLs in preference order (Tailscale > LAN > localhost).
         // When bound to 0.0.0.0 we're reachable on all three; on a specific
@@ -965,7 +959,7 @@ pub(crate) async fn start_server(
                 .map(|(kind, host)| (kind, make_url(&host)))
                 .collect()
         } else {
-            vec![(IpKind::Loopback, make_url(host))]
+            vec![(classify_host(host), make_url(host))]
         };
 
         // The daemon child's stdout is the log file, which must never hold the token.
@@ -994,23 +988,20 @@ pub(crate) async fn start_server(
             }
         }
 
-        if open_browser && !is_daemon {
-            if cfg!(feature = "web") {
-                // The gate refuses plaintext LAN and tailnet URLs, so open the loopback one.
-                let openable = if allow_plaintext_remote {
-                    labeled_urls.first()
-                } else {
-                    labeled_urls
-                        .iter()
-                        .find(|(kind, _)| *kind == IpKind::Loopback)
-                };
-                if let Some((_, url)) = openable {
-                    maybe_open_browser(url);
+        let gates = OpenGates {
+            requested: open_browser,
+            is_daemon,
+            has_dashboard: cfg!(feature = "web"),
+        };
+        if let Some(url) = browser_url(gates, allow_plaintext_remote, &labeled_urls) {
+            // A text browser from `BROWSER` blocks until it exits, and its request
+            // waits on the serve loop started below.
+            let url = url.to_owned();
+            std::thread::spawn(move || {
+                if let Err(e) = crate::util::open_url::open_url(&url) {
+                    tracing::info!(target: "http.middleware", "browser open skipped: {e}");
                 }
-            } else {
-                // Opening a browser on an API-only daemon lands on a 404.
-                eprintln!("--open ignored: this build has no dashboard bundle");
-            }
+            });
         }
 
         // serve.url: primary URL on line 1 (unlabeled, backward-compatible with any `head
@@ -1083,6 +1074,7 @@ pub(crate) async fn start_server(
             &allowed_hosts,
             allow_plaintext_remote,
             plugin_socket_probe(plugin_socket.is_some()),
+            config.mcp.enabled,
             mcp_session_secret.clone(),
         );
     }
@@ -1178,6 +1170,7 @@ pub(crate) async fn start_server(
         push: push_state,
         push_enabled,
         web_config: config.web.clone(),
+        mcp_config: config.mcp.clone(),
         web_presence: std::sync::Mutex::new(std::collections::HashMap::new()),
         sleep_inhibit_snapshot: std::sync::atomic::AtomicU8::new(0),
         telemetry_usage_seen: crate::telemetry::usage_signals::UsageSeenCounters::new(),
@@ -1651,11 +1644,45 @@ fn serve_plugin_socket(
     None
 }
 
-/// Launch the chosen browser URL without failing startup if it cannot open.
-pub(super) fn maybe_open_browser(url: &str) {
-    if let Err(e) = crate::util::open_url::open_url(url) {
-        tracing::info!(target: "http.middleware", "--open skipped: {e}");
+/// A dashboard URL on the bound port, bracketing an IPv6 literal host.
+fn dashboard_url(host: &str, port: u16, token: Option<&str>) -> String {
+    let host = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    match token {
+        Some(token) => format!("http://{host}:{port}/?token={token}"),
+        None => format!("http://{host}:{port}/"),
     }
+}
+
+/// Whether this startup may open a browser at all.
+#[derive(Clone, Copy)]
+struct OpenGates {
+    requested: bool,
+    is_daemon: bool,
+    has_dashboard: bool,
+}
+
+/// The startup URL to open, if any. An API-only build would land on a 404,
+/// and the gate refuses plaintext LAN and tailnet URLs, so only loopback opens
+/// unless plaintext remote is allowed.
+fn browser_url(
+    gates: OpenGates,
+    allow_plaintext_remote: bool,
+    urls: &[(IpKind, String)],
+) -> Option<&str> {
+    if !gates.requested || gates.is_daemon || !gates.has_dashboard {
+        return None;
+    }
+    let mut candidates = urls.iter();
+    let chosen = if allow_plaintext_remote {
+        candidates.next()
+    } else {
+        candidates.find(|(kind, _)| *kind == IpKind::Loopback)
+    };
+    chosen.map(|(_, url)| url.as_str())
 }
 
 /// The `--remote` token rotation loop: wait one lifetime, rotate, then wait out
@@ -1795,6 +1822,7 @@ fn record_daemon_endpoint(
     allowed_hosts: &[String],
     allow_plaintext_remote: bool,
     sandbox_socket: Option<fn(&str) -> crate::server::daemon_endpoint::SandboxSocket>,
+    mcp: bool,
     secret: Option<Arc<crate::server::session_credential::McpSessionSecret>>,
 ) {
     use crate::server::daemon_endpoint::{
@@ -1804,6 +1832,7 @@ fn record_daemon_endpoint(
         host_url: host_url_for(addr, allow_plaintext_remote),
         sandbox_url: sandbox_url_for(addr, allowed_hosts, allow_plaintext_remote),
         sandbox_socket,
+        mcp,
         secret,
     }));
 }
@@ -1811,6 +1840,64 @@ fn record_daemon_endpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dashboard_url_brackets_ipv6_hosts() {
+        for (host, token, want) in [
+            ("127.0.0.1", Some("t"), "http://127.0.0.1:9/?token=t"),
+            ("localhost", None, "http://localhost:9/"),
+            ("::1", Some("t"), "http://[::1]:9/?token=t"),
+            ("fd00::1", None, "http://[fd00::1]:9/"),
+        ] {
+            assert_eq!(dashboard_url(host, 9, token), want, "{host}");
+        }
+    }
+
+    #[test]
+    fn browser_url_opens_only_a_reachable_dashboard_url() {
+        let all = [
+            (IpKind::Tailscale, "http://ts/".to_string()),
+            (IpKind::Lan, "http://lan/".to_string()),
+            (IpKind::Loopback, "http://lo/".to_string()),
+        ];
+        let lan = [(IpKind::Lan, "http://lan/".to_string())];
+        let on = OpenGates {
+            requested: true,
+            is_daemon: false,
+            has_dashboard: true,
+        };
+        let no_open = OpenGates {
+            requested: false,
+            ..on
+        };
+        let daemon = OpenGates {
+            is_daemon: true,
+            ..on
+        };
+        let no_bundle = OpenGates {
+            has_dashboard: false,
+            ..on
+        };
+        type Case<'a> = (
+            &'a str,
+            OpenGates,
+            bool,
+            &'a [(IpKind, String)],
+            Option<&'a str>,
+        );
+        let cases: [Case; 7] = [
+            ("loopback", on, false, &all, Some("http://lo/")),
+            ("plaintext remote", on, true, &all, Some("http://ts/")),
+            ("--no-open", no_open, false, &all, None),
+            ("daemon child", daemon, false, &all, None),
+            ("no bundle", no_bundle, false, &all, None),
+            ("no loopback url", on, false, &lan, None),
+            ("no urls", on, true, &[], None),
+        ];
+        for (case, gates, plaintext, urls, want) in cases {
+            assert_eq!(browser_url(gates, plaintext, urls), want, "{case}");
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_tunnel_start_is_bounded_from_the_daemon_start_not_from_the_wait() {
@@ -1880,6 +1967,7 @@ mod tests {
             &allowed,
             true,
             None,
+            true,
             Some(secret.clone()),
         );
         let endpoint = daemon_endpoint().expect("recorded");
@@ -1896,6 +1984,7 @@ mod tests {
             &allowed,
             false,
             None,
+            true,
             Some(secret.clone()),
         );
         let endpoint = daemon_endpoint().expect("recorded");
@@ -1906,6 +1995,7 @@ mod tests {
             &allowed,
             false,
             None,
+            true,
             Some(secret),
         );
         let endpoint = daemon_endpoint().expect("recorded");
@@ -1917,6 +2007,7 @@ mod tests {
             &allowed,
             true,
             None,
+            true,
             None,
         );
         assert!(daemon_endpoint().is_none(), "no secret clears the endpoint");
