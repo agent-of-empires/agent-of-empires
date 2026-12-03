@@ -233,16 +233,6 @@ const requestCases: RequestCase[] = [
     () => api.fetchIsGitRepo("/r"),
     { respond: json({ is_git_repo: false }), result: false },
   ],
-  [
-    "POST /api/git/clone",
-    () => api.cloneRepo("u"),
-    { body: { url: "u" }, respond: json({ path: "/c" }), result: { ok: true, path: "/c" } },
-  ],
-  [
-    "POST /api/git/clone",
-    () => api.cloneRepo("u", { destination: "/d", shallow: true, bare: true }),
-    { body: { url: "u", destination: "/d", shallow: true, bare: true } },
-  ],
   ["GET /api/sessions/weird%2Fid/acp/context-primer?before_seq=42", () => api.fetchContextPrimer("weird/id", 42)],
   [
     "GET /api/acp/agents",
@@ -1746,15 +1736,6 @@ describe("createSession errors", () => {
     fetchSpy.mockResolvedValueOnce(empty(404));
     expect(await api.fetchCreateProgress("k")).toBeNull();
   });
-});
-
-it("cloneRepo maps server and network errors", async () => {
-  fetchSpy.mockResolvedValueOnce(json({ message: "no repo" }, 404));
-  expect(await api.cloneRepo("u")).toEqual({ ok: false, error: "no repo" });
-  fetchSpy.mockResolvedValueOnce(empty(500));
-  expect(await api.cloneRepo("u")).toEqual({ ok: false, error: "Clone failed (500)" });
-  offline();
-  expect(await api.cloneRepo("u")).toEqual({ ok: false, error: "Network error: offline" });
 });
 
 describe("passkey ceremonies", () => {

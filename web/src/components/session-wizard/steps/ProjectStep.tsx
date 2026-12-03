@@ -4,13 +4,12 @@ import { DirectoryBrowser } from "../../DirectoryBrowser";
 import { hasFinePointer } from "../../../lib/platform";
 import { useLatestRef } from "../../../hooks/useLatestRef";
 import { ImportSessionPicker } from "./ImportSessionPicker";
-import { CloneRepoForm } from "./CloneRepoForm";
 import { ProjectSearchList } from "./ProjectSearchList";
 import { useProjectPicker } from "./projectPicker";
 import type { WizardData } from "../wizardReducer";
-import { BUTTON_INLINE, BUTTON_SECONDARY } from "../../../lib/surfaces";
+import { BUTTON_INLINE } from "../../../lib/surfaces";
 
-type Tab = "recent" | "browse" | "clone" | "import" | "scratch";
+type Tab = "recent" | "browse" | "import";
 
 interface Props {
   profile: string | undefined;
@@ -28,7 +27,12 @@ interface Props {
   wizardOpener?: HTMLElement | null;
 }
 
-/** The wizard's project panel: recent and saved projects, browse, clone, import, or scratch. */
+const TAB =
+  "min-h-11 md:min-h-0 px-3 py-2 text-[15px] md:text-sm whitespace-nowrap cursor-pointer transition-colors border-b-2 -mb-px";
+const TAB_ACTIVE = "border-brand-600 text-text-primary";
+const TAB_IDLE = "border-transparent text-text-dim hover:text-text-secondary";
+
+/** The wizard's project panel: recent and saved projects, browse, import, or scratch. */
 export function ProjectStep({
   data,
   profile,
@@ -40,14 +44,15 @@ export function ProjectStep({
   wizardOpener,
 }: Props) {
   // Until a tab is picked, show Recent while loading or when there are picks, else Browse.
-  const [manualTab, setManualTab] = useState<Tab | null>(initialTab ?? (data.scratch ? "scratch" : null));
+  const [manualTab, setManualTab] = useState<Tab | null>(initialTab ?? null);
   const { loading, error, retry, registryAvailable, saved, query, setQuery, filteredSaved, filteredRecent, hasPicks } =
     useProjectPicker(profile);
   const activeTab: Tab = manualTab ?? (!loading && !hasPicks ? "browse" : "recent");
+  // Scratch is a pick, not a view: it reads as selected until another tab is opened.
+  const scratchShown = data.scratch && manualTab === null;
 
   const searchRef = useRef<HTMLInputElement>(null);
   const filterRef = useRef<HTMLInputElement>(null);
-  const cloneRef = useRef<HTMLInputElement>(null);
   const importRef = useRef<HTMLSelectElement>(null);
   const opener = useRef(document.activeElement);
   const wizardOpenerRef = useLatestRef(wizardOpener);
@@ -67,7 +72,7 @@ export function ProjectStep({
       active !== wizardOpenerRef.current
     )
       return;
-    (searchRef.current ?? filterRef.current ?? cloneRef.current ?? importRef.current)?.focus();
+    (searchRef.current ?? filterRef.current ?? importRef.current)?.focus();
   }, [loading, activeTab, wizardOpenerRef]);
 
   const normalizePath = (p: string) => p.replace(/\/+$/, "") || "/";
@@ -90,9 +95,7 @@ export function ProjectStep({
   const tabs: { id: Tab; label: string }[] = [
     ...(hasPicks ? [{ id: "recent" as Tab, label: "Recent" }] : []),
     { id: "browse", label: "Browse" },
-    { id: "clone", label: "Clone URL" },
     ...(importAgents.length > 0 ? [{ id: "import" as Tab, label: "Import session" }] : []),
-    { id: "scratch", label: "Scratch" },
   ];
 
   // Native imports resume in their host cwd, without worktrees, extra repos or a sandbox.
@@ -120,7 +123,7 @@ export function ProjectStep({
           role="alert"
           className="mb-4 rounded-lg border border-status-warning/40 bg-status-warning/5 px-3 py-2 text-[15px] md:text-sm text-text-secondary"
         >
-          Projects could not be loaded. Browse and Clone are still available.
+          Projects could not be loaded. Browse and Scratch are still available.
           <button type="button" onClick={retry} className={`${BUTTON_INLINE} ml-2`}>
             Retry
           </button>
@@ -137,15 +140,23 @@ export function ProjectStep({
                 setManualTab(tab.id);
                 tabFocusRequested.current = true;
               }}
-              className={`min-h-11 md:min-h-0 px-3 py-2 text-[15px] md:text-sm whitespace-nowrap cursor-pointer transition-colors border-b-2 -mb-px ${
-                activeTab === tab.id
-                  ? "border-brand-600 text-text-primary"
-                  : "border-transparent text-text-dim hover:text-text-secondary"
-              }`}
+              className={`${TAB} ${!scratchShown && activeTab === tab.id ? TAB_ACTIVE : TAB_IDLE}`}
             >
               {tab.label}
             </button>
           ))}
+          <button
+            type="button"
+            aria-pressed={data.scratch}
+            title="A new folder, deleted with the session"
+            onClick={() => {
+              onChange("scratch", true);
+              onPicked?.();
+            }}
+            className={`${TAB} ${scratchShown ? TAB_ACTIVE : TAB_IDLE}`}
+          >
+            Scratch
+          </button>
         </div>
       )}
 
@@ -188,27 +199,6 @@ export function ProjectStep({
             Resolve the server profile or select a profile to import a session.
           </p>
         ))}
-
-      {!loading && activeTab === "clone" && <CloneRepoForm onCloned={selectPath} inputRef={cloneRef} />}
-
-      {!loading && activeTab === "scratch" && (
-        <div className="space-y-3">
-          <p className="text-[15px] md:text-sm text-text-muted">
-            Run the agent in a fresh scratch directory under your AoE app data folder. The folder is removed when you
-            delete the session.
-          </p>
-          <button
-            type="button"
-            onClick={() => {
-              onChange("scratch", true);
-              onPicked?.();
-            }}
-            className={BUTTON_SECONDARY}
-          >
-            {data.scratch ? "Keep scratch folder" : "Use a scratch folder"}
-          </button>
-        </div>
-      )}
     </div>
   );
 }

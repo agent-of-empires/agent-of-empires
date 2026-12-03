@@ -4,7 +4,7 @@ import { StrictMode, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 
-import { SessionWizard, type WizardPrefill } from "../SessionWizard";
+import { MORE_OPTIONS_KEY, SessionWizard, type WizardPrefill } from "../SessionWizard";
 import { initialData } from "../wizardReducer";
 import {
   fetchProfileAgents,
@@ -88,6 +88,8 @@ beforeEach(() => {
     .mockReset()
     .mockResolvedValue([agent("claude")]);
   localStorage.clear();
+  // Most cases drive the folded rows; the More options cases start folded.
+  localStorage.setItem(MORE_OPTIONS_KEY, "1");
   createSession.mockResolvedValue({ ok: true, session: { id: "s1" } });
   reviewCreationTrust.mockResolvedValue({
     ok: true,
@@ -2948,7 +2950,7 @@ describe("SessionWizard suggestion source", () => {
       source: { ...source, text: "issue body" },
     });
     const row = screen.getByTestId("wizard-issue-text-row");
-    expect(row.textContent).toContain("Add the GitHub issue to the prompt. Not checked by AoE.");
+    expect(row.textContent).toContain("Not checked by AoE.");
     expect(screen.getByTestId("wizard-source").textContent).not.toContain("issue body");
     expect((screen.getByLabelText("Prompt") as HTMLTextAreaElement).value).toBe("draft");
     await launch();
@@ -2996,5 +2998,67 @@ describe("SessionWizard suggestion source", () => {
     cleanup();
     renderWizard();
     expect(screen.queryByTestId("wizard-source")).toBeNull();
+  });
+});
+
+describe("SessionWizard More options", () => {
+  const toggle = () => screen.getByTestId("wizard-more-options");
+  const unfolded = () => toggle().getAttribute("aria-expanded") === "true";
+  beforeEach(() => localStorage.removeItem(MORE_OPTIONS_KEY));
+
+  it("folds the advanced rows on first use and keeps them unfolded once opened", async () => {
+    renderWizard();
+    expect(unfolded()).toBe(false);
+    expect(screen.queryByRole("switch", { name: "Yolo mode" })).toBeNull();
+    expect(screen.queryByLabelText("Title")).toBeNull();
+    expect(screen.getByLabelText("Prompt")).toBeTruthy();
+    fireEvent.click(toggle());
+    await screen.findByRole("switch", { name: "Yolo mode" });
+    cleanup();
+
+    renderWizard();
+    expect(unfolded()).toBe(true);
+    expect(screen.getByRole("switch", { name: "Yolo mode" })).toBeTruthy();
+  });
+
+  it("sends the folded rows' values", async () => {
+    renderWizard();
+    fireEvent.click(toggle());
+    fireEvent.click(await screen.findByRole("switch", { name: "Yolo mode" }));
+    fireEvent.change(screen.getByLabelText("Group"), { target: { value: "work" } });
+    fireEvent.click(toggle());
+    expect(screen.queryByRole("switch", { name: "Yolo mode" })).toBeNull();
+    expect(toggle().textContent).toContain("yolo, group work");
+    await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+    expect(payload()).toMatchObject({ yolo_mode: true, group: "work" });
+  });
+
+  it.each<[string, WizardPrefill, boolean]>([
+    ["a plain project", { path: "/tmp/proj", tool: "claude" }, false],
+    ["a title", { path: "/tmp/proj", tool: "claude", title: "Fix it" }, false],
+    ["Yolo mode", { path: "/tmp/proj", tool: "claude", yoloMode: true }, true],
+    ["a preset's sandbox", { path: "/tmp/proj", tool: "claude", useSandbox: true }, true],
+    ["a preset's worktree", { path: "/tmp/proj", tool: "claude", useWorktree: true }, true],
+    ["a group", { path: "/tmp/proj", tool: "claude", group: "work" }, true],
+    ["Terminal view", { path: "/tmp/proj", tool: "claude", useStructuredView: false }, true],
+  ])("unfolds for a prefill with %s: %s", (_label, prefill, expected) => {
+    renderWizard(prefill);
+    expect(unfolded()).toBe(expected);
+  });
+
+  it("unfolds when a create failure blames the sandbox", async () => {
+    vi.mocked(fetchDockerStatus).mockResolvedValueOnce({ available: true, runtime: "docker", runtime_name: "Docker" });
+    createSession.mockResolvedValueOnce({
+      ok: false,
+      error: "Docker isn't running",
+      failure: { code: "sandbox_unavailable", stage: "starting_container", message: "Docker isn't running" },
+    });
+    renderWizard();
+    expect(unfolded()).toBe(false);
+    await launch();
+    await screen.findByTestId("create-failure");
+    expect(unfolded()).toBe(true);
+    expect(screen.getByTestId("wizard-sandbox-row")).toBeTruthy();
   });
 });

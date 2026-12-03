@@ -7,6 +7,7 @@ import { test, expect, type ServeHandle } from "../helpers/liveTest";
 import { appDirFor, listSessions, resolveAoeBinary } from "../helpers/aoeServe";
 import { gitEnv, initWorkingRepo } from "../helpers/gitFixture";
 import { readVisibleSessionTitles, seedSessionsInRepo } from "../helpers/sidebar";
+import { showMoreOptions } from "../helpers/wizard";
 
 function aoe(env: NodeJS.ProcessEnv, args: string[]) {
   const res = spawnSync(resolveAoeBinary(), args, { env });
@@ -146,6 +147,7 @@ test("wizard starts a one-repo workspace from the setting, and attaching does no
   await page.getByRole("button", { name: "New session", exact: true }).first().click();
   const wizard = page.getByTestId("session-wizard");
   await wizard.getByRole("option").filter({ hasText: "backend" }).click();
+  await showMoreOptions(page);
   await wizard.getByPlaceholder("Auto-generated if empty").fill("solo");
   await wizard.getByRole("switch", { name: "Create a worktree" }).click();
   const summary = wizard.getByRole("button", { name: "Configure worktree" });

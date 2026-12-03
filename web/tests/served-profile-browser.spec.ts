@@ -245,7 +245,6 @@ for (const origin of ["session", "profiles"] as const) {
     await openWizard(page);
     const w = wizard(page);
     await w.getByRole("button", { name: "Scratch", exact: true }).click();
-    await w.getByRole("button", { name: "Use a scratch folder" }).click();
     await setTitle(page, "rename-dirty-title");
     await w.getByRole("switch", { name: "Yolo mode" }).click();
     await expect(w.getByRole("button", { name: /Launch session/ })).toBeDisabled();

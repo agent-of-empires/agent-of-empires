@@ -14,10 +14,12 @@ import {
 } from "../helpers/aoeServe";
 import { postPrompt, startAcpSession, waitForReplayContains, waitForStructuredView } from "../helpers/acp";
 import { gitEnv, initWorkingRepo } from "../helpers/gitFixture";
+import { keepMoreOptionsOpen } from "../helpers/wizard";
 
 const PALETTE_PLACEHOLDER = "Search actions, sessions, settings…";
 
 async function openWizard(page: Page, serve: ServeHandle): Promise<Locator> {
+  await keepMoreOptionsOpen(page);
   await page.goto(serve.baseUrl);
   await page.getByRole("button", { name: "New session", exact: true }).first().click();
   const wizard = page.locator('[data-testid="session-wizard"]');
@@ -28,7 +30,6 @@ async function openWizard(page: Page, serve: ServeHandle): Promise<Locator> {
 /** A fresh server has no remembered project, so the wizard opens on its picker. */
 async function pickScratch(wizard: Locator) {
   await wizard.getByRole("button", { name: "Scratch", exact: true }).click();
-  await wizard.getByRole("button", { name: "Use a scratch folder" }).click();
 }
 
 /** The only session is a scratch session under the app data dir's `scratch/`. */

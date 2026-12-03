@@ -44,15 +44,19 @@ Editing is off by default. Enable **Settings > Panels > Edit project text files*
 
 ## Creating a session
 
-The **New session** wizard is one screen of one-line rows, like the TUI dialog; a row with a chevron opens its details in a panel:
+The **New session** wizard asks for three things, one row each; a row with a chevron opens its details in a panel:
 
-- **Project**: pick the working directory from the Recent tab, browse for one, clone a URL, or start a scratch session with no path. The Recent tab lists your registered Projects under a "Projects" section above the directories of your recent sessions. The recent list keeps a project around after its last session is deleted, so you can quickly start there again; entries whose directory no longer exists are dropped.
+- **Project**: pick the working directory from the Recent tab or browse for one. **Scratch** starts in a new folder that is deleted with the session, in one click. The Recent tab lists your registered Projects under a "Projects" section above the directories of your recent sessions. The recent list keeps a project around after its last session is deleted, so you can quickly start there again; entries whose directory no longer exists are dropped.
+- **Agent**: the tool, plus instructions, command override, and extra args.
+- **Prompt**: optional, sent to the agent once it is ready.
+
+**More options** holds the rest, at their defaults until you change them. While it is folded, the settings in it that are on are listed beside it, and they are still used. Once you open it, it stays open on later visits in this browser. It opens by itself when something in it needs you: a failure that blames the Sandbox, a Sandbox or Worktree that is on but can't be used, a deleted Profile, or a prefill (a suggestion, a Group's New session) that turns on one of its settings.
+
 - **Title**: auto-slugifies into a worktree branch name unless you edit the branch.
+- **View** (Structured or Terminal), **Yolo mode**, **Worktree**, and **Sandbox**; the Worktree and Sandbox rows open their branch, base, image, and env options.
 - **Group**: search existing groups, including empty groups, or select the create row for a new name; surrounding spaces are trimmed on selection and `/` nests groups. Counts show sessions directly in the group, excluding archived and trashed sessions. Escape closes the suggestions without closing the wizard.
-- **Agent**: the tool, plus instructions, command override, and extra args. The bundled `aoe-agent` is listed once it can run and the Profile doesn't turn Structured view off; it runs only in Structured view.
-- **Structured**, **Yolo mode**, **Worktree**, and **Sandbox** switches; the Worktree and Sandbox rows open their branch, base, image, and env options.
 
-Choosing a profile (the **Profile** row, shown when there is more than one) seeds these defaults; switching profiles after you have edited a field asks first. A create that runs `on_create` hooks shows their output while it runs, and **Continue in background** closes the wizard and reports the result when it finishes.
+Choosing a profile (the **Profile** row under More options, shown when there is more than one) seeds these defaults; switching profiles after you have edited a field asks first. A create that runs `on_create` hooks shows their output while it runs, and **Continue in background** closes the wizard and reports the result when it finishes.
 If the daemon refuses the create, the wizard stays open and says what failed and at which step. For a Sandbox or Project failure, it outlines the row that caused it. It offers the fixes that apply, such as **Retry** once the container runtime is running or **Launch without Sandbox**. Its reference finds the failure in `debug.log`. A create the daemon refuses after **Continue in background** shows a notice whose **Reopen** brings the wizard back with the same form, unless the connection dropped while it was sent.
 Renaming a profile in either Settings surface refreshes the served-profile
 authority before an implicit wizard reads profile settings or projects. Failed

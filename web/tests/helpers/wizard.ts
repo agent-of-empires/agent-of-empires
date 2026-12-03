@@ -35,11 +35,24 @@ export async function selectProject(page: Page, pathText: string) {
   await recent.click();
 }
 
+/** Opens every wizard with More options unfolded, as for a user who has opened it before. */
+export async function keepMoreOptionsOpen(page: Page) {
+  await page.addInitScript(() => localStorage.setItem("aoe-new-session-more-options", "1"));
+}
+
+/** Unfolds More options in the open wizard, where Title, View, Yolo, Worktree, Sandbox and Group live. */
+export async function showMoreOptions(page: Page) {
+  const toggle = wizard(page).getByTestId("wizard-more-options");
+  if ((await toggle.getAttribute("aria-expanded")) !== "true") await toggle.click();
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
+}
+
 export type WizardPanel = "Profile" | "Project" | "Extra repos" | "Agent" | "Worktree" | "Sandbox";
 
 /** Open a row's sub-panel; Worktree and Sandbox open from their switch row's summary. */
 export async function openPanel(page: Page, panel: WizardPanel) {
   const w = wizard(page);
+  if (panel !== "Project" && panel !== "Agent") await showMoreOptions(page);
   if (panel === "Worktree" || panel === "Sandbox") {
     await w.getByRole("button", { name: `Configure ${panel.toLowerCase()}` }).click();
   } else {
@@ -63,6 +76,7 @@ export async function selectAgent(page: Page, name: string | RegExp) {
 }
 
 export async function setTitle(page: Page, title: string) {
+  await showMoreOptions(page);
   await wizard(page).getByPlaceholder("Auto-generated if empty").fill(title);
 }
 

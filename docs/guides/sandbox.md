@@ -14,7 +14,7 @@ aoe remove <session>
 aoe remove <session> --keep-container
 ```
 
-In the TUI or web wizard, enable the sandbox toggle when creating a session. The TUI shows it when a container runtime is available; `Ctrl+P` on it sets a per-session image.
+In the TUI or web wizard (under **More options**), enable the sandbox toggle when creating a session. The TUI shows it when a container runtime is available; `Ctrl+P` on it sets a per-session image.
 
 ## Deleting a stopped sandbox
 
