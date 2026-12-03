@@ -142,6 +142,8 @@ pub struct AcpClient {
     turns: Arc<TurnTracker>,
     /// Prompts accepted before the session exists.
     pre_assignment: Arc<PreAssignment>,
+    /// Shared with the connection; `send_prompt` queues behind it during an adopted turn.
+    carried_prompts: CarriedPrompts,
 }
 
 /// What dialing the same runner again needs; resume sends no session/new or load.
@@ -388,7 +390,7 @@ impl Launch {
             cancellation: self.cancellation.clone(),
             shutdown: shutdown.clone(),
             pre_assignment: pre_assignment.clone(),
-            carried_prompts: self.carried_prompts,
+            carried_prompts: self.carried_prompts.clone(),
         };
         let span = tracing::info_span!("acp_session", session = %label);
         let task = tokio::spawn(run_connection_task(transport, params).instrument(span));
@@ -407,6 +409,7 @@ impl Launch {
             reattach: None,
             turns: self.state.turns.clone(),
             pre_assignment,
+            carried_prompts: self.carried_prompts,
         };
         (client, ready_rx)
     }
@@ -433,6 +436,7 @@ impl AcpClient {
             reattach: None,
             turns: Arc::default(),
             pre_assignment: Arc::new(PreAssignment::new(true)),
+            carried_prompts: CarriedPrompts::default(),
         };
         (client, event_tx)
     }
@@ -1075,13 +1079,30 @@ impl AcpClient {
                 }
             });
         }
-        let prompt = self.pre_assignment.register(PromptInput {
+        let mut prompt = self.pre_assignment.register(PromptInput {
             blocks,
             attachments: attachments.iter().map(AttachmentBlob::to_ref).collect(),
             original: (original != text).then(|| original.to_string()),
             token: 0,
         });
         let token = prompt.token;
+        // Behind carried prompts it must survive a second restart that takes
+        // the carrier before the command loop reads this channel. Tokens are
+        // per client, so a carried prompt has none.
+        if self
+            .pre_assignment
+            .adopted_turn
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            prompt.token = 0;
+            match self.carried_prompts.append_if_queued(prompt) {
+                Ok(()) => return Ok(()),
+                Err(mut back) => {
+                    back.token = token;
+                    prompt = back;
+                }
+            }
+        }
         let sent = self.send_cmd(ClientCmd::Prompt(prompt)).await;
         if sent.is_err() {
             self.pre_assignment.unregister(token);

@@ -238,17 +238,33 @@ async fn cancel_under_flood() {
 /// new prompt sent meanwhile queues behind the carried one.
 #[tokio::test]
 async fn a_carried_prompt_waits_for_the_adopted_turn_to_settle() {
-    adopted_turn_with_carried_prompt(false).await;
+    adopted_turn_with_carried_prompt(Scenario::Settle).await;
 }
 
 /// A prompt queued behind the adopted turn lives on the shared carrier, so a
 /// second restart that takes it leaves nothing for this worker to send.
 #[tokio::test]
 async fn a_prompt_deferred_during_an_adopted_turn_is_taken_by_a_second_restart() {
-    adopted_turn_with_carried_prompt(true).await;
+    adopted_turn_with_carried_prompt(Scenario::SecondRestart).await;
 }
 
-async fn adopted_turn_with_carried_prompt(second_restart: bool) {
+/// `send_prompt` puts a prompt behind the adopted turn on the carrier at
+/// acceptance, so a second restart that takes it before the command loop reads
+/// the channel still carries it.
+#[tokio::test]
+async fn a_prompt_accepted_during_an_adopted_turn_is_on_the_carrier_before_the_loop_runs() {
+    adopted_turn_with_carried_prompt(Scenario::AcceptedBeforeLoop).await;
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Scenario {
+    Settle,
+    SecondRestart,
+    AcceptedBeforeLoop,
+}
+
+async fn adopted_turn_with_carried_prompt(scenario: Scenario) {
+    let second_restart = scenario != Scenario::Settle;
     use super::super::lifecycle::TerminalClaim;
     use crate::acp::control_protocol::{self, ControlBody, PromptOutcome};
 
@@ -323,8 +339,9 @@ async fn adopted_turn_with_carried_prompt(second_restart: bool) {
     let (cmd_tx, cmd_rx) = mpsc::channel::<ClientCmd>(4);
     let (ready_tx, ready_rx) = oneshot::channel::<Result<(), AcpError>>();
     let cwd = tmp.path().to_path_buf();
+    let pre_assignment = Arc::new(PreAssignment::new(true));
     let params = ConnectionParams {
-        pre_assignment: Arc::new(PreAssignment::new(false)),
+        pre_assignment: pre_assignment.clone(),
         carried_prompts: carried.clone(),
         claude_home: None,
         event_tx,
@@ -377,22 +394,33 @@ async fn adopted_turn_with_carried_prompt(second_restart: bool) {
         .expect("the loop waits for the adopted turn instead of sending the carried prompt")
         .unwrap();
     assert!(log.lock().unwrap().is_empty());
-    let queued = CarriedPrompts::for_test(&["c"]);
-    let queued = queued.pop_front().unwrap();
-    cmd_tx.send(ClientCmd::Prompt(queued)).await.unwrap();
-    let (flushed_tx, flushed_rx) = oneshot::channel();
-    cmd_tx
-        .send(ClientCmd::FlushForTest(flushed_tx))
-        .await
-        .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), flushed_rx)
-        .await
-        .expect("the loop keeps serving commands")
-        .unwrap();
-    assert!(
-        log.lock().unwrap().is_empty(),
-        "a new prompt must not supersede the adopted turn"
-    );
+    if scenario == Scenario::AcceptedBeforeLoop {
+        // No flush: the command loop has not seen the prompt.
+        let (mut client, _events) = crate::acp::acp_client::AcpClient::fake(
+            crate::acp::state::AcpSessionId("s-adopted".into()),
+            Some(cmd_tx.clone()),
+        );
+        client.pre_assignment = pre_assignment;
+        client.carried_prompts = carried.clone();
+        client.send_prompt("c", &[]).await.unwrap();
+    } else {
+        let queued = CarriedPrompts::for_test(&["c"]);
+        let queued = queued.pop_front().unwrap();
+        cmd_tx.send(ClientCmd::Prompt(queued)).await.unwrap();
+        let (flushed_tx, flushed_rx) = oneshot::channel();
+        cmd_tx
+            .send(ClientCmd::FlushForTest(flushed_tx))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), flushed_rx)
+            .await
+            .expect("the loop keeps serving commands")
+            .unwrap();
+        assert!(
+            log.lock().unwrap().is_empty(),
+            "a new prompt must not supersede the adopted turn"
+        );
+    }
     let held = carried.take();
     assert_eq!(
         held.iter().map(PromptInput::text).collect::<Vec<_>>(),
