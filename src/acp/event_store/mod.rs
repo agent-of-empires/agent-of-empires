@@ -566,7 +566,9 @@ fn prune_completed_background_work(
 
 /// Folds the task events up to `cutoff` with the live fold and deletes every
 /// one of them except the latest start of each task it keeps, and the finish
-/// of that run once closed, so replaying the log rebuilds the same tasks.
+/// of that run once closed, plus the start and finish of every workflow run
+/// (runs are never evicted and may share a task id), so replay rebuilds the
+/// same tasks and runs.
 fn prune_background_tasks(
     conn: &Connection,
     schema: &events::Schema,
@@ -588,12 +590,27 @@ fn prune_background_tasks(
     let mut state = super::state::AcpState::default();
     let mut starts = std::collections::HashMap::new();
     let mut finishes = std::collections::HashMap::new();
+    // Per workflow run by tool call id: (start seq, finish seq).
+    let mut runs: std::collections::HashMap<String, (i64, Option<i64>)> =
+        std::collections::HashMap::new();
+    let mut open_run: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     for (seq, json) in rows {
         let event = decode(&json).with_context(|| format!("decode task event {seq}"))?;
         match &event {
-            Event::BackgroundTaskStarted { task_id, .. } => {
+            Event::BackgroundTaskStarted {
+                task_id,
+                tool_call_id,
+                workflow,
+                ..
+            } => {
                 starts.insert(task_id.clone(), seq);
                 finishes.remove(task_id);
+                // A reused id closes the prior run without a finish event.
+                open_run.remove(task_id);
+                if let (Some(_), Some(tool_call_id)) = (workflow, tool_call_id) {
+                    runs.insert(tool_call_id.clone(), (seq, None));
+                    open_run.insert(task_id.clone(), tool_call_id.clone());
+                }
             }
             Event::BackgroundTaskFinished { task_id, .. }
                 if state.background_tasks.iter().any(|t| {
@@ -604,15 +621,25 @@ fn prune_background_tasks(
             }
             _ => {}
         }
+        if let Event::BackgroundTaskFinished { task_id, .. } = &event {
+            if let Some(run) = open_run.remove(task_id).and_then(|id| runs.get_mut(&id)) {
+                run.1 = Some(seq);
+            }
+        }
         state.apply_event(seq as u64, event)?;
     }
-    let kept: Vec<i64> = state
+    let mut kept: Vec<i64> = state
         .background_tasks
         .iter()
         .flat_map(|t| [starts.get(&t.task_id), finishes.get(&t.task_id)])
         .flatten()
         .copied()
         .collect();
+    for run in &state.workflow_runs {
+        if let Some(&(start, finish)) = runs.get(&run.tool_call_id) {
+            kept.extend([Some(start), finish].into_iter().flatten());
+        }
+    }
     conn.execute(
         &format!(
             "DELETE FROM {events}
