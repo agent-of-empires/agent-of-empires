@@ -71,6 +71,9 @@ pub struct Config {
     pub web: WebConfig,
 
     #[serde(default)]
+    pub mcp: McpConfig,
+
+    #[serde(default)]
     pub serve: ServeConfig,
 
     #[serde(default)]
@@ -2659,20 +2662,6 @@ pub struct WebConfig {
     )]
     pub notify_on_wake_fire: bool,
 
-    /// Serve a Model Context Protocol server at `/mcp` on the daemon so MCP
-    /// clients holding the daemon token can list, create and send to sessions,
-    /// read their output, wait on them and approve requests. When false the
-    /// route does not exist. Read at daemon startup.
-    #[serde(default)]
-    #[setting(
-        label = "Let other apps control AoE",
-        widget = "toggle",
-        restart,
-        global_only,
-        summary = "Apps like Claude Code can list, create and send to your Sessions, read their output, wait on them and approve requests. Works when aoe serve uses the access link without a passphrase, or --auth none."
-    )]
-    pub mcp_enabled: bool,
-
     /// Show the diff pane when a Session opens whose pane layout the user has
     /// not changed in this browser.
     #[serde(default)]
@@ -2717,12 +2706,31 @@ impl Default for WebConfig {
             notify_on_idle: false,
             notify_on_error: true,
             notify_on_wake_fire: true,
-            mcp_enabled: false,
             auto_open_diff_pane: false,
             auto_open_terminal_pane: false,
             auto_open_plugin_panes: false,
         }
     }
+}
+
+/// The daemon's own MCP server at `/mcp`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, SettingsSection)]
+#[setting_section(name = "mcp", category = "Mcp")]
+pub struct McpConfig {
+    /// Serve a Model Context Protocol server at `/mcp` on the daemon so MCP
+    /// clients can list, create and send to sessions, read their output, wait
+    /// on them and approve requests, and so every Session AoE launches gets
+    /// the `aoe` server with its own scoped credential. When false the route
+    /// does not exist and no Session gets the server. Read at daemon startup.
+    #[serde(default)]
+    #[setting(
+        label = "Let other apps control AoE",
+        widget = "toggle",
+        restart,
+        global_only,
+        summary = "Apps like Claude Code can list, create and send to your Sessions, read their output, wait on them and approve requests. Every Session AoE launches also gets the aoe tools, limited to itself and the Sessions it started."
+    )]
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, SettingsSection)]

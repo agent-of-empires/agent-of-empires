@@ -109,7 +109,7 @@ export function MobileKeysSettings() {
         <div>
           <div className="text-[15px] md:text-sm text-text-primary">Arrow joystick on mobile</div>
           <p className="text-[13px] leading-normal text-text-secondary mt-0.5">
-            Drag the pad above the keyboard button to send arrow keys; drag further to repeat faster.
+            Drag the pad to send arrow keys; drag further to repeat faster.
           </p>
         </div>
         <input

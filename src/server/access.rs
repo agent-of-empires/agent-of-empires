@@ -989,18 +989,18 @@ mod tests {
         };
         for text in [
             "state.core_only",
-            "state.web_config.mcp_enabled",
+            "state.mcp_config.enabled",
             "state.mcp_session_secret.is_some()",
-            "state.web_config.mcp_enabled || state.mcp_session_secret.is_some()",
+            "state.mcp_config.enabled || state.mcp_session_secret.is_some()",
         ] {
             assert!(accepted(text), "{text}");
         }
         for text in [
             "state.anything()",
-            "state.web_config.mcp_enabled()",
+            "state.mcp_config.enabled()",
             "state.mcp_session_secret.is_some(true)",
             "state.mcp_session_secret.unwrap()",
-            "state.core_only && state.web_config.mcp_enabled",
+            "state.core_only && state.mcp_config.enabled",
             "!state.core_only",
             "state.core_only || other",
             "other.is_some()",

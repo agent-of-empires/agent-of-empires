@@ -1738,6 +1738,22 @@ pub(super) async fn resolve_mcp_servers(
     // An agent that cannot expand credential references gets no plugin-served entries. They are
     // not injected at all, so none replaces a server the user configured under its key.
     let expands_refs = crate::acp::agent_profiles::resolve(agent_key).expands_mcp_env_refs;
+    // The daemon's own server goes to the same agents, unless a server already holds its key.
+    let key_taken = resolved
+        .iter()
+        .any(|s| s.def.name == crate::plugin::mcp_serve::AOE_SERVER_KEY)
+        || ctx
+            .plugin_served
+            .iter()
+            .any(|p| p.server.name == crate::plugin::mcp_serve::AOE_SERVER_KEY);
+    if expands_refs && !key_taken {
+        ctx.plugin_served
+            .extend(crate::plugin::mcp_serve::aoe_entry(
+                crate::server::daemon_endpoint::daemon_endpoint().as_deref(),
+                ctx.sandbox_socket(),
+                session_id,
+            ));
+    }
     let declined: Vec<(String, String)> = if expands_refs {
         Vec::new()
     } else {
@@ -3508,6 +3524,7 @@ time.sleep(60)
             host_url: Some("http://127.0.0.1:4321".into()),
             sandbox_url: None,
             sandbox_socket: None,
+            mcp: false,
             secret: secret.clone(),
         };
         (secret, endpoint)
@@ -3540,6 +3557,63 @@ time.sleep(60)
             before_start_hook_env: Vec::new(),
             provider: None,
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_session_gets_the_daemons_aoe_server_with_its_scoped_credential() {
+        use crate::server::daemon_endpoint::test_support::EndpointGuard;
+
+        let (_home, tmp) = isolate_home();
+        let _env = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
+        std::fs::write(
+            tmp.path().join(".claude.json"),
+            r#"{ "mcpServers": { "native": { "command": "n" } } }"#,
+        )
+        .unwrap();
+        let (secret, mut endpoint) = test_endpoint(tmp.path());
+        endpoint.mcp = true;
+        let _endpoint = EndpointGuard::install(endpoint);
+        let scoped = secret.scoped_mcp_credential_for("sess-a");
+        let var = crate::plugin::mcp_serve::credential_var_name(&scoped);
+        let resolve = |agent: &'static str| {
+            resolve_mcp_servers(
+                agent,
+                "sess-a",
+                None,
+                test_paths(tmp.path()),
+                McpHostEnv::default(),
+                McpSandboxScope::default(),
+                "failed",
+            )
+        };
+
+        let out = resolve("claude").await;
+        let message = serde_json::to_string(&out.servers).unwrap();
+        assert!(message.contains("http://127.0.0.1:4321/mcp\""), "{message}");
+        assert!(message.contains(&format!("Bearer ${{{var}}}")), "{message}");
+        assert!(message.contains("native"), "{message}");
+        assert!(
+            !message.contains(&scoped),
+            "the value never rides the entry"
+        );
+        assert_eq!(out.credentials, vec![(var.clone(), scoped.clone())].into());
+
+        let out = resolve("opencode").await;
+        let message = serde_json::to_string(&out.servers).unwrap();
+        assert!(!message.contains("/mcp\""), "{message}");
+        assert!(out.credentials.is_empty());
+
+        std::fs::write(
+            crate::session::get_app_dir().unwrap().join("mcp.json"),
+            r#"{ "mcpServers": { "aoe": { "command": "mine" } } }"#,
+        )
+        .unwrap();
+        let out = resolve("claude").await;
+        let message = serde_json::to_string(&out.servers).unwrap();
+        assert!(message.contains("\"command\":\"mine\""), "{message}");
+        assert!(!message.contains("http://127.0.0.1:4321/mcp"), "{message}");
+        assert!(out.credentials.is_empty(), "a user's own aoe entry wins");
     }
 
     #[tokio::test]

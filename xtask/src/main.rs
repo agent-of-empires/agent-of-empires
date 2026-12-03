@@ -110,6 +110,7 @@ fn run_dev(args: DevArgs) {
         Command::new(&bin)
             .args([
                 "serve",
+                "--no-open",
                 "--no-auth",
                 "--behind-proxy",
                 "--allowed-host",

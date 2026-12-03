@@ -23,6 +23,8 @@ type LiveFixtures = {
   serveToken: ServeHandle;
   /** Structured view enabled against the default fake ACP agent. */
   serveAcp: ServeHandle;
+  /** CSP violations reported by the page; the `page` fixture asserts it is empty at teardown. */
+  cspViolations: string[];
 };
 
 /** Seed a harness-minted session cookie and device binding before navigation. */
@@ -153,10 +155,44 @@ export const test = base.extend<LiveFixtures>({
   serveToken: async ({ spawnServe }, use) => use(await spawnServe({ authMode: "token" })),
   serveReadOnly: async ({ spawnServe }, use) => use(await spawnServe({ readOnly: true })),
   serveAcp: async ({ spawnServe }, use) => use(await spawnServe({ acp: true })),
-  page: async ({ page }, use, testInfo) => {
+  cspViolations: async ({}, use) => use([]),
+  page: async ({ page, cspViolations }, use, testInfo) => {
     const started = await startCoverage(page);
-    await use(page);
-    await stopAndWriteCoverage(page, testInfo.titlePath.join(" > "), started);
+    // The daemon sends a CSP on every response; a violation means the SPA broke it.
+    // Reported to Node so it survives navigations and covers child frames.
+    await page.exposeFunction("__reportCspViolation", (v: string) => cspViolations.push(v));
+    await page.addInitScript(() => {
+      document.addEventListener(
+        "securitypolicyviolation",
+        (ev) => {
+          void (window as unknown as { __reportCspViolation: (v: string) => void }).__reportCspViolation(
+            `${ev.violatedDirective} ${ev.blockedURI}`,
+          );
+        },
+        true,
+      );
+    });
+    try {
+      await use(page);
+    } finally {
+      await stopAndWriteCoverage(page, testInfo.titlePath.join(" > "), started);
+    }
+    // Flush the browser task queue: a violation event from the test's last action fires before this
+    // macrotask, and its binding call reaches Node ahead of the evaluate response. A MessageChannel,
+    // not setTimeout: specs that call `page.clock.install()` freeze timers.
+    if (!page.isClosed()) {
+      await page
+        .evaluate(
+          () =>
+            new Promise<void>((resolve) => {
+              const { port1, port2 } = new MessageChannel();
+              port1.onmessage = () => resolve();
+              port2.postMessage(0);
+            }),
+        )
+        .catch(() => {});
+    }
+    expect(cspViolations, "CSP violations").toEqual([]);
   },
 });
 
