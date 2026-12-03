@@ -280,7 +280,10 @@ fn retry_in(
         );
         return Ok(());
     }
-    run_in(app_dir, probe_timeout, import_timeout)
+    match attempt(app_dir, probe_timeout, import_timeout)? {
+        Some(deferral) if explicit => bail!("{deferral}"),
+        _ => Ok(()),
+    }
 }
 
 /// An unreadable count is taken as the cap, so it cannot restart the retries.
@@ -294,6 +297,16 @@ fn pending_attempts(app_dir: &Path) -> Result<Option<u32>> {
 }
 
 fn run_in(app_dir: &Path, probe_timeout: Duration, import_timeout: Duration) -> Result<()> {
+    attempt(app_dir, probe_timeout, import_timeout).map(drop)
+}
+
+/// One import attempt. A deferral is recorded in the marker and returned as a
+/// message, so `aoe migrate` can report it.
+fn attempt(
+    app_dir: &Path,
+    probe_timeout: Duration,
+    import_timeout: Duration,
+) -> Result<Option<String>> {
     let pending = app_dir.join(PENDING_FILE);
     let owed = pending_attempts(app_dir)?;
     let deferred = match probe_docker(probe_timeout) {
@@ -311,17 +324,15 @@ fn run_in(app_dir: &Path, probe_timeout: Duration, import_timeout: Duration) -> 
     if let Some(reason) = deferred {
         let attempts = owed.unwrap_or(0).saturating_add(1);
         crate::session::atomic_write(&pending, attempts.to_string().as_bytes())?;
-        warn!(
-            target: "migrations",
-            "Deferred the legacy volume import (attempt {attempts}): {reason}"
-        );
-        return Ok(());
+        let deferral = format!("Deferred the legacy volume import (attempt {attempts}): {reason}");
+        warn!(target: "migrations", "{deferral}");
+        return Ok(Some(deferral));
     }
     match std::fs::remove_file(&pending) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
             Err(error).with_context(|| format!("Failed to remove {}", pending.display()))
         }
-        _ => Ok(()),
+        _ => Ok(None),
     }
 }
 
@@ -580,6 +591,13 @@ esac
         run_in(app.path(), TEST_IMPORT, TEST_IMPORT).unwrap();
         assert_eq!(marker(app.path()).as_deref(), Some("1"));
 
+        let error = retry_in(app.path(), true, TEST_IMPORT, TEST_IMPORT).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("docker pull alpine"),
+            "{error:#}"
+        );
+        assert_eq!(marker(app.path()).as_deref(), Some("2"));
+
         std::fs::write(bin.path().join("pull-ok"), "").unwrap();
         retry_in(app.path(), true, TEST_IMPORT, TEST_IMPORT).unwrap();
         assert_eq!(marker(app.path()), None);
@@ -784,7 +802,8 @@ esac
             assert_eq!(marker(app.path()), Some(capped));
         }
 
-        retry_in(app.path(), true, Duration::from_secs(5), TEST_IMPORT).unwrap();
+        let error = retry_in(app.path(), true, Duration::from_secs(5), TEST_IMPORT).unwrap_err();
+        assert!(format!("{error:#}").contains("Deferred"), "{error:#}");
         assert!(called.exists(), "`aoe migrate` did not retry");
         assert_eq!(marker(app.path()), Some((STARTUP_RETRIES + 1).to_string()));
     }
