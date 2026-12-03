@@ -3,6 +3,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, renderHook } from "@testing-library/react";
 import { useTerminalInput } from "./useTerminalInput";
+import { clearMobileKeyboardProxyInput, deliverMobileKeyboardProxyInput } from "../../lib/mobileKeyboardProxy";
 
 afterEach(() => {
   cleanup();
@@ -147,5 +148,34 @@ describe("useTerminalInput keyboard proxy focus", () => {
     proxy.focus();
     unmount();
     expect(onProxyFocusChange.mock.calls.map(([f]) => f)).toEqual([true, false, true, false]);
+  });
+
+  it("reports the proxy's focus before a held edit, so the bar the focus clears keeps it", () => {
+    const proxy = document.createElement("textarea");
+    proxy.setAttribute("data-keyboard-proxy", "");
+    document.body.append(proxy);
+    proxy.focus();
+    clearMobileKeyboardProxyInput();
+    deliverMobileKeyboardProxyInput({ inputType: "edit", deleted: 0, data: "hi" });
+    const seen: unknown[] = [];
+    const { unmount } = renderHook(() =>
+      useTerminalInput({
+        active: true,
+        inputRef: { current: null },
+        ctrlActiveRef: { current: false },
+        clearCtrl: () => {},
+        sendData: () => true,
+        sendPaste: () => true,
+        uploadPastedImage: async () => null,
+        captureWriteAdmission: () => () => true,
+        onProxyFocusChange: (focused) => seen.push({ focused }),
+        onTyped: (event) => seen.push(event),
+      }),
+    );
+    unmount();
+    expect(seen.slice(0, 2), "a proxy edit held while the Session mounts shows in the bar").toEqual([
+      { focused: true },
+      { type: "edit", deleted: 0, data: "hi" },
+    ]);
   });
 });

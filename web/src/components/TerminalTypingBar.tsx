@@ -40,12 +40,15 @@ export function TerminalTypingBar({
     (typed.masked ? ". Typing is hidden at a password prompt" : "");
   const line = typed.masked ? "Hidden while a password is typed" : typedLineDisplay(typed);
   const lineRef = useRef<HTMLSpanElement>(null);
+  const contentRef = useRef<HTMLSpanElement>(null);
   const [overflowing, setOverflowing] = useState(false);
-  // Remeasured when the bar's width changes too, as a phone rotation does with the same line.
+  // The content's own width, not scrollWidth: once the end is aligned the overflow is on the unscrollable start
+  // side. Remeasured when the bar's width changes too, as a phone rotation does with the same line.
   useLayoutEffect(() => {
     const el = lineRef.current;
-    if (!el) return setOverflowing(false);
-    const measure = () => setOverflowing(el.scrollWidth > el.clientWidth);
+    const content = contentRef.current;
+    if (!el || !content) return setOverflowing(false);
+    const measure = () => setOverflowing(content.offsetWidth > el.clientWidth);
     measure();
     if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(measure);
@@ -85,8 +88,10 @@ export function TerminalTypingBar({
               overflowing ? "justify-end [mask-image:linear-gradient(to_right,transparent,black_1.5rem)]" : ""
             }`}
           >
-            <span className={`shrink-0 ${typed.masked ? "italic text-text-dim" : ""}`}>{line}</span>
-            <span className="shrink-0 w-[2px] h-4 bg-status-waiting animate-term-cursor-blink" />
+            <span ref={contentRef} className="shrink-0 flex items-center">
+              <span className={typed.masked ? "italic text-text-dim" : ""}>{line}</span>
+              <span className="w-[2px] h-4 bg-status-waiting animate-term-cursor-blink" />
+            </span>
           </span>
         ) : (
           <span className="truncate">{text}</span>

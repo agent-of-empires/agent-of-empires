@@ -64,6 +64,33 @@ test("while the keyboard is open the bar shows the typed line, which Enter clear
   await expect(bar).toContainText("Message pinch-test");
 });
 
+test("a long line keeps its end in view keystroke after keystroke", async ({ page }) => {
+  const handle = await mockTerminalApis(page);
+  await page.route("**/api/sessions/*/ensure", (r) => r.fulfill({ json: { ok: true } }));
+  await openLiveSession(page, handle, { mobile: true, settings: { autoOpenKeyboard: false } });
+
+  await page.getByRole("button", { name: "Message pinch-test", exact: true }).tap();
+  await expect(page.locator(INPUT)).toBeFocused();
+  const line = page.getByTestId("terminal-typing-line");
+  let typed = "x".repeat(60);
+  await page.keyboard.type(typed);
+  await expect(line).toHaveText(typed);
+  // Each keystroke remeasures; the end (the cursor) must stay inside the line on every one, not every other.
+  for (let i = 0; i < 4; i++) {
+    await page.keyboard.type("y");
+    typed += "y";
+    await expect(line).toHaveText(typed);
+    const [box, cursor] = await line.evaluate((el) => {
+      const r = (e: Element) => e.getBoundingClientRect();
+      const spans = el.querySelectorAll("span");
+      return [r(el).right, r(spans[spans.length - 1]!).right];
+    });
+    expect(cursor, `keystroke ${i + 1} past the width: cursor at ${cursor}, line ends at ${box}`).toBeLessThanOrEqual(
+      box + 0.5,
+    );
+  }
+});
+
 test("a Waiting Session's bar reads Reply to, outlined amber, and leaves the keyboard closed", async ({ page }) => {
   const handle = await mockTerminalApis(page, { sessionFields: { status: "Waiting" } });
   await page.route("**/api/sessions/*/ensure", (r) => r.fulfill({ json: { ok: true } }));

@@ -24,7 +24,7 @@ describe("TerminalTypingBar", () => {
       },
     );
     let clientWidth = 300;
-    vi.spyOn(HTMLElement.prototype, "scrollWidth", "get").mockReturnValue(250);
+    vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(250);
     vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(() => clientWidth);
     render(
       <TerminalTypingBar

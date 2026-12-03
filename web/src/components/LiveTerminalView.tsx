@@ -143,7 +143,9 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const { keyboardHeight, keyboardOpen } = useMobileKeyboard(inputRef);
   const [inputFocused, setInputFocused] = useState(false);
-  const keyRowShown = !readOnly && coarse && live.state.connected;
+  const { settings: webSettings } = useWebSettings();
+  // With no keys the toolbar renders nothing, so the bar keeps the bottom edge.
+  const keyRowShown = !readOnly && coarse && live.state.connected && webSettings.mobileToolbarKeys.length > 0;
   const [proxyFocused, setProxyFocused] = useState(false);
   const [typedLine, onTyped] = useReducer(typedLineReducer, EMPTY_TYPED_LINE);
   const notOwner = live.state.ownerKnown && !live.state.isOwner;
@@ -366,7 +368,6 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     if (active) invalidateRetainedImeContext(inputRef.current);
     else if (inputRef.current) resetHiddenInput(inputRef.current);
   }, [secretPrompt, active]);
-  const { settings: webSettings } = useWebSettings();
   const openCompose = useCallback(() => flushSync(() => setComposeOpen(true)), []);
   const closeCompose = useCallback((refocusTerminal: boolean) => {
     // Focus first, inside the tap, so iOS keeps the keyboard up for the terminal.

@@ -22,13 +22,23 @@ export type TypedLineEvent =
 
 export const EMPTY_TYPED_LINE: TypedLine = { text: "", composing: "", masked: false };
 
+const isRegionalIndicator = (cp: number | undefined) => cp !== undefined && cp >= 0x1f1e6 && cp <= 0x1f1ff;
+
+/** Flags pair regional indicators from the start of their run, so a window starting inside one would re-pair them. */
+function regionalIndicatorRunStart(text: string, at: number): number {
+  if (at > 0 && at < text.length && isRegionalIndicator(text.codePointAt(at - 1)) && text.charCodeAt(at) >= 0xdc00)
+    at -= 1;
+  while (at >= 2 && isRegionalIndicator(text.codePointAt(at - 2))) at -= 2;
+  return at;
+}
+
 /** Drops the last `count` characters as the hidden input counts them (grapheme clusters), segmenting only the tail
  *  so a long paste isn't re-split on every keystroke. A window's first boundary may fall inside a cluster, so it is
  *  never used as a cut unless the window reaches the start. */
 function dropCharacters(text: string, count: number): string {
   if (count <= 0) return text;
   for (let size = Math.min(text.length, count * 8 + 16); ; size = Math.min(text.length, size * 2)) {
-    const start = text.length - size;
+    const start = regionalIndicatorRunStart(text, text.length - size);
     const bounds = [...characterBoundaries(text.slice(start))].sort((a, b) => a - b);
     const keep = bounds.length - 1 - count;
     if (start === 0) return keep <= 0 ? "" : text.slice(0, bounds[keep]!);

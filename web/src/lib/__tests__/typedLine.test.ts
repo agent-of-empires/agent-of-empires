@@ -22,6 +22,11 @@ describe("typedLine", () => {
       ["a letter with a combining accent deleted whole", [edit("cafe\u0301"), edit("", 1)], "caf"],
       ["a joined emoji deleted whole", [edit("hi 👩‍💻"), edit("", 1)], "hi "],
       [
+        "deleting from a long run of flags removes whole flags",
+        [edit("🇺🇸".repeat(10) + "x"), edit("", 2)],
+        "🇺🇸".repeat(9),
+      ],
+      [
         "a backspace after a long paste",
         [{ type: "paste", text: "x".repeat(5000) + "\nend👍🏽" }, edit("", 2)],
         "2 lines · en",

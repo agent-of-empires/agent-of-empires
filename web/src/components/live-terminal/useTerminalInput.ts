@@ -236,6 +236,8 @@ export function useTerminalInput({
     if (!active) return;
     const proxy = document.querySelector<HTMLTextAreaElement>("[data-keyboard-proxy]");
     if (!proxy) return;
+    // Before the receiver takes queued edits: reporting focus clears the bar, which must not drop them.
+    if (document.activeElement === proxy) onProxyFocusChangeRef.current?.(true);
     const unregister = registerMobileKeyboardProxyReceiver(handleProxyInput);
     const focusChanged = (focused: boolean) => () => onProxyFocusChangeRef.current?.(focused);
     const listeners: [string, EventListener, boolean?][] = [
@@ -249,7 +251,6 @@ export function useTerminalInput({
       ["compositionend", onCompositionEnd],
     ];
     for (const [type, fn, capture] of listeners) proxy.addEventListener(type, fn, capture);
-    if (document.activeElement === proxy) onProxyFocusChangeRef.current?.(true);
     return () => {
       onProxyFocusChangeRef.current?.(false);
       unregister();

@@ -554,4 +554,16 @@ describe("LiveTerminalView typing bar without a key row", () => {
       live.connected = true;
     }
   });
+
+  it("with no keys in the row the bar keeps the bottom edge", async () => {
+    localStorage.setItem("aoe-web-settings", JSON.stringify({ mobileToolbarKeys: [] }));
+    try {
+      render(<LiveTerminalView readOnly={false} session={makeSession()} surface="agent" terminalIndex={0} />);
+      await screen.findByRole("button", { name: "Message row title" });
+      expect(document.querySelector("[data-terminal-toolbar]")).toBeNull();
+      expect(document.querySelector("[data-terminal-typing-bar]")!.hasAttribute("data-bottom-edge")).toBe(true);
+    } finally {
+      localStorage.removeItem("aoe-web-settings");
+    }
+  });
 });
