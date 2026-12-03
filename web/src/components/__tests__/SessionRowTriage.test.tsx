@@ -582,6 +582,19 @@ describe("a row waiting for you", () => {
       ],
       ["in error, then waiting", [{ status: "Error" }, waitingNext], undefined, true, true, "feat/cart", true, true],
       [
+        "snoozed waiting, then in error",
+        [
+          { status: "Waiting", snoozed_until: inMinutes(60) },
+          { id: "s2", status: "Error" },
+        ],
+        undefined,
+        false,
+        false,
+        "Waiting for you · feat/cart",
+        false,
+        true,
+      ],
+      [
         "unread fresh idle, then waiting, Idle decay off",
         [{ status: "Idle", unread: true, idle_entered_at: inMinutes(0) }, waitingNext],
         { unread: true },

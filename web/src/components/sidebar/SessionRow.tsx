@@ -122,8 +122,8 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
   const attention = model.needsAttention && !model.showUnreadGlyph;
   // Not gated on `attention`: an unread fresh-Idle Session shown first must not hide a Waiting one behind it.
   const waiting = model.hasWaiting;
-  // The tint, weight and spoken hint carry it, so a Waiting row's phone line and glyph don't repeat it.
-  const statusWaiting = attention && model.status === "Waiting";
+  // Only when the tint, weight and spoken hint carry it do the phone line and glyph leave it out.
+  const statusWaiting = waiting && attention && model.status === "Waiting";
   const labelTone = model.showUnreadGlyph
     ? "text-status-unread font-semibold"
     : waiting
