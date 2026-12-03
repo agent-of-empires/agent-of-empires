@@ -116,8 +116,8 @@ pub struct SetupStatus {
     pub steps: Vec<SetupStep>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_path: Option<String>,
-    /// Host sessions of most agents need this approval, which is only granted on the
-    /// Daemon host (`aoe hooks approve` or the TUI), never through this route.
+    /// Host sessions of most agents need this approval. This route never grants it;
+    /// `POST /api/hooks/approve` does.
     pub agent_hooks_acknowledged: bool,
     pub tmux: bool,
     pub git: bool,

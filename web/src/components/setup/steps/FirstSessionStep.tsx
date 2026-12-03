@@ -7,7 +7,6 @@ interface Props {
   /** No repo is set up, so the session starts in a scratch folder. */
   scratch: boolean;
   hooksApproved: boolean;
-  /** False when the passphrase prompt opened instead. */
   /** Resolves to null once allowed, or the sentence to show. */
   onAllowHooks: () => Promise<string | null>;
 }

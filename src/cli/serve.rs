@@ -711,8 +711,9 @@ pub async fn lock_for_startup(
     if args.stop || args.status || args.restart || args.rollback {
         return Ok(None);
     }
-    // Asked before the lifecycle lock, which other launches wait on.
-    if !args.daemon_child {
+    // Asked before the lifecycle lock, which other launches wait on. Never while the TUI
+    // owns the terminal: its raw mode and input reader would swallow the answer.
+    if announce && !args.daemon_child {
         crate::cli::hooks::offer_approval(profile)?;
     }
     let mut transaction = if args.daemon_child {
