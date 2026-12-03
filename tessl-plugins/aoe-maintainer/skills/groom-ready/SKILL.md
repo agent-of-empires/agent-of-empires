@@ -135,8 +135,12 @@ describing a security vulnerability, whose last analysis line that starts
 with `Triage ` reads `Triage <date>: for a person - <reason>`. The
 findings-triage loop writes that line. Read them with
 `tessl finding list --project $PROJECT --state open --json`, following
-`--after` cursors. If both lists are empty and no finding is mismatched,
-post nothing and skip this step. Otherwise:
+`--after` cursors. Before writing the digest, drop from both lists and
+from `Mismatched findings` every finding that describes a security
+vulnerability, or whose issue does, whatever steps 1 to 3 decided: it stays
+only in Tessl, as `.github/SECURITY.md` requires. If both lists are then
+empty and no finding is left mismatched, post nothing and skip this step.
+Otherwise:
 
 1. Read this run's login once with `ME=$(gh api user --jq .login)`.
 2. Find the digest issue: the open issue authored by `$ME` whose title is
