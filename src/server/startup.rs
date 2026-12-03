@@ -947,13 +947,7 @@ pub(crate) async fn start_server(
         }
         None
     } else {
-        let make_url = |h: &str| {
-            if let Some(ref token) = auth_token {
-                format!("http://{}:{}/?token={}", h, port, token)
-            } else {
-                format!("http://{}:{}/", h, port)
-            }
-        };
+        let make_url = |h: &str| dashboard_url(h, local_port, auth_token.as_deref());
 
         // Collect labeled URLs in preference order (Tailscale > LAN > localhost).
         // When bound to 0.0.0.0 we're reachable on all three; on a specific
@@ -1644,6 +1638,19 @@ fn serve_plugin_socket(
     None
 }
 
+/// A dashboard URL on the bound port, bracketing an IPv6 literal host.
+fn dashboard_url(host: &str, port: u16, token: Option<&str>) -> String {
+    let host = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    match token {
+        Some(token) => format!("http://{host}:{port}/?token={token}"),
+        None => format!("http://{host}:{port}/"),
+    }
+}
+
 /// The startup URL to open, if any. An API-only build would land on a 404,
 /// and the gate refuses plaintext LAN and tailnet URLs, so only loopback opens
 /// unless plaintext remote is allowed.
@@ -1826,6 +1833,18 @@ fn record_daemon_endpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dashboard_url_brackets_ipv6_hosts() {
+        for (host, token, want) in [
+            ("127.0.0.1", Some("t"), "http://127.0.0.1:9/?token=t"),
+            ("localhost", None, "http://localhost:9/"),
+            ("::1", Some("t"), "http://[::1]:9/?token=t"),
+            ("fd00::1", None, "http://[fd00::1]:9/"),
+        ] {
+            assert_eq!(dashboard_url(host, 9, token), want, "{host}");
+        }
+    }
 
     #[test]
     fn browser_url_opens_only_a_reachable_dashboard_url() {
