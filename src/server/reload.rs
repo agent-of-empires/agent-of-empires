@@ -3019,7 +3019,15 @@ mod tests {
             });
         };
         // (case, status, edit, suppressed, the container is down, want)
-        let cases: [(&str, Status, fn(&mut Instance), bool, bool, Option<&str>); 5] = [
+        type Case = (
+            &'static str,
+            Status,
+            fn(&mut Instance),
+            bool,
+            bool,
+            Option<&'static str>,
+        );
+        let cases: [Case; 5] = [
             (
                 "container not running",
                 Status::Idle,
