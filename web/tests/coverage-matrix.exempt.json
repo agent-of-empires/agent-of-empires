@@ -10,10 +10,6 @@
       "reason": "Tiny presentational button covered indirectly by terminal-focus-shortcut.spec.ts"
     },
     {
-      "path": "web/src/components/KeyboardFab.tsx",
-      "reason": "Mobile FAB covered by mobile-keyboard.spec.ts"
-    },
-    {
       "path": "web/src/components/ErrorBoundary.tsx",
       "reason": "Catch-all boundary; runtime fallback not exercised by any specific user flow"
     },

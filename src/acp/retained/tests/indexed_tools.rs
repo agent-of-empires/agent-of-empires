@@ -9,6 +9,7 @@ type RowSignature = (
     String,
     Option<String>,
     Option<ToolSignature>,
+    bool,
 );
 type DeltaSignature = (u8, String, Option<RowSignature>);
 
@@ -29,6 +30,7 @@ fn memory_row(row: &TranscriptRow) -> RowSignature {
                 tool.started_at,
             )
         }),
+        row.message_start,
     )
 }
 
@@ -61,6 +63,7 @@ fn disk_delta(context: &Context, delta: &DeltaOf<Disk>) -> DeltaSignature {
                 tool.started_at,
             )
         }),
+        row.message_start,
     );
     match delta {
         TranscriptDelta::Append(_) => (0, signature.0.clone(), Some(signature)),
@@ -103,6 +106,22 @@ fn compare(events: &[Event], split: usize) -> TranscriptModel {
         })
         .unwrap();
     memory
+}
+
+#[test]
+fn retained_quota_notice_matches_memory_across_a_cursor() {
+    let chunk = crate::acp::state::test_support::chunk;
+    let notice = format!(
+        "\u{2003}You've hit your session limit · resets 4:40pm (UTC){}",
+        " ".repeat(8192)
+    );
+    let long = format!("You've hit your session limit · {}", "x".repeat(8192));
+    let events = [chunk("Done."), chunk(&notice), chunk(&long)];
+    for (split, expected) in [(0, &[false, true, false][..]), (1, &[true, false][..])] {
+        let model = compare(&events, split);
+        let starts: Vec<_> = model.rows().iter().map(|row| row.message_start).collect();
+        assert_eq!(starts, expected);
+    }
 }
 
 #[test]

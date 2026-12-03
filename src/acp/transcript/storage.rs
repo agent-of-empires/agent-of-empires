@@ -170,6 +170,7 @@ pub(crate) trait Backend: Sized + 'static {
     fn literal_equal<'a>(&self, value: Self::Input<'a>, literal: &str)
         -> Result<bool, Self::Error>;
     fn trim_empty<'a>(&self, value: Self::Input<'a>) -> Result<bool, Self::Error>;
+    fn is_quota_notice<'a>(&self, value: Self::Input<'a>) -> Result<bool, Self::Error>;
     fn trim<'a>(&self, value: Self::Input<'a>) -> Result<Self::Input<'a>, Self::Error>;
     fn starts_with<'a>(&self, value: Self::Input<'a>, prefix: &str) -> Result<bool, Self::Error>;
     fn ends_with<'a>(&self, value: Self::Input<'a>, suffix: &str) -> Result<bool, Self::Error>;
@@ -422,6 +423,9 @@ impl Backend for Memory {
     }
     fn trim_empty(&self, value: &str) -> Result<bool, Infallible> {
         Ok(value.trim().is_empty())
+    }
+    fn is_quota_notice(&self, value: &str) -> Result<bool, Infallible> {
+        Ok(crate::acp::state::rate_limit_from_agent_text(value).is_some())
     }
     fn trim<'a>(&self, value: Self::Input<'a>) -> Result<Self::Input<'a>, Self::Error> {
         Ok(value.trim())

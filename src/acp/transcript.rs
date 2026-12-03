@@ -993,6 +993,65 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_quota_notice_after_agent_text_starts_its_own_message() {
+        let chunk = |text: &str, id: Option<&str>| Event::AgentMessageChunk {
+            text: text.into(),
+            message_id: id.map(Into::into),
+        };
+        let said = || chunk("I'll merge it once it reports.", None);
+        let notice = "You've hit your session limit \u{b7} resets 4:40pm (UTC)";
+        // (events, message_start per message row)
+        let cases: [(Vec<Event>, Vec<bool>); 7] = [
+            (vec![said(), chunk(notice, None)], vec![false, true]),
+            (vec![said(), chunk(notice, Some("m-a"))], vec![false, true]),
+            (
+                vec![chunk("Done.", Some("m-a")), chunk(notice, Some("m-a"))],
+                vec![false, true],
+            ),
+            // Split after the clause: the clause starts the message and the rest joins it.
+            (
+                vec![
+                    said(),
+                    chunk("You've hit your session limit", None),
+                    chunk(" \u{b7} resets 4:40pm (UTC)", None),
+                ],
+                vec![false, true, false],
+            ),
+            // Split inside the clause: neither part is a whole notice, so nothing splits.
+            (
+                vec![
+                    said(),
+                    chunk("You've hit your ", None),
+                    chunk("session limit \u{b7} resets 4:40pm (UTC)", None),
+                ],
+                vec![false, false, false],
+            ),
+            // A notice that opens the turn has nothing to stand apart from.
+            (vec![chunk(notice, None)], vec![false]),
+            (
+                vec![said(), prompt("next"), chunk(notice, None)],
+                vec![false, false],
+            ),
+        ];
+        for (events, starts) in cases {
+            let label = format!("{events:?}");
+            let got: Vec<bool> = fold(events)
+                .rows()
+                .iter()
+                .filter(|r| r.kind == TranscriptRowKind::Message)
+                .map(|r| r.message_start)
+                .collect();
+            assert_eq!(got, starts, "{label}");
+        }
+
+        // A fold that starts after the Agent's text, as a reconnect's does, still sets it apart.
+        let mut m = TranscriptModel::new();
+        m.observe_prior(1, &said());
+        m.apply_event(2, &chunk(notice, None));
+        assert!(m.rows()[0].message_start);
+    }
+
     /// #5088: thought chunks fold into `thinking` rows with their own groups,
     /// split by a new thought id or any other event, and blank ones render
     /// nothing but still carry a boundary.

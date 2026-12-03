@@ -282,6 +282,22 @@ impl Backend for Disk {
         }
         Ok(true)
     }
+    fn is_quota_notice(&self, value: TextRef) -> io::Result<bool> {
+        use crate::acp::state::{rate_limit_from_agent_text, AGENT_TEXT_MAX_CHARS};
+
+        let value = self.0.trim(value)?;
+        let mut bytes = [0; 4 * AGENT_TEXT_MAX_CHARS];
+        if value.len > bytes.len() as u64 {
+            return Ok(false);
+        }
+        let bytes = &mut bytes[..value.len as usize];
+        if self.0.spool.view(value)?.read_at(0, bytes)? != bytes.len() {
+            return Err(invalid("retained text disappeared"));
+        }
+        let text = std::str::from_utf8(bytes)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        Ok(rate_limit_from_agent_text(text).is_some())
+    }
     fn trim<'a>(&self, value: Self::Input<'a>) -> io::Result<Self::Input<'a>> {
         self.0.trim(value)
     }

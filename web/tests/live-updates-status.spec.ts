@@ -1,0 +1,187 @@
+import type { Page, WebSocketRoute } from "@playwright/test";
+import { test, expect } from "./helpers/mockedTest";
+import { mockStaticApis } from "./helpers/apiMocks";
+import { mockSessionsList, sessionResponse } from "./helpers/sessions";
+import { DELAYED_AFTER_MS } from "../src/hooks/useLiveUpdatesStatus";
+
+const TEXT = "Live updates are delayed";
+// The dashboard's grace before saying so, plus room for the poll and a render.
+const SHOWN_WITHIN = DELAYED_AFTER_MS + 5_000;
+
+type Evidence = { t: number; event: string; socket?: number; code?: number }[];
+
+/** Records, in the page, each status-stream socket's construct, open and close, and each time the header status
+ *  appears or goes, so a failure can say which happened. Test-side only: the shipped app has no hook for it. */
+async function recordEvidence(page: Page) {
+  await page.addInitScript(() => {
+    const log: { t: number; event: string; socket?: number; code?: number }[] = [];
+    (window as unknown as { __liveUpdatesEvidence: typeof log }).__liveUpdatesEvidence = log;
+    const note = (event: string, extra: { socket?: number; code?: number } = {}) =>
+      log.push({ t: Math.round(performance.now()), event, ...extra });
+    // Playwright's routeWebSocket installs its own WebSocket class, before or after this script; wrap whichever
+    // class is current when the app constructs a socket.
+    let current = globalThis.WebSocket;
+    let wrappedFor: typeof WebSocket | null = null;
+    let wrapped: typeof WebSocket = current;
+    let sockets = 0;
+    Object.defineProperty(globalThis, "WebSocket", {
+      configurable: true,
+      set(value: typeof WebSocket) {
+        current = value;
+      },
+      get() {
+        if (wrappedFor !== current) {
+          const Base = current;
+          wrapped = class extends Base {
+            constructor(url: string | URL, protocols?: string | string[]) {
+              super(url, protocols);
+              if (!String(url).endsWith("/api/sessions/status/ws")) return;
+              const socket = ++sockets;
+              note("construct", { socket });
+              this.addEventListener("open", () => note("open", { socket }));
+              this.addEventListener("close", (e) => note("close", { socket, code: e.code }));
+            }
+          };
+          wrappedFor = Base;
+        }
+        return wrapped;
+      },
+    });
+    const watch = () => {
+      let shown = false;
+      const check = () => {
+        const now = [...document.querySelectorAll("header [role=status], [role=status] button[aria-expanded]")].some(
+          (el) =>
+            (el.textContent ?? "").includes("Live updates are delayed") ||
+            el.getAttribute("aria-label") === "Live updates are delayed",
+        );
+        if (now !== shown) note(now ? "status shown" : "status gone");
+        shown = now;
+      };
+      new MutationObserver(check).observe(document.documentElement, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+      });
+      check();
+    };
+    if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", watch);
+    else watch();
+  });
+}
+
+/** The sessions poll answers while the status stream's upgrade is refused until `accept()`. */
+async function streamRefused(page: Page, sessions: ReturnType<typeof sessionResponse>[] = []) {
+  const stream = { dials: 0, refuse: true, open: [] as WebSocketRoute[] };
+  await recordEvidence(page);
+  await mockStaticApis(page);
+  await mockSessionsList(page, () => sessions);
+  await page.routeWebSocket(/\/api\/sessions\/status\/ws$/, async (ws) => {
+    stream.dials++;
+    if (stream.refuse) await ws.close();
+    else stream.open.push(ws);
+  });
+  return stream;
+}
+
+test.describe("Live updates delayed", () => {
+  test.afterEach(async ({ page }, testInfo) => {
+    if (testInfo.status === testInfo.expectedStatus) return;
+    const evidence = await page
+      .evaluate(() => (window as unknown as { __liveUpdatesEvidence?: Evidence }).__liveUpdatesEvidence ?? null)
+      .catch(() => null);
+    await testInfo.attach("live-updates-evidence", {
+      body: JSON.stringify(evidence, null, 2),
+      contentType: "application/json",
+    });
+  });
+
+  test("a refused stream with the API up shows the header status; Reconnect redials, Dismiss holds until the next drop", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 720 });
+    const stream = await streamRefused(page);
+    await page.goto("/");
+    await expect.poll(() => stream.dials).toBeGreaterThan(0);
+    const status = page.locator("header").getByRole("status").filter({ hasText: TEXT });
+    await expect(status).toHaveCount(0);
+    await expect(status).toBeVisible({ timeout: SHOWN_WITHIN });
+    await expect(page.getByRole("alert")).toHaveCount(0);
+
+    // Reconnect dials now rather than at the backoff's next step, and an accepted stream clears it.
+    stream.refuse = false;
+    const before = stream.dials;
+    await status.getByRole("button", { name: "Reconnect" }).click();
+    await expect.poll(() => stream.dials, { timeout: 2_000 }).toBe(before + 1);
+    await expect(status).toHaveCount(0);
+
+    // The next drop is a new episode; Dismiss hides it and it stays hidden while the stream stays down.
+    stream.refuse = true;
+    await stream.open.at(-1)!.close();
+    await expect(status).toBeVisible({ timeout: SHOWN_WITHIN });
+    await status.getByRole("button", { name: "Dismiss" }).click();
+    await expect(status).toHaveCount(0);
+    const dismissedAt = stream.dials;
+    await expect.poll(() => stream.dials, { timeout: SHOWN_WITHIN }).toBeGreaterThan(dismissedAt);
+    await expect(status).toHaveCount(0);
+  });
+
+  test("a phone shows a dot named for the status, which opens Reconnect and Dismiss", async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await streamRefused(page);
+    await page.goto("/");
+    const dot = page.getByRole("button", { name: TEXT });
+    await expect(dot).toBeVisible({ timeout: SHOWN_WITHIN });
+    await dot.click();
+    const popover = page.getByRole("dialog", { name: TEXT });
+    await expect(popover.getByRole("button", { name: "Reconnect" })).toBeVisible();
+    await popover.getByRole("button", { name: "Dismiss" }).click();
+    await expect(dot).toHaveCount(0);
+  });
+
+  test("on a 320px phone the popover fits, takes taps, and keeps keyboard focus in the header", async ({ page }) => {
+    await page.setViewportSize({ width: 320, height: 640 });
+    await streamRefused(page);
+    await page.goto("/");
+    const dot = page.getByRole("button", { name: TEXT });
+    await expect(dot).toBeVisible({ timeout: SHOWN_WITHIN });
+    await dot.click();
+    const popover = page.getByRole("dialog", { name: TEXT });
+    const box = (await popover.boundingBox())!;
+    expect(box.x).toBeGreaterThanOrEqual(0);
+    expect(box.x + box.width).toBeLessThanOrEqual(320);
+    // Its text is not pointer-transparent, so a tap there is not an outside tap.
+    await popover.getByText(TEXT).click();
+    await expect(popover).toBeVisible();
+
+    await popover.getByRole("button", { name: "Reconnect" }).focus();
+    await page.keyboard.press("Escape");
+    await expect(popover).toHaveCount(0);
+    await expect(dot).toBeFocused();
+
+    await dot.press("Enter");
+    await popover.getByRole("button", { name: "Dismiss" }).focus();
+    await page.keyboard.press("Enter");
+    await expect(dot).toHaveCount(0);
+    expect(await page.evaluate(() => document.activeElement?.closest("header") !== null)).toBe(true);
+  });
+
+  test("on a phone with an active Session, Dismiss hands focus past the hidden desktop controls", async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await streamRefused(page, [sessionResponse({ id: "s-1", title: "alpha", project_path: "/repo" })]);
+    await page.goto("/session/s-1");
+    const dot = page.getByRole("button", { name: TEXT });
+    await expect(dot).toBeVisible({ timeout: SHOWN_WITHIN });
+    // The case under test: a desktop-only control follows the notice in the header, rendered but hidden.
+    await expect(page.getByTestId("right-dock-toggle")).toBeAttached();
+    await expect(page.getByTestId("right-dock-toggle")).toBeHidden();
+
+    await dot.press("Enter");
+    await page.getByRole("dialog", { name: TEXT }).getByRole("button", { name: "Dismiss" }).focus();
+    await page.keyboard.press("Enter");
+    await expect(dot).toHaveCount(0);
+    const focused = page.locator("header :focus");
+    await expect(focused).toHaveCount(1);
+    await expect(focused).toBeVisible();
+  });
+});

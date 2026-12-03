@@ -355,6 +355,9 @@ impl SettingsView {
         }
         push_tab(&mut rows, SettingsCategory::Diff);
         push_tab(&mut rows, SettingsCategory::Acp);
+        if scope == SettingsScope::Global {
+            push_tab(&mut rows, SettingsCategory::Mcp);
+        }
 
         push_section(&mut rows, "Hooks");
         push_tab(&mut rows, SettingsCategory::Hooks);

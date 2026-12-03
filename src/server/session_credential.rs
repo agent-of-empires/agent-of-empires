@@ -17,6 +17,7 @@ type HmacSha256 = Hmac<Sha256>;
 
 const SECRET_LEN: usize = 32;
 const PLUGIN_SERVER_DOMAIN: &[u8] = b"aoe-plugin-mcp-v1";
+const SCOPED_MCP_DOMAIN: &[u8] = b"aoe-scoped-mcp-v1";
 
 pub struct McpSessionSecret([u8; SECRET_LEN]);
 
@@ -61,6 +62,22 @@ impl McpSessionSecret {
             input.extend_from_slice(part.as_bytes());
         }
         self.hex_hmac(&input)
+    }
+
+    /// The credential an injected `aoe` entry carries for `session_id`. Distinct from
+    /// `credential_for`, which never passes the passphrase login: this one does, on `/mcp`
+    /// alone, so the daemon confines its holder to that session and the sessions it started.
+    pub fn scoped_mcp_credential_for(&self, session_id: &str) -> String {
+        let mut input = SCOPED_MCP_DOMAIN.to_vec();
+        input.extend_from_slice(&(session_id.len() as u32).to_be_bytes());
+        input.extend_from_slice(session_id.as_bytes());
+        self.hex_hmac(&input)
+    }
+
+    /// Whether `presented` is the scoped `/mcp` credential for `session_id`, compared in
+    /// constant time.
+    pub fn verify_scoped_mcp(&self, session_id: &str, presented: &str) -> bool {
+        super::auth::constant_time_eq(&self.scoped_mcp_credential_for(session_id), presented)
     }
 
     /// Whether `presented` is the plugin-server credential for the tuple, compared in constant time.
@@ -113,6 +130,23 @@ mod tests {
         assert!(secret.verify("session-a", &cred));
         assert!(!secret.verify("session-b", &cred), "wrong session id");
         assert!(!secret.verify("session-a", "garbage"), "wrong credential");
+    }
+
+    #[test]
+    fn scoped_mcp_credential_is_distinct_from_every_other_credential() {
+        let secret = McpSessionSecret([0x42; SECRET_LEN]);
+        let scoped = secret.scoped_mcp_credential_for("sess");
+        assert_eq!(scoped, secret.scoped_mcp_credential_for("sess"));
+        assert_ne!(scoped, secret.scoped_mcp_credential_for("other"));
+        assert_ne!(scoped, secret.credential_for("sess"));
+        assert_ne!(
+            scoped,
+            secret.plugin_server_credential_for("plug", "srv", "sess")
+        );
+        assert!(secret.verify_scoped_mcp("sess", &scoped));
+        assert!(!secret.verify_scoped_mcp("other", &scoped));
+        assert!(!secret.verify_scoped_mcp("sess", &secret.credential_for("sess")));
+        assert!(!secret.verify("sess", &scoped));
     }
 
     #[test]

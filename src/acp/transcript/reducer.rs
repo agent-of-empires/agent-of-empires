@@ -51,6 +51,7 @@ pub(crate) struct Core<B: Backend> {
     elicitation_tool_ids: B::Set,
     open_message_group: Option<B::Text>,
     last_message_id: Option<B::Text>,
+    turn_has_message_text: bool,
     open_thought_group: Option<B::Text>,
     last_thought_id: Option<B::Text>,
     thought_start_pending: bool,
@@ -72,6 +73,7 @@ impl<B: Backend> Core<B> {
             elicitation_tool_ids: backend.set()?,
             open_message_group: None,
             last_message_id: None,
+            turn_has_message_text: false,
             open_thought_group: None,
             last_thought_id: None,
             thought_start_pending: false,
@@ -143,10 +145,14 @@ impl<B: Backend> Core<B> {
                 self.finish_tool(tool_call_id)?;
                 self.elicitation_tool_ids.remove(tool_call_id)?;
             }
-            View::AgentMessageChunk {
-                message_id: Some(id),
-                ..
-            } => self.last_message_id = Some(self.backend.retain(id)?),
+            View::AgentMessageChunk { text, message_id } => {
+                if !self.turn_has_message_text {
+                    self.turn_has_message_text = !self.backend.trim_empty(text)?;
+                }
+                if let Some(id) = message_id {
+                    self.last_message_id = Some(self.backend.retain(id)?);
+                }
+            }
             View::AgentThoughtChunk {
                 message_id: Some(id),
                 ..
@@ -154,6 +160,7 @@ impl<B: Backend> Core<B> {
             View::UserPromptSent { .. } | View::UserDiffCommentsPrompt { .. } => {
                 self.last_message_id = None;
                 self.last_thought_id = None;
+                self.turn_has_message_text = false;
             }
             View::Stopped
             | View::AgentStartupError { .. }
@@ -179,12 +186,18 @@ impl<B: Backend> Core<B> {
         }
         match event {
             View::AgentMessageChunk { text, message_id } => {
-                let message_start = match (message_id, &self.last_message_id) {
+                let quota_notice =
+                    self.turn_has_message_text && self.backend.is_quota_notice(text)?;
+                let changed_message = match (message_id, &self.last_message_id) {
                     (Some(id), Some(previous)) => !self.backend.equal(previous, id)?,
                     _ => false,
                 };
+                let message_start = quota_notice || changed_message;
                 if let Some(id) = message_id {
                     self.last_message_id = Some(self.backend.retain(id)?);
+                }
+                if !self.turn_has_message_text {
+                    self.turn_has_message_text = !self.backend.trim_empty(text)?;
                 }
                 if message_start {
                     self.open_message_group = None;
@@ -1056,6 +1069,7 @@ impl<B: Backend> Core<B> {
     }
     fn begin_turn(&mut self) {
         self.last_message_id = None;
+        self.turn_has_message_text = false;
         self.last_thought_id = None;
         self.thought_start_pending = false;
         let steered = self.turn_active && self.steering;
@@ -1107,6 +1121,7 @@ impl Clone for Core<Memory> {
             elicitation_tool_ids: self.elicitation_tool_ids.clone(),
             open_message_group: self.open_message_group.clone(),
             last_message_id: self.last_message_id.clone(),
+            turn_has_message_text: self.turn_has_message_text,
             open_thought_group: self.open_thought_group.clone(),
             last_thought_id: self.last_thought_id.clone(),
             thought_start_pending: self.thought_start_pending,

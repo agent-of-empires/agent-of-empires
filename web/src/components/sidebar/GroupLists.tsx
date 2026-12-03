@@ -15,6 +15,7 @@ import { isSyntheticGroup } from "../../hooks/useRepoGroups";
 import { dragEnded, dragStarted, typedClosestCenter, useReleaseDragOnUnmount, type DragClickGuard } from "./dnd";
 import { SessionRow } from "./SessionRow";
 import { SidebarGroupHeader } from "./SidebarGroupHeader";
+import type { SessionTest } from "./filterGroups";
 import { ROWS, rowsId } from "./keyboardNav";
 import { SortableGroupBlock, SortableSessionRow } from "./Sortable";
 import type { DragHandleProps } from "./types";
@@ -34,6 +35,8 @@ export interface ListContext {
   onEditProjectSettings?: (group: SidebarGroup) => void;
   onArchiveGroup: (group: SidebarGroup) => void;
   rowProps: (v: SidebarWorkspaceView) => RowProps;
+  /** Which Sessions a header counts, the same test as the filter's result line; every Session when unset. */
+  countSession?: SessionTest;
 }
 
 const liveViews = (group: SidebarGroup) => group.workspaces.filter((v) => !workspaceIsSunk(v.workspace));
@@ -78,6 +81,8 @@ function GroupHeader({
   return (
     <SidebarGroupHeader
       group={{ ...full, collapsed: !expanded }}
+      rows={visible}
+      countSession={ctx.countSession}
       hasActiveChild={!expanded && containsActive(visible, ctx.displayedActiveId, ctx.displayedActiveSessionId)}
       onClick={() => !ctx.hasFilter && onToggle()}
       onArchiveAll={locked ? undefined : () => ctx.onArchiveGroup(full)}

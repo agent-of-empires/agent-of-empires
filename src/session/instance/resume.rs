@@ -352,8 +352,22 @@ impl Instance {
         &mut self,
         storage: &dyn crate::session::SessionStore,
     ) -> Result<()> {
-        self.stop_and_flush_poller_lifecycle_locked(storage)?;
-        self.capture_omp_before_restart(storage)
+        self.recovered_fork_child = None;
+        let awaited = self.conversation_state().awaits_fork_child();
+        let captured = self
+            .stop_and_flush_poller_lifecycle_locked(storage)
+            .and_then(|()| self.capture_omp_before_restart(storage));
+        self.note_recovered_fork_child(awaited);
+        captured
+    }
+
+    /// Remember the child that settled a pending fork, so the resume policy keeps it.
+    /// `awaited` is whether the fork lacked a child before the capture; the
+    /// in-memory intent may still read Fork after a persisted settle.
+    fn note_recovered_fork_child(&mut self, awaited: bool) {
+        if awaited && self.agent_session_id.is_some() {
+            self.recovered_fork_child.clone_from(&self.agent_session_id);
+        }
     }
 
     pub(crate) fn discard_reserved_restart_container(
@@ -380,10 +394,7 @@ impl Instance {
             lifecycle_lock,
         } = reservation;
         if restart {
-            let capture = self
-                .stop_and_flush_poller_lifecycle_locked(storage)
-                .and_then(|()| self.capture_omp_before_restart(storage));
-            if let Err(error) = capture {
+            if let Err(error) = self.capture_before_restart_in(storage) {
                 self.fail_reserved_launch(storage, generation, &error, false);
                 return Err(error);
             }
@@ -395,9 +406,13 @@ impl Instance {
     }
 
     pub(super) fn capture_resume_launch_target_in(&mut self, stores: CaptureStorage<'_>) {
-        if matches!(self.resume_intent, ResumeIntent::Default) {
-            if let Some(observation) = self.capture_freshest_conversation_in(stores) {
+        if !self.can_recover_launch_child() {
+            return;
+        }
+        if let Some(observation) = self.capture_freshest_conversation_in(stores) {
+            if self.recovers_launch_child(Some(&observation.sid)) {
                 self.apply_conversation_observation(&observation);
+                self.settle_recovered_fork();
             }
         }
     }
@@ -422,6 +437,24 @@ impl Instance {
         Ok(())
     }
 
+    /// A recovered fork child skips the policy, as the pending fork did.
+    fn capture_then_apply_resume_policy(
+        &mut self,
+        storage: &dyn crate::session::SessionStore,
+        resume_policy: ResumeAttemptPolicy,
+    ) -> Option<String> {
+        let awaited = self.conversation_state().awaits_fork_child();
+        self.capture_resume_launch_target_in(CaptureStorage::Scoped(storage));
+        self.note_recovered_fork_child(awaited);
+        let recovered_fork = self
+            .recovered_fork_child
+            .take()
+            .is_some_and(|sid| self.agent_session_id.as_deref() == Some(sid.as_str()));
+        (!recovered_fork)
+            .then(|| self.apply_resume_policy(resume_policy))
+            .flatten()
+    }
+
     pub(crate) fn finish_reserved_launch(
         &mut self,
         storage: &dyn crate::session::SessionStore,
@@ -439,8 +472,8 @@ impl Instance {
         } = options;
         // Capture may refresh memory, but publication must compare against durable prior state.
         let prior = self.conversation_state();
-        self.capture_resume_launch_target_in(CaptureStorage::Scoped(storage));
-        let skipped_failed_resume_sid = self.apply_resume_policy(resume_policy);
+        let skipped_failed_resume_sid =
+            self.capture_then_apply_resume_policy(storage, resume_policy);
         if let Err(error) = self.preflight_resume_launch() {
             self.adopt_conversation_state(prior);
             self.fail_reserved_launch(storage, generation, &error, false);
@@ -2159,5 +2192,231 @@ mod tests {
         inst.tool = "work-claude".to_string();
         inst.command = "claude".to_string();
         assert!(inst.should_probe_pinned_fresh_launch(Some("11111111-2222-3333-4444-555555555555")));
+    }
+
+    #[test]
+    #[serial]
+    fn resume_capture_recovers_a_pending_fork_child_but_not_its_parent() {
+        use crate::session::instance::test_helpers::{write_sidecar, SIDECAR_TEST_FRESH_UUID};
+        let parent = "018f47a6-7b80-7cc3-98a2-37b5f486b2a1";
+        for (published, child) in [(SIDECAR_TEST_FRESH_UUID, true), (parent, false)] {
+            let temp = tempdir().unwrap();
+            let _home_guard = crate::session::test_support::isolate_home(temp.path());
+            let mut inst = Instance::new("fork", "/tmp/x");
+            inst.tool = "claude".to_string();
+            inst.resume_intent = ResumeIntent::Fork {
+                from: parent.to_string(),
+            };
+            let storage = crate::session::storage::Storage::new_unwatched("default").unwrap();
+            let dir = write_sidecar(&inst.id, published);
+
+            inst.capture_resume_launch_target_in(CaptureStorage::Scoped(&storage));
+
+            std::fs::remove_dir_all(&dir).ok();
+            assert_eq!(inst.resume_intent.is_default(), child, "{published}");
+            assert_eq!(
+                inst.agent_session_id.as_deref(),
+                child.then_some(published),
+                "{published}"
+            );
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn recovered_fork_child_skips_the_resume_policy() {
+        use crate::session::instance::test_helpers::{write_sidecar, SIDECAR_TEST_FRESH_UUID};
+        let temp = tempdir().unwrap();
+        let _home_guard = crate::session::test_support::isolate_home(temp.path());
+        let profile = "recovered-fork-policy";
+        let config =
+            crate::session::config::profile_config::get_profile_config_path(profile).unwrap();
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(config, "[session]\nauto_resume_on_restart = false\n").unwrap();
+        let mut inst = Instance::new("fork", "/tmp/x");
+        inst.tool = "claude".to_string();
+        inst.source_profile = profile.to_string();
+        inst.resume_intent = ResumeIntent::Fork {
+            from: "018f47a6-7b80-7cc3-98a2-37b5f486b2a1".to_string(),
+        };
+        let storage = crate::session::storage::Storage::new_unwatched(profile).unwrap();
+        let dir = write_sidecar(&inst.id, SIDECAR_TEST_FRESH_UUID);
+
+        let skipped = inst.capture_then_apply_resume_policy(
+            &storage,
+            ResumeAttemptPolicy::HonorAutoResumeSetting,
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(skipped, None);
+        assert!(inst.resume_intent.is_default());
+        assert!(!inst.force_fresh_next_launch);
+        assert_eq!(
+            inst.agent_session_id.as_deref(),
+            Some(SIDECAR_TEST_FRESH_UUID)
+        );
+    }
+
+    /// Restart through the real prepare step (flush + capture), then the
+    /// finish-side reload and policy, with `auto_resume_on_restart = false`.
+    fn restart_with_auto_resume_off(
+        root: &std::path::Path,
+        profile: &str,
+        mut inst: Instance,
+        published: Option<&str>,
+        daemon_style: bool,
+    ) -> (Instance, Option<String>) {
+        use crate::session::instance::test_helpers::{seed_disk_for_sidecar_test, write_sidecar};
+        let (_hooks, _base, _hook_temp) = crate::hooks::test_support::BaseGuard::ready();
+        let _agent = install_fake_claude(root, "#!/bin/sh\nexec sleep 60\n");
+        let config =
+            crate::session::config::profile_config::get_profile_config_path(profile).unwrap();
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(config, "[session]\nauto_resume_on_restart = false\n").unwrap();
+        inst.tool = "claude".to_string();
+        inst.source_profile = profile.to_string();
+        let launch_id = uuid::Uuid::new_v4().to_string();
+        let dir = published.map(|sid| {
+            let dir = write_sidecar(&inst.id, sid);
+            std::fs::remove_file(dir.join("session_id")).unwrap();
+            crate::hooks::write_session_id_via_guard(&inst.id, sid, Some(&launch_id)).unwrap();
+            let leaf = crate::hooks::session_id_leaf(Some(&launch_id)).unwrap();
+            inst.active_execution = Some(ActiveExecution {
+                launch_id: launch_id.clone(),
+                binding: inst.resolve_native_execution(None).unwrap().binding,
+                capture: Some(CaptureContext::Hooks(dir.join(leaf.as_ref()))),
+                container: None,
+            });
+            dir
+        });
+        seed_disk_for_sidecar_test(profile, &inst);
+        let storage = crate::session::storage::Storage::new_unwatched(profile).unwrap();
+        let reservation = LaunchReservation {
+            generation: inst.lifecycle_generation,
+            title_lock: crate::session::acquire_session_title_lock(&inst.id).unwrap(),
+            lifecycle_lock: storage.acquire_instance_lifecycle_lock(&inst.id).unwrap(),
+        };
+        if daemon_style {
+            // Capture on the outgoing row, then launch a reloaded row that inherits it.
+            inst.capture_before_restart_in(&storage).unwrap();
+            let mut started = storage
+                .load()
+                .unwrap()
+                .into_iter()
+                .find(|row| row.id == inst.id)
+                .unwrap();
+            started.inherit_process_runtime(inst);
+            inst = started;
+            inst.prepare_reserved_launch_hooks(&storage, false, reservation)
+                .unwrap();
+        } else {
+            inst.prepare_reserved_launch_hooks(&storage, true, reservation)
+                .unwrap();
+        }
+        inst.reconcile_from_store(&storage).unwrap();
+        let skipped = inst.capture_then_apply_resume_policy(
+            &storage,
+            ResumeAttemptPolicy::HonorAutoResumeSetting,
+        );
+        if let Some(dir) = dir {
+            std::fs::remove_dir_all(dir).ok();
+        }
+        (inst, skipped)
+    }
+
+    #[test]
+    #[serial]
+    fn child_recovered_before_the_final_capture_survives_auto_resume_off() {
+        use crate::session::instance::test_helpers::SIDECAR_TEST_FRESH_UUID;
+        let temp = tempdir().unwrap();
+        let _home_guard = crate::session::test_support::isolate_home(temp.path());
+        let mut inst = Instance::new("fork", "/tmp/x");
+        inst.resume_intent = ResumeIntent::Fork {
+            from: "018f47a6-7b80-7cc3-98a2-37b5f486b2a1".to_string(),
+        };
+
+        let (inst, skipped) = restart_with_auto_resume_off(
+            temp.path(),
+            "recovered-fork-restart",
+            inst,
+            Some(SIDECAR_TEST_FRESH_UUID),
+            false,
+        );
+
+        assert_eq!(skipped, None);
+        assert!(inst.resume_intent.is_default());
+        assert!(!inst.force_fresh_next_launch);
+        assert_eq!(
+            inst.agent_session_id.as_deref(),
+            Some(SIDECAR_TEST_FRESH_UUID)
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn default_row_with_an_old_child_still_goes_fresh_when_auto_resume_is_off() {
+        let temp = tempdir().unwrap();
+        let _home_guard = crate::session::test_support::isolate_home(temp.path());
+        let mut inst = Instance::new("plain", "/tmp/x");
+        inst.agent_session_id = Some("018f47a6-7b80-7cc3-98a2-37b5f486b2a1".to_string());
+
+        let (inst, _) =
+            restart_with_auto_resume_off(temp.path(), "old-child-restart", inst, None, false);
+
+        assert!(inst.force_fresh_next_launch);
+    }
+
+    #[test]
+    #[serial]
+    fn daemon_restart_keeps_a_child_recovered_on_the_outgoing_row() {
+        use crate::session::instance::test_helpers::SIDECAR_TEST_FRESH_UUID;
+        let temp = tempdir().unwrap();
+        let _home_guard = crate::session::test_support::isolate_home(temp.path());
+        let mut inst = Instance::new("fork", "/tmp/x");
+        inst.resume_intent = ResumeIntent::Fork {
+            from: "018f47a6-7b80-7cc3-98a2-37b5f486b2a1".to_string(),
+        };
+
+        let (inst, skipped) = restart_with_auto_resume_off(
+            temp.path(),
+            "daemon-recovered-fork",
+            inst,
+            Some(SIDECAR_TEST_FRESH_UUID),
+            true,
+        );
+
+        assert_eq!(skipped, None);
+        assert!(inst.resume_intent.is_default());
+        assert!(!inst.force_fresh_next_launch);
+        assert_eq!(
+            inst.agent_session_id.as_deref(),
+            Some(SIDECAR_TEST_FRESH_UUID)
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn failed_launch_drops_the_recovered_fork_marker() {
+        let temp = tempdir().unwrap();
+        let _home_guard = crate::session::test_support::isolate_home(temp.path());
+        let mut inst = Instance::new("fork", "/tmp/x");
+        inst.recovered_fork_child = Some("child".to_string());
+        crate::session::instance::test_helpers::seed_disk_for_sidecar_test("default", &inst);
+        let storage = crate::session::storage::Storage::new_unwatched("default").unwrap();
+        inst.acquire_lifecycle_reservation(
+            &storage,
+            LifecycleOperation::Launch,
+            Some(Status::Starting),
+        )
+        .unwrap();
+
+        inst.fail_reserved_launch(
+            &storage,
+            inst.lifecycle_generation,
+            &anyhow::anyhow!("boom"),
+            false,
+        );
+
+        assert_eq!(inst.recovered_fork_child, None);
     }
 }
