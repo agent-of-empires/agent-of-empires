@@ -9,7 +9,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::{caller_session_id, read_only_refusal, tool_error, McpServer};
+use super::scope::in_tree;
+use super::{caller_session_id, read_only_refusal, scoped_caller_id, tool_error, McpServer};
 use crate::acp::dispatch::PromptDispatch;
 use crate::daemon::{CreateSessionBody, SessionResponse};
 use crate::server::api::sessions::{
@@ -275,6 +276,18 @@ impl McpServer {
         )
         .await;
         let (session, fresh) = success_body(response).await.map_err(|e| *e)?;
+        // A retried key answers with the session it created, which for a confined caller must
+        // still be in its tree; the check before the create cannot see a concurrent create.
+        if !fresh {
+            if let Some(caller) = scoped_caller_id(&context) {
+                if !in_tree(&self.state.instances.read().await, &caller, &session.id) {
+                    return Err(tool_error(
+                        "out_of_scope",
+                        "`idempotency_key` belongs to a session outside this tree.",
+                    ));
+                }
+            }
+        }
         // Ignore outranks the readiness wait: a person who ignores the new row while its pane
         // comes up did not ask for this prompt to land there.
         let ignored =
@@ -325,11 +338,12 @@ impl McpServer {
     async fn send(
         &self,
         Parameters(params): Parameters<SendParams>,
+        context: RequestContext<RoleServer>,
     ) -> Result<Json<SendOutcome>, CallToolResult> {
         if let Some(refusal) = read_only_refusal(&self.state) {
             return Err(refusal);
         }
-        self.send_to(params.session_id, params.message)
+        self.send_to(params.session_id, params.message, &sender_of(&context))
             .await
             .map(Json)
             .map_err(|e| *e)
@@ -393,7 +407,7 @@ impl McpServer {
                 "The calling session has no live parent session to send to",
             ));
         };
-        self.send_to(parent, params.message)
+        self.send_to(parent, params.message, &sender_of(&context))
             .await
             .map(Json)
             .map_err(|e| *e)
@@ -474,11 +488,20 @@ impl McpServer {
     }
 }
 
+/// The authenticated calling session, else the user.
+fn sender_of(context: &RequestContext<RoleServer>) -> SessionCaller {
+    match caller_session_id(context) {
+        Some(session_id) => SessionCaller::Session { session_id },
+        None => SessionCaller::User,
+    }
+}
+
 impl McpServer {
     async fn send_to(
         &self,
         id: String,
         message: String,
+        caller: &SessionCaller,
     ) -> Result<SendOutcome, Box<CallToolResult>> {
         let Some(structured) = self.view_of(&id).await.map(|v| v == View::Structured) else {
             return Err(Box::new(not_found(&id)));
@@ -499,7 +522,7 @@ impl McpServer {
                 refuse_if_ignored: true,
                 origin: crate::daemon::PromptOrigin::Mcp,
             };
-            let submitted = submit_prompt(&self.state, &SessionCaller::User, &id, submission)
+            let submitted = submit_prompt(&self.state, caller, &id, submission)
                 .await
                 .map_err(|e| Box::new(prompt_refusal(&id, e)))?;
             return Ok(send_outcome(submitted));

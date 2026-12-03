@@ -7,13 +7,13 @@ pub(crate) mod clipboard;
 mod components;
 pub mod dialogs;
 pub mod diff;
+mod draw_rate;
 pub(crate) mod home;
 mod host_title;
 pub mod hyperlink;
 pub(crate) mod links;
 pub(crate) mod markdown;
 mod metrics_poller;
-pub(crate) mod open_url;
 pub(crate) mod plugin_ui;
 pub(crate) mod plugin_ui_poller;
 

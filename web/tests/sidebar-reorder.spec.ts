@@ -435,11 +435,11 @@ test.describe("Groups headers", () => {
         group: "alpha",
       })),
       { id: "s-b", title: "beta-session", project_path: "/tmp/repo", branch: "feat/b", group: "beta" },
-      { id: "s-o", title: "other-session", project_path: "/tmp/other", branch: "feat/o", group: "other" },
+      { id: "s-o", title: "other-session", project_path: "/tmp/elsewhere", branch: "feat/o", group: "other" },
     ];
     const handle = await openDesktop(page, tall, {
       groupOrder: { default: ["alpha", "beta", "other"] },
-      repositoryOrder: ["/tmp/repo", "/tmp/other"],
+      repositoryOrder: ["/tmp/repo", "/tmp/elsewhere"],
     });
     const nested = page.getByTestId("sidebar-nested-subgroup").locator("[data-testid='sidebar-group-header']");
     await expect(nested).toHaveCount(3);
@@ -456,7 +456,7 @@ test.describe("Groups headers", () => {
           target: "group",
           group: { profile: "default", path: "alpha" },
           direction: "down",
-          // other sits under /tmp/other, so this Repository's move leaves its slot alone.
+          // other sits under /tmp/elsewhere, so this Repository's move leaves its slot alone.
           siblings: ["alpha", "beta"],
         },
       ]);
@@ -511,6 +511,25 @@ test.describe("Groups headers", () => {
         },
       ]);
     expect(handle.puts).toEqual([]);
+  });
+
+  test("a CityHall client under Newest first gets no draggable Group header", async ({ page }) => {
+    const handle = await openDesktop(page, grouped, {
+      groupOrder,
+      cityhall: true,
+      view: { group_by: "group", sort: "newest" },
+    });
+    await waitForResponseBody(page, "/api/about");
+    await expect.poll(() => names(page), { timeout: 8_000 }).toEqual(["gamma", "beta", "alpha"]);
+    await expect(page.locator("[data-testid='sidebar-group-header'][data-draggable='true']")).toHaveCount(0);
+    await dragHeader(page, 2, 0);
+    await observeFor(page, 500, async () => {
+      expect(handle.viewPatches).toEqual([]);
+      expect(handle.reorders).toEqual([]);
+      await expect(page.getByText("Couldn't switch to Custom")).toBeHidden();
+    });
+    expect(handle.viewPatches).toEqual([]);
+    expect(handle.reorders).toEqual([]);
   });
 
   test("a read-only viewer gets no draggable Group header", async ({ page }) => {

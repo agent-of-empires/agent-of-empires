@@ -21,6 +21,7 @@ function classify(paths) {
   const web = paths.some(p => isWeb(p) || isAdapter(p) || isCi(p));
   const code = paths.some(p => isCi(p) || isRustReadWeb(p) || !(isDocs(p) || isWeb(p)));
   return {
+    code,
     web,
     // Live Playwright drives the real daemon, so Rust changes count too.
     live: web || code,
@@ -31,21 +32,22 @@ function classify(paths) {
 
 module.exports = async function changeGate({ github, context, core, release }) {
   const pr = context.payload.pull_request;
-  const set = ({ web, live, legs }, reason) => {
+  const set = ({ code, web, live, legs }, reason) => {
     core.notice(`Tests: ${reason}; web jobs ${web ? 'run' : 'skip'}, live Playwright ${live ? 'runs' : 'skips'}, Cargo legs: ${legs.join(', ') || 'none'}.`);
+    core.setOutput('code', String(code));
     core.setOutput('web', String(web));
     core.setOutput('live', String(live));
     core.setOutput('legs', JSON.stringify(legs));
     core.setOutput('skipped_legs', JSON.stringify(LEGS.filter(leg => !legs.includes(leg))));
   };
   // The workflow's own release-PR rule, so the stubs and the jobs it skips agree.
-  if (release) return set({ web: false, live: false, legs: [] }, 'release PR');
+  if (release) return set({ code: false, web: false, live: false, legs: [] }, 'release PR');
   // The event's own revisions, so a re-run classifies the commit it tests.
   const { data: diff } = await github.rest.repos.compareCommitsWithBasehead({
     ...context.repo, basehead: `${pr.base.sha}...${pr.head.sha}`,
   });
   if (diff.files.length >= FILE_LIMIT) {
-    return set({ web: true, live: true, legs: LEGS }, 'diff too large to inspect');
+    return set({ code: true, web: true, live: true, legs: LEGS }, 'diff too large to inspect');
   }
   const paths = diff.files.flatMap(f => [f.filename, f.previous_filename].filter(Boolean));
   return set(classify(paths), `${diff.files.length} changed files`);

@@ -159,19 +159,16 @@ pub async fn run(args: AcpRunnerArgs) -> Result<()> {
     worker_registry::validate_session_id(&args.session_id).context("invalid --session-id")?;
     init_runner_logging(&args.session_id)?;
 
-    if let Ok(app_dir) = crate::session::get_app_dir() {
-        match crate::file_watch::FileWatchService::new() {
-            Ok(svc) => {
-                tokio::spawn(crate::logging::watch_runtime_filter(svc, app_dir));
+    if let Ok(dir) = crate::session::get_app_dir() {
+        let mut poll =
+            crate::logging::RuntimeFilterPoll::new(crate::logging::runtime_filter_path(&dir));
+        poll.apply_if_changed();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(watchdog_poll_interval()).await;
+                poll.apply_if_changed();
             }
-            Err(e) => {
-                tracing::warn!(
-                    target: "acp.runner",
-                    error = %e,
-                    "FileWatchService init failed; runtime filter live propagation disabled"
-                );
-            }
-        }
+        });
     }
 
     info!(

@@ -125,6 +125,9 @@ pub struct Item {
     pub source_url: String,
     pub source_ref: String,
     pub preview: String,
+    /// The provider's login for the item's author; untrusted provider text.
+    #[serde(default)]
+    pub author: Option<String>,
     #[serde(default)]
     pub project: Option<String>,
     #[serde(default)]
@@ -157,6 +160,10 @@ pub struct Started {
     pub status: String,
     #[serde(default)]
     pub archived: bool,
+    /// The exact prompt a one-click Start sent; `None` for a wizard start, a
+    /// start that sent none, or a link recorded before the field existed.
+    #[serde(default)]
+    pub initial_prompt: Option<String>,
     /// `"start"` for a one-click Start; only those may be trashed and started again.
     #[serde(default)]
     pub started_via: Option<String>,
@@ -182,7 +189,11 @@ pub struct PreparedProject {
 pub struct Prepared {
     pub title: String,
     pub initial_prompt: String,
+    /// The agent to run, resolved from the saved preset when one applies, else the profile's.
     pub tool: String,
+    /// Whether a saved preset chose `tool`, rather than the profile defaulting it.
+    #[serde(default)]
+    pub customized: bool,
     pub project: Option<PreparedProject>,
     /// The rest of the repo's mapped Projects, for a worktree Session.
     #[serde(default)]

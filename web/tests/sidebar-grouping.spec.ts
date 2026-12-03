@@ -106,7 +106,7 @@ test.describe("sidebar repo groups (#1220)", () => {
     await expect(page.locator(HEADER)).toHaveCount(2);
 
     await filter.fill("nonexistent-repo-xyz");
-    await expect(page.getByText(/No matches for/)).toBeVisible();
+    await expect(page.getByText("No Sessions match")).toBeVisible();
     await expect(page.locator(ROW)).toHaveCount(0);
   });
 
@@ -241,6 +241,26 @@ test.describe("sidebar Repository grouping (#1720)", () => {
     const repoHeader = page.locator("[data-testid='sidebar-nested-repo']").first().locator(HEADER).first();
     await repoHeader.locator("button[aria-expanded]").click();
     await expect(page.locator("[data-testid='sidebar-nested-subgroup']")).toHaveCount(0);
+  });
+
+  test("a Group named after its repository renders its rows under the repo header (#5896)", async ({ page }) => {
+    await installSidebarMocks(page, {
+      sessions: [
+        { id: "s-l1", title: "loose-one", project_path: "/tmp/project", branch: "loose/one" },
+        { id: "s-p1", title: "same-one", project_path: "/tmp/project", branch: "same/one", group: "project" },
+        { id: "s-x1", title: "fix-one", project_path: "/tmp/project", branch: "fix/one", group: "fix" },
+      ],
+    });
+    await gotoDesktop(page);
+
+    const repo = page.locator("[data-testid='sidebar-nested-repo']");
+    await expect(repo.locator(HEADER)).toHaveCount(2);
+    await expect(repo.locator("[data-testid='sidebar-nested-subgroup'] [data-group-id='fix']")).toBeVisible();
+    await expect(repo.locator("[data-group-id='project']")).toHaveCount(0);
+    await expect(repo.locator(ROW)).toHaveText([/loose-one/, /same-one/, /fix-one/]);
+
+    await repo.locator(HEADER).first().locator("button[aria-expanded]").click();
+    await expect(page.getByText("same-one")).toBeHidden();
   });
 
   test("a Shift+click range skips the rows hidden under a collapsed repo", async ({ page }) => {

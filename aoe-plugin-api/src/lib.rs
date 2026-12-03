@@ -4,6 +4,7 @@ pub mod acp;
 pub mod agent_integration;
 mod capability;
 mod id;
+pub mod integrity;
 mod manifest;
 mod mcp;
 pub mod session;
@@ -30,4 +31,4 @@ pub use mcp::{
     is_valid_mcp_server_name, mcp_prefix, MCP_SERVE_CAPABILITY, MCP_SERVE_MAX_PER_PLUGIN,
 };
 
-pub const API_VERSION: u32 = 30;
+pub const API_VERSION: u32 = 33;

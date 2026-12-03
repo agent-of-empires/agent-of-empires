@@ -10,6 +10,7 @@ mod turns;
 mod wakeups;
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use anyhow::{Context, Result};
@@ -24,7 +25,7 @@ pub use attachments::AttachmentBlob;
 pub use rate_limit::{RateLimitPark, ResetProvenance};
 pub use replay::ReplayPage;
 pub use search::ContentHit;
-pub use turns::{TerminalRepairProbe, UnresolvedBackgroundAgentLaunch};
+pub use turns::{CompletedTurn, TerminalRepairProbe, UnresolvedBackgroundAgentLaunch};
 
 /// Lifecycle and metadata events that do not count as session activity. All
 /// of them are also retention-pinned.
@@ -102,6 +103,8 @@ pub struct EventStore {
     db_path: std::path::PathBuf,
     schema: events::Schema,
     max_events_per_session: usize,
+    /// Bumped after every committed write a projection of the log can see.
+    revision: AtomicU64,
     #[cfg(test)]
     retained_read_gate: Mutex<Option<test_support::RetainedReadGate>>,
     #[cfg(any(test, debug_assertions))]
@@ -180,6 +183,7 @@ impl EventStore {
             db_path: db_path.to_path_buf(),
             schema,
             max_events_per_session,
+            revision: AtomicU64::new(0),
             #[cfg(test)]
             retained_read_gate: Mutex::new(None),
             #[cfg(any(test, debug_assertions))]
@@ -196,6 +200,15 @@ impl EventStore {
         )?;
         store._temp_directory = Some(directory);
         Ok(store)
+    }
+
+    /// Changes whenever a write commits that a read of the log could observe.
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn bump_revision(&self) {
+        self.revision.fetch_add(1, Ordering::SeqCst);
     }
 
     fn conn(&self) -> MutexGuard<'_, Connection> {
@@ -294,6 +307,7 @@ impl EventStore {
             }
         }
         tx.commit()?;
+        self.bump_revision();
         trace!(
             target: "acp.event_store",
             session = %session_id,
@@ -427,6 +441,7 @@ impl EventStore {
             )?;
         }
         tx.commit()?;
+        self.bump_revision();
         Ok(())
     }
 
@@ -452,6 +467,7 @@ impl EventStore {
     /// Drop every event for a session, cascading to its attachment blobs.
     pub fn delete_session(&self, session_id: &str) {
         let deleted = events::delete_topic(&self.conn(), &self.schema, session_id);
+        self.bump_revision();
         debug!(
             target: "acp.event_store",
             session = %session_id,
@@ -765,6 +781,45 @@ mod tests {
                 RETENTION_PINNED_EVENT_DISCRIMINANTS.contains(name),
                 "{name}"
             );
+        }
+    }
+
+    #[test]
+    fn retention_keeps_every_pinned_event_in_both_serde_shapes() {
+        let schema = events::Schema::new("acp").unwrap();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let conn = events::open(&tmp.path().join("acp.db"), &schema).unwrap();
+        for name in RETENTION_PINNED_EVENT_DISCRIMINANTS {
+            for (shape, json) in [
+                ("unit", format!("\"{name}\"")),
+                ("struct", format!("{{\"{name}\":{{}}}}")),
+            ] {
+                let topic = format!("{name}-{shape}");
+                events::insert_event(&conn, &schema, &topic, 1, &json, 1).unwrap();
+                for seq in 2..=5u64 {
+                    let filler = "{\"AgentMessageChunk\":{}}";
+                    events::insert_event(&conn, &schema, &topic, seq, filler, 1).unwrap();
+                }
+                events::prune_retention(
+                    &conn,
+                    &schema,
+                    &topic,
+                    2,
+                    RETENTION_PINNED_EVENT_DISCRIMINANTS,
+                );
+                let kept: Vec<u64> = events::scan(
+                    &conn,
+                    &schema,
+                    &topic,
+                    events::SeqBound::After(0),
+                    events::Order::Asc,
+                    None,
+                )
+                .into_iter()
+                .map(|(s, _)| s)
+                .collect();
+                assert_eq!(kept, vec![1, 4, 5], "{name} ({shape})");
+            }
         }
     }
 

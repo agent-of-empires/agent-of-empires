@@ -151,7 +151,7 @@ impl ProxyCompat {
             return Err(format!("adapter `{}` is not supported", info.name));
         }
         if let Some(req) = &self.version_req {
-            let version = semver::Version::parse(info.version.trim())
+            let version = parse_adapter_version(&info.version)
                 .map_err(|_| format!("adapter version `{}` is not valid semver", info.version))?;
             if !req.matches(&version) {
                 return Err(format!("adapter version {version} does not satisfy {req}"));
@@ -159,6 +159,12 @@ impl ProxyCompat {
         }
         Ok(())
     }
+}
+
+/// Adapters may report `v1.2.3`; semver rejects the prefix.
+fn parse_adapter_version(raw: &str) -> Result<semver::Version, semver::Error> {
+    let raw = raw.trim();
+    semver::Version::parse(raw.strip_prefix('v').unwrap_or(raw))
 }
 
 /// Why aoe refuses a session after a successful `initialize`; the same
@@ -216,9 +222,16 @@ impl StartupErrorDetail {
             } => format!(
                 "{package_name} reported version `{raw_version}` which is not valid semver. aoe requires >={required}. Run: {install_command}",
             ),
-            Self::UnsupportedProtocolVersion { expected, received } => format!(
-                "Adapter speaks ACP protocol {received}; aoe requires {expected}.",
-            ),
+            Self::UnsupportedProtocolVersion {
+                expected,
+                received,
+                install_command,
+            } => match install_command {
+                Some(install_command) => format!(
+                    "Adapter speaks ACP protocol {received}; aoe requires {expected}. Run: {install_command}",
+                ),
+                None => format!("Adapter speaks ACP protocol {received}; aoe requires {expected}."),
+            },
             Self::InvalidProxyHello { reason } => {
                 format!("The agent proxy's hello was rejected: {reason}")
             }
@@ -238,9 +251,16 @@ pub fn validate(expected: ExpectedAgent, init: &InitializeResponse) -> Result<()
     let policy = expected.policy();
 
     if init.protocol_version != policy.required_protocol {
+        // A newer adapter needs a newer aoe, so only an older one gets the command that updates it.
+        let install_command = if init.protocol_version < policy.required_protocol {
+            install_command_for(expected)
+        } else {
+            None
+        };
         return Err(StartupError::UnsupportedProtocolVersion {
-            expected: format!("{:?}", policy.required_protocol),
-            received: format!("{:?}", init.protocol_version),
+            expected: policy.required_protocol.to_string(),
+            received: init.protocol_version.to_string(),
+            install_command,
         });
     }
 
@@ -290,7 +310,7 @@ pub fn validate(expected: ExpectedAgent, init: &InitializeResponse) -> Result<()
             }
             return Ok(());
         }
-        let parsed = match semver::Version::parse(raw) {
+        let parsed = match parse_adapter_version(raw) {
             Ok(v) => v,
             Err(_) => {
                 return Err(StartupError::UnparseableAgentVersion {
@@ -334,7 +354,7 @@ pub fn supports_steering(expected: ExpectedAgent, init: &InitializeResponse) -> 
     }
     init.agent_info
         .as_ref()
-        .and_then(|info| semver::Version::parse(info.version.trim()).ok())
+        .and_then(|info| parse_adapter_version(&info.version).ok())
         .is_some_and(|version| version >= floor(CLAUDE_AGENT_ACP_STEERING_MIN_VERSION))
 }
 
@@ -398,7 +418,11 @@ mod tests {
     use agent_client_protocol::v1::schema::Implementation;
 
     fn init(info: Option<(&str, &str)>) -> InitializeResponse {
-        let init = InitializeResponse::new(ProtocolVersion::V1);
+        init_with(ProtocolVersion::V1, info)
+    }
+
+    fn init_with(protocol: ProtocolVersion, info: Option<(&str, &str)>) -> InitializeResponse {
+        let init = InitializeResponse::new(protocol);
         match info {
             Some((name, version)) => init.agent_info(Implementation::new(name, version)),
             None => init,
@@ -442,6 +466,8 @@ mod tests {
                 None,
             ),
             (ClaudeAgentAcp, Some((CLAUDE, "999.0.0")), None),
+            (ClaudeAgentAcp, Some((CLAUDE, "0.103.0+build")), None),
+            (ClaudeAgentAcp, Some((CLAUDE, "v0.103.0")), None),
             (ClaudeAgentAcp, None, Some("missing_agent_info")),
             (
                 ClaudeAgentAcp,
@@ -528,6 +554,8 @@ mod tests {
             (ClaudeAgentAcp, Some(true), "999.0.0", true),
             // Advertised but pre-opt-in: the case the floor exists for.
             (ClaudeAgentAcp, Some(true), "0.102.0", false),
+            (ClaudeAgentAcp, Some(true), "v999.0.0", true),
+            (ClaudeAgentAcp, Some(true), "v0.102.0", false),
             (ClaudeAgentAcp, Some(true), "0.103.0-alpha.1", false),
             (ClaudeAgentAcp, Some(false), "999.0.0", false),
             (ClaudeAgentAcp, None, "999.0.0", false),
@@ -550,6 +578,106 @@ mod tests {
                 expected,
                 "{agent:?} advertised={advertised:?} version={version}"
             );
+        }
+    }
+
+    #[test]
+    fn a_protocol_mismatch_names_both_versions_and_only_an_older_adapter_gets_a_command() {
+        use ExpectedAgent::*;
+        let claude = install_command_for(ClaudeAgentAcp).expect("Claude has an install hint");
+        for (agent, adapter, command) in [
+            (ClaudeAgentAcp, 0u16, Some(claude.as_str())),
+            (ClaudeAgentAcp, 2, None),
+            (Other, 0, None),
+            (Other, 2, None),
+        ] {
+            let case = format!("{agent:?} speaking {adapter}");
+            let init = InitializeResponse::new(ProtocolVersion::from(adapter));
+            let err = validate(agent, &init).expect_err(&case);
+            let StartupError::UnsupportedProtocolVersion {
+                expected,
+                received,
+                install_command,
+            } = &err
+            else {
+                panic!("{case}: {err:?}");
+            };
+            assert_eq!(
+                (expected.as_str(), received.as_str()),
+                ("1", adapter.to_string().as_str()),
+                "{case}"
+            );
+            assert_eq!(install_command.as_deref(), command, "{case}");
+            let run = command.map(|c| format!(" Run: {c}")).unwrap_or_default();
+            assert_eq!(
+                err.user_message(),
+                format!("Adapter speaks ACP protocol {adapter}; aoe requires 1.{run}"),
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_rejects_non_v1_protocol_for_every_agent() {
+        use ExpectedAgent::*;
+        let future: ProtocolVersion = serde_json::from_value(serde_json::json!(2)).unwrap();
+        assert!(future > ProtocolVersion::V1);
+        for agent in [
+            ClaudeAgentAcp,
+            CodexAcp,
+            OpenCode,
+            AoeAgent,
+            Gemini,
+            PiAcp,
+            Other,
+        ] {
+            for protocol in [ProtocolVersion::V0, future] {
+                let err = validate(agent, &init_with(protocol, None)).unwrap_err();
+                assert_eq!(
+                    err.kind(),
+                    "unsupported_protocol_version",
+                    "{agent:?} {protocol:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_protocol_mismatch_stored_before_install_command_still_reads() {
+        let stored = serde_json::json!({
+            "kind": "unsupported_protocol_version",
+            "expected": "ProtocolVersion(1)",
+            "received": "ProtocolVersion(2)",
+        });
+        let detail: StartupErrorDetail =
+            serde_json::from_value(stored).expect("an old event reads");
+        assert_eq!(
+            detail,
+            StartupErrorDetail::UnsupportedProtocolVersion {
+                expected: "ProtocolVersion(1)".into(),
+                received: "ProtocolVersion(2)".into(),
+                install_command: None,
+            }
+        );
+        let written = serde_json::to_value(&detail).expect("serializes");
+        assert!(written.get("install_command").is_none(), "{written}");
+    }
+
+    #[test]
+    fn proxy_compat_accepts_v_prefixed_versions() {
+        let compat = ProxyCompat {
+            agent_names: Vec::new(),
+            version_req: Some(semver::VersionReq::parse(">=1.0.0").unwrap()),
+        };
+        // (reported version, accepted)
+        for (version, ok) in [
+            ("1.2.0", true),
+            ("v1.2.0", true),
+            ("v0.9.0", false),
+            ("vv1.2.0", false),
+        ] {
+            let info = Implementation::new("adapter", version);
+            assert_eq!(compat.check(Some(&info)).is_ok(), ok, "{version}");
         }
     }
 

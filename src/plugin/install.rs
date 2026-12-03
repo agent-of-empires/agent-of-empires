@@ -2228,7 +2228,7 @@ fn confirm_capabilities(
     if !integrations.is_empty() {
         println!("Plugin {id} declares these agent behaviors (commands run as you, unsandboxed):");
         for integration in integrations {
-            for line in super::agent_integration::consent_lines(integration) {
+            for line in super::agent_integration::consent_lines(id, integration) {
                 println!("  {line}");
             }
         }
@@ -3031,6 +3031,7 @@ mod tests {
                 tunnel_url: None,
                 no_tailscale: true,
                 funnel_port: 443,
+                tailnet: false,
                 is_daemon: true,
                 passphrase: None,
                 behind_proxy: false,
@@ -3796,6 +3797,16 @@ mod tests {
         assert_eq!(std::fs::read(&outside_file).unwrap(), b"outside");
     }
 
+    struct RestoreMode(Vec<std::path::PathBuf>);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            for path in &self.0 {
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+    }
+
     #[test]
     fn owned_cleanup_unlinks_legacy_and_internal_links_without_changing_targets() {
         use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
@@ -3803,6 +3814,7 @@ mod tests {
         let outside = fixture.path().join("user-source");
         std::fs::create_dir(&outside).unwrap();
         std::fs::write(outside.join("retained"), b"user bytes").unwrap();
+        let mut restore = RestoreMode(vec![outside.clone()]);
         std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o555)).unwrap();
         let before = std::fs::metadata(&outside).unwrap();
         let legacy = fixture.path().join("legacy-dev");
@@ -3813,6 +3825,8 @@ mod tests {
         std::fs::create_dir(&owned).unwrap();
         std::fs::create_dir(owned.join("nested")).unwrap();
         std::fs::write(owned.join("nested/payload"), b"owned bytes").unwrap();
+        restore.0.push(owned.clone());
+        restore.0.push(owned.join("nested"));
         std::fs::set_permissions(owned.join("nested"), std::fs::Permissions::from_mode(0o555))
             .unwrap();
         symlink(&outside, owned.join("outside")).unwrap();
@@ -3827,7 +3841,6 @@ mod tests {
             std::fs::read(outside.join("retained")).unwrap(),
             b"user bytes"
         );
-        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     async fn readonly_installation_cleanup(case: &str) {
@@ -3851,12 +3864,26 @@ mod tests {
             source.path().join("assets"),
             source.path().join("assets/nested"),
         ];
+        let _restore = RestoreMode(directories.to_vec());
         for directory in &directories {
             std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o555)).unwrap();
         }
         let source_identity = std::fs::metadata(source.path()).unwrap();
         let input = source.path().to_str().unwrap();
         let final_dir = super::super::plugins_dir().unwrap().join(id);
+        let backup = final_dir.with_file_name(format!("{id}.bak"));
+        let _installed = RestoreMode(
+            [&final_dir, &backup]
+                .iter()
+                .flat_map(|tree| {
+                    [
+                        tree.to_path_buf(),
+                        tree.join("assets"),
+                        tree.join("assets/nested"),
+                    ]
+                })
+                .collect(),
+        );
         if case == "failed-install" {
             std::fs::write(
                 &manifest,
@@ -3875,8 +3902,6 @@ mod tests {
                     std::fs::metadata(directory).unwrap().permissions().mode() & 0o777,
                     0o555
                 );
-                std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
-                    .unwrap();
             }
             return;
         }
@@ -3945,9 +3970,6 @@ mod tests {
             b"retained"
         );
         assert!(begin_operation().is_ok());
-        for directory in &directories {
-            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
     }
 
     #[tokio::test]
@@ -4089,6 +4111,7 @@ mod tests {
         let readonly = source.path().join("readonly");
         std::fs::create_dir(&readonly).unwrap();
         std::fs::write(readonly.join("payload"), b"approved").unwrap();
+        let _restore = RestoreMode(vec![readonly.clone()]);
         std::fs::set_permissions(&readonly, std::fs::Permissions::from_mode(0o555)).unwrap();
         let operation = begin_operation().unwrap();
         let prepared = prepare_install(
@@ -4181,7 +4204,6 @@ mod tests {
             std::fs::read(readonly.join("payload")).unwrap(),
             b"approved"
         );
-        std::fs::set_permissions(&readonly, std::fs::Permissions::from_mode(0o700)).unwrap();
         drop(operation);
         assert!(begin_operation().is_ok());
     }

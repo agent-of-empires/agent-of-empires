@@ -1,7 +1,6 @@
 import type { Workspace } from "../../lib/types";
 import {
   sidebarGroupHasLiveWorkspace,
-  UNGROUPED_GROUP_ID,
   type NestedSidebarGroup,
   type SidebarGroup,
   type SidebarWorkspaceView,
@@ -33,13 +32,11 @@ export function makeRowFilter(
 
 type RowFilter = ReturnType<typeof makeRowFilter>;
 
-/** Filters each group's rows and drops groups left empty. Under a repository the ungrouped rows have no header
- *  of their own, so no "Ungrouped" name to match. */
+/** Filters each group's rows and drops groups left empty. A headerless subgroup has no name of its own to match. */
 function filterLevel<G extends SidebarGroup>(groups: G[], keep: RowFilter, ...parentNames: string[]): G[] {
   return groups
     .map((g) => {
-      const names =
-        parentNames.length > 0 && g.id === UNGROUPED_GROUP_ID ? parentNames : [g.displayName, ...parentNames];
+      const names = g.headerless ? parentNames : [g.displayName, ...parentNames];
       return { ...g, workspaces: g.workspaces.filter((v) => keep(v, ...names)) };
     })
     .filter((g) => g.workspaces.length > 0);
@@ -55,27 +52,50 @@ export function filterNested(groups: NestedSidebarGroup[], keep: RowFilter): Nes
     .filter((ng) => ng.subgroups.length > 0);
 }
 
-/** The subgroups the Repository grouping renders: a collapsed repo hides every subgroup under it, and its
- *  ungrouped rows have no header to collapse them. */
-export function visibleSubgroups(groups: NestedSidebarGroup[], expandAll: boolean): SidebarGroup[] {
-  return groups.flatMap((ng) =>
-    expandAll || !ng.repo.collapsed
-      ? ng.subgroups.map((sg) => (sg.id === UNGROUPED_GROUP_ID && sg.collapsed ? { ...sg, collapsed: false } : sg))
-      : [],
+type Session = Workspace["sessions"][number];
+
+/** Sessions of the rows above the footer, as an expanded row lists them (archived and snoozed siblings of a live
+ *  Session included), or only those `keep` accepts. A Groups slice holds only its Group's Sessions, so a workspace
+ *  spanning Groups counts each Session once. */
+export function shownSessionCount(groups: SidebarGroup[], keep: (s: Session) => boolean = () => true): number {
+  return groups.reduce(
+    (n, g) =>
+      n +
+      g.workspaces.reduce(
+        (m, v) => (workspaceIsSunk(v.workspace) ? m : m + v.workspace.sessions.filter(keep).length),
+        0,
+      ),
+    0,
   );
 }
 
+/** The empty filtered list's sentence, naming the filters that are on. */
+export function noMatchSentence(query: string, needsYou: boolean, pluginFilters: boolean): string {
+  const clauses = [
+    ...(query ? [`matches \u201c${query}\u201d`] : []),
+    ...(pluginFilters ? ["passes the plugin filters"] : []),
+  ];
+  if (clauses.length === 0) return needsYou ? "Nothing is waiting for you." : "Nothing matches.";
+  return `${needsYou ? "Nothing waiting for you" : "Nothing"} ${clauses.join(" and ")}.`;
+}
+
+/** The subgroups the Repository grouping renders: a collapsed repo hides every subgroup under it. */
+export function visibleSubgroups(groups: NestedSidebarGroup[], expandAll: boolean): SidebarGroup[] {
+  return groups.flatMap((ng) => (expandAll || !ng.repo.collapsed ? ng.subgroups : []));
+}
+
 /** Footer order: archived rows newest archived first, then snoozed rows soonest wake first, then the rest newest
- *  accessed first. A snooze time is when it wakes, so it never competes with an archive time. */
+ *  accessed first. Trashed sessions do not contribute to the order. */
 function sinkRank(ws: Workspace): [bucket: number, key: number] {
+  const sessions = ws.sessions.filter((s) => s.trashed_at == null);
   const times = (pick: (s: Workspace["sessions"][number]) => string | null | undefined) =>
-    ws.sessions.flatMap((s) => {
+    sessions.flatMap((s) => {
       const ms = Date.parse(pick(s) ?? "");
       return Number.isFinite(ms) ? [ms] : [];
     });
   // An empty list gives -Infinity from max and Infinity from min, so an unparsable time sorts last.
-  if (ws.sessions.some((s) => s.archived_at != null)) return [0, -Math.max(...times((s) => s.archived_at))];
-  if (ws.sessions.some((s) => s.snoozed_until != null)) return [1, Math.min(...times((s) => s.snoozed_until))];
+  if (sessions.some((s) => s.archived_at != null)) return [0, -Math.max(...times((s) => s.archived_at))];
+  if (sessions.some((s) => s.snoozed_until != null)) return [1, Math.min(...times((s) => s.snoozed_until))];
   return [2, -Math.max(...times((s) => s.last_accessed_at))];
 }
 

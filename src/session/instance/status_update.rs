@@ -51,6 +51,15 @@ fn capture_for_status(
     metadata: Option<&tmux::PaneMetadata>,
     lines: usize,
 ) -> String {
+    try_capture_for_status(session, metadata, lines).unwrap_or_default()
+}
+
+/// [`capture_for_status`], with a failed capture told apart from a blank pane.
+fn try_capture_for_status(
+    session: &tmux::Session,
+    metadata: Option<&tmux::PaneMetadata>,
+    lines: usize,
+) -> Option<String> {
     let known = session
         .live_channel_pane(&tmux::TmuxCommandDeadline::new())
         .or_else(|| {
@@ -61,7 +70,67 @@ fn capture_for_status(
     known
         .and_then(|pane_id| session.capture_pane_at(&pane_id, lines))
         .or_else(|| session.capture_first_pane(lines))
-        .unwrap_or_default()
+}
+
+/// One read of the hook file, taken at `read_at`.
+#[derive(Debug, Clone, Copy)]
+struct HookRead {
+    status: Status,
+    modified: Option<std::time::SystemTime>,
+    read_at: std::time::SystemTime,
+}
+
+impl HookRead {
+    fn load(instance_id: &str) -> Option<Self> {
+        let (status, modified) = crate::hooks::read_hook_observation(instance_id)?;
+        Some(Self {
+            status,
+            modified,
+            read_at: std::time::SystemTime::now(),
+        })
+    }
+
+    fn observation(self) -> tmux::detect::HookObservation {
+        tmux::detect::HookObservation {
+            status: self.status,
+            age: self
+                .modified
+                .and_then(|modified| self.read_at.duration_since(modified).ok()),
+        }
+    }
+
+    fn stamp(self, detector: Option<usize>) -> Option<HookStamp> {
+        Some(HookStamp {
+            status: self.status,
+            modified: self.modified?,
+            read_at: self.read_at,
+            detector,
+        })
+    }
+}
+
+/// Whether the hook evidence is unchanged since `last`: the same write, and no
+/// manifest age bound crossed since it was read, under the same detector.
+fn hook_reusable(
+    hook: Option<HookRead>,
+    last: Option<HookStamp>,
+    detector: Option<usize>,
+    bounds: impl IntoIterator<Item = std::time::Duration>,
+) -> bool {
+    let Some(hook) = hook else {
+        return last.is_none();
+    };
+    let (Some(modified), Some(last)) = (hook.modified, last) else {
+        return false;
+    };
+    last.detector == detector
+        && last.status == hook.status
+        && last.modified == modified
+        && hook.read_at >= last.read_at
+        && !bounds.into_iter().any(|bound| {
+            let crossing = modified + bound;
+            crossing > last.read_at && crossing <= hook.read_at
+        })
 }
 
 /// Whether this poll can reuse the last verdict instead of capturing the pane.
@@ -69,19 +138,19 @@ fn skip_capture(
     activity: Option<i64>,
     last_activity: Option<i64>,
     last_capture_second: Option<i64>,
-    has_hook: bool,
+    hook_reusable: bool,
     pending: bool,
-    observation_key: Option<tmux::ObservationKey>,
-    last_observation_key: Option<tmux::ObservationKey>,
+    observation: (Option<tmux::ObservationKey>, u64),
+    last_observation: (Option<tmux::ObservationKey>, u64),
 ) -> bool {
     let Some(activity) = activity else {
         return false;
     };
     Some(activity) == last_activity
         && last_capture_second.is_some_and(|taken| taken > activity)
-        && !has_hook
+        && hook_reusable
         && !pending
-        && observation_key == last_observation_key
+        && observation == last_observation
 }
 
 /// How long a `running` hook write keeps its authority for an agent that is still on a hand-written
@@ -456,6 +525,7 @@ impl Instance {
                     self.detection.activity = None;
                     self.detection.captured_at = None;
                     self.detection.observation_key = None;
+                    self.detection.hook = None;
                     self.detection.ended = false;
                 }
             }
@@ -486,6 +556,7 @@ impl Instance {
             self.detection.activity = None;
             self.detection.captured_at = None;
             self.detection.observation_key = None;
+            self.detection.hook = None;
             self.detection.ended = false;
             self.detection.rule = Some(if reported {
                 crate::plugin::agent_integration::OWNED_RULE
@@ -507,6 +578,8 @@ impl Instance {
             return;
         }
 
+        // Read before the identities below, so an install landing mid-poll forces the next capture.
+        let rules_generation = tmux::status_rules::generation();
         // Two detection identities: hooks are installed for (and must be interpreted by) the
         // `agent_detect_as` alias when one is set, so hook reconciliation keeps the alias identity.
         let hook_alias = tmux::status_rules::effective_detect_as(
@@ -522,11 +595,7 @@ impl Instance {
         let pane_tool =
             tmux::status_rules::detection_tool(&self.source_profile, &self.tool, &self.detect_as);
 
-        let hook =
-            crate::hooks::read_hook_status(&self.id).map(|status| tmux::detect::HookObservation {
-                status,
-                age: crate::hooks::read_hook_status_age(&self.id),
-            });
+        let hook = HookRead::load(&self.id);
 
         // A dead pane outranks every other signal, and only for a session that
         // reported hooks at all: a hookless agent's pane is allowed to end.
@@ -544,15 +613,16 @@ impl Instance {
             self.update_status_from_manifest(
                 &session,
                 metadata,
-                &agent,
-                &rules_tool,
+                (&agent, &rules_tool),
                 hook,
                 is_dead,
+                rules_generation,
             );
             return;
         }
 
         // Agents still on hand-written detectors: the hook file decides.
+        let hook = hook.map(HookRead::observation);
         let hook =
             hook.filter(|_| !tmux::status_rules::has_rules(&self.source_profile, &pane_tool));
         if let Some(hook) = hook {
@@ -661,13 +731,19 @@ impl Instance {
     }
 
     /// What the agent's input box in `pane` holds, read through its detection manifest. A pane
-    /// that cannot be captured, or an agent with no `[input_line]` table, is `Unknown`.
-    pub(crate) fn input_line_in(&self, session: &tmux::Session, pane: &str) -> tmux::InputLine {
+    /// that cannot be captured within `deadline`, or an agent with no `[input_line]` table, is
+    /// `Unknown`.
+    pub(crate) fn input_line_in(
+        &self,
+        session: &tmux::Session,
+        pane: &str,
+        deadline: &tmux::TmuxCommandDeadline,
+    ) -> tmux::InputLine {
         let tool = self.input_line_tool();
         if !tmux::detect::has_input_line(&tool) {
             return tmux::InputLine::Unknown;
         }
-        let Ok(capture) = session.try_capture_pane_in(pane, 0) else {
+        let Ok(capture) = session.try_capture_pane_in_with(pane, 0, deadline) else {
             return tmux::InputLine::Unknown;
         };
         #[cfg(test)]
@@ -707,8 +783,10 @@ impl Instance {
         #[cfg(test)]
         tmux::test_helpers::record_input_wait_deadline(pane, deadline);
         let mut drafted = false;
+        // The first read always gets a full command timeout, so a zero budget still reads once.
+        let mut read = tmux::TmuxCommandDeadline::new();
         loop {
-            match self.input_line_in(session, pane) {
+            match self.input_line_in(session, pane, &read) {
                 tmux::InputLine::Empty => return !drafted || std::time::Instant::now() < deadline,
                 tmux::InputLine::Unknown if !drafted => return true,
                 tmux::InputLine::Unknown => {}
@@ -728,6 +806,7 @@ impl Instance {
             if std::time::Instant::now() >= deadline {
                 return false;
             }
+            read = tmux::TmuxCommandDeadline::until(deadline);
         }
     }
 
@@ -883,10 +962,10 @@ impl Instance {
         &mut self,
         session: &tmux::Session,
         metadata: Option<&tmux::PaneMetadata>,
-        agent: &str,
-        rules_tool: &str,
-        hook: Option<tmux::detect::HookObservation>,
+        (agent, rules_tool): (&str, &str),
+        hook: Option<HookRead>,
         is_dead: bool,
+        rules_generation: u64,
     ) {
         // An edited command can make a named remedy stale, or due again, without moving the
         // screen, so this runs before the returns below that reuse or keep the last verdict.
@@ -912,16 +991,29 @@ impl Instance {
         };
         let live_owned =
             !policy.observe_ownership || self.live_pane_owned(session, metadata, None, is_dead);
-        let observation = tmux::Observation::new(osc_title, hook, live_owned);
+        let observation =
+            tmux::Observation::new(osc_title, hook.map(HookRead::observation), live_owned);
         let observation_key = plan.observation_key(&observation);
+        // Configured rules never reuse a hook stamp, so removing them recaptures.
+        let hook_stamp = hook
+            .and_then(|hook| hook.stamp(plan.detector_id()))
+            .filter(|_| !plan.uses_configured_rules());
         let screen_unchanged = skip_capture(
             activity,
             self.detection.activity,
             self.detection.captured_at,
-            hook.is_some(),
+            hook_reusable(
+                hook,
+                self.detection.hook,
+                plan.detector_id(),
+                plan.hook_age_bounds(),
+            ) && !(hook.is_some() && plan.uses_configured_rules()),
             self.detection.pending.is_some(),
-            observation_key,
-            self.detection.observation_key,
+            (observation_key, rules_generation),
+            (
+                self.detection.observation_key,
+                self.detection.rules_generation,
+            ),
         );
 
         if screen_unchanged {
@@ -933,7 +1025,11 @@ impl Instance {
 
         // Stamped before the capture, never after.
         let captured_at = Timestamp::now().as_unix_secs();
-        let pane_content = capture_for_status(session, metadata, policy.scope.lines());
+        let captured = try_capture_for_status(session, metadata, policy.scope.lines());
+        // A failed capture must not stamp the hook, or the next poll skips the retry.
+        let hook_stamp = captured.as_ref().and(hook_stamp);
+        let capture_ok = captured.is_some();
+        let pane_content = captured.unwrap_or_default();
         let clean = tmux::utils::strip_ansi(&pane_content);
         let detection = plan.detect(&clean, &observation);
 
@@ -944,6 +1040,10 @@ impl Instance {
             self.detection.captured_at = Some(captured_at);
             self.detection.rule = Some(detection.rule);
             self.detection.observation_key = observation_key;
+            if capture_ok {
+                self.detection.rules_generation = rules_generation;
+            }
+            self.detection.hook = hook_stamp;
             return;
         };
 
@@ -992,6 +1092,10 @@ impl Instance {
         self.detection.captured_at = Some(captured_at);
         self.detection.rule = Some(detection.rule);
         self.detection.observation_key = observation_key;
+        if capture_ok {
+            self.detection.rules_generation = rules_generation;
+        }
+        self.detection.hook = hook_stamp;
         tracing::trace!(target: "session.store",
             "status '{}': manifest rule={} candidate={:?} visible={} -> {:?}",
             self.title, detection.rule, candidate, detection.visible, self.status);
@@ -1068,27 +1172,411 @@ mod tests {
 
     #[test]
     fn skip_capture_requires_an_unchanged_pane_captured_past_its_activity_second() {
-        // (activity, last activity, last capture second, has hook, pending) -> skip
+        // (activity, last activity, last capture second, hook reusable, pending) -> skip
         for (args, skip) in [
-            ((Some(100), Some(100), Some(101), false, false), true),
+            ((Some(100), Some(100), Some(101), true, false), true),
             // A pending proposal must be resolved by a capture, not skipped past.
-            ((Some(100), Some(100), Some(101), false, true), false),
-            ((Some(100), Some(100), Some(101), true, false), false),
-            ((Some(101), Some(100), Some(102), false, false), false),
-            ((None, None, Some(101), false, false), false),
-            ((Some(100), None, Some(101), false, false), false),
+            ((Some(100), Some(100), Some(101), true, true), false),
+            ((Some(100), Some(100), Some(101), false, false), false),
+            ((Some(101), Some(100), Some(102), true, false), false),
+            ((None, None, Some(101), true, false), false),
+            ((Some(100), None, Some(101), true, false), false),
             // A capture inside or before the activity second proves nothing (#3624).
-            ((Some(100), Some(100), Some(100), false, false), false),
-            ((Some(100), Some(100), Some(99), false, false), false),
-            ((Some(100), Some(100), None, false, false), false),
+            ((Some(100), Some(100), Some(100), true, false), false),
+            ((Some(100), Some(100), Some(99), true, false), false),
+            ((Some(100), Some(100), None, true, false), false),
         ] {
             let (activity, last, taken, hook, pending) = args;
             assert_eq!(
-                skip_capture(activity, last, taken, hook, pending, None, None),
+                skip_capture(activity, last, taken, hook, pending, (None, 0), (None, 0)),
                 skip,
                 "{args:?}"
             );
         }
+    }
+
+    #[test]
+    fn skip_capture_refuses_a_verdict_from_an_earlier_rules_generation() {
+        for (generation, last, skip) in [(3, 3, true), (4, 3, false)] {
+            assert_eq!(
+                skip_capture(
+                    Some(100),
+                    Some(100),
+                    Some(101),
+                    true,
+                    false,
+                    (None, generation),
+                    (None, last)
+                ),
+                skip,
+                "{last} -> {generation}"
+            );
+        }
+    }
+
+    #[test]
+    fn hook_reusable_only_when_the_same_write_has_crossed_no_age_bound() {
+        use std::time::{Duration, SystemTime};
+        let secs = Duration::from_secs;
+        let t0 = SystemTime::UNIX_EPOCH + secs(1_000_000);
+        let stamp = |status, modified, read_at| HookStamp {
+            status,
+            modified,
+            read_at,
+            detector: Some(1),
+        };
+        let read = |status, modified, read_at| HookRead {
+            status,
+            modified,
+            read_at,
+        };
+        let last = stamp(Status::Running, t0, t0 + secs(5));
+        let bounds = [secs(30), secs(900)];
+        for (case, hook, last, want) in [
+            (
+                "unchanged",
+                Some(read(Status::Running, Some(t0), t0 + secs(10))),
+                Some(last),
+                true,
+            ),
+            (
+                "rewritten",
+                Some(read(Status::Running, Some(t0 + secs(7)), t0 + secs(10))),
+                Some(last),
+                false,
+            ),
+            (
+                "same status rewritten",
+                Some(read(Status::Running, Some(t0 + secs(1)), t0 + secs(10))),
+                Some(last),
+                false,
+            ),
+            (
+                "clock stepped back",
+                Some(read(Status::Running, Some(t0), t0 + secs(2))),
+                Some(last),
+                false,
+            ),
+            (
+                "status changed",
+                Some(read(Status::Idle, Some(t0), t0 + secs(10))),
+                Some(last),
+                false,
+            ),
+            (
+                "first bound crossed",
+                Some(read(Status::Running, Some(t0), t0 + secs(31))),
+                Some(last),
+                false,
+            ),
+            (
+                "first bound hit exactly",
+                Some(read(Status::Running, Some(t0), t0 + secs(30))),
+                Some(last),
+                false,
+            ),
+            (
+                "bound already crossed at the last read",
+                Some(read(Status::Running, Some(t0), t0 + secs(40))),
+                Some(stamp(Status::Running, t0, t0 + secs(35))),
+                true,
+            ),
+            (
+                "second bound crossed",
+                Some(read(Status::Running, Some(t0), t0 + secs(901))),
+                Some(stamp(Status::Running, t0, t0 + secs(35))),
+                false,
+            ),
+            (
+                "no mtime",
+                Some(read(Status::Running, None, t0 + secs(10))),
+                Some(last),
+                false,
+            ),
+            (
+                "no previous stamp",
+                Some(read(Status::Running, Some(t0), t0 + secs(10))),
+                None,
+                false,
+            ),
+            ("no hook, none before", None, None, true),
+            ("hook removed", None, Some(last), false),
+        ] {
+            assert_eq!(hook_reusable(hook, last, Some(1), bounds), want, "{case}");
+        }
+        assert!(
+            !hook_reusable(
+                Some(read(Status::Running, Some(t0), t0 + secs(10))),
+                Some(last),
+                Some(2),
+                bounds
+            ),
+            "detector changed"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn unchanged_hooked_session_costs_no_capture_until_the_hook_is_rewritten() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut inst = Instance::new("aoe_test_5788_hook_skip", "/tmp");
+        inst.tool = "claude".into();
+        inst.view = crate::session::View::Terminal;
+        let name = tmux::Session::generate_name(&inst.id, &inst.title);
+        let cache = crate::tmux::SessionCacheGuard::capture();
+        cache.force_present(&[name.as_str()]);
+        if !tmux_available() {
+            eprintln!("skipping: tmux not available");
+            return;
+        }
+        let _pane = spawn_pane(&name, "sleep 300");
+        let metadata = agent_pane_metadata("claude", Some(100));
+        write_hook_status(&inst.id, "idle");
+
+        let poll_forks = |inst: &mut Instance| {
+            let _ = crate::tmux::fork_probe::take();
+            let _probe = crate::tmux::fork_probe::arm();
+            inst.update_status_with_metadata(Some(&metadata), None);
+            crate::tmux::fork_probe::take()
+        };
+
+        assert!(poll_forks(&mut inst) > 0, "the first poll captures");
+        assert_eq!(poll_forks(&mut inst), 0, "an unchanged hook and screen");
+        assert_eq!(poll_forks(&mut inst), 0, "and again");
+
+        let status = crate::hooks::hook_status_dir(&inst.id)
+            .expect("hook dir")
+            .join("status");
+        std::fs::File::options()
+            .write(true)
+            .open(&status)
+            .and_then(|file| {
+                file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(5))
+            })
+            .expect("rewrite the hook mtime");
+        assert!(poll_forks(&mut inst) > 0, "a hook write captures");
+        assert_eq!(poll_forks(&mut inst), 0, "once");
+
+        crate::hooks::cleanup_hook_status_dir(&inst.id);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn alias_only_detector_swap_recaptures_a_hooked_session() {
+        const PROFILE: &str = "hooked-alias-swap-recapture-test";
+        let install_alias = |target: &str| {
+            let mut config = crate::session::Config::default();
+            config
+                .session
+                .agent_detect_as
+                .insert("claude".to_string(), target.to_string());
+            crate::tmux::status_rules::install_from_config(PROFILE, &config);
+        };
+        let _registry = crate::tmux::status_rules::ProfileRegistryGuard::take(PROFILE);
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut inst = Instance::new("aoe_test_hook_alias_swap", "/tmp");
+        inst.tool = "claude".into();
+        inst.source_profile = PROFILE.to_string();
+        inst.view = crate::session::View::Terminal;
+        let name = tmux::Session::generate_name(&inst.id, &inst.title);
+        let cache = crate::tmux::SessionCacheGuard::capture();
+        cache.force_present(&[name.as_str()]);
+        if !tmux_available() {
+            eprintln!("skipping: tmux not available");
+            return;
+        }
+        let _pane = spawn_pane(
+            &name,
+            "printf '\\342\\234\\266 Working\\342\\200\\246\\n'; sleep 300",
+        );
+        assert!(wait_for_pane(&name, "Working"));
+        let metadata = agent_pane_metadata("claude", Some(100));
+        write_hook_status(&inst.id, "idle");
+
+        let poll_forks = |inst: &mut Instance| {
+            let _ = crate::tmux::fork_probe::take();
+            let _probe = crate::tmux::fork_probe::arm();
+            inst.update_status_with_metadata(Some(&metadata), None);
+            crate::tmux::fork_probe::take()
+        };
+
+        install_alias("claude");
+        assert!(poll_forks(&mut inst) > 0, "the first poll captures");
+        assert_eq!(poll_forks(&mut inst), 0, "an unchanged hook and screen");
+        assert_eq!(inst.status, Status::Running);
+
+        install_alias("codex");
+        assert!(poll_forks(&mut inst) > 0, "an alias edit recaptures");
+        // A move to Idle is proposed first and published by the next agreeing poll.
+        assert!(poll_forks(&mut inst) > 0, "the proposal is confirmed");
+        assert_eq!(inst.status, Status::Idle, "the new detector decides");
+        assert_eq!(poll_forks(&mut inst), 0, "and the new verdict is reused");
+
+        crate::hooks::cleanup_hook_status_dir(&inst.id);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn hooked_session_with_configured_rules_recaptures_every_poll() {
+        use crate::agents::HookStatus;
+        const PROFILE: &str = "hooked-configured-rules-recapture-test";
+        let rule = |status| {
+            vec![crate::session::config::StatusRule {
+                status,
+                contains: Some("rules-marker".to_string()),
+                regex: None,
+            }]
+        };
+        let _registry = install_status_rules(PROFILE, "claude", rule(HookStatus::Running));
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut inst = Instance::new("aoe_test_hook_rules_recapture", "/tmp");
+        inst.tool = "claude".into();
+        inst.source_profile = PROFILE.to_string();
+        inst.view = crate::session::View::Terminal;
+        let name = tmux::Session::generate_name(&inst.id, &inst.title);
+        let cache = crate::tmux::SessionCacheGuard::capture();
+        cache.force_present(&[name.as_str()]);
+        if !tmux_available() {
+            eprintln!("skipping: tmux not available");
+            return;
+        }
+        let _pane = spawn_pane(&name, "echo rules-marker; sleep 300");
+        assert!(wait_for_pane(&name, "rules-marker"));
+        let metadata = agent_pane_metadata("claude", Some(100));
+        write_hook_status(&inst.id, "idle");
+
+        let poll_forks = |inst: &mut Instance| {
+            let _ = crate::tmux::fork_probe::take();
+            let _probe = crate::tmux::fork_probe::arm();
+            inst.update_status_with_metadata(Some(&metadata), None);
+            crate::tmux::fork_probe::take()
+        };
+
+        for poll in ["first", "unchanged", "unchanged again"] {
+            assert!(poll_forks(&mut inst) > 0, "{poll} poll recaptures");
+        }
+        assert_eq!(inst.status, Status::Running);
+
+        let _edited = install_status_rules(PROFILE, "claude", rule(HookStatus::Waiting));
+        assert!(poll_forks(&mut inst) > 0, "a rule edit recaptures");
+        assert_eq!(inst.status, Status::Waiting);
+
+        let _removed = install_status_rules(PROFILE, "claude", Vec::new());
+        assert!(poll_forks(&mut inst) > 0, "removing the rules recaptures");
+        assert_eq!(inst.status, Status::Idle);
+
+        crate::hooks::cleanup_hook_status_dir(&inst.id);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn hookless_session_with_configured_rules_recaptures_after_a_rule_install() {
+        use crate::agents::HookStatus;
+        const PROFILE: &str = "hookless-configured-rules-recapture-test";
+        let rule = |status| {
+            vec![crate::session::config::StatusRule {
+                status,
+                contains: Some("rules-marker".to_string()),
+                regex: None,
+            }]
+        };
+        let _registry = install_status_rules(PROFILE, "claude", rule(HookStatus::Waiting));
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut inst = Instance::new("aoe_test_6228_hookless_rules", "/tmp");
+        inst.tool = "claude".into();
+        inst.source_profile = PROFILE.to_string();
+        inst.view = crate::session::View::Terminal;
+        let name = tmux::Session::generate_name(&inst.id, &inst.title);
+        let cache = crate::tmux::SessionCacheGuard::capture();
+        cache.force_present(&[name.as_str()]);
+        if !tmux_available() {
+            eprintln!("skipping: tmux not available");
+            return;
+        }
+        let _pane = spawn_pane(&name, "echo rules-marker; sleep 300");
+        assert!(wait_for_pane(&name, "rules-marker"));
+        let metadata = agent_pane_metadata("claude", Some(100));
+
+        let poll_forks = |inst: &mut Instance| {
+            let _ = crate::tmux::fork_probe::take();
+            let _probe = crate::tmux::fork_probe::arm();
+            inst.update_status_with_metadata(Some(&metadata), None);
+            crate::tmux::fork_probe::take()
+        };
+
+        assert!(poll_forks(&mut inst) > 0, "first poll captures");
+        assert_eq!(
+            poll_forks(&mut inst),
+            0,
+            "an unchanged pane reuses the verdict"
+        );
+        assert_eq!(inst.status, Status::Waiting);
+
+        let _edited = install_status_rules(PROFILE, "claude", rule(HookStatus::Error));
+        assert!(poll_forks(&mut inst) > 0, "a rule edit recaptures");
+        assert_eq!(inst.status, Status::Error);
+        assert_eq!(poll_forks(&mut inst), 0, "and the new verdict is reused");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn failed_capture_under_configured_rules_is_retried_on_the_next_poll() {
+        use crate::agents::HookStatus;
+        const PROFILE: &str = "failed-capture-rules-retry-test";
+        let _registry = install_status_rules(
+            PROFILE,
+            "claude",
+            vec![crate::session::config::StatusRule {
+                status: HookStatus::Running,
+                contains: Some("rules-marker".to_string()),
+                regex: None,
+            }],
+        );
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut inst = Instance::new("aoe_test_6228_failed_capture", "/tmp");
+        inst.tool = "claude".into();
+        inst.source_profile = PROFILE.to_string();
+        inst.view = crate::session::View::Terminal;
+        let name = tmux::Session::generate_name(&inst.id, &inst.title);
+        let cache = crate::tmux::SessionCacheGuard::capture();
+        cache.force_present(&[name.as_str()]);
+        let metadata = agent_pane_metadata("claude", Some(100));
+
+        for poll in ["first", "unchanged"] {
+            let _ = crate::tmux::fork_probe::take();
+            let _probe = crate::tmux::fork_probe::arm();
+            inst.update_status_with_metadata(Some(&metadata), None);
+            assert!(
+                crate::tmux::fork_probe::take() > 0,
+                "{poll} poll recaptures after a failed capture"
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn failed_capture_of_hooked_session_is_retried_on_the_next_poll() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut inst = Instance::new("aoe_test_5788_hook_retry", "/tmp");
+        inst.tool = "claude".into();
+        inst.view = crate::session::View::Terminal;
+        let name = tmux::Session::generate_name(&inst.id, &inst.title);
+        let cache = crate::tmux::SessionCacheGuard::capture();
+        cache.force_present(&[name.as_str()]);
+        let metadata = agent_pane_metadata("claude", Some(100));
+        write_hook_status(&inst.id, "idle");
+
+        for poll in ["first", "unchanged"] {
+            let _ = crate::tmux::fork_probe::take();
+            let _probe = crate::tmux::fork_probe::arm();
+            inst.update_status_with_metadata(Some(&metadata), None);
+            assert!(
+                crate::tmux::fork_probe::take() > 0,
+                "{poll} poll recaptures after a failed capture"
+            );
+        }
+
+        crate::hooks::cleanup_hook_status_dir(&inst.id);
     }
 
     #[test]
@@ -1119,10 +1607,10 @@ mod tests {
                     Some(100),
                     Some(100),
                     Some(101),
+                    true,
                     false,
-                    false,
-                    current,
-                    previous
+                    (current, 0),
+                    (previous, 0)
                 ),
                 skip,
                 "{previous:?} -> {current:?}",
@@ -1444,16 +1932,6 @@ mod tests {
         assert_eq!(inst.live_status_baseline, Some(Status::Idle));
     }
 
-    struct KillTmuxOnDrop(String);
-
-    impl Drop for KillTmuxOnDrop {
-        fn drop(&mut self) {
-            let _ = crate::tmux::tmux_command()
-                .args(["kill-session", "-t", &self.0])
-                .output();
-        }
-    }
-
     fn tmux_available() -> bool {
         crate::tmux::tmux_command()
             .arg("-V")
@@ -1467,8 +1945,8 @@ mod tests {
     }
 
     /// Start a detached 120x40 tmux session running `launch`; killed when the guard drops.
-    fn spawn_pane(name: &str, launch: &str) -> KillTmuxOnDrop {
-        let guard = KillTmuxOnDrop(name.to_string());
+    fn spawn_pane(name: &str, launch: &str) -> crate::tmux::test_helpers::TmuxTestSession {
+        let guard = crate::tmux::test_helpers::TmuxTestSession::from_name(name);
         let mut args = [
             "new-session",
             "-d",
@@ -1484,6 +1962,9 @@ mod tests {
         .map(str::to_owned)
         .collect();
         tmux::utils::append_pane_base_index_args(&mut args, name);
+        let _diag =
+            crate::test_diag::on_panic("spawn_pane", crate::tmux::test_helpers::server_state);
+        crate::tmux::test_helpers::settle_server();
         let created = crate::tmux::tmux_command()
             .args(args)
             .output()
@@ -1911,6 +2392,7 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
     /// A Terminal row whose command picks its own conversation beside AoE's can never start again,
     /// so a gone or ended pane says what happened to it and how to fix the command (#5829).
     #[test]
+    #[serial_test::serial]
     #[serial_test::serial(hook_base)]
     fn an_ended_pane_whose_restart_is_refused_names_the_remedy() {
         let (_base, _path, _tmp) = crate::hooks::test_support::BaseGuard::ready();

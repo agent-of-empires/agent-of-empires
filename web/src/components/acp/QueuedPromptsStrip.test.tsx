@@ -53,6 +53,46 @@ function renderWithProfile(
 }
 
 describe("QueuedPromptsStrip", () => {
+  it("says how to edit a queued message under the rows", () => {
+    renderWithProfile("claude", [mk("a", "hello")]);
+    expect(screen.getByTestId("queued-strip-edit-hint").textContent).toBe(
+      "Click the message to edit, or press ↑ in an empty composer. Enter saves, Esc cancels.",
+    );
+    // The tooltip stays for a pointer.
+    expect(screen.getByRole("button", { name: "hello" }).getAttribute("title")).toBe("Click to edit");
+  });
+
+  // jsdom has no layout, so this checks the box classes; the mocked spec measures the rendered box.
+  it("gives every row control a box of at least 32px", () => {
+    const box = (el: HTMLElement) => {
+      const classes = el.className.split(/\s+/);
+      return classes.includes("min-h-8") && classes.includes("min-w-8");
+    };
+    const reason = (action: QueuedReason["action"]): QueuedReason => ({
+      label: "Queued",
+      reason: "x",
+      action,
+      soloAction: action,
+    });
+    const cases: [string, Parameters<typeof renderWithProfile>[2]][] = [
+      ["Send now", {}],
+      ["Stop and send", { reason: reason("stopAndSend"), onStopTurn: () => {} }],
+      ["Start and send", { reason: reason("startAndSend"), onStartAndSend: () => {} }],
+      ["Send now, unavailable", { canSendNow: false }],
+      ["Stop and send, unavailable", { reason: reason("stopAndSend"), onStopTurn: () => {}, canSendNow: false }],
+      ["Start and send, blocked", { reason: reason("startAndSend"), onStartAndSend: () => {}, blockedReason: "why" }],
+    ];
+    for (const [label, opts] of cases) {
+      renderWithProfile("claude", [mk("a", "hello")], opts);
+      const drop = screen.getByTitle("Drop this queued message");
+      expect([label, box(screen.getByTestId("queued-send-now")), box(drop)]).toEqual([label, true, true]);
+      cleanup();
+    }
+    renderWithProfile("claude", [mk("a", "hello")]);
+    fireEvent.click(screen.getByRole("button", { name: "hello" }));
+    expect(box(screen.getByTitle("Save (Enter)"))).toBe(true);
+  });
+
   it.each<[string, QueuedPrompt[], string]>([
     // The Daemon holds confirmed rows, so they send with no tab open.
     ["Daemon-held rows", [mk("a", "hello")], "Sends when Codex is free, even if you close this tab."],

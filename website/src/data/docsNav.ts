@@ -66,6 +66,7 @@ export const docsNav: NavSection[] = [
       { title: "HTTP API Reference", href: "/docs/api/" },
       { title: "Telemetry", href: "/docs/telemetry/" },
       { title: "Configuration", href: "/docs/guides/configuration/" },
+      { title: "Upgrades and Recovery", href: "/docs/upgrading/" },
       { title: "Plugins", href: "/docs/plugins/" },
       { title: "Plugin API Reference", href: "/docs/plugin-api/" },
     ],

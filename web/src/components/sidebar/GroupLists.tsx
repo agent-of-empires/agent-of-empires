@@ -78,6 +78,7 @@ function GroupHeader({
   return (
     <SidebarGroupHeader
       group={{ ...full, collapsed: !expanded }}
+      rows={visible}
       hasActiveChild={!expanded && containsActive(visible, ctx.displayedActiveId, ctx.displayedActiveSessionId)}
       onClick={() => !ctx.hasFilter && onToggle()}
       onArchiveAll={locked ? undefined : () => ctx.onArchiveGroup(full)}
@@ -257,7 +258,7 @@ export function NestedGroupList({
     const repoRows = rowsId(`repo:${encodeURIComponent(repo.id)}`);
     const fullSubgroups = fullGroups.find((n) => n.repo.id === repo.id)?.subgroups ?? [];
     const shown = subgroups.filter(sidebarGroupHasLiveWorkspace);
-    const named = shown.filter((sg) => sg.id !== UNGROUPED_GROUP_ID);
+    const named = shown.filter((sg) => !sg.headerless);
     // Every id part is encoded, top level included, so `::` is only ever the separator.
     const subgroupId = (sg: SidebarGroup) =>
       `repo:${encodeURIComponent(repo.id)}::${encodeURIComponent(sg.groupPath ?? "")}`;
@@ -277,9 +278,9 @@ export function NestedGroupList({
           {(ctx.hasFilter || !repo.collapsed) && (
             <>
               {shown
-                .filter((sg) => sg.id === UNGROUPED_GROUP_ID)
+                .filter((sg) => sg.headerless)
                 .map((sg) => (
-                  <SortableRows key={`${repo.id}::`} ctx={ctx} group={sg} drag={drag} />
+                  <SortableRows key={subgroupId(sg)} ctx={ctx} group={sg} drag={drag} />
                 ))}
               <SortableContext items={named.map(subgroupId)} strategy={verticalListSortingStrategy}>
                 {named.map((sg) => {

@@ -70,6 +70,10 @@ pub const BUNDLED_ADAPTERS: &[BundledAdapter] = &[
                 "src/transcript.ts",
                 include_bytes!("../../acp-worker/aoe-agent/src/transcript.ts"),
             ),
+            (
+                "src/aoeMeta.ts",
+                include_bytes!("../../acp-worker/aoe-agent/src/aoeMeta.ts"),
+            ),
         ],
         entry: Some("src/index.ts"),
     },
@@ -455,6 +459,32 @@ pub(crate) mod test_fixtures {
 mod tests {
     use super::test_fixtures::{touch_bin, write_digest};
     use super::*;
+
+    #[test]
+    fn aoe_agent_embeds_its_whole_src_dir_and_resolves_its_imports() {
+        let adapter = lookup(crate::acp::install_hints::AOE_AGENT_BINARY).unwrap();
+        let embedded: std::collections::BTreeSet<String> =
+            adapter.sources.iter().map(|(p, _)| p.to_string()).collect();
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("acp-worker/aoe-agent/src");
+        let on_disk: std::collections::BTreeSet<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| format!("src/{}", e.unwrap().file_name().to_string_lossy()))
+            .collect();
+        assert_eq!(embedded, on_disk, "embedded sources differ from src/");
+
+        for (path, bytes) in adapter.sources {
+            for line in std::str::from_utf8(bytes).unwrap().lines() {
+                let Some(rest) = line.split(" from \"./").nth(1) else {
+                    continue;
+                };
+                let target = format!("src/{}", rest.split('"').next().unwrap());
+                assert!(
+                    embedded.contains(&target),
+                    "{path} imports missing {target}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn installation_is_current_requires_matching_digest_and_binary() {

@@ -148,6 +148,7 @@ impl Failure {
             Self::Worker(WorkerRequestError::MethodNotFound) => "method_not_found",
             Self::Worker(WorkerRequestError::Rejected) => "rejected",
             Self::Worker(WorkerRequestError::Superseded) => "superseded",
+            Self::Worker(WorkerRequestError::QueueFull) => "queue_full",
             Self::TooLarge => "too_large",
             Self::Malformed => "malformed",
             Self::Cancelled => "cancelled",
@@ -349,7 +350,7 @@ mod tests {
             Vec::new(),
             token.map(str::to_string),
             |state| {
-                state.web_config.mcp_enabled = true;
+                state.mcp_config.enabled = true;
                 state.mcp_session_secret = Some(secret.clone());
                 configure(state);
             },
@@ -856,7 +857,7 @@ mod tests {
             assert_eq!(status, want, "{uri}");
         }
 
-        // `web.mcp_enabled` off: the plugin endpoint is served while the secret exists, `/mcp`
+        // `mcp.enabled` off: the plugin endpoint is served while the secret exists, `/mcp`
         // is not, and the plain session credential authenticates nothing.
         let unmounted = if cfg!(feature = "web") {
             StatusCode::METHOD_NOT_ALLOWED
@@ -866,7 +867,7 @@ mod tests {
         let inst = live_session();
         let id = inst.id.clone();
         let (state, secret) = build_state_with(vec![inst], Some(TOKEN), |state| {
-            state.web_config.mcp_enabled = false;
+            state.mcp_config.enabled = false;
         });
         let off = test_support::build_router_for_test(state);
         let derived = secret.plugin_server_credential_for("acme.serve", "srv", &id);
@@ -909,7 +910,7 @@ mod tests {
 
         // Neither `/mcp` nor a serving plugin: no secret, nothing mounted.
         let (state, _) = build_state_with(vec![], Some(TOKEN), |state| {
-            state.web_config.mcp_enabled = false;
+            state.mcp_config.enabled = false;
             state.mcp_session_secret = None;
         });
         let none = test_support::build_router_for_test(state);
@@ -1302,6 +1303,10 @@ mod tests {
                 Box::new(|| Err(WorkerRequestError::Superseded)),
             ),
             ("gone", Box::new(|| Err(WorkerRequestError::WorkerGone))),
+            (
+                "queue full",
+                Box::new(|| Err(WorkerRequestError::QueueFull)),
+            ),
             (
                 "too large",
                 Box::new(move || {

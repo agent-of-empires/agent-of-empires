@@ -406,7 +406,7 @@ pub(crate) enum CaptureContext {
 }
 
 use super::{Instance, ManagedResumeCause, ResumeIntent};
-use crate::agents::{AgentDef, AGENTS};
+use crate::agents::AgentDef;
 use crate::session::fork::ForkParentRef;
 use anyhow::{bail, Context, Result};
 
@@ -1893,11 +1893,7 @@ impl Instance {
         // A declaration for this tool hides the bundled fallback from listings,
         // but a session stored with the fallback's own command still runs it, so
         // every bundled identity stays resolvable here.
-        let retained = || {
-            AGENTS
-                .iter()
-                .chain(crate::plugin::bundled_agents::definitions())
-        };
+        let retained = || crate::agents::native_agents();
         let direct = retained().find(|agent| agent.binary == program);
         let declared = config
             .agent_execution_as
@@ -1945,9 +1941,7 @@ impl Instance {
                 .file_name()
                 .and_then(|name| name.to_str());
             anyhow::ensure!(
-                !AGENTS
-                    .iter()
-                    .chain(crate::plugin::bundled_agents::definitions())
+                !crate::agents::native_agents()
                     .any(|agent| Some(agent.binary) == basename && agent.name != actual.name),
                 "wrapper command names a different native agent"
             );
@@ -3335,6 +3329,21 @@ pub(crate) struct ConversationState {
 }
 
 impl ConversationState {
+    /// A fork that has not recorded a child yet, so the intent must survive
+    /// until the child is captured. Only minting forks reach this state: the
+    /// launch asserts that any other fork is seeded.
+    pub(crate) fn awaits_fork_child(&self) -> bool {
+        matches!(self.intent, ResumeIntent::Fork { .. }) && self.session_id.is_none()
+    }
+
+    /// Whether a launch spends this intent, so the durable state falls back to
+    /// `Default`.
+    pub(crate) fn promotes_on_launch(&self, has_publisher: bool) -> bool {
+        matches!(self.intent, ResumeIntent::Cleared)
+            || (matches!(self.intent, ResumeIntent::Fork { .. }) && !self.awaits_fork_child())
+            || (matches!(self.intent, ResumeIntent::Use(_)) && has_publisher)
+    }
+
     pub(crate) fn matches(&self, instance: &Instance) -> bool {
         self.tool == instance.tool
             && self.session_id == instance.agent_session_id
@@ -3412,6 +3421,37 @@ impl Instance {
                 .then(|| self.pi_session_path.clone())
                 .flatten()
         })
+    }
+
+    /// Whether this launch can adopt a captured conversation at all, so the
+    /// capture is worth probing for.
+    pub(super) fn can_recover_launch_child(&self) -> bool {
+        self.resume_intent.is_default() || self.conversation_state().awaits_fork_child()
+    }
+
+    /// Whether an unattended capture may adopt `sid` as this launch's
+    /// conversation: always under `Default`, and under a pending fork only for
+    /// its child, never the parent.
+    pub(super) fn recovers_launch_child(&self, sid: Option<&str>) -> bool {
+        match &self.resume_intent {
+            ResumeIntent::Default => true,
+            ResumeIntent::Fork { .. } => sid.is_some_and(|sid| {
+                super::sid_persist::fork_capture_gate(
+                    &self.resume_intent,
+                    &self.conversation_state(),
+                    sid,
+                ) == Some(true)
+            }),
+            _ => false,
+        }
+    }
+
+    /// Spend a pending fork once its child is adopted in memory.
+    pub(super) fn settle_recovered_fork(&mut self) {
+        if matches!(self.resume_intent, ResumeIntent::Fork { .. }) {
+            self.resume_intent = ResumeIntent::Default;
+            self.resume_binding = None;
+        }
     }
 
     pub(crate) fn apply_conversation_observation(

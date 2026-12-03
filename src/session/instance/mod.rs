@@ -77,6 +77,7 @@ mod resume;
 mod retroactive_capture;
 mod session_id;
 mod sid_persist;
+pub(crate) use sid_persist::fork_capture_gate;
 mod start;
 mod status;
 mod status_update;
@@ -88,7 +89,7 @@ mod types;
 
 pub(crate) use accessors::{resolved_agent_for, UNBOUND_STORE_HINT};
 pub use flags::{SandboxLoginRequired, SandboxLoginUnsupported, SessionBucket, StartBlocked};
-pub(crate) use lifecycle::{lifecycle_busy_reason, lifecycle_in_progress_reason};
+pub(crate) use lifecycle::lifecycle_in_progress_reason;
 pub use lifecycle::{LifecycleOperation, LifecycleReservation, LifecycleReservationError};
 
 #[cfg(test)]
@@ -193,6 +194,17 @@ use status::{
 use tmux_session::tmux_env_session_name_for_instance_id;
 use types::{deserialize_session_id, is_zero_u64, is_zero_u8};
 
+/// The hook file as the last capture saw it. A later poll that finds the same
+/// status and mtime, with no age bound crossed since `read_at`, and the same
+/// detector, has no new hook evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HookStamp {
+    pub status: Status,
+    pub modified: std::time::SystemTime,
+    pub read_at: std::time::SystemTime,
+    pub detector: Option<usize>,
+}
+
 /// Runtime bookkeeping that one pane detection leaves for the next.
 ///
 /// Not persisted, and no poller owns the row it decides on: the TUI polls a
@@ -227,6 +239,10 @@ pub struct DetectionState {
     /// flipped parked sessions between Idle and Running every few seconds.
     pub pending: Option<Status>,
     pub observation_key: Option<tmux::ObservationKey>,
+    /// `status_rules::generation` at the last capture.
+    pub rules_generation: u64,
+    /// The hook file at the last capture; `None` when there was none or its mtime was unreadable.
+    pub hook: Option<HookStamp>,
     /// Whether the last verdict was an Error for a pane that ended, so a poll that reuses it can
     /// still reconcile the remedy a refused restart needs.
     pub ended: bool,
@@ -255,7 +271,8 @@ pub struct PendingInitialTurn {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     /// Stable machine-readable form of `error`, for the causes a client can act
-    /// on (`agent_folder_not_trusted`, `agent_bypass_not_accepted`, `input_line_busy`).
+    /// on (`agent_folder_not_trusted`, `agent_bypass_not_accepted`,
+    /// `agent_waiting`, `input_line_busy`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,
     /// Identifies this turn across reloads, so state kept for one turn never
@@ -868,6 +885,11 @@ pub struct Instance {
     #[serde(skip)]
     pub(crate) force_fresh_next_launch: bool,
 
+    /// Runtime-only: the child sid that settled a pending fork before the
+    /// launch capture ran, so the resume policy does not drop it.
+    #[serde(skip)]
+    pub(crate) recovered_fork_child: Option<String>,
+
     /// Runtime-only: which profile this instance was loaded from. Not persisted to disk.
     #[serde(default, skip_serializing)]
     pub source_profile: String,
@@ -909,6 +931,10 @@ pub struct Instance {
     /// `get_commit_from_ref` resolves both forms.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_branch_override: Option<String>,
+    /// Bumped on every accepted write to `base_branch_override`, so a client can
+    /// make the write conditional. Used when the session has no workspace repos.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub diff_base_generation: u64,
 
     /// Place in the shared Custom order, derived by the Daemon from its workspace's
     /// position in `workspace-ordering.json` and carried by the runtime snapshot. Never

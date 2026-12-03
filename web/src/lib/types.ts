@@ -54,6 +54,8 @@ export interface SessionResponse {
   base_branch?: string | null;
   /** Per-session diff base override. */
   base_branch_override?: string | null;
+  /** Token for a conditional diff-base write when `workspace_repos` is empty. */
+  diff_base_generation?: number;
   is_sandboxed: boolean;
   /** The Working directory is not a Repository, so Diff does not auto-open. */
   outside_repository?: boolean;
@@ -81,6 +83,8 @@ export interface SessionResponse {
   has_managed_worktree: boolean;
   /** Delete has managed worktree state to clean up (single-repo or workspace). */
   has_cleanable_worktree?: boolean;
+  /** Any worktree or workspace, managed or not; host-only agents cannot run there. */
+  has_worktree?: boolean;
   /** Renaming also moves the worktree directory. */
   tie_workdir_to_name?: boolean;
   has_terminal: boolean;
@@ -157,6 +161,8 @@ export interface WorkspaceRepoSummary {
   name: string;
   source_path: string;
   branch: string;
+  base_branch_override?: string | null;
+  diff_base_generation?: number;
 }
 
 export interface CleanupDefaults {
@@ -246,6 +252,10 @@ export interface RichDiffFile {
   deletions: number;
   /** Omitted for single-repo sessions. */
   repo_name?: string;
+  /** Size and mtime of the working file; omitted when it is missing. */
+  content_token?: string;
+  /** Blob id of the comparison base; omitted for added files. */
+  base_token?: string;
 }
 
 export interface RepoBase {
@@ -396,6 +406,8 @@ export interface ProjectOverrides {
   worktree_enabled?: boolean;
   smart_rename?: boolean;
   sandbox_enabled?: boolean;
+  /** The agent new sessions in this project start on, over `session.default_tool`. */
+  default_tool?: string;
   /** Values of plugin settings declared `per_project`, by plugin id then setting key. */
   plugin_settings?: Record<string, Record<string, unknown>>;
 }
@@ -721,7 +733,7 @@ export interface SuggestionProject {
   origin: string | null;
 }
 
-/** `preview` and `reason` are provider text and untrusted; only `draft` seeds a prompt. */
+/** `preview`, `reason` and `author` are provider text and untrusted; only `draft` seeds a prompt. */
 export interface SuggestionItem {
   id: string;
   provider_id: string;
@@ -730,6 +742,8 @@ export interface SuggestionItem {
   source_url: string;
   source_ref: string;
   preview: string;
+  /** The provider's login for the item's author, such as a GitHub login. */
+  author?: string | null;
   project?: string | null;
   criterion: string;
   mapping_key?: string | null;
@@ -765,6 +779,8 @@ export interface SuggestionPrepared {
   source_ref: string;
   project: { name: string; path: string } | null;
   tool: string;
+  /** True when a saved preset supplied these values; otherwise `tool` is only the fallback. */
+  customized: boolean;
   /** The view a new session opens in, resolved like the wizard's default. */
   view: "structured" | "terminal";
   yolo: boolean;

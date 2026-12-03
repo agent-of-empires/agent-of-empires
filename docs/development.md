@@ -1,13 +1,14 @@
 # Development
 
-Install Rust and tmux. Node.js and npm are needed only for the web dashboard.
+Install Rust, tmux, and cargo-nextest (`cargo install cargo-nextest --locked`).
+Node.js and npm are needed only for the web dashboard.
 
 ```sh
 cargo build                         # debug: TUI + daemon, no Node
 cargo build --release               # shipping build with LTO
 cargo build --profile dev-release   # optimized, without LTO
 cargo build --features web          # include the web dashboard
-cargo test --workspace
+cargo nextest run --workspace
 cargo fmt --all
 cargo clippy --workspace
 ```
@@ -22,6 +23,10 @@ The core-rest CI leg requires the scoped cancellation case to run with
 `AOE_REQUIRE_SCOPED_TESTS=1`; any setup path that skips it must fail. Local runs
 may skip the scoped case when no usable user manager exists; unscoped
 cancellation still runs.
+
+The aoe-agent contract test needs `npm ci` in `acp-worker/aoe-agent` and skips
+without it. Set `AOE_REQUIRE_AOE_AGENT_TESTS=1` in a job that installs those
+dependencies to fail instead of skip.
 
 The process-inspection executor test is ignored by default on Linux because it
 requires Python 3 and private user, mount and PID namespaces. Run it explicitly
@@ -72,7 +77,7 @@ in `src/logging.rs`. A unit test checks both trees. Targets outside the default
 roots log at `warn` and above unless overridden. Clearing one override in
 Settings > Logging restores inheritance without clearing other targets.
 
-Filter changes saved in Settings > Logging apply to the TUI, running daemon and structured runners in the same app namespace. Sink and rotation changes require restart. No-op and unrelated saves preserve temporary runtime filters.
+Filter changes saved in Settings > Logging apply to the TUI, running daemon and structured runners in the same app namespace (runners pick up filter changes within about 10 s). Sink and rotation changes require restart. No-op and unrelated saves preserve temporary runtime filters.
 
 Debug builds are isolated from installed release state:
 

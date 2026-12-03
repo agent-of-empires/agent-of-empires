@@ -12,7 +12,7 @@ Over the web API, `GET /api/settings` returns the settings as they apply to the 
 
 Global-only settings use the global config. On upgrade, values from the default profile move there and copies in other profiles are removed. The profile settings API rejects global-only fields; use `PATCH /api/settings` instead.
 
-A project registry entry can override `worktree.enabled`, `session.smart_rename` and `sandbox.enabled_by_default` for that project from the web Projects view or the TUI add-project form. Project overrides win over all three configuration layers. They live in the user's `projects.json`, not the repository, so they do not weaken these fields' `repo = "deny"` policy.
+A project registry entry can override `worktree.enabled`, `session.smart_rename` and `sandbox.enabled_by_default` for that project from the web Projects view or the TUI add-project form, and `session.default_tool` through `PATCH /api/projects` or `projects.json`. Project overrides win over all three configuration layers. They live in the user's `projects.json`, not the repository, so they do not weaken these fields' `repo = "deny"` policy. A project's `default_tool` is the agent new sessions started in it begin on, wherever they are created: `aoe add`, the New session dialog (TUI or web) and [suggested sessions](suggested-sessions.md#presets). An explicit tool choice wins, and a project that sets none inherits the profile's `session.default_tool`.
 
 ## File locations
 
@@ -353,9 +353,11 @@ environment = [
 ]
 ```
 
-The top-level `environment` list injects variables into every host (non-sandboxed) session, in both views. Entries follow the same grammar as [`sandbox.environment`](sandbox.md#environment-variables): `KEY=value` literal, `KEY=$VAR` read from AoE's environment at spawn, `KEY=$$literal` escape, and a bare `KEY` passthrough. Keys must match `[A-Za-z_][A-Za-z0-9_]*`; anything else is dropped with a warning.
+The top-level `environment` list injects variables into every host (non-sandboxed) session, in both views. Entries follow the same grammar as [`sandbox.environment`](sandbox.md#environment-variables): `KEY=value` literal, `KEY=$VAR` copy another variable, `KEY=$$literal` escape, and a bare `KEY` copy that variable unchanged. Keys must match `[A-Za-z_][A-Za-z0-9_]*`; anything else is dropped with a warning. A profile's `environment` replaces the global list.
 
-In the terminal view each pair becomes a shell-assignment prefix on the pane command and is therefore visible in `ps`; the structured view applies the list to the agent process's environment instead. For genuine secrets prefer `sandbox.environment` or a [host hook](#host-hooks). Host and sandboxed sessions read disjoint lists, so set both if a variable must be present either way. A profile's `environment` replaces the global list.
+For launches handled by the Daemon, `$VAR` and bare keys resolve from the running Daemon's environment, not the TUI's. Opening a new TUI does not update an existing Daemon's environment. See [When AoE has no environment to forward](#when-aoe-has-no-environment-to-forward).
+
+The terminal view exports configured values from a temporary launch script readable and writable only by its owner, rather than passing them as arguments to tmux. The structured view sets them directly in the agent process's environment. Host and sandboxed sessions use separate lists, so set both if a variable must be present in both.
 
 Native host Codex launches add `--no-daemon` only when the attested direct
 executable advertises it. The probe uses that frozen executable and environment,
@@ -373,13 +375,13 @@ To forward everything else too:
 inherit_host_environment = true
 ```
 
-Every variable AoE holds then reaches host sessions, except `AOE_*` and `AGENT_OF_EMPIRES_*` (its own wiring) and `TERM` (owned by tmux). Off by default, since it widens what every agent can read, including tokens exported in your shell. In the terminal view the pairs are exported from a mode 0600 launch script, so values stay out of `ps`. The terminal view skips names that tmux and the shell set for each pane, such as `TMUX`, `PWD`, `UID`, `USERNAME` and `TERM_PROGRAM`, so each pane keeps its own values. Panes you open yourself inside a session do not receive them.
+Every variable AoE holds then reaches host sessions, except `AOE_*` and `AGENT_OF_EMPIRES_*` (its own wiring) and `TERM` (owned by tmux). Off by default, since it widens what every agent can read, including tokens exported in your shell. The terminal view skips names that tmux and the shell set for each pane, such as `TMUX`, `PWD`, `UID`, `USERNAME` and `TERM_PROGRAM`, so each pane keeps its own values. Panes you open yourself inside a session do not receive them.
 
 Managed OpenCode selects this policy before probing or launching the native agent. It also retains process essentials and OpenCode database, configuration and workspace selector inputs for validation when wholesale inheritance is off. Unsupported selectors remain unsupported. Explicit profile `environment` entries and before-session overrides take precedence; login-only exports are not imported. See [managed OpenCode contexts](session-resume.md#supported-managed-contexts).
 
 ### When AoE has no environment to forward
 
-Forwarding is a passthrough, not a store: AoE can only hand a session what its own process holds. A daemon started by systemd, launchd, cron, or an SSH command inherits that launcher's environment, not your shell's.
+Forwarding is a passthrough, not a store: AoE can only hand a session what the launching process holds. A Daemon started by systemd, launchd, cron, or an SSH command inherits that launcher's environment, not your current shell's. To pick up a changed environment, set the values in the Daemon's launcher and restart the Daemon.
 
 ```ini
 [Service]
@@ -491,7 +493,7 @@ vt_live = true
 
 Detection for the per-option modes (`mouse`, `clipboard`) reads `~/.tmux.conf`, `$XDG_CONFIG_HOME/tmux/tmux.conf`, and `~/.config/tmux/tmux.conf`, looking for a `set` / `setw` of the option. It is deliberately conservative: an option reached via `source-file`, wrapped in `if-shell`, guarded by a false `%if`, or set from inside a key binding (`bind m set -g mouse`) is not detected, and aoe applies its own value. Set the mode to `"disabled"` if you keep yours in one of those places. `/etc/tmux.conf` is not consulted; it is not your file.
 | `socket_name` | unset | Private tmux server name (`tmux -L <name>`), separating AoE from hand-managed sessions. Leave unset to share the default server. Bare names only; `/` or `\` is ignored. Applied at the next AoE start. Global/profile only. |
-| `vt_live` | `true` | Render agent previews and the web dashboard's agent terminal from a persistent VT channel: `tmux pipe-pane` streams the pane into an in-process terminal grid, and on tmux 3.8 or newer keystrokes go back over the same socket (older tmux keeps `send-keys`). The paired host and container shells and every fallback keep tmux's rendered `capture-pane` snapshots to avoid prompt-paint races; there a raw observer retains OSC 52 clipboard forwarding without affecting rendering. A split window is composited from `capture-pane` snapshots, with the TUI preview keeping pane 0 on its VT grid. Disabling this setting puts every surface on the slower `capture-pane` / `send-keys` path. Applies in place on the next TUI capture cycle. |
+| `vt_live` | `true` | Render agent previews and the web dashboard's agent terminal from a persistent VT channel: `tmux pipe-pane` streams the pane into an in-process terminal grid, and on tmux 3.8 or newer keystrokes go back over the same socket (older tmux keeps `send-keys`). The paired host and container shells and every fallback keep tmux's rendered `capture-pane` snapshots to avoid prompt-paint races; there a raw observer retains OSC 52 clipboard forwarding and wakes the capture loop on pane output, without affecting rendering. A split window is composited from `capture-pane` snapshots, with the TUI preview keeping pane 0 on its VT grid. Disabling this setting puts every surface on the slower `capture-pane` / `send-keys` path. Applies in place on the next TUI capture cycle. |
 
 ## systemd
 
@@ -521,7 +523,7 @@ systemd-cgls --user
 
 A session that changes profile keeps its old slice until its next start, and a sandbox container keeps the slice it was created in. A config written by an earlier aoe may carry the old default as an explicit `slice = "background-aoe-{profile}.slice"` under `[systemd]` (saving an unrelated setting could write it); that keeps one slice per profile. Delete the line, or set the new template, and restart aoe to get one slice per session. To cap one session, a whole profile or all of aoe, put limits on the slice itself with `systemctl --user set-property background-aoe-<profile>-<id>.slice MemoryMax=8G`, `background-aoe-<profile>.slice` or `background-aoe.slice`, or a drop-in. There `<profile>` is the escaped profile name, for example `my_2dprofile` for `my-profile`. The `memory_max` and `tasks_max` settings apply to each session scope on its own. Set `slice` to group sessions elsewhere, for example `aoe.slice`, or to `background-aoe-{profile}.slice` for one slice per profile.
 
-aoe checks once per process that `systemd-run` works with the configured limits, with `--expand-environment=no` so `$` in session commands stays literal. The check runs in the configured slice when that slice is the same for every session, otherwise (including an invalid `slice`) in `app.slice`. A check that times out after 5 seconds is retried, up to three attempts (about 15 seconds). Sessions start unscoped, with one line in the log, when `systemd-run` or `env` is not on `PATH`, when `systemd-run` cannot reach the user manager or times out on every attempt, when it rejects the configured `memory_max`/`tasks_max` (a warning naming them), or when `enabled` is `false` (`systemd.enabled=false`). If `systemd-run` fails after that check passed, the session start fails visibly: the tmux pane dies, and an ACP session reports an attach error after the dial deadline, with the `systemd-run` error in the runner log.
+aoe checks once per process that `systemd-run` works with the configured limits, with `--expand-environment=no` so `$` in session commands stays literal. The check runs in the configured slice when that slice is the same for every session, otherwise (including an invalid `slice`) in `app.slice`. A check that times out after 5 seconds is retried, up to three attempts (about 15 seconds). Sessions start unscoped, with one line in the log, when `systemd-run` or `env` is not on `PATH`, when `systemd-run` cannot reach the user manager or times out on every attempt, when it rejects the configured `memory_max`/`tasks_max` (a warning naming them), or when `enabled` is `false` (`systemd.enabled=false`). If `systemd-run` fails after that check passed, the session start fails visibly: the tmux pane dies, and a new ACP launch reports an attach error with the exit status as soon as the process exits, with the `systemd-run` error in the runner log. If the daemon could not read the process identity at spawn, that error arrives only after the dial deadline.
 
 Sessions already running are not moved into a scope. Stopping, deleting or trashing a session waits for only its captured exact scope units to stop and have empty cgroups, also when `enabled` is `false`. Scoped structured workers use the same captured PID, worker-generation and producer-lease guards as other ACP retirement; the CLI removal path does not bypass that proof. A failed manager command, a live cgroup or unresolved legacy scope ownership refuses resource cleanup and retains retry ownership instead of guessing from a SID glob. Restarting an old terminal row can record a new scope but does not erase unresolved prior scope evidence.
 
@@ -560,11 +562,17 @@ Checks hit GitHub at most once a day; the dashboard re-polls the cached status h
 [serve]
 port = 8080               # debug builds default to 8081
 funnel_port = "443"       # "443", "8443" or "10000", quoted
+remote = false            # open a public tunnel when AoE autostarts the Daemon
+tunnel_name = ""          # named Cloudflare Tunnel; needs tunnel_url
+tunnel_url = ""           # hostname of the named tunnel
+no_tailscale = false      # use Cloudflare even when Tailscale is installed
 ```
 
-`aoe serve` and runtime autostart take a new daemon's port from `--port`, then `AOE_SERVE_PORT`, then this key. The TUI Serve dialog keeps its own saved port unless `AOE_SERVE_PORT` is set, and does not read this key. A restart keeps the recorded port unless one is requested, so a changed value applies after a stop and start. Global only.
+`aoe serve` takes a new daemon's port from `--port`, then `AOE_SERVE_PORT`, then this key, and otherwise uses the build default. CLI and TUI runtime autostart check `AOE_SERVE_PORT` and this key, then reuse or generate the per-user port saved in `serve.last_port`. The TUI Serve dialog uses the saved port unless `AOE_SERVE_PORT` is set. A restart keeps the recorded port unless one is requested, so a changed value applies after a stop and start. Global only.
 
 `funnel_port` is the public port of a Tailscale Funnel started by `aoe serve --remote` or the TUI's Remote Access; `--funnel-port` takes precedence. It must be quoted: a bare `funnel_port = 8443` fails to load. A restart keeps the recorded Funnel port while the Daemon stays on Funnel. Global only.
+
+`remote`, `tunnel_name`, `tunnel_url` and `no_tailscale` apply only when AoE autostarts the Daemon for a client and web serving is on; an explicit `aoe serve` uses its own flags. They act like `--remote`, `--tunnel-name`, `--tunnel-url` and `--no-tailscale`, and stay dormant while `remote` is off or web serving is off. A change applies the next time AoE autostarts the Daemon; `aoe serve --restart` replays the recorded launch and keeps the running exposure. `config.toml` never holds the passphrase: autostart reads it from `AOE_SERVE_PASSPHRASE`, a running Daemon keeps a plaintext copy in the app directory, and an autostart with `remote` on and no passphrase fails. Global only; saving them from the web dashboard needs the passphrase step-up.
 
 ## Tools
 

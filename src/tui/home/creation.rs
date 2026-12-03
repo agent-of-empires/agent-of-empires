@@ -501,10 +501,13 @@ impl HomeView {
             return false;
         }
         let (id, mut message) = self.prompt_failure_queue.remove(0);
+        // A Session started from a suggestion holds no turn locally, so the
+        // prompt comes from the item's link, the same one the web dashboard copies.
         let prompt = self
             .get_instance(&id)
             .and_then(|i| i.pending_initial_turn.as_ref())
-            .map(|turn| turn.text.clone());
+            .map(|turn| turn.text.clone())
+            .or_else(|| self.suggestions_feed.started_prompt(&id));
         match prompt {
             Some(text) => {
                 message.push_str("\n\nCopy the prompt, then attach the session and paste it.");

@@ -3,6 +3,7 @@
 //! Consumes the same daemon HTTP / WebSocket surface as the web frontend; the
 //! per-frame reducer mirrors the activity semantics of `web/src/hooks/useAcp.ts`.
 
+mod dashboard_href;
 pub mod embedded;
 pub mod input;
 pub mod mention;
@@ -19,11 +20,12 @@ use anyhow::{Context, Result};
 use crossterm::event::{
     Event as CrosstermEvent, EventStream, KeyEventKind, KeyModifiers, MouseEventKind,
 };
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use tokio::time::Instant;
 
+use self::dashboard_href::resolve_href;
 use self::input::{Focus, InputContext, Intent};
 use self::state::{
     ChoicePicker, ChoicePurpose, FileIndex, MentionSession, PickerKind, StructuredViewState,
@@ -40,10 +42,8 @@ use crate::daemon::{DaemonEndpoint, QueuedPromptEntry, WsError};
 use crate::plugin::ui_state::{Tone, UiSnapshot};
 use crate::session::config::{resolve_theme_name, resolve_theme_palette_mode};
 use crate::tui::styles::Theme;
+use crate::util::open_url::open_url;
 
-/// Per-keystroke redraw interval: fast enough for the blinking caret without
-/// burning CPU.
-const REDRAW_INTERVAL: Duration = Duration::from_millis(120);
 /// Toasts auto-clear after this long.
 const TOAST_TTL: Duration = Duration::from_secs(4);
 /// Plugin UI-state poll cadence (#2402). The fetch runs on its own task so a
@@ -355,10 +355,15 @@ pub async fn run_for_endpoint(
     #[cfg(feature = "e2e-tests")]
     crate::tui::app::e2e_render_ack(true)?;
 
-    let mut redraw_ticker = tokio::time::interval(REDRAW_INTERVAL);
-    redraw_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
+    let mut prev_wake: Option<Instant> = None;
     loop {
+        // Expire before waking: input or WS frames can starve the sleep arm.
+        let expired = expire_toast(&mut state, &mut toast_deadline);
+        let wake = next_wake(&state, toast_deadline);
+        if expired || repaint_due(prev_wake, Instant::now()) {
+            redraw(terminal, theme, &mut state)?;
+        }
+        prev_wake = wake;
         tokio::select! {
             biased;
             evt = event_stream.next() => {
@@ -392,13 +397,15 @@ pub async fn run_for_endpoint(
             ws_msg = recv_ws(&mut state) => {
                 match ws_msg {
                     Some(msg) => {
-                        apply_ws_message(&mut state, &mut toast_deadline, msg).await;
+                        apply_ws_burst(&mut state, &mut toast_deadline, msg).await;
                         redraw(terminal, theme, &mut state)?;
                     }
+                    // The channel closed: drop the handle so the arm pends. Turn
+                    // boundaries are unobservable now, so drop the lock too.
                     None => {
-                        // No ws handle, or the channel closed. Sleep briefly
-                        // rather than spin the select loop.
-                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        state.ws = None;
+                        state.in_flight = false;
+                        redraw(terminal, theme, &mut state)?;
                     }
                 }
             }
@@ -414,16 +421,15 @@ pub async fn run_for_endpoint(
                 apply_side_info(&mut state, side);
                 redraw(terminal, theme, &mut state)?;
             }
-            _ = redraw_ticker.tick() => {
-                let now = Instant::now();
-                if let Some(deadline) = toast_deadline {
-                    if now >= deadline {
-                        state.toast = None;
-                        toast_deadline = None;
-                    }
+            _ = async {
+                match wake {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending::<()>().await,
                 }
-                // A freed slot lets the next buffered plugin notification show.
-                drain_plugin_toast(&mut state, &mut toast_deadline);
+            } => {
+                expire_toast(&mut state, &mut toast_deadline);
+                // A deadline that elapses during this redraw repaints next pass.
+                prev_wake = next_wake(&state, toast_deadline);
                 redraw(terminal, theme, &mut state)?;
             }
         }
@@ -456,11 +462,13 @@ pub(crate) fn apply_side_info(state: &mut StructuredViewState, side: ViewSideInf
 /// Apply one WebSocket message to the view state: reduce a frame (with turn-edge
 /// queue draining), rehydrate from /replay on Lagged, or run the bounded-backoff
 /// reconnect. Shared with the embedded variant; callers redraw afterwards.
+/// Returns true when the message ended a turn.
 async fn apply_ws_message(
     state: &mut StructuredViewState,
     toast_deadline: &mut Option<Instant>,
     msg: Result<WsMessage, WsError>,
-) {
+) -> bool {
+    let mut turn_ended = false;
     match msg {
         // Raw frames still stream (they feed `aoe acp tail`); the view renders
         // the two server-folded projections instead.
@@ -488,6 +496,7 @@ async fn apply_ws_message(
                 // Turn ended: release the lock and pull the post-drain queue
                 // snapshot, since the daemon drains server-side at this edge.
                 state.in_flight = false;
+                turn_ended = true;
                 refresh_queue(state).await;
             }
         }
@@ -496,9 +505,9 @@ async fn apply_ws_message(
             // overlap with the initial replay is idempotent.
             state.transcript.merge_server_rows(rows);
         }
-        Ok(WsMessage::TranscriptDelta(delta)) => {
+        Ok(WsMessage::TranscriptDelta { seq, delta }) => {
             // One incremental row change folded from a live event.
-            state.transcript.apply_transcript_delta(*delta);
+            state.transcript.apply_transcript_delta(seq, *delta);
         }
         Ok(WsMessage::Lagged) => {
             // The daemon evicted events we never saw. It repairs its control
@@ -562,6 +571,7 @@ async fn apply_ws_message(
             }
         }
     }
+    turn_ended
 }
 
 /// Show the next buffered plugin notification as a toast, but only when no toast
@@ -580,7 +590,7 @@ fn drain_plugin_toast(state: &mut StructuredViewState, toast_deadline: &mut Opti
     // A notification carrying an href is a worker `ui.open_url`; the seq dedupe
     // in `next_plugin_toast` guarantees one open per notification.
     if let Some(href) = &n.href {
-        let url = match crate::tui::open_url::resolve_href(state.endpoint.dashboard_url(), href) {
+        let url = match resolve_href(state.endpoint.dashboard_url(), href) {
             Ok(url) => url,
             Err(error) => {
                 set_toast(
@@ -592,7 +602,7 @@ fn drain_plugin_toast(state: &mut StructuredViewState, toast_deadline: &mut Opti
                 return;
             }
         };
-        if let Err(error) = crate::tui::open_url::open_url(&url) {
+        if let Err(error) = open_url(&url) {
             set_toast(
                 state,
                 toast_deadline,
@@ -1038,20 +1048,19 @@ async fn handle_terminal_event(
         }
         Intent::OpenInBrowser => {
             let href = format!("/sessions/{}/acp", state.session_id);
-            let url =
-                match crate::tui::open_url::resolve_href(state.endpoint.dashboard_url(), &href) {
-                    Ok(url) => url,
-                    Err(error) => {
-                        set_toast(
-                            state,
-                            toast_deadline,
-                            format!("open failed: {error}"),
-                            ToastKind::Error,
-                        );
-                        return Ok(false);
-                    }
-                };
-            if let Err(e) = crate::tui::open_url::open_url(&url) {
+            let url = match resolve_href(state.endpoint.dashboard_url(), &href) {
+                Ok(url) => url,
+                Err(error) => {
+                    set_toast(
+                        state,
+                        toast_deadline,
+                        format!("open failed: {error}"),
+                        ToastKind::Error,
+                    );
+                    return Ok(false);
+                }
+            };
+            if let Err(e) = open_url(&url) {
                 set_toast(
                     state,
                     toast_deadline,
@@ -1104,11 +1113,77 @@ pub(super) fn handle_hover(state: &mut StructuredViewState, col: u16, row: u16) 
     changed
 }
 
-/// Async pull from the structured view WebSocket. `None` when no ws handle is
-/// attached, so the select arm degrades to a timed wait instead of busy-looping.
+/// The earliest instant the view changes without an event: the toast clearing,
+/// a notice timing out, or the wakeup badge changing. Shared with the embedded
+/// variant.
+fn next_wake(state: &StructuredViewState, toast_deadline: Option<Instant>) -> Option<Instant> {
+    let notice = state.next_notice_deadline().map(Instant::from_std);
+    let wakeup = state.next_wakeup_deadline().map(Instant::from_std);
+    [toast_deadline, notice, wakeup].into_iter().flatten().min()
+}
+
+/// Clear an elapsed toast, then let the next buffered plugin notification take
+/// the freed slot. Shared with the embedded variant. True when the toast
+/// changed.
+pub(crate) fn expire_toast(
+    state: &mut StructuredViewState,
+    toast_deadline: &mut Option<Instant>,
+) -> bool {
+    let had_toast = state.toast.is_some();
+    let expired = toast_deadline.is_some_and(|deadline| Instant::now() >= deadline);
+    if expired {
+        state.toast = None;
+        *toast_deadline = None;
+    }
+    drain_plugin_toast(state, toast_deadline);
+    expired || had_toast != state.toast.is_some()
+}
+
+/// True when the previous wake deadline elapsed without a redraw.
+fn repaint_due(prev: Option<Instant>, now: Instant) -> bool {
+    prev.is_some_and(|at| at <= now)
+}
+
+/// Messages applied per redraw after the one that woke the loop.
+const WS_COALESCE_MAX: usize = 64;
+
+/// Apply the message that woke the loop, then the queued ones unless it ended
+/// a turn. Shared with the embedded variant.
+async fn apply_ws_burst(
+    state: &mut StructuredViewState,
+    toast_deadline: &mut Option<Instant>,
+    first: Result<WsMessage, WsError>,
+) {
+    if !apply_ws_message(state, toast_deadline, first).await {
+        apply_ready_ws_messages(state, toast_deadline).await;
+    }
+}
+
+/// Apply the WS messages already queued, up to [`WS_COALESCE_MAX`], so a burst
+/// costs one redraw. Stops after a turn end, whose queue refresh awaits the
+/// daemon, so input is serviced before the rest.
+async fn apply_ready_ws_messages(
+    state: &mut StructuredViewState,
+    toast_deadline: &mut Option<Instant>,
+) {
+    for _ in 0..WS_COALESCE_MAX {
+        let Some(ws) = state.ws.as_mut() else { break };
+        let Some(Some(msg)) = ws.recv().now_or_never() else {
+            break;
+        };
+        if apply_ws_message(state, toast_deadline, msg).await {
+            break;
+        }
+    }
+}
+
+/// Async pull from the structured view WebSocket. Pends forever with no ws
+/// handle attached, so only the other select arms wake the loop.
 async fn recv_ws(state: &mut StructuredViewState) -> Option<Result<WsMessage, WsError>> {
-    let ws = state.ws.as_mut()?;
-    ws.recv().await
+    match state.ws.as_mut() {
+        Some(ws) => ws.recv().await,
+        None => std::future::pending().await,
+    }
 }
 
 /// Reconnect with three attempts and 250ms / 500ms / 1000ms backoff: enough for
@@ -1546,7 +1621,7 @@ async fn handle_plugin_command(
 /// Open one resolved plugin link in the browser (through the test seam) and
 /// toast the outcome.
 fn open_link(state: &mut StructuredViewState, toast_deadline: &mut Option<Instant>, href: &str) {
-    let url = match crate::tui::open_url::resolve_href(state.endpoint.dashboard_url(), href) {
+    let url = match resolve_href(state.endpoint.dashboard_url(), href) {
         Ok(url) => url,
         Err(error) => {
             set_toast(
@@ -1558,7 +1633,7 @@ fn open_link(state: &mut StructuredViewState, toast_deadline: &mut Option<Instan
             return;
         }
     };
-    if let Err(e) = crate::tui::open_url::open_url(&url) {
+    if let Err(e) = open_url(&url) {
         set_toast(
             state,
             toast_deadline,
@@ -2033,6 +2108,7 @@ fn redraw(
     theme: &Theme,
     state: &mut StructuredViewState,
 ) -> Result<()> {
+    crate::tui::draw_rate::note_draw();
     terminal.draw(|f| {
         // Stash the pane geometry this frame draws with so mouse events
         // hit-test against what is actually on screen. The full-screen
@@ -2087,6 +2163,29 @@ mod tests {
 
     fn composer_text(state: &StructuredViewState) -> String {
         state.composer.lines().join("\n")
+    }
+
+    #[test]
+    fn expire_toast_clears_an_elapsed_toast_without_the_sleep_arm() {
+        let mut state = test_state();
+        let mut deadline = None;
+        set_toast(&mut state, &mut deadline, "old".into(), ToastKind::Error);
+        assert!(!expire_toast(&mut state, &mut deadline), "not yet elapsed");
+        assert!(state.toast.is_some());
+        deadline = Some(Instant::now() - Duration::from_millis(1));
+        assert!(expire_toast(&mut state, &mut deadline));
+        assert!(state.toast.is_none());
+        assert_eq!(deadline, None);
+    }
+
+    #[test]
+    fn repaint_due_only_when_the_previous_deadline_elapsed() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(1);
+        assert!(!repaint_due(None, now));
+        assert!(!repaint_due(Some(later), now));
+        assert!(repaint_due(Some(now), now));
+        assert!(repaint_due(Some(now), later));
     }
 
     #[test]
@@ -2407,6 +2506,25 @@ mod tests {
 
         apply_ws_message(&mut state, &mut deadline, frame(&acp, 3)).await;
         assert!(state.toast.is_none(), "the same failure is not re-toasted");
+    }
+
+    #[tokio::test]
+    async fn apply_ws_message_reports_only_a_turn_end() {
+        use crate::acp::state::{AcpSessionId, AcpState, AgentName};
+        let acp = AcpState::new(AcpSessionId("s-1".into()), AgentName("claude".into()), None);
+        let frame = |seq| {
+            Ok(WsMessage::ReducedState {
+                seq,
+                state: Box::new(acp.clone()),
+                unchanged: Vec::new(),
+            })
+        };
+        let mut state = test_state();
+        let mut deadline = None;
+        assert!(!apply_ws_message(&mut state, &mut deadline, frame(1)).await);
+        state.transcript.turn_active = true;
+        assert!(apply_ws_message(&mut state, &mut deadline, frame(2)).await);
+        assert!(!apply_ws_message(&mut state, &mut deadline, frame(3)).await);
     }
 
     #[test]

@@ -51,12 +51,10 @@ pub async fn get_mcp_servers(
     if let Some(resp) = super::cityhall_block(&state) {
         return resp;
     }
-    let _namespace = state.profile_namespace.read().await;
-    let profile = state.served_profile().to_string();
-    let agent = resolve_agent(&profile, query.agent);
-    let result = tokio::task::spawn_blocking(move || {
+    let result = state.blocking_on_served_profile(move |profile| {
+        let agent = resolve_agent(profile, query.agent);
         let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-        let profile_opt = (!profile.is_empty()).then_some(profile.as_str());
+        let profile_opt = (!profile.is_empty()).then_some(profile);
         let view = mcp_model::resolve_surface(&agent, profile_opt, &cwd);
         serde_json::json!({
             "agent": agent,
@@ -132,32 +130,31 @@ pub async fn resolve_mcp_conflict(
         }
     };
 
-    let _namespace = state.profile_namespace.read().await;
-    let profile = state.served_profile().to_string();
     let (agent, winner_label, server) = (body.agent.clone(), body.winner.clone(), name.clone());
-    let result = tokio::task::spawn_blocking(move || {
-        // Re-resolve the current conflicts and find the one for `name`; the
-        // fingerprint guard in resolve_conflict rejects a stale resolution.
-        let profile_opt = (!profile.is_empty()).then_some(profile.as_str());
-        let session_env = mcp_model::session_env_for_discovery(profile_opt);
-        let read = mcp_model::load_native_mcp_servers_checked_from_home(
-            &body.agent,
-            profile_opt,
-            &session_env,
-            None,
-            None,
-        )?;
-        let reconcile = mcp_state::reconcile_agent(&body.agent, &read)?;
-        let Some(conflict) = reconcile
-            .conflicts
-            .into_iter()
-            .find(|c| c.current.name == name)
-        else {
-            return Ok(mcp_state::ResolveStatus::Stale);
-        };
-        mcp_state::resolve_conflict(&conflict, winner, &body.fingerprint)
-    })
-    .await;
+    let result = state
+        .blocking_on_served_profile(move |profile| {
+            // Re-resolve the current conflicts and find the one for `name`; the
+            // fingerprint guard in resolve_conflict rejects a stale resolution.
+            let profile_opt = (!profile.is_empty()).then_some(profile);
+            let session_env = mcp_model::session_env_for_discovery(profile_opt);
+            let read = mcp_model::load_native_mcp_servers_checked_from_home(
+                &body.agent,
+                profile_opt,
+                &session_env,
+                None,
+                None,
+            )?;
+            let reconcile = mcp_state::reconcile_agent(&body.agent, &read)?;
+            let Some(conflict) = reconcile
+                .conflicts
+                .into_iter()
+                .find(|c| c.current.name == name)
+            else {
+                return Ok(mcp_state::ResolveStatus::Stale);
+            };
+            mcp_state::resolve_conflict(&conflict, winner, &body.fingerprint)
+        })
+        .await;
 
     match result {
         Ok(Ok(mcp_state::ResolveStatus::Applied)) => {
@@ -169,7 +166,8 @@ pub async fn resolve_mcp_conflict(
             Json(serde_json::json!({"status": "stale"})),
         )
             .into_response(),
-        _ => internal_error(),
+        Ok(Err(e)) => refusal_or_internal(e),
+        Err(_) => internal_error(),
     }
 }
 
@@ -208,7 +206,8 @@ pub async fn keep_mcp_server(
             Json(serde_json::json!({"status": "not_found"})),
         )
             .into_response(),
-        _ => internal_error(),
+        Ok(Err(e)) => refusal_or_internal(e),
+        Err(_) => internal_error(),
     }
 }
 
@@ -285,18 +284,17 @@ async fn run_write<R: Send + 'static>(
     state: &AppState,
     write: impl FnOnce() -> Result<R, McpWriteError> + Send + 'static,
 ) -> Result<R, McpWriteError> {
-    let _namespace = state.profile_namespace.read().await;
-    let profile = state.served_profile().clone();
-    let agent = resolve_agent(&profile, None);
-    tokio::task::spawn_blocking(move || {
-        write().map_err(|e| {
-            let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-            let profile_opt = (!profile.is_empty()).then_some(profile.as_str());
-            mcp_overrides::classify_missing(e, &agent, profile_opt, &cwd)
+    state
+        .blocking_on_served_profile(move |profile| {
+            write().map_err(|e| {
+                let agent = resolve_agent(profile, None);
+                let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+                let profile_opt = (!profile.is_empty()).then_some(profile);
+                mcp_overrides::classify_missing(e, &agent, profile_opt, &cwd)
+            })
         })
-    })
-    .await
-    .unwrap_or_else(|e| Err(McpWriteError::Io(e.into())))
+        .await
+        .unwrap_or_else(|e| Err(McpWriteError::Io(e.into())))
 }
 
 fn bad_json() -> axum::response::Response {
@@ -377,6 +375,14 @@ fn bad_body() -> axum::response::Response {
         Json(serde_json::json!({"error": "invalid_body"})),
     )
         .into_response()
+}
+
+/// A bundle-owned name is refused with 403; any other failure is an opaque 500.
+fn refusal_or_internal(error: anyhow::Error) -> axum::response::Response {
+    match error.downcast::<McpWriteError>() {
+        Ok(refused @ McpWriteError::ReadOnly(_)) => write_error(refused),
+        _ => internal_error(),
+    }
 }
 
 fn internal_error() -> axum::response::Response {

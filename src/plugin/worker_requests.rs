@@ -20,6 +20,31 @@ pub enum WorkerRequestError {
     /// The worker answered JSON-RPC "method not found".
     MethodNotFound,
     Rejected,
+    /// The worker already holds the most host requests it may have queued unread.
+    QueueFull,
+}
+
+/// A frame bound for a worker's stdin.
+#[derive(Debug)]
+pub enum WorkerInput {
+    /// Written whenever it is dequeued: a response or a notification.
+    Reliable(String),
+    /// A host request. The permit is released once the frame leaves the queue, and the frame
+    /// is skipped if its caller gave up while it waited.
+    Request {
+        id: String,
+        line: String,
+        permit: tokio::sync::OwnedSemaphorePermit,
+    },
+}
+
+#[cfg(test)]
+impl WorkerInput {
+    pub fn line(self) -> String {
+        match self {
+            Self::Reliable(line) | Self::Request { line, .. } => line,
+        }
+    }
 }
 
 /// The worker a request is for: only one launched from this manifest receives it, so a
@@ -39,6 +64,7 @@ impl std::fmt::Display for WorkerRequestError {
             Self::Superseded => f.write_str("worker was launched from a different manifest"),
             Self::MethodNotFound => f.write_str("worker does not implement the method"),
             Self::Rejected => f.write_str("worker rejected the request"),
+            Self::QueueFull => f.write_str("worker request queue is full"),
         }
     }
 }
@@ -48,7 +74,7 @@ impl std::fmt::Display for WorkerRequestError {
 #[derive(Debug)]
 pub struct CallTicket {
     id: String,
-    queued_to: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<String>>,
+    queued_to: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<WorkerInput>>,
 }
 
 impl CallTicket {
@@ -65,11 +91,11 @@ impl CallTicket {
 
     /// The channel of the process that was handed the request. It is closed once that process
     /// ends, whatever replaces it.
-    pub fn queued_to(&self) -> Option<&tokio::sync::mpsc::UnboundedSender<String>> {
+    pub fn queued_to(&self) -> Option<&tokio::sync::mpsc::UnboundedSender<WorkerInput>> {
         self.queued_to.get()
     }
 
-    pub fn set_queued_to(&self, channel: tokio::sync::mpsc::UnboundedSender<String>) {
+    pub fn set_queued_to(&self, channel: tokio::sync::mpsc::UnboundedSender<WorkerInput>) {
         let _ = self.queued_to.set(channel);
     }
 }
@@ -143,6 +169,10 @@ impl PendingRequests {
             },
         );
         rx
+    }
+
+    pub fn is_registered(&self, id: &str) -> bool {
+        self.state().entries.contains_key(id)
     }
 
     /// Runs `send` only while `id` is still registered. Retirement takes the same lock, so a

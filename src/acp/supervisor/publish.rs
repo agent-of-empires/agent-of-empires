@@ -23,6 +23,7 @@ pub struct UserPrompt<'a> {
     pub synthesized: bool,
     pub origin: crate::daemon::PromptOrigin,
     pub origin_plugin: Option<String>,
+    pub origin_session: Option<String>,
     /// The profile a caller already cut the turn with; `None` looks it up.
     pub classified_as: Option<&'static crate::acp::agent_profiles::AgentProfile>,
 }
@@ -84,12 +85,12 @@ impl<S: BroadcastSink> Supervisor<S> {
     pub fn publish_if_seq(&self, session_id: &str, event: &Event, expected_seq: u64) -> bool {
         let counter = super::session_seq(&self.next_seqs, session_id);
         let persisted = super::sink::blocking_io(|| {
-            let mut last = super::lock_recover(&counter);
+            let mut last = super::lock_recover(&counter.next);
             if *last != expected_seq {
                 return None;
             }
-            *last = last.saturating_add(1);
-            Some(self.sink.queue_persisted(session_id, *last, event))
+            let seq = counter.allocate(&mut last);
+            Some(self.sink.queue_persisted(session_id, seq, event))
         });
         let Some(persisted) = persisted else {
             return false;
@@ -179,6 +180,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             synthesized,
             origin,
             origin_plugin,
+            origin_session,
             classified_as,
         } = prompt;
         // Before any await or store, so an idle stop cannot claim the worker in between.
@@ -207,6 +209,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             merged_prompt_ids: prompt_ids.collect(),
             synthesized,
             origin_plugin,
+            origin_session,
             origin,
         };
         let (seq, persisted) = publish_with_next_seq(&self.next_seqs, session_id, |seq| {
@@ -1087,7 +1090,10 @@ inherits-claude = "claude"
     impl BroadcastSink for LockProbeSink {
         fn publish(&self, session_id: &str, seq: u64, _event: &Event) {
             let counter = super::super::session_seq(self.seqs.get().unwrap(), session_id);
-            let held = matches!(counter.try_lock(), Err(std::sync::TryLockError::WouldBlock));
+            let held = matches!(
+                counter.next.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            );
             self.held.lock().unwrap().push((seq, held));
         }
     }

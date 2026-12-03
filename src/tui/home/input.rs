@@ -23,8 +23,8 @@ use crate::tui::dialogs::{
     DeleteDialogConfig, DialogResult, GroupDeleteOptions, GroupDeleteOptionsDialog,
     HooksInstallDialog, InfoDialog, IntroOutcome, NewSessionData, NewSessionDialog, NoAgentsAction,
     PaletteAction, PaletteCommand, PaletteGroup, Pick, ProfilePickerAction, ProjectsDialog,
-    RenameDialog, RenameMode, RepoTrustAction, RestartDialog, SendMessageDialog, TipsDialog,
-    TipsOutcome, UnifiedDeleteDialog, WorktreeNameDialog,
+    RenameDialog, RenameMode, RepoTrustAction, RestartDialog, TipsDialog, TipsOutcome,
+    UnifiedDeleteDialog, WorktreeNameDialog,
 };
 use crate::tui::dialogs::{DashboardLaunch, ServeAction, ServeView};
 use crate::tui::diff::{DiffAction, DiffView};
@@ -724,7 +724,7 @@ impl HomeView {
             return;
         }
         self.exit_live_send_if_active();
-        self.cancel_native_attachment();
+        self.drop_native_attachment(super::send::Dropped::Refused(super::send::TRASH_READ_ONLY));
         if self.preview_capture_target.is_some() {
             self.sync_preview_capture_worker(None);
         }
@@ -3700,6 +3700,9 @@ impl HomeView {
                 }
             }
             ActionId::ActivateAlt => {
+                if self.focus_suggestions_pane() {
+                    return None;
+                }
                 let live_key = self.selected_session.as_deref().map(|id| self.live_key(id));
                 // Neither meaning has a pane to reach in a structured view, so the press
                 // takes the session's native view through the same activation as
@@ -5791,6 +5794,12 @@ impl HomeView {
                 return false;
             }
         }
+        if self.suggestions_pane_shown() {
+            if let Some(view) = &mut self.suggestions_view {
+                return view.handle_wheel(false, col, row);
+            }
+            return false;
+        }
         if self.selected_session.is_none() {
             return false;
         }
@@ -7238,6 +7247,12 @@ impl HomeView {
                 return false;
             }
         }
+        if self.suggestions_pane_shown() {
+            if let Some(view) = &mut self.suggestions_view {
+                return view.handle_wheel(true, col, row);
+            }
+            return false;
+        }
         if self.selected_session.is_none() {
             return false;
         }
@@ -7348,12 +7363,7 @@ impl HomeView {
         // session is runnable, else stash it in pending_paste for the next dialog open.
         // Losing dictation is worse than silently catching it.
         if let Some((id, title, target)) = self.resolve_send_target() {
-            let label = live_send::format_target_label(&title, &target);
-            self.pending_send_session = Some(id);
-            self.pending_send_target = target;
-            let mut dialog = SendMessageDialog::new(&label);
-            dialog.handle_paste(text);
-            self.send_message_dialog = Some(dialog);
+            self.open_send_dialog_for(id, &title, target, Some(text));
             return;
         }
 
@@ -8033,8 +8043,13 @@ impl HomeView {
                 return;
             }
         }
-        let Some(response) = crate::agents::get_agent(&tool).and_then(|a| a.permission_response)
-        else {
+        // A declared pane never takes the native keys of the agent it replaced.
+        let definition = if inst.declared_agent().is_some() {
+            crate::agents::get_agent(&tool)
+        } else {
+            crate::agents::execution_definition(&tool, &inst.command)
+        };
+        let Some(response) = definition.and_then(|a| a.permission_response) else {
             self.info_dialog = Some(InfoDialog::new(
                 "Not Supported",
                 &format!("{} doesn't support quick permission responses yet.", tool),
@@ -8057,16 +8072,8 @@ impl HomeView {
         let Some((id, title, target)) = self.resolve_send_target() else {
             return;
         };
-        let label = live_send::format_target_label(&title, &target);
-        self.pending_send_session = Some(id);
-        self.pending_send_target = target;
-        let mut dialog = SendMessageDialog::new(&label);
-        if let Some(buf) = self.pending_paste.take() {
-            if !buf.is_empty() {
-                dialog.handle_paste(&buf);
-            }
-        }
-        self.send_message_dialog = Some(dialog);
+        let paste = self.pending_paste.take();
+        self.open_send_dialog_for(id, &title, target, paste.as_deref());
     }
 
     /// Compose target for the current view: agent in Structured view, the paired
@@ -8154,12 +8161,7 @@ impl HomeView {
         }
 
         if let Some((id, title, target)) = self.resolve_send_target() {
-            let label = live_send::format_target_label(&title, &target);
-            self.pending_send_session = Some(id);
-            self.pending_send_target = target;
-            let mut dialog = SendMessageDialog::new(&label);
-            dialog.handle_paste(&s);
-            self.send_message_dialog = Some(dialog);
+            self.open_send_dialog_for(id, &title, target, Some(&s));
             return;
         }
 
