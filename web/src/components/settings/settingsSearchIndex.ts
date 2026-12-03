@@ -18,6 +18,7 @@ export const SECTION_TO_TAB: Record<string, TabId> = {
   logging: "logging",
   web: "notifications",
   acp: "structured-view",
+  mcp: "mcp",
 };
 
 /** The tab that renders a field: its section's, unless the field is shown on another tab. */
@@ -77,7 +78,7 @@ export function buildSettingsSearchIndex(
   };
   for (const row of rows) {
     const location = locate(row.tab);
-    if (location === undefined) continue;
+    if (location === undefined || row.available?.() === false) continue;
     hits.push({
       kind: "row",
       key: `row:${row.id}`,

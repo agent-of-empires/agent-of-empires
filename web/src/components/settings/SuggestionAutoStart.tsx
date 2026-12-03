@@ -49,7 +49,8 @@ export function SuggestionAutoStart({ provider, source, yolo, disabled, onChange
         <div className="min-w-0">
           <div className="text-sm text-text-primary">Auto start</div>
           <div className="mt-0.5 text-xs text-text-dim">
-            Start new {source.label.toLowerCase()} suggestions without asking. Off by default.
+            Start new {source.label.toLowerCase()} suggestions without asking, in every Start project this kind resolves
+            to. Off by default.
           </div>
         </div>
         <SuggestionSwitch
@@ -94,8 +95,8 @@ export function SuggestionAutoStart({ provider, source, yolo, disabled, onChange
           </p>
           {yolo && <p className="mt-1">This kind runs in YOLO mode, so its suggestions are never auto started.</p>}
           <p className="mt-1 text-text-secondary">
-            It starts from the next refresh, with this kind&apos;s preset. A suggestion whose repo is not linked to one
-            Project, or whose Project&apos;s hooks need a review, stays a normal suggestion with a note.
+            It starts right away and from each refresh, with this kind&apos;s preset. A suggestion that resolves to no
+            single Start project, or whose project&apos;s hooks need a review, stays a normal suggestion with a note.
           </p>
           <label className="mt-2 flex items-center gap-2">
             At most

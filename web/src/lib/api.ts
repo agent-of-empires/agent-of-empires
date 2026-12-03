@@ -36,6 +36,7 @@ import { clearDeviceBindingSecret, getOrCreateDeviceBindingSecret } from "./devi
 import { INLINE_ELEVATION_HEADER } from "./fetchInterceptor";
 import { scopeParam, type DiffScope } from "./diffScope";
 import { notifySuggestionsChanged } from "./suggestionEvents";
+import { newRandomId } from "./randomId";
 
 type Payload = Record<string, unknown>;
 
@@ -93,12 +94,19 @@ async function kindRequest<Ok>(
   return { kind: "error", message };
 }
 
-async function okWithMessage(url: string, init: RequestInit): Promise<{ ok: boolean; message?: string }> {
+async function okWithMessage(
+  url: string,
+  init: RequestInit,
+): Promise<{ ok: boolean; message?: string; code?: string }> {
   try {
     const res = await fetch(url, init);
     if (res.ok) return { ok: true };
     const payload = (await res.json().catch(() => null)) as Payload | null;
-    return { ok: false, message: stringField(payload, "message") };
+    return {
+      ok: false,
+      message: stringField(payload, "message"),
+      code: res.headers.get("AoE-Error-Code") ?? undefined,
+    };
   } catch {
     return { ok: false };
   }
@@ -680,7 +688,7 @@ export type SaveOutcome = "committed" | "rejected" | "uncertain";
 const POST_PERSIST_ERRORS = new Set(["partially_saved", "load_failed"]);
 
 // Stamps each settings PATCH so the server can drop one that commits after a newer edit of the same field.
-const writeTab = globalThis.crypto?.randomUUID?.() ?? Math.random().toString(36).slice(2);
+const writeTab = newRandomId();
 let writeSeq = 0;
 
 function saveOutcome({ ok, status, payload }: Reply): SaveOutcome {
@@ -1848,8 +1856,21 @@ export async function dismissUpdate(version: string): Promise<boolean> {
 
 // --- Sandbox image ---
 
-/** The Daemon's last pull of an image, kept until the next one starts. */
-export type SandboxImagePull = { state: "idle" | "running" | "done" } | { state: "failed"; error: string };
+/** Where a running pull is; each count is left out until the runtime's output shows it. */
+export interface SandboxImagePullProgress {
+  phase?: "downloading" | "unpacking";
+  layers_done?: number;
+  layers_known?: number;
+}
+
+export type SandboxImagePullFailure = "timeout" | "network" | "disk_space" | "auth" | "other";
+
+/** The Daemon's last pull of an image, kept until the next one starts. `cancelled` is an explicit
+ *  Cancel; `message` is the failure's shared wording and `error` the runtime's output. */
+export type SandboxImagePull =
+  | { state: "idle" | "done" | "cancelled" }
+  | ({ state: "running" } & SandboxImagePullProgress)
+  | { state: "failed"; reason: SandboxImagePullFailure; message: string; error: string };
 
 export type SandboxImageState =
   | { state: "available"; remote_digest: string }
@@ -1888,9 +1909,26 @@ export async function fetchSandboxImageStatus(
   return { error: stringField(reply.payload, "error") ?? `http_${reply.status}` };
 }
 
-/** `message` explains a refusal: the gate is off, read-only, or the configuration is unreadable. */
-export function pullSandboxImage(): Promise<{ ok: boolean; message?: string }> {
-  return okWithMessage("/api/sandbox/image-pull", { method: "POST" });
+/** Pulls the default image as of the request's arrival; `image` is the one the Daemon took. `message`
+ *  explains a refusal: the gate is off, read-only, or the configuration is unreadable. */
+export async function pullSandboxImage(): Promise<{ ok: boolean; image?: string; message?: string }> {
+  const reply = await send("/api/sandbox/image-pull", { method: "POST" }).catch(() => null);
+  if (!reply) return { ok: false };
+  if (!reply.ok) return { ok: false, message: stringField(reply.payload, "message") };
+  const image = stringField(reply.payload, "image");
+  return image === undefined ? { ok: true } : { ok: true, image };
+}
+
+/** Cancels `image`'s pull for every client; `pull` is the state it ended in, only when the reply is
+ *  about that image. */
+export async function cancelSandboxImagePull(
+  image: string,
+): Promise<{ ok: boolean; pull?: SandboxImagePull; message?: string }> {
+  const reply = await send("/api/sandbox/image-pull/cancel", jsonInit("POST", { image })).catch(() => null);
+  if (!reply) return { ok: false };
+  if (!reply.ok) return { ok: false, message: stringField(reply.payload, "message") };
+  const payload = reply.payload as { image?: string; pull?: SandboxImagePull } | null;
+  return payload?.pull && payload.image === image ? { ok: true, pull: payload.pull } : { ok: true };
 }
 
 export function dismissSandboxImage(digest: string): Promise<boolean> {
@@ -2828,14 +2866,7 @@ export async function login(passphrase: string): Promise<{ ok: boolean; error?: 
   });
 }
 
-/** The browser can parse and serialize WebAuthn JSON, which the passkey calls rely on. */
-export function passkeysSupported(): boolean {
-  return (
-    typeof PublicKeyCredential !== "undefined" &&
-    typeof PublicKeyCredential.parseRequestOptionsFromJSON === "function" &&
-    typeof PublicKeyCredential.parseCreationOptionsFromJSON === "function"
-  );
-}
+export { passkeysSupported } from "./passkeySupport";
 
 interface PasskeyCeremony<Options> {
   transaction_id: string;
@@ -3031,10 +3062,17 @@ export async function recreateSessionContainer(id: string): Promise<{ ok: boolea
   return okWithMessage(`/api/sessions/${encodeURIComponent(id)}/recreate-container`, { method: "POST" });
 }
 
-/** Restarts a session's Agent, replacing a running structured worker; the conversation resumes. */
-export async function restartSession(id: string): Promise<{ ok: boolean; message?: string }> {
+/** Restarts a session's Agent, replacing a running structured worker; the conversation resumes.
+ *  With `tool`, the session restarts on that tool instead. */
+export async function restartSession(
+  id: string,
+  opts?: { tool?: string },
+): Promise<{ ok: boolean; message?: string; code?: string }> {
   try {
-    return await okWithMessage(`/api/sessions/${encodeURIComponent(id)}/restart`, { method: "POST" });
+    return await okWithMessage(
+      `/api/sessions/${encodeURIComponent(id)}/restart`,
+      opts?.tool ? jsonInit("POST", { tool: opts.tool }) : { method: "POST" },
+    );
   } catch {
     return { ok: false };
   }

@@ -1,4 +1,6 @@
 version: 2
+# Each entry groups minor and patch updates into one PR and majors into
+# another, and caps open version-update PRs.
 updates:
   # cargo
   - package-ecosystem: "cargo"
@@ -7,7 +9,7 @@ updates:
       interval: "monthly"
       time: "06:00"
       timezone: "Etc/UTC"
-    open-pull-requests-limit: 10
+    open-pull-requests-limit: 3
     labels:
       - "dependencies"
       - "rust"
@@ -22,6 +24,9 @@ updates:
       cargo-minor-patch:
         patterns: ["*"]
         update-types: ["minor", "patch"]
+      cargo-major:
+        patterns: ["*"]
+        update-types: ["major"]
       cargo-security:
         applies-to: security-updates
         patterns: ["*"]
@@ -34,7 +39,7 @@ updates:
       interval: "monthly"
       time: "06:00"
       timezone: "Etc/UTC"
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 2
     labels:
       - "dependencies"
       - "docker"
@@ -43,6 +48,13 @@ updates:
       include: "scope"
     cooldown:
       default-days: 7
+    groups:
+      docker-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+      docker-major:
+        patterns: ["*"]
+        update-types: ["major"]
 
   # github-actions
   - package-ecosystem: "github-actions"
@@ -51,7 +63,7 @@ updates:
       interval: "monthly"
       time: "06:00"
       timezone: "Etc/UTC"
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 2
     labels:
       - "dependencies"
       - "github_actions"
@@ -64,6 +76,9 @@ updates:
       actions-minor-patch:
         patterns: ["*"]
         update-types: ["minor", "patch"]
+      actions-major:
+        patterns: ["*"]
+        update-types: ["major"]
       actions-security:
         applies-to: security-updates
         patterns: ["*"]
@@ -76,7 +91,8 @@ updates:
       interval: "monthly"
       time: "06:00"
       timezone: "Etc/UTC"
-    open-pull-requests-limit: 10
+    # One slot beyond the three groups for the ungrouped pre-1.0 minors.
+    open-pull-requests-limit: 4
     labels:
       - "dependencies"
       - "javascript"
@@ -89,35 +105,11 @@ updates:
       semver-minor-days: 14
       semver-major-days: 28
     groups:
-      react:
-        patterns:
-          - "react"
-          - "react-dom"
-          - "@types/react"
-          - "@types/react-dom"
-        update-types: ["minor", "patch"]
-      tailwind:
-        patterns:
-          - "tailwindcss"
-          - "@tailwindcss/*"
-        update-types: ["minor", "patch"]
-      vitest:
-        applies-to: version-updates
-        patterns:
-          - "vitest"
-          - "@vitest/*"
-        update-types: ["major"]
       web-minor-patch:
         patterns: ["*"]
+        # Pre-1.0 minor updates may break compatibility; project policy
+        # keeps them in separate PRs for review.
         exclude-patterns:
-          - "react"
-          - "react-dom"
-          - "@types/react"
-          - "@types/react-dom"
-          - "tailwindcss"
-          - "@tailwindcss/*"
-          # Pre-1.0 minor updates may break compatibility; project policy
-          # keeps them in separate PRs for review.
           - "@assistant-ui/*"
           - "eslint-plugin-react-refresh"
           - "oxfmt"
@@ -129,6 +121,9 @@ updates:
           - "eslint-plugin-react-refresh"
           - "oxfmt"
         update-types: ["patch"]
+      web-major:
+        patterns: ["*"]
+        update-types: ["major"]
       web-security:
         applies-to: security-updates
         patterns: ["*"]
@@ -154,7 +149,7 @@ updates:
       interval: "monthly"
       time: "06:00"
       timezone: "Etc/UTC"
-    open-pull-requests-limit: 10
+    open-pull-requests-limit: 2
     labels:
       - "dependencies"
       - "javascript"
@@ -167,19 +162,12 @@ updates:
       semver-minor-days: 14
       semver-major-days: 28
     groups:
-      ai-sdk:
-        patterns: ["@ai-sdk/*", "ai"]
-        update-types: ["minor", "patch"]
-      acp:
-        patterns: ["@agentclientprotocol/*"]
-        update-types: ["minor", "patch"]
-      aoe-agent-other-minor-patch:
+      aoe-agent-minor-patch:
         patterns: ["*"]
-        exclude-patterns:
-          - "@ai-sdk/*"
-          - "ai"
-          - "@agentclientprotocol/*"
         update-types: ["minor", "patch"]
+      aoe-agent-major:
+        patterns: ["*"]
+        update-types: ["major"]
       aoe-agent-security:
         applies-to: security-updates
         patterns: ["*"]
@@ -199,7 +187,7 @@ updates:
       day: "monday"
       time: "06:00"
       timezone: "Etc/UTC"
-    open-pull-requests-limit: 10
+    open-pull-requests-limit: 3
     labels:
       - "dependencies"
       - "javascript"
@@ -212,6 +200,12 @@ updates:
       semver-minor-days: 14
       semver-major-days: 28
     groups:
+      adapters-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+      adapters-major:
+        patterns: ["*"]
+        update-types: ["major"]
       adapters-security:
         applies-to: security-updates
         patterns: ["*"]
@@ -224,7 +218,7 @@ updates:
       interval: "monthly"
       time: "06:00"
       timezone: "Etc/UTC"
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 2
     labels:
       - "dependencies"
       - "javascript"
@@ -237,9 +231,12 @@ updates:
       semver-minor-days: 14
       semver-major-days: 28
     groups:
-      acp:
-        patterns: ["@agentclientprotocol/*"]
+      test-shim-minor-patch:
+        patterns: ["*"]
         update-types: ["minor", "patch"]
+      test-shim-major:
+        patterns: ["*"]
+        update-types: ["major"]
       test-shim-security:
         applies-to: security-updates
         patterns: ["*"]
@@ -252,7 +249,7 @@ updates:
       interval: "monthly"
       time: "06:00"
       timezone: "Etc/UTC"
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 2
     labels:
       - "dependencies"
       - "javascript"
@@ -264,17 +261,12 @@ updates:
       semver-minor-days: 14
       semver-major-days: 28
     groups:
-      tailwind:
-        patterns:
-          - "tailwindcss"
-          - "@tailwindcss/*"
-        update-types: ["minor", "patch"]
       website-minor-patch:
         patterns: ["*"]
-        exclude-patterns:
-          - "tailwindcss"
-          - "@tailwindcss/*"
         update-types: ["minor", "patch"]
+      website-major:
+        patterns: ["*"]
+        update-types: ["major"]
       website-security:
         applies-to: security-updates
         patterns: ["*"]
@@ -292,7 +284,7 @@ updates:
       interval: "monthly"
       time: "06:00"
       timezone: "Etc/UTC"
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 2
     labels:
       - "dependencies"
       - "area:infra"
@@ -303,6 +295,13 @@ updates:
       default-days: 7
       semver-minor-days: 14
       semver-major-days: 28
+    groups:
+      ci-scripts-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+      ci-scripts-major:
+        patterns: ["*"]
+        update-types: ["major"]
 
   # pip: optional X publishing
   - package-ecosystem: "pip"
@@ -312,7 +311,7 @@ updates:
       interval: "monthly"
       time: "06:00"
       timezone: "Etc/UTC"
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 2
     labels:
       - "dependencies"
     commit-message:
@@ -322,3 +321,10 @@ updates:
       default-days: 7
       semver-minor-days: 14
       semver-major-days: 28
+    groups:
+      marketing-x-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+      marketing-x-major:
+        patterns: ["*"]
+        update-types: ["major"]

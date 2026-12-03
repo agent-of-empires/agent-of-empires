@@ -218,6 +218,7 @@ function curateCityhallSchema(schema: SettingsFieldDescriptor[]): SettingsFieldD
     if (!tab || !CITYHALL_TAB_IDS.has(tab)) return false;
     if (d.section === "theme") return !CITYHALL_THEME_HIDDEN.includes(d.field);
     if (d.section === "session") return CITYHALL_SESSION_FIELDS.includes(d.field);
+    if (d.section === "mcp") return false;
     return true;
   });
 }
@@ -252,6 +253,8 @@ interface Props {
   onOpenSuggestions?: (dismissed: boolean) => void;
   /** Opens Settings > Suggestions on one kind's preset editor. */
   presetFocus?: PresetFocus;
+  /** The history entry shown (the router location's key). A row hit's reveal belongs to the entry its jump opened. */
+  historyKey?: string;
 }
 
 const LAST_TAB_KEY = "aoe-settings-last-tab";
@@ -334,6 +337,7 @@ export function SettingsView({
   cityhall = false,
   onOpenSuggestions,
   presetFocus,
+  historyKey,
 }: Props) {
   const offline = useServerDown();
   const suggestions = useSuggestionsSnapshot();
@@ -382,13 +386,33 @@ export function SettingsView({
   const lastTab = safeGetItem(LAST_TAB_KEY);
   const activeTab: TabId = allowedTab(tab) ? tab : allowedTab(lastTab) ? lastTab : "theme";
   const showList = !allowedTab(tab);
+  // A hand-written row hit, revealed once its tab shows the row. Any later navigation drops it, so a row that renders
+  // after its fetch can't be revealed over a newer choice.
+  const [anchorRequest, setAnchorRequest] = useState<{ id: string; tab: TabId } | null>(null);
+  // Whether the jump's own history entry has opened; any entry after it, Back to the same tab included, drops it.
+  const [anchorEntryOpened, setAnchorEntryOpened] = useState(false);
+  const [seenHistoryKey, setSeenHistoryKey] = useState(historyKey);
+  if (seenHistoryKey !== historyKey) {
+    setSeenHistoryKey(historyKey);
+    if (anchorRequest && !anchorEntryOpened) setAnchorEntryOpened(true);
+    else if (anchorRequest) setAnchorRequest(null);
+  }
   const onSelectTab = useCallback(
     (next: TabId) => {
+      setAnchorRequest(null);
       safeSetItem(LAST_TAB_KEY, next);
       selectTabRoute(next);
     },
     [selectTabRoute],
   );
+  // A change of what's shown that bypasses onSelectTab (browser Back, a phone's back to the section list) drops a
+  // request for another page. The list is its own view: under it the last tab still renders, hidden.
+  const shownView = showList ? null : activeTab;
+  const [revealView, setRevealView] = useState(shownView);
+  if (revealView !== shownView) {
+    setRevealView(shownView);
+    if (anchorRequest && anchorRequest.tab !== shownView) setAnchorRequest(null);
+  }
   const [profiles, setProfiles] = useState<ProfileInfo[]>([]);
   // Settings schema (single source of truth, #1692). The generic SchemaSection
   // renderer builds sandbox/worktree from this; empty until the one-shot fetch
@@ -416,20 +440,23 @@ export function SettingsView({
   // an advanced field on the current tab) re-triggers the scroll and reopens
   // the Advanced fold via the content-subtree remount key.
   const [focusRequest, setFocusRequest] = useState<{ section: string; field: string; nonce: number } | null>(null);
-  // A hand-written row hit scrolls to its anchor instead; the nonce re-reveals a row chosen twice.
-  const [anchorRequest, setAnchorRequest] = useState<{ id: string; nonce: number } | null>(null);
   const handleSearchJump = useCallback(
     (hit: SettingsSearchHit) => {
+      onSelectTab(hit.tab);
       if (hit.kind === "setting") {
         setFocusRequest((prev) => ({ section: hit.section, field: hit.field, nonce: (prev?.nonce ?? 0) + 1 }));
       } else if (hit.kind === "row") {
-        setAnchorRequest((prev) => ({ id: hit.anchor, nonce: (prev?.nonce ?? 0) + 1 }));
+        setAnchorRequest({ id: hit.anchor, tab: hit.tab });
+        setAnchorEntryOpened(false);
       }
-      onSelectTab(hit.tab);
     },
     [onSelectTab],
   );
-  useEffect(() => (anchorRequest ? revealSettingsAnchor(anchorRequest.id) : undefined), [anchorRequest]);
+  // Only on the displayed page: a phone's section list can sit over the tab while its anchor is already mounted.
+  useEffect(
+    () => (anchorRequest && anchorRequest.tab === shownView ? revealSettingsAnchor(anchorRequest.id) : undefined),
+    [anchorRequest, shownView],
+  );
 
   // Deep link: once the schema loads, focus the `?field=` row if it is on the open tab.
   const [deepLinked, setDeepLinked] = useState<string | null>(null);
@@ -893,7 +920,24 @@ export function SettingsView({
           </>
         );
       case "mcp":
-        return <McpServers readOnly={cityhall} />;
+        return (
+          <div className="space-y-6">
+            {!cityhall &&
+              (schemaGuard() ??
+                (settings ? (
+                  <SchemaSection
+                    section="mcp"
+                    schema={schema}
+                    focusRequest={focusRequest}
+                    values={settings.mcp ?? {}}
+                    onSaveField={sendSave}
+                  />
+                ) : (
+                  <div className="text-sm text-text-dim">Loading settings...</div>
+                )))}
+            <McpServers readOnly={cityhall} />
+          </div>
+        );
       case "skills":
         return <SkillsManager readOnly={readOnly || cityhall} />;
       case "suggestions":

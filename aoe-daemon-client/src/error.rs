@@ -58,6 +58,10 @@ pub enum ApiErrorCode {
     /// A conditional diff-base write named a generation that is no longer current.
     DiffBaseSuperseded,
     AccountSwapUnavailable,
+    /// A sandboxed Session cannot switch to an agent that only runs on the host.
+    HostOnlyAgentInSandbox,
+    /// The same refusal, found after the Session's structured worker was already stopped.
+    HostOnlyAgentWorkerStopped,
     ModelPinned,
     UnknownAgent,
     ProviderPluginInactive,
@@ -125,6 +129,8 @@ impl ApiErrorCode {
             Self::SessionTrashed => "session_trashed",
             Self::DiffBaseSuperseded => "diff_base_superseded",
             Self::AccountSwapUnavailable => "account_swap_unavailable",
+            Self::HostOnlyAgentInSandbox => "host_only_agent_in_sandbox",
+            Self::HostOnlyAgentWorkerStopped => "host_only_agent_worker_stopped",
             Self::ModelPinned => "model_pinned",
             Self::UnknownAgent => "unknown_agent",
             Self::ProviderPluginInactive => "provider_plugin_inactive",
@@ -176,6 +182,8 @@ impl ApiErrorCode {
             | Self::SessionTrashed
             | Self::DiffBaseSuperseded
             | Self::AccountSwapUnavailable
+            | Self::HostOnlyAgentInSandbox
+            | Self::HostOnlyAgentWorkerStopped
             | Self::ModelPinned
             | Self::WorktreeRestoreFailed => StatusCode::CONFLICT,
             Self::PendingTargetGone => StatusCode::NOT_FOUND,
@@ -280,6 +288,8 @@ impl ApiErrorCode {
             b"session_trashed" => Self::SessionTrashed,
             b"diff_base_superseded" => Self::DiffBaseSuperseded,
             b"account_swap_unavailable" => Self::AccountSwapUnavailable,
+            b"host_only_agent_in_sandbox" => Self::HostOnlyAgentInSandbox,
+            b"host_only_agent_worker_stopped" => Self::HostOnlyAgentWorkerStopped,
             b"model_pinned" => Self::ModelPinned,
             b"unknown_agent" => Self::UnknownAgent,
             b"provider_plugin_inactive" => Self::ProviderPluginInactive,
@@ -663,6 +673,18 @@ mod tests {
             ),
             (
                 StatusCode::CONFLICT,
+                "host_only_agent_in_sandbox",
+                false,
+                Some(ApiErrorCode::HostOnlyAgentInSandbox),
+            ),
+            (
+                StatusCode::CONFLICT,
+                "host_only_agent_worker_stopped",
+                false,
+                Some(ApiErrorCode::HostOnlyAgentWorkerStopped),
+            ),
+            (
+                StatusCode::CONFLICT,
                 "model_pinned",
                 false,
                 Some(ApiErrorCode::ModelPinned),
@@ -824,5 +846,119 @@ mod tests {
                 ExecutionContextUnattested
             )),
         );
+    }
+
+    /// Every code; the count is checked against the enum declaration.
+    fn all_codes() -> Vec<ApiErrorCode> {
+        use ApiErrorCode::*;
+        let mut all = vec![
+            ReadOnly,
+            ElevationRequired,
+            AccessPolicyDenied,
+            CityhallMode,
+            LocalPluginSourceRequired,
+            PluginPreviewFailed,
+            PluginJobActive,
+            PluginAlreadyInstalled,
+            LifecycleLocked,
+            TrashIncomplete,
+            LifecycleSuperseded,
+            ProfileMismatch,
+            PendingTargetGone,
+            StartFailed,
+            SandboxMigrationDeferred,
+            SandboxMigrationFailed,
+            PurgeFailed,
+            TlsRequired,
+            RuntimeEpochMismatch,
+            ResumeFailed,
+            ManagedResumeRefused(ManagedResumeCause::ExecutionContextUnattested),
+            NoRevive,
+            CreationTrustChanged,
+            CreationCancelled,
+            CreationNotPending,
+            CreateHookFailed,
+            CreateOutcomeUnknown,
+            PinSelectionRefused,
+            PinNamespaceBusy,
+            OutcomeUnconfirmed,
+            WorkingDirMissing,
+            BranchNotFound,
+            AgentHooksNotApproved,
+            SmartRenameSkipped,
+            SmartRenameFailed,
+            SmartRenameTimeout,
+            GroupNotEmpty,
+            GroupSessionsRequired,
+            SessionNotRunning,
+            InputLineBusy,
+            SessionArchived,
+            SessionTrashed,
+            DiffBaseSuperseded,
+            AccountSwapUnavailable,
+            ModelPinned,
+            UnknownAgent,
+            ProviderPluginInactive,
+            ProviderCallUndeclared,
+            ProviderRequestTooLarge,
+            ProviderResponseTooLarge,
+            ProviderNoWorker,
+            ProviderWorkerGone,
+            ProviderTimeout,
+            ProviderSuperseded,
+            ProviderMethodNotFound,
+            ProviderRejected,
+            ProviderQueueFull,
+            WorktreeRestoreFailed,
+            InvalidSnoozeDuration,
+            HostOnlyAgentInSandbox,
+            HostOnlyAgentWorkerStopped,
+        ];
+        all.extend(TerminalSwitchReason::ALL.map(TerminalSwitchRefused));
+        let source = include_str!("error.rs");
+        let body = &source[source.find("pub enum ApiErrorCode {").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let declared = body
+            .lines()
+            .filter(|line| {
+                let Some(rest) = line.strip_prefix("    ") else {
+                    return false;
+                };
+                let name = rest.trim_start_matches(char::is_alphanumeric);
+                rest.starts_with(char::is_uppercase)
+                    && matches!(name.chars().next(), Some(',' | '(' | ' '))
+            })
+            .count();
+        // TerminalSwitchRefused is one declared variant carrying every reason.
+        assert_eq!(all.len() - TerminalSwitchReason::ALL.len() + 1, declared);
+        all
+    }
+
+    #[test]
+    fn every_error_code_round_trips_through_its_header_and_status() {
+        let all = all_codes();
+        let mut seen = std::collections::HashSet::new();
+        for code in all {
+            assert!(seen.insert(code.as_str()), "duplicate {}", code.as_str());
+            let mut headers = HeaderMap::new();
+            headers.insert(ERROR_CODE_HEADER, HeaderValue::from_static(code.as_str()));
+            assert_eq!(
+                ApiErrorCode::from_headers(code.status(), &headers, true),
+                Some(code),
+                "{}",
+                code.as_str()
+            );
+            let wrong = if code.status() == StatusCode::IM_A_TEAPOT {
+                StatusCode::OK
+            } else {
+                StatusCode::IM_A_TEAPOT
+            };
+            assert_eq!(
+                ApiErrorCode::from_headers(wrong, &headers, true),
+                None,
+                "{}",
+                code.as_str()
+            );
+        }
     }
 }
