@@ -157,7 +157,7 @@ fn drop_if_stale(state: &mut Option<ResolvedBeforeStart>, fingerprint: u64) {
     }
 }
 
-/// A switch's pre-flight found a container built for another tool, which is the live
+/// A switch's pre-flight found a running container built for another tool: the live
 /// Structured runner's. The destination's replaces it only after retirement.
 #[derive(Debug, thiserror::Error)]
 #[error("the sandbox container of the running agent cannot be replaced before the switch")]
@@ -532,7 +532,7 @@ impl Instance {
                     session = %self.id,
                     "removing sandbox container built for another tool; it will be recreated"
                 );
-                if self.terminal_destination_preflight {
+                if self.terminal_destination_preflight && container.is_running()? {
                     return Err(DestinationContainerDeferred.into());
                 }
                 checkpoint()?;

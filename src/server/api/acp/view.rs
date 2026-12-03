@@ -5202,41 +5202,51 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
-    async fn the_pre_flight_never_removes_the_running_source_container() -> anyhow::Result<()> {
-        let home = crate::session::test_support::isolate_app_dir();
-        let (_runtime, calls) =
-            crate::session::test_support::existing_container_runtime(home.path(), "claude");
-        let project = tempfile::tempdir()?;
-        let mut row = structured_claude_row("rebound", project.path().to_str().unwrap(), None);
-        crate::session::test_support::sandbox_needing_login(home.path(), &mut row);
-        row.agent_name = Some("codex".into());
-        row.terminal_rebind_pending = true;
-        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
-        let state =
-            crate::server::test_support::build_native_test_app_state(vec![row.clone()]).await;
+    async fn the_pre_flight_removes_the_source_container_only_when_stopped() -> anyhow::Result<()> {
+        for running in [true, false] {
+            let home = crate::session::test_support::isolate_app_dir();
+            let (_runtime, calls) = crate::session::test_support::existing_container_runtime(
+                home.path(),
+                "claude",
+                running,
+            );
+            let project = tempfile::tempdir()?;
+            let mut row = structured_claude_row("rebound", project.path().to_str().unwrap(), None);
+            crate::session::test_support::sandbox_needing_login(home.path(), &mut row);
+            row.agent_name = Some("codex".into());
+            row.terminal_rebind_pending = true;
+            crate::server::test_support::seed_instances_on_disk_for_test(
+                "default",
+                vec![row.clone()],
+            );
+            let state =
+                crate::server::test_support::build_native_test_app_state(vec![row.clone()]).await;
 
-        let mut launching = row.clone();
-        launching.rebind_for_terminal_launch()?;
-        launching.terminal_destination_preflight = true;
-        let launch =
-            crate::acp::sandbox::LaunchExclusion::acquire(state.clone(), &row.id, true).await?;
-        let (store, launch) = launch_store_for(&state, &launching, launch)
-            .await
-            .map_err(|_| anyhow::anyhow!("launch store"))?;
-        let Err(error) =
-            crate::acp::sandbox::ensure_container_for_session(store, launching, launch).await
-        else {
-            panic!("the source container is not replaced");
-        };
-        assert!(
-            error.is::<crate::session::DestinationContainerDeferred>(),
-            "{error:#}"
-        );
-        let calls = std::fs::read_to_string(&calls).unwrap_or_default();
-        assert!(
-            !calls.lines().any(|call| call.starts_with("rm -f ")),
-            "{calls}"
-        );
+            let mut launching = row.clone();
+            launching.rebind_for_terminal_launch()?;
+            launching.terminal_destination_preflight = true;
+            let launch =
+                crate::acp::sandbox::LaunchExclusion::acquire(state.clone(), &row.id, true).await?;
+            let (store, launch) = launch_store_for(&state, &launching, launch)
+                .await
+                .map_err(|_| anyhow::anyhow!("launch store"))?;
+            let Err(error) =
+                crate::acp::sandbox::ensure_container_for_session(store, launching, launch).await
+            else {
+                panic!("running {running}: the fake runtime creates nothing");
+            };
+            assert_eq!(
+                error.is::<crate::session::DestinationContainerDeferred>(),
+                running,
+                "running {running}: {error:#}"
+            );
+            let calls = std::fs::read_to_string(&calls).unwrap_or_default();
+            assert_eq!(
+                calls.lines().any(|call| call.starts_with("rm -f ")),
+                !running,
+                "running {running}: {calls}"
+            );
+        }
         Ok(())
     }
 

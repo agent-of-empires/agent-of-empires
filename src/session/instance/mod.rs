@@ -1091,8 +1091,8 @@ pub struct Instance {
     before_start_minted_for_launch: bool,
     /// The row is the Terminal destination a switch is preparing ahead of retirement: a reload
     /// from the store re-applies the pending agent rebind, so the container is the
-    /// destination tool's. A container built for another tool is the live runner's: it is
-    /// left for retirement ([`container::DestinationContainerDeferred`]).
+    /// destination tool's. A running container built for another tool is the live runner's:
+    /// it is left for retirement ([`container::DestinationContainerDeferred`]).
     #[serde(skip)]
     pub(crate) terminal_destination_preflight: bool,
 
