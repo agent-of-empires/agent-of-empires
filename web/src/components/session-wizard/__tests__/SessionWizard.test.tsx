@@ -2085,7 +2085,7 @@ describe("SessionWizard create failures", () => {
     async ({ approved, launches }) => {
       createSession.mockResolvedValueOnce(failure("agent_hooks_not_approved", "starting", "not approved"));
       if (approved) createSession.mockResolvedValueOnce({ ok: true, session: { id: "s1" } });
-      approveAgentHooks.mockResolvedValueOnce(approved);
+      approveAgentHooks.mockResolvedValueOnce(approved ? null : "Confirm your passphrase, then allow again.");
       renderWizard({ path: "/tmp/proj", tool: "claude" });
       await launch();
       expect((await screen.findByTestId("create-failure")).textContent).toContain("Allow status hooks to launch");
