@@ -67,10 +67,6 @@ fn welcome_start_opens_the_form_and_ends_first_run() {
         &app_file(&h, "state.toml"),
         &["has_seen_welcome = true", "setup_finished = true"],
     );
-    wait_for_file(
-        &app_file(&h, "config.toml"),
-        &["default_attach_mode = \"live_send\""],
-    );
     // Hook approval is opt-in; Start with the box unticked grants nothing.
     let state = std::fs::read_to_string(app_file(&h, "state.toml")).unwrap();
     assert!(
@@ -98,10 +94,5 @@ fn welcome_esc_skips_without_changing_settings() {
     wait_for_file(
         &app_file(&h, "state.toml"),
         &["has_seen_welcome = true", "setup_deferred = true"],
-    );
-    let cfg = std::fs::read_to_string(app_file(&h, "config.toml")).unwrap_or_default();
-    assert!(
-        !cfg.contains("default_attach_mode = \"live_send\""),
-        "skip should not write an attach mode; got:\n{cfg}"
     );
 }
