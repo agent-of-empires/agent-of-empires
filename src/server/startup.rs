@@ -987,17 +987,20 @@ pub(crate) async fn start_server(
             }
         }
 
-        if let Some(url) = browser_url(
-            open_browser,
+        let gates = OpenGates {
+            requested: open_browser,
             is_daemon,
-            cfg!(feature = "web"),
-            allow_plaintext_remote,
-            &labeled_urls,
-        ) {
+            has_dashboard: cfg!(feature = "web"),
+        };
+        if let Some(url) = browser_url(gates, allow_plaintext_remote, &labeled_urls) {
             // A text browser from `BROWSER` blocks until it exits, and its request
             // waits on the serve loop started below.
             let url = url.to_owned();
-            std::thread::spawn(move || maybe_open_browser(&url));
+            std::thread::spawn(move || {
+                if let Err(e) = crate::util::open_url::open_url(&url) {
+                    tracing::info!(target: "http.middleware", "browser open skipped: {e}");
+                }
+            });
         }
 
         // serve.url: primary URL on line 1 (unlabeled, backward-compatible with any `head
@@ -1651,17 +1654,23 @@ fn dashboard_url(host: &str, port: u16, token: Option<&str>) -> String {
     }
 }
 
+/// Whether this startup may open a browser at all.
+#[derive(Clone, Copy)]
+struct OpenGates {
+    requested: bool,
+    is_daemon: bool,
+    has_dashboard: bool,
+}
+
 /// The startup URL to open, if any. An API-only build would land on a 404,
 /// and the gate refuses plaintext LAN and tailnet URLs, so only loopback opens
 /// unless plaintext remote is allowed.
 fn browser_url(
-    open: bool,
-    is_daemon: bool,
-    has_dashboard: bool,
+    gates: OpenGates,
     allow_plaintext_remote: bool,
     urls: &[(IpKind, String)],
 ) -> Option<&str> {
-    if !open || is_daemon || !has_dashboard {
+    if !gates.requested || gates.is_daemon || !gates.has_dashboard {
         return None;
     }
     let mut candidates = urls.iter();
@@ -1671,13 +1680,6 @@ fn browser_url(
         candidates.find(|(kind, _)| *kind == IpKind::Loopback)
     };
     chosen.map(|(_, url)| url.as_str())
-}
-
-/// Launch the chosen browser URL without failing startup if it cannot open.
-pub(super) fn maybe_open_browser(url: &str) {
-    if let Err(e) = crate::util::open_url::open_url(url) {
-        tracing::info!(target: "http.middleware", "browser open skipped: {e}");
-    }
 }
 
 /// The `--remote` token rotation loop: wait one lifetime, rotate, then wait out
@@ -1854,43 +1856,68 @@ mod tests {
             (IpKind::Loopback, "http://lo/".to_string()),
         ];
         let lan_only = [(IpKind::Lan, "http://lan/".to_string())];
-        type Case<'a> = (&'a str, [bool; 4], &'a [(IpKind, String)], Option<&'a str>);
-        // [open, is_daemon, has_dashboard, allow_plaintext_remote]
+        let local = OpenGates {
+            requested: true,
+            is_daemon: false,
+            has_dashboard: true,
+        };
+        type Case<'a> = (
+            &'a str,
+            OpenGates,
+            bool,
+            &'a [(IpKind, String)],
+            Option<&'a str>,
+        );
         let cases: [Case; 7] = [
             (
                 "default opens loopback",
-                [true, false, true, false],
+                local,
+                false,
                 &all,
                 Some("http://lo/"),
             ),
             (
                 "plaintext remote opens the first",
-                [true, false, true, true],
+                local,
+                true,
                 &all,
                 Some("http://ts/"),
             ),
-            ("--no-open", [false, false, true, false], &all, None),
-            ("daemon child", [true, true, true, false], &all, None),
             (
-                "no dashboard bundle",
-                [true, false, false, false],
+                "--no-open",
+                OpenGates {
+                    requested: false,
+                    ..local
+                },
+                false,
                 &all,
                 None,
             ),
             (
-                "no loopback url",
-                [true, false, true, false],
-                &lan_only,
+                "daemon child",
+                OpenGates {
+                    is_daemon: true,
+                    ..local
+                },
+                false,
+                &all,
                 None,
             ),
-            ("no urls", [true, false, true, true], &[], None),
+            (
+                "no dashboard bundle",
+                OpenGates {
+                    has_dashboard: false,
+                    ..local
+                },
+                false,
+                &all,
+                None,
+            ),
+            ("no loopback url", local, false, &lan_only, None),
+            ("no urls", local, true, &[], None),
         ];
-        for (case, [open, daemon, dashboard, plaintext], urls, want) in cases {
-            assert_eq!(
-                browser_url(open, daemon, dashboard, plaintext, urls),
-                want,
-                "{case}"
-            );
+        for (case, gates, plaintext, urls, want) in cases {
+            assert_eq!(browser_url(gates, plaintext, urls), want, "{case}");
         }
     }
 
