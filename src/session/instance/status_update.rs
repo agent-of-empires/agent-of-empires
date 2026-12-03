@@ -413,18 +413,33 @@ impl Instance {
     ) {
         // Only the manifest path reads the screen, so every other return leaves no mode.
         let prior_mode = self.agent_mode.take();
+        let had_mode = prior_mode.is_some();
+        if !self.poll_reads_screen(metadata, resolved_name, prior_mode) && had_mode {
+            // The capture that read the mode must not be reused by the next poll, which would skip
+            // and leave the mode absent on an unchanged screen.
+            self.detection.activity = None;
+        }
+    }
+
+    /// One poll. True when the manifest path ran, the only path that reads a mode.
+    fn poll_reads_screen(
+        &mut self,
+        metadata: Option<&tmux::PaneMetadata>,
+        resolved_name: Option<&str>,
+        prior_mode: Option<String>,
+    ) -> bool {
         if matches!(
             self.status,
             Status::Stopped | Status::Deleting | Status::Creating
         ) {
-            return;
+            return false;
         }
 
         // Archived sessions have their tmux torn down on purpose, so probing tmux here only ever
         // produces a spurious "tmux session is gone" Error transition.
         if self.is_archived() {
             self.settle_archived_status();
-            return;
+            return false;
         }
 
         // Acp-mode sessions are not backed by a tmux pane; the structured view worker supervisor
@@ -434,14 +449,14 @@ impl Instance {
             if self.status == Status::Error {
                 self.status = Status::Idle;
             }
-            return;
+            return false;
         }
 
         // A peer process is launching this row and has not created its pane yet; the owner's
         // commit or failure write decides the outcome.
         if self.has_fresh_launch_reservation(Timestamp::now()) {
             self.status = Status::Starting;
-            return;
+            return false;
         }
 
         if self.status == Status::Error && self.last_error.is_some() {
@@ -449,7 +464,7 @@ impl Instance {
                 if last_check.elapsed().as_secs() < 30 {
                     // Throttles tmux probes only; the remedy follows the row's own command.
                     self.reconcile_latched_remedy();
-                    return;
+                    return false;
                 }
             }
         }
@@ -457,7 +472,7 @@ impl Instance {
         if let Some(start_time) = self.last_start_time {
             if start_time.elapsed().as_secs() < Self::STARTUP_GRACE_SECS {
                 self.status = Status::Starting;
-                return;
+                return false;
             }
         }
 
@@ -473,7 +488,7 @@ impl Instance {
                     self.latch_tmux_error(
                         "Could not reach tmux. Is tmux still running on the host?",
                     );
-                    return;
+                    return false;
                 }
             },
         };
@@ -491,7 +506,7 @@ impl Instance {
                     TMUX_SESSION_GONE_ERROR,
                     TMUX_SESSION_GONE_LEAD,
                 );
-                return;
+                return false;
             }
             tmux::SessionExistence::Unknown => {
                 // The tmux server itself was unreachable (stale socket, refused connection), not a
@@ -513,7 +528,7 @@ impl Instance {
                         self.ever_confirmed_present,
                         self.status
                     );
-                    return;
+                    return false;
                 }
                 tracing::trace!(target: "session.store",
                     "status '{}': tmux server unreachable for {:?} (>= {:?} window, ever_confirmed_present={}), setting Error",
@@ -527,7 +542,7 @@ impl Instance {
                     TMUX_SERVER_UNREACHABLE_ERROR,
                     TMUX_SERVER_UNREACHABLE_LEAD,
                 );
-                return;
+                return false;
             }
             tmux::SessionExistence::Present => {
                 self.unknown_since = None;
@@ -588,7 +603,7 @@ impl Instance {
             } else {
                 self.last_error.clear();
             }
-            return;
+            return false;
         }
 
         // Read before the identities below, so an install landing mid-poll forces the next capture.
@@ -615,7 +630,7 @@ impl Instance {
         if is_dead && hook.is_some() {
             self.status = Status::Error;
             self.explain_error_from_pane(&session, metadata, true);
-            return;
+            return false;
         }
 
         if tmux::detect::has_manifest(hook_tool) {
@@ -633,7 +648,7 @@ impl Instance {
                 is_dead,
                 rules_generation,
             );
-            return;
+            return true;
         }
 
         // Agents still on hand-written detectors: the hook file decides.
@@ -653,7 +668,7 @@ impl Instance {
                 } else {
                     self.last_error.clear();
                 }
-                return;
+                return false;
             }
             tracing::debug!(target: "session.store",
                 "status '{}': {} `running` hook write is {:?} old, falling back to the pane",
@@ -721,6 +736,7 @@ impl Instance {
         } else {
             self.last_error.clear();
         }
+        false
     }
 
     /// Whether the pane is sitting on a bare shell rather than the agent it was launched with: the
@@ -1075,8 +1091,17 @@ impl Instance {
             } else {
                 self.pane_is_stale_shell(metadata, session)
             };
-        if shell_stale {
-            // A footer above a shell prompt is the exited agent's, not a live mode.
+        // A footer above a shell prompt or in a dead pane is the exited agent's, whatever status a
+        // rule gives the pane.
+        if self.agent_mode.is_some()
+            && !has_command_override
+            && (is_dead
+                || if policy.observe_ownership {
+                    !live_owned
+                } else {
+                    self.pane_is_stale_shell(metadata, session)
+                })
+        {
             self.agent_mode = None;
         }
         let candidate = resolve_detected_status(
@@ -1417,6 +1442,126 @@ provider_versions = ["^18"]
             Some("plan mode on"),
             "a live row keeps it"
         );
+    }
+
+    /// A mode follows the screen it was read from: a poll that reads nothing leaves the next poll to
+    /// capture again, and an exited agent's footer is no mode, whatever status a rule gives the pane.
+    #[test]
+    #[serial_test::serial]
+    fn the_agent_mode_follows_the_screen_it_was_read_from() {
+        const PROFILE: &str = "agent-mode-follows-screen-test";
+        let home = crate::session::test_support::isolate_app_dir();
+        if !tmux_available() {
+            eprintln!("skipping: tmux not available");
+            return;
+        }
+        let pane = "earlier output\n\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n\u{276f} half typed prompt\n\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n  \u{23f5}\u{23f5} auto mode on (shift+tab to cycle)\n";
+        let pane_file = home.path().join("pane.txt");
+        std::fs::write(&pane_file, pane).expect("write pane fixture");
+        let session_name = tmux::Session::generate_name("aoe_test_mode_screen", "mode-screen");
+        let _guard = spawn_pane(
+            &session_name,
+            &format!("cat {}; sleep 300", shell_quote(&pane_file)),
+        );
+        assert!(
+            wait_for_pane(&session_name, "half typed prompt"),
+            "parked prompt never painted into the tmux pane"
+        );
+        let cache = crate::tmux::SessionCacheGuard::capture();
+        let fresh = |profile: Option<&str>| {
+            let mut inst = Instance::new("aoe_test_mode_screen", "/tmp");
+            inst.tool = "claude".into();
+            inst.view = crate::session::View::Terminal;
+            if let Some(profile) = profile {
+                inst.source_profile = profile.into();
+            }
+            inst.status = Status::Running;
+            inst
+        };
+        let poll = |inst: &mut Instance, metadata: &tmux::PaneMetadata| {
+            cache.force_present(&[session_name.as_str()]);
+            inst.update_status_with_metadata_inner(Some(metadata), Some(&session_name));
+        };
+        // One activity second well before every capture, so an unchanged screen can skip.
+        let activity = Some(Timestamp::now().as_unix_secs() - 60);
+        let claude = live_pane_metadata(&session_name, "claude", activity);
+        let settle = |inst: &mut Instance| {
+            for _ in 0..4 {
+                poll(inst, &claude);
+                if inst.detection.rule == Some("screen_unchanged") {
+                    break;
+                }
+            }
+            assert_eq!(
+                (inst.detection.rule, inst.agent_mode.as_deref()),
+                (Some("screen_unchanged"), Some("auto mode on")),
+                "an unchanged screen keeps the mode it was read with"
+            );
+        };
+
+        let mut inst = fresh(None);
+        for (case, edit, undo) in [
+            (
+                "startup grace",
+                (|inst| inst.last_start_time = Some(std::time::Instant::now()))
+                    as fn(&mut Instance),
+                (|inst| inst.last_start_time = None) as fn(&mut Instance),
+            ),
+            (
+                "error throttle",
+                |inst| {
+                    inst.status = Status::Error;
+                    inst.last_error.set("pane error");
+                    inst.last_error_check = Some(std::time::Instant::now());
+                },
+                |inst| inst.last_error_check = None,
+            ),
+        ] {
+            settle(&mut inst);
+            edit(&mut inst);
+            poll(&mut inst, &claude);
+            assert_eq!(inst.agent_mode, None, "{case}: no read, no mode");
+            undo(&mut inst);
+            poll(&mut inst, &claude);
+            assert_eq!(
+                (
+                    inst.detection.rule == Some("screen_unchanged"),
+                    inst.agent_mode.as_deref()
+                ),
+                (false, Some("auto mode on")),
+                "{case}: the same screen is read again"
+            );
+        }
+
+        // A rule that says Running decides the status, not whose footer is on screen.
+        let _registry = install_status_rules(
+            PROFILE,
+            "claude",
+            vec![crate::session::config::StatusRule {
+                status: crate::agents::HookStatus::Running,
+                contains: Some("half typed prompt".to_string()),
+                regex: None,
+            }],
+        );
+        let mut bash = live_pane_metadata(&session_name, "bash", None);
+        bash.pane_start_command_is_protected = false;
+        let dead = tmux::PaneMetadata {
+            pane_dead: true,
+            ..live_pane_metadata(&session_name, "claude", None)
+        };
+        for (case, metadata, mode) in [
+            (
+                "live agent",
+                live_pane_metadata(&session_name, "claude", None),
+                Some("auto mode on"),
+            ),
+            ("exited to a shell", bash, None),
+            ("dead pane", dead, None),
+        ] {
+            let mut inst = fresh(Some(PROFILE));
+            poll(&mut inst, &metadata);
+            assert_eq!(inst.agent_mode.as_deref(), mode, "{case}");
+        }
     }
 
     #[test]
@@ -3428,8 +3573,7 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
 
         const PROVIDER_ERROR: &str = "Provider rejected this request: quota exceeded";
         const WRAPPED_CAPTION: &str = " Dismissed when you\n send your next\n message.";
-        const MULTILINE_ERROR: &str =
-            "Provider rejected this request:\n  quota exceeded\n\n  retry after reset\n  account remains blocked";
+        const MULTILINE_ERROR: &str = "Provider rejected this request:\n  quota exceeded\n\n  retry after reset\n  account remains blocked";
         for (message, caption, footer_rows) in [
             (
                 PROVIDER_ERROR,
