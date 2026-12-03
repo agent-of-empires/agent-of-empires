@@ -1,6 +1,6 @@
 import { test, expect } from "./helpers/mockedTest";
 import { mockTerminalApis } from "./helpers/terminal-mocks";
-import { CLAUDE_AGENT } from "./helpers/wizard";
+import { CLAUDE_AGENT, showMoreOptions } from "./helpers/wizard";
 
 const item = {
   id: "issue-1",
@@ -83,6 +83,8 @@ test("Start with changes opens the wizard with the draft prompt and creates noth
   const prompt = page.getByLabel("Prompt", { exact: true });
   await expect(prompt).toHaveValue(item.draft.prompt);
   await expect(prompt).not.toHaveValue(/UNTRUSTED/);
+  // A suggestion's title is no reason to unfold the advanced rows.
+  await showMoreOptions(page);
   await expect(page.getByLabel("Title")).toHaveValue(item.draft.title);
   const from = page.getByTestId("wizard-source");
   await expect(from).toContainText("GitHub");
