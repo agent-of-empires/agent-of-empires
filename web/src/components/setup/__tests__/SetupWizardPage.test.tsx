@@ -2,12 +2,10 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { http, HttpResponse } from "msw";
 import { setupServer } from "msw/node";
-import { useState } from "react";
 import { useSetupStatus } from "../../../hooks/useSetupStatus";
 import { MemoryRouter } from "react-router-dom";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { resetSettingsSchemaCache, type SetupStatus, type SetupStepKey } from "../../../lib/api";
-import type { SettingsFieldDescriptor } from "../../../lib/types";
 import { SetupWizardPage } from "../SetupWizardPage";
 
 // Picking a folder is the DirectoryBrowser's job; here it only needs to hand one back.
@@ -36,7 +34,6 @@ beforeEach(() => {
     ),
     http.get("*/api/themes", () => HttpResponse.json([{ name: "empire", label: "empire" }])),
     http.get("*/api/agents", () => HttpResponse.json([])),
-    http.get("*/api/setup/runtimes", () => HttpResponse.json([])),
     http.get("*/api/projects", () => HttpResponse.json([])),
     http.patch("*/api/setup", async ({ request }) => {
       patches.push(await request.json());
@@ -45,35 +42,12 @@ beforeEach(() => {
   );
 });
 
-const FIELD: SettingsFieldDescriptor = {
-  section: "worktree",
-  field: "enabled",
-  category: "worktree",
-  label: "Use worktrees",
-  description: "",
-  widget: { kind: "toggle" },
-  web_write: { policy: "allow" },
-  profile_overridable: true,
-  validation: { rule: "bool" },
-  advanced: false,
-};
-
-const KEYS: SetupStepKey[] = [
-  "theme_telemetry",
-  "agents",
-  "project",
-  "worktrees",
-  "sandbox",
-  "notifications",
-  "first_session",
-];
+const KEYS: SetupStepKey[] = ["agents", "project", "first_session"];
 const status = (configured: SetupStepKey[] = []): SetupStatus => ({
   finished: false,
   deferred: false,
-  banner_dismissed: false,
   tmux: true,
   git: true,
-  access: { serve_mode: "local" },
   agent_hooks_acknowledged: true,
   steps: KEYS.map((key) => ({
     key,
@@ -95,32 +69,32 @@ function renderPage(current: SetupStatus, entry = "/setup") {
   const onLeave = vi.fn();
   const { unmount } = render(
     <MemoryRouter initialEntries={[entry]}>
-      <SetupWizardPage status={current} about={null} profile="" refresh={async () => current} onLeave={onLeave} />
+      <SetupWizardPage status={current} profile="" refresh={async () => current} onLeave={onLeave} />
     </MemoryRouter>,
   );
   return { onLeave, unmount };
 }
 
-it("opens on the first open step and never offers Skip on the required Agents step", () => {
-  renderPage(status(["theme_telemetry"]));
-  expect(screen.getByRole("heading", { name: "Agents" })).toBeTruthy();
+it("opens on the first open step and never offers Skip on the required Agent step", () => {
+  renderPage(status());
+  expect(screen.getByRole("heading", { name: "Agent" })).toBeTruthy();
   expect(screen.queryByRole("button", { name: "Skip for now" })).toBeNull();
   expect(screen.getByText("Required to start Sessions")).toBeTruthy();
   expect((screen.getByRole("button", { name: "Next" }) as HTMLButtonElement).disabled).toBe(true);
 });
 
 it("Skip records the step and moves on", async () => {
-  renderPage(status(["agents"]), "/setup?step=sandbox");
+  renderPage(status(["agents"]), "/setup?step=project");
   fireEvent.click(screen.getByRole("button", { name: "Skip for now" }));
-  await waitFor(() => expect(patches).toEqual([{ skip_step: "sandbox" }]));
-  expect(await screen.findByRole("heading", { name: "Notifications and access" })).toBeTruthy();
+  await waitFor(() => expect(patches).toEqual([{ skip_step: "project" }]));
+  expect(await screen.findByRole("heading", { name: "First session" })).toBeTruthy();
 });
 
 it("Start session sends the user back to the open required step instead of finishing", async () => {
   const { onLeave } = renderPage(status(), "/setup?step=first_session");
   fireEvent.click(await enabled("Start session"));
   expect(await screen.findByRole("alert")).toBeTruthy();
-  expect(screen.getByRole("heading", { name: "Agents" })).toBeTruthy();
+  expect(screen.getByRole("heading", { name: "Agent" })).toBeTruthy();
   expect(patches).not.toContainEqual({ finished: true });
   expect(onLeave).not.toHaveBeenCalled();
 });
@@ -242,69 +216,11 @@ it("Skip on the first-session step finishes setup without opening the form", asy
   expect(onLeave).toHaveBeenCalledWith(undefined);
 });
 
-const without = (current: SetupStatus, ...keys: SetupStepKey[]): SetupStatus => ({
-  ...current,
-  steps: current.steps.filter((s) => !keys.includes(s.key)),
-});
-
-it.each([
-  {
-    name: "a step dropped before it",
-    from: status(["agents"]),
-    to: without(status(["agents"]), "worktrees"),
-    on: "first_session",
-    shows: "First session",
-  },
-  {
-    name: "a step inserted before it",
-    from: without(status(["agents"]), "worktrees"),
-    to: status(["agents"]),
-    on: "sandbox",
-    shows: "Sandbox",
-  },
-  {
-    name: "the step itself dropped",
-    from: status(["agents"]),
-    to: without(status(["agents"]), "worktrees"),
-    on: "worktrees",
-    shows: "Sandbox",
-  },
-])("a status refresh with $name keeps the wizard on a step", async ({ from, to, on, shows }) => {
-  const page = (current: SetupStatus) => (
-    <MemoryRouter initialEntries={[`/setup?step=${on}`]}>
-      <SetupWizardPage status={current} about={null} profile="" refresh={async () => current} onLeave={vi.fn()} />
-    </MemoryRouter>
-  );
-  const { rerender } = render(page(from));
-  rerender(page(to));
-  expect(await screen.findByRole("heading", { name: shows })).toBeTruthy();
-});
-
-it("Next moves to a step the refresh after its save inserted", async () => {
-  const before = without(status(["agents"]), "worktrees");
-  const after = status(["agents"]);
-  function Harness() {
-    const [current, setCurrent] = useState(before);
-    const refresh = async () => {
-      setCurrent(after);
-      return after;
-    };
-    return <SetupWizardPage status={current} about={null} profile="" refresh={refresh} onLeave={vi.fn()} />;
-  }
-  render(
-    <MemoryRouter initialEntries={["/setup?step=project"]}>
-      <Harness />
-    </MemoryRouter>,
-  );
-  fireEvent.click(await enabled("Next"));
-  expect(await screen.findByRole("heading", { name: "Worktrees" })).toBeTruthy();
-});
-
-it("Next on the last configuration step keeps its defaults and moves to the first session", async () => {
-  renderPage(status(["agents"]), "/setup?step=notifications");
+it("Next on the Folder step keeps its defaults and moves to the first session", async () => {
+  renderPage(status(["agents"]), "/setup?step=project");
   fireEvent.click(await enabled("Next"));
   expect(await screen.findByRole("heading", { name: "First session" })).toBeTruthy();
-  expect(patches).toEqual([{ confirm_step: "notifications" }]);
+  expect(patches).toEqual([{ confirm_step: "project" }]);
 });
 
 it("the Access section names the origin the user is on, and a tunnel only as the remote address", async () => {
@@ -325,152 +241,52 @@ it("Go to dashboard defers setup so / stops redirecting", async () => {
   expect(patches).toEqual([{ deferred: true }]);
 });
 
-type StepDelta = { skip_step?: string; confirm_step?: string; unskip_step?: string };
-
-/** A mock `/api/setup` that applies step deltas like the Daemon; `hold` delays one PATCH before it applies. */
-function deltaServer(initial: SetupStatus) {
-  const state = { status: initial, saved: false, hold: undefined as ((body: StepDelta) => boolean) | undefined };
-  const release = { held: undefined as (() => void) | undefined };
-  server.use(
-    http.patch("*/api/setup", async ({ request }) => {
-      const body = (await request.json()) as StepDelta;
-      patches.push(body);
-      if (state.hold?.(body)) {
-        state.hold = undefined;
-        await new Promise<void>((resolve) => (release.held = resolve));
-      }
-      state.status = {
-        ...state.status,
-        steps: state.status.steps.map((s) => {
-          const confirmed = s.key === body.confirm_step || (s.confirmed && s.key !== body.skip_step);
-          const skipped =
-            s.key === body.skip_step || (s.skipped && s.key !== body.confirm_step && s.key !== body.unskip_step);
-          return { ...s, confirmed, skipped, configured: s.configured || confirmed };
-        }),
-      };
-      return new HttpResponse(null, { status: 204 });
-    }),
-  );
-  function Harness() {
-    const [current, setCurrent] = useState(state.status);
-    const refresh = async () => {
-      setCurrent(state.status);
-      return state.status;
-    };
-    return <SetupWizardPage status={current} about={null} profile="" refresh={refresh} onLeave={() => {}} />;
-  }
-  return { state, release, Harness };
-}
-
-it("keeps earlier skips and confirmations as later steps are saved", async () => {
-  const { state, Harness } = deltaServer(status(["agents"]));
-  render(
-    <MemoryRouter initialEntries={["/setup?step=project"]}>
-      <Harness />
-    </MemoryRouter>,
-  );
-  fireEvent.click(await enabled("Next"));
-  await screen.findByRole("heading", { name: "Worktrees" });
-  fireEvent.click(screen.getByRole("button", { name: "Skip for now" }));
-  await screen.findByRole("heading", { name: "Sandbox" });
-  fireEvent.click(await enabled("Next"));
-  await screen.findByRole("heading", { name: "Notifications and access" });
-  expect(patches).toEqual([{ confirm_step: "project" }, { skip_step: "worktrees" }, { confirm_step: "sandbox" }]);
-  const flags = (key: SetupStepKey) => state.status.steps.find((s) => s.key === key);
-  expect(flags("project")?.confirmed && flags("sandbox")?.confirmed && flags("worktrees")?.skipped).toBe(true);
-});
-
-it("a late un-skip from a save doesn't erase a skip made on another step meanwhile", async () => {
-  const initial = status(["agents"]);
-  initial.steps = initial.steps.map((s) => (s.key === "worktrees" ? { ...s, skipped: true } : s));
-  const { state, release, Harness } = deltaServer(initial);
-  server.use(
-    http.get("*/api/settings/schema", () => HttpResponse.json([FIELD])),
-    http.patch("*/api/settings", () => {
-      state.status = {
-        ...state.status,
-        steps: state.status.steps.map((s) => (s.key === "worktrees" ? { ...s, configured: true } : s)),
-      };
-      return new HttpResponse(null, { status: 204 });
-    }),
-  );
-  state.hold = (body) => Object.keys(body).length > 0 && body.skip_step === undefined;
-  render(
-    <MemoryRouter initialEntries={["/setup?step=worktrees"]}>
-      <Harness />
-    </MemoryRouter>,
-  );
-  fireEvent.click(await screen.findByRole("switch"));
-  await waitFor(() => expect(release.held).toBeDefined());
-
-  fireEvent.click(screen.getAllByRole("button", { name: /Sandbox/ })[0]!);
-  await screen.findByRole("heading", { name: "Sandbox" });
-  fireEvent.click(screen.getByRole("button", { name: "Skip for now" }));
-  await screen.findByRole("heading", { name: "Notifications and access" });
-  await act(async () => release.held!());
-
-  await waitFor(() => expect(patches).toHaveLength(2));
-  await waitFor(() => {
-    const skipped = state.status.steps.filter((s) => s.skipped).map((s) => s.key);
-    expect(skipped).toEqual(["sandbox"]);
-  });
-});
-
 it("stays on the step and reports it when keeping the defaults fails to save", async () => {
   server.use(http.patch("*/api/setup", () => HttpResponse.json({ message: "Disk full" }, { status: 500 })));
-  renderPage(status(["agents"]), "/setup?step=sandbox");
+  renderPage(status(["agents"]), "/setup?step=project");
   fireEvent.click(await enabled("Next"));
   expect((await screen.findByRole("alert")).textContent).toBe("Disk full");
-  expect(screen.getByRole("heading", { name: "Sandbox" })).toBeTruthy();
+  expect(screen.getByRole("heading", { name: "Folder" })).toBeTruthy();
 });
 
-it("telemetry waits for the saved choice, then Next saves it instead of confirming the step", async () => {
-  let answer!: () => void;
+it.each([
+  { saved: true, tick: false, sent: [{ enabled: false }] },
+  { saved: false, tick: true, sent: [{ enabled: true }] },
+])("Next on Agent answers the usage-counts line as shown (saved $saved, tick $tick)", async ({ saved, tick, sent }) => {
   const consent: unknown[] = [];
   server.use(
-    http.get(
-      "*/api/telemetry/status",
-      () =>
-        new Promise<Response>(
-          (resolve) =>
-            (answer = () => resolve(HttpResponse.json({ enabled: true, responded: true, do_not_track: false }))),
-        ),
+    http.get("*/api/telemetry/status", () =>
+      HttpResponse.json({ enabled: saved, responded: saved, do_not_track: false }),
     ),
     http.post("*/api/telemetry/consent", async ({ request }) => {
       consent.push(await request.json());
       return HttpResponse.json({ enabled: true, responded: true, do_not_track: false });
     }),
   );
-  renderPage(status(["agents"]), "/setup?step=theme_telemetry");
-  await waitFor(() => expect(answer).toBeDefined());
-  expect(screen.getByText("Loading your current choice…")).toBeTruthy();
-  expect((screen.getByRole("button", { name: "Next" }) as HTMLButtonElement).disabled).toBe(true);
-
-  await act(async () => answer());
-  const sharing = await screen.findByRole("radio", { name: /Share anonymous usage counts/ });
-  expect((sharing as HTMLInputElement).checked).toBe(true);
+  renderPage(status(["agents"]), "/setup?step=agents");
+  const box = (await screen.findByRole("checkbox", { name: /Share anonymous usage counts/ })) as HTMLInputElement;
+  expect(box.checked).toBe(saved);
+  if (tick !== saved) fireEvent.click(box);
   fireEvent.click(await enabled("Next"));
-  await screen.findByRole("heading", { name: "Agents" });
-  expect(consent).toEqual([{ enabled: true }]);
+  await screen.findByRole("heading", { name: "Folder" });
+  expect(consent).toEqual(sent);
   expect(patches).toEqual([]);
 });
 
-it("a failed telemetry read offers a retry and keeps Next disabled", async () => {
-  let fail = true;
+it("a failed telemetry read hides the line and Next sends no answer", async () => {
+  const consent: unknown[] = [];
   server.use(
-    http.get("*/api/telemetry/status", () =>
-      fail
-        ? new HttpResponse(null, { status: 500 })
-        : HttpResponse.json({ enabled: false, responded: true, do_not_track: false }),
-    ),
+    http.get("*/api/telemetry/status", () => new HttpResponse(null, { status: 500 })),
+    http.post("*/api/telemetry/consent", () => {
+      consent.push(1);
+      return HttpResponse.json({});
+    }),
   );
-  renderPage(status(["agents"]), "/setup?step=theme_telemetry");
-  expect((await screen.findByRole("alert")).textContent).toContain("Couldn't load your current choice");
-  expect((screen.getByRole("button", { name: "Next" }) as HTMLButtonElement).disabled).toBe(true);
-  fail = false;
-  fireEvent.click(screen.getByRole("button", { name: "Check again" }));
-  expect(await screen.findByRole("radio", { name: /Not now/ })).toBeTruthy();
-  expect((screen.getByRole("button", { name: "Next" }) as HTMLButtonElement).disabled).toBe(false);
+  renderPage(status(["agents"]), "/setup?step=agents");
+  fireEvent.click(await enabled("Next"));
+  await screen.findByRole("heading", { name: "Folder" });
+  expect(screen.queryByRole("checkbox")).toBeNull();
+  expect(consent).toEqual([]);
 });
 
 it("a failed settings read offers a retry instead of showing defaults as the saved choices", async () => {
@@ -478,7 +294,7 @@ it("a failed settings read offers a retry instead of showing defaults as the sav
   server.use(
     http.get("*/api/settings", () => (fail ? new HttpResponse(null, { status: 500 }) : HttpResponse.json({}))),
   );
-  renderPage(status(["agents"]), "/setup?step=worktrees");
+  renderPage(status(["agents"]), "/setup?step=agents");
   expect((await screen.findByRole("alert")).textContent).toContain("Couldn't load your settings");
   expect((screen.getByRole("button", { name: "Next" }) as HTMLButtonElement).disabled).toBe(true);
   fail = false;
@@ -487,42 +303,11 @@ it("a failed settings read offers a retry instead of showing defaults as the sav
   expect(screen.queryByRole("alert")).toBeNull();
 });
 
-it("a failed schema read offers a retry instead of a step with no fields", async () => {
-  let fail = true;
-  let release: (() => void) | undefined;
-  server.use(
-    http.get("*/api/settings/schema", async () => {
-      if (fail) return new HttpResponse(null, { status: 500 });
-      await new Promise<void>((resolve) => (release = resolve));
-      return HttpResponse.json([FIELD]);
-    }),
-  );
-  renderPage(status(["agents"]), "/setup?step=worktrees");
-  expect((await screen.findByRole("alert")).textContent).toContain("Couldn't load the settings for this step");
-  const next = screen.getByRole("button", { name: "Next" }) as HTMLButtonElement;
-  expect(next.disabled).toBe(true);
-  fail = false;
-  fireEvent.click(screen.getByRole("button", { name: "Check again" }));
-  await waitFor(() => expect(release).toBeDefined());
-  // The retry is still out: confirming now would accept defaults the user never saw.
-  expect(next.disabled).toBe(true);
-  await act(async () => release!());
-  await enabled("Next");
-  expect(screen.getByText(FIELD.label)).toBeTruthy();
-  expect(screen.queryByRole("alert")).toBeNull();
-});
-
 it("stays on setup when the reload after Go to dashboard fails", async () => {
   const onLeave = vi.fn();
   render(
     <MemoryRouter initialEntries={["/setup"]}>
-      <SetupWizardPage
-        status={status(["agents"])}
-        about={null}
-        profile=""
-        refresh={async () => null}
-        onLeave={onLeave}
-      />
+      <SetupWizardPage status={status(["agents"])} profile="" refresh={async () => null} onLeave={onLeave} />
     </MemoryRouter>,
   );
   fireEvent.click(screen.getAllByRole("button", { name: /Go to dashboard/ })[0]!);
@@ -546,7 +331,7 @@ function controlTimeouts() {
 function LiveSetup({ onLeave }: { onLeave: () => void }) {
   const setup = useSetupStatus(true);
   if (!setup.status) return null;
-  return <SetupWizardPage status={setup.status} about={null} profile="" refresh={setup.refresh} onLeave={onLeave} />;
+  return <SetupWizardPage status={setup.status} profile="" refresh={setup.refresh} onLeave={onLeave} />;
 }
 
 it(
@@ -571,7 +356,7 @@ it(
           <LiveSetup onLeave={onLeave} />
         </MemoryRouter>,
       );
-      await screen.findByRole("heading", { name: "Theme and telemetry" });
+      await screen.findByRole("heading", { name: "Folder" });
       const skip = await enabled("Skip for now");
       const leave = () => fireEvent.click(screen.getAllByRole("button", { name: /Go to dashboard/ })[0]!);
 
@@ -604,7 +389,7 @@ it("a stalled Skip times out, reports it, and frees the wizard", { timeout: 3000
         return new Promise<Response>(() => {});
       }),
     );
-    renderPage(status(["agents"]), "/setup?step=sandbox");
+    renderPage(status(["agents"]), "/setup?step=project");
     fireEvent.click(await enabled("Skip for now"));
     await skipStarted;
     expect((screen.getByRole("button", { name: "Skip for now" }) as HTMLButtonElement).disabled).toBe(true);
@@ -612,7 +397,7 @@ it("a stalled Skip times out, reports it, and frees the wizard", { timeout: 3000
     expect((await screen.findByRole("alert")).textContent).toBe("Couldn't skip this step.");
     await enabled("Skip for now");
     await enabled("Next");
-    expect(screen.getByRole("heading", { name: "Sandbox" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Folder" })).toBeTruthy();
   } finally {
     timeouts.restore();
   }
@@ -687,91 +472,6 @@ it("a failed pick rolls back to the older pick that saved", async () => {
   await waitFor(() => expect(radio("claude").checked).toBe(true));
 });
 
-/**
- * Notifications step with `notify_on_waiting` and `notify_on_idle` toggles. Saving `notify_on_waiting` gets `enabledReply`; the
- * re-read that follows is held and answers `reread`. `read` resolves once that answer is parsed and
- * every microtask after it, including the wizard's, has run.
- */
-function heldReread(enabledReply: () => Response, reread: Record<string, unknown>) {
-  const committed: unknown[] = [];
-  const reads = { count: 0, release: undefined as (() => void) | undefined };
-  server.use(
-    http.get("*/api/settings/schema", () =>
-      HttpResponse.json([
-        { ...FIELD, section: "web", category: "web", field: "notify_on_waiting", label: "Needs you" },
-        { ...FIELD, section: "web", category: "web", field: "notify_on_idle", label: "Finishes" },
-      ]),
-    ),
-    http.get("*/api/settings", async () => {
-      if (++reads.count !== 2) return HttpResponse.json({ web: { notify_on_waiting: false, notify_on_idle: false } });
-      await new Promise<void>((resolve) => (reads.release = resolve));
-      return HttpResponse.json({ web: reread });
-    }),
-    http.patch("*/api/settings", async ({ request }) => {
-      const body = (await request.json()) as { web: Record<string, unknown> };
-      if ("notify_on_waiting" in body.web) return enabledReply();
-      committed.push(body);
-      return new HttpResponse(null, { status: 204 });
-    }),
-  );
-  let parsed!: () => void;
-  const read = new Promise<void>((resolve) => (parsed = resolve));
-  const realFetch = globalThis.fetch;
-  const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (...args) => {
-    const res = await realFetch(...args);
-    if (reads.count !== 2 || (args[1]?.method ?? "GET") !== "GET") return res;
-    const json = res.json.bind(res);
-    res.json = () => json().finally(() => setTimeout(parsed));
-    return res;
-  });
-
-  /** Saves `notify_on_waiting`, then commits `notify_on_idle` while the re-read is held, then releases it. */
-  const race = async () => {
-    renderPage(status(["agents"]), "/setup?step=notifications");
-    await enabled("Next");
-    const [enabledSwitch, cleanup] = screen.getAllByRole("switch");
-    fireEvent.click(enabledSwitch!);
-    await waitFor(() => expect(reads.release).toBeDefined());
-    fireEvent.click(cleanup!);
-    await waitFor(() => expect(committed).toEqual([{ web: { notify_on_idle: true } }]));
-    await waitFor(() => expect(cleanup!.getAttribute("aria-checked")).toBe("true"));
-    await act(async () => {
-      reads.release!();
-      await read;
-    });
-    return { enabledSwitch: enabledSwitch!, cleanup: cleanup! };
-  };
-  return { race, restore: () => fetchSpy.mockRestore() };
-}
-
-it("a stale read after a rejected save doesn't undo a newer save that committed", async () => {
-  const { race, restore } = heldReread(() => HttpResponse.json({ error: "invalid" }, { status: 400 }), {
-    notify_on_waiting: false,
-    notify_on_idle: false,
-  });
-  try {
-    const { cleanup } = await race();
-    expect(cleanup.getAttribute("aria-checked")).toBe("true");
-  } finally {
-    restore();
-  }
-});
-
-it("an uncertain save that landed shows its value even after another field saves", async () => {
-  const { race, restore } = heldReread(() => HttpResponse.json({ error: "boom" }, { status: 500 }), {
-    notify_on_waiting: true,
-    notify_on_idle: true,
-  });
-  try {
-    const { enabledSwitch } = await race();
-    // No passphrase prompt replaced the footer.
-    expect(screen.getByRole("button", { name: "Next" })).toBeTruthy();
-    expect(enabledSwitch.getAttribute("aria-checked")).toBe("true");
-  } finally {
-    restore();
-  }
-});
-
 it.each([
   {
     radio: "Default Agent",
@@ -789,14 +489,6 @@ it.each([
     picks: ["structured", "terminal", "off"],
     names: [/^Structured view/, /^Terminal view/, /^Terminal only/],
   },
-  {
-    radio: "Runtime",
-    step: "sandbox",
-    section: "sandbox",
-    field: "container_runtime",
-    picks: ["docker", "podman", "apple_container"],
-    names: [/^Docker/, /^Podman/, /^Apple Container/],
-  },
 ])(
   "$radio: a pick stored despite a 500 shows after the re-read and is what a rejected pick rolls back to",
   async ({ step, section, field, picks, names }) => {
@@ -806,16 +498,6 @@ it.each([
     const reads = { count: 0 };
     server.use(
       http.get("*/api/agents", () => HttpResponse.json(["claude", "codex", "gemini"].map(agent))),
-      http.get("*/api/setup/runtimes", () =>
-        HttpResponse.json(
-          ["docker", "podman", "apple_container"].map((kind) => ({
-            kind,
-            installed: true,
-            running: true,
-            start_command: "",
-          })),
-        ),
-      ),
       http.get("*/api/settings", () => {
         reads.count++;
         return HttpResponse.json({ [section]: { [field]: stored } });

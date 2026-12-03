@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { fetchSetup, updateSetup, type SetupPatch, type SetupStatus } from "../lib/api";
+import { fetchSetup, type SetupStatus } from "../lib/api";
 import { onSettingsChanged } from "../lib/settingsEvents";
-import { reportError } from "../lib/toastBus";
 
 /**
  * Setup status for writable dashboards. `undefined` while loading; `null` when
@@ -45,14 +44,5 @@ export function useSetupStatus(enabled: boolean | null) {
     };
   }, [enabled, refresh]);
 
-  const update = useCallback(
-    async (patch: SetupPatch) => {
-      const result = await updateSetup(patch);
-      if (!result.ok) reportError(result.message ?? "Couldn't save setup progress.");
-      await refresh();
-    },
-    [refresh],
-  );
-
-  return { status: enabled === false ? null : status, refresh, update };
+  return { status: enabled === false ? null : status, refresh };
 }

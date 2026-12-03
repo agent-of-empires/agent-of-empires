@@ -1,7 +1,7 @@
-//! First-run setup state for the web wizard. Step progress is derived from real
-//! configuration on every read; `state.toml` only records which steps were skipped or
-//! confirmed, the first session's folder, and whether setup was finished, deferred, or its
-//! banner dismissed. Finishing or deferring the wizard also marks the TUI welcome seen.
+//! First-run setup state, shared by the web wizard and the TUI welcome. Step progress is
+//! derived from real configuration on every read; `state.toml` only records which steps
+//! were skipped or confirmed, the first session's folder, and whether setup was finished or
+//! deferred. Finishing or deferring on either surface ends first run on both.
 
 use std::sync::Arc;
 
@@ -11,82 +11,26 @@ use serde::{Deserialize, Serialize};
 use super::{api_error, AppState};
 use crate::session::config::AppStateConfig;
 
-/// The closed step catalog, in wizard order: `(key, required)`.
-const STEPS: [(&str, bool); 7] = [
-    ("theme_telemetry", false),
+/// The closed step catalog, in wizard order: `(key, required)`. Everything else is a
+/// default the user changes in Settings when it matters.
+const STEPS: [(&str, bool); 3] = [
     ("agents", true),
     ("project", false),
-    ("worktrees", false),
-    ("sandbox", false),
-    ("notifications", false),
     ("first_session", false),
-];
-
-/// Global `config.toml` keys that configure a step. Every config write saves
-/// the whole file, so a step counts as configured only when one of these
-/// differs from its default; keeping a default is recorded by confirming it.
-const CONFIG_KEYS: [(&str, &str, &[&str]); 3] = [
-    (
-        "worktrees",
-        "worktree",
-        &[
-            "enabled",
-            "path_template",
-            "default_base_branch",
-            "auto_cleanup",
-        ],
-    ),
-    (
-        "sandbox",
-        "sandbox",
-        &["enabled_by_default", "container_runtime", "default_image"],
-    ),
-    (
-        "notifications",
-        "web",
-        &[
-            "notifications_enabled",
-            "notify_on_waiting",
-            "notify_on_idle",
-            "notify_on_error",
-        ],
-    ),
 ];
 
 #[derive(Debug, Default)]
 struct SetupInputs {
-    telemetry_answered: bool,
     agent_installed: bool,
     project_exists: bool,
-    /// A registered Project or the first session's folder is a git repository; either
-    /// can be a plain folder.
-    repo_exists: bool,
     session_exists: bool,
-    container_runtime: bool,
-    config: toml::Table,
-    defaults: toml::Table,
 }
 
 fn step_configured(key: &str, inputs: &SetupInputs) -> bool {
     match key {
-        "theme_telemetry" => inputs.telemetry_answered,
         "agents" => inputs.agent_installed,
         "project" => inputs.project_exists,
-        "first_session" => inputs.session_exists,
-        _ => CONFIG_KEYS
-            .iter()
-            .find(|(step, _, _)| *step == key)
-            .is_some_and(|(_, section, keys)| {
-                let table =
-                    |t: &toml::Table| t.get(*section).and_then(toml::Value::as_table).cloned();
-                let (set, defaults) = (table(&inputs.config), table(&inputs.defaults));
-                set.is_some_and(|set| {
-                    keys.iter().any(|k| {
-                        set.get(*k)
-                            .is_some_and(|v| defaults.as_ref().and_then(|d| d.get(*k)) != Some(v))
-                    })
-                })
-            }),
+        _ => inputs.session_exists,
     }
 }
 
@@ -96,32 +40,23 @@ pub struct SetupStep {
     pub required: bool,
     /// Set up, from config or by keeping the defaults in the wizard.
     pub configured: bool,
-    /// Configured only because the user kept this optional step's defaults in the wizard.
+    /// The user kept this optional step's defaults in the wizard.
     pub confirmed: bool,
     pub skipped: bool,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct SetupAccess {
-    pub serve_mode: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tunnel_url: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SetupStatus {
     pub finished: bool,
     pub deferred: bool,
-    pub banner_dismissed: bool,
     pub steps: Vec<SetupStep>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_path: Option<String>,
-    /// Host sessions of most agents need this approval. This route never grants it;
-    /// `POST /api/hooks/approve` does.
+    /// Host sessions of most agents need this approval; `POST /api/hooks/approve`
+    /// grants it, never `PATCH /api/setup`.
     pub agent_hooks_acknowledged: bool,
     pub tmux: bool,
     pub git: bool,
-    pub access: SetupAccess,
 }
 
 fn build_steps(inputs: &SetupInputs, app: &AppStateConfig) -> Vec<SetupStep> {
@@ -129,31 +64,18 @@ fn build_steps(inputs: &SetupInputs, app: &AppStateConfig) -> Vec<SetupStep> {
     let confirmed = known_steps(&app.setup_confirmed_steps);
     STEPS
         .iter()
-        .filter(|(key, _)| step_applies(key, inputs))
         .map(|(key, required)| {
             // A required step is only ever done by being configured.
-            let from_config = step_configured(key, inputs);
-            let confirmed = !required && !from_config && confirmed.contains(key);
+            let confirmed = !required && confirmed.contains(key);
             SetupStep {
                 key: key.to_string(),
                 required: *required,
-                configured: confirmed || from_config,
+                configured: confirmed || step_configured(key, inputs),
                 confirmed,
                 skipped: skipped.contains(key),
             }
         })
         .collect()
-}
-
-/// Worktrees need a repo and Sandbox a container runtime; a step whose settings
-/// were already changed stays so they can be changed back.
-fn step_applies(key: &str, inputs: &SetupInputs) -> bool {
-    let usable = match key {
-        "worktrees" => inputs.repo_exists,
-        "sandbox" => inputs.container_runtime,
-        _ => true,
-    };
-    usable || step_configured(key, inputs)
 }
 
 /// Stored skip keys a newer or older build no longer knows are dropped.
@@ -188,40 +110,12 @@ struct Existing {
     sessions: bool,
 }
 
-fn load_inputs(profile: &str, existing: Existing, first_session: Option<&str>) -> SetupInputs {
-    // Typed, so a value `Config` rejects counts as unset rather than configured.
-    let config = crate::session::Config::load_or_warn();
+fn load_inputs(profile: &str, existing: Existing) -> SetupInputs {
     SetupInputs {
-        telemetry_answered: config.app_state.has_responded_to_telemetry
-            || crate::telemetry::do_not_track(),
         agent_installed: !detect_agents(profile).available_list().is_empty(),
         project_exists: !existing.project_paths.is_empty(),
-        repo_exists: existing
-            .project_paths
-            .iter()
-            .map(String::as_str)
-            .chain(first_session)
-            .any(|path| {
-                let path = std::path::PathBuf::from(path);
-                crate::git::GitWorktree::is_git_repo(&path.canonicalize().unwrap_or(path))
-            }),
         session_exists: existing.sessions,
-        container_runtime: container_runtime_on_path(),
-        config: toml::Table::try_from(&config).unwrap_or_default(),
-        defaults: toml::from_str::<crate::session::Config>("")
-            .ok()
-            .and_then(|c| toml::Table::try_from(c).ok())
-            .unwrap_or_default(),
     }
-}
-
-/// A PATH lookup, since `/api/setup` is polled; the Sandbox step probes each runtime.
-fn container_runtime_on_path() -> bool {
-    use crate::session::ContainerRuntimeName::{AppleContainer, Docker, Podman};
-    [Docker, Podman, AppleContainer]
-        .into_iter()
-        .filter(|runtime| *runtime != AppleContainer || cfg!(target_os = "macos"))
-        .any(|runtime| which::which(runtime.binary()).is_ok())
 }
 
 /// The Agents step lists the served Profile's Agents, so detect the same set.
@@ -245,18 +139,6 @@ async fn existing(state: &AppState) -> Existing {
     }
 }
 
-/// The public tunnel URL from `serve.url`, without its token.
-fn tunnel_url(serve_mode: &str) -> Option<String> {
-    if serve_mode == "local" {
-        return None;
-    }
-    let content =
-        std::fs::read_to_string(crate::session::get_app_dir().ok()?.join("serve.url")).ok()?;
-    let first = content.lines().next()?.trim();
-    let base = first.split('?').next()?.trim_end_matches('/');
-    (!base.is_empty()).then(|| base.to_string())
-}
-
 fn internal_error(e: impl std::fmt::Display) -> axum::response::Response {
     tracing::error!("setup task failed: {e}");
     api_error(
@@ -268,24 +150,18 @@ fn internal_error(e: impl std::fmt::Display) -> axum::response::Response {
 
 pub async fn get_setup(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let existing = existing(&state).await;
-    let serve_mode = state.serve_mode;
     let profile = state.served_profile().clone();
     let result = tokio::task::spawn_blocking(move || -> anyhow::Result<SetupStatus> {
         let app = AppStateConfig::load()?;
-        let inputs = load_inputs(&profile, existing, app.setup_project_path.as_deref());
+        let inputs = load_inputs(&profile, existing);
         Ok(SetupStatus {
             finished: app.setup_finished,
             deferred: app.setup_deferred,
-            banner_dismissed: app.setup_banner_dismissed,
             steps: build_steps(&inputs, &app),
             project_path: app.setup_project_path.clone(),
             agent_hooks_acknowledged: app.has_acknowledged_agent_hooks,
             tmux: crate::tmux::is_tmux_available(),
             git: which::which("git").is_ok(),
-            access: SetupAccess {
-                serve_mode: serve_mode.to_string(),
-                tunnel_url: tunnel_url(serve_mode),
-            },
         })
     })
     .await;
@@ -303,7 +179,6 @@ pub struct SetupPatch {
     unskip_step: Option<String>,
     finished: Option<bool>,
     deferred: Option<bool>,
-    banner_dismissed: Option<bool>,
     /// An empty string clears it.
     project_path: Option<String>,
     /// The TUI welcome was answered without finishing setup, as when it hands off to the
@@ -363,7 +238,7 @@ pub async fn patch_setup(
     let profile = state.served_profile().clone();
     let result = tokio::task::spawn_blocking(move || -> anyhow::Result<Result<(), String>> {
         if patch.finished == Some(true) {
-            if let Some(key) = open_required_step(&load_inputs(&profile, existing, None)) {
+            if let Some(key) = open_required_step(&load_inputs(&profile, existing)) {
                 return Ok(Err(format!("setup step '{key}' is required")));
             }
         }
@@ -388,9 +263,6 @@ pub async fn patch_setup(
             if let Some(deferred) = patch.deferred {
                 app.setup_deferred = deferred;
             }
-            if let Some(dismissed) = patch.banner_dismissed {
-                app.setup_banner_dismissed = dismissed;
-            }
             if let Some(path) = patch.project_path {
                 app.setup_project_path = (!path.is_empty()).then_some(path);
             }
@@ -413,176 +285,42 @@ pub async fn patch_setup(
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-pub struct RuntimeStatus {
-    pub kind: crate::session::config::ContainerRuntimeName,
-    pub installed: bool,
-    pub running: bool,
-    /// How to start it on the Daemon's platform.
-    pub start_command: &'static str,
-}
-
-fn start_command(kind: crate::session::config::ContainerRuntimeName, macos: bool) -> &'static str {
-    use crate::session::config::ContainerRuntimeName as Name;
-    match (kind, macos) {
-        (Name::Docker, true) => "docker desktop start",
-        (Name::Docker, false) => "sudo systemctl start docker",
-        (Name::Podman, true) => "podman machine start",
-        (Name::Podman, false) => "systemctl --user start podman.socket",
-        (Name::AppleContainer, _) => "container system start",
-    }
-}
-
-/// Every container runtime this platform supports, probed separately so the
-/// Sandbox step can say which one to start. `docker info` can be slow, so this
-/// is its own request rather than part of `GET /api/setup`.
-pub async fn get_setup_runtimes() -> impl IntoResponse {
-    use crate::session::config::ContainerRuntimeName as Name;
-    let result = tokio::task::spawn_blocking(|| {
-        let mut kinds = vec![Name::Docker, Name::Podman];
-        if cfg!(target_os = "macos") {
-            kinds.push(Name::AppleContainer);
-        }
-        kinds
-            .into_iter()
-            .map(|kind| {
-                let runtime = crate::containers::ContainerRuntime::from(kind);
-                let installed = runtime.is_available();
-                RuntimeStatus {
-                    kind,
-                    installed,
-                    running: installed && runtime.is_daemon_running(),
-                    start_command: start_command(kind, cfg!(target_os = "macos")),
-                }
-            })
-            .collect::<Vec<_>>()
-    })
-    .await;
-    match result {
-        Ok(runtimes) => (StatusCode::OK, Json(runtimes)).into_response(),
-        Err(e) => internal_error(e),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn inputs(config: &str) -> SetupInputs {
-        SetupInputs {
-            config: config.parse().unwrap(),
-            defaults: toml::Table::try_from(toml::from_str::<crate::session::Config>("").unwrap())
-                .unwrap(),
-            container_runtime: true,
-            ..Default::default()
-        }
-    }
-
     #[test]
-    fn worktrees_need_a_repo_and_sandbox_a_runtime_unless_already_changed() {
-        let keys = |inputs: &SetupInputs, app: &AppStateConfig| -> Vec<String> {
-            build_steps(inputs, app)
-                .into_iter()
-                .map(|s| s.key)
-                .filter(|k| k == "worktrees" || k == "sandbox")
-                .collect()
-        };
-        let none = AppStateConfig::default();
-        let bare = SetupInputs {
-            container_runtime: false,
-            ..inputs("")
-        };
-        assert!(keys(&bare, &none).is_empty());
-        let with_folder = SetupInputs {
+    fn steps_are_configured_by_what_exists() {
+        let none = SetupInputs::default();
+        let all = SetupInputs {
+            agent_installed: true,
             project_exists: true,
-            ..inputs("")
+            session_exists: true,
         };
-        assert_eq!(keys(&with_folder, &none), ["sandbox"]);
-        let with_repo = SetupInputs {
-            repo_exists: true,
-            ..with_folder
-        };
-        assert_eq!(keys(&with_repo, &none), ["worktrees", "sandbox"]);
-        let changed = SetupInputs {
-            container_runtime: false,
-            ..inputs("[worktree]\nenabled = true\n[sandbox]\nenabled_by_default = true\n")
-        };
-        assert_eq!(keys(&changed, &none), ["worktrees", "sandbox"]);
-    }
-
-    #[test]
-    fn config_steps_are_configured_only_by_non_default_values() {
-        // Every config write saves every key, so a full default file configures nothing.
-        let full = toml::to_string(&inputs("").defaults).unwrap();
-        for (config, step, expected) in [
-            ("", "worktrees", false),
-            (full.as_str(), "worktrees", false),
-            (full.as_str(), "sandbox", false),
-            (full.as_str(), "notifications", false),
-            ("[worktree]\nenabled = false\n", "worktrees", false),
-            ("[worktree]\nenabled = true\n", "worktrees", true),
-            (
-                "[worktree]\nbare_repo_path_template = \"x\"\n",
-                "worktrees",
-                false,
-            ),
-            (
-                "[worktree]\ndefault_base_branch = \"develop\"\n",
-                "worktrees",
-                true,
-            ),
-            (
-                "[sandbox]\ncontainer_runtime = \"podman\"\n",
-                "sandbox",
-                true,
-            ),
-            ("[mcp]\nenabled = true\n", "notifications", false),
-            ("[web]\nnotify_on_idle = true\n", "notifications", true),
-        ] {
-            assert_eq!(
-                step_configured(step, &inputs(config)),
-                expected,
-                "{step} with {config:?}"
-            );
+        for key in ["agents", "project", "first_session"] {
+            assert!(!step_configured(key, &none), "{key}");
+            assert!(step_configured(key, &all), "{key}");
         }
     }
 
     #[test]
     fn confirming_configures_only_optional_steps() {
         let app = AppStateConfig {
-            setup_confirmed_steps: vec!["sandbox".into(), "agents".into()],
+            setup_confirmed_steps: vec!["project".into(), "agents".into()],
             ..Default::default()
         };
-        let configured: Vec<_> = build_steps(&inputs(""), &app)
+        let configured: Vec<_> = build_steps(&SetupInputs::default(), &app)
             .into_iter()
             .filter(|s| s.configured)
             .map(|s| s.key)
             .collect();
-        assert_eq!(configured, ["sandbox"]);
-
-        // A Project registered after Next on an empty Project step is not a kept default.
-        let app = AppStateConfig {
-            setup_confirmed_steps: vec!["project".into()],
-            ..Default::default()
-        };
-        let project = |inputs: &SetupInputs| {
-            let step = build_steps(inputs, &app)
-                .into_iter()
-                .find(|s| s.key == "project");
-            step.map(|s| (s.configured, s.confirmed))
-        };
-        assert_eq!(project(&inputs("")), Some((true, true)));
-        let with_repo = SetupInputs {
-            project_exists: true,
-            ..inputs("")
-        };
-        assert_eq!(project(&with_repo), Some((true, false)));
+        assert_eq!(configured, ["project"]);
     }
 
     #[test]
     fn step_keys_are_validated() {
-        assert_eq!(optional_step("sandbox"), Ok("sandbox".to_string()));
-        for bad in ["agents", "Sandbox", "", "bogus"] {
+        assert_eq!(optional_step("project"), Ok("project".to_string()));
+        for bad in ["agents", "Project", "", "sandbox"] {
             assert!(optional_step(bad).is_err(), "{bad}");
         }
     }
@@ -590,15 +328,15 @@ mod tests {
     #[test]
     fn stored_skips_drop_retired_steps() {
         let app = AppStateConfig {
-            setup_skipped_steps: vec!["retired".into(), "sandbox".into()],
+            setup_skipped_steps: vec!["sandbox".into(), "project".into()],
             ..Default::default()
         };
-        let skipped: Vec<_> = build_steps(&inputs(""), &app)
+        let skipped: Vec<_> = build_steps(&SetupInputs::default(), &app)
             .into_iter()
             .filter(|s| s.skipped)
             .map(|s| s.key)
             .collect();
-        assert_eq!(skipped, ["sandbox"]);
+        assert_eq!(skipped, ["project"]);
     }
 
     #[tokio::test]
@@ -619,15 +357,14 @@ mod tests {
             }
         };
         let status = send(serde_json::json!({
-            "skip_step": "sandbox",
+            "skip_step": "project",
             "deferred": true,
-            "banner_dismissed": true,
         }))
         .await;
         assert_eq!(status, StatusCode::NO_CONTENT);
         let app = AppStateConfig::load().unwrap();
-        assert_eq!(app.setup_skipped_steps, ["sandbox"]);
-        assert!(app.setup_deferred && app.setup_banner_dismissed && !app.setup_finished);
+        assert_eq!(app.setup_skipped_steps, ["project"]);
+        assert!(app.setup_deferred && !app.setup_finished);
         assert!(
             app.has_seen_welcome,
             "leaving web setup ends the TUI welcome too"
@@ -650,31 +387,31 @@ mod tests {
         );
 
         assert_eq!(
-            send(serde_json::json!({ "confirm_step": "sandbox" })).await,
+            send(serde_json::json!({ "confirm_step": "project" })).await,
             StatusCode::NO_CONTENT
         );
         let app = AppStateConfig::load().unwrap();
-        assert_eq!(app.setup_confirmed_steps, ["sandbox"]);
+        assert_eq!(app.setup_confirmed_steps, ["project"]);
         assert!(app.setup_skipped_steps.is_empty());
 
         assert_eq!(
-            send(serde_json::json!({ "skip_step": "sandbox" })).await,
+            send(serde_json::json!({ "skip_step": "project" })).await,
             StatusCode::NO_CONTENT
         );
         let app = AppStateConfig::load().unwrap();
-        assert_eq!(app.setup_skipped_steps, ["sandbox"]);
+        assert_eq!(app.setup_skipped_steps, ["project"]);
         assert!(app.setup_confirmed_steps.is_empty());
 
         // Deltas compose: skipping another step keeps the first skip.
         for body in [
-            serde_json::json!({ "skip_step": "worktrees" }),
-            serde_json::json!({ "unskip_step": "sandbox" }),
+            serde_json::json!({ "skip_step": "first_session" }),
+            serde_json::json!({ "unskip_step": "project" }),
         ] {
             assert_eq!(send(body).await, StatusCode::NO_CONTENT);
         }
         assert_eq!(
             AppStateConfig::load().unwrap().setup_skipped_steps,
-            ["worktrees"]
+            ["first_session"]
         );
 
         // The first session's folder is kept verbatim, across unrelated patches, until an empty
@@ -685,7 +422,7 @@ mod tests {
                 Some("/tmp/demo "),
             ),
             (
-                serde_json::json!({ "banner_dismissed": false }),
+                serde_json::json!({ "deferred": true }),
                 Some("/tmp/demo "),
             ),
             (serde_json::json!({ "project_path": "" }), None),
@@ -744,20 +481,6 @@ mod tests {
         assert!(detect_agents("work")
             .available_list()
             .contains(&"mine".to_string()));
-    }
-
-    #[test]
-    fn start_commands_match_the_daemon_platform() {
-        use crate::session::config::ContainerRuntimeName as Name;
-        assert_eq!(
-            start_command(Name::Docker, false),
-            "sudo systemctl start docker"
-        );
-        assert_eq!(start_command(Name::Docker, true), "docker desktop start");
-        assert_eq!(
-            start_command(Name::Podman, false),
-            "systemctl --user start podman.socket"
-        );
     }
 
     #[test]

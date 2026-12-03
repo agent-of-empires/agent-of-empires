@@ -3831,19 +3831,12 @@ export async function fetchTaskOutput(sessionId: string, taskId: string): Promis
 
 // --- Setup wizard ---
 
-export type SetupStepKey =
-  | "theme_telemetry"
-  | "agents"
-  | "project"
-  | "worktrees"
-  | "sandbox"
-  | "notifications"
-  | "first_session";
+export type SetupStepKey = "agents" | "project" | "first_session";
 
 export interface SetupStep {
   key: SetupStepKey;
   required: boolean;
-  /** Set up: a setting differs from its default wherever it was set, or the defaults were confirmed here. */
+  /** Set up: an agent, Project or session exists, or the user kept the step's defaults here. */
   configured: boolean;
   /** Configured only because the user kept this optional step's defaults in the wizard. */
   confirmed: boolean;
@@ -3854,7 +3847,6 @@ export interface SetupStatus {
   finished: boolean;
   /** The user left for the dashboard, so `/` stops redirecting to `/setup`. */
   deferred: boolean;
-  banner_dismissed: boolean;
   steps: SetupStep[];
   /** Where the first session starts, from this wizard or the TUI welcome. */
   project_path?: string;
@@ -3862,7 +3854,6 @@ export interface SetupStatus {
   agent_hooks_acknowledged: boolean;
   tmux: boolean;
   git: boolean;
-  access: { serve_mode: string; tunnel_url?: string };
 }
 
 export type SetupPatch = Partial<{
@@ -3871,20 +3862,9 @@ export type SetupPatch = Partial<{
   unskip_step: SetupStepKey;
   finished: boolean;
   deferred: boolean;
-  banner_dismissed: boolean;
   /** Where the first session starts. An empty string clears it. */
   project_path: string;
 }>;
-
-export type ContainerRuntimeKind = "docker" | "podman" | "apple_container";
-
-export interface RuntimeStatus {
-  kind: ContainerRuntimeKind;
-  installed: boolean;
-  running: boolean;
-  /** How to start it on the Daemon's platform. */
-  start_command: string;
-}
 
 export function fetchSetup(): Promise<SetupStatus | null> {
   return fetchJson<SetupStatus>("/api/setup", { signal: AbortSignal.timeout(SETUP_REQUEST_TIMEOUT_MS) });
@@ -3897,9 +3877,6 @@ export function updateSetup(patch: SetupPatch): Promise<{ ok: boolean; message?:
   });
 }
 
-export function fetchSetupRuntimes(): Promise<RuntimeStatus[] | null> {
-  return fetchJson<RuntimeStatus[]>("/api/setup/runtimes");
-}
 // --- Suggested sessions ---
 
 export type SuggestionResult<T = undefined> = { ok: true; data: T } | { ok: false; error: string; stale: boolean };
