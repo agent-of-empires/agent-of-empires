@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, render, screen } from "@testing-library/react";
 
 import { Dashboard } from "../Dashboard";
+import { mockSession } from "../session-wizard/__tests__/fixtures";
 
 vi.mock("../SuggestionsSetupHint", () => ({ SuggestionsSetupHint: () => <p data-testid="setup-hint" /> }));
 vi.mock("../DashboardSuggestions", () => ({
@@ -13,14 +14,15 @@ afterEach(cleanup);
 
 describe("Dashboard first-run suggestions hint", () => {
   it.each([
-    ["is shown by default", {}, true],
+    ["is shown once a session exists", {}, true],
+    ["waits for a first session, so an empty home stays one line", { sessions: [] }, false],
     ["is hidden on a read-only dashboard", { readOnly: true }, false],
     ["is hidden in CityHall client mode", { canManageProjects: false }, false],
     ["is hidden when the Marketplace cannot be opened", { onOpenSuggestionsMarketplace: undefined }, false],
   ])("%s", (_name, props, shown) => {
     render(
       <Dashboard
-        sessions={[]}
+        sessions={[mockSession()]}
         onSelectSession={vi.fn()}
         onNewSession={vi.fn()}
         onToggleSidebar={vi.fn()}

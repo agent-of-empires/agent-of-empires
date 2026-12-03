@@ -202,7 +202,7 @@ export function Dashboard({
         </div>
       )}
 
-      {!readOnly && canManageProjects && onOpenSuggestionsMarketplace && (
+      {!readOnly && canManageProjects && onOpenSuggestionsMarketplace && stats.total > 0 && (
         <SuggestionsSetupHint
           onOpenMarketplace={onOpenSuggestionsMarketplace}
           onFinished={() => setSuggestionsEpoch((n) => n + 1)}

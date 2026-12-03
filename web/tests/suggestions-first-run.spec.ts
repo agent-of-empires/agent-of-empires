@@ -1,6 +1,7 @@
 import { test, expect } from "./helpers/mockedTest";
 import { mockSettingsApis } from "./helpers/apiMocks";
 import { mockTerminalApis } from "./helpers/terminal-mocks";
+import { sessionResponse } from "./helpers/sessions";
 
 const featured = {
   slug: "agent-of-empires/plugin-github",
@@ -18,10 +19,19 @@ const noProvider = {
   prefs: { homepage: true, sidebar: false, refresh_minutes: 15, provider_order: [] },
 };
 
-async function mockFirstRun(page: import("@playwright/test").Page) {
+/** The hint waits for a first session, so these runs have one unless `empty`. */
+async function mockFirstRun(page: import("@playwright/test").Page, { empty = false } = {}) {
   const uiStatePatches: Record<string, string | null>[] = [];
   await mockTerminalApis(page);
   await mockSettingsApis(page);
+  await page.route(
+    (url) => url.pathname === "/api/sessions",
+    (r) =>
+      r.fulfill({
+        headers: { "aoe-runtime-epoch": "mock-runtime", "aoe-runtime-revision": "1" },
+        json: { sessions: empty ? [] : [sessionResponse({ id: "first", status: "Idle" })], workspace_ordering: [] },
+      }),
+  );
   await page.route("**/api/suggestions", (r) => r.fulfill({ json: noProvider }));
   await page.route("**/api/plugins/discover*", (r) => r.fulfill({ json: { results: [featured] } }));
   await page.route(
@@ -38,19 +48,19 @@ async function mockFirstRun(page: import("@playwright/test").Page) {
   return uiStatePatches;
 }
 
-test("hint sits under the empty state's New session line", async ({ page }) => {
+test("hint shows once a session exists, and an empty home stays one line", async ({ page }) => {
   await mockFirstRun(page);
   await page.goto("/");
   const hint = page.getByTestId("suggestions-hint");
   await expect(hint).toBeVisible();
   await expect(hint).toContainText("based on your GitHub issues and PRs?");
+});
 
-  const [line, hintBox] = await Promise.all([
-    page.getByTestId("dashboard-new-session").boundingBox(),
-    hint.boundingBox(),
-  ]);
-  expect(line && hintBox).toBeTruthy();
-  expect(hintBox!.y).toBeGreaterThanOrEqual(line!.y + line!.height);
+test("an empty home leaves the hint out", async ({ page }) => {
+  await mockFirstRun(page, { empty: true });
+  await page.goto("/");
+  await expect(page.getByTestId("dashboard-new-session")).toBeVisible();
+  await expect(page.getByTestId("suggestions-hint")).toHaveCount(0);
 });
 
 test("More sources in the Marketplace opens it with the Works with Suggestions chip on", async ({ page }) => {
