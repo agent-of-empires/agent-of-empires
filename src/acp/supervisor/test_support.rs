@@ -27,6 +27,15 @@ impl<S: BroadcastSink> Supervisor<S> {
         *self.prompt_publish_gate.lock().unwrap() = Some(gate);
     }
 
+    /// Parks a prompt publish, journaled or not, on the gate's two waits.
+    pub(super) async fn pass_prompt_publish_gate(&self) {
+        let gate = self.prompt_publish_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.wait().await;
+            gate.wait().await;
+        }
+    }
+
     pub(crate) fn test_gate_agent_key(&self, gate: AgentKeyGate) {
         *self.agent_key_gate.lock().unwrap() = Some(gate);
     }

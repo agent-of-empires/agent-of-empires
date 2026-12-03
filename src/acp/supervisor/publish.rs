@@ -221,6 +221,8 @@ impl<S: BroadcastSink> Supervisor<S> {
         if !persisted.wait() {
             // Roll back so refs never point at blobs that were not published.
             self.sink.delete_attachments_for_seq(session_id, seq);
+            #[cfg(test)]
+            self.pass_prompt_publish_gate().await;
             return unrecorded;
         }
         let last_seq = if is_clear && disposition == PromptDisposition::Forward {
@@ -229,12 +231,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             seq
         };
         #[cfg(test)]
-        let gate = self.prompt_publish_gate.lock().unwrap().take();
-        #[cfg(test)]
-        if let Some(gate) = gate {
-            gate.wait().await;
-            gate.wait().await;
-        }
+        self.pass_prompt_publish_gate().await;
         PublishedPrompt {
             disposition,
             seq: Some(seq),

@@ -1461,9 +1461,13 @@ impl SessionService {
                 crate::acp::supervisor::PromptDisposition::Forward
             )
             && takes_default_instructions(text, synthesized, origin);
-        let forwarded = self
-            .with_default_instructions(id, text, published.seq.is_some(), eligible)
-            .await;
+        // One neither journaled nor delivered leaves the claim for its retry.
+        let forwarded = if published.seq.is_none() && !receiver_ready {
+            text.to_string()
+        } else {
+            self.with_default_instructions(id, text, published.seq.is_some(), eligible)
+                .await
+        };
         let forwarded = forwarded.as_str();
         let outcome = if !receiver_ready {
             Err(crate::acp::supervisor::SupervisorError::spawn_cancelled(id))
@@ -4183,13 +4187,37 @@ mod tests {
     }
 
     /// A first prompt journaled before its classified receiver goes away
-    /// consumes the claim, so the retry reaches the next worker raw.
+    /// consumes the claim, so the retry reaches the next worker raw; one
+    /// neither journaled nor delivered leaves it for the retry.
     #[tokio::test]
     #[serial_test::serial]
-    async fn default_instructions_consumed_when_the_receiver_goes_after_publish() {
+    async fn default_instructions_when_the_receiver_goes_after_publish() {
+        // (session id, journaled, retry payload)
+        let cases = [
+            ("receiver-lost", true, "one"),
+            ("receiver-lost-unjournaled", false, "Be terse.\n\none"),
+        ];
+        for (id, journaled, expected) in cases {
+            default_instructions_after_the_receiver_goes(id, journaled, expected).await;
+        }
+    }
+
+    async fn default_instructions_after_the_receiver_goes(
+        id: &'static str,
+        journaled: bool,
+        expected: &str,
+    ) {
         use std::time::Duration;
-        let id = "receiver-lost";
         let fx = instructions_fixture(id, false).await;
+        if !journaled {
+            fx.store
+                .hold_writer()
+                .execute_batch(
+                    "CREATE TRIGGER refuse_prompts BEFORE INSERT ON acp_events
+                     BEGIN SELECT RAISE(ABORT, 'journal down'); END",
+                )
+                .unwrap();
+        }
         let published = Arc::new(tokio::sync::Barrier::new(2));
         fx.service
             .acp_supervisor
@@ -4235,6 +4263,12 @@ mod tests {
         assert!(matches!(outcome, Err(ref e) if e.published()));
         assert!(fx.prompts.lock().unwrap().is_empty());
 
+        if !journaled {
+            fx.store
+                .hold_writer()
+                .execute_batch("DROP TRIGGER refuse_prompts")
+                .unwrap();
+        }
         let prompts = fx
             .service
             .acp_supervisor
@@ -4245,7 +4279,7 @@ mod tests {
             .acp_supervisor
             .test_flush_worker_commands(id)
             .await;
-        assert_eq!(*prompts.lock().unwrap(), ["one"]);
+        assert_eq!(*prompts.lock().unwrap(), [expected], "{id}");
         crate::process::worker_registry::delete(id).ok();
     }
 
