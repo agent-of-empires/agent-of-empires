@@ -129,6 +129,20 @@ it("Start session saves the goal, finishes setup and opens the new-session form 
   expect(onLeave).toHaveBeenCalledWith({ path: "/src/app", initialPrompt: "Fix the signup test" });
 });
 
+it.each([
+  { name: "no Project", project: {}, scratch: true },
+  { name: "a Project step kept at its defaults", project: { configured: true, confirmed: true }, scratch: true },
+  { name: "a registered Project", project: { configured: true }, scratch: false },
+])("with $name, Start session starts in a scratch folder only when there is no repo", async ({ project, scratch }) => {
+  const current = status(["agents"]);
+  current.steps = current.steps.map((s) => (s.key === "project" ? { ...s, ...project } : s));
+  const { onLeave } = renderPage(current, "/setup?step=first_session");
+  expect(screen.queryByText(/starts in a scratch folder/) !== null).toBe(scratch);
+  fireEvent.click(await enabled("Start session"));
+  await waitFor(() => expect(onLeave).toHaveBeenCalled());
+  expect(onLeave).toHaveBeenCalledWith(scratch ? { scratch: true } : { path: undefined });
+});
+
 it("the first-session step points to the host for hook approval instead of granting it", async () => {
   const { onLeave } = renderPage(
     { ...status(["agents"]), agent_hooks_acknowledged: false },
@@ -526,7 +540,7 @@ it("a failed pick rolls back to the older pick that saved", async () => {
 });
 
 /**
- * Worktrees step with `enabled` and `auto_cleanup` toggles. Saving `enabled` gets `enabledReply`; the
+ * Notifications step with `notify_on_waiting` and `notify_on_idle` toggles. Saving `notify_on_waiting` gets `enabledReply`; the
  * re-read that follows is held and answers `reread`. `read` resolves once that answer is parsed and
  * every microtask after it, including the wizard's, has run.
  */
@@ -535,16 +549,19 @@ function heldReread(enabledReply: () => Response, reread: Record<string, unknown
   const reads = { count: 0, release: undefined as (() => void) | undefined };
   server.use(
     http.get("*/api/settings/schema", () =>
-      HttpResponse.json([FIELD, { ...FIELD, field: "auto_cleanup", label: "Clean up worktrees" }]),
+      HttpResponse.json([
+        { ...FIELD, section: "web", category: "web", field: "notify_on_waiting", label: "Needs you" },
+        { ...FIELD, section: "web", category: "web", field: "notify_on_idle", label: "Finishes" },
+      ]),
     ),
     http.get("*/api/settings", async () => {
-      if (++reads.count !== 2) return HttpResponse.json({ worktree: { enabled: false, auto_cleanup: false } });
+      if (++reads.count !== 2) return HttpResponse.json({ web: { notify_on_waiting: false, notify_on_idle: false } });
       await new Promise<void>((resolve) => (reads.release = resolve));
-      return HttpResponse.json({ worktree: reread });
+      return HttpResponse.json({ web: reread });
     }),
     http.patch("*/api/settings", async ({ request }) => {
-      const body = (await request.json()) as { worktree: Record<string, unknown> };
-      if ("enabled" in body.worktree) return enabledReply();
+      const body = (await request.json()) as { web: Record<string, unknown> };
+      if ("notify_on_waiting" in body.web) return enabledReply();
       committed.push(body);
       return new HttpResponse(null, { status: 204 });
     }),
@@ -560,15 +577,15 @@ function heldReread(enabledReply: () => Response, reread: Record<string, unknown
     return res;
   });
 
-  /** Saves `enabled`, then commits `auto_cleanup` while the re-read is held, then releases it. */
+  /** Saves `notify_on_waiting`, then commits `notify_on_idle` while the re-read is held, then releases it. */
   const race = async () => {
-    renderPage(status(["agents"]), "/setup?step=worktrees");
+    renderPage(status(["agents"]), "/setup?step=notifications");
     await enabled("Next");
     const [enabledSwitch, cleanup] = screen.getAllByRole("switch");
     fireEvent.click(enabledSwitch!);
     await waitFor(() => expect(reads.release).toBeDefined());
     fireEvent.click(cleanup!);
-    await waitFor(() => expect(committed).toEqual([{ worktree: { auto_cleanup: true } }]));
+    await waitFor(() => expect(committed).toEqual([{ web: { notify_on_idle: true } }]));
     await waitFor(() => expect(cleanup!.getAttribute("aria-checked")).toBe("true"));
     await act(async () => {
       reads.release!();
@@ -581,8 +598,8 @@ function heldReread(enabledReply: () => Response, reread: Record<string, unknown
 
 it("a stale read after a rejected save doesn't undo a newer save that committed", async () => {
   const { race, restore } = heldReread(() => HttpResponse.json({ error: "invalid" }, { status: 400 }), {
-    enabled: false,
-    auto_cleanup: false,
+    notify_on_waiting: false,
+    notify_on_idle: false,
   });
   try {
     const { cleanup } = await race();
@@ -594,8 +611,8 @@ it("a stale read after a rejected save doesn't undo a newer save that committed"
 
 it("an uncertain save that landed shows its value even after another field saves", async () => {
   const { race, restore } = heldReread(() => HttpResponse.json({ error: "boom" }, { status: 500 }), {
-    enabled: true,
-    auto_cleanup: true,
+    notify_on_waiting: true,
+    notify_on_idle: true,
   });
   try {
     const { enabledSwitch } = await race();

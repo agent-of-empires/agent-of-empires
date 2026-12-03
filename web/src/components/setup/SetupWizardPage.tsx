@@ -41,7 +41,6 @@ interface Props {
 
 type MachineValues = Partial<Record<string, Record<string, unknown>>>;
 
-const LEAVE_NOTE = "Leave whenever you like. Anything unfinished stays on your dashboard.";
 const RELOAD_FAILED = "Saved, but couldn't reload setup. Try again.";
 
 export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Props) {
@@ -175,6 +174,10 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
     setSheetOpen(false);
   };
 
+  // With no repo to start in, the first session runs in a scratch folder.
+  const projectStep = status.steps.find((s) => s.key === "project");
+  const scratch = !status.project_path && !(projectStep?.configured && !projectStep.confirmed);
+
   const finish = async (current: SetupStatus, firstSession?: WizardPrefill) => {
     const open = openRequiredStep(current.steps);
     if (open) {
@@ -224,7 +227,7 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
         }
         const prompt = goal.trim();
         await finish(current, {
-          path: status.project_path,
+          ...(scratch ? { scratch: true } : { path: status.project_path }),
           initialPrompt: prompt || undefined,
         });
         return;
@@ -316,10 +319,7 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
         <nav aria-label="Setup steps" className="p-3 flex-1 overflow-y-auto">
           {rail}
         </nav>
-        <div className="p-6 border-t border-surface-700 flex flex-col gap-3">
-          <p className="text-sm text-text-secondary">{LEAVE_NOTE}</p>
-          {leaveLink}
-        </div>
+        <div className="p-6 border-t border-surface-700 flex flex-col gap-3">{leaveLink}</div>
       </aside>
 
       <main className="flex-1 min-w-0 flex flex-col">
@@ -404,6 +404,7 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
                 goal={goal}
                 onGoalChange={setGoal}
                 projectPath={status.project_path ?? null}
+                scratch={scratch}
                 hooksApproved={status.agent_hooks_acknowledged}
               />
             )}
@@ -469,7 +470,6 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
               <CloseButton onClick={() => setSheetOpen(false)} />
             </div>
             {rail}
-            <p className="text-sm text-text-secondary">{LEAVE_NOTE}</p>
             {leaveLink}
           </div>
         )}
