@@ -37,6 +37,10 @@ running this.
 | Install the adapter | Offers the bundled `aoe-agent` adapter with consent. It installs into the data dir with bundled Node's npm, exactly as `aoe acp doctor --fix --adapter aoe-agent` does. |
 | Otari guidance | With no gateway credential present, prints the account steps below. Setup never blocks on it. |
 
+Every step except the write looks at this machine, while the write reaches the host its Daemon
+runs on. With `AOE_DAEMON_URL` set to another host those are two different machines, so
+`aoe setup` stops before doing anything and asks to be run there instead.
+
 Flags:
 
 - `--quick` never prompts. The adapter is installed only with `--install-adapter` or an

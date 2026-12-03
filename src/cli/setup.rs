@@ -2,7 +2,8 @@
 //!
 //! Detection and the decision both come from `crate::acp::quickstart`, which the
 //! first-run wizard also uses, so the CLI and the wizard cannot disagree about
-//! the default agent.
+//! the default agent. Both describe the machine the Daemon runs on, so a remote
+//! Daemon is refused before any local work.
 
 use std::io::IsTerminal;
 
@@ -10,6 +11,7 @@ use anyhow::{bail, Result};
 use clap::Args;
 use reqwest::Method;
 
+use crate::acp::client::discovery::discover_env;
 use crate::acp::quickstart::{
     self, Detection, GatewayCredential, OTARI_QUICKSTART_URL, OTARI_SIGNUP_URL, OTARI_SUPPORT_URL,
 };
@@ -35,6 +37,11 @@ pub struct SetupArgs {
 
 #[tracing::instrument(target = "cli.setup", skip_all)]
 pub async fn run(args: SetupArgs) -> Result<()> {
+    // Setup detects this host, installs into this host's data dir and reports
+    // what it finds here, while the write lands on the host running the Daemon
+    // (ADR 0004). A remote Daemon would make those two disagree.
+    refuse_remote_daemon(discover_env().is_some())?;
+
     let config = crate::session::config::Config::load_or_warn();
     let detection = Detection::detect_env();
     let app_dir = crate::session::get_app_dir().ok();
@@ -225,6 +232,21 @@ pub async fn run(args: SetupArgs) -> Result<()> {
     }
 }
 
+/// Setup configures one machine: the one whose Daemon launches the agent.
+/// Detection, the adapter install and the gateway choice are all read here, so
+/// a remote Daemon cannot be told apart from this host and the run stops before
+/// any of it, rather than configuring the wrong machine.
+fn refuse_remote_daemon(remote: bool) -> Result<()> {
+    if remote {
+        bail!(
+            "`aoe setup` configures the machine its Daemon runs on, and \
+             AOE_DAEMON_URL points at another one. Run `aoe setup` on that \
+             host, or unset AOE_DAEMON_URL to configure this one."
+        );
+    }
+    Ok(())
+}
+
 /// Whether this run can end up on the bundled agent, and so whether an install
 /// is worth asking about. `--agent <name>` replaces the bundled agent, and the
 /// final plan then drops any install, so the answer must not be collected.
@@ -347,6 +369,18 @@ mod tests {
             "    undo: remove acp.acp_defaults.aoe-agent.model from that file"
         );
         assert!(!line.contains("(unset)"), "{line}");
+    }
+
+    /// Detection and the install are read from the host running this process,
+    /// so a remote Daemon has to be refused before either happens.
+    #[test]
+    fn a_remote_daemon_is_refused() {
+        assert!(refuse_remote_daemon(false).is_ok());
+        let error = refuse_remote_daemon(true)
+            .expect_err("a remote Daemon is not the machine setup configures")
+            .to_string();
+        assert!(error.contains("AOE_DAEMON_URL"), "{error}");
+        assert!(error.contains("on that host"), "{error}");
     }
 
     /// `--agent claude` replaces the bundled agent, so offering to install the
