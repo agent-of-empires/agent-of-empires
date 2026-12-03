@@ -32,6 +32,11 @@ fn read_position() -> io::Result<(u16, u16)> {
 }
 
 fn read_position_raw() -> io::Result<(u16, u16)> {
+    // Discard buffered replies from earlier queries without hiding input errors.
+    while poll_internal(Some(Duration::ZERO), &CursorPositionFilter)? {
+        read_internal(&CursorPositionFilter)?;
+    }
+
     // Use `ESC [ 6 n` to and retrieve the cursor position.
     let mut stdout = io::stdout();
     stdout.write_all(b"\x1B[6n")?;
