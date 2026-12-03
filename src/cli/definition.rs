@@ -260,8 +260,8 @@ pub enum Commands {
     /// builds that embed it
     Serve(ServeArgs),
 
-    /// Control the background aoe daemon; each verb is the matching `aoe serve`
-    /// flag (`--daemon`, `--stop`, `--status`, `--restart`)
+    /// Control the background aoe daemon; `start` is plain `aoe serve`, the
+    /// other verbs are its `--stop`, `--status` and `--restart` flags
     Daemon {
         #[command(subcommand)]
         command: DaemonCommands,
@@ -313,7 +313,7 @@ pub enum Commands {
 
 #[derive(Subcommand, Clone, Copy)]
 pub enum DaemonCommands {
-    /// Start the daemon in the background (`aoe serve --daemon`)
+    /// Start the daemon in the background (`aoe serve`)
     Start,
     /// Stop the running daemon (`aoe serve --stop`)
     Stop,
@@ -330,13 +330,13 @@ impl Commands {
         let Commands::Daemon { command } = self else {
             return self;
         };
-        let flag = match command {
-            DaemonCommands::Start => "--daemon",
-            DaemonCommands::Stop => "--stop",
-            DaemonCommands::Status => "--status",
-            DaemonCommands::Restart => "--restart",
+        let argv: &[&str] = match command {
+            DaemonCommands::Start => &["serve"],
+            DaemonCommands::Stop => &["serve", "--stop"],
+            DaemonCommands::Status => &["serve", "--status"],
+            DaemonCommands::Restart => &["serve", "--restart"],
         };
-        let args = ServeCli::parse_from(["serve", flag]).args;
+        let args = ServeCli::parse_from(argv).args;
         Commands::Serve(args)
     }
 }
@@ -457,25 +457,35 @@ mod tests {
     #[test]
     fn daemon_verbs_resolve_to_the_serve_lifecycle_flags() {
         for (verb, expect) in [
-            ("start", "--daemon"),
-            ("stop", "--stop"),
-            ("status", "--status"),
-            ("restart", "--restart"),
+            ("start", &["aoe", "serve"][..]),
+            ("stop", &["aoe", "serve", "--stop"]),
+            ("status", &["aoe", "serve", "--status"]),
+            ("restart", &["aoe", "serve", "--restart"]),
         ] {
             let alias = Cli::try_parse_from(["aoe", "daemon", verb]).expect("parse");
             let Some(Commands::Serve(got)) = alias.command.map(Commands::resolve_daemon_alias)
             else {
                 panic!("daemon {verb} did not resolve to serve");
             };
-            let Some(Commands::Serve(want)) = Cli::try_parse_from(["aoe", "serve", expect])
-                .expect("parse")
-                .command
+            let Some(Commands::Serve(want)) = Cli::try_parse_from(expect).expect("parse").command
             else {
                 unreachable!()
             };
             assert_eq!(
-                (got.daemon, got.stop, got.status, got.restart),
-                (want.daemon, want.stop, want.status, want.restart),
+                (
+                    got.daemon,
+                    got.foreground,
+                    got.stop,
+                    got.status,
+                    got.restart
+                ),
+                (
+                    want.daemon,
+                    want.foreground,
+                    want.stop,
+                    want.status,
+                    want.restart
+                ),
                 "daemon {verb}"
             );
             assert_eq!(got.resolved_port(), want.resolved_port());

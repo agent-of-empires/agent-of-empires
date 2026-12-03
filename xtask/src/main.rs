@@ -111,6 +111,7 @@ fn run_dev(args: DevArgs) {
             .args([
                 "serve",
                 "--no-open",
+                "--foreground",
                 "--no-auth",
                 "--behind-proxy",
                 "--allowed-host",

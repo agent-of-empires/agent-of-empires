@@ -33,7 +33,7 @@
 //      background agents and send their tasks as in record-tui-demo.mjs step 4.
 //   4. Register the project so the wizard lists it, then start the server:
 //        $CLEAN "$AOE" project add "$SB/home/demo-projects/my-app" -p demo
-//        $CLEAN "$AOE" serve --host 127.0.0.1 --port 8182 --no-auth --behind-proxy --allowed-host 127.0.0.1 -p demo
+//        $CLEAN "$AOE" serve --foreground --host 127.0.0.1 --port 8182 --no-auth --behind-proxy --allowed-host 127.0.0.1 -p demo
 //   5. Run this script per viewport; desktop needs --project pointing at the
 //      repo from step 2.
 // The Claude structured view needs a current `claude-agent-acp` adapter
