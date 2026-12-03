@@ -385,6 +385,7 @@ fn tool_preview_enter_upgrades_one_canonical_preparation() {
         Some(PanePresence::Unknown),
     ] {
         let mut env = create_test_env_with_sessions(1);
+        pin_tmux_attach();
         env.view.tool_configs.insert(
             "probe".into(),
             crate::session::config::ToolSessionConfig {
