@@ -67,7 +67,7 @@ import { GroupCombobox } from "./steps/GroupCombobox";
 import { CreateFailureBox } from "./CreateFailureBox";
 import { failureFields, failureView, type FailureAction } from "./createFailureView";
 import { CreateProgressView } from "./CreateProgressView";
-import { FieldRow, NavRow, PanelHeader, ROW_INPUT, RowGroup, SegmentedRow, SwitchRow } from "./WizardRows";
+import { ChipButton, FieldRow, NavRow, PanelHeader, ROW_INPUT, RowGroup, SegmentedRow, SwitchRow } from "./WizardRows";
 import { LaunchFooter } from "./LaunchFooter";
 import { agentsView, initialData, reducer, type WizardData } from "./wizardReducer";
 import { slugifyBranch } from "./sessionNames";
@@ -87,8 +87,10 @@ import { DIALOG_BODY } from "../../lib/surfaces";
 const LAST_USED_TOOL_KEY = "aoe-acp-last-tool";
 const LAST_USED_INSTRUCTION_KEY = "aoe-new-session-last-instruction";
 
-// Path of the last launched session, seeded into a plain open. Absolute paths only.
+// Path of the last launched session, seeded into a plain open: an absolute path, or
+// LAST_PROJECT_SCRATCH so a user who works in Scratch isn't sent back to a project each time.
 const LAST_USED_PROJECT_KEY = "aoe-new-session-last-project";
+const LAST_PROJECT_SCRATCH = "scratch";
 
 // Per-browser view state: once unfolded, the advanced rows stay unfolded on later opens.
 export const MORE_OPTIONS_KEY = "aoe-new-session-more-options";
@@ -148,20 +150,23 @@ export interface WizardPrefill {
 }
 
 function initialWizardData(prefill: WizardPrefill | undefined, nameOnly: boolean): WizardData {
-  const lastProject = safeGetItem(LAST_USED_PROJECT_KEY) ?? "";
+  // A name-only wizard's path is derived server-side, so it is never seeded.
+  const lastProject = nameOnly ? "" : (safeGetItem(LAST_USED_PROJECT_KEY) ?? "");
   const base = {
     ...initialData,
-    // A name-only wizard's path is derived server-side, so it is never seeded.
-    path: !nameOnly && lastProject.startsWith("/") ? lastProject : "",
+    path: lastProject.startsWith("/") ? lastProject : "",
+    scratch: lastProject === LAST_PROJECT_SCRATCH,
     tool: loadLastUsedTool(),
     baseTool: loadLastUsedTool(),
     customInstruction: safeGetItem(LAST_USED_INSTRUCTION_KEY) ?? "",
   };
   if (!prefill) return base;
+  // A prefill without a path (group-only) keeps the remembered project; a tab-only one asks for one.
+  const keepsLast = !prefill.path && !prefill.initialTab;
+  const scratch = prefill.scratch ?? (keepsLast && base.scratch);
   return {
     ...base,
-    // A prefill without a path (group-only) keeps the remembered project; a tab-only one opens the picker.
-    path: prefill.scratch ? "" : prefill.path || (prefill.initialTab ? "" : base.path),
+    path: scratch ? "" : prefill.path || (keepsLast ? base.path : ""),
     tool: prefill.tool || base.tool,
     baseTool: prefill.tool || base.tool,
     // A prefilled agent is a choice for this session; the project's own must not replace it.
@@ -174,17 +179,16 @@ function initialWizardData(prefill: WizardPrefill | undefined, nameOnly: boolean
     initialPrompt: nameOnly ? "" : (prefill.initialPrompt ?? ""),
     title: prefill.title ?? "",
     worktreeBranch: prefill.title ? slugifyBranch(prefill.title) : base.worktreeBranch,
-    scratch: prefill.scratch ?? false,
-    useWorktree: prefill.scratch ? false : (prefill.worktreeEnabled ?? base.useWorktree),
+    scratch,
+    useWorktree: scratch ? false : (prefill.worktreeEnabled ?? base.useWorktree),
     // Seeded here rather than dispatched so APPLY_PROFILE_DEFAULTS cannot clobber it.
-    projectWorktreeOverride: prefill.scratch ? undefined : prefill.worktreeEnabled,
-    extraRepoPaths: prefill.scratch ? [] : base.extraRepoPaths,
+    projectWorktreeOverride: scratch ? undefined : prefill.worktreeEnabled,
+    extraRepoPaths: scratch ? [] : base.extraRepoPaths,
     ...(prefill.useStructuredView !== undefined && {
       useStructuredView: prefill.useStructuredView,
       structuredViewDirty: true,
     }),
-    ...(prefill.useWorktree !== undefined &&
-      !prefill.scratch && { useWorktree: prefill.useWorktree, worktreeDirty: true }),
+    ...(prefill.useWorktree !== undefined && !scratch && { useWorktree: prefill.useWorktree, worktreeDirty: true }),
     ...(prefill.useSandbox !== undefined && { sandboxEnabled: prefill.useSandbox, sandboxDirty: true }),
   };
 }
@@ -416,19 +420,13 @@ export function SessionWizard({
     dockerChecked: false,
   });
 
-  // No project yet is the TUI's focused Path field: open straight on the picker.
-  const [panel, setPanel] = useState<Panel | null>(() =>
-    !restore && !nameOnly && (prefill?.initialTab || (!state.data.path && !state.data.scratch)) ? "project" : null,
-  );
+  const [panel, setPanel] = useState<Panel | null>(null);
   const [moreOpen, setMoreOpen] = useState(
     () => safeGetItem(MORE_OPTIONS_KEY) === "1" || (!restore && prefillSetsHiddenRow(prefill)),
   );
-  // The first field a keyboard user lands on; unfolding later keeps focus on the toggle.
-  const [titleFirst, setTitleFirst] = useState(moreOpen);
   const toggleMore = () => {
     safeSetItem(MORE_OPTIONS_KEY, moreOpen ? "0" : "1");
     setMoreOpen(!moreOpen);
-    setTitleFirst(false);
   };
   const [hiddenRowNeeded, setHiddenRowNeeded] = useState(false);
   // A Retry found the Container runtime still down after a sandbox_unavailable failure.
@@ -923,7 +921,8 @@ export function SessionWizard({
         dispatch({ type: "SUBMIT_SUCCESS" });
         if (isAcpCapable(agents.find((a) => a.name === tool)?.acp_capable)) safeSetItem(LAST_USED_TOOL_KEY, tool);
         safeSetItem(LAST_USED_INSTRUCTION_KEY, body.custom_instruction ?? "");
-        if (body.path.startsWith("/")) safeSetItem(LAST_USED_PROJECT_KEY, body.path);
+        if (body.scratch) safeSetItem(LAST_USED_PROJECT_KEY, LAST_PROJECT_SCRATCH);
+        else if (body.path.startsWith("/")) safeSetItem(LAST_USED_PROJECT_KEY, body.path);
         for (const w of result.session?.warnings ?? []) toastBus.handler?.error(w);
         // An empty image is the Daemon's default, which only the banner's status resolves.
         if (body.pull_latest_image) notifySandboxImagePulled(body.sandbox_image || undefined);
@@ -1324,8 +1323,8 @@ export function SessionWizard({
       <input
         id="wizard-title"
         type="text"
-        // A keyboard user lands on the first field once the project is known, like the TUI.
-        autoFocus={hasFinePointer() && (nameOnly || titleFirst)}
+        // The only field of a name-only form; elsewhere the prompt comes first.
+        autoFocus={hasFinePointer() && nameOnly}
         value={d.title}
         onChange={(e) => handleChange("title", e.target.value)}
         placeholder="Auto-generated if empty"
@@ -1340,53 +1339,57 @@ export function SessionWizard({
     <div className="space-y-4">
       {prefill?.source && <SourceStrip source={prefill.source} />}
       <RowGroup>
-        <NavRow
-          label="Project"
-          testId="wizard-project-row"
-          value={
-            d.scratch ? (
-              "Scratch folder"
-            ) : d.path ? (
-              <>
-                {basename(d.path)} <span className="text-text-dim">{d.path}</span>
-                {failed?.row === "project" && <span className="text-status-error"> · {failed.cue}</span>}
-              </>
-            ) : (
-              ""
-            )
-          }
-          placeholder="Choose a project"
-          highlight={failed?.row === "project" ? "error" : !d.scratch && !d.path}
-          onOpen={openPanel("project")}
+        <label htmlFor="wizard-initial-prompt" className="sr-only">
+          Prompt
+        </label>
+        <textarea
+          id="wizard-initial-prompt"
+          value={d.initialPrompt}
+          onChange={(e) => handleChange("initialPrompt", e.target.value)}
+          autoFocus={hasFinePointer()}
+          placeholder="Describe a task, or leave empty to start the agent idle"
+          rows={4}
+          className={`${ROW_INPUT} block resize-y px-4 md:px-3`}
         />
-        <NavRow
-          label="Agent"
-          testId="wizard-agent-row"
-          value={`${d.tool}${agentCustomized ? " (customized)" : ""}`}
-          onOpen={openPanel("agent")}
-        />
-        <FieldRow label="Prompt" htmlFor="wizard-initial-prompt">
-          <textarea
-            id="wizard-initial-prompt"
-            value={d.initialPrompt}
-            onChange={(e) => handleChange("initialPrompt", e.target.value)}
-            autoFocus={hasFinePointer() && !titleFirst}
-            placeholder="Optional"
-            rows={2}
-            className={`${ROW_INPUT} resize-y`}
+        {prefill?.template && onEditPreset && (
+          <p data-testid="wizard-template" className="px-4 md:px-3 pb-2 text-[11px] text-text-dim">
+            From the {prefill.source?.kindLabel ?? prefill.template.criterion} preset
+            {" \u00b7 "}
+            <button type="button" onClick={() => onEditPreset(prefill.template!)} className={BUTTON_INLINE}>
+              Edit preset
+            </button>
+          </p>
+        )}
+        <div className="flex flex-wrap items-center gap-2 px-4 md:px-3 pb-3 md:pb-2">
+          <ChipButton
+            label="Project"
+            testId="wizard-project-row"
+            title={d.scratch ? undefined : d.path || undefined}
+            value={
+              d.scratch ? (
+                "Scratch"
+              ) : d.path ? (
+                <>
+                  {basename(d.path)}
+                  {failed?.row === "project" && <span className="text-status-error"> · {failed.cue}</span>}
+                </>
+              ) : (
+                ""
+              )
+            }
+            placeholder="Choose a project"
+            highlight={failed?.row === "project" ? "error" : !d.scratch && !d.path}
+            onOpen={openPanel("project")}
           />
-          {prefill?.template && onEditPreset && (
-            <p data-testid="wizard-template" className="pb-2 text-[11px] text-text-dim">
-              From the {prefill.source?.kindLabel ?? prefill.template.criterion} preset
-              {" \u00b7 "}
-              <button type="button" onClick={() => onEditPreset(prefill.template!)} className={BUTTON_INLINE}>
-                Edit preset
-              </button>
-            </p>
-          )}
-        </FieldRow>
+          <ChipButton
+            label="Agent"
+            testId="wizard-agent-row"
+            value={`${d.tool}${agentCustomized ? " (customized)" : ""}`}
+            onOpen={openPanel("agent")}
+          />
+        </div>
         {issueText && (
-          <div data-testid="wizard-issue-text-row" className="[&>div]:border-b-0">
+          <div data-testid="wizard-issue-text-row" className="border-t border-surface-700/40 [&>div]:border-b-0">
             <SwitchRow
               label="Issue text"
               switchLabel="Add the issue text to the prompt"
@@ -1664,6 +1667,7 @@ export function SessionWizard({
               (unknownOutcome ? UNKNOWN_OUTCOME_ERROR : null)
             }
             onSubmit={() => void handleSubmit()}
+            onChooseProject={!nameOnly && !d.scratch && !d.path && !unknownOutcome ? openPanel("project") : undefined}
             nameOnly={nameOnly}
             defaultsReady={formReady && !(d.sandboxEnabled && !state.dockerChecked)}
             onBackground={creating && onCreatedInBackground ? handleBackground : undefined}

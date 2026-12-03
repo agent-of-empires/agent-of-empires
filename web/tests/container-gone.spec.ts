@@ -105,7 +105,7 @@ test.describe("at 375px", () => {
     const { banner } = await openGoneSession(page);
     await banner.getByRole("button", { name: "New Session in story-container-gone" }).click();
     const w = wizard(page);
-    await expect(w.getByTestId("wizard-project-row")).toContainText(`/tmp/${TITLE}`);
+    await expect(w.getByTestId("wizard-project-row")).toHaveAttribute("title", `/tmp/${TITLE}`);
     await expect(w.getByTestId("wizard-agent-row")).toContainText("claude");
     await expect(w.getByRole("radio", { name: "Structured view" })).toHaveAttribute("aria-checked", "true");
     await expect(w.getByRole("combobox", { name: "Group" })).toHaveValue("infra");

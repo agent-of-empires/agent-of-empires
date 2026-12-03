@@ -174,7 +174,7 @@ describe("SessionWizard native import late defaults", () => {
       );
       vi.mocked(fetchProfileAgents).mockResolvedValueOnce([agent("claude", { acp_installed: true })]);
       renderWizard({ path: "/tmp/proj", worktreeEnabled: true, sandboxEnabled: true });
-      fireEvent.click(screen.getByText("Project"));
+      fireEvent.click(screen.getByTestId("wizard-project-row"));
       fireEvent.click(await screen.findByRole("button", { name: "Import session" }));
       fireEvent.click((await screen.findByText("Native title")).closest("button")!);
       await act(async () => {
@@ -756,10 +756,12 @@ describe("SessionWizard rows", () => {
     expect(toggle().getAttribute("aria-checked")).toBe("false");
   });
 
-  it("opens the project picker with no project, and returns to the form on a pick", async () => {
+  it("opens the project picker from its chip, and returns to the form on a pick", async () => {
     renderWizard({});
+    fireEvent.click(screen.getByTestId("wizard-project-row"));
     fireEvent.click((await screen.findByText("/tmp/proj")).closest("button")!);
-    expect(screen.getByTestId("wizard-project-row").textContent).toContain("/tmp/proj");
+    expect(screen.getByTestId("wizard-project-row").textContent).toBe("Project: proj");
+    expect(screen.getByTestId("wizard-project-row").title).toBe("/tmp/proj");
   });
 
   describe("profile", () => {
@@ -1262,6 +1264,7 @@ describe("SessionWizard served-profile authority", () => {
     const view = render(
       <SessionWizard onOpenSettingsTab={onOpenSettingsTab} onClose={() => {}} onCreated={() => {}} />,
     );
+    fireEvent.click(screen.getByTestId("wizard-project-row"));
     await waitFor(() => expect(fetchProfiles).toHaveBeenCalled());
     expect(fetchSettings).not.toHaveBeenCalled();
     expect(fetchProjects).not.toHaveBeenCalled();
@@ -2790,13 +2793,12 @@ describe("SessionWizard initial prompt", () => {
     expect(payload().initial_prompt).toBeUndefined();
   });
 
-  it("opens the project picker for an unresolved suggestion instead of restoring the last project", async () => {
+  it("asks for a project for an unresolved suggestion instead of restoring the last project", async () => {
     localStorage.setItem("aoe-new-session-last-project", "/other/last");
     const prepared = { title: "Fix it", initial_prompt: "do it", project: null } as unknown as SuggestionPrepared;
     renderWizard(toWizardPrefill(prepared, { label: "GitHub", title: "Fix it", url: "" }));
-    fireEvent.click((await screen.findByText("/tmp/proj")).closest("button")!);
-    expect(screen.getByTestId("wizard-project-row").textContent).toContain("/tmp/proj");
-    expect(screen.getByTestId("wizard-project-row").textContent).not.toContain("/other/last");
+    expect(screen.getByTestId("wizard-project-row").textContent).toBe("Project: Choose a project");
+    expect((screen.getByLabelText("Prompt") as HTMLTextAreaElement).value).toBe("do it");
   });
 
   it("omits initial_prompt when the field is blank", async () => {

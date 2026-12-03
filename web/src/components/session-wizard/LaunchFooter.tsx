@@ -21,6 +21,8 @@ interface Props {
   /** Shown in place of `error`: a create the server refused. */
   failure?: ReactNode;
   onSubmit: () => void;
+  /** Set while no project is chosen: Launch and its shortcut open the picker instead of sending. */
+  onChooseProject?: () => void;
   /** CityHall name-only mode: the server derives the project. */
   nameOnly?: boolean;
   /** False until the wizard's profile defaults have been applied (or their
@@ -41,24 +43,27 @@ export function LaunchFooter({
   error,
   failure,
   onSubmit,
+  onChooseProject,
   nameOnly = false,
   defaultsReady = true,
   onBackground,
   held = false,
 }: Props) {
   const offline = useServerDown();
-  const canSubmit = !isSubmitting && !held && launchEligible(data, { ready: defaultsReady, offline, nameOnly });
+  const canSubmit =
+    !isSubmitting && !held && (!!onChooseProject || launchEligible(data, { ready: defaultsReady, offline, nameOnly }));
+  const submit = onChooseProject ?? onSubmit;
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
       if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && canSubmit) {
         e.preventDefault();
-        onSubmit();
+        submit();
       }
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [canSubmit, onSubmit]);
+  }, [canSubmit, submit]);
 
   return (
     <div>
@@ -66,7 +71,7 @@ export function LaunchFooter({
       {/* Shown with a failure, the error says why its actions are disabled. */}
       {error && <div className={ERROR_BANNER}>{error}</div>}
       {offline && <div className={ERROR_BANNER}>{OFFLINE_TITLE}</div>}
-      <button type="button" onClick={onSubmit} disabled={!canSubmit} className={`${BUTTON_PRIMARY} w-full`}>
+      <button type="button" onClick={submit} disabled={!canSubmit} className={`${BUTTON_PRIMARY} w-full`}>
         {isSubmitting ? (
           <>
             <Spinner />

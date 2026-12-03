@@ -55,9 +55,9 @@ const builtin = (name: string, acp_command: string) => ({
   acp_command,
 });
 
-/** A pick returns to the form, whose Project row names it. */
+/** A pick returns to the form, whose Project chip names it. */
 async function expectSelected(page: Page, path: string) {
-  await expect(wizard(page).getByTestId("wizard-project-row")).toContainText(path);
+  await expect(wizard(page).getByTestId("wizard-project-row")).toHaveAttribute("title", path);
 }
 
 test.describe("project tabs", () => {
@@ -71,6 +71,7 @@ test.describe("project tabs", () => {
     await startWizard(page, { sessions: [], project: false });
 
     await openWizard(page);
+    await openPanel(page, "Project");
     await expect(option(page, "project-001")).toBeVisible();
     await expect(option(page, "project-125")).toHaveCount(0);
     await expect(page.getByText("Showing first 100 entries.")).toBeVisible();
@@ -82,6 +83,7 @@ test.describe("project tabs", () => {
 
     await page.getByRole("button", { name: "Close" }).click();
     await openWizard(page);
+    await openPanel(page, "Project");
     await expect(option(page, "project-001")).toBeVisible();
     await expect(option(page, "z-project")).toHaveCount(0);
     await page.getByPlaceholder("Type to filter...").fill("z");
@@ -119,6 +121,7 @@ test.describe("project tabs", () => {
     await startWizard(page, { sessions: [], project: false });
     const { requested, release } = await gateRoute(page, "**/api/recent-projects", { projects: [] });
     await openWizard(page);
+    await openPanel(page, "Project");
     await requested;
     const done = wizard(page).getByRole("button", { name: "Done" });
     await done.focus();
@@ -129,11 +132,13 @@ test.describe("project tabs", () => {
     await expect(done).toBeFocused();
   });
 
-  test("opening from the sidebar New session row focuses the search box", async ({ page }) => {
+  test("opening from the sidebar New session row focuses the prompt, with no project yet", async ({ page }) => {
     await startWizard(page, { project: false });
     // No blur first: the button stays focused behind the wizard, as it does for a real click.
     await page.getByTestId("sidebar-new-session").click();
-    await expect(page.getByLabel("Search projects")).toBeFocused();
+    const w = wizard(page);
+    await expect(w.getByLabel("Prompt", { exact: true })).toBeFocused();
+    await expect(w.getByTestId("wizard-project-row")).toHaveText("Project: Choose a project");
   });
 
   // Each tab's field remounts when a Retry reload finishes; `settled` waits until its focus effect has run.
@@ -289,9 +294,10 @@ test.describe("scratch sessions", () => {
   test("Scratch picks a scratch folder in one click and returns to the form", async ({ page }) => {
     const created = await startWizard(page, { project: false });
     await openWizard(page);
+    await openPanel(page, "Project");
     const w = wizard(page);
     await w.getByRole("button", { name: "Scratch", exact: true }).click();
-    await expect(w.getByTestId("wizard-project-row")).toContainText("Scratch folder");
+    await expect(w.getByTestId("wizard-project-row")).toContainText("Scratch");
     await launch(page);
     await expect.poll(() => created[0]?.scratch).toBe(true);
   });
@@ -303,7 +309,7 @@ test.describe("scratch sessions", () => {
     await page.keyboard.press("ControlOrMeta+Shift+KeyN");
     const w = wizard(page);
     await expect(w.getByRole("button", { name: /Launch session/ })).toBeVisible();
-    await expect(w.getByTestId("wizard-project-row")).toContainText("Scratch folder");
+    await expect(w.getByTestId("wizard-project-row")).toContainText("Scratch");
     // Launch and its shortcut stay disabled until the profile defaults settle.
     await expect(w.getByRole("button", { name: /Launch session/ })).toBeEnabled();
     await page.keyboard.press("ControlOrMeta+Enter");
@@ -377,6 +383,7 @@ test.describe("import session", () => {
       agents: [builtin("claude", "claude-agent-acp"), builtin("pi", "pi-acp")],
     });
     await openWizard(page);
+    await openPanel(page, "Project");
     const w = wizard(page);
     await w.getByRole("button", { name: "Import session", exact: true }).click();
     const agent = w.getByLabel("Agent to import from");
