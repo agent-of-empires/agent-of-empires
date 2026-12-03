@@ -362,6 +362,8 @@ export interface AgentInfo {
   path?: string;
   /** Installs the missing ACP adapter, when known. */
   acp_install_command?: string;
+  /** The missing adapter is one aoe pins and can install from the dashboard. */
+  acp_installable?: boolean;
 }
 
 export interface ProfileInfo {
