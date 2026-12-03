@@ -165,6 +165,13 @@ describe("SidebarGroupHeader", () => {
     }
   });
 
+  it("a filter hides a waiting Session from both pills", () => {
+    const workspaces = views(workspace("a", ["Waiting"]), workspace("b", ["Error"]));
+    renderHeader({ group: group({ workspaces }), rows: workspaces.slice(1) });
+    expect(text("sidebar-group-attention-badge"), "a filter hides a waiting Session from both pills").toBe("1");
+    expect(screen.queryByTestId("sidebar-group-waiting-badge")).toBeNull();
+  });
+
   it.each([
     ["danger", "1"],
     ["warn", "1"],
