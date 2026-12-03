@@ -539,10 +539,11 @@ describe("SessionRow mark tooltips", () => {
 });
 
 describe("a row waiting for you", () => {
-  it("is tinted and bold, says so to a screen reader, and keeps only its branch on the phone line", () => {
-    // (case, sessions, row options, waiting, bold, phone line, glyph hidden): an unread label is bold of its own.
-    // The row's status is its first live Session's, so a waiting one behind a Running one tints the row but
-    // leaves the phone line and glyph to the Running one; Error isn't live, so a later Waiting one wins.
+  it("is tinted, bold and amber, says so to a screen reader, and keeps only its branch on the phone line", () => {
+    // (case, sessions, row options, waiting, bold, phone line, glyph hidden, amber title): an unread label is bold
+    // and unread-coloured of its own. The row's status is its first live Session's, so a Waiting one behind a
+    // Running or unread fresh-Idle one cues the row but leaves the phone line and glyph to the one shown; Error
+    // isn't live, so a later Waiting one is the one shown.
     type Case = [
       string,
       Partial<SessionResponse>[],
@@ -551,36 +552,53 @@ describe("a row waiting for you", () => {
       boolean,
       string,
       boolean,
+      boolean,
     ];
+    const waitingNext = { id: "s2", status: "Waiting" } as const;
     const cases: Case[] = [
-      ["waiting", [{ status: "Waiting" }], undefined, true, true, "feat/cart", true],
-      ["running", [{ status: "Running" }], undefined, false, false, "Running · feat/cart", false],
-      ["in error", [{ status: "Error" }], undefined, false, false, "Needs attention (error) · feat/cart", false],
-      ["unread idle", [{ status: "Idle", unread: true }], { unread: true }, false, true, "Idle · feat/cart", false],
+      ["waiting", [{ status: "Waiting" }], undefined, true, true, "feat/cart", true, true],
+      ["running", [{ status: "Running" }], undefined, false, false, "Running · feat/cart", false, false],
+      ["in error", [{ status: "Error" }], undefined, false, false, "Needs attention (error) · feat/cart", false, false],
+      [
+        "unread idle",
+        [{ status: "Idle", unread: true }],
+        { unread: true },
+        false,
+        true,
+        "Idle · feat/cart",
+        false,
+        false,
+      ],
       [
         "running, then waiting",
-        [{ status: "Running" }, { id: "s2", status: "Waiting" }],
+        [{ status: "Running" }, waitingNext],
         undefined,
         true,
         true,
         "Needs your attention · feat/cart",
         false,
+        true,
       ],
+      ["in error, then waiting", [{ status: "Error" }, waitingNext], undefined, true, true, "feat/cart", true, true],
       [
-        "in error, then waiting",
-        [{ status: "Error" }, { id: "s2", status: "Waiting" }],
-        undefined,
+        "unread fresh idle, then waiting",
+        [{ status: "Idle", unread: true, idle_entered_at: inMinutes(0) }, waitingNext],
+        // Idle decay on, so the fresh Idle Session is live and shown first.
+        { unread: true, idleDecayWindowMs: 3_600_000 },
         true,
         true,
-        "feat/cart",
-        true,
+        "Idle · feat/cart",
+        false,
+        false,
       ],
     ];
-    for (const [name, sessions, options, waiting, bold, line, glyphHidden] of cases) {
+    for (const [name, sessions, options, waiting, bold, line, glyphHidden, amber] of cases) {
       renderRow(makeWorkspace("w", sessions.map(makeSession), { branch: "feat/cart" }), options);
       const row = testId("sidebar-session-row")!;
+      const title = row.querySelector(".truncate")!.parentElement!.className;
       expect(row.className.includes("bg-status-waiting/12"), name).toBe(waiting);
-      expect(row.querySelector(".truncate")!.parentElement!.className.includes("font-semibold"), name).toBe(bold);
+      expect(title.includes("font-semibold"), name).toBe(bold);
+      expect(title.includes("text-status-waiting"), `${name}: amber title`).toBe(amber);
       expect(screen.queryByRole("link", { name: /, waiting for you/ }) !== null, name).toBe(waiting);
       expect(testId("sidebar-status-glyph")!.getAttribute("aria-hidden"), name).toBe(glyphHidden ? "true" : null);
       expect(testId("sidebar-row-status-line")!.textContent, name).toBe(line);

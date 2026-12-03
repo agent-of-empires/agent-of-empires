@@ -9,6 +9,7 @@ import { sessionWorkspaces } from "../../lib/sessionWorkspace";
 import { SidebarCompactContext } from "../../lib/sidebarCompact";
 import { SessionRowTagContext, type SessionRowTagMode } from "../../lib/sessionRowTag";
 import { UnreadIndicatorContext } from "../../lib/unreadIndicator";
+import { IdleDecayWindowContext } from "../../lib/idleDecay";
 import { SessionRow } from "../sidebar/SessionRow";
 import type { RowActivate, RowBulkApi } from "../sidebar/types";
 import { SessionActionProvider } from "../sidebar/SessionActionProvider";
@@ -99,6 +100,8 @@ interface RowOptions {
   compact?: boolean;
   rowTagMode?: SessionRowTagMode;
   unread?: boolean;
+  /** Idle decay's window; a fresh Idle Session counts as live within it. */
+  idleDecayWindowMs?: number;
   onStop?: (sessionId: string) => void;
   onStart?: (sessionId: string) => void;
   onSwitchView?: (sessionId: string, toStructured: boolean) => void;
@@ -172,12 +175,20 @@ function Row({
   );
 }
 
-function Providers({ children, rowTagMode = "branch", compact = false, unread }: RowOptions & { children: ReactNode }) {
-  const inner = (
+function Providers({
+  children,
+  rowTagMode = "branch",
+  compact = false,
+  unread,
+  idleDecayWindowMs,
+}: RowOptions & { children: ReactNode }) {
+  let inner = (
     <SidebarCompactContext.Provider value={compact}>
       <SessionRowTagContext.Provider value={rowTagMode}>{children}</SessionRowTagContext.Provider>
     </SidebarCompactContext.Provider>
   );
+  if (idleDecayWindowMs !== undefined)
+    inner = <IdleDecayWindowContext.Provider value={idleDecayWindowMs}>{inner}</IdleDecayWindowContext.Provider>;
   return unread === undefined ? (
     inner
   ) : (
