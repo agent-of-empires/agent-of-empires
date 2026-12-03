@@ -654,7 +654,11 @@ mod tests {
                 "sandbox_image_dismiss",
             ],
         ),
-        ("setup.rs", include_str!("setup.rs"), &["patch_setup"]),
+        (
+            "setup.rs",
+            include_str!("setup.rs"),
+            &["approve_agent_hooks", "patch_setup"],
+        ),
         (
             "sandbox_login.rs",
             include_str!("sandbox_login.rs"),
