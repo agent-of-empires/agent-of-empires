@@ -1243,8 +1243,10 @@ export function SessionWizard({
   const alwaysYolo = (structuredOn ? selectedAgent?.acp_always_yolo : selectedAgent?.always_yolo) === true;
   const agentCustomized = !!(d.extraArgs || d.commandOverride || d.customInstruction);
   const openPanel = (next: Panel) => () => setPanel(next);
+  // A deleted Profile needs a way out even when only one other is left.
+  const profileRowShown = state.profiles.length > 1 || agentsStatus === "missing";
   const foldedSummary = [
-    d.profile && `profile ${d.profile}`,
+    profileRowShown && d.profile && `profile ${d.profile}`,
     d.extraRepoPaths.length > 0 && "extra repos",
     d.structuredViewOffered && !structuredOn && "terminal view",
     (alwaysYolo || d.yoloMode) && "yolo",
@@ -1398,8 +1400,7 @@ export function SessionWizard({
 
       <MoreOptions open={moreOpen} onToggle={toggleMore} summary={foldedSummary}>
         <RowGroup>
-          {/* A deleted Profile needs a way out even when only one other is left. */}
-          {(state.profiles.length > 1 || agentsStatus === "missing") && (
+          {profileRowShown && (
             <NavRow
               label="Profile"
               value={`${d.profile || "Server default"}${d.profile && d.profileDirty ? " (custom)" : ""}`}

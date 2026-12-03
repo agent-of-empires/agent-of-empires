@@ -3034,6 +3034,23 @@ describe("SessionWizard More options", () => {
     expect(payload()).toMatchObject({ yolo_mode: true, group: "work" });
   });
 
+  it.each([
+    [[], false],
+    [
+      [
+        { name: "default", is_default: true },
+        { name: "work", is_default: false },
+      ],
+      true,
+    ],
+  ])("names a prefilled Profile beside the toggle only when there is a Profile row (%#)", async (profiles, named) => {
+    vi.mocked(fetchProfiles).mockResolvedValueOnce(profiles);
+    renderWizard({ path: "/tmp/proj", tool: "claude", profile: "default" });
+    await waitFor(() => expect(fetchProfiles).toHaveBeenCalled());
+    await act(async () => {});
+    expect(toggle().textContent?.includes("profile default")).toBe(named);
+  });
+
   it.each<[string, WizardPrefill, boolean]>([
     ["a plain project", { path: "/tmp/proj", tool: "claude" }, false],
     ["a title", { path: "/tmp/proj", tool: "claude", title: "Fix it" }, false],
