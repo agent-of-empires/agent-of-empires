@@ -2297,6 +2297,67 @@ mod tests {
         }
     }
 
+    /// A Restart that moves the carried prompts leaves their Stopped to the
+    /// replacement or to the abandon: one in the store, never two.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_restart_cancelling_a_respawn_picks_the_stop_terminal_with_the_transfer() {
+        let (_home, _tmp) = isolate_home();
+        // (queued prompts, replacement refused, Stopped events in the store)
+        let cases: [(&str, &[&str], bool, usize); 3] = [
+            ("s-terminal-success", &["queued"], false, 0),
+            ("s-terminal-refused", &["queued"], true, 1),
+            ("s-terminal-empty", &[], false, 1),
+        ];
+        for (id, queued, refused, stopped) in cases {
+            let (sink, store, _rx, _store_tmp) = channel_sink();
+            let control =
+                Arc::new(crate::acp::runner_lifecycle::test_support::FakeProcessControl::default());
+            control.alive(4343);
+            let (launcher, _launches) = crate::server::test_support::counting_failing_launcher();
+            let sup = Arc::new(
+                Supervisor::new(sink)
+                    .with_process_control(control)
+                    .with_launcher(launcher),
+            );
+            let config = runner_config(worker_registry::socket_path_for(id).unwrap());
+            let lease = install_respawn_lease(&sup, &config, id).await;
+            lease.set_carried_prompts(crate::acp::acp_client::CarriedPrompts::for_test(queued));
+            let respawn = {
+                let sup = Arc::clone(&sup);
+                let lease = lease.clone();
+                tokio::spawn(async move {
+                    recovery_test_drain(&sup, id)
+                        .respawn(&lease, config)
+                        .await
+                        .is_none()
+                })
+            };
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !lock_recover(&sup.lifecycle)
+                .current_lease(id)
+                .is_some_and(|current| current != lease && current.carried_prompts().is_some())
+            {
+                assert!(std::time::Instant::now() < deadline, "respawn never began");
+                tokio::task::yield_now().await;
+            }
+            let restart = sup.try_begin_restart_with_reason(id).await.unwrap();
+            let _stop = sup.begin_restart_stop_request(id, &restart).await;
+            // The cancelled constructor has finished its teardown.
+            assert!(respawn.await.unwrap());
+            assert_eq!(
+                stopped_count(&store, id),
+                if queued.is_empty() { 1 } else { 0 },
+                "{id}: before the replacement"
+            );
+            if refused {
+                sup.abandon_carried_prompts(id, restart.carried());
+            }
+            sup.retry_pending_teardowns().await;
+            assert_eq!(stopped_count(&store, id), stopped, "{id}");
+        }
+    }
+
     /// A Restart landing right after the respawn lease is published still
     /// takes the carried prompts: the carrier is attached under the gate.
     #[tokio::test]

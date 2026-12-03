@@ -1030,14 +1030,21 @@ impl<S: BroadcastSink> Supervisor<S> {
                 let was_cancelled = lifecycle
                     .current_lease(session_id)
                     .is_some_and(|lease| lifecycle.cancel_requested(&lease).is_some());
-                let cancelled = lifecycle.request_stop(session_id, reason, terminal);
-                if let (true, Some(carry_to)) = (cancelled, carry_to) {
-                    let carried = lifecycle
+                // Moved prompts end on the replacement, so this stop owes no Stopped.
+                let carried = carry_to.and_then(|_| {
+                    lifecycle
                         .current_lease(session_id)
-                        .and_then(|lease| lease.carried_prompts());
-                    if let Some(carried) = carried {
-                        carry_to.extend(carried.take());
-                    }
+                        .and_then(|lease| lease.carried_prompts())
+                        .filter(|carried| !carried.is_empty())
+                });
+                let terminal = if carried.is_some() {
+                    StopTerminal::Handoff
+                } else {
+                    terminal
+                };
+                let cancelled = lifecycle.request_stop(session_id, reason, terminal);
+                if let (true, Some(carry_to), Some(carried)) = (cancelled, carry_to, carried) {
+                    carry_to.extend(carried.take());
                 }
                 cancelled && !was_cancelled
             } else {
