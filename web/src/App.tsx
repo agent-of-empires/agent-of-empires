@@ -3054,7 +3054,7 @@ function AppContent({
   );
 
   // Hold the shell behind a placeholder until /api/about resolves, so
-  // CityHall-gated affordances (Clone URL, advanced sidebar) never flash in
+  // CityHall-gated affordances (the advanced sidebar) never flash in
   // before caps.cityhall settles. Early return (matching the other loading
   // gates) rather than a wrapper so the shell markup stays unindented. See #7.
   // On /, also hold it until setup status answers, so first run's form opens over a settled dashboard. Deep links
