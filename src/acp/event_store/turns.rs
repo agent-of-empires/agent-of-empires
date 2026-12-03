@@ -1936,7 +1936,7 @@ mod tests {
         for (seq, event) in store.replay_from("s-1", 0) {
             state.apply_event(seq, event).unwrap();
         }
-        assert_eq!(state.workflow_runs.len(), MAX_FINISHED_BACKGROUND_TASKS);
+        assert_eq!(state.workflow_runs.len(), MAX_FINISHED_BACKGROUND_TASKS + 5);
         assert!(state.background_tasks.iter().any(|t| t.task_id == "shell"));
         assert!(store.replay_from("s-1", 0).iter().any(|(_, e)| matches!(
             e,
@@ -1988,6 +1988,41 @@ mod tests {
         }
         assert!(state.background_tasks.iter().any(|t| t.task_id == "older"));
         assert!(state.background_tasks.iter().any(|t| t.task_id == "reused"));
+    }
+
+    /// Workflow runs are never evicted, so runs sharing a task id must all
+    /// survive pruning, not just the newest start and finish.
+    #[test]
+    fn pruning_keeps_every_workflow_run_of_a_reused_task_id() {
+        let (_tmp, store) = open_store(3);
+        let start = |call: &str| Event::BackgroundTaskStarted {
+            task_id: "wf".into(),
+            tool_call_id: Some(call.into()),
+            description: Some("drafts".into()),
+            workflow: Some(WorkflowLaunch {
+                run_id: format!("run-{call}"),
+                name: format!("name-{call}"),
+                summary: Some(format!("summary-{call}")),
+                transcript_dir: String::new(),
+            }),
+            started_at: None,
+        };
+        let mut events = vec![
+            start("call-1"),
+            task_finished("wf"),
+            start("call-2"),
+            task_finished("wf"),
+            start("call-3"),
+        ];
+        for _ in 0..150 {
+            events.push(Event::AgentMessageChunk {
+                text: "x".into(),
+                message_id: None,
+            });
+        }
+        let live = record_and_fold(&store, events);
+        assert_eq!(live.workflow_runs.len(), 3);
+        assert_eq!(fold_log(&store).workflow_runs, live.workflow_runs);
     }
 
     /// An id restarting after the cap evicted an older task must not hand that
