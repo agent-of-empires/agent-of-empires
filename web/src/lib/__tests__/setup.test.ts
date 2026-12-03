@@ -43,9 +43,12 @@ describe("shouldRedirectToSetup", () => {
 });
 
 describe("step progress", () => {
-  it("opens on the first step that is neither configured nor skipped", () => {
-    expect(firstOpenIndex(status({}, { agents: { configured: true }, project: { configured: true } }).steps)).toBe(2);
-    expect(firstOpenIndex(status({}, { agents: { configured: true }, project: { skipped: true } }).steps)).toBe(2);
+  it("opens on the first step that is neither done nor skipped", () => {
+    const agentSeen = { configured: true, confirmed: true };
+    expect(firstOpenIndex(status({}, { agents: agentSeen, project: { configured: true } }).steps)).toBe(2);
+    expect(firstOpenIndex(status({}, { agents: agentSeen, project: { skipped: true } }).steps)).toBe(2);
+    // An agent found on PATH isn't a choice: setup still opens on Agent.
+    expect(firstOpenIndex(status({}, { agents: { configured: true }, project: { configured: true } }).steps)).toBe(0);
     const all = Object.fromEntries(KEYS.map((k) => [k, { configured: true }]));
     expect(firstOpenIndex(status({}, all).steps)).toBe(0);
   });
