@@ -897,6 +897,7 @@ impl App {
                                 burst_str.push(first_char);
                                 let mut burst_keys: Vec<KeyEvent> = vec![key];
                                 let mut deferred: Option<Event> = None;
+                                let mut burst_error = None;
                                 loop {
                                     let next = tokio::time::timeout(
                                         Duration::from_millis(PASTE_BURST_INTER_KEY_MS),
@@ -916,6 +917,10 @@ impl App {
                                         }
                                         Ok(Some(Ok(other))) => {
                                             deferred = Some(other);
+                                            break;
+                                        }
+                                        Ok(Some(Err(error))) => {
+                                            burst_error = Some(error);
                                             break;
                                         }
                                         _ => break,
@@ -995,6 +1000,10 @@ impl App {
                                             _ => {}
                                         }
                                     }
+                                }
+                                if let Some(error) = burst_error {
+                                    tracing::info!(target: "tui.input", "Terminal event stream error, exiting: {}", error);
+                                    self.should_quit = true;
                                 }
 
                                 if !self.needs_redraw {

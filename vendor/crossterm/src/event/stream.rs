@@ -93,7 +93,8 @@ fn run_worker(
         };
         let (waker, finished) = {
             let mut state = shared.lock().unwrap();
-            state.terminal = error.is_some();
+            state.terminal =
+                matches!(error.as_ref(), Some(error) if error.kind() == io::ErrorKind::UnexpectedEof);
             state.error = error;
             state.running = false;
             (state.waker.take(), state.terminal || state.shutdown)
@@ -131,7 +132,9 @@ fn poll_next_ready(
     match read_ready() {
         Ok(Some(event)) => Poll::Ready(Some(Ok(event))),
         Err(error) => {
-            shared.lock().unwrap().terminal = true;
+            if error.kind() == io::ErrorKind::UnexpectedEof {
+                shared.lock().unwrap().terminal = true;
+            }
             Poll::Ready(Some(Err(error)))
         }
         Ok(None) => {
@@ -191,7 +194,7 @@ mod tests {
     }
 
     #[test]
-    fn worker_error_reaches_latest_task_once_then_stream_ends() {
+    fn worker_error_wakes_latest_task_and_only_eof_ends_the_stream() {
         for error in [
             io::Error::new(io::ErrorKind::UnexpectedEof, "closed input"),
             io::Error::from_raw_os_error(5),
@@ -236,9 +239,11 @@ mod tests {
             })
             .is_pending());
             release.send(()).unwrap();
+            drop(sender);
             worker.join().unwrap();
             assert_eq!(first.0.load(Ordering::SeqCst), 0);
             assert_eq!(latest.0.load(Ordering::SeqCst), 1);
+            let (sender, _receiver) = mpsc::sync_channel(1);
             match poll_next_ready(&shared, &sender, &mut latest_context, || {
                 panic!("stored error must not repoll terminal input")
             }) {
@@ -247,12 +252,21 @@ mod tests {
                 }
                 result => panic!("expected terminal error: {result:?}"),
             }
-            assert!(matches!(
-                poll_next_ready(&shared, &sender, &mut latest_context, || {
-                    panic!("ended stream must not repoll terminal input")
-                }),
-                Poll::Ready(None)
-            ));
+            if expected.0 == io::ErrorKind::UnexpectedEof {
+                assert!(matches!(
+                    poll_next_ready(&shared, &sender, &mut latest_context, || {
+                        panic!("ended stream must not repoll terminal input")
+                    }),
+                    Poll::Ready(None)
+                ));
+            } else {
+                assert!(matches!(
+                    poll_next_ready(&shared, &sender, &mut latest_context, || {
+                        Ok(Some(Event::FocusGained))
+                    }),
+                    Poll::Ready(Some(Ok(Event::FocusGained)))
+                ));
+            }
         }
     }
 

@@ -2192,7 +2192,7 @@ where
     loop {
         tokio::select! {
             event = event_stream.next() => match event {
-                Some(Ok(CrosstermEvent::Key(_))) | None => return Ok(()),
+                Some(Ok(CrosstermEvent::Key(_))) | Some(Err(_)) | None => return Ok(()),
                 _ => {}
             },
             _ = refresh.tick() => {
@@ -2483,9 +2483,12 @@ mod tests {
                     crate::tui::terminal_output::needs_redraw()
                 );
             }
-            send.send(Ok(CrosstermEvent::Key(KeyEvent::from(KeyCode::Char('x')))))
-                .await
-                .unwrap();
+            let dismiss = if osc_busy {
+                Err(std::io::Error::other("terminal input failed"))
+            } else {
+                Ok(CrosstermEvent::Key(KeyEvent::from(KeyCode::Char('x'))))
+            };
+            send.send(dismiss).await.unwrap();
             tokio::time::timeout(Duration::from_secs(2), &mut waiting)
                 .await
                 .unwrap()
