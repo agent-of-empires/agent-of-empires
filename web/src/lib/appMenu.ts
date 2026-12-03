@@ -4,7 +4,6 @@ import type { OverflowItem } from "../components/OverflowMenu";
 export function appMenuItems(h: {
   onOpenHelp: () => void;
   onOpenLegend: () => void;
-  onStartTutorial: () => void;
   onOpenTips: () => void;
   onOpenAbout: () => void;
   onLogout: () => void;
@@ -13,7 +12,6 @@ export function appMenuItems(h: {
   const items: OverflowItem[] = [
     { label: "Help", onClick: h.onOpenHelp },
     { label: "Symbol legend", onClick: h.onOpenLegend },
-    { label: "Show tutorial", onClick: h.onStartTutorial },
     { label: "Tips", onClick: h.onOpenTips },
     { label: "About", onClick: h.onOpenAbout },
   ];
