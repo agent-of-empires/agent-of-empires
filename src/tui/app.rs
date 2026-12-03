@@ -729,7 +729,7 @@ impl App {
             let mut embedded_deadline = self
                 .home
                 .structured_preview
-                .as_ref()
+                .as_mut()
                 .and_then(|v| v.next_deadline());
 
             if unpainted_deadline.is_some_and(|d| d <= std::time::Instant::now()) {
@@ -740,7 +740,7 @@ impl App {
                 embedded_deadline = self
                     .home
                     .structured_preview
-                    .as_ref()
+                    .as_mut()
                     .and_then(|v| v.next_deadline());
             }
             unpainted_deadline = embedded_deadline;

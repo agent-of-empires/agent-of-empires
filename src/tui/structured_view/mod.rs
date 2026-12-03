@@ -356,12 +356,15 @@ pub async fn run_for_endpoint(
     crate::tui::app::e2e_render_ack(true)?;
 
     let mut prev_wake: Option<Instant> = None;
+    let mut frame_at: Option<Instant> = None;
     loop {
         // Expire before waking: input or WS frames can starve the sleep arm.
         let expired = expire_toast(&mut state, &mut toast_deadline);
-        let wake = next_wake(&state, toast_deadline);
+        let working = next_frame(&mut frame_at, state.is_working());
+        let wake = next_wake(&state, toast_deadline, working);
         if expired || repaint_due(prev_wake, Instant::now()) {
             redraw(terminal, theme, &mut state)?;
+            frame_at = None;
         }
         prev_wake = wake;
         tokio::select! {
@@ -428,8 +431,10 @@ pub async fn run_for_endpoint(
                 }
             } => {
                 expire_toast(&mut state, &mut toast_deadline);
+                frame_at = None;
                 // A deadline that elapses during this redraw repaints next pass.
-                prev_wake = next_wake(&state, toast_deadline);
+                let working = next_frame(&mut frame_at, state.is_working());
+                prev_wake = next_wake(&state, toast_deadline, working);
                 redraw(terminal, theme, &mut state)?;
             }
         }
@@ -1118,13 +1123,28 @@ pub(super) fn handle_hover(state: &mut StructuredViewState, col: u16, row: u16) 
 /// cadence.
 pub(crate) const WORKING_FRAME: Duration = Duration::from_millis(120);
 
+/// The pending animation frame, or none when the view is idle. Reusing the
+/// stored instant keeps events that paint nothing, such as pointer motion over
+/// an unchanged target, from pushing the frame out; the caller clears it after
+/// painting one.
+pub(crate) fn next_frame(frame_at: &mut Option<Instant>, working: bool) -> Option<Instant> {
+    if !working {
+        *frame_at = None;
+        return None;
+    }
+    Some(*frame_at.get_or_insert_with(|| Instant::now() + WORKING_FRAME))
+}
+
 /// The earliest instant the view changes without an event: the toast clearing,
 /// a notice timing out, a wakeup badge changing, or the next working frame.
 /// Shared with the embedded variant.
-fn next_wake(state: &StructuredViewState, toast_deadline: Option<Instant>) -> Option<Instant> {
+fn next_wake(
+    state: &StructuredViewState,
+    toast_deadline: Option<Instant>,
+    working: Option<Instant>,
+) -> Option<Instant> {
     let notice = state.next_notice_deadline().map(Instant::from_std);
     let wakeup = state.next_wakeup_deadline().map(Instant::from_std);
-    let working = state.is_working().then(|| Instant::now() + WORKING_FRAME);
     [toast_deadline, notice, wakeup, working]
         .into_iter()
         .flatten()
@@ -2190,10 +2210,15 @@ mod tests {
     #[test]
     fn working_view_wakes_on_the_spinner_frame() {
         let mut state = test_state();
-        assert_eq!(next_wake(&state, None), None, "an idle view never wakes");
+        let mut frame_at = None;
+        assert_eq!(
+            next_frame(&mut frame_at, state.is_working()),
+            None,
+            "an idle view never wakes"
+        );
 
         state.transcript.turn_active = true;
-        let wake = next_wake(&state, None).expect("a working view repaints");
+        let wake = next_frame(&mut frame_at, state.is_working()).expect("a working view repaints");
         assert!(
             wake.saturating_duration_since(Instant::now()) <= WORKING_FRAME,
             "the spinner frame is due within one interval"
@@ -2202,9 +2227,29 @@ mod tests {
         state.transcript.turn_active = false;
         state.transcript.background_agent_active = true;
         assert!(
-            next_wake(&state, None).is_some(),
+            next_frame(&mut frame_at, state.is_working()).is_some(),
             "a background sub-agent animates too"
         );
+    }
+
+    /// A pass that paints nothing, such as pointer motion over an unchanged
+    /// target, must hand on the frame it found instead of scheduling a new one.
+    #[test]
+    fn an_unpainted_pass_keeps_the_pending_frame() {
+        let mut frame_at = None;
+        let first = next_frame(&mut frame_at, true).expect("working schedules a frame");
+        assert_eq!(
+            next_frame(&mut frame_at, true),
+            Some(first),
+            "the deadline does not slide"
+        );
+
+        assert_eq!(
+            next_frame(&mut frame_at, false),
+            None,
+            "an idle view holds no frame"
+        );
+        assert_eq!(frame_at, None, "and forgets the one it had");
     }
 
     #[test]

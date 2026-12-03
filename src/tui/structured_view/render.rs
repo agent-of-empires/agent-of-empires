@@ -2014,6 +2014,10 @@ fn render_status(
 /// The banner's frame cadence, as on the home list's running spinner.
 const WORKING_GLYPH: Duration = Duration::from_millis(220);
 
+/// Columns the prefixed working hint needs. The chrome row neither wraps nor
+/// scrolls, so a narrower composer keeps the half that acts on Enter.
+const HINT_WIDTH: u16 = 32;
+
 /// A ticking frame rather than a static dot, so a turn that streams nothing for
 /// a while still reads as running. The view repaints while working (see
 /// `next_wake`).
@@ -2091,10 +2095,18 @@ fn render_composer(
         format!(
             "Editing queued message {pos} of {total} (Enter=save, Esc=restore draft, ↑/↓=browse)"
         )
-    } else if active && state.is_working() {
+    } else if active && state.transcript.turn_active {
         // Steering and queueing both stay available mid-turn; say so where the
-        // user is typing instead of leaving the composer looking inert.
-        "Working · Enter steers or queues".to_string()
+        // user is typing instead of leaving the composer looking inert. Only a
+        // main turn steers or queues: with a background sub-agent alone Enter
+        // starts a new turn. The chrome row neither wraps nor scrolls, so a
+        // narrower composer keeps the half that names Enter.
+        if area.width >= HINT_WIDTH {
+            "Working · Enter steers or queues"
+        } else {
+            "Enter steers or queues"
+        }
+        .to_string()
     } else if active {
         String::new()
     } else {
@@ -5119,11 +5131,36 @@ mod tests {
 
         state.transcript.turn_active = true;
         let dump = render_dump(&state, 80, 24);
-        assert!(dump.contains("Enter steers or queues"), "{dump}");
+        assert!(dump.contains("Working · Enter steers or queues"), "{dump}");
 
         // A preview has no keyboard, so it makes no promise about Enter.
         let rows = render_rows(&state, 80, 24, false);
         assert!(!rows.concat().contains("steers or queues"));
+    }
+
+    /// A background sub-agent leaves the main turn idle, where Enter starts a
+    /// new turn, so only a main turn may promise steering or queueing.
+    #[test]
+    fn composer_promises_nothing_while_only_a_sub_agent_runs() {
+        let mut state = test_state();
+        state.transcript.background_agent_active = true;
+        let dump = render_dump(&state, 80, 24);
+        assert!(
+            dump.contains("working"),
+            "the banner still animates: {dump}"
+        );
+        assert!(!dump.contains("steers or queues"), "{dump}");
+    }
+
+    /// The chrome row neither wraps nor scrolls, so a narrow composer keeps the
+    /// part that names Enter.
+    #[test]
+    fn narrow_composer_keeps_the_enter_hint() {
+        let mut state = test_state();
+        state.transcript.turn_active = true;
+        let dump = render_dump(&state, 24, 24);
+        assert!(dump.contains("Enter steers or queues"), "{dump}");
+        assert!(!dump.contains("Working · Enter"), "{dump}");
     }
 
     #[test]
