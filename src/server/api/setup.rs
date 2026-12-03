@@ -311,6 +311,26 @@ pub struct SetupPatch {
     welcome_seen: Option<bool>,
 }
 
+/// The dashboard's `aoe hooks approve`. It lets aoe write into agents' own
+/// settings files, so the route asks for an elevated session.
+pub async fn approve_agent_hooks(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    if state.read_only {
+        return super::read_only_response();
+    }
+    if let Some(resp) = super::cityhall_block(&state) {
+        return resp;
+    }
+    let result = tokio::task::spawn_blocking(|| {
+        crate::session::config::update_app_state(|app| app.has_acknowledged_agent_hooks = true)
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Err(e)) => internal_error(e),
+        Err(e) => internal_error(e),
+    }
+}
+
 pub async fn patch_setup(
     State(state): State<Arc<AppState>>,
     body: Result<Json<SetupPatch>, axum::extract::rejection::JsonRejection>,
@@ -694,6 +714,19 @@ mod tests {
         let app = AppStateConfig::load().unwrap();
         assert!(app.has_seen_welcome);
         assert!(!app.setup_finished && !app.setup_deferred);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn the_dashboard_approves_agent_hooks_for_the_installation() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let status = approve_agent_hooks(State(state))
+            .await
+            .into_response()
+            .status();
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(AppStateConfig::load().unwrap().has_acknowledged_agent_hooks);
     }
 
     #[test]

@@ -1,15 +1,18 @@
-import { Section } from "../ui";
+import { useState } from "react";
+import { GhostButton, Section } from "../ui";
 
 interface Props {
   /** Where the session starts, when the TUI welcome or a Project already says. */
   projectPath: string | null;
   /** No repo is set up, so the session starts in a scratch folder. */
   scratch: boolean;
-  /** Agent hooks are approved; only the Daemon host can approve them. */
   hooksApproved: boolean;
+  /** False when the passphrase prompt opened instead. */
+  onAllowHooks: () => Promise<boolean>;
 }
 
-export function FirstSessionStep({ projectPath, scratch, hooksApproved }: Props) {
+export function FirstSessionStep({ projectPath, scratch, hooksApproved, onAllowHooks }: Props) {
+  const [hooksNote, setHooksNote] = useState<string | null>(null);
   return (
     <div className="flex flex-col gap-6">
       <Section title="Your first session">
@@ -26,11 +29,18 @@ export function FirstSessionStep({ projectPath, scratch, hooksApproved }: Props)
         </p>
       </Section>
       {!hooksApproved && (
-        <p role="note" className="text-sm text-text-secondary">
-          Claude Code and most other agents need aoe's status hooks in their settings. Approve them on the computer
-          running aoe with <code className="font-mono text-text-primary">aoe hooks approve</code> (
-          <code className="font-mono">aoe hooks status</code> lists the files), then start the session.
-        </p>
+        <div role="note" className="flex items-center justify-between gap-4 text-sm text-text-secondary">
+          <span>
+            {hooksNote ?? "aoe adds status hooks to your agent's settings so it can tell when a session needs you."}
+          </span>
+          <GhostButton
+            onClick={() =>
+              void onAllowHooks().then((ok) => ok || setHooksNote("Confirm your passphrase, then allow again."))
+            }
+          >
+            Allow
+          </GhostButton>
+        </div>
       )}
       <p className="text-sm text-text-secondary">
         Start session opens the new-session form. Pick the agent, write the first prompt, then launch.

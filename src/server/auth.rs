@@ -226,6 +226,11 @@ fn requires_elevation(method: &axum::http::Method, path: &str) -> bool {
         return true;
     }
 
+    // Lets aoe write into agents' own settings files.
+    if path == "/api/hooks/approve" && method == Method::POST {
+        return true;
+    }
+
     // Adding or removing a passkey changes who can sign in.
     if method == Method::POST
         && (path == "/api/passkeys/register/start" || path == "/api/passkeys/register/finish")
@@ -1523,6 +1528,7 @@ mod tests {
             (Method::POST, "/api/passkeys/register/start"),
             (Method::POST, "/api/passkeys/register/finish"),
             (Method::DELETE, "/api/passkeys/abc123"),
+            (Method::POST, "/api/hooks/approve"),
         ];
         for (method, path) in gated {
             assert!(requires_elevation(&method, path), "{method} {path}");

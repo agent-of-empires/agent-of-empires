@@ -13,6 +13,7 @@ import {
   type SetupStatus,
   type SetupStep,
   type SetupStepKey,
+  approveAgentHooks,
 } from "../../lib/api";
 import { configuredCount, firstOpenIndex, openRequiredStep, SETUP_STEP_INFO } from "../../lib/setup";
 import type { SettingsFieldDescriptor } from "../../lib/types";
@@ -421,6 +422,11 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
                 projectPath={status.project_path ?? null}
                 scratch={scratch}
                 hooksApproved={status.agent_hooks_acknowledged}
+                onAllowHooks={async () => {
+                  if (!(await approveAgentHooks())) return false;
+                  await refresh();
+                  return true;
+                }}
               />
             )}
             {error && (
