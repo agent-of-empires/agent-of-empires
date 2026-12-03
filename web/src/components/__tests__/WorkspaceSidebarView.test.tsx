@@ -453,6 +453,15 @@ describe("the filter bar", () => {
     expect(screen.getByTestId("sidebar-filter-needs-you-count").textContent).toBe("1");
   });
 
+  it("with a Status picked, the line and the header count only the Sessions of that Status", () => {
+    renderSidebar([multi("mix", ["Running", "Idle"]), ws("beta")]);
+    toggleFilter();
+    fireEvent.click(screen.getByTestId("sidebar-filter-menu"));
+    fireEvent.click(screen.getByTestId("sidebar-filter-option-status-Running"));
+    expect(result()).toBe("1 of 3 Sessions");
+    expect(headerCounts()).toEqual(["(1)"]);
+  });
+
   it("counts the Sessions an expanded row lists, an archived sibling included, and no footer row", () => {
     const archivedAt = "2026-01-01T00:00:00Z";
     const mix = makeWorkspace(
