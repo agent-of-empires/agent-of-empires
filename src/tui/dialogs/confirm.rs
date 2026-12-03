@@ -337,7 +337,7 @@ impl ConfirmDialog {
         let (yes, no) = render_buttons_with_focus(
             frame,
             Rect {
-                height: 1,
+                height: footer.height.min(1),
                 ..footer
             },
             theme,
