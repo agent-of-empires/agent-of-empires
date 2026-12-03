@@ -2662,7 +2662,7 @@ fn cli_deferred_sandbox_preserves_offline_creation_and_runtime_guards() {
                 shell_words::quote(launch_effect.to_str().unwrap())
             ),
         ));
-        h.run_cli_ok(&["serve", "--core-only", "--daemon"]);
+        h.run_cli_ok(&["serve", "--core-only"]);
         std::fs::write(&engine_down, "").unwrap();
         let project = h.project_path();
         let mut args = vec![

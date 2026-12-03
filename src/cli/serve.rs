@@ -157,9 +157,14 @@ pub struct ServeArgs {
     )]
     pub tailnet: bool,
 
-    /// Run as a background daemon (detach from terminal)
-    #[arg(long)]
+    /// Deprecated: the Daemon starts in the background by default.
+    #[arg(long, conflicts_with = "foreground")]
     pub daemon: bool,
+
+    /// Stay attached to this terminal instead of starting the Daemon in the
+    /// background. Use it under systemd, launchd or a container.
+    #[arg(long)]
+    pub foreground: bool,
 
     /// Stop a running daemon
     #[arg(long)]
@@ -172,7 +177,7 @@ pub struct ServeArgs {
     /// without parsing `ps`.
     ///
     /// `--status` is read-only and incompatible with every flag that
-    /// would change daemon state (`--stop`, `--daemon`, `--remote`, `--tailnet`) or
+    /// would change daemon state (`--stop`, `--daemon`, `--foreground`, `--remote`, `--tailnet`) or
     /// the bind config of a fresh daemon (`--no-auth`, `--auth`,
     /// `--behind-proxy`, `--read-only`, `--passphrase`, `--passphrase-stdin`, `--port`,
     /// `--tunnel-name`, `--no-tailscale`, `--tunnel-url`, `--funnel-port`, `--no-open`,
@@ -181,7 +186,7 @@ pub struct ServeArgs {
     #[arg(
         long,
         conflicts_with_all = [
-            "stop", "daemon", "remote", "tailnet", "restart",
+            "stop", "daemon", "foreground", "remote", "tailnet", "restart",
             "no_auth", "auth", "behind_proxy", "dangerously_allow_plaintext_remote",
             "read_only", "cityhall", "passphrase", "passphrase_stdin", "port",
             "tunnel_name", "no_tailscale", "tunnel_url", "funnel_port", "no_open",
@@ -202,8 +207,8 @@ pub struct ServeArgs {
     pub passphrase_stdin: bool,
 
     /// Do not open the dashboard in the default browser at startup.
-    /// It never opens in a build with no dashboard bundle, under --daemon or
-    /// --remote, or when no browser the user could see is reachable: over SSH
+    /// It never opens in a build with no dashboard bundle, under --remote or
+    /// --tailnet, or when no browser the user could see is reachable: over SSH
     /// without a forwarded display, or on Linux/BSD with no display server.
     /// `BROWSER` overrides that check on platforms whose launcher reads it,
     /// which excludes macOS.
@@ -223,7 +228,7 @@ pub struct ServeArgs {
     #[arg(
         long,
         conflicts_with_all = [
-            "stop", "status", "daemon", "daemon_child", "core_only", "remote", "tailnet", "rollback",
+            "stop", "status", "daemon", "foreground", "daemon_child", "core_only", "remote", "tailnet", "rollback",
             "no_auth", "auth", "behind_proxy", "dangerously_allow_plaintext_remote",
             "read_only", "cityhall", "passphrase", "passphrase_stdin", "port", "host",
             "tunnel_name", "no_tailscale", "tunnel_url", "funnel_port", "no_open",
@@ -234,7 +239,7 @@ pub struct ServeArgs {
 
     /// Restore the retained managed launch, including a core replaced by the dashboard.
     #[arg(long, conflicts_with_all = [
-        "stop", "status", "restart", "daemon", "daemon_child", "core_only",
+        "stop", "status", "restart", "daemon", "foreground", "daemon_child", "core_only",
         "remote", "tailnet", "no_auth", "auth", "behind_proxy", "read_only", "cityhall",
         "passphrase", "passphrase_stdin", "port", "host", "tunnel_name", "no_tailscale",
         "tunnel_url", "funnel_port", "no_open", "allowed_host", "allowed_origin",
@@ -847,7 +852,8 @@ impl ServeLaunch {
             tunnel_url: self.tunnel_url.clone(),
             funnel_port: self.funnel_port,
             tailnet: self.tailnet,
-            daemon: true,
+            daemon: false,
+            foreground: false,
             stop: false,
             status: false,
             passphrase,
@@ -1148,6 +1154,17 @@ pub struct ServeUrl {
     /// None for the primary URL, which does not need one.
     pub label: Option<String>,
     pub url: String,
+}
+
+/// The URL a browser on this machine can open: the "localhost" alternate, or a
+/// primary that is itself loopback.
+fn loopback_url(urls: &[ServeUrl]) -> Option<String> {
+    let loopback = |url: &str| url.contains("://127.0.0.1") || url.contains("://localhost");
+    urls.iter()
+        .find(|u| {
+            u.label.as_deref() == Some("localhost") || (u.label.is_none() && loopback(&u.url))
+        })
+        .map(|u| u.url.clone())
 }
 
 /// Read `$APP_DIR/serve.url`. Returns `[]` when the file is missing or
@@ -1826,8 +1843,25 @@ pub async fn run(profile: &str, mut args: ServeArgs, startup: Option<ServeStartu
     }
 
     if args.daemon {
+        eprintln!(
+            "Note: --daemon is now the default and will be removed; drop it. \
+             --foreground keeps aoe in this terminal."
+        );
+    }
+    // systemd waits for READY=1 from its main PID, so a unit stays in the foreground.
+    let supervised = std::env::var_os("NOTIFY_SOCKET").is_some();
+    if !args.foreground && !args.daemon_child && !supervised {
         drop(serve_lock);
-        return start_daemon(profile, &args, &transaction, true).await;
+        start_daemon(profile, &args, &transaction, true).await?;
+        // The child is detached, so the browser opens from here once it is ready.
+        if args.opens_browser() && !args.remote && !args.tailnet && cfg!(feature = "web") {
+            if let Some(url) = loopback_url(&read_serve_urls()) {
+                if let Err(e) = crate::util::open_url::open_url(&url) {
+                    tracing::info!(target: "serve.daemon", "browser open skipped: {e}");
+                }
+            }
+        }
+        return Ok(());
     }
     let _serve_lock = serve_lock;
 
@@ -2033,7 +2067,7 @@ pub(crate) async fn ensure_local_daemon(
     let started = if existing.is_none() {
         anyhow::ensure!(
             allow_start,
-            "Local daemon autostart is disabled; start one with `aoe serve --core-only --daemon`"
+            "Local daemon autostart is disabled; start one with `aoe serve --core-only`"
         );
         let transaction = tokio::task::spawn_blocking(move || {
             let lock = try_lock_serve()?.context("Another daemon or migration owns serve.lock")?;
@@ -2054,7 +2088,7 @@ pub(crate) async fn ensure_local_daemon(
         };
         let profile = resolved_profile.as_str();
         crate::session::require_known_profile(profile)?;
-        let cli = crate::cli::Cli::try_parse_from(["aoe", "serve", "--daemon"])?;
+        let cli = crate::cli::Cli::try_parse_from(["aoe", "serve"])?;
         let Some(crate::cli::Commands::Serve(mut args)) = cli.command else {
             unreachable!()
         };
@@ -2459,8 +2493,23 @@ async fn start_daemon(
     }
 
     if announce {
-        println!("aoe serve started as daemon (PID {})", pid);
-        println!("Stop with: aoe serve --stop");
+        println!("aoe is running in the background (PID {pid}).");
+        let urls = read_serve_urls();
+        let remote = args.remote || args.tailnet;
+        // Local mode refuses plaintext LAN and tailnet URLs, so name the loopback one.
+        let shown = if remote {
+            urls.first().map(|u| u.url.clone())
+        } else {
+            loopback_url(&urls).or_else(|| urls.first().map(|u| u.url.clone()))
+        };
+        if let Some(url) = shown {
+            if remote {
+                crate::server::tunnel::print_qr_code(&url);
+            } else {
+                println!("  {url}");
+            }
+        }
+        println!("Stop it with `aoe serve --stop`.");
     }
     Ok(())
 }
@@ -2636,7 +2685,7 @@ async fn replay_managed_launch(
     let Some(pid) = tokio::task::spawn_blocking(daemon_pid).await? else {
         bail!(
             "No running aoe serve daemon to restart.\n\
-             Start one with: aoe serve --daemon"
+             Start one with: aoe serve"
         );
     };
     let transaction = migrate_managed_launch(transaction, false).await?;
@@ -3123,7 +3172,7 @@ async fn print_status() -> Result<()> {
 
 fn print_local_status() -> Result<()> {
     let Some(pid) = daemon_pid() else {
-        bail!("Daemon: not running\nStart one with: aoe serve --daemon");
+        bail!("Daemon: not running\nStart one with: aoe serve");
     };
 
     let mode = read_serve_mode_label().unwrap_or("unknown");
@@ -3191,6 +3240,30 @@ mod tests {
         );
         assert_eq!(super::funnel_status_line("local", FunnelReach::Lost), None);
         assert_eq!(super::funnel_status_line("tunnel", FunnelReach::Lost), None);
+    }
+
+    #[test]
+    fn open_picks_the_loopback_url() {
+        let url = |label: Option<&str>, url: &str| super::ServeUrl {
+            label: label.map(str::to_string),
+            url: url.to_string(),
+        };
+        for (urls, want) in [
+            (
+                vec![url(None, "http://127.0.0.1:8080/?token=t")],
+                Some("http://127.0.0.1:8080/?token=t"),
+            ),
+            (
+                vec![
+                    url(None, "http://192.168.1.2:8080/"),
+                    url(Some("localhost"), "http://localhost:8080/"),
+                ],
+                Some("http://localhost:8080/"),
+            ),
+            (vec![url(None, "https://box.ts.net/")], None),
+        ] {
+            assert_eq!(super::loopback_url(&urls).as_deref(), want);
+        }
     }
 
     #[test]
