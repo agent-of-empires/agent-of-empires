@@ -323,6 +323,11 @@ impl ServeArgs {
         self.tunnel_url = non_blank(configured.tunnel_url);
     }
 
+    /// Whether startup should try to open the dashboard in a browser.
+    fn opens_browser(&self) -> bool {
+        !self.no_open
+    }
+
     /// Returns the selected port or the build default (8081 in debug, 8080 in release).
     pub fn resolved_port(&self) -> u16 {
         self.port
@@ -1871,7 +1876,7 @@ pub async fn run(profile: &str, mut args: ServeArgs, startup: Option<ServeStartu
             passphrase: args.passphrase.as_deref(),
             behind_proxy: args.behind_proxy,
             allow_plaintext_remote: args.dangerously_allow_plaintext_remote,
-            open_browser: !args.no_open,
+            open_browser: args.opens_browser(),
             extra_allowed_hosts: args.allowed_host.clone(),
             extra_allowed_origins: args.allowed_origin.clone(),
         },
@@ -3835,6 +3840,21 @@ mod tests {
             );
             assert!(!args.passphrase_stdin, "{extra:?}");
             assert_eq!(args.passphrase.as_deref(), expected, "{extra:?}");
+        }
+    }
+
+    #[test]
+    fn serve_opens_the_browser_unless_no_open() {
+        use clap::Parser;
+        for (extra, want) in [(&[][..], true), (&["--no-open"], false)] {
+            let mut argv = vec!["aoe", "serve"];
+            argv.extend(extra);
+            let Some(crate::cli::Commands::Serve(args)) =
+                crate::cli::Cli::try_parse_from(argv).unwrap().command
+            else {
+                panic!("not serve");
+            };
+            assert_eq!(args.opens_browser(), want, "{extra:?}");
         }
     }
 

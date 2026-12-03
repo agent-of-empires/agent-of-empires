@@ -1855,11 +1855,23 @@ mod tests {
             (IpKind::Lan, "http://lan/".to_string()),
             (IpKind::Loopback, "http://lo/".to_string()),
         ];
-        let lan_only = [(IpKind::Lan, "http://lan/".to_string())];
-        let local = OpenGates {
+        let lan = [(IpKind::Lan, "http://lan/".to_string())];
+        let on = OpenGates {
             requested: true,
             is_daemon: false,
             has_dashboard: true,
+        };
+        let no_open = OpenGates {
+            requested: false,
+            ..on
+        };
+        let daemon = OpenGates {
+            is_daemon: true,
+            ..on
+        };
+        let no_bundle = OpenGates {
+            has_dashboard: false,
+            ..on
         };
         type Case<'a> = (
             &'a str,
@@ -1869,52 +1881,13 @@ mod tests {
             Option<&'a str>,
         );
         let cases: [Case; 7] = [
-            (
-                "default opens loopback",
-                local,
-                false,
-                &all,
-                Some("http://lo/"),
-            ),
-            (
-                "plaintext remote opens the first",
-                local,
-                true,
-                &all,
-                Some("http://ts/"),
-            ),
-            (
-                "--no-open",
-                OpenGates {
-                    requested: false,
-                    ..local
-                },
-                false,
-                &all,
-                None,
-            ),
-            (
-                "daemon child",
-                OpenGates {
-                    is_daemon: true,
-                    ..local
-                },
-                false,
-                &all,
-                None,
-            ),
-            (
-                "no dashboard bundle",
-                OpenGates {
-                    has_dashboard: false,
-                    ..local
-                },
-                false,
-                &all,
-                None,
-            ),
-            ("no loopback url", local, false, &lan_only, None),
-            ("no urls", local, true, &[], None),
+            ("loopback", on, false, &all, Some("http://lo/")),
+            ("plaintext remote", on, true, &all, Some("http://ts/")),
+            ("--no-open", no_open, false, &all, None),
+            ("daemon child", daemon, false, &all, None),
+            ("no bundle", no_bundle, false, &all, None),
+            ("no loopback url", on, false, &lan, None),
+            ("no urls", on, true, &[], None),
         ];
         for (case, gates, plaintext, urls, want) in cases {
             assert_eq!(browser_url(gates, plaintext, urls), want, "{case}");
