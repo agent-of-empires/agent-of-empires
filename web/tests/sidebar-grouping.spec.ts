@@ -88,8 +88,8 @@ test.describe("sidebar repo groups (#1220)", () => {
     await expect(page.getByText("repo-beta")).toBeVisible();
 
     await expect(page.locator(ROW)).toHaveCount(2);
-    await expect(page.locator('[data-tour="sidebar"]').getByText("alpha-session")).toBeVisible();
-    await expect(page.locator('[data-tour="sidebar"]').getByText("beta-session")).toBeVisible();
+    await expect(page.getByRole("navigation", { name: "Sessions sidebar" }).getByText("alpha-session")).toBeVisible();
+    await expect(page.getByRole("navigation", { name: "Sessions sidebar" }).getByText("beta-session")).toBeVisible();
 
     await page.getByTestId("sidebar-view-toggle").click();
     await page.getByTestId("sidebar-filter-toggle").click();
@@ -125,7 +125,7 @@ test.describe("sidebar repo groups (#1220)", () => {
 
     // Collapsed, the header uses the projected token; border-brand-600 fails contrast on catppuccin-latte.
     await expandBtn.click();
-    await expect(page.locator('[data-tour="sidebar"]').getByText("alpha-session")).toBeHidden();
+    await expect(page.getByRole("navigation", { name: "Sessions sidebar" }).getByText("alpha-session")).toBeHidden();
     expect(await alphaHeader.getAttribute("class")).toContain("border-session-active");
     expect(await betaHeader.getAttribute("class")).not.toContain("border-session-active");
     // toHaveCSS polls past the color transition.

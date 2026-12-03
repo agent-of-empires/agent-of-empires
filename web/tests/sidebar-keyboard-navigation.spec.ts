@@ -150,7 +150,7 @@ for (const [groupBy, compact] of [
     if (compact) {
       await page.getByRole("separator", { name: "Resize sidebar" }).focus();
       await page.keyboard.press("Home");
-      await expect(page.locator('[data-tour="sidebar"]')).toHaveAttribute("data-compact", "true");
+      await expect(page.getByRole("navigation", { name: "Sessions sidebar" })).toHaveAttribute("data-compact", "true");
     }
     const headers = page.getByTestId("sidebar-group-header");
     await expect(headers).toHaveCount(2);

@@ -16,7 +16,6 @@ describe("Dashboard first-run suggestions hint", () => {
     ["is shown by default", {}, true],
     ["is hidden on a read-only dashboard", { readOnly: true }, false],
     ["is hidden in CityHall client mode", { canManageProjects: false }, false],
-    ["is hidden during the onboarding tour", { tourActive: true }, false],
     ["is hidden when the Marketplace cannot be opened", { onOpenSuggestionsMarketplace: undefined }, false],
   ])("%s", (_name, props, shown) => {
     render(
@@ -24,7 +23,6 @@ describe("Dashboard first-run suggestions hint", () => {
         sessions={[]}
         onSelectSession={vi.fn()}
         onNewSession={vi.fn()}
-        onCloneFromUrl={vi.fn()}
         onToggleSidebar={vi.fn()}
         onOpenSuggestionsMarketplace={vi.fn()}
         {...props}
@@ -45,7 +43,6 @@ describe("Dashboard Suggested sessions section", () => {
         sessions={[]}
         onSelectSession={vi.fn()}
         onNewSession={vi.fn()}
-        onCloneFromUrl={vi.fn()}
         onToggleSidebar={vi.fn()}
         onPrepareSuggestion={vi.fn()}
         onViewAllSuggestions={vi.fn()}

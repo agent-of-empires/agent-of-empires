@@ -52,7 +52,6 @@ describe("isSyncedKey", () => {
       "aoe-right-vsplit",
       "aoe-pane-layout",
       "aoe-resolved-theme",
-      "aoe-tour-seen",
       "aoe:acp-state:v1:abc",
       "aoe-acp-draft-abc",
       "unrelated",

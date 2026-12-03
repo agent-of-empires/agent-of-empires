@@ -1,13 +1,13 @@
-// First-run surfaces and usage signals: tutorial, tips of the day, and telemetry pings.
+// First-run surfaces and usage signals: Settings tab intros, tips of the day, and telemetry pings.
 
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import type { Page } from "@playwright/test";
 import { test, expect } from "../helpers/liveTest";
-import { resolveAoeBinary } from "../helpers/aoeServe";
+import { resolveAoeBinary, seedSessionViaAoeAdd } from "../helpers/aoeServe";
 import { commitAll, initWorkingRepo, writeFiles } from "../helpers/gitFixture";
 
-/** Auto-launching onboarding is suppressed for automated browsers; present as a real one. */
+/** The tips auto-pop is suppressed for automated browsers; present as a real one. */
 const presentAsRealBrowser = (page: Page) =>
   page.addInitScript(() => Object.defineProperty(navigator, "webdriver", { get: () => false }));
 
@@ -18,7 +18,6 @@ async function deferSetup(page: Page, baseUrl: string) {
 }
 
 type ApiJson = {
-  app_state?: { has_seen_web_tour?: boolean };
   tips?: { id: string; seen?: boolean }[];
   enabled?: boolean;
 } | null;
@@ -28,7 +27,6 @@ const fetchJson = (page: Page, path: string): Promise<ApiJson> =>
     return res.ok ? res.json() : null;
   }, path);
 
-const tourSeen = async (page: Page) => (await fetchJson(page, "/api/settings"))?.app_state?.has_seen_web_tour === true;
 /** The intro folds the Daemon holds in synced web UI state. */
 const storedIntros = (page: Page) =>
   page.evaluate(async () => {
@@ -42,44 +40,21 @@ async function openTopBarMenuItem(page: Page, name: string) {
   await page.getByRole("menuitem", { name }).click();
 }
 
-test("first-run tutorial: auto-launch, skip, persist, re-trigger, and the Settings intros it resets", async ({
+test("a Settings tab intro reads on a phone, folds into About, and stays folded on another Device", async ({
   page,
   serve,
 }) => {
-  // #1513; the seen flag is server-side since #1832.
-  const tourStep = (title: string) => page.getByRole("alertdialog", { name: title, exact: true });
-  const firstStep = tourStep("Search and commands");
-  await presentAsRealBrowser(page);
-  // Tips would also auto-pop after reload; keep the tour the only modal here.
-  const disableTipsRes = await page.request.post(`${serve.baseUrl}/api/tips/show`, { data: { enabled: false } });
-  expect(disableTipsRes.ok(), "failed to disable tips before tutorial isolation").toBeTruthy();
-
-  await deferSetup(page, serve.baseUrl);
-  await page.goto(serve.baseUrl);
-
-  await expect(firstStep).toBeVisible({ timeout: 10_000 });
-  const skip = page.getByRole("button", { name: "Skip tour", exact: true });
-  await expect(skip).toBeVisible();
-  const postSeen = page.waitForResponse(
-    (r) => r.url().includes("/api/app-state/web-tour-seen") && r.request().method() === "POST",
-    { timeout: 10_000 },
-  );
-  await skip.click();
-  expect((await postSeen).status()).toBe(200);
-  await expect(firstStep).toBeHidden();
-  // #2819: a stranded scrim blocks the whole page.
-  await expect(page.locator(".react-joyride__overlay")).toHaveCount(0);
-  await expect.poll(() => tourSeen(page), { timeout: 20_000 }).toBe(true);
-
-  await page.reload();
-  await expect(page.getByRole("button", { name: "Go to dashboard" })).toBeVisible();
-  await expect(firstStep).toBeHidden();
-
-  // #4594: a Settings tab intro folds into "About" and stays folded across a reload.
+  // #4594
   const intro = page.getByRole("region", { name: "About this tab" });
   const about = page.getByRole("button", { name: "About this tab" });
+  await deferSetup(page, serve.baseUrl);
+  await page.setViewportSize({ width: 375, height: 800 });
   await page.goto(`${serve.baseUrl}/settings/worktree`);
   await expect(intro).toBeVisible({ timeout: 10_000 });
+  const box = await intro.boundingBox();
+  expect(box && box.x >= 0 && box.x + box.width <= 375).toBe(true);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(375);
+
   const details = intro.getByRole("button", { name: "Details" });
   await details.focus();
   await page.keyboard.press("Enter");
@@ -93,46 +68,6 @@ test("first-run tutorial: auto-launch, skip, persist, re-trigger, and the Settin
   await page.reload();
   await expect(about).toBeVisible({ timeout: 10_000 });
   await expect(intro).toBeHidden();
-
-  await page.goto(serve.baseUrl);
-  // The tour lists the Suggested step only if its section is already on the page.
-  await expect(page.locator('[data-tour="dashboard-suggestions"]')).toBeVisible({ timeout: 10_000 });
-  await openTopBarMenuItem(page, "Show tutorial");
-  await expect(firstStep).toBeVisible({ timeout: 10_000 });
-  await expect
-    .poll(() => storedIntros(page))
-    .toEqual({
-      "aoe-settings-intro-worktree": "unfolded",
-      "aoe-settings-intro-plugins": "unfolded",
-      "aoe-settings-intro-structured-view": "unfolded",
-    });
-
-  // #4594: the tour stays on the dashboard.
-  const next = page.getByRole("button", { name: /^Next/ });
-  for (const heading of [
-    "Your sessions",
-    "Start a session",
-    "Suggested sessions",
-    "Settings",
-    "Replay this tour any time",
-  ]) {
-    await next.click();
-    await expect(tourStep(heading)).toBeVisible({ timeout: 10_000 });
-    expect(new URL(page.url()).pathname).toBe("/");
-  }
-  await page.getByRole("button", { name: /^Done/ }).click();
-  await expect(tourStep("Replay this tour any time")).toBeHidden();
-  // #2819: the last step must end the tour itself.
-  await expect(page.locator(".react-joyride__overlay")).toHaveCount(0);
-  expect(await tourSeen(page)).toBe(true);
-
-  // Replaying unfolded the intro; it reads at 375px without sideways scroll.
-  await page.setViewportSize({ width: 375, height: 800 });
-  await page.goto(`${serve.baseUrl}/settings/worktree`);
-  await expect(intro).toBeVisible({ timeout: 10_000 });
-  const box = await intro.boundingBox();
-  expect(box && box.x >= 0 && box.x + box.width <= 375).toBe(true);
-  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(375);
 });
 
 test("a read-only dashboard keeps a Settings intro fold on the device across a reload", async ({
@@ -157,11 +92,11 @@ test("a read-only dashboard keeps a Settings intro fold on the device across a r
 test.describe("tips", () => {
   const PWA_TIP = "Install the dashboard as an app";
 
-  test("tips: auto-pops on startup and marks the shown tip seen", async ({ page, serve }) => {
+  test("tips: auto-pops on startup and marks the shown tip seen", async ({ page, spawnServe }) => {
+    // A first run gets no tip, so the page loads with a Session already there.
+    const serve = await spawnServe({ seedFn: seedSessionViaAoeAdd({ title: "tips-anchor" }) });
     await presentAsRealBrowser(page);
-    // Clear the earlier onboarding phases: setup (deferred) and tour (server).
     await deferSetup(page, serve.baseUrl);
-    await page.request.post(`${serve.baseUrl}/api/app-state/web-tour-seen`);
     const postSeen = page.waitForResponse(
       (r) => r.url().includes("/api/app-state/tip-seen") && r.request().method() === "POST",
       { timeout: 15_000 },

@@ -9,7 +9,6 @@ import { useAgentProfile } from "../../lib/agentProfileContext";
 import { resolveModeChannel } from "../../lib/modeChannel";
 import { badgeLabel, badgeTone, resolveSkillSource, type SkillIndex } from "../../lib/skillProvenance";
 import { MENU, MENU_HEADING, MENU_OPTION_ROW } from "../../lib/surfaces";
-import { TOUR_ANCHORS, tourAnchor } from "../../lib/tourSteps";
 import { ProvenanceBadge } from "../ProvenanceBadge";
 import { Tooltip } from "../Tooltip";
 import { SignInButton, type SignInContext } from "./SignInPopover";
@@ -206,7 +205,7 @@ export function ModePicker({
   };
 
   return (
-    <div ref={ref} {...tourAnchor(TOUR_ANCHORS.modePicker)} className="relative">
+    <div ref={ref} className="relative">
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
@@ -450,7 +449,6 @@ export function QueueSendButton({
       aria-label={
         connected && steering ? "Send message into the current turn" : (pendingLabel ?? "Queue follow-up message")
       }
-      {...tourAnchor(TOUR_ANCHORS.queueSend)}
       title={title}
       onClick={onSend}
       disabled={disabled}

@@ -1,7 +1,6 @@
 import type { SessionResponse } from "../lib/types";
 import { useReportFeatureOnce } from "../hooks/useReportFeatureOnce";
 import { liveSession } from "../lib/suggestionPlan";
-import { TOUR_ANCHORS, tourAnchor } from "../lib/tourSteps";
 import { isPluginProvider } from "../lib/suggestionProviders";
 import { SuggestionsAgentGuide } from "./SuggestionsAgentGuide";
 import { StartedPromptNote } from "./PromptBlockedNote";
@@ -75,6 +74,9 @@ export function DashboardSuggestions({
       </section>
     );
   if (!snapshot || snapshot.providers.length === 0 || !snapshot.prefs.homepage) return null;
+  // A new install has nothing to suggest yet, so the section waits for its first item, unless setup just finished
+  // and its heading takes the focus.
+  if (snapshot.items.length === 0 && !focusHeading) return null;
 
   const active = snapshot.items.filter((item) => !item.dismissed);
   const rows = active.slice(0, wide ? 3 : 2);
@@ -90,11 +92,7 @@ export function DashboardSuggestions({
   const alert = notice ?? (loadFailed ? "Could not load suggestions." : null);
 
   return (
-    <section
-      className="mb-4 mt-3 w-full max-w-2xl"
-      aria-labelledby="suggested-sessions-heading"
-      {...tourAnchor(TOUR_ANCHORS.dashboardSuggestions)}
-    >
+    <section className="mb-4 mt-3 w-full max-w-2xl" aria-labelledby="suggested-sessions-heading">
       <div className="mb-2 flex items-center justify-between px-1">
         <h2
           id="suggested-sessions-heading"

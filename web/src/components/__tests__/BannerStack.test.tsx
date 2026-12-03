@@ -140,20 +140,19 @@ afterEach(() => {
 });
 
 describe("BannerStack", () => {
-  it("puts the install banner last, and hides it while Disconnected or during the tour", () => {
-    // (connection, tour running, banners top to bottom)
-    const cases: [ConnectionBannerState | null, boolean, string[]][] = [
-      [null, false, ["push", "install"]],
-      ["reconnected", false, ["reconnected", "push", "install"]],
-      [null, true, ["push"]],
-      ["down", false, ["disconnected"]],
+  it("puts the install banner last, and hides it while Disconnected", () => {
+    // (connection, banners top to bottom)
+    const cases: [ConnectionBannerState | null, string[]][] = [
+      [null, ["push", "install"]],
+      ["reconnected", ["reconnected", "push", "install"]],
+      ["down", ["disconnected"]],
     ];
     hint = "push";
     pushHealth = "revoked";
-    for (const [connection, tourActive, want] of cases) {
+    for (const [connection, want] of cases) {
       forced = { connection, dashboard: false, update: false, sandbox: false };
-      const { container, unmount } = render(<BannerStack tourActive={tourActive} />, { wrapper: MemoryRouter });
-      expect(shown(container), JSON.stringify({ connection, tourActive })).toEqual(want);
+      const { container, unmount } = render(<BannerStack />, { wrapper: MemoryRouter });
+      expect(shown(container), JSON.stringify({ connection })).toEqual(want);
       unmount();
     }
   });

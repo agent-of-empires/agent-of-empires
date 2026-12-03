@@ -1,8 +1,10 @@
 // Sidebar Projects section (#2212): add, edit base branch, remove.
 
+import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import type { Page } from "@playwright/test";
 import { test, expect, type ServeHandle, type ServeOptions } from "../../helpers/liveTest";
+import { resolveAoeBinary } from "../../helpers/aoeServe";
 import { initWorkingRepo } from "../../helpers/gitFixture";
 
 const BASE_BRANCH_PLACEHOLDER = "blank = inherit global default, then auto-detect";
@@ -15,6 +17,10 @@ async function serveWithRepo(
   const serve = await spawnServe({
     seedFn: ({ home, env }) => {
       projectPath = initWorkingRepo(join(home, name), env).path;
+      // The section, and its Add button, show once a Project is registered.
+      const anchor = initWorkingRepo(join(home, "anchor"), env).path;
+      const res = spawnSync(resolveAoeBinary(), ["project", "add", anchor], { env });
+      if (res.status !== 0) throw new Error(`aoe project add failed: ${res.stderr?.toString() ?? "<none>"}`);
     },
   });
   return { serve, projectPath };

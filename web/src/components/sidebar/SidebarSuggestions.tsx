@@ -72,7 +72,7 @@ export function SidebarSuggestions({
         }`}
       >
         <FoldChevron className={`shrink-0 transition-transform duration-75 ${expanded ? "" : "-rotate-90"}`} />
-        <span className="truncate">Suggested{compact ? "" : ` (${active.length})`}</span>
+        <span className="truncate">Suggested{compact || expanded ? "" : ` (${active.length})`}</span>
       </button>
       <div id={SUGGESTED_ROWS} {...{ [ROWS]: "" }}>
         {expanded && (

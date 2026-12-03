@@ -1,4 +1,4 @@
-// The sidebar's filter bar (#6450): the result line, header counts that follow the filter, Needs you's global count,
+// The sidebar's filter bar (#6450): the result line, Needs you's global count,
 // the empty state, focus and Escape with the app's listeners live, and 44px targets on a phone. Sentences and counts
 // are unit-tested in filterGroups.test.ts.
 
@@ -33,9 +33,7 @@ async function openFilter(page: Page): Promise<Locator> {
 }
 
 test.describe("sidebar filter bar (#6450)", () => {
-  test("says how many Sessions show, the header count follows, and Clear filters restores an empty list", async ({
-    page,
-  }) => {
+  test("says how many Sessions show, and Clear filters restores an empty list", async ({ page }) => {
     await installSidebarMocks(page, { sessions: SESSIONS });
     await page.setViewportSize({ width: 1280, height: 720 });
     await page.goto("/");
@@ -49,7 +47,8 @@ test.describe("sidebar filter bar (#6450)", () => {
     await field.fill("alpha");
     await expect(rows).toHaveCount(1);
     await expect(sidebar(page).getByRole("status").filter({ hasText: "Sessions" })).toHaveText("1 of 3 Sessions");
-    await expect(sidebar(page).getByTestId("sidebar-group-session-count").first()).toHaveText("(1)");
+    // The filter opens every header, and an open header shows no count.
+    await expect(sidebar(page).getByTestId("sidebar-group-session-count")).toHaveCount(0);
     // Needs you counts every Session, whatever the text hides.
     await expect(needsYouCount).toHaveText("1");
 

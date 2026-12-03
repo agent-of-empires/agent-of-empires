@@ -1,4 +1,4 @@
-// #4595: an iPhone tab finds how to get notifications from the install banner, whether or not the tour ran.
+// #4595: an iPhone tab finds how to get notifications from the install banner.
 // The harness serves on 127.0.0.1, which counts as a secure origin.
 
 import { devices, type Page } from "@playwright/test";
@@ -14,7 +14,7 @@ const IOS_STEPS = [
   "Come back here and tap Enable notifications.",
 ];
 
-/** Auto-launching onboarding is suppressed for automated browsers; present as a real one. */
+/** First-run overlays are suppressed for automated browsers; present as a real one. */
 const presentAsRealBrowser = (page: Page) =>
   page.addInitScript(() => Object.defineProperty(navigator, "webdriver", { get: () => false }));
 
@@ -30,31 +30,11 @@ async function openDashboard(page: Page, baseUrl: string) {
   await expect(page.getByTestId("topbar-menu")).toBeVisible();
 }
 
-const tourSeen = (page: Page) =>
-  page.evaluate(async () => {
-    const res = await fetch("/api/settings", { cache: "no-store" });
-    return res.ok ? (await res.json())?.app_state?.has_seen_web_tour === true : null;
-  });
-
-test("a phone that never sees the tour, because a desktop finished it, finds the iOS steps", async ({
-  page,
-  serve,
-}) => {
-  // The seen flag is server-wide (#1832), so a desktop finishing the tour hides it from every phone.
-  expect((await page.request.post(`${serve.baseUrl}/api/app-state/web-tour-seen`)).ok()).toBeTruthy();
+test("a phone on a fresh server finds the iOS steps in the banner", async ({ page, serve }) => {
   await openDashboard(page, serve.baseUrl);
   const banner = page.getByRole("region", { name: BANNER });
   await expect(banner).toBeVisible();
   await expect(banner.getByText("Share › Add to Home Screen", { exact: true })).toBeVisible();
-  await expect(page.getByRole("alertdialog")).toHaveCount(0);
-});
-
-test("a phone on a fresh server finds the banner without the tour opening", async ({ page, serve }) => {
-  await openDashboard(page, serve.baseUrl);
-  await expect(page.getByRole("region", { name: BANNER })).toBeVisible();
-  // A phone never auto-launches the tour, and the banner leaves it unseen.
-  await expect(page.getByRole("alertdialog")).toHaveCount(0);
-  expect(await tourSeen(page)).toBe(false);
 });
 
 test("× hides the banner across a reload, and Settings › Notifications keeps the steps", async ({ page, serve }) => {

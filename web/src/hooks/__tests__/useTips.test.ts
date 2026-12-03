@@ -97,9 +97,8 @@ describe("shouldAutoPopTips", () => {
   const ready: TipsAutoPopGate = {
     loaded: true,
     hasUnseen: true,
-    tourSeenAtLoad: true,
-    onboardingReady: true,
-    tourActive: false,
+    hadSessionsAtLoad: true,
+    dashboardSettled: true,
     automated: false,
   };
 
@@ -110,10 +109,10 @@ describe("shouldAutoPopTips", () => {
   it("blocks each individual gate", () => {
     expect(shouldAutoPopTips({ ...ready, loaded: false })).toBe(false);
     expect(shouldAutoPopTips({ ...ready, hasUnseen: false })).toBe(false);
-    expect(shouldAutoPopTips({ ...ready, tourSeenAtLoad: false })).toBe(false);
-    expect(shouldAutoPopTips({ ...ready, tourSeenAtLoad: null })).toBe(false);
-    expect(shouldAutoPopTips({ ...ready, onboardingReady: false })).toBe(false);
-    expect(shouldAutoPopTips({ ...ready, tourActive: true })).toBe(false);
+    // A first run, or a session list still loading, gets no tip over the empty dashboard.
+    expect(shouldAutoPopTips({ ...ready, hadSessionsAtLoad: false })).toBe(false);
+    expect(shouldAutoPopTips({ ...ready, hadSessionsAtLoad: null })).toBe(false);
+    expect(shouldAutoPopTips({ ...ready, dashboardSettled: false })).toBe(false);
     expect(shouldAutoPopTips({ ...ready, automated: true })).toBe(false);
   });
 });
