@@ -2152,8 +2152,8 @@ impl HomeView {
     }
 
     /// Act on the first-run welcome. Any answer, even Skip, ends first run on both surfaces
-    /// through the Daemon's setup record; Start opens the new-session form with the goal as
-    /// its prompt, or hands off to the web setup.
+    /// through the Daemon's setup record; Start opens the new-session form or hands off to
+    /// the web setup.
     pub(super) fn apply_welcome_result(
         &mut self,
         result: DialogResult<WelcomeOutcome>,
@@ -2208,18 +2208,10 @@ impl HomeView {
         match outcome.surface {
             Surface::Terminal => {
                 // Separate patches: a refused `finished` (the Daemon sees no agent yet)
-                // must not drop the goal.
-                crate::tui::first_run::report(serde_json::json!({
-                    "goal": outcome.goal,
-                    "project_path": project_path,
-                }));
+                // must not drop the folder.
+                crate::tui::first_run::report(serde_json::json!({ "project_path": project_path }));
                 crate::tui::first_run::report(serde_json::json!({ "finished": true }));
                 self.open_new_session_dialog();
-                if let Some(dialog) = &mut self.new_dialog {
-                    if !outcome.goal.is_empty() {
-                        dialog.set_prompt(outcome.goal);
-                    }
-                }
                 None
             }
             Surface::Browser => {
@@ -2230,10 +2222,7 @@ impl HomeView {
                         tracing::warn!(target: "tui.input", "Failed to allow agent installs: {e}");
                     }
                 }
-                self.browser_handoff = Some(crate::tui::first_run::BrowserHandoff {
-                    goal: outcome.goal,
-                    project_path,
-                });
+                self.browser_handoff = Some(crate::tui::first_run::BrowserHandoff { project_path });
                 Some(Action::Quit)
             }
         }
@@ -7301,8 +7290,8 @@ impl HomeView {
             dialog.handle_paste(text);
             return;
         }
-        if let Some(dialog) = &mut self.welcome_dialog {
-            dialog.handle_paste(text);
+        // The welcome has no text field; a paste over it goes nowhere.
+        if self.welcome_dialog.is_some() {
             return;
         }
         if let Some(ref mut dialog) = self.rename_dialog {

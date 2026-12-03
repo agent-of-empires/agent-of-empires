@@ -1,16 +1,13 @@
-//! First-run screen: what to get done first, and whether to work in the terminal or the
-//! browser. Both answers go to the Daemon's setup record, so the web setup picks up where
-//! this screen left off. Gated on `app_state.has_seen_welcome` and the web setup flags.
+//! First-run screen: whether to work in the terminal or the browser, and the consents the
+//! first session needs. The answer goes to the Daemon's setup record, so the web setup picks
+//! up where this screen left off. Gated on `app_state.has_seen_welcome` and the web setup flags.
 
-use crossterm::event::{Event, KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::prelude::*;
 use ratatui::widgets::*;
-use tui_input::backend::crossterm::EventHandler;
-use tui_input::Input;
 
 use super::DialogResult;
 use crate::tui::components::hover::paint_hover_bg;
-use crate::tui::components::render_text_field;
 use crate::tui::styles::Theme;
 
 /// Where the first session runs.
@@ -22,8 +19,6 @@ pub enum Surface {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WelcomeOutcome {
-    /// Trimmed; empty when the user left it blank.
-    pub goal: String,
     pub surface: Surface,
     /// The user let aoe write the hooks the agent needs; false when none were asked for.
     pub allow_hooks: bool,
@@ -35,7 +30,6 @@ pub struct WelcomeOutcome {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Field {
-    Goal,
     Surface,
     Hooks,
     Trust,
@@ -45,7 +39,6 @@ enum Field {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Target {
-    Goal,
     Terminal,
     Browser,
     Hooks,
@@ -84,7 +77,6 @@ fn hover(frame: &mut Frame, area: Rect, on: bool, theme: &Theme) {
 
 pub struct WelcomeDialog {
     context: WelcomeContext,
-    goal: Input,
     focus: Field,
     surface: Surface,
     telemetry_opt_in: bool,
@@ -105,8 +97,7 @@ impl WelcomeDialog {
     pub fn new(context: WelcomeContext) -> Self {
         Self {
             context,
-            goal: Input::default(),
-            focus: Field::Goal,
+            focus: Field::Surface,
             surface: Surface::Terminal,
             telemetry_opt_in: false,
             telemetry_answered: false,
@@ -124,7 +115,7 @@ impl WelcomeDialog {
     }
 
     fn fields(&self) -> Vec<Field> {
-        let mut fields = vec![Field::Goal, Field::Surface];
+        let mut fields = vec![Field::Surface];
         if self.context.hooks_needed {
             fields.push(Field::Hooks);
         }
@@ -177,7 +168,6 @@ impl WelcomeDialog {
             self.telemetry_answered = true;
         }
         DialogResult::Submit(WelcomeOutcome {
-            goal: self.goal.value().trim().to_string(),
             surface: self.surface,
             allow_hooks: self.context.hooks_needed && self.allow_hooks,
             pre_trust: self.offers_trust() && self.pre_trust,
@@ -200,16 +190,7 @@ impl WelcomeDialog {
             _ => {}
         }
         match self.focus {
-            Field::Goal => match key.code {
-                KeyCode::Down => self.focus = Field::Surface,
-                _ => {
-                    self.goal.handle_event(&Event::Key(key));
-                }
-            },
             Field::Surface => match key.code {
-                KeyCode::Up | KeyCode::Char('k') if self.surface == Surface::Terminal => {
-                    self.focus = Field::Goal;
-                }
                 KeyCode::Up | KeyCode::Char('k') => self.set_surface(Surface::Terminal),
                 KeyCode::Down | KeyCode::Char('j') if self.surface == Surface::Terminal => {
                     if self.context.browser_available {
@@ -252,14 +233,8 @@ impl WelcomeDialog {
         DialogResult::Continue
     }
 
-    pub fn handle_paste(&mut self, text: &str) {
-        if self.focus == Field::Goal {
-            super::paste_into_input(&mut self.goal, text);
-        }
-    }
-
     pub fn handle_hover(&mut self, col: u16, row: u16) -> bool {
-        let hovered = super::hit(&self.targets, col, row).filter(|t| *t != Target::Goal);
+        let hovered = super::hit(&self.targets, col, row);
         let changed = hovered != self.hovered;
         self.hovered = hovered;
         changed
@@ -268,10 +243,6 @@ impl WelcomeDialog {
     /// `Some` when the click hit a control; `None` lets the caller swallow it.
     pub fn handle_click(&mut self, col: u16, row: u16) -> Option<DialogResult<WelcomeOutcome>> {
         let result = match super::hit(&self.targets, col, row)? {
-            Target::Goal => {
-                self.focus = Field::Goal;
-                DialogResult::Continue
-            }
             Target::Terminal => {
                 self.focus = Field::Surface;
                 self.set_surface(Surface::Terminal);
@@ -313,7 +284,7 @@ impl WelcomeDialog {
     }
 
     pub fn render(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
-        let height = 20
+        let height = 17
             + u16::from(self.context.hooks_needed)
             + u16::from(self.offers_trust())
             + u16::from(self.offers_installs());
@@ -349,30 +320,9 @@ impl WelcomeDialog {
             row(0),
         );
         frame.render_widget(
-            Paragraph::new("What do you want to get done first?")
-                .style(heading(self.focus == Field::Goal)),
-            row(2),
-        );
-        let goal_row = row(3);
-        render_text_field(
-            frame,
-            goal_row,
-            "› ",
-            &self.goal,
-            self.focus == Field::Goal,
-            Some("Optional: becomes the first prompt"),
-            theme,
-        );
-        self.targets.push((Target::Goal, goal_row));
-        frame.render_widget(
-            Paragraph::new(format!("  in {}", self.context.project_label)).style(dim),
-            row(4),
-        );
-
-        frame.render_widget(
             Paragraph::new("Where do you want to work?")
                 .style(heading(self.focus == Field::Surface)),
-            row(6),
+            row(2),
         );
         let options = [
             (
@@ -393,7 +343,7 @@ impl WelcomeDialog {
             ),
         ];
         for (i, (target, surface, label, detail)) in options.into_iter().enumerate() {
-            let rect = row(7 + i as u16);
+            let rect = row(3 + i as u16);
             let selected = self.surface == surface;
             let enabled = surface == Surface::Terminal || self.context.browser_available;
             let marker = if selected { "▶ " } else { "  " };
@@ -422,10 +372,17 @@ impl WelcomeDialog {
                 Span::styled(self.context.agent.clone(), text),
                 Span::styled("   change it later in the new-session form", dim),
             ])),
-            row(10),
+            row(6),
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("Folder ", dim),
+                Span::styled(self.context.project_label.clone(), text),
+            ])),
+            row(7),
         );
 
-        let mut next = 11;
+        let mut next = 8;
         if self.context.hooks_needed {
             let rect = row(next);
             let check = if self.allow_hooks { "[x]" } else { "[ ]" };
@@ -572,68 +529,26 @@ mod tests {
     }
 
     #[test]
-    fn keys_pick_the_goal_and_surface() {
+    fn keys_pick_the_surface() {
         use KeyCode::*;
-        let typed = |text: &str| text.chars().map(|c| key(Char(c))).collect::<Vec<_>>();
-        let cases: Vec<(bool, Vec<KeyEvent>, &str, Surface)> = vec![
-            // Enter starts from the goal field, trimmed.
+        for (browser, keys, surface) in [
+            (true, vec![key(Enter)], Surface::Terminal),
+            (true, vec![key(Down), key(Enter)], Surface::Browser),
+            (true, vec![key(Char('j')), key(Enter)], Surface::Browser),
+            (true, vec![key(Char(' ')), key(Enter)], Surface::Browser),
             (
                 true,
-                [typed(" fix login "), vec![key(Enter)]].concat(),
-                "fix login",
-                Surface::Terminal,
-            ),
-            // Down leaves the goal; Down again picks the browser.
-            (
-                true,
-                vec![key(Down), key(Down), key(Enter)],
-                "",
-                Surface::Browser,
-            ),
-            // Tab and Space reach and flip the same choice.
-            (
-                true,
-                vec![key(Tab), key(Char(' ')), key(Enter)],
-                "",
-                Surface::Browser,
-            ),
-            // Up from the browser comes back to the terminal.
-            (
-                true,
-                vec![key(Down), key(Down), key(Up), key(Enter)],
-                "",
+                vec![key(Down), key(Up), key(Enter)],
                 Surface::Terminal,
             ),
             // Without the dashboard the browser cannot be picked.
-            (
-                false,
-                vec![key(Down), key(Down), key(Enter)],
-                "",
-                Surface::Terminal,
-            ),
-            (
-                false,
-                vec![key(Tab), key(Char(' ')), key(Enter)],
-                "",
-                Surface::Terminal,
-            ),
-            // Typing `j` in the goal is text, not navigation.
-            (
-                true,
-                [typed("j"), vec![key(Enter)]].concat(),
-                "j",
-                Surface::Terminal,
-            ),
-        ];
-        for (browser, keys, goal, surface) in cases {
-            let mut d = dialog(browser, false);
-            match press(&mut d, &keys) {
-                DialogResult::Submit(outcome) => {
-                    assert_eq!(outcome.goal, goal, "{keys:?}");
-                    assert_eq!(outcome.surface, surface, "{keys:?}");
-                }
-                _ => panic!("expected a submit for {keys:?}"),
-            }
+            (false, vec![key(Down), key(Enter)], Surface::Terminal),
+            (false, vec![key(Char(' ')), key(Enter)], Surface::Terminal),
+        ] {
+            let DialogResult::Submit(outcome) = press(&mut dialog(browser, false), &keys) else {
+                panic!("expected a submit for {keys:?}");
+            };
+            assert_eq!(outcome.surface, surface, "{keys:?}");
         }
     }
 
@@ -643,17 +558,9 @@ mod tests {
         for (needed, keys, allowed) in [
             (true, vec![key(Enter)], false),
             // Tab past the surface reaches the hooks box; Space ticks it.
-            (
-                true,
-                vec![key(Tab), key(Tab), key(Char(' ')), key(Enter)],
-                true,
-            ),
+            (true, vec![key(Tab), key(Char(' ')), key(Enter)], true),
             // Without hooks to ask about, the same keys land on telemetry instead.
-            (
-                false,
-                vec![key(Tab), key(Tab), key(Char(' ')), key(Enter)],
-                false,
-            ),
+            (false, vec![key(Tab), key(Char(' ')), key(Enter)], false),
             (false, vec![key(Enter)], false),
         ] {
             let mut d = with_hooks(true, false, needed);
@@ -674,11 +581,10 @@ mod tests {
         };
         for (keys, pre_trust) in [
             (vec![key(Enter)], false),
-            (vec![key(Tab), key(Tab), key(Char(' ')), key(Enter)], true),
+            (vec![key(Tab), key(Char(' ')), key(Enter)], true),
             // Picking the browser hides the row, so a tick made before does not count.
             (
                 vec![
-                    key(Tab),
                     key(Tab),
                     key(Char(' ')),
                     shift_key(BackTab),
@@ -705,15 +611,11 @@ mod tests {
         };
         for (keys, allowed) in [
             // Browser picked, the next field is the installs box.
-            (
-                vec![key(Down), key(Down), key(Tab), key(Char(' ')), key(Enter)],
-                true,
-            ),
-            (vec![key(Down), key(Down), key(Enter)], false),
+            (vec![key(Down), key(Tab), key(Char(' ')), key(Enter)], true),
+            (vec![key(Down), key(Enter)], false),
             // Back to the terminal after ticking: the box is gone and does not count.
             (
                 vec![
-                    key(Down),
                     key(Down),
                     key(Tab),
                     key(Char(' ')),
@@ -734,7 +636,7 @@ mod tests {
     #[test]
     fn a_telemetry_answer_survives_skip_but_is_never_invented() {
         use KeyCode::*;
-        let toggle = [key(Tab), key(Tab), key(Char(' '))];
+        let toggle = [key(Tab), key(Char(' '))];
         for (dnt, keys, ends, answer) in [
             // Skipping without touching the box records nothing.
             (false, vec![key(Esc)], "cancel", None),
