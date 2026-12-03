@@ -711,6 +711,10 @@ pub async fn lock_for_startup(
     if args.stop || args.status || args.restart || args.rollback {
         return Ok(None);
     }
+    // Asked before the lifecycle lock, which other launches wait on.
+    if !args.daemon_child {
+        crate::cli::hooks::offer_approval(profile)?;
+    }
     let mut transaction = if args.daemon_child {
         crate::daemon::lifecycle::Transaction::receive()?
     } else {
@@ -1794,9 +1798,6 @@ pub async fn run(profile: &str, mut args: ServeArgs, startup: Option<ServeStartu
     } = startup;
 
     let auth_mode = validate_launch_args(profile, &args).await?;
-    if !args.daemon_child {
-        crate::cli::hooks::offer_approval(profile)?;
-    }
     if args.remote {
         crate::plugin::set_remote_exposure();
     }

@@ -202,18 +202,31 @@ it.each([
   expect(onLeave).toHaveBeenCalledWith(scratch ? { scratch: true } : { initialTab: "recent" });
 });
 
-it("Allow on the first-session step approves hooks through the elevated route", async () => {
+it.each([
+  { name: "approved", reply: () => new HttpResponse(null, { status: 204 }), note: "status hooks" },
+  {
+    name: "passphrase needed",
+    reply: () => HttpResponse.json({ error: "elevation_required" }, { status: 403 }),
+    note: "Confirm your passphrase, then allow again.",
+  },
+  {
+    name: "refused",
+    reply: () => HttpResponse.json({ error: "read_only", message: "This dashboard is read-only." }, { status: 403 }),
+    note: "This dashboard is read-only.",
+  },
+])("Allow on the first-session step approves hooks through the elevated route: $name", async ({ reply, note }) => {
   const approvals: string[] = [];
   server.use(
     http.post("*/api/hooks/approve", ({ request }) => {
       approvals.push(request.method);
-      return new HttpResponse(null, { status: 204 });
+      return reply();
     }),
   );
   renderPage({ ...status(["agents"]), agent_hooks_acknowledged: false }, "/setup?step=first_session");
   expect(screen.getByRole("note").textContent).toContain("status hooks");
   fireEvent.click(screen.getByRole("button", { name: "Allow" }));
   await waitFor(() => expect(approvals).toEqual(["POST"]));
+  await waitFor(() => expect(screen.getByRole("note").textContent).toContain(note));
   expect(patches).toEqual([]);
 });
 

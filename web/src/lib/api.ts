@@ -2433,13 +2433,18 @@ export async function signOutAllDevices(): Promise<boolean> {
   }
 }
 
-/** `aoe hooks approve` from the dashboard. Elevation-gated: a 403 pops the
- *  passphrase prompt and this resolves false, so the caller asks for a retry. */
-export async function approveAgentHooks(): Promise<boolean> {
+/**
+ * `aoe hooks approve` from the dashboard. Resolves to null once approved, or the sentence to show;
+ * on `elevation_required` the passphrase prompt opens and the sentence asks for a retry.
+ */
+export async function approveAgentHooks(): Promise<string | null> {
   try {
-    return await fetchOk("/api/hooks/approve", { method: "POST" });
+    const { ok, status, payload } = await send("/api/hooks/approve", { method: "POST" });
+    if (ok) return null;
+    if (stringField(payload, "error") === "elevation_required") return "Confirm your passphrase, then allow again.";
+    return rawMessage(payload) || `Couldn't allow status hooks (server returned ${status}).`;
   } catch {
-    return false;
+    return "Couldn't reach the server.";
   }
 }
 
