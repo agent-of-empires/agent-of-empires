@@ -44,7 +44,6 @@ import {
   claimPendingCreate,
   isPendingCreateExpired,
   PENDING_CREATE_EXPIRED_MESSAGE,
-  newIdempotencyKey,
   peekPendingCreate,
   registerPendingCreate,
   releasePendingCreate,
@@ -52,6 +51,7 @@ import {
   retryBody,
   type PendingCreate,
 } from "../../lib/pendingCreates";
+import { newRandomId } from "../../lib/randomId";
 import { useFocusTrap } from "../../hooks/useFocusTrap";
 import { hasFinePointer } from "../../lib/platform";
 import { useServerDown } from "../../lib/connectionState";
@@ -933,7 +933,7 @@ export function SessionWizard({
         },
       ),
       suggestion: prefill?.suggestion ?? restore?.suggestion,
-      idempotency_key: newIdempotencyKey(),
+      idempotency_key: newRandomId(),
     };
     // A failed preview counts as nothing to confirm, so it never blocks creation.
     if (d.sandboxEnabled && !d.scratch && d.path) {
