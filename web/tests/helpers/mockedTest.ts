@@ -126,6 +126,9 @@ export async function installDefaultMocks(page: Page) {
       },
     }),
   );
+  // A healthy status stream that never moves, so the header's delayed notice stays away. A spec that wants a
+  // failing stream routes it itself.
+  await page.routeWebSocket(/\/api\/sessions\/status\/ws$/, () => {});
   // Requests polled while routes were being reset hit the catch-all; they are not the spec's.
   unmockedByContext.get(page.context())?.splice(reset);
 }
