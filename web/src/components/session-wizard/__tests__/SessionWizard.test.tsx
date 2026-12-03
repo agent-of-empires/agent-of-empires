@@ -31,6 +31,7 @@ import { SANDBOX_IMAGE_PULLED_EVENT, SANDBOX_IMAGE_PULL_STARTED_EVENT } from "..
 import { RUNNING_RECHECK_MS } from "../useSandboxImageRowStatus";
 
 const createSession = vi.fn();
+const approveAgentHooks = vi.fn();
 const onOpenSettingsTab = vi.fn();
 const reviewCreationTrust = vi.fn();
 const FINGERPRINT = {
@@ -74,6 +75,7 @@ vi.mock("../../../lib/api", () => ({
     ],
   }),
   createSession: (...args: unknown[]) => createSession(...args),
+  approveAgentHooks: () => approveAgentHooks(),
   reviewCreationTrust: (...args: unknown[]) => reviewCreationTrust(...args),
 }));
 
@@ -2074,6 +2076,25 @@ describe("SessionWizard create failures", () => {
     vi.mocked(fetchVolumeIgnoresPreview).mockResolvedValue(null);
     return renderWizard({ path: "/tmp/proj", tool: "claude", sandboxEnabled: true });
   };
+
+  it.each([
+    { approved: true, launches: 2 },
+    { approved: false, launches: 1 },
+  ])(
+    "Allow and launch approves the hooks, then relaunches only once approved ($approved)",
+    async ({ approved, launches }) => {
+      createSession.mockResolvedValueOnce(failure("agent_hooks_not_approved", "starting", "not approved"));
+      if (approved) createSession.mockResolvedValueOnce({ ok: true, session: { id: "s1" } });
+      approveAgentHooks.mockResolvedValueOnce(approved);
+      renderWizard({ path: "/tmp/proj", tool: "claude" });
+      await launch();
+      expect((await screen.findByTestId("create-failure")).textContent).toContain("Allow status hooks to launch");
+      fireEvent.click(screen.getByTestId("create-failure-allow_hooks"));
+      await waitFor(() => expect(approveAgentHooks).toHaveBeenCalledOnce());
+      await act(async () => {});
+      expect(createSession).toHaveBeenCalledTimes(launches);
+    },
+  );
 
   it("Retry asks the Container runtime again and, still down, makes Launch without Sandbox the way forward", async () => {
     createSession.mockResolvedValueOnce(UNAVAILABLE);
