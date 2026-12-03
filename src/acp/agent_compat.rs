@@ -392,6 +392,7 @@ pub fn validate_declared(
         return Err(StartupError::UnsupportedProtocolVersion {
             expected: format!("{:?}", ProtocolVersion::V1),
             received: format!("{:?}", init.protocol_version),
+            install_command: None,
         });
     }
     let install_command = "(see the plugin's documentation)".to_string();
