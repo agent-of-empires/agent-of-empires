@@ -80,8 +80,8 @@ enum IdempotentMatch {
     /// No session carries this plugin/key pair.
     None,
 }
+
 /// Runs when a mutation did not reach disk: restores the instance, or records a retry.
-type Undo = Box<dyn FnOnce(&mut crate::session::Instance) + Send>;
 type Undo = Box<dyn FnOnce(&mut crate::session::Instance) + Send>;
 
 /// The `Instance` fields `mutate_instance_persisted` copies from memory to
