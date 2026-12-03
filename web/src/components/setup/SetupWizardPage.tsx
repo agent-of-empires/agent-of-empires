@@ -62,7 +62,6 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
   const [telemetry, setTelemetry] = useState<TelemetryLoad>("loading");
   const [telemetryChecks, setTelemetryChecks] = useState(0);
   const [error, setError] = useState<string | null>(null);
-  const [goal, setGoal] = useState(status.goal ?? "");
   const [busy, setBusy] = useState(false);
   const [sheetOpen, setSheetOpen] = useState(false);
   const sheetRef = useRef<HTMLDialogElement>(null);
@@ -220,16 +219,7 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
         current = (await refresh()) ?? status;
       }
       if (step.key === "first_session") {
-        const result = await updateSetup({ goal });
-        if (!result.ok) {
-          setError(result.message ?? "Couldn't save your goal.");
-          return;
-        }
-        const prompt = goal.trim();
-        await finish(current, {
-          ...(scratch ? { scratch: true } : { path: status.project_path }),
-          initialPrompt: prompt || undefined,
-        });
+        await finish(current, scratch ? { scratch: true } : { path: status.project_path });
         return;
       }
       // Next on an optional step keeps its defaults, which counts as set up.
@@ -405,12 +395,9 @@ export function SetupWizardPage({ status, about, profile, refresh, onLeave }: Pr
             )}
             {step.key === "first_session" && (
               <FirstSessionStep
-                goal={goal}
-                onGoalChange={setGoal}
                 projectPath={status.project_path ?? null}
                 scratch={scratch}
                 hooksApproved={status.agent_hooks_acknowledged}
-                disabled={busy}
               />
             )}
             {error && (
