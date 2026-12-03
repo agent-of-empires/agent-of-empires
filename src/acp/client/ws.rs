@@ -196,7 +196,7 @@ pub async fn connect_with(
 /// How long the upgraded peer has to send its protocol hello.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Read the peer's first text frame and require it to be the protocol hello for
+/// Read the peer's first data frame and require it to be the protocol hello for
 /// this build, so a mixed-version peer is refused before any state frame is parsed.
 async fn expect_protocol_hello<S>(stream: &mut WebSocketStream<S>) -> Result<(), WsError>
 where
@@ -216,6 +216,12 @@ where
                 }
                 Some(Ok(Message::Close(frame))) => {
                     return Err(WsError::UnexpectedClose(frame.map(|f| f.code)))
+                }
+                Some(Ok(Message::Binary(_))) => {
+                    return Err(WsError::ProtocolSkew {
+                        expected: RUNTIME_PROTOCOL_VERSION,
+                        actual: None,
+                    })
                 }
                 Some(Ok(_)) => {}
                 Some(Err(error)) => return Err(WsError::from(error)),
@@ -474,13 +480,13 @@ mod tests {
     /// the upgrade; the counter records upgrades the client attempted. It
     /// serves no other route, so a refusal can only come from that socket.
     async fn mock_daemon(
-        first_frame: String,
+        first_frame: axum::extract::ws::Message,
     ) -> (
         String,
         Arc<std::sync::atomic::AtomicUsize>,
         tokio::task::JoinHandle<()>,
     ) {
-        use axum::extract::ws::{Message as ServerMessage, WebSocketUpgrade};
+        use axum::extract::ws::WebSocketUpgrade;
         use axum::http::{HeaderMap, Uri};
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -501,7 +507,7 @@ mod tests {
                 );
                 async move {
                     ws.on_upgrade(move |mut socket| async move {
-                        let _ = socket.send(ServerMessage::Text(first_frame.into())).await;
+                        let _ = socket.send(first_frame).await;
                         let _ = socket.recv().await;
                     })
                 }
@@ -515,21 +521,27 @@ mod tests {
 
     #[tokio::test]
     async fn connect_requires_the_protocol_hello_on_the_upgraded_socket() {
+        use axum::extract::ws::Message as ServerMessage;
         use std::sync::atomic::Ordering;
 
         let hello = |version: u16| format!(r#"{{"kind":"protocol","version":{version}}}"#);
+        let text = |frame: String| ServerMessage::Text(frame.into());
         let v4_first_frame = r#"{"kind":"reduced_state","seq":1,"state":{}}"#.to_string();
         for (first_frame, refused) in [
-            (hello(RUNTIME_PROTOCOL_VERSION), None),
+            (text(hello(RUNTIME_PROTOCOL_VERSION)), None),
             (
-                hello(RUNTIME_PROTOCOL_VERSION + 1),
+                text(hello(RUNTIME_PROTOCOL_VERSION + 1)),
                 Some(Some(RUNTIME_PROTOCOL_VERSION + 1)),
             ),
             (
-                hello(RUNTIME_PROTOCOL_VERSION - 1),
+                text(hello(RUNTIME_PROTOCOL_VERSION - 1)),
                 Some(Some(RUNTIME_PROTOCOL_VERSION - 1)),
             ),
-            (v4_first_frame, Some(None)),
+            (text(v4_first_frame), Some(None)),
+            (
+                ServerMessage::Binary(hello(RUNTIME_PROTOCOL_VERSION).into_bytes().into()),
+                Some(None),
+            ),
         ] {
             let (base, upgrades, server) = mock_daemon(first_frame).await;
             let endpoint = endpoint(&base, Some(&"b".repeat(64)));
