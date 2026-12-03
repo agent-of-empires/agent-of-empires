@@ -21,12 +21,14 @@ const fetchSettings = vi.fn();
 const fetchProfiles = vi.fn();
 const fetchIsGitRepo = vi.fn().mockResolvedValue(true);
 const fetchRecentProjects = vi.fn();
+const fetchProjects = vi.fn();
+const fetchProfileAgents = vi.fn();
 
 vi.mock("../../../lib/api", () => ({
   fetchCreateProgress: vi.fn().mockResolvedValue(null),
   fetchCreateBootId: vi.fn().mockResolvedValue("boot-1"),
   fetchSettings: (...args: unknown[]) => fetchSettings(...args),
-  fetchProfileAgents: vi.fn().mockResolvedValue([]),
+  fetchProfileAgents: (...args: unknown[]) => fetchProfileAgents(...args),
   fetchIsGitRepo: (...args: unknown[]) => fetchIsGitRepo(...args),
   fetchGroups: vi.fn().mockResolvedValue([]),
   fetchDockerStatus: vi.fn().mockResolvedValue({ available: true }),
@@ -36,7 +38,7 @@ vi.mock("../../../lib/api", () => ({
   markVolumeIgnoresGlobsAcknowledged: vi.fn().mockResolvedValue(undefined),
   fetchSessions: vi.fn().mockResolvedValue({ sessions: [] }),
   fetchRecentProjects: (...args: unknown[]) => fetchRecentProjects(...args),
-  fetchProjects: vi.fn().mockResolvedValue([]),
+  fetchProjects: (...args: unknown[]) => fetchProjects(...args),
   createSession: (...args: unknown[]) => createSession(...args),
 }));
 
@@ -77,6 +79,38 @@ describe("SessionWizard last-project memory", () => {
     fetchProfiles.mockResolvedValue([]);
     fetchIsGitRepo.mockResolvedValue(true);
     fetchRecentProjects.mockResolvedValue(RECENTS);
+    fetchProjects.mockResolvedValue([]);
+    fetchProfileAgents.mockResolvedValue([]);
+  });
+
+  const project = (path: string) => ({ name: path.split("/").pop(), path, scope: "global", pinned: false });
+  it.each<[string, string | null, string[], string]>([
+    ["picks the only registered project when nothing is remembered", null, ["/src/app"], "Project: app"],
+    ["leaves the choice open with two projects", null, ["/src/app", "/src/api"], "Project: Choose a project"],
+    ["keeps a remembered Scratch over the only project", "scratch", ["/src/app"], "Project: Scratch"],
+  ])("%s", async (_label, stored, paths, chip) => {
+    if (stored) localStorage.setItem(PROJECT_KEY, stored);
+    fetchProjects.mockResolvedValue(paths.map(project));
+    const { getByTestId } = renderWizard();
+    await waitFor(() => expect(fetchSettings).toHaveBeenCalled());
+    await act(async () => {});
+    expect(getByTestId("wizard-project-row").textContent).toBe(chip);
+  });
+
+  it.each<[string, Record<string, unknown>, boolean]>([
+    ["a custom agent", { kind: "custom" }, true],
+    ["a built-in agent", { kind: "builtin" }, false],
+  ])("the undeliverable-prompt note with %s", async (_label, agent, warns) => {
+    fetchProfileAgents.mockResolvedValue([
+      { name: "shell", display_name: "shell", installed: true, acp_capable: false, ...agent },
+    ]);
+    const { getByLabelText, findByTestId, queryByTestId } = renderWizard({ path: "/tmp/other", tool: "shell" });
+    fireEvent.change(getByLabelText("Prompt"), { target: { value: "fix the test" } });
+    if (warns) expect((await findByTestId("wizard-prompt-undeliverable")).textContent).toMatch(/custom agent/);
+    else {
+      await waitFor(() => expect(fetchProfileAgents).toHaveBeenCalled());
+      expect(queryByTestId("wizard-prompt-undeliverable")).toBeNull();
+    }
   });
 
   const prefillCases: Array<{ name: string; stored: string | null; expectedPath: string }> = [

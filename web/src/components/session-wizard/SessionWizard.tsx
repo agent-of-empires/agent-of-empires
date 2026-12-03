@@ -7,6 +7,7 @@ import type {
   SessionResponse,
   CreationTrustFingerprint,
   GroupInfo,
+  ProjectOverrides,
 } from "../../lib/types";
 import { setAgentNames } from "../../lib/agentDisplayName";
 import {
@@ -716,6 +717,44 @@ export function SessionWizard({
     dispatch({ type: "SET_FIELD", field, value });
   }, []);
 
+  const adoptSavedProject = (overrides: ProjectOverrides | null | undefined, path: string) => {
+    const key = normalizeProjectPathKey(path);
+    if (overrides === null) {
+      // Unknown, not "none": a resolution that exists for this very project stays. Otherwise
+      // another project's overrides are dropped and Launch waits for this one to load.
+      if (key === normalizeProjectPathKey(dataRef.current.path) && knownResolutionRef.current === key) return;
+      knownResolutionRef.current = null;
+      dispatch({ type: "SEED_PROJECT_OVERRIDES", overrides: undefined });
+      setRegistryUnresolved(true);
+      return;
+    }
+    // Only a successful lookup replaces what an earlier, slower one may still report.
+    resolutionRef.current += 1;
+    knownResolutionRef.current = key;
+    setRegistryUnresolved(false);
+    dispatch({ type: "SEED_PROJECT_OVERRIDES", overrides });
+  };
+
+  // With nothing remembered and a single registered Project, that Project is the obvious choice.
+  useEffect(() => {
+    const d = dataRef.current;
+    if (nameOnly || restore || d.path || d.scratch || d.importAcpSessionId || prefill?.initialTab) return;
+    const profile = d.profile || servedProfile;
+    if (!profile) return;
+    let cancelled = false;
+    void fetchProjects({ profile }).then((projects) => {
+      const [only, ...others] = projects ?? [];
+      const now = dataRef.current;
+      if (cancelled || !only || others.length > 0 || now.path || now.scratch) return;
+      handleChange("path", only.path);
+      adoptSavedProject(only.overrides, only.path);
+    });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [servedProfile]);
+
   const handleApplyProfileDefaults = useCallback((defaults: ProfileDefaults & { commandMaps?: CommandMaps }) => {
     const { commandMaps: maps, ...rest } = defaults;
     if (maps) setCommandMaps(maps);
@@ -1257,6 +1296,9 @@ export function SessionWizard({
   }
   // Locked on without touching the stored value, so another agent gets it back.
   const alwaysYolo = (structuredOn ? selectedAgent?.acp_always_yolo : selectedAgent?.always_yolo) === true;
+  // The Daemon types a first prompt only into an agent it knows: not a custom command or an override.
+  const promptUndeliverable =
+    !structuredOn && !!d.initialPrompt.trim() && (selectedAgent?.kind === "custom" || !!d.commandOverride);
   const agentCustomized = !!(d.extraArgs || d.commandOverride || d.customInstruction);
   const openPanel = (next: Panel) => () => setPanel(next);
   // A deleted Profile needs a way out even when only one other is left.
@@ -1285,23 +1327,7 @@ export function SessionWizard({
             onChange={handleChange}
             initialTab={prefill?.initialTab}
             agents={agents}
-            onSelectSavedProject={(overrides, path) => {
-              const key = normalizeProjectPathKey(path);
-              if (overrides === null) {
-                // Unknown, not "none": a resolution that exists for this very project stays. Otherwise
-                // another project's overrides are dropped and Launch waits for this one to load.
-                if (key === normalizeProjectPathKey(d.path) && knownResolutionRef.current === key) return;
-                knownResolutionRef.current = null;
-                dispatch({ type: "SEED_PROJECT_OVERRIDES", overrides: undefined });
-                setRegistryUnresolved(true);
-                return;
-              }
-              // Only a successful lookup replaces what an earlier, slower one may still report.
-              resolutionRef.current += 1;
-              knownResolutionRef.current = key;
-              setRegistryUnresolved(false);
-              dispatch({ type: "SEED_PROJECT_OVERRIDES", overrides });
-            }}
+            onSelectSavedProject={adoptSavedProject}
             onPicked={() => setPanel(null)}
           />
         );
@@ -1368,6 +1394,12 @@ export function SessionWizard({
           rows={4}
           className={`${ROW_INPUT} block resize-y px-4 md:px-3`}
         />
+        {promptUndeliverable && (
+          <p data-testid="wizard-prompt-undeliverable" className="px-4 md:px-3 pb-2 text-[11px] text-status-warning">
+            {selectedAgent?.kind === "custom" ? "A custom agent" : "An agent with a command override"} won't receive
+            this prompt; type it in the session once it starts.
+          </p>
+        )}
         {prefill?.template && onEditPreset && (
           <p data-testid="wizard-template" className="px-4 md:px-3 pb-2 text-[11px] text-text-dim">
             From the {prefill.source?.kindLabel ?? prefill.template.criterion} preset
