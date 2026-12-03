@@ -6,35 +6,35 @@
 // its file list is truncated: the merge_group run executes the PR's own
 // workflow files and the bypass would let it merge unapproved, so the
 // approval is required. Inside the lane, the check lists what is missing,
-// including a title other than fix, test or docs.
-// CodeRabbit posts no review when an incremental review finds nothing, so its
-// own summary comment naming the head also counts; past its follow-up commit
-// cap, the author comments `@coderabbitai review`.
+// including a title other than fix, test or docs. CodeRabbit must have
+// reviewed the head; it posts no review when an incremental review finds
+// nothing, so its own summary comment naming the head also counts. Tessl is
+// advisory: only its unresolved threads count, like anyone's.
 const fs = require('node:fs');
 
+// self-merge-guard-rerun.yml repeats these two in its job condition.
 const SELF_MERGER = 'Seluj78';
 const CHECK_NAME = 'Self-merge guard';
 const WORKFLOW_PATH = '.github/workflows/self-merge-guard.yml';
 const CODERABBIT = 'coderabbitai[bot]';
-const BOT_REVIEWERS = [CODERABBIT, 'tessl-reviewer[bot]'];
 // The commit CodeRabbit's summary comment says it reviewed.
 const COVERAGE = /<!-- final_review_risk_coverage:(\{.*\}) -->/;
-const LANE_LABEL = 'self-merge';
+const LANE_LABEL = 'self-merge'; // See SELF_MERGER.
 const LANE_TITLE = /^(fix|test|docs)(\([^()\s]+\))?: \S/;
 const WRITE_PERMISSIONS = new Set(['admin', 'maintain', 'write']);
 const LANE_EXCLUDED_TEAMS = ['@agent-of-empires/protected', '@agent-of-empires/release'];
 // Kept out of the lane even if CODEOWNERS stops covering them. The bot
-// configs decide what the required bot reviews look at.
+// configs decide what the bot reviews and their threads cover.
 const GUARDED_PATHS = ['.github/workflows/self-merge-guard', '.github/scripts/self-merge-guard',
   '.github/rulesets/', '.github/CODEOWNERS', '.coderabbit.yaml', '.tessl-code-review.yml'];
 // Owned by maintainers so they can approve Dependabot bumps, but kept out of the lane.
 const SUPPLY_CHAIN_FILES = ['Cargo.toml', 'Cargo.lock', 'flake.lock'];
 const RELAY_NAME = 'Self-merge guard relay';
 const ACTIONS_APP_ID = 15368;
-// Marks results the rerun workflow posts for heads without a guard job.
-const POSTED_ID = 'self-merge-guard-posted';
 const RERUN_DEADLINE_MS = 4 * 60 * 1000;
 const RERUN_POLL_MS = 10 * 1000;
+// A sweep stops starting refreshes past this, under the job's 10-minute limit.
+const SWEEP_BUDGET_MS = 8 * 60 * 1000;
 // What a guard result depends on besides the PR; a result older than their
 // last change on the default branch is outdated.
 const GUARD_INPUTS = ['.github/scripts/self-merge-guard.cjs', '.github/CODEOWNERS'];
@@ -106,17 +106,16 @@ function evaluate({ author, title, labels, headSha, reviews, comments, writers, 
     r.state === 'APPROVED' && r.commit_id === headSha && r.user.login !== author &&
     writers.has(r.user.login));
   if (approved) return failures;
-  failures.push(...gated.map(p => `${p} changes CI or the guard and needs approval`));
+  failures.push(...gated.map(p =>
+    `${p} changes CI or the guard, which always needs a code-owner approval, with or without the \`${LANE_LABEL}\` label`));
   if (truncated) failures.push(`only ${listedFiles} of ${changedFiles} changed files could be listed`);
   if (!lane) return [...failures, `needs a code-owner approval from a writer on head ${headSha}`];
 
   if (!LANE_TITLE.test(title)) failures.push('only a fix, test or docs title without `!` may self-merge');
-  for (const bot of BOT_REVIEWERS) {
-    const [latest] = latestBy(reviews, r => r.user?.login === bot && r.commit_id === headSha);
-    const standing = latest
-      ? ['COMMENTED', 'APPROVED'].includes(latest.state)
-      : bot === CODERABBIT && summaryReviewed(comments, headSha);
-    if (!standing) failures.push(`${bot} has no standing review of head ${headSha}`);
+  const [latest] = latestBy(reviews, r => r.user?.login === CODERABBIT && r.commit_id === headSha);
+  const standing = latest ? ['COMMENTED', 'APPROVED'].includes(latest.state) : summaryReviewed(comments, headSha);
+  if (!standing) {
+    failures.push(`${CODERABBIT} has no standing review of head ${headSha}; comment \`@coderabbitai review\` to request one`);
   }
   if (unresolvedThreads > 0) failures.push(`${unresolvedThreads} review thread(s) unresolved`);
   for (const path of files.filter(p => !gated.includes(p))) {
@@ -243,34 +242,34 @@ async function run({ github, context, core, codeowners = readCodeowners() }) {
   }
 }
 
-// A guard result this workflow trusts: one `post` wrote, or a
-// pull_request_target job of the guard workflow.
-const trusted = ({ externalId, path, event }) =>
-  externalId === POSTED_ID || (path === WORKFLOW_PATH && event === 'pull_request_target');
+// A guard result this workflow trusts: a pull_request_target job of the guard
+// workflow, which runs the default branch's code.
+const trusted = ({ path, event }) => path === WORKFLOW_PATH && event === 'pull_request_target';
 
 // Whether an open PR needs a fresh guard result: no trusted one on its head,
 // or every one started before the guard inputs last changed, or before its
-// latest review or CodeRabbit summary edit. A running guard will be revisited.
+// latest review or CodeRabbit summary edit. A running guard that started
+// before them may have read the old state, so it is stale too; a queued one
+// has read nothing yet.
 function needsGuard({ isDraft, headRefOid, latestReviewAt, guardRuns, codeChangedAt }) {
   if (isDraft) return null;
   const runs = guardRuns.filter(r => r.headSha === headRefOid && trusted(r));
   if (!runs.length) return 'missing';
-  if (runs.some(r => r.status !== 'COMPLETED')) return null;
-  const started = Math.max(...runs.map(r => Date.parse(r.startedAt)));
+  const started = Math.max(...runs.map(r => (r.startedAt ? Date.parse(r.startedAt) : Infinity)));
   if (codeChangedAt && Date.parse(codeChangedAt) > started) return 'outdated';
   return latestReviewAt && Date.parse(latestReviewAt) > started ? 'stale' : null;
 }
 
 const COMMENT_TIMES = 'createdAt lastEditedAt author { __typename login }';
 const PR_FIELDS = `
-  number isDraft headRefOid
+  number isDraft headRefOid author { login } labels(first: 100) { nodes { name } }
   latestReviews(first: 100) { nodes { submittedAt } }
   comments(first: 100) { nodes { ${COMMENT_TIMES} } pageInfo { hasNextPage endCursor } }
   timelineItems(last: 1, itemTypes: [REVIEW_DISMISSED_EVENT]) { nodes { ... on ReviewDismissedEvent { createdAt } } }
   commits(last: 1) { nodes { commit { oid
     checkSuites(first: 50, filterBy: { appId: ${ACTIONS_APP_ID} }) { nodes {
       workflowRun { event file { path } }
-      checkRuns(last: 1, filterBy: { checkName: "${CHECK_NAME}" }) { nodes { status startedAt externalId } }
+      checkRuns(last: 1, filterBy: { checkName: "${CHECK_NAME}" }) { nodes { status startedAt } }
     } }
   } } }`;
 
@@ -280,6 +279,7 @@ function guardFacts(node) {
     number: node.number,
     isDraft: node.isDraft,
     headRefOid: node.headRefOid,
+    lane: inLane(node.author?.login, (node.labels?.nodes ?? []).map(l => l.name)),
     latestReviewAt: [...node.latestReviews.nodes.map(n => n.submittedAt), node.timelineItems.nodes[0]?.createdAt,
       ...node.comments.nodes.filter(c => actor(c.author) === CODERABBIT).map(c => c.lastEditedAt ?? c.createdAt)]
       .filter(Boolean).sort((a, b) => Date.parse(b) - Date.parse(a))[0] ?? null,
@@ -319,14 +319,14 @@ async function openPrFacts(github, context) {
   return facts;
 }
 
-// The newest `trusted` guard result on `sha`.
+// The `trusted` guard job on `sha` that started last, so read the newest state.
 async function trustedGuard(github, context, sha) {
   const checks = await github.paginate(github.rest.checks.listForRef, {
     ...context.repo, ref: sha, check_name: CHECK_NAME, filter: 'all', per_page: 100,
   });
-  for (const check of checks.sort((a, b) => b.id - a.id)) {
+  const start = c => Date.parse(c.started_at) || 0;
+  for (const check of checks.sort((a, b) => start(b) - start(a) || b.id - a.id)) {
     if (check.app?.slug !== 'github-actions') continue;
-    if (trusted({ externalId: check.external_id })) return { posted: check };
     // An Actions job's id is its check run's id.
     let job;
     try {
@@ -341,51 +341,34 @@ async function trustedGuard(github, context, sha) {
   return {};
 }
 
-// Publishes a trusted result for a head no guard job has run on, such as a
-// PR opened before the guard existed. GitHub may attach a GITHUB_TOKEN check
-// run to any Actions check suite on the head, and required checks read only
-// each workflow's latest suite, so a head with a guard run is re-run instead.
-async function post(github, context, core, number, sha, codeowners) {
-  // Before the reads, so a review landing mid-check makes the result stale.
-  const startedAt = new Date().toISOString();
-  const { pr, failures, lane } = await check(github, context, number, codeowners);
-  // Re-read so a push during the reads cannot pin this result to `sha`.
-  if (pr.head.sha !== sha ||
-    (await github.rest.pulls.get({ ...context.repo, pull_number: number })).data.head.sha !== sha) {
-    core.info(`PR #${number} moved past ${sha}; its push runs the guard.`);
-    return;
+// A head no refresh can help until a PR event starts a new guard run.
+const stuck = reason => Object.assign(
+  new Error(`${reason}; edit the PR or push to start a new guard run`), { stuck: true });
+
+// Reports a `stuck` head as a warning: only a PR event can help it.
+async function warnIfStuck(core, refreshing) {
+  try {
+    await refreshing;
+  } catch (error) {
+    if (!error.stuck) throw error;
+    core.warning(error.message);
   }
-  await github.rest.checks.create({
-    ...context.repo,
-    name: CHECK_NAME,
-    head_sha: sha,
-    external_id: POSTED_ID,
-    started_at: startedAt,
-    status: 'completed',
-    conclusion: failures.length ? 'failure' : 'success',
-    output: failures.length
-      ? { title: `${CHECK_NAME} not satisfied`, summary: failures.map(f => `- ${f}`).join('\n') }
-      : { title: `${CHECK_NAME} satisfied`, summary: lane
-        ? 'Evaluated by the self-merge guard rerun workflow.'
-        : 'Not in the self-merge lane; ordinary review rules apply.' },
-  });
-  core.info(`Posted ${CHECK_NAME} for #${number} at ${sha}.`);
 }
 
 // Gives `sha` a guard result that read the current reviews with the current
 // guard code: a re-run checks out the base branch tip. GitHub refuses
 // re-runs while the run is open or of a superseded attempt, so with `wait`
-// this polls until the newest trusted job can be re-run; without it, a busy
-// run is left to the next sweep. Any other refusal, such as a run past the
-// re-run age or count limit, is final, so a result is posted instead.
-async function refresh({ github, context, core, number, sha, wait, codeowners, sleep, now }) {
-  const deadline = now() + RERUN_DEADLINE_MS;
+// this polls until the newest trusted job can be re-run, and fails if it
+// cannot by the deadline; without it, a busy run is left to the next sweep.
+// It never creates a check run itself: GitHub can attach a GITHUB_TOKEN check
+// run to an older Actions suite, which required checks do not read. So a head
+// with no trusted job, or one GitHub will not re-run (past its age or attempt
+// limit), is `stuck` until a PR event starts a new guard run.
+async function refresh({ github, context, core, number, sha, wait, now, sleep, end = Infinity }) {
+  const deadline = Math.min(now() + RERUN_DEADLINE_MS, end);
   for (;;) {
     const { job, run } = await trustedGuard(github, context, sha);
-    if (!job) {
-      await post(github, context, core, number, sha, codeowners);
-      return;
-    }
+    if (!job) throw stuck(`#${number} has no guard job at ${sha} to re-run`);
     if (run.status === 'completed' && job.run_attempt === run.run_attempt) {
       try {
         await github.rest.actions.reRunJobForWorkflowRun({ ...context.repo, job_id: job.id });
@@ -394,8 +377,7 @@ async function refresh({ github, context, core, number, sha, wait, codeowners, s
       } catch (error) {
         if (!/current attempt|already running|in progress/i.test(error.message)) {
           if (![403, 422].includes(error.status)) throw error;
-          await post(github, context, core, number, sha, codeowners);
-          return;
+          throw stuck(`GitHub will not re-run guard job ${job.id} for #${number}: ${error.message}`);
         }
       }
     }
@@ -404,8 +386,7 @@ async function refresh({ github, context, core, number, sha, wait, codeowners, s
       return;
     }
     if (now() >= deadline) {
-      core.warning(`Guard run ${run.id} for #${number} did not settle; the next sweep revisits it.`);
-      return;
+      throw new Error(`guard run ${run.id} for #${number} did not settle; run this workflow again`);
     }
     await sleep(RERUN_POLL_MS);
   }
@@ -429,37 +410,68 @@ async function guardChangedAt(github, context) {
 }
 
 // Entry point of self-merge-guard-rerun.yml. A relay run means a review
-// changed, so its head is always refreshed; a CI run or the sweep refreshes
-// only heads `needsGuard` selects.
-async function rerun({ github, context, core, codeowners = readCodeowners(),
-  sleep = ms => new Promise(r => setTimeout(r, ms)), now = Date.now }) {
-  const opts = { github, context, core, codeowners, sleep, now };
+// changed, so its head is always refreshed; a CI run, a CodeRabbit comment or
+// the sweep refreshes only heads `needsGuard` selects. A manual run also
+// refreshes every open lane PR, since resolving a thread changes no time it
+// reads.
+async function rerun({ github, context, core, sleep = ms => new Promise(r => setTimeout(r, ms)), now = Date.now }) {
+  const opts = { github, context, core, sleep, now };
+  const end = now() + SWEEP_BUDGET_MS;
+  const { issue } = context.payload;
+  // Only the lane reads CodeRabbit's summary.
+  if (issue && (issue.state !== 'open' || !inLane(issue.user.login, issue.labels.map(l => l.name)))) {
+    core.info(`#${issue.number} is not an open self-merge lane PR.`);
+    return;
+  }
   const codeChangedAt = await guardChangedAt(github, context);
-  if (context.eventName === 'schedule') {
+  if (issue) {
+    const facts = await prFacts(github, context, issue.number);
+    if (!needsGuard({ ...facts, codeChangedAt })) {
+      core.info(`#${issue.number} has a current guard result at ${facts.headRefOid}.`);
+      return;
+    }
+    await warnIfStuck(core, refresh({ ...opts, number: issue.number, sha: facts.headRefOid, wait: true }));
+    return;
+  }
+  if (context.eventName === 'schedule' || context.eventName === 'workflow_dispatch') {
+    const manual = context.eventName === 'workflow_dispatch';
     const errors = [];
     for (const facts of await openPrFacts(github, context)) {
-      const reason = needsGuard({ ...facts, codeChangedAt });
+      const forced = manual && facts.lane && !facts.isDraft;
+      const reason = forced ? 'requested' : needsGuard({ ...facts, codeChangedAt });
       if (!reason) continue;
+      // A wait started now could outlast the job.
+      if (now() + (forced ? RERUN_DEADLINE_MS : 0) >= end) {
+        errors.push(`#${facts.number}: guard result ${reason}, skipped at the sweep deadline; run this workflow again`);
+        continue;
+      }
       core.info(`#${facts.number}: guard result ${reason} at ${facts.headRefOid}.`);
       try {
-        await refresh({ ...opts, number: facts.number, sha: facts.headRefOid, wait: false });
+        await refresh({ ...opts, number: facts.number, sha: facts.headRefOid, wait: forced, end });
       } catch (error) {
-        errors.push(`#${facts.number}: ${error.message}`);
+        // The scheduled sweep would report a stuck head every run; the PR
+        // itself already shows its stale or missing result.
+        if (error.stuck && !forced) core.info(error.message);
+        else errors.push(`#${facts.number}: ${error.message}`);
       }
     }
-    if (errors.length) core.setFailed(`Sweep failed for:\n- ${errors.join('\n- ')}`);
+    if (errors.length) {
+      await core.summary.addHeading('PRs not re-checked', 3).addList(errors).write();
+      core.setFailed(`Sweep failed for:\n- ${errors.join('\n- ')}`);
+    }
     return;
   }
   const { head_sha: sha, name } = context.payload.workflow_run;
+  const reviewed = name === RELAY_NAME;
   const prs = await github.paginate(github.rest.pulls.list, { ...context.repo, state: 'open', per_page: 100 });
   const matching = prs.filter(pr => pr.head.sha === sha);
   if (!matching.length) core.info(`No open PR has head ${sha}.`);
   for (const { number } of matching) {
-    if (name !== RELAY_NAME && !needsGuard({ ...await prFacts(github, context, number), codeChangedAt })) {
+    if (!reviewed && !needsGuard({ ...await prFacts(github, context, number), codeChangedAt })) {
       core.info(`#${number} has a current guard result at ${sha}.`);
       continue;
     }
-    await refresh({ ...opts, number, sha, wait: true });
+    await warnIfStuck(core, refresh({ ...opts, number, sha, wait: true }));
   }
 }
 
