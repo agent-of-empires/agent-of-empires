@@ -2298,6 +2298,33 @@ export async function installAcpAgent(sessionId: string): Promise<InstallAgentRe
   return payload as unknown as InstallAgentResponse;
 }
 
+/** Why an adapter install didn't finish; `retry` once the user can try again as is. */
+export interface InstallAdapterFailure {
+  message: string;
+  retry: boolean;
+}
+
+/**
+ * Install an Agent's pinned ACP adapter into aoe's data dir. Resolves to null once installed. On
+ * `elevation_required` the passphrase prompt opens and the failure asks for a retry.
+ */
+export async function installAgentAdapter(agent: string): Promise<InstallAdapterFailure | null> {
+  try {
+    const { ok, status, payload } = await send(`/api/acp/agents/${encodeURIComponent(agent)}/install`, {
+      method: "POST",
+    });
+    if (ok) return null;
+    const code = stringField(payload, "error");
+    if (code === "elevation_required") return { message: "Confirm your passphrase, then install again.", retry: true };
+    // A proxy can time out a long install that then finishes, and a failed npm run may be
+    // transient; trying again is cheap once the adapter is current.
+    const retry = code === "install_failed" || status === 502 || status === 504 || status === 524;
+    return { message: rawMessage(payload) || `Server returned ${status}`, retry };
+  } catch {
+    return { message: "Couldn't reach the server.", retry: true };
+  }
+}
+
 /** How to install a session's ACP adapter, from `GET /acp/install-info`. */
 export interface AgentInstallInfo {
   agent: string;

@@ -342,9 +342,178 @@ pub async fn install_agent(
     .into_response()
 }
 
+#[derive(Serialize)]
+pub struct InstallAdapterResponse {
+    pub agent: String,
+    pub adapter: String,
+}
+
+/// `POST /api/acp/agents/{agent}/install`: install an Agent's pinned ACP adapter
+/// into the app dir, as `aoe acp doctor --fix --adapter` does: `npm ci` from aoe's
+/// own lockfile, downloading Node first when none fits. Nothing global changes,
+/// so unlike `install-agent` it needs no `acp.allow_agent_install`. Elevated.
+pub async fn install_adapter(
+    State(state): State<Arc<AppState>>,
+    Path(agent): Path<String>,
+) -> impl IntoResponse {
+    if let Some(resp) = crate::server::api::read_only_block(&state) {
+        return resp;
+    }
+    if state.cityhall_mode {
+        return crate::server::api::cityhall_response();
+    }
+    if !crate::acp::agent_policy::AgentPolicy::load().allows(&agent) {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "agent_not_allowed",
+            format!("Structured view isn't allowed for `{agent}` on this machine."),
+        );
+    }
+    let command = match state.acp_supervisor.resolve_agent(&agent).await {
+        Ok(spec) => spec.command,
+        Err(e) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "agent_resolve_failed",
+                format!("could not resolve agent `{agent}`: {e}"),
+            );
+        }
+    };
+    let Some(adapter) = std::path::Path::new(&command)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(crate::acp::adapters::lookup)
+        .map(|a| a.binary)
+    else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "not_installable",
+            format!("`{agent}`'s adapter isn't one aoe can install."),
+        );
+    };
+    let app_dir = match crate::session::get_app_dir() {
+        Ok(dir) => dir,
+        Err(e) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "app_dir_unavailable",
+                e.to_string(),
+            );
+        }
+    };
+    let _install_guard = INSTALL_LOCK.lock().await;
+    let probe_dir = app_dir.clone();
+    let resolved = tokio::task::spawn_blocking(move || {
+        let sources = crate::acp::adapters::ships_sources(adapter);
+        crate::acp::node::resolve_for("", &probe_dir, sources)
+    })
+    .await
+    .unwrap_or_else(|e| Err(std::io::Error::other(e).into()));
+    let node = match resolved {
+        Ok(node) => node,
+        Err(
+            crate::acp::node::NodeError::NoNode(_) | crate::acp::node::NodeError::TooOld { .. },
+        ) => match crate::acp::node::download(&app_dir).await {
+            Ok(node) => node,
+            Err(e) => {
+                return api_error(
+                    StatusCode::BAD_GATEWAY,
+                    "node_download_failed",
+                    format!("Couldn't download Node: {e}"),
+                );
+            }
+        },
+        Err(e) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "node_unavailable",
+                e.to_string(),
+            );
+        }
+    };
+    let dir = app_dir.clone();
+    let installed =
+        tokio::task::spawn_blocking(move || crate::acp::adapters::install(&dir, &node, adapter))
+            .await;
+    match installed {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "install_failed",
+                format!("{e}. npm's output is in the aoe log (`aoe logs`)."),
+            );
+        }
+        Err(e) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "install_failed",
+                e.to_string(),
+            );
+        }
+    }
+    for id in state
+        .acp_supervisor
+        .incompatible_sessions_for_binary(&command)
+        .await
+    {
+        state.acp_supervisor.request_respawn(&id);
+    }
+    Json(InstallAdapterResponse {
+        agent,
+        adapter: adapter.to_string(),
+    })
+    .into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Refusals come before any install: read-only, CityHall, an unknown Agent,
+    /// and an adapter aoe doesn't pin.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn install_adapter_refuses_before_running_npm() {
+        let _guard = crate::session::test_support::isolate_app_dir();
+        use crate::server::test_support::*;
+        for (state, agent, status, code) in [
+            (
+                build_test_app_state_configured(vec![], |s| s.read_only = true),
+                "claude",
+                StatusCode::FORBIDDEN,
+                "read_only",
+            ),
+            (
+                build_test_app_state_cityhall(vec![]),
+                "claude",
+                StatusCode::FORBIDDEN,
+                "cityhall_mode",
+            ),
+            (
+                build_test_app_state(vec![]),
+                "no-such-agent",
+                StatusCode::BAD_REQUEST,
+                "agent_resolve_failed",
+            ),
+            (
+                build_test_app_state(vec![]),
+                "opencode",
+                StatusCode::BAD_REQUEST,
+                "not_installable",
+            ),
+        ] {
+            let resp = install_adapter(State(state), Path(agent.to_string()))
+                .await
+                .into_response();
+            assert_eq!(resp.status(), status, "{agent} {code}");
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 16)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["error"], code, "{agent}");
+        }
+    }
 
     /// The banner's install command and Agent name come from the session's
     /// resolved adapter, not the session's tool or a hardcoded Claude package.
