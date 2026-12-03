@@ -381,15 +381,22 @@ export function useAcpConnection(
         };
         ws.onmessage = (ev) => {
           if (!isCurrentDial()) return;
+          let data: ServerMessage;
           try {
-            const data = JSON.parse(ev.data) as ServerMessage;
-            if (!opened) {
-              // A peer that sends anything but a matching hello is a different protocol; the close probes it.
-              if ("kind" in data && data.kind === "protocol" && data.version === RUNTIME_PROTOCOL_VERSION) markOpen();
-              else closeQuietly(ws);
-              return;
-            }
-            lastServerMsgRef.current = Date.now();
+            data = JSON.parse(ev.data) as ServerMessage;
+          } catch {
+            // An unparseable first frame is not a hello; later malformed frames are ignored.
+            if (!opened) closeQuietly(ws);
+            return;
+          }
+          if (!opened) {
+            // A peer that sends anything but a matching hello is a different protocol; the close probes it.
+            if ("kind" in data && data.kind === "protocol" && data.version === RUNTIME_PROTOCOL_VERSION) markOpen();
+            else closeQuietly(ws);
+            return;
+          }
+          lastServerMsgRef.current = Date.now();
+          try {
             handleMessage(data);
           } catch {
             // Ignore malformed frames.

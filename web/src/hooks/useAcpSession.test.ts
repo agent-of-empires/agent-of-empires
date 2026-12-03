@@ -146,6 +146,27 @@ describe("reconnect (#1130)", () => {
     expect(reload).toHaveBeenCalledTimes(1);
   });
 
+  it("refuses a peer whose first frame is not parseable", async () => {
+    sessionStorage.clear();
+    calls = installAcpFakes(({ url }) => (url === "/api/runtime" ? json({ protocol_version: 1 }) : undefined));
+    FakeWebSocket.closeFiresOnClose = true;
+    const reload = vi.fn();
+    vi.stubGlobal("location", { ...window.location, reload });
+    const { result } = render("sess-peer-malformed");
+    await flushAsync();
+    lastSocket().openRaw();
+    act(() => {
+      lastSocket().onmessage?.({ data: "not json" } as MessageEvent);
+    });
+    await flushAsync();
+    expect(result.current.status).not.toBe("open");
+    expect(result.current.hasEverOpened).toBe(false);
+    expect(result.current.state.backgroundTasks ?? []).toEqual([]);
+    expect(lastSocket().readyState).toBe(FakeWebSocket.CLOSED);
+    expect(calls.filter((c) => c.url === "/api/runtime")).toHaveLength(1);
+    expect(reload).toHaveBeenCalledTimes(1);
+  });
+
   it("applies frames only after a matching hello", async () => {
     const { result } = render("sess-peer-match");
     await flushAsync();
