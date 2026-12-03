@@ -1,7 +1,8 @@
 //! Migration v002: seed the shared sandbox directories from the legacy named
 //! Docker volumes that used to hold agent auth. Files already present in a
 //! sandbox dir win, so a dir `sync_agent_config` has populated is safe. An
-//! import that lands after v027 also seeds each private store the same way.
+//! import that lands after v027 also seeds each private store, with the root
+//! files only, as v027 does.
 //! The volumes are left in place for the user to remove.
 //!
 //! Without a `docker` binary there is nothing to import. A `docker info` that
@@ -176,14 +177,20 @@ fn extract_volume_to_temp(
 /// This preserves any files that sync_agent_config has already placed. An
 /// empty file is the mountpoint a store keeps for a shared credential and is
 /// filled. Stores are container-writable, so a link in dest is never followed.
-fn merge_into(src: &Path, dest: &Path) -> Result<u32> {
+/// With `files_only`, as v027 overlays a shared root, directories and links in
+/// src are skipped.
+fn merge_into(src: &Path, dest: &Path, files_only: bool) -> Result<u32> {
     std::fs::create_dir_all(dest)?;
     let mut count = 0;
 
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
         let target = dest.join(entry.file_name());
-        let metadata = match std::fs::metadata(entry.path()) {
+        let metadata = match if files_only {
+            std::fs::symlink_metadata(entry.path())
+        } else {
+            std::fs::metadata(entry.path())
+        } {
             Ok(m) => m,
             Err(_) => continue,
         };
@@ -195,8 +202,11 @@ fn merge_into(src: &Path, dest: &Path) -> Result<u32> {
             continue;
         }
 
+        if files_only && !metadata.is_file() {
+            continue;
+        }
         if metadata.is_dir() {
-            count += merge_into(&entry.path(), &target)?;
+            count += merge_into(&entry.path(), &target, false)?;
         } else if existing.is_none_or(|m| m.is_file() && m.len() == 0) {
             std::fs::copy(entry.path(), &target)?;
             count += 1;
@@ -343,7 +353,7 @@ fn import_volume(
 ) -> Result<()> {
     let tmp = extract_volume_to_temp(deadline, migration.volume_name, image)?;
     let sandbox_dir = home.join(migration.sandbox_rel);
-    let merged = merge_into(tmp.path(), &sandbox_dir)?;
+    let merged = merge_into(tmp.path(), &sandbox_dir, false)?;
     info!(
         "Merged {} new file(s) from volume {} into {}",
         merged,
@@ -351,7 +361,7 @@ fn import_volume(
         sandbox_dir.display()
     );
     for store in private_stores(&sandbox_dir)? {
-        merge_into(tmp.path(), &store)?;
+        merge_into(tmp.path(), &store, true)?;
     }
     Ok(())
 }
@@ -403,14 +413,14 @@ mod tests {
         std::fs::write(src.path().join("a/b/deep.txt"), "src deep").unwrap();
         std::fs::write(dest.path().join("both.txt"), "dest both").unwrap();
 
-        let count = merge_into(src.path(), dest.path()).unwrap();
+        let count = merge_into(src.path(), dest.path(), false).unwrap();
 
         assert_eq!(count, 2);
         let read = |p: &str| std::fs::read_to_string(dest.path().join(p)).unwrap();
         assert_eq!(read("new.txt"), "src new");
         assert_eq!(read("a/b/deep.txt"), "src deep");
         assert_eq!(read("both.txt"), "dest both");
-        assert_eq!(merge_into(src.path(), dest.path()).unwrap(), 0);
+        assert_eq!(merge_into(src.path(), dest.path(), false).unwrap(), 0);
     }
 
     /// Puts a fake `docker` running `body` first on PATH.
@@ -577,6 +587,45 @@ esac
         assert_eq!(read(&store.join("kept")), "user");
         assert_eq!(read(&root.join(".credentials.json")), "{}");
         assert!(!root.join("kept").exists(), "seeded the store root");
+    }
+
+    #[test]
+    #[serial]
+    fn a_late_import_seeds_private_stores_with_root_files_only() {
+        let app = TempDir::new().unwrap();
+        let (bin, home, _guard) = fake_volumes();
+        volume(
+            bin.path(),
+            "aoe-claude-auth",
+            &[
+                (".credentials.json", "token"),
+                ("history/s1.jsonl", "other"),
+            ],
+        );
+        let root = home.path().join(".claude/sandbox-v2");
+        let stores: Vec<_> = ["aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb"]
+            .iter()
+            .map(|id| root.join(id))
+            .collect();
+        for store in &stores {
+            std::fs::create_dir_all(store).unwrap();
+        }
+
+        run_in(app.path(), TEST_IMPORT, TEST_IMPORT).unwrap();
+
+        assert_eq!(marker(app.path()), None);
+        for store in &stores {
+            assert_eq!(
+                std::fs::read_to_string(store.join(".credentials.json")).unwrap(),
+                "token"
+            );
+            assert!(!store.join("history").exists(), "seeded a shared dir");
+        }
+        let shared = home.path().join(".claude/sandbox");
+        assert_eq!(
+            std::fs::read_to_string(shared.join("history/s1.jsonl")).unwrap(),
+            "other"
+        );
     }
 
     #[test]
