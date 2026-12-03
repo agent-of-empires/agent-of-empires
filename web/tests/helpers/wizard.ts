@@ -1,5 +1,6 @@
-// New-session wizard DSL, shared by mocked and live specs: one-line rows whose details open in
-// sub-panels. Queries scope to the modal because the app shell behind it owns colliding labels.
+// New-session wizard DSL, shared by mocked and live specs: a prompt with Project and Agent chips,
+// then one-line rows, whose details open in sub-panels. Queries scope to the modal because the app
+// shell behind it owns colliding labels.
 
 import { expect, type Locator, type Page, type Route } from "@playwright/test";
 import { sessionResponse } from "./sessions";
@@ -26,7 +27,7 @@ export async function openWizard(page: Page) {
   await expect(page.getByTestId("session-wizard")).toBeVisible();
 }
 
-/** Pick a recent or saved project by a substring of its path or name; opens the picker if needed. */
+/** Pick a recent or saved project by a substring of its path or name; opens the picker from its chip if needed. */
 export async function selectProject(page: Page, pathText: string) {
   const w = wizard(page);
   if (!(await w.getByRole("button", { name: "Done" }).isVisible())) await w.getByTestId("wizard-project-row").click();
@@ -49,11 +50,13 @@ export async function showMoreOptions(page: Page) {
 
 export type WizardPanel = "Profile" | "Project" | "Extra repos" | "Agent" | "Worktree" | "Sandbox";
 
-/** Open a row's sub-panel; Worktree and Sandbox open from their switch row's summary. */
+/** Open a chip's or row's sub-panel; Worktree and Sandbox open from their switch row's summary. */
 export async function openPanel(page: Page, panel: WizardPanel) {
   const w = wizard(page);
   if (panel !== "Project" && panel !== "Agent") await showMoreOptions(page);
-  if (panel === "Worktree" || panel === "Sandbox") {
+  if (panel === "Project" || panel === "Agent") {
+    await w.getByTestId(`wizard-${panel.toLowerCase()}-row`).click();
+  } else if (panel === "Worktree" || panel === "Sandbox") {
     await w.getByRole("button", { name: `Configure ${panel.toLowerCase()}` }).click();
   } else {
     await w

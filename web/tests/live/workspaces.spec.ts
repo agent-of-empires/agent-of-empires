@@ -146,6 +146,7 @@ test("wizard starts a one-repo workspace from the setting, and attaching does no
   await page.goto(serve.baseUrl);
   await page.getByRole("button", { name: "New session", exact: true }).first().click();
   const wizard = page.getByTestId("session-wizard");
+  await wizard.getByTestId("wizard-project-row").click();
   await wizard.getByRole("option").filter({ hasText: "backend" }).click();
   await showMoreOptions(page);
   await wizard.getByPlaceholder("Auto-generated if empty").fill("solo");

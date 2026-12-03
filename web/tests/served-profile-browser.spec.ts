@@ -142,7 +142,7 @@ test("a failed about hides write actions behind a Retry notice, then the wizard 
   await openWizard(page);
   const w = wizard(page);
   await expect(w.getByRole("button", { name: "Retry server profile" })).toHaveCount(0);
-  // With no project chosen yet, the wizard opens on its project picker.
+  await openPanel(page, "Project");
   await w.getByRole("button", { name: "Recent", exact: true }).click();
   await selectProject(page, "/tmp/example");
   await openPanel(page, "Extra repos");
@@ -244,6 +244,7 @@ for (const origin of ["session", "profiles"] as const) {
     recordWizardReads = true;
     await openWizard(page);
     const w = wizard(page);
+    await openPanel(page, "Project");
     await w.getByRole("button", { name: "Scratch", exact: true }).click();
     await setTitle(page, "rename-dirty-title");
     await w.getByRole("switch", { name: "Yolo mode" }).click();
@@ -258,7 +259,7 @@ for (const origin of ["session", "profiles"] as const) {
     await openPanel(page, "Project");
     await w.getByRole("button", { name: "Recent", exact: true }).click();
     await selectProject(page, "/tmp/example");
-    await expect(w.getByTestId("wizard-project-row")).toContainText("/tmp/example");
+    await expect(w.getByTestId("wizard-project-row")).toHaveAttribute("title", "/tmp/example");
     await expect(w.getByRole("button", { name: /Launch session/ })).toBeEnabled();
     await w.getByRole("button", { name: /Launch session/ }).click();
     await expect.poll(() => created.length).toBe(1);

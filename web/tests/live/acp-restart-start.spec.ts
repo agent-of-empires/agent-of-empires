@@ -34,6 +34,7 @@ test("Restart on the startup line replaces a start stuck in session/new, again i
   await page.goto(serve.baseUrl);
   await page.getByRole("button", { name: "New session", exact: true }).first().click();
   const wizard = page.getByTestId("session-wizard");
+  await wizard.getByTestId("wizard-project-row").click();
   await wizard.getByRole("button", { name: "Scratch", exact: true }).click();
   await expect(wizard.getByRole("radio", { name: "Structured view" })).toBeChecked({ timeout: 10_000 });
   await wizard.getByRole("button", { name: /Launch session/ }).click();
