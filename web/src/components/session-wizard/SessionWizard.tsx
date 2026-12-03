@@ -1417,6 +1417,8 @@ export function SessionWizard({
     ((!!state.failure && failureFields(state.failure).some((f) => f !== "path")) ||
       (d.sandboxEnabled && state.dockerChecked && !!sandboxBlocked) ||
       (d.useWorktree && !!worktreeBlocked) ||
+      // Structured view is one click away, so first-run users see the offer.
+      (structuredBlocked === "adapter_missing" && canFixStructuredView && selectedAgent?.acp_installable === true) ||
       agentsStatus === "missing");
   if (needsHiddenRow !== hiddenRowNeeded) {
     setHiddenRowNeeded(needsHiddenRow);
@@ -1656,6 +1658,7 @@ export function SessionWizard({
                     block={structuredBlocked}
                     name={selectedAgent?.display_name ?? d.tool}
                     installCommand={selectedAgent?.acp_install_command}
+                    installable={selectedAgent?.acp_installable === true}
                     canFix={canFixStructuredView}
                     onOpenSettings={() => {
                       onClose();

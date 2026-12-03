@@ -571,9 +571,16 @@ describe("SessionWizard rows", () => {
     const npm = "npm install -g @agentclientprotocol/claude-agent-acp@latest";
     vi.mocked(fetchProfileAgents)
       .mockResolvedValueOnce([
-        agent("claude", { display_name: "Claude Code", acp_create_ready: false, acp_install_command: npm }),
+        agent("claude", {
+          display_name: "Claude Code",
+          acp_create_ready: false,
+          acp_install_command: npm,
+          acp_installable: true,
+        }),
       ])
       .mockResolvedValueOnce([agent("claude", { display_name: "Claude Code", acp_install_command: npm })]);
+    // Folded, as on a first visit: the offer unfolds More options by itself.
+    localStorage.removeItem(MORE_OPTIONS_KEY);
     renderWizard({ path: "/tmp/proj", tool: "claude" }, "default", true);
     fireEvent.click(await screen.findByRole("button", { name: "Install it" }));
     await waitFor(() => expect(viewSwitch().disabled).toBe(false));

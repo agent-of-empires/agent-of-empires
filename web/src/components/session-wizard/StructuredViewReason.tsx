@@ -1,4 +1,5 @@
 import { useState } from "react";
+import type { InstallAdapterFailure } from "../../lib/api";
 import type { StructuredBlock } from "../../lib/acpCapableTools";
 import { CommandBlock } from "../acp/RecoveryActionRow";
 import { splitInstallHint } from "../acp/adapterRecovery";
@@ -10,6 +11,7 @@ export function StructuredViewReason({
   block,
   name,
   installCommand,
+  installable = false,
   canFix,
   onOpenSettings,
   onInstall,
@@ -18,16 +20,17 @@ export function StructuredViewReason({
   /** The Agent as copy names it. */
   name: string;
   installCommand?: string;
+  /** aoe pins this adapter and can install it, so Install it is offered. */
+  installable?: boolean;
   /** False on read-only and CityHall dashboards. */
   canFix: boolean;
   onOpenSettings: () => void;
-  /** Installs the adapter on the host; resolves to an error sentence, or null once installed. */
-  onInstall?: () => Promise<string | null>;
+  /** Installs the adapter; resolves to null once installed. */
+  onInstall?: () => Promise<InstallAdapterFailure | null>;
 }) {
   const [showInstall, setShowInstall] = useState(false);
   const [installing, setInstalling] = useState(false);
-  const [installError, setInstallError] = useState<string | null>(null);
-  const npm = !!installCommand?.startsWith("npm install");
+  const [installError, setInstallError] = useState<InstallAdapterFailure | null>(null);
   const install = async () => {
     if (!onInstall) return;
     setInstalling(true);
@@ -47,7 +50,7 @@ export function StructuredViewReason({
     // `agent_acp_cmd` is local_only, so the dashboard's Settings can't show it.
     if (block === "no_command")
       return <span>Set one in the terminal app's Settings, under Agents › Use in Structured view.</span>;
-    if (block === "adapter_missing" && npm && onInstall && !installError)
+    if (block === "adapter_missing" && installable && onInstall && (!installError || installError.retry))
       return (
         <button
           type="button"
@@ -81,7 +84,7 @@ export function StructuredViewReason({
       </span>
       {installError && (
         <p role="alert" className="text-status-error">
-          {installError}
+          {installError.message}
         </p>
       )}
       {canFix && block === "adapter_missing" && showInstall && installCommand && (

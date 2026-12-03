@@ -1409,14 +1409,17 @@ describe("installAcpAgent", () => {
 
 describe("installAgentAdapter", () => {
   it.each([
-    ["success", json({ success: true }), null],
-    ["passphrase", json({ error: "elevation_required" }, 403), "Confirm your passphrase, then try again."],
-    ["refusal", json({ error: "not_npm_installable", message: "Can't." }, 400), "Can't."],
-    ["npm failure", json({ success: false, stderr: "warn\nEACCES: denied\n" }), "npm failed: EACCES: denied"],
-    ["silent npm failure", json({ success: false, stderr: "" }), "npm failed."],
+    ["success", json({ agent: "claude", adapter: "claude-agent-acp" }), null],
+    [
+      "passphrase",
+      json({ error: "elevation_required" }, 403),
+      { message: "Confirm your passphrase, then install again.", retry: true },
+    ],
+    ["refusal", json({ error: "not_installable", message: "Can't." }, 400), { message: "Can't.", retry: false }],
+    ["silent refusal", new Response("", { status: 500 }), { message: "Server returned 500", retry: false }],
   ])("maps %s", async (_name, response, expected) => {
     fetchSpy.mockResolvedValueOnce(response);
-    expect(await api.installAgentAdapter("my agent")).toBe(expected);
+    expect(await api.installAgentAdapter("my agent")).toEqual(expected);
     expect(lastCall()).toMatchObject({ url: "/api/acp/agents/my%20agent/install", init: { method: "POST" } });
   });
 });
