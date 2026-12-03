@@ -2963,7 +2963,7 @@ impl SessionService {
     }
 
     /// Per-session ordering for mirrored queue writes.
-    async fn persist_lock(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    pub(crate) async fn persist_lock(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
         {
             let guard = self.persist_locks.read().await;
             if let Some(lock) = guard.get(id) {

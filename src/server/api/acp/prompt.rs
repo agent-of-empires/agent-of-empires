@@ -779,10 +779,20 @@ pub async fn acp_prompt_diff_comments(
         false,
         crate::daemon::PromptOrigin::Dashboard,
     );
-    let text = state
-        .session_service
-        .with_default_instructions(&id, &req.assembled_markdown, journaled, eligible)
-        .await;
+    // Spawned before any await, so a dropped request cannot skip the claim.
+    let claim = tokio::spawn({
+        let service = Arc::clone(&state.session_service);
+        let (id, markdown) = (id.clone(), req.assembled_markdown.clone());
+        async move {
+            service
+                .with_default_instructions(&id, &markdown, journaled, eligible)
+                .await
+        }
+    });
+    // Only a panic in the claim task fails the join; send the raw text.
+    let text = claim
+        .await
+        .unwrap_or_else(|_| req.assembled_markdown.clone());
     match state
         .acp_supervisor
         .send_prompt(&id, &text, &req.assembled_markdown, &[])

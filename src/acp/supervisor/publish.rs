@@ -251,7 +251,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         assembled_markdown: String,
     ) -> bool {
         let _admission = super::lock_recover(&self.lifecycle).note_admission(session_id);
-        super::publish_next_persisted(
+        let journaled = super::publish_next_persisted(
             self.sink.as_ref(),
             &self.next_seqs,
             session_id,
@@ -263,7 +263,10 @@ impl<S: BroadcastSink> Supervisor<S> {
                 assembled_markdown,
             },
         )
-        .1
+        .1;
+        #[cfg(test)]
+        self.pass_prompt_publish_gate().await;
+        journaled
     }
 
     /// The session's agent profile, read from its worker or registry record. A session with

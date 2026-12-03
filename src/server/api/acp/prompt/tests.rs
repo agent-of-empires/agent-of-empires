@@ -1436,6 +1436,82 @@ async fn diff_comments_unjournaled_send_raw_and_consume_the_default_instructions
     assert_eq!(*prompts.lock().unwrap(), ["review this"]);
 }
 
+/// A diff-comments request dropped after publishing and while its claim write
+/// is parked still claims, so the next prompt stays raw.
+#[tokio::test]
+#[serial_test::serial]
+async fn diff_comments_dropped_after_publish_still_claim_the_default_instructions() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    crate::session::config::update_config(|c| {
+        c.session.default_instructions = Some("Be terse.".into());
+    })
+    .unwrap();
+    let id = "sess-diff-dropped".to_string();
+    let state = structured_state(&id, true).await;
+    let storage = crate::session::Storage::new_unwatched("default").unwrap();
+    storage
+        .update(|instances, _| {
+            instances.push(structured_instance(&id, true));
+            Ok(())
+        })
+        .unwrap();
+    let prompts = state
+        .acp_supervisor
+        .test_insert_worker_prompt_recording(&id)
+        .await;
+    let published_gate = Arc::new(tokio::sync::Barrier::new(2));
+    state
+        .acp_supervisor
+        .test_gate_prompt_publish(Arc::clone(&published_gate));
+    let handler = tokio::spawn({
+        let (state, id) = (Arc::clone(&state), id.clone());
+        async move {
+            acp_prompt_diff_comments(State(state), Path(id), diff_req("review this"))
+                .await
+                .into_response()
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(10), published_gate.wait())
+        .await
+        .unwrap();
+    // The handler's own writes are done; holding the persist lock parks the
+    // claim before its write starts.
+    let persist_lock = state.session_service.persist_lock(&id).await;
+    let held = Arc::clone(&persist_lock).lock_owned().await;
+    tokio::time::timeout(Duration::from_secs(10), published_gate.wait())
+        .await
+        .unwrap();
+    // The map, `persist_lock` and `held`, plus the parked claim's clone.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while Arc::strong_count(&persist_lock) < 4 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the claim waits on the persist lock");
+    handler.abort();
+    assert!(handler.await.unwrap_err().is_cancelled());
+
+    drop(held);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !storage.load().unwrap()[0].default_instructions_sent {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the claim lands on disk");
+    *state.session_service.instances.write().await = storage.load().unwrap();
+    assert_eq!(
+        state
+            .session_service
+            .with_default_instructions(&id, "two", true, true)
+            .await,
+        "two"
+    );
+    state.acp_supervisor.test_flush_worker_commands(&id).await;
+    assert!(prompts.lock().unwrap().is_empty());
+}
+
 /// Seed the rate-limit state a resume acts on: prompt A interrupted by a limit
 /// whose park window has already elapsed, the state the install reads.
 /// Backdated an hour, under the redelivery cap. `busy` adds a running turn,
