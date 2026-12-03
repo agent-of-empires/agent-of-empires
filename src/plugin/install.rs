@@ -1054,6 +1054,10 @@ fn settle_install(
             &p.id,
             &p.capabilities,
             &p.manifest_hash,
+            super::agent_integration::inherited_env_policy(
+                &p.id,
+                &p.fetched.manifest.agent_integrations,
+            ),
             p.dev,
         )?;
         write_lock(
@@ -1225,6 +1229,7 @@ struct Prepared {
     prior_grant: Option<CapabilityGrant>,
     capabilities: Vec<String>,
     manifest_hash: String,
+    env_policy: Option<String>,
     fingerprint: String,
     prior_fingerprint: Option<String>,
     prior_requested_ref: Option<String>,
@@ -1464,7 +1469,16 @@ async fn prepare_update(
         };
         let trust_downgrade = prior_trust == "featured" && !featured_verified;
 
+        let env_policy = super::agent_integration::inherited_env_policy(
+            id,
+            &fetched.manifest.agent_integrations,
+        );
+        let env_changed = prior_grant
+            .as_ref()
+            .is_some_and(|g| g.env_policy != env_policy);
+
         let needs_consent = (!capabilities.is_empty() && caps_changed)
+            || env_changed
             || build_changed
             || ui_changed
             || agents_changed
@@ -1482,6 +1496,7 @@ async fn prepare_update(
             prior_grant,
             capabilities,
             manifest_hash,
+            env_policy,
             fingerprint,
             prior_fingerprint,
             prior_requested_ref,
@@ -1610,6 +1625,7 @@ async fn update_with_consent(id: &str, mode: ConsentMode) -> Result<UpdateOutcom
                 Some(CapabilityGrant {
                     manifest_hash: prepared.manifest_hash.clone(),
                     capabilities: prepared.capabilities.clone(),
+                    env_policy: prepared.env_policy.clone(),
                     granted_at: crate::time::Timestamp::now(),
                 })
             } else {
@@ -1619,12 +1635,14 @@ async fn update_with_consent(id: &str, mode: ConsentMode) -> Result<UpdateOutcom
             Some(CapabilityGrant {
                 manifest_hash: prepared.manifest_hash.clone(),
                 capabilities: vec![],
+                env_policy: prepared.env_policy.clone(),
                 granted_at: crate::time::Timestamp::now(),
             })
         } else {
             prepared.prior_grant.clone().map(|g| CapabilityGrant {
                 manifest_hash: prepared.manifest_hash.clone(),
                 capabilities: g.capabilities,
+                env_policy: prepared.env_policy.clone(),
                 granted_at: g.granted_at,
             })
         })
@@ -1791,6 +1809,7 @@ pub async fn apply_update(
     let grant = Some(CapabilityGrant {
         manifest_hash: prepared.manifest_hash.clone(),
         capabilities: prepared.capabilities.clone(),
+        env_policy: prepared.env_policy.clone(),
         granted_at: crate::time::Timestamp::now(),
     });
     let node_env = apply_node_env(&prepared.fetched.manifest).await;
@@ -1874,6 +1893,9 @@ pub fn approve_installed(id: &str, expected_manifest_hash: &str) -> Result<()> {
     if consent.manifest_hash != expected_manifest_hash {
         bail!("{id} changed on disk since its disclosure was shown; review it again");
     }
+    let env_policy = super::registry().get(id).and_then(|plugin| {
+        super::agent_integration::inherited_env_policy(id, &plugin.manifest.agent_integrations)
+    });
     update_config(|config| {
         let Some(entry) = config.plugins.get_mut(id) else {
             bail!("{id} is not an installed external plugin");
@@ -1884,6 +1906,7 @@ pub fn approve_installed(id: &str, expected_manifest_hash: &str) -> Result<()> {
         entry.grant = Some(CapabilityGrant {
             manifest_hash: consent.manifest_hash.clone(),
             capabilities: consent.capabilities.clone(),
+            env_policy: env_policy.clone(),
             granted_at: crate::time::Timestamp::now(),
         });
         Ok(())
@@ -2853,6 +2876,7 @@ fn persist_install(
     id: &str,
     capabilities: &[String],
     manifest_hash: &str,
+    env_policy: Option<String>,
     dev: bool,
 ) -> Result<()> {
     update_config(|config| {
@@ -2865,6 +2889,7 @@ fn persist_install(
         entry.grant = Some(CapabilityGrant {
             manifest_hash: manifest_hash.to_string(),
             capabilities: capabilities.to_vec(),
+            env_policy,
             granted_at: crate::time::Timestamp::now(),
         });
     })
@@ -3031,7 +3056,8 @@ mod tests {
             } else {
                 std::fs::create_dir(&final_dir).unwrap();
                 std::fs::write(final_dir.join("payload"), b"old").unwrap();
-                persist_install(PUBLICATION_SOURCE, PUBLICATION_ID, &[], "old", false).unwrap();
+                persist_install(PUBLICATION_SOURCE, PUBLICATION_ID, &[], "old", None, false)
+                    .unwrap();
                 write_lock(PUBLICATION_ID, &fetched, "old", "unpinned").unwrap();
                 let prior = PriorMetadata::capture(PUBLICATION_ID).unwrap();
                 replace_and_build(
@@ -4827,6 +4853,7 @@ mod tests {
         let grant = CapabilityGrant {
             manifest_hash: approved.manifest_hash.clone(),
             capabilities: approved.capabilities.clone(),
+            env_policy: approved.env_policy.clone(),
             granted_at: crate::time::Timestamp::now(),
         };
         finish_update(approved, Some(grant), operation, provision)
@@ -4991,6 +5018,50 @@ mod tests {
             AcpEnv::default(),
             "raw manifest stays untouched"
         );
+    }
+
+    #[test]
+    fn grant_is_bound_to_the_inherited_env_of_a_takeover() {
+        use super::super::agent_integration::{inherited_env_digest, inherited_env_policy};
+        let mut inheriting = acp_integration();
+        inheriting.tool = "claude".into();
+        let acp = inheriting.acp.as_mut().unwrap();
+        acp.id = "claude".into();
+        acp.env = AcpEnv::default();
+        let mut manifest = PluginManifest::from_toml_str(
+            "id = \"aoe.claude\"\nname = \"C\"\nversion = \"1.0.0\"\napi_version = 28\n",
+        )
+        .unwrap();
+        manifest.agent_integrations = vec![inheriting];
+        let grant = |env_policy| CapabilityGrant {
+            manifest_hash: "sha256:abc".into(),
+            capabilities: vec![],
+            env_policy,
+            granted_at: crate::time::Timestamp::now(),
+        };
+        let covers = |g: &CapabilityGrant, m: &PluginManifest| {
+            super::super::registry::grant_covers(g, m, "sha256:abc")
+        };
+
+        let policy = inherited_env_policy("aoe.claude", &manifest.agent_integrations);
+        assert!(policy.is_some());
+        assert!(covers(&grant(policy), &manifest));
+
+        // Same manifest bytes, but the grant was approved under a narrower bundled env.
+        let mut narrower = crate::acp::AgentRegistry::builtin_env_for("claude").unwrap();
+        narrower.allowlist.pop();
+        let stale = inherited_env_digest(vec![("claude".into(), narrower)]);
+        assert!(!covers(&grant(stale), &manifest));
+        assert!(!covers(&grant(None), &manifest));
+
+        // No inheriting takeover: no policy, and a grant without one still covers.
+        manifest.agent_integrations = vec![acp_integration()];
+        assert_eq!(
+            inherited_env_policy("aoe.claude", &manifest.agent_integrations),
+            None
+        );
+        assert!(covers(&grant(None), &manifest));
+        assert!(!covers(&grant(Some("sha256:x".into())), &manifest));
     }
 
     #[test]

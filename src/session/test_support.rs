@@ -589,6 +589,7 @@ pub(crate) fn install_agent_plugin(id: &str, manifest: &str) {
                 grant: Some(crate::session::CapabilityGrant {
                     manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(manifest.as_bytes()),
                     capabilities,
+                    env_policy: None,
                     granted_at: crate::time::Timestamp::now(),
                 }),
                 ..crate::session::PluginConfig::default()

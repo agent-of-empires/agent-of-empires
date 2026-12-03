@@ -222,6 +222,9 @@ pub struct CapabilityGrant {
     /// The capabilities the user approved.
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// Digest of the bundled env the manifest's inheriting takeovers keep; `None` when it has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_policy: Option<String>,
     /// When the user approved the grant.
     pub granted_at: crate::time::Timestamp,
 }
