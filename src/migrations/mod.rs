@@ -80,6 +80,7 @@ mod v068_shared_sidebar_view;
 mod v069_shared_custom_order;
 mod v070_favorite_to_pin;
 mod v071_mcp_section;
+mod v072_live_attach_default;
 
 /// Fixtures shared by migrations that rewrite agent hook files.
 #[cfg(test)]
@@ -120,7 +121,7 @@ use anyhow::{Context, Result};
 use std::fs;
 use tracing::{debug, info};
 
-const CURRENT_VERSION: u32 = 71;
+const CURRENT_VERSION: u32 = 72;
 const VERSION_FILE: &str = ".schema_version";
 
 /// Version, log name, and the one-time transformation to run.
@@ -354,6 +355,7 @@ const MIGRATIONS: &[Migration] = &[
     (69, "shared_custom_order", v069_shared_custom_order::run),
     (70, "favorite_to_pin", v070_favorite_to_pin::run),
     (71, "mcp_section", v071_mcp_section::run),
+    (72, "live_attach_default", v072_live_attach_default::run),
 ];
 
 /// The data-schema version this build targets, i.e. the version every install
