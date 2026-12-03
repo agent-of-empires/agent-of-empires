@@ -40,7 +40,7 @@ curl -fsSL https://raw.githubusercontent.com/agent-of-empires/agent-of-empires/m
 brew install aoe
 ```
 
-Then run `aoe` for the terminal UI, or `aoe serve --open` for the web UI. Nix and
+Then run `aoe` for the terminal UI, or `aoe serve` for the web UI. Nix and
 source builds are covered in
 [Installation](https://www.agent-of-empires.com/docs/installation/).
 
