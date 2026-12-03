@@ -104,6 +104,8 @@ interface Props {
   onEditProjectSettings?: (group: SidebarGroup) => void;
   /** Saved projects with no live session. */
   savedProjects: RepoGroup[];
+  /** Any Project is registered, including ones the groups above already show. */
+  hasProjects?: boolean;
   onAddProject: () => void;
   onEditProject: (project: ProjectInfo) => void;
   onRemoveProject: (group: RepoGroup) => void;
@@ -552,6 +554,7 @@ export function WorkspaceSidebar(props: Props) {
             {(props.canManageProjects ?? true) && showProjects && (
               <ProjectsSection
                 projects={props.savedProjects}
+                hasProjects={props.hasProjects}
                 drawsRepoHeaders={isNested}
                 query={q}
                 readOnly={readOnly}

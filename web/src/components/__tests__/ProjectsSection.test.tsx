@@ -195,4 +195,9 @@ describe("ProjectsSection", () => {
       cleanup();
     }
   });
+
+  it("keeps Add when every registered Project is already shown above", () => {
+    renderSection({ projects: [], hasProjects: true });
+    expect(screen.getByTestId("sidebar-projects-add")).toBeTruthy();
+  });
 });
