@@ -447,7 +447,7 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
 
     let stop_request = state
         .acp_supervisor
-        .begin_stop_request(&id, "user_stopped", None, false)
+        .begin_restart_stop_request(&id, &restart)
         .await;
     let was_resuming = stop_request.cancelled_launch();
     // A running worker must finish its current submission before restart
