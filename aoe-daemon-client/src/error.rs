@@ -847,4 +847,116 @@ mod tests {
             )),
         );
     }
+
+    /// Every code; the count is checked against the enum declaration.
+    fn all_codes() -> Vec<ApiErrorCode> {
+        use ApiErrorCode::*;
+        let mut all = vec![
+            ReadOnly,
+            ElevationRequired,
+            AccessPolicyDenied,
+            CityhallMode,
+            LocalPluginSourceRequired,
+            PluginPreviewFailed,
+            PluginJobActive,
+            PluginAlreadyInstalled,
+            LifecycleLocked,
+            TrashIncomplete,
+            LifecycleSuperseded,
+            ProfileMismatch,
+            PendingTargetGone,
+            StartFailed,
+            SandboxMigrationDeferred,
+            SandboxMigrationFailed,
+            PurgeFailed,
+            TlsRequired,
+            RuntimeEpochMismatch,
+            ResumeFailed,
+            ManagedResumeRefused(ManagedResumeCause::ExecutionContextUnattested),
+            NoRevive,
+            CreationTrustChanged,
+            CreationCancelled,
+            CreationNotPending,
+            CreateHookFailed,
+            CreateOutcomeUnknown,
+            PinSelectionRefused,
+            PinNamespaceBusy,
+            OutcomeUnconfirmed,
+            WorkingDirMissing,
+            BranchNotFound,
+            AgentHooksNotApproved,
+            SmartRenameSkipped,
+            SmartRenameFailed,
+            SmartRenameTimeout,
+            GroupNotEmpty,
+            GroupSessionsRequired,
+            SessionNotRunning,
+            InputLineBusy,
+            SessionArchived,
+            SessionTrashed,
+            DiffBaseSuperseded,
+            AccountSwapUnavailable,
+            ModelPinned,
+            UnknownAgent,
+            ProviderPluginInactive,
+            ProviderCallUndeclared,
+            ProviderRequestTooLarge,
+            ProviderResponseTooLarge,
+            ProviderNoWorker,
+            ProviderWorkerGone,
+            ProviderTimeout,
+            ProviderSuperseded,
+            ProviderMethodNotFound,
+            ProviderRejected,
+            ProviderQueueFull,
+            WorktreeRestoreFailed,
+            InvalidSnoozeDuration,
+        ];
+        all.extend(TerminalSwitchReason::ALL.map(TerminalSwitchRefused));
+        let source = include_str!("error.rs");
+        let body = &source[source.find("pub enum ApiErrorCode {").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let declared = body
+            .lines()
+            .filter(|line| {
+                let Some(rest) = line.strip_prefix("    ") else {
+                    return false;
+                };
+                let name = rest.trim_start_matches(char::is_alphanumeric);
+                rest.starts_with(char::is_uppercase)
+                    && matches!(name.chars().next(), Some(',' | '(' | ' '))
+            })
+            .count();
+        // TerminalSwitchRefused is one declared variant carrying every reason.
+        assert_eq!(all.len() - TerminalSwitchReason::ALL.len() + 1, declared);
+        all
+    }
+
+    #[test]
+    fn every_error_code_round_trips_through_its_header_and_status() {
+        let all = all_codes();
+        let mut seen = std::collections::HashSet::new();
+        for code in all {
+            assert!(seen.insert(code.as_str()), "duplicate {}", code.as_str());
+            let mut headers = HeaderMap::new();
+            headers.insert(ERROR_CODE_HEADER, HeaderValue::from_static(code.as_str()));
+            assert_eq!(
+                ApiErrorCode::from_headers(code.status(), &headers, true),
+                Some(code),
+                "{}",
+                code.as_str()
+            );
+            let wrong = if code.status() == StatusCode::IM_A_TEAPOT {
+                StatusCode::OK
+            } else {
+                StatusCode::IM_A_TEAPOT
+            };
+            assert_eq!(
+                ApiErrorCode::from_headers(wrong, &headers, true),
+                None,
+                "{}",
+                code.as_str()
+            );
+        }
+    }
 }
