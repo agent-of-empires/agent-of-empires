@@ -103,7 +103,8 @@ export function ChipButton({
       data-testid={testId}
       title={title}
       autoFocus={autoFocus}
-      className={`inline-flex max-w-full min-h-11 md:min-h-8 items-center gap-1.5 rounded-lg border border-surface-700/60 bg-surface-800 px-3 md:px-2.5 text-[15px] md:text-sm font-mono text-text-primary cursor-pointer hover:bg-surface-700/60 transition-colors ${highlightClass(
+      // Plain :focus, since the form focuses a chip on open and browsers skip :focus-visible for that.
+      className={`inline-flex max-w-full min-h-11 md:min-h-8 items-center gap-1.5 rounded-lg border border-surface-700/60 bg-surface-800 px-3 md:px-2.5 text-[15px] md:text-sm font-mono text-text-primary cursor-pointer hover:bg-surface-700/60 focus:border-brand-600 transition-colors ${highlightClass(
         highlight,
       )}`}
     >
