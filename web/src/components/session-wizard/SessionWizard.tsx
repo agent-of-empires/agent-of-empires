@@ -1629,6 +1629,7 @@ export function SessionWizard({
       panelProps={{
         ref: panelRef,
         "data-testid": "session-wizard",
+        "data-no-bare-shortcuts": true,
         role: "dialog",
         "aria-modal": true,
         "aria-labelledby": "session-wizard-title",
