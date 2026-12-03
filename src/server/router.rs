@@ -88,6 +88,11 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             "/api/mcp/servers/{name}/drop",
             post(api::drop_mcp_server).layer(read_only.clone()),
         )
+        .route("/api/mcp/toggles", get(api::get_mcp_toggles))
+        .route(
+            "/api/mcp/toggles/{layer}",
+            put(api::put_mcp_toggle).layer(read_only.clone()),
+        )
         // Unified skills management surface (#3050).
         .route("/api/skills", get(api::list_skills).post(api::create_skill))
         // Static, so it wins over `/api/skills/{directory}` and a managed skill

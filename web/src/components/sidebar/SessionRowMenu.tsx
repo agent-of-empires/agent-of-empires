@@ -17,6 +17,7 @@ import {
   Pencil,
   Pin,
   Play,
+  Plug,
   Plus,
   ScrollText,
   SquareTerminal,
@@ -107,6 +108,7 @@ export interface SingleRowActions {
   stop: (sessionId: string) => void;
   start: (sessionId: string) => void;
   recreateContainer: (sessionId: string) => void;
+  mcpServers?: (sessionId: string) => void;
   notify: (preset: NotifyPreset) => void;
   pin: () => void;
   archive: () => void;
@@ -258,6 +260,12 @@ export function SingleRowMenuItems({
         label: "Switch account",
         testId: "sidebar-context-menu-switch-account",
         glyph: icon(UserRoundCog),
+        indent: true,
+      }),
+      item("mcpServers", {
+        label: "MCP servers",
+        testId: "sidebar-context-menu-mcp-servers",
+        glyph: icon(Plug),
         indent: true,
       }),
     ],

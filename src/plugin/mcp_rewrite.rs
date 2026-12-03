@@ -14,7 +14,9 @@ use crate::acp::mcp_rewrite::{
     McpRewriteContext, McpRewriter, RewriteError, RewriteFuture, Rewritten, METHOD,
 };
 use crate::plugin::host::PluginHost;
-use crate::plugin::mcp_serve::{plugin_entries, servers_for_session, ServedServer};
+use crate::plugin::mcp_serve::{
+    list_with, plugin_entries, servers_for_session, PluginListing, ServedServer, CALLBACK_TIMEOUT,
+};
 use crate::plugin::worker_call::WorkerCall;
 use crate::plugin::worker_requests::WorkerRef;
 use crate::server::daemon_endpoint::{plugin_route, DaemonEndpoint};
@@ -134,6 +136,15 @@ fn resolve_served(
     }
     for entry in entries {
         if let McpEntry::Serve { served } = &entry {
+            if !ctx
+                .toggles
+                .enabled(&crate::session::mcp::mcp_toggle::plugin_key(
+                    &served.plugin_id,
+                    &served.name,
+                ))
+            {
+                continue;
+            }
             let count = per_plugin.entry(served.plugin_id.clone()).or_default();
             if *count >= MCP_SERVE_MAX_PER_PLUGIN {
                 continue;
@@ -240,6 +251,22 @@ impl McpRewriter for PluginMcpRewriter {
                     .active()
                     .map(|p| (&p.manifest, p.manifest_hash.as_str())),
                 ctx,
+            )
+            .await
+        })
+    }
+
+    fn list_served<'a>(&'a self, ctx: &'a McpRewriteContext) -> BoxFuture<'a, Vec<PluginListing>> {
+        Box::pin(async move {
+            let registry = crate::plugin::registry();
+            let caller = self.host.as_deref().map(|h| h as &dyn WorkerCall);
+            list_with(
+                caller,
+                registry
+                    .active()
+                    .map(|p| (&p.manifest, p.manifest_hash.as_str())),
+                ctx,
+                CALLBACK_TIMEOUT,
             )
             .await
         })
@@ -498,6 +525,7 @@ mod tests {
             cwd: "/w".into(),
             plugin_served: Vec::new(),
             unreachable_notified: Vec::new(),
+            toggles: Default::default(),
         }
     }
 
@@ -951,6 +979,24 @@ mod tests {
             .map(|(plugin, _)| plugin.clone())
             .collect();
         assert_eq!(notified, ["acme.b"]);
+    }
+
+    #[test]
+    fn a_switched_off_hook_served_server_is_neither_minted_nor_reported_unreachable() {
+        let mut c = ctx();
+        c.toggles.global =
+            std::collections::BTreeMap::from([("plugin:acme.a/fs".to_string(), false)]);
+        let caller = FakeCaller::new(vec![]);
+        let entries = vec![
+            McpEntry::Serve {
+                served: ServedServer::new("acme.a", "fs".into(), false),
+            },
+            McpEntry::Server(stdio("keep")),
+        ];
+        let out = resolve_served(&caller, entries, None, &c);
+        assert_eq!(out.servers, [stdio("keep")]);
+        assert!(out.credentials.is_empty());
+        assert!(caller.serve_failures.lock().unwrap().is_empty());
     }
 
     fn http(name: &str, url: &str) -> ProjectMcpServer {

@@ -676,6 +676,105 @@ pub struct CreateProjectBody {
     pub overrides: crate::ProjectOverrides,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpToggleTarget {
+    Global,
+    Profile,
+    Project,
+    Session,
+}
+
+impl McpToggleTarget {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Global => "global",
+            Self::Profile => "profile",
+            Self::Project => "project",
+            Self::Session => "session",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpToggleLayer {
+    Session,
+    Project,
+    Profile,
+    Global,
+    Default,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpPluginListStatus {
+    Offered,
+    NoAnswer,
+    NotRunning,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpToggleList {
+    pub rows: Vec<McpToggleRow>,
+    pub plugins: Vec<McpPluginListing>,
+    #[serde(default)]
+    pub layers_unreadable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpPluginListing {
+    pub plugin_id: String,
+    pub status: McpPluginListStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpToggleRow {
+    pub key: String,
+    pub plugin_id: Option<String>,
+    #[serde(default)]
+    pub builtin: bool,
+    pub enabled: bool,
+    pub decided_by: McpToggleLayer,
+    pub shadowed_by: Option<String>,
+    pub unknown: bool,
+    pub plugin_status: Option<McpPluginListStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited: Option<McpToggleInherited>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpToggleInherited {
+    pub enabled: bool,
+    pub decided_by: McpToggleLayer,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct McpToggleQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpToggleWrite {
+    pub key: String,
+    /// Required; `null` resets the key to inherit.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct TerminalSize {
     pub cols: std::num::NonZeroU16,

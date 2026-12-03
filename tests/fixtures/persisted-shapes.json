@@ -151,7 +151,10 @@
         }
       },
       "mcp": {
-        "enabled": "boolean"
+        "enabled": "boolean",
+        "toggles": {
+          "docs": "boolean"
+        }
       },
       "plugins": {
         "aoe.web": {
@@ -517,6 +520,9 @@
         "at": "string",
         "generation": "number",
         "op": "string"
+      },
+      "mcp_toggles": {
+        "docs": "boolean"
       },
       "notify_on_error": "boolean",
       "notify_on_idle": "boolean",

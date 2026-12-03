@@ -20,7 +20,8 @@ use crate::server::session_credential::McpSessionSecret;
 use crate::session::mcp::project_mcp::{ProjectMcpServer, ProjectMcpTransport};
 
 const METHOD: &str = "mcp.session.servers";
-const CALLBACK_TIMEOUT: Duration = Duration::from_millis(5000);
+const LIST_METHOD: &str = "mcp.servers.list";
+pub(crate) const CALLBACK_TIMEOUT: Duration = Duration::from_millis(5000);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServedServer {
@@ -144,17 +145,7 @@ async fn servers_with_timeout<'a>(
     let Some(caller) = caller else {
         return Vec::new();
     };
-    let mut ids: Vec<(&str, &str)> = manifests
-        .filter(|(m, _)| m.runtime.is_some())
-        .filter(|(m, _)| {
-            m.capabilities
-                .iter()
-                .any(|c| c.as_str() == MCP_SERVE_CAPABILITY)
-        })
-        .map(|(m, hash)| (m.id.as_str(), hash))
-        .collect();
-    ids.sort_unstable();
-    ids.dedup_by_key(|(id, _)| *id);
+    let ids = serving_plugins(manifests);
 
     let replies = join_all(ids.iter().map(|&(plugin_id, manifest_hash)| {
         let worker = WorkerRef {
@@ -173,6 +164,13 @@ async fn servers_with_timeout<'a>(
         (&a.plugin_id, &a.name, &a.entry_key).cmp(&(&b.plugin_id, &b.name, &b.entry_key))
     });
 
+    served.retain(|s| {
+        ctx.toggles
+            .enabled(&crate::session::mcp::mcp_toggle::plugin_key(
+                &s.plugin_id,
+                &s.name,
+            ))
+    });
     let (served, losers) = drop_collisions(served);
     for (id, keys) in losers {
         caller.report_serve_failure(
@@ -186,10 +184,155 @@ async fn servers_with_timeout<'a>(
     served
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginListStatus {
+    Offered,
+    NoAnswer,
+    NotRunning,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginListing {
+    pub plugin_id: String,
+    pub status: PluginListStatus,
+    pub servers: Vec<ServedServer>,
+}
+
+fn listing_params(ctx: &McpRewriteContext) -> Value {
+    let mut params = context_params(ctx);
+    if ctx.session_id.is_empty() {
+        if let Some(map) = params.as_object_mut() {
+            map.remove("session_id");
+        }
+    }
+    params
+}
+
+pub async fn list_with<'a>(
+    caller: Option<&dyn WorkerCall>,
+    manifests: impl Iterator<Item = (&'a PluginManifest, &'a str)>,
+    ctx: &McpRewriteContext,
+    timeout: Duration,
+) -> Vec<PluginListing> {
+    let ids = serving_plugins(manifests);
+    let answers = join_all(ids.iter().map(|&(plugin_id, manifest_hash)| async move {
+        let Some(caller) = caller else {
+            return Err(PluginListStatus::NotRunning);
+        };
+        let worker = WorkerRef {
+            plugin_id,
+            manifest_hash,
+        };
+        let ticket = caller.new_ticket();
+        let reply = tokio::time::timeout(
+            timeout,
+            caller.call_as(
+                &ticket,
+                worker,
+                LIST_METHOD,
+                listing_params(ctx),
+                Duration::ZERO,
+                timeout,
+            ),
+        )
+        .await;
+        match reply {
+            Ok(Ok(value)) => parse_names(value)
+                .ok()
+                .filter(|entries| !entries.is_empty())
+                .ok_or(PluginListStatus::NoAnswer),
+            Ok(Err(WorkerRequestError::NoWorker)) => Err(PluginListStatus::NotRunning),
+            Ok(Err(_)) | Err(_) => Err(PluginListStatus::NoAnswer),
+        }
+    }))
+    .await;
+    let mut offered: Vec<ServedServer> = Vec::new();
+    let mut listings: Vec<PluginListing> = Vec::new();
+    for ((plugin_id, _), answer) in ids.iter().zip(answers) {
+        let status = match answer {
+            Ok(entries) => {
+                offered.extend(served_by_key(plugin_id, entries));
+                PluginListStatus::Offered
+            }
+            Err(status) => status,
+        };
+        listings.push(PluginListing {
+            plugin_id: plugin_id.to_string(),
+            status,
+            servers: Vec::new(),
+        });
+    }
+    offered.sort_by(|a, b| {
+        (&a.plugin_id, &a.name, &a.entry_key).cmp(&(&b.plugin_id, &b.name, &b.entry_key))
+    });
+    let (switched_off, on): (Vec<_>, Vec<_>) = offered.into_iter().partition(|s| {
+        !ctx.toggles
+            .enabled(&crate::session::mcp::mcp_toggle::plugin_key(
+                &s.plugin_id,
+                &s.name,
+            ))
+    });
+    let mut shown = drop_collisions(on).0;
+    shown.extend(switched_off);
+    shown.sort_by(|a, b| {
+        (&a.plugin_id, &a.name, &a.entry_key).cmp(&(&b.plugin_id, &b.name, &b.entry_key))
+    });
+    for served in shown {
+        if let Some(listing) = listings
+            .iter_mut()
+            .find(|l| l.plugin_id == served.plugin_id)
+        {
+            listing.servers.push(served);
+        }
+    }
+    listings
+}
+
+pub async fn list_plugin_servers(
+    agent: &str,
+    profile: Option<&str>,
+    cwd: Option<&std::path::Path>,
+    session: Option<&str>,
+    toggles: &crate::session::mcp::mcp_toggle::OwnedToggleLayers,
+) -> Vec<PluginListing> {
+    let ctx = McpRewriteContext {
+        session_id: session.unwrap_or_default().to_string(),
+        agent: agent.to_string(),
+        sandbox: None,
+        profile: profile.map(str::to_string),
+        cwd: cwd.map(Into::into).unwrap_or_default(),
+        plugin_served: Vec::new(),
+        unreachable_notified: Vec::new(),
+        toggles: toggles.clone(),
+    };
+    crate::acp::mcp_rewrite::listed_servers(&ctx).await
+}
+
+fn serving_plugins<'a>(
+    manifests: impl Iterator<Item = (&'a PluginManifest, &'a str)>,
+) -> Vec<(&'a str, &'a str)> {
+    let mut ids: Vec<(&str, &str)> = manifests
+        .filter(|(m, _)| m.runtime.is_some())
+        .filter(|(m, _)| {
+            m.capabilities
+                .iter()
+                .any(|c| c.as_str() == MCP_SERVE_CAPABILITY)
+        })
+        .map(|(m, hash)| (m.id.as_str(), hash))
+        .collect();
+    ids.sort_unstable();
+    ids.dedup_by_key(|(id, _)| *id);
+    ids
+}
+
 /// The plugin entries for a session, and the plugins told it cannot reach them.
 /// Workers are asked even without a route, so only plugins that offered servers are told.
-pub async fn session_plugin_entries(ctx: &McpRewriteContext) -> (Vec<PluginServed>, Vec<String>) {
-    let served = crate::acp::mcp_rewrite::served_servers(ctx).await;
+pub async fn session_plugin_entries(
+    ctx: &McpRewriteContext,
+    keep: impl Fn(&ServedServer) -> bool,
+) -> (Vec<PluginServed>, Vec<String>) {
+    let mut served = crate::acp::mcp_rewrite::served_servers(ctx).await;
+    served.retain(keep);
     let endpoint = crate::server::daemon_endpoint::daemon_endpoint();
     match plugin_route(endpoint.as_deref(), ctx.sandbox_socket()) {
         Ok((secret, route)) => (
@@ -369,6 +512,7 @@ pub(crate) mod test_support {
         /// Missing plugin: the call never resolves.
         replies: Mutex<HashMap<String, Reply>>,
         pub(crate) calls: Mutex<Vec<(String, Value)>>,
+        pub(crate) start_waits: Mutex<Vec<Duration>>,
         pub(crate) failures: Mutex<Vec<String>>,
         pub(crate) notices: Mutex<Vec<(String, String)>>,
     }
@@ -390,7 +534,7 @@ pub(crate) mod test_support {
             params: Value,
             _timeout: Duration,
         ) -> BoxFuture<'a, Reply> {
-            assert_eq!(method, "mcp.session.servers");
+            assert!(matches!(method, "mcp.session.servers" | "mcp.servers.list"));
             assert_eq!(worker.manifest_hash, "sha256:h");
             let plugin_id = worker.plugin_id;
             self.calls.lock().unwrap().push((plugin_id.into(), params));
@@ -401,19 +545,21 @@ pub(crate) mod test_support {
         }
 
         fn new_ticket(&self) -> CallTicket {
-            unreachable!()
+            CallTicket::new("h-test".into())
         }
 
         fn call_as<'a>(
             &'a self,
             _ticket: &'a CallTicket,
-            _worker: WorkerRef<'a>,
-            _method: &'a str,
-            _params: Value,
-            _start_wait: Duration,
-            _timeout: Duration,
+            worker: WorkerRef<'a>,
+            method: &'a str,
+            params: Value,
+            start_wait: Duration,
+            timeout: Duration,
         ) -> BoxFuture<'a, Reply> {
-            unreachable!()
+            assert_eq!(method, "mcp.servers.list");
+            self.start_waits.lock().unwrap().push(start_wait);
+            self.call(worker, method, params, timeout)
         }
 
         fn notify_sent<'a>(
@@ -474,6 +620,22 @@ pub(crate) mod test_support {
     impl ServingRewriter {
         pub(crate) fn new(replies: Vec<(&str, Reply)>, fail_hook: bool) -> std::sync::Arc<Self> {
             Self::build(replies, fail_hook, None)
+        }
+
+        pub(crate) fn with_silent(
+            replies: Vec<(&str, Reply)>,
+            silent: &[&str],
+        ) -> std::sync::Arc<Self> {
+            let mut rewriter = Self::build(replies, false, None);
+            std::sync::Arc::get_mut(&mut rewriter)
+                .unwrap()
+                .manifests
+                .extend(silent.iter().map(|id| manifest(id, true)));
+            rewriter
+        }
+
+        pub(crate) fn call_params(&self) -> Vec<(String, Value)> {
+            self.caller.calls.lock().unwrap().clone()
         }
 
         /// Like `new`, but the hook returns `edit(servers)` instead of the servers it got.
@@ -555,6 +717,18 @@ pub(crate) mod test_support {
             ))
         }
 
+        fn list_served<'a>(
+            &'a self,
+            ctx: &'a McpRewriteContext,
+        ) -> BoxFuture<'a, Vec<PluginListing>> {
+            Box::pin(list_with(
+                Some(&self.caller),
+                self.manifests.iter().map(|m| (m, "sha256:h")),
+                ctx,
+                CALLBACK_TIMEOUT,
+            ))
+        }
+
         fn report_serve_notice(&self, plugin_id: &str, message: &str) {
             self.caller.report_serve_notice(plugin_id, message);
         }
@@ -588,6 +762,7 @@ mod tests {
             cwd: "/w".into(),
             plugin_served: Vec::new(),
             unreachable_notified: Vec::new(),
+            toggles: Default::default(),
         }
     }
 
@@ -877,6 +1052,35 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_switched_off_winner_leaves_the_contested_key_to_the_next_plugin() {
+        let caller = FakeCaller::with(vec![
+            ("acme.a", Ok(json!([{"name": "docs", "prefix": false}]))),
+            ("acme.b", Ok(json!([{"name": "docs", "prefix": false}]))),
+        ]);
+        let ms = [manifest("acme.a", true), manifest("acme.b", true)];
+        let mut context = ctx(false);
+        context
+            .toggles
+            .global
+            .insert("plugin:acme.a/docs".into(), false);
+
+        let out = servers_with_timeout(
+            Some(&caller),
+            ms.iter().map(|m| (m, "sha256:h")),
+            &context,
+            CALLBACK_TIMEOUT,
+        )
+        .await;
+
+        let got: Vec<(&str, &str)> = out
+            .iter()
+            .map(|s| (s.plugin_id.as_str(), s.entry_key.as_str()))
+            .collect();
+        assert_eq!(got, [("acme.b", "docs")]);
+        assert!(caller.failures.lock().unwrap().is_empty());
+    }
+
     /// Each loser loses only the contested entry and is told once.
     #[tokio::test]
     async fn a_contested_key_goes_to_the_lowest_plugin_id() {
@@ -1158,5 +1362,230 @@ mod tests {
                 .await
                 .is_empty()
         );
+    }
+}
+
+#[cfg(test)]
+mod listing_tests {
+    use super::test_support::*;
+    use super::*;
+    use crate::acp::mcp_rewrite::test_support::SlotGuard;
+    use crate::plugin::worker_requests::CallTicket;
+    use serde_json::json;
+
+    fn ctx() -> McpRewriteContext {
+        McpRewriteContext {
+            session_id: String::new(),
+            agent: "claude".into(),
+            sandbox: None,
+            profile: Some("p".into()),
+            cwd: "/w".into(),
+            plugin_served: Vec::new(),
+            unreachable_notified: Vec::new(),
+            toggles: Default::default(),
+        }
+    }
+
+    fn listing(plugin_id: &str, status: PluginListStatus, names: &[&str]) -> PluginListing {
+        PluginListing {
+            plugin_id: plugin_id.into(),
+            status,
+            servers: names
+                .iter()
+                .map(|n| ServedServer::new(plugin_id, (*n).into(), true))
+                .collect(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_switched_off_winner_still_lists_and_frees_the_contested_key() {
+        let caller = FakeCaller::with(vec![
+            ("acme.a", Ok(json!([{"name": "docs", "prefix": false}]))),
+            ("acme.b", Ok(json!([{"name": "docs", "prefix": false}]))),
+        ]);
+        let ms = [manifest("acme.a", true), manifest("acme.b", true)];
+        let mut context = ctx();
+        context
+            .toggles
+            .global
+            .insert("plugin:acme.a/docs".into(), false);
+
+        let out = list_with(
+            Some(&caller),
+            ms.iter().map(|m| (m, "sha256:h")),
+            &context,
+            CALLBACK_TIMEOUT,
+        )
+        .await;
+
+        let listed: Vec<(&str, usize)> = out
+            .iter()
+            .map(|l| (l.plugin_id.as_str(), l.servers.len()))
+            .collect();
+        assert_eq!(listed, [("acme.a", 1), ("acme.b", 1)]);
+    }
+
+    #[tokio::test]
+    async fn list_plugin_servers_reports_each_plugin_answer_without_notifying() {
+        let caller = FakeCaller::with(vec![
+            ("acme.a", names(&["docs"])),
+            ("acme.b", names(&[])),
+            ("acme.c", Err(WorkerRequestError::MethodNotFound)),
+            ("acme.d", Err(WorkerRequestError::Rejected)),
+            ("acme.e", Ok(json!({"x": 1}))),
+            ("acme.f", Err(WorkerRequestError::NoWorker)),
+        ]);
+        let ms = [
+            manifest("acme.f", true),
+            manifest("acme.e", true),
+            manifest("acme.d", true),
+            manifest("acme.c", true),
+            manifest("acme.b", true),
+            manifest("acme.a", true),
+            manifest("acme.g", false),
+        ];
+        let out = list_with(
+            Some(&caller),
+            ms.iter().map(|m| (m, "sha256:h")),
+            &ctx(),
+            CALLBACK_TIMEOUT,
+        )
+        .await;
+        assert_eq!(
+            out,
+            [
+                listing("acme.a", PluginListStatus::Offered, &["docs"]),
+                listing("acme.b", PluginListStatus::NoAnswer, &[]),
+                listing("acme.c", PluginListStatus::NoAnswer, &[]),
+                listing("acme.d", PluginListStatus::NoAnswer, &[]),
+                listing("acme.e", PluginListStatus::NoAnswer, &[]),
+                listing("acme.f", PluginListStatus::NotRunning, &[]),
+            ]
+        );
+        assert!(caller.failures.lock().unwrap().is_empty());
+        assert_eq!(
+            *caller.start_waits.lock().unwrap(),
+            [Duration::ZERO; 6],
+            "listing never waits for a starting worker"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_plugin_servers_without_a_host_reads_not_running() {
+        let ms = [manifest("acme.a", true)];
+        let out = list_with(
+            None,
+            ms.iter().map(|m| (m, "sha256:h")),
+            &ctx(),
+            CALLBACK_TIMEOUT,
+        )
+        .await;
+        assert_eq!(out, [listing("acme.a", PluginListStatus::NotRunning, &[])]);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn list_plugin_servers_sends_a_synthetic_context() {
+        let rewriter = ServingRewriter::new(vec![("acme.a", names(&["docs"]))], false);
+        let _slot = SlotGuard::install(rewriter.clone());
+
+        let out = list_plugin_servers(
+            "claude",
+            Some("work"),
+            Some(std::path::Path::new("/repo")),
+            None,
+            &Default::default(),
+        )
+        .await;
+
+        assert_eq!(
+            out,
+            [listing("acme.a", PluginListStatus::Offered, &["docs"])]
+        );
+        assert_eq!(
+            rewriter.call_params(),
+            [(
+                "acme.a".to_string(),
+                json!({
+                    "agent": "claude",
+                    "sandboxed": false,
+                    "profile": "work",
+                    "cwd": "/repo",
+                })
+            )]
+        );
+        assert!(rewriter.skipped().is_empty());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn list_plugin_servers_carries_the_session_id() {
+        let rewriter = ServingRewriter::new(vec![("acme.a", names(&["docs"]))], false);
+        let _slot = SlotGuard::install(rewriter.clone());
+
+        list_plugin_servers("claude", None, None, Some("s1"), &Default::default()).await;
+
+        let params = rewriter.call_params();
+        assert_eq!(params[0].1["session_id"], "s1");
+        assert_eq!(params[0].1["profile"], Value::Null);
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial]
+    async fn list_plugin_servers_gives_up_on_a_silent_worker_at_the_callback_timeout() {
+        let rewriter = ServingRewriter::with_silent(vec![], &["acme.slow"]);
+        let _slot = SlotGuard::install(rewriter.clone());
+        let started = tokio::time::Instant::now();
+
+        let out =
+            list_plugin_servers("claude", Some("work"), None, None, &Default::default()).await;
+
+        assert_eq!(out, [listing("acme.slow", PluginListStatus::NoAnswer, &[])]);
+        assert!(started.elapsed() <= CALLBACK_TIMEOUT + Duration::from_millis(100));
+        assert!(rewriter.skipped().is_empty());
+    }
+
+    #[tokio::test]
+    async fn list_plugin_servers_reads_not_running_and_starts_no_worker() {
+        use crate::plugin::host::PluginHost;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let host = PluginHost::new(
+            tmp.path(),
+            "default",
+            None,
+            std::sync::Arc::new(crate::server::runtime::RuntimeWork::default()),
+        )
+        .unwrap();
+        let ms = [manifest("acme.a", true)];
+        let started = std::time::Instant::now();
+
+        let out = list_with(
+            Some(host.as_ref() as &dyn WorkerCall),
+            ms.iter().map(|m| (m, "sha256:h")),
+            &ctx(),
+            CALLBACK_TIMEOUT,
+        )
+        .await;
+
+        assert_eq!(out, [listing("acme.a", PluginListStatus::NotRunning, &[])]);
+        assert!(
+            started.elapsed() < CALLBACK_TIMEOUT,
+            "a missing worker is not waited for"
+        );
+        let probe = host
+            .request_worker_as(
+                &CallTicket::new(host.next_request_id()),
+                WorkerRef {
+                    plugin_id: "acme.a",
+                    manifest_hash: "sha256:h",
+                },
+                METHOD,
+                json!({}),
+                Duration::ZERO,
+                Duration::from_millis(10),
+            )
+            .await;
+        assert!(matches!(probe, Err(WorkerRequestError::NoWorker)));
     }
 }

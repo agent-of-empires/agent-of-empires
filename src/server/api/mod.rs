@@ -52,7 +52,7 @@ pub use log_level::{get_log_level, patch_log_level};
 pub use logs::get_logs;
 pub use mcp::{
     create_mcp_server, delete_mcp_server, drop_mcp_server, edit_mcp_server, get_mcp_servers,
-    keep_mcp_server, resolve_mcp_conflict,
+    get_mcp_toggles, keep_mcp_server, put_mcp_toggle, resolve_mcp_conflict,
 };
 pub use plugin_settings::resolve_options;
 pub use plugins::{
@@ -632,6 +632,7 @@ mod tests {
                 "drop_mcp_server",
                 "edit_mcp_server",
                 "keep_mcp_server",
+                "put_mcp_toggle",
                 "resolve_mcp_conflict",
             ],
         ),
@@ -2018,6 +2019,7 @@ mod tests {
             ("POST", "/api/mcp/servers/work/resolve"),
             ("POST", "/api/mcp/servers/work/keep"),
             ("POST", "/api/mcp/servers/work/drop"),
+            ("PUT", "/api/mcp/toggles/global"),
             ("PATCH", "/api/sessions/missing/group"),
             ("PUT", "/api/sessions/missing/file"),
             ("POST", "/api/sessions/missing/send"),

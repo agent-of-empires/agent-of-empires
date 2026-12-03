@@ -520,6 +520,7 @@ pub(super) const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
     ("POST", "/api/mcp/servers/{name}/drop"),
     ("POST", "/api/mcp/servers/{name}/keep"),
     ("POST", "/api/mcp/servers/{name}/resolve"),
+    ("PUT", "/api/mcp/toggles/{layer}"),
     // Skills mutations.
     ("POST", "/api/skills"),
     ("POST", "/api/skills/sync"),
@@ -2140,6 +2141,7 @@ mod tests {
         ("POST", "/api/mcp/servers/{name}/drop", Elevation::NotElevated, "{}"),
         ("POST", "/api/mcp/servers/{name}/keep", Elevation::NotElevated, "{}"),
         ("POST", "/api/mcp/servers/{name}/resolve", Elevation::NotElevated, "{}"),
+        ("PUT", "/api/mcp/toggles/{layer}", Elevation::Elevated, "{}"),
         ("POST", "/api/passkeys/register/finish", Elevation::Elevated, "{}"),
         ("POST", "/api/passkeys/register/start", Elevation::Elevated, "{}"),
         ("DELETE", "/api/passkeys/{id}", Elevation::Elevated, "{}"),

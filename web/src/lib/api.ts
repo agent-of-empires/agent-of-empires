@@ -3610,8 +3610,10 @@ export interface McpConflictView {
 
 export interface McpServersResponse {
   agent: string;
+  profile?: string | null;
   effective: McpServerView[];
   keptOnRemoval: McpServerView[];
+  disabled: McpServerView[];
   conflicts: McpConflictView[];
   driftPaused: boolean;
 }
@@ -3677,6 +3679,66 @@ export function updateMcpServer(name: string, input: McpServerInput): Promise<Mc
 
 export function deleteMcpServer(name: string): Promise<McpMutationResult> {
   return mcpMutation(`/api/mcp/servers/${encodeURIComponent(name)}`, "DELETE");
+}
+
+export type McpToggleLayer = "global" | "profile" | "project" | "session";
+
+export type McpPluginListStatus = "offered" | "no_answer" | "not_running";
+
+export interface McpToggleRow {
+  key: string;
+  plugin_id: string | null;
+  builtin?: boolean;
+  enabled: boolean;
+  decided_by: McpToggleLayer | "default";
+  shadowed_by: string | null;
+  unknown: boolean;
+  plugin_status: McpPluginListStatus | null;
+  inherited?: { enabled: boolean; decided_by: McpToggleLayer | "default" };
+}
+
+export interface McpToggleList {
+  rows: McpToggleRow[];
+  plugins: { plugin_id: string; status: McpPluginListStatus }[];
+  layers_unreadable: boolean;
+}
+
+export interface McpToggleTarget {
+  profile?: string;
+  project?: string;
+  session?: string;
+}
+
+export type McpToggleWriteResult = { ok: true } | { ok: false; code: string | null; message: string };
+
+export async function fetchMcpToggles(target: McpToggleTarget): Promise<McpToggleList | null> {
+  const query = new URLSearchParams(
+    Object.entries(target).filter((entry): entry is [string, string] => !!entry[1]),
+  ).toString();
+  const list = await fetchJson<Partial<McpToggleList> | null>(`/api/mcp/toggles${query ? `?${query}` : ""}`);
+  return list && Array.isArray(list.rows) && Array.isArray(list.plugins)
+    ? { rows: list.rows, plugins: list.plugins, layers_unreadable: list.layers_unreadable === true }
+    : null;
+}
+
+export async function setMcpToggle(
+  layer: McpToggleLayer,
+  key: string,
+  enabled: boolean | null,
+  target: McpToggleTarget,
+): Promise<McpToggleWriteResult> {
+  try {
+    const reply = await fetch(`/api/mcp/toggles/${layer}`, jsonInit("PUT", { key, enabled, ...target }));
+    if (reply.ok) return { ok: true };
+    const payload = (await reply.json().catch(() => null)) as Payload | null;
+    return {
+      ok: false,
+      code: reply.headers.get("aoe-error-code") ?? stringField(payload, "error") ?? null,
+      message: stringField(payload, "message") ?? `Server error (${reply.status})`,
+    };
+  } catch (e) {
+    return { ok: false, code: null, message: networkError(e) };
+  }
 }
 
 // --- Skills (#3050) ---
