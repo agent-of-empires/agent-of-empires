@@ -58,7 +58,10 @@ with the closed state or excluded label in `analysis`.
 Read the body and comments with
 `gh issue view <n> -R $REPO --json body,comments,labels,state,updatedAt`.
 Skip the issue, retiring its finding as step 1 does, if its `state` is not
-`OPEN` or its labels now include one that step 1 excludes. An issue is ready
+`OPEN` or its labels now include one that step 1 excludes. Skip and retire
+the same way an issue that describes a security vulnerability: it belongs in
+private reporting (`.github/SECURITY.md`), not in a finding or the digest.
+An issue is ready
 when all of these hold:
 
 1. **Problem**: current and expected behavior are stated.
