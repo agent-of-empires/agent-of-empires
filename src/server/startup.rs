@@ -993,23 +993,14 @@ pub(crate) async fn start_server(
             }
         }
 
-        if open_browser && !is_daemon {
-            if cfg!(feature = "web") {
-                // The gate refuses plaintext LAN and tailnet URLs, so open the loopback one.
-                let openable = if allow_plaintext_remote {
-                    labeled_urls.first()
-                } else {
-                    labeled_urls
-                        .iter()
-                        .find(|(kind, _)| *kind == IpKind::Loopback)
-                };
-                if let Some((_, url)) = openable {
-                    maybe_open_browser(url);
-                }
-            } else {
-                // Opening a browser on an API-only daemon lands on a 404.
-                eprintln!("--open ignored: this build has no dashboard bundle");
-            }
+        if let Some(url) = browser_url(
+            open_browser,
+            is_daemon,
+            cfg!(feature = "web"),
+            allow_plaintext_remote,
+            &labeled_urls,
+        ) {
+            maybe_open_browser(url);
         }
 
         // serve.url: primary URL on line 1 (unlabeled, backward-compatible with any `head
@@ -1650,10 +1641,32 @@ fn serve_plugin_socket(
     None
 }
 
+/// The startup URL to open, if any. An API-only build would land on a 404,
+/// and the gate refuses plaintext LAN and tailnet URLs, so only loopback opens
+/// unless plaintext remote is allowed.
+fn browser_url(
+    open: bool,
+    is_daemon: bool,
+    has_dashboard: bool,
+    allow_plaintext_remote: bool,
+    urls: &[(IpKind, String)],
+) -> Option<&str> {
+    if !open || is_daemon || !has_dashboard {
+        return None;
+    }
+    let mut candidates = urls.iter();
+    let chosen = if allow_plaintext_remote {
+        candidates.next()
+    } else {
+        candidates.find(|(kind, _)| *kind == IpKind::Loopback)
+    };
+    chosen.map(|(_, url)| url.as_str())
+}
+
 /// Launch the chosen browser URL without failing startup if it cannot open.
 pub(super) fn maybe_open_browser(url: &str) {
     if let Err(e) = crate::util::open_url::open_url(url) {
-        tracing::info!(target: "http.middleware", "--open skipped: {e}");
+        tracing::info!(target: "http.middleware", "browser open skipped: {e}");
     }
 }
 
@@ -1810,6 +1823,54 @@ fn record_daemon_endpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_url_opens_only_a_reachable_dashboard_url() {
+        let all = [
+            (IpKind::Tailscale, "http://ts/".to_string()),
+            (IpKind::Lan, "http://lan/".to_string()),
+            (IpKind::Loopback, "http://lo/".to_string()),
+        ];
+        let lan_only = [(IpKind::Lan, "http://lan/".to_string())];
+        type Case<'a> = (&'a str, [bool; 4], &'a [(IpKind, String)], Option<&'a str>);
+        // [open, is_daemon, has_dashboard, allow_plaintext_remote]
+        let cases: [Case; 7] = [
+            (
+                "default opens loopback",
+                [true, false, true, false],
+                &all,
+                Some("http://lo/"),
+            ),
+            (
+                "plaintext remote opens the first",
+                [true, false, true, true],
+                &all,
+                Some("http://ts/"),
+            ),
+            ("--no-open", [false, false, true, false], &all, None),
+            ("daemon child", [true, true, true, false], &all, None),
+            (
+                "no dashboard bundle",
+                [true, false, false, false],
+                &all,
+                None,
+            ),
+            (
+                "no loopback url",
+                [true, false, true, false],
+                &lan_only,
+                None,
+            ),
+            ("no urls", [true, false, true, true], &[], None),
+        ];
+        for (case, [open, daemon, dashboard, plaintext], urls, want) in cases {
+            assert_eq!(
+                browser_url(open, daemon, dashboard, plaintext, urls),
+                want,
+                "{case}"
+            );
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_tunnel_start_is_bounded_from_the_daemon_start_not_from_the_wait() {

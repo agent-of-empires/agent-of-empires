@@ -16,13 +16,13 @@ The dashboard ships in release binaries. Source builds need the `web` Cargo feat
 ## Starting the server
 
 ```bash
-aoe serve                       # Localhost only (default)
+aoe serve                       # Localhost only (default); opens the dashboard in your browser
 aoe serve --remote              # Remote over HTTPS (Tailscale Funnel, else Cloudflare quick tunnel)
 aoe serve --tailnet             # HTTPS at https://<machine>.<tailnet>.ts.net, reachable only inside your tailnet
 aoe serve --host 0.0.0.0        # LAN/VPN bind; plain-HTTP peers get 426 unless --dangerously-allow-plaintext-remote
 aoe serve --daemon              # Run in the background (--stop to stop it)
 aoe daemon start                # Same; also stop, status, restart
-aoe serve --open                # Open the URL in a browser when ready
+aoe serve --no-open             # Do not open a browser
 aoe serve --remote --read-only  # Monitor without sending keystrokes
 ```
 
@@ -34,7 +34,7 @@ Connections also replaces the home screen when the local Daemon answers but can'
 - **Restarting**: the restart is running, with its progress. `q` waits for it; `Ctrl+C` still quits.
 - **Restart failed**: the dialog shows the error, and `r` reconnects to check where the Daemon stands.
 
-The Daemon prints a URL carrying an auth token. Open it in a browser; the token becomes a cookie on first visit.
+The Daemon prints a URL carrying an auth token and opens it in your default browser; the token becomes a cookie on first visit.
 
 When a poll expires, the dashboard aborts its request and shows the server as
 unreachable while retaining the last session list and workspace order. A later
@@ -45,7 +45,7 @@ has none yet. A save acknowledgement alone does not
 clear a cancelled notification choice; it is reconciled against the
 affected session's canonical mutation result.
 
-`--open` is suppressed with `--daemon`, `--remote`, SSH without a forwarded `DISPLAY`, or a Linux/BSD host without a display server. `BROWSER` overrides that visibility check where the platform launcher supports it, not on macOS. Preview links use the same rules.
+The browser does not open with `--no-open`, `--daemon`, `--remote`, a build without the dashboard bundle, SSH without a forwarded `DISPLAY`, or a Linux/BSD host without a display server. `BROWSER` overrides that visibility check where the platform launcher supports it, not on macOS. Preview links use the same rules.
 
 ### Private API and recovery
 
