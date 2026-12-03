@@ -20,10 +20,10 @@ use crate::tui::app::Action;
 use crate::tui::dialogs::{
     builtin_commands, CommandPaletteDialog, ConfirmDialog, ContextMenuAction, ContextMenuDialog,
     DeleteDialogConfig, DialogResult, GroupDeleteOptions, GroupDeleteOptionsDialog,
-    HooksInstallDialog, InfoDialog, IntroOutcome, NewSessionData, NewSessionDialog, NoAgentsAction,
+    HooksInstallDialog, InfoDialog, NewSessionData, NewSessionDialog, NoAgentsAction,
     PaletteAction, PaletteCommand, PaletteGroup, Pick, ProfilePickerAction, ProjectsDialog,
-    RenameDialog, RenameMode, RepoTrustAction, RestartDialog, TipsDialog, TipsOutcome,
-    UnifiedDeleteDialog, WorktreeNameDialog,
+    RenameDialog, RenameMode, RepoTrustAction, RestartDialog, Surface, TipsDialog, TipsOutcome,
+    UnifiedDeleteDialog, WelcomeOutcome, WorktreeNameDialog,
 };
 use crate::tui::dialogs::{DashboardLaunch, ServeAction, ServeView};
 use crate::tui::diff::{DiffAction, DiffView};
@@ -74,29 +74,6 @@ fn same_row(a: &Item, b: &Item) -> bool {
         ) => a == b && a_profile == b_profile,
         (Item::Suggested { .. }, Item::Suggested { .. }) => true,
         _ => false,
-    }
-}
-
-/// Persist the first-run intro picks: theme name to `config.theme.name` and attach mode to
-/// `default_attach_mode`; the telemetry answer goes to the Daemon, which owns consent.
-/// Failures are logged and swallowed so a config write hiccup cannot block startup.
-fn apply_intro_outcome(outcome: &IntroOutcome) {
-    if let Some(opt_in) = outcome.telemetry_opt_in {
-        crate::tui::telemetry::set_consent(opt_in);
-    }
-    if outcome.final_theme.is_none() && outcome.final_attach_mode.is_none() {
-        return;
-    }
-    let result = update_config(|config| {
-        if let Some(theme) = &outcome.final_theme {
-            config.theme.name = theme.clone();
-        }
-        if let Some(mode) = outcome.final_attach_mode {
-            config.session.default_attach_mode = mode;
-        }
-    });
-    if let Err(e) = result {
-        tracing::warn!(target: "tui.input", "Failed to persist intro outcome: {e}");
     }
 }
 
@@ -701,13 +678,6 @@ impl HomeView {
 
     pub fn hit_preview(&self, col: u16, row: u16) -> bool {
         self.preview_area.contains(Position::from((col, row)))
-    }
-
-    /// Drain a theme name queued by intro-dialog clicks. `App` calls this after
-    /// `handle_dialog_click` and dispatches `Action::SetTheme`, so the live preview
-    /// applies through the same path as the keyboard route.
-    pub fn take_pending_intro_theme(&mut self) -> Option<String> {
-        self.pending_intro_theme.take()
     }
 
     /// The diff pane, or the whole screen while a diff modal is open.
@@ -1699,33 +1669,9 @@ impl HomeView {
         // The confirm dialog floats over settings, so it wins click routing the same way
         // the keyboard path checks `settings_close_confirm` before `settings_view`;
         // otherwise a click on Yes / No goes into settings and never reaches the modal.
-        if let Some(dialog) = &mut self.intro_dialog {
-            let click = dialog.handle_click(col, row);
-            let preview = dialog.take_pending_preview();
-            if let Some(url) = dialog.take_pending_link() {
-                self.open_link(url);
-            }
-            if let Some(result) = click {
-                match result {
-                    DialogResult::Continue => {}
-                    DialogResult::Cancel => {
-                        self.intro_dialog = None;
-                    }
-                    DialogResult::Submit(outcome) => {
-                        self.intro_dialog = None;
-                        apply_intro_outcome(&outcome);
-                        // No pending_intro_theme: the live preview already applied
-                        // the chosen theme, and re-applying would force a
-                        // `clear_terminal` close-flash. Same as the keyboard Submit.
-                    }
-                }
-                if let Some(name) = preview {
-                    self.pending_intro_theme = Some(name);
-                }
-                return true;
-            }
-            if let Some(name) = preview {
-                self.pending_intro_theme = Some(name);
+        if let Some(dialog) = &mut self.welcome_dialog {
+            if let Some(result) = dialog.handle_click(col, row) {
+                self.pending_dialog_click_action = self.apply_welcome_result(result);
             }
             return true;
         }
@@ -2171,6 +2117,70 @@ impl HomeView {
         false
     }
 
+    /// Act on the first-run welcome. Any answer, even Skip, ends first run on both surfaces
+    /// through the Daemon's setup record; Start opens the new-session form or hands off to
+    /// the web setup.
+    pub(super) fn apply_welcome_result(
+        &mut self,
+        result: DialogResult<WelcomeOutcome>,
+    ) -> Option<Action> {
+        if matches!(result, DialogResult::Continue) {
+            return None;
+        }
+        if let Some(opt_in) = self
+            .welcome_dialog
+            .take()
+            .and_then(|dialog| dialog.telemetry_answer())
+        {
+            crate::tui::telemetry::set_consent(opt_in);
+        }
+        // The gate reads the local state file, so the answer sticks even if the Daemon
+        // misses the setup patches below.
+        if let Err(e) = update_app_state(|state| state.has_seen_welcome = true) {
+            tracing::warn!(target: "tui.input", "Failed to mark the welcome answered: {e}");
+        }
+        let DialogResult::Submit(outcome) = result else {
+            crate::tui::first_run::report(serde_json::json!({ "deferred": true }));
+            return None;
+        };
+        // The same consent the hooks dialog records, given up front so the first session
+        // starts without it.
+        if outcome.allow_hooks {
+            if let Err(e) = crate::session::config::update_app_state(|state| {
+                state.has_acknowledged_agent_hooks = true;
+            }) {
+                tracing::warn!(target: "tui.input", "Failed to save hook consent: {e}");
+            }
+        }
+        if outcome.pre_trust {
+            crate::tui::first_run::enable_pre_trust(self.config_profile());
+        }
+        let project_path = std::env::current_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        match outcome.surface {
+            Surface::Terminal => {
+                // Separate patches: a refused `finished` (the Daemon sees no agent yet)
+                // must not drop the folder.
+                crate::tui::first_run::report(serde_json::json!({ "project_path": project_path }));
+                crate::tui::first_run::report(serde_json::json!({ "finished": true }));
+                self.open_new_session_dialog();
+                None
+            }
+            Surface::Browser => {
+                // `local_only`: the settings API never writes it, so it goes to the local
+                // config, which the dashboard the handoff starts then reads.
+                if outcome.allow_agent_install {
+                    if let Err(e) = update_config(|config| config.acp.allow_agent_install = true) {
+                        tracing::warn!(target: "tui.input", "Failed to allow agent installs: {e}");
+                    }
+                }
+                self.browser_handoff = Some(crate::tui::first_run::BrowserHandoff { project_path });
+                Some(Action::Quit)
+            }
+        }
+    }
+
     /// Act on a new-session dialog result, from a key or a click.
     fn apply_new_dialog_result(&mut self, result: DialogResult<NewSessionData>) -> Option<Action> {
         match result {
@@ -2561,36 +2571,10 @@ impl HomeView {
             return None;
         }
 
-        // Intro and changelog dialogs take priority. Intro live-previews themes as the
-        // cursor moves, so drain any queued preview and emit it as `Action::SetTheme`,
-        // letting the root App switch without round-tripping through settings.
-        if let Some(dialog) = &mut self.intro_dialog {
+        // The welcome and changelog dialogs take priority.
+        if let Some(dialog) = &mut self.welcome_dialog {
             let result = dialog.handle_key(key);
-            let preview = dialog.take_pending_preview();
-            match result {
-                DialogResult::Continue => {
-                    if let Some(name) = preview {
-                        return Some(Action::SetTheme(name));
-                    }
-                    return None;
-                }
-                DialogResult::Cancel => {
-                    self.intro_dialog = None;
-                    if let Some(name) = preview {
-                        return Some(Action::SetTheme(name));
-                    }
-                    return None;
-                }
-                DialogResult::Submit(outcome) => {
-                    self.intro_dialog = None;
-                    apply_intro_outcome(&outcome);
-                    // No SetTheme dispatch: the live preview already applied the theme
-                    // on the picker page, and re-dispatching would re-trigger
-                    // `set_theme -> needs_redraw`, forcing the close-flash
-                    // `clear_terminal` on the next loop iteration.
-                    return None;
-                }
-            }
+            return self.apply_welcome_result(result);
         }
 
         if let Some(dialog) = &mut self.changelog_dialog {
@@ -7071,7 +7055,7 @@ impl HomeView {
         if let Some(palette) = &mut self.command_palette {
             overlay_changed |= palette.handle_hover(col, row);
         }
-        if let Some(dialog) = &mut self.intro_dialog {
+        if let Some(dialog) = &mut self.welcome_dialog {
             overlay_changed |= dialog.handle_hover(col, row);
         }
         if let Some(dialog) = &mut self.info_dialog {
@@ -7238,6 +7222,10 @@ impl HomeView {
         // session was selected before the panel opened, rendering both overlays.
         if let Some(ref mut dialog) = self.skills_manager_dialog {
             dialog.handle_paste(text);
+            return;
+        }
+        // The welcome has no text field; a paste over it goes nowhere.
+        if self.welcome_dialog.is_some() {
             return;
         }
         if let Some(ref mut dialog) = self.rename_dialog {
