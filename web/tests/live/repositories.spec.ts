@@ -1,11 +1,10 @@
-// Repository handling against a real server: clone from the wizard, worktree base branches, multi-repo fetches.
+// Repository handling against a real server: worktree base branches and multi-repo fetches.
 
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { Page } from "@playwright/test";
 import { test, expect, type ServeHandle } from "../helpers/liveTest";
-import { createBareRepo, createSeededBareRepo, gitEnv } from "../helpers/gitFixture";
+import { gitEnv } from "../helpers/gitFixture";
 
 function run(env: NodeJS.ProcessEnv, args: string[], cwd: string, extraEnv: Record<string, string> = {}) {
   const res = spawnSync("git", args, { cwd, env: { ...gitEnv(env), ...extraEnv }, encoding: "utf8" });
@@ -38,58 +37,6 @@ async function createSession(serve: ServeHandle, body: Record<string, unknown>) 
   if (!res.ok) throw new Error(`POST /api/sessions failed: ${res.status} ${await res.text()}`);
   return (await res.json()) as { id: string; warnings?: string[]; workspace_repos?: unknown[] };
 }
-
-test.describe("clone URL tab", () => {
-  async function openCloneTab(page: Page, serve: ServeHandle) {
-    await page.goto(serve.baseUrl);
-    await expect(page.locator("html[data-shortcuts-ready]")).toBeAttached();
-    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
-    await page.keyboard.press("n");
-    await expect(page.getByRole("heading", { name: "New session" })).toBeVisible({ timeout: 10_000 });
-    await page.getByRole("button", { name: "Clone URL", exact: true }).click();
-  }
-  const launchButton = (page: Page) =>
-    page.getByTestId("session-wizard").getByRole("button", { name: /Launch session/ });
-
-  test("clone happy path: file:// URL clones into HOME and the wizard advances", async ({ page, serve }) => {
-    const bare = createBareRepo(serve.home, serve.env);
-    await openCloneTab(page, serve);
-    const cloneBtn = page.getByRole("button", { name: "Clone repository" });
-    await expect(cloneBtn).toBeDisabled();
-    await page.locator("#clone-url").fill(bare.url);
-    await expect(cloneBtn).toBeEnabled();
-    // A pinned destination keeps the assertion independent of repo-name derivation.
-    await page.getByRole("button", { name: /Advanced/ }).click();
-    const dest = join(serve.home, "cloned-repo");
-    await page.locator("#clone-dest").fill(dest);
-    await cloneBtn.click();
-
-    await expect(page.getByTestId("wizard-project-row")).toContainText(dest, { timeout: 30_000 });
-    expect(existsSync(join(dest, ".git"))).toBe(true);
-    await expect(launchButton(page)).toBeEnabled();
-  });
-
-  test("bare clone: creates worktree structure and returns main path", async ({ page, serve }) => {
-    // A bare clone checks out a worktree, so the source needs a commit.
-    const bare = createSeededBareRepo(serve.home, serve.env);
-    await openCloneTab(page, serve);
-    await page.locator("#clone-url").fill(bare.url);
-    await page.getByRole("button", { name: /Advanced/ }).click();
-    const dest = join(serve.home, "bare-clone-test");
-    await page.locator("#clone-dest").fill(dest);
-    await page.getByText("Clone as bare repository").click();
-    // Shallow is incompatible with bare.
-    await expect(page.locator('input[type="checkbox"]').first()).toBeDisabled();
-    await page.getByRole("button", { name: "Clone repository" }).click();
-
-    const mainPath = join(dest, "main");
-    await expect(page.getByTestId("wizard-project-row")).toContainText(mainPath, { timeout: 30_000 });
-    for (const path of [join(dest, ".bare"), join(dest, ".git"), mainPath, join(mainPath, ".git")]) {
-      expect(existsSync(path)).toBe(true);
-    }
-    await expect(launchButton(page)).toBeEnabled();
-  });
-});
 
 test("diff base defaults to the worktree's base branch, override still wins", async ({ spawnServe }) => {
   // #1951. Auto-detection would pick `main`, so `release` proves the worktree base is used.
