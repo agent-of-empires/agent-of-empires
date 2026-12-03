@@ -67,11 +67,22 @@ type Workers = Arc<Mutex<HashMap<String, WorkerHandle>>>;
 type SeqMap = std::sync::Mutex<HashMap<String, Arc<SeqCounter>>>;
 
 /// A session's seq counter. Allocation and publication are serialised by `next`, held through
-/// store I/O; `last` mirrors the last allocated seq so a reader never waits on that I/O.
-#[derive(Default, Debug)]
+/// store I/O; `last` mirrors the last allocated seq so a reader never waits on that I/O. `life`
+/// is unique per counter, so a purge can retire the life it removed without refusing a later
+/// row that reuses the id.
+#[derive(Debug)]
 struct SeqCounter {
     next: std::sync::Mutex<u64>,
     last: std::sync::atomic::AtomicU64,
+    life: u64,
+}
+
+static NEXT_SEQ_LIFE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+impl Default for SeqCounter {
+    fn default() -> Self {
+        Self::starting_at(0)
+    }
 }
 
 impl SeqCounter {
@@ -79,6 +90,7 @@ impl SeqCounter {
         Self {
             next: std::sync::Mutex::new(seq),
             last: std::sync::atomic::AtomicU64::new(seq),
+            life: NEXT_SEQ_LIFE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         }
     }
 
@@ -757,6 +769,17 @@ impl<S: BroadcastSink> Supervisor<S> {
         lock_recover(&self.respawned_in_place).remove(session_id);
         lock_recover(&self.retired_through).remove(session_id);
         lock_recover(&self.orphan_stops).remove(session_id);
+        Ok(())
+    }
+
+    /// Forget a permanently removed session and delete its events behind every queued write. The
+    /// writer then refuses any publication still carrying the removed counter's life.
+    pub(crate) fn purge_session(&self, session_id: &str) -> Result<(), SupervisorError> {
+        let life = lock_recover(&self.next_seqs)
+            .get(session_id)
+            .map(|counter| counter.life);
+        self.forget_session(session_id)?;
+        self.sink.delete_session_events(session_id, life);
         Ok(())
     }
 

@@ -60,6 +60,19 @@ pub trait BroadcastSink: Send + Sync + 'static {
     }
     /// Drop all stored events for a session (import retry).
     fn clear_session_events(&self, _session_id: &str) {}
+    /// Delete a removed session's events after every earlier write; with `retired_life`, refuse
+    /// later publications from that counter life.
+    fn delete_session_events(&self, _session_id: &str, _retired_life: Option<u64>) {}
+    /// [`Self::queue_persisted`] from counter `life`, which a purge can retire.
+    fn queue_persisted_in_life(
+        &self,
+        session_id: &str,
+        seq: u64,
+        event: &Event,
+        _life: u64,
+    ) -> Persisted {
+        self.queue_persisted(session_id, seq, event)
+    }
     /// Nonces of approvals requested on disk but never resolved.
     fn unresolved_approval_nonces(&self, _session_id: &str) -> Vec<Nonce> {
         Vec::new()
@@ -142,6 +155,8 @@ pub struct ChannelSink {
     writer: Option<std::thread::JoinHandle<()>>,
     #[cfg(test)]
     flushes: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    topic_deletes: std::sync::atomic::AtomicUsize,
 }
 
 struct Persister {
@@ -149,6 +164,8 @@ struct Persister {
     event_store: Arc<EventStore>,
     /// Live control-state projection read by prompt dispatch.
     control_cache: Arc<crate::acp::control_cache::ControlStateCache>,
+    /// The highest counter life each purged session retired. Touched only by the writer.
+    retired_lives: std::sync::Mutex<std::collections::HashMap<String, u64>>,
 }
 
 struct Publication {
@@ -158,11 +175,18 @@ struct Publication {
     attachments: Vec<AttachmentBlob>,
     worker_generation: Option<u64>,
     persisted: Option<std::sync::mpsc::SyncSender<bool>>,
+    /// The counter life the seq came from, when a purge must be able to refuse it.
+    life: Option<u64>,
 }
 
 enum Job {
     Publish(Box<Publication>),
     Flush(std::sync::mpsc::SyncSender<()>),
+    DeleteTopic {
+        session_id: String,
+        retired_life: Option<u64>,
+        done: std::sync::mpsc::SyncSender<()>,
+    },
     #[cfg(test)]
     Test(Box<dyn FnOnce() + Send>),
 }
@@ -177,6 +201,7 @@ impl ChannelSink {
             tx,
             event_store,
             control_cache,
+            retired_lives: Default::default(),
         });
         let (jobs, queue) = std::sync::mpsc::sync_channel(WRITE_QUEUE_CAPACITY);
         let worker = Arc::clone(&persister);
@@ -207,6 +232,8 @@ impl ChannelSink {
             writer,
             #[cfg(test)]
             flushes: Default::default(),
+            #[cfg(test)]
+            topic_deletes: Default::default(),
         }
     }
 
@@ -277,6 +304,14 @@ impl super::Supervisor<ChannelSink> {
         }
     }
 
+    /// Topic deletes queued so far, so a test can tell a purge is waiting on the writer.
+    #[cfg(test)]
+    pub(crate) fn test_topic_deletes(&self) -> usize {
+        self.sink
+            .topic_deletes
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Flushes requested so far, so a test can tell a reader is waiting on the writer.
     #[cfg(test)]
     pub(crate) fn test_flushes(&self) -> usize {
@@ -294,6 +329,12 @@ impl Drop for ChannelSink {
     }
 }
 
+fn lock_retired(
+    retired: &std::sync::Mutex<std::collections::HashMap<String, u64>>,
+) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, u64>> {
+    retired.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl BroadcastSink for ChannelSink {
     fn publish(&self, session_id: &str, seq: u64, event: &Event) {
         let _ = self.publish_persisted(session_id, seq, event);
@@ -309,6 +350,7 @@ impl BroadcastSink for ChannelSink {
             attachments: Vec::new(),
             worker_generation: Some(generation),
             persisted: None,
+            life: None,
         })));
     }
 
@@ -327,6 +369,7 @@ impl BroadcastSink for ChannelSink {
             attachments: Vec::new(),
             worker_generation: Some(generation),
             persisted: Some(done),
+            life: None,
         })));
         Persisted(Receipt::Pending(wait))
     }
@@ -334,6 +377,39 @@ impl BroadcastSink for ChannelSink {
     fn clear_session_events(&self, session_id: &str) {
         self.flushed_store().delete_session(session_id);
         self.persister.control_cache.forget(session_id);
+    }
+
+    fn delete_session_events(&self, session_id: &str, retired_life: Option<u64>) {
+        #[cfg(test)]
+        self.topic_deletes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let (done, wait) = std::sync::mpsc::sync_channel(1);
+        self.submit(Job::DeleteTopic {
+            session_id: session_id.to_string(),
+            retired_life,
+            done,
+        });
+        let _ = blocking_io(|| wait.recv());
+    }
+
+    fn queue_persisted_in_life(
+        &self,
+        session_id: &str,
+        seq: u64,
+        event: &Event,
+        life: u64,
+    ) -> Persisted {
+        let (done, wait) = std::sync::mpsc::sync_channel(1);
+        self.submit(Job::Publish(Box::new(Publication {
+            session_id: session_id.to_string(),
+            seq,
+            event: event.clone(),
+            attachments: Vec::new(),
+            worker_generation: None,
+            persisted: Some(done),
+            life: Some(life),
+        })));
+        Persisted(Receipt::Pending(wait))
     }
 
     fn publish_persisted(&self, session_id: &str, seq: u64, event: &Event) -> bool {
@@ -359,6 +435,7 @@ impl BroadcastSink for ChannelSink {
             attachments: attachments.to_vec(),
             worker_generation: None,
             persisted: Some(done),
+            life: None,
         })));
         Persisted(Receipt::Pending(wait))
     }
@@ -479,7 +556,19 @@ impl Persister {
                     attachments,
                     worker_generation,
                     persisted,
+                    life,
                 } = *publication;
+                if life.is_some_and(|life| {
+                    lock_retired(&self.retired_lives)
+                        .get(&session_id)
+                        .is_some_and(|&retired| life <= retired)
+                }) {
+                    tracing::debug!(target: "acp.event_store", session = %session_id, seq, "refused a publication from a purged session's counter");
+                    if let Some(persisted) = persisted {
+                        let _ = persisted.send(false);
+                    }
+                    return;
+                }
                 let stored = attachments
                     .iter()
                     .all(|blob| self.event_store.record_attachment(&session_id, seq, blob))
@@ -508,6 +597,20 @@ impl Persister {
                 }
             }
             Job::Flush(done) => {
+                let _ = done.send(());
+            }
+            Job::DeleteTopic {
+                session_id,
+                retired_life,
+                done,
+            } => {
+                self.event_store.delete_session(&session_id);
+                self.control_cache.forget(&session_id);
+                if let Some(life) = retired_life {
+                    let mut retired = lock_retired(&self.retired_lives);
+                    let entry = retired.entry(session_id).or_default();
+                    *entry = (*entry).max(life);
+                }
                 let _ = done.send(());
             }
             #[cfg(test)]
