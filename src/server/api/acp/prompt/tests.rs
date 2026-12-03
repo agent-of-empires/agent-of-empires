@@ -3,6 +3,13 @@ use std::time::Duration;
 use super::*;
 use crate::acp::state::Event;
 
+async fn body_text(response: Response) -> String {
+    let bytes = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
 fn structured_instance(id: &str, idle: bool) -> crate::session::Instance {
     let mut inst = crate::session::Instance::new(id, &format!("/tmp/aoe-{id}"));
     inst.id = id.to_string();
@@ -1829,6 +1836,7 @@ async fn sending_a_queued_plugin_row_now_keeps_its_stored_sender() {
     .await
     .into_response();
     assert_eq!(again.status(), StatusCode::CONFLICT);
+    assert!(body_text(again).await.starts_with("queued_prompt_gone"));
 }
 
 /// Send now on a queued row from another session keeps the stored sender, not the invoker's.
@@ -2116,6 +2124,9 @@ async fn send_now_refuses_text_that_differs_from_the_stored_plugin_row() {
     .await
     .into_response();
     assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert!(body_text(response)
+        .await
+        .starts_with("queued_prompt_changed"));
     assert!(!published(&state, id, |e| matches!(
         e,
         Event::UserPromptSent { .. }
@@ -2163,6 +2174,9 @@ async fn send_now_refuses_text_that_differs_from_a_user_row_too() {
     .await
     .into_response();
     assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert!(body_text(response)
+        .await
+        .starts_with("queued_prompt_changed"));
     assert!(!published(&state, id, |e| matches!(
         e,
         Event::UserPromptSent { .. }
@@ -2344,6 +2358,9 @@ async fn send_now_keeps_a_row_whose_attachment_bytes_are_gone() {
     .await
     .into_response();
     assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert!(body_text(response)
+        .await
+        .starts_with("queued_attachments_missing"));
     assert!(!published(&state, id, |e| matches!(
         e,
         Event::UserPromptSent { .. }

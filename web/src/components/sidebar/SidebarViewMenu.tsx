@@ -1,4 +1,4 @@
-import { useId, useRef, useState } from "react";
+import { useId, useRef, useState, type RefObject } from "react";
 import { SlidersHorizontal } from "lucide-react";
 
 import type { PluginSortSpec } from "../../lib/pluginUi";
@@ -76,6 +76,7 @@ export function SidebarViewMenu({
   facetsActive,
   facetOpen,
   onToggleFacets,
+  triggerRef: outerTriggerRef,
 }: {
   groupBy: SidebarGroupBy;
   onGroupByChange: (groupBy: SidebarGroupBy) => void;
@@ -100,10 +101,13 @@ export function SidebarViewMenu({
   facetsActive: boolean;
   facetOpen: boolean;
   onToggleFacets: () => void;
+  /** Lets the sidebar move focus here when the control that had it goes away. */
+  triggerRef?: RefObject<HTMLButtonElement | null>;
 }) {
   const [open, setOpen] = useState(false);
   const reasonId = useId();
-  const triggerRef = useRef<HTMLButtonElement>(null);
+  const ownTriggerRef = useRef<HTMLButtonElement>(null);
+  const triggerRef = outerTriggerRef ?? ownTriggerRef;
   const menuRef = useRef<HTMLDivElement>(null);
   useOutsideDismiss(open, [triggerRef, menuRef], (e) => {
     setOpen(false);

@@ -168,6 +168,25 @@ describe("installFetchErrorToasts", () => {
       }
     });
 
+    it.each<[string, string | null, string | null]>([
+      ["no credentials", null, null],
+      ["credentials", "tok", "binding-secret"],
+    ])("keeps a Request input's own headers with %s and no init", async (_name, token, secret) => {
+      storedToken = token;
+      bindingSecret = secret;
+      await install();
+      original.mockResolvedValue(json(200, {}));
+      const req = new Request(`${window.location.origin}/api/sessions`, {
+        method: "POST",
+        headers: { Authorization: "Bearer own", "Content-Type": "application/json" },
+      });
+      await window.fetch(req);
+      const headers = sentHeaders();
+      expect(headers.get("Authorization")).toBe("Bearer own");
+      expect(headers.get("Content-Type")).toBe("application/json");
+      expect(headers.get("X-Request-Id")).toBeTruthy();
+    });
+
     it("leaves cross-origin requests untouched", async () => {
       storedToken = "tok";
       await install();
@@ -259,6 +278,41 @@ describe("installFetchErrorToasts", () => {
       expect(clearToken).not.toHaveBeenCalled();
     });
 
+    it.each<[string, string | null, () => [RequestInfo, RequestInit?]]>([
+      ["init headers, token stored", "tok", () => ["/api/sessions", { headers: { Authorization: "Bearer own" } }]],
+      ["init headers, no token", null, () => ["/api/sessions", { headers: { Authorization: "Bearer own" } }]],
+      [
+        "a Request input, token stored",
+        "tok",
+        () => [new Request(`${window.location.origin}/api/sessions`, { headers: { Authorization: "Bearer own" } })],
+      ],
+      [
+        "a Request input, no token",
+        null,
+        () => [new Request(`${window.location.origin}/api/sessions`, { headers: { Authorization: "Bearer own" } })],
+      ],
+    ])("a 401 for a request with its own Authorization (%s) leaves token state alone", async (_name, stored, args) => {
+      storedToken = stored;
+      await install();
+      original.mockResolvedValue(json(401, { error: "unauthorized" }, { "x-aoe-token": "rotated" }));
+      const onExpired = listen(mod.TOKEN_EXPIRED_EVENT);
+      await window.fetch(...args());
+      expect(clearToken).not.toHaveBeenCalled();
+      expect(onExpired).not.toHaveBeenCalled();
+      expect(saveToken).not.toHaveBeenCalled();
+    });
+
+    it.each<string | null>(["tok", null])(
+      "a 200 rotation header on a request with its own Authorization is not saved (stored %s)",
+      async (stored) => {
+        storedToken = stored;
+        await install();
+        original.mockResolvedValue(json(200, {}, { "x-aoe-token": "rotated" }));
+        await window.fetch("/api/sessions", { headers: { Authorization: "Bearer own" } });
+        expect(saveToken).not.toHaveBeenCalled();
+      },
+    );
+
     it.each(["/api/login", "/not-api"])("a 401 on %s fires no token event", async (path) => {
       await install();
       original.mockResolvedValue(json(401, { error: "unauthorized" }));
@@ -278,6 +332,21 @@ describe("installFetchErrorToasts", () => {
       const onElevation = listen(mod.ELEVATION_REQUIRED_EVENT);
       await window.fetch("/api/sessions");
       expect(onElevation).toHaveBeenCalledTimes(calls);
+    });
+
+    it("a 403 judges the inline-elevation header the request was sent with", async () => {
+      await install();
+      const onElevation = listen(mod.ELEVATION_REQUIRED_EVENT);
+      const req = new Request("http://localhost/api/settings", {
+        method: "PATCH",
+        headers: { [mod.INLINE_ELEVATION_HEADER]: "1" },
+      });
+      original.mockImplementation(async () => {
+        req.headers.delete(mod.INLINE_ELEVATION_HEADER);
+        return json(403, { error: "elevation_required" });
+      });
+      await window.fetch(req);
+      expect(onElevation).not.toHaveBeenCalled();
     });
 
     it("a 403 on an inline-elevation request leaves the global prompt alone", async () => {
