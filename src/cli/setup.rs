@@ -68,6 +68,14 @@ pub async fn run(args: SetupArgs) -> Result<()> {
                 agent = quickstart::BUNDLED_AGENT
             );
         }
+        if !quickstart::agent_allowed(&config.acp, requested) {
+            bail!(
+                "`{requested}` is not permitted by [acp] allowed_agents on this host. \
+                 Permitted: {}. Ask the operator to add it, or pick one of those \
+                 with --agent.",
+                allowed_agents(&config.acp)
+            );
+        }
     }
 
     // Readiness, not mere installation: a current package whose Node runtime
@@ -91,6 +99,15 @@ pub async fn run(args: SetupArgs) -> Result<()> {
         plan.install = (plan.bundled && adapter_missing && install_allowed)
             .then_some(quickstart::BUNDLED_AGENT);
         plan.fallback = None;
+    }
+    if plan.not_allowed {
+        bail!(
+            "No agent in [acp] allowed_agents is available here, so there is no \
+             default to set. Permitted: {}. Install one of them, or ask the \
+             operator to allow {agent}.",
+            allowed_agents(&config.acp),
+            agent = quickstart::BUNDLED_AGENT
+        );
     }
 
     println!("aoe setup");
@@ -175,13 +192,28 @@ pub async fn run(args: SetupArgs) -> Result<()> {
 
     println!();
     // The bundled agent's default model routes straight to Anthropic, so its
-    // session line always pins a gateway model id. The id is pinned per
-    // session: the Daemon forwards only allowlisted provider variables, so an
-    // exported AOE_AGENT_MODEL would be dropped.
+    // session line pins a gateway model id. A model the write just set, or one
+    // the config already pinned, is the one to print: copying the line must not
+    // override the selection the setup preserved. Pinning is per session, since
+    // the Daemon forwards only allowlisted provider variables, so an exported
+    // AOE_AGENT_MODEL would be dropped.
     let own_gateway =
         plan.bundled && detection.gateway_credential == Some(GatewayCredential::Gateway) && !otari;
-    if plan.bundled && otari {
+    let configured_model = config
+        .acp
+        .acp_defaults
+        .get(quickstart::BUNDLED_AGENT)
+        .and_then(|defaults| defaults.model.clone())
+        .filter(|model| !model.trim().is_empty());
+    let session_model = plan
+        .bundled
+        .then(|| applied.model.clone().or(configured_model))
+        .flatten();
+    let otari_pending = otari && session_model.as_deref() == Some(quickstart::OTARI_MODEL_EXAMPLE);
+    if plan.bundled && otari_pending {
         println!("Once the key is exported, start a session on an Otari model:");
+    } else if plan.bundled && session_model.is_some() {
+        println!("Start a session with the configured model:");
     } else if plan.bundled && own_gateway {
         println!("Start a session, pinning a model id your gateway serves:");
     } else if plan.bundled {
@@ -191,18 +223,15 @@ pub async fn run(args: SetupArgs) -> Result<()> {
     } else {
         println!("Start a structured session:");
     }
-    match (plan.bundled, own_gateway) {
-        (false, _) => println!("  aoe add . --agent {} --structured-view", plan.agent),
-        (true, true) => println!(
-            "  aoe add . --agent {} --structured-view --model openai-compatible:<vendor>/<model>",
-            plan.agent
-        ),
-        (true, false) => println!(
-            "  aoe add . --agent {} --structured-view --model {}",
-            plan.agent,
-            quickstart::OTARI_MODEL_EXAMPLE
-        ),
-    }
+    println!(
+        "  {}",
+        session_command(
+            &plan.agent,
+            plan.bundled,
+            session_model.as_deref(),
+            own_gateway
+        )
+    );
 
     if !plan.alternatives.is_empty() {
         println!();
@@ -229,6 +258,30 @@ pub async fn run(args: SetupArgs) -> Result<()> {
         (Some(e), None) => Err(e),
         (None, Some(install)) => Err(install),
         (None, None) => Ok(()),
+    }
+}
+
+/// The `aoe add` line setup prints, given the model the first session runs on.
+/// `None` means no model was established or preserved, so the bundled agent's
+/// line falls back to the example its gateway credential needs.
+fn session_command(agent: &str, bundled: bool, model: Option<&str>, own_gateway: bool) -> String {
+    if !bundled {
+        return format!("aoe add . --agent {agent} --structured-view");
+    }
+    let model = match model {
+        Some(model) => model.to_string(),
+        None if own_gateway => "openai-compatible:<vendor>/<model>".to_string(),
+        None => quickstart::OTARI_MODEL_EXAMPLE.to_string(),
+    };
+    format!("aoe add . --agent {agent} --structured-view --model {model}")
+}
+
+/// The permitted agent keys, for a refusal message.
+fn allowed_agents(config: &crate::session::config::AcpConfig) -> String {
+    if config.allowed_agents.is_empty() {
+        "none".to_string()
+    } else {
+        config.allowed_agents.join(", ")
     }
 }
 
@@ -266,7 +319,11 @@ fn install_would_apply(
 ) -> bool {
     match requested {
         Some(agent) => agent == quickstart::BUNDLED_AGENT,
-        None => quickstart::plan(detection, config, true).bundled,
+        None => {
+            let plan = quickstart::plan(detection, config, true);
+            // A refused plan installs nothing: the run stops before the write.
+            plan.bundled && !plan.not_allowed
+        }
     }
 }
 
@@ -369,6 +426,43 @@ mod tests {
             "    undo: remove acp.acp_defaults.aoe-agent.model from that file"
         );
         assert!(!line.contains("(unset)"), "{line}");
+    }
+
+    /// The printed session line carries the model the config actually holds, so
+    /// copying it cannot override a selection setup preserved.
+    #[test]
+    fn the_session_line_keeps_the_configured_model() {
+        let saved = "openai-compatible:moonshotai/kimi-k3.1-pro";
+        assert_eq!(
+            session_command(quickstart::BUNDLED_AGENT, true, Some(saved), false),
+            format!(
+                "aoe add . --agent {} --structured-view --model {saved}",
+                quickstart::BUNDLED_AGENT
+            )
+        );
+        // A gateway the user already runs names a placeholder: its model ids
+        // are not the Otari example.
+        assert_eq!(
+            session_command(quickstart::BUNDLED_AGENT, true, None, true),
+            format!(
+                "aoe add . --agent {} --structured-view --model openai-compatible:<vendor>/<model>",
+                quickstart::BUNDLED_AGENT
+            )
+        );
+        // Nothing established and no own gateway: the Otari example still
+        // routes the first turn through the key setup describes.
+        assert_eq!(
+            session_command(quickstart::BUNDLED_AGENT, true, None, false),
+            format!(
+                "aoe add . --agent {} --structured-view --model {}",
+                quickstart::BUNDLED_AGENT,
+                quickstart::OTARI_MODEL_EXAMPLE
+            )
+        );
+        assert_eq!(
+            session_command("claude", false, None, false),
+            "aoe add . --agent claude --structured-view"
+        );
     }
 
     /// Detection and the install are read from the host running this process,

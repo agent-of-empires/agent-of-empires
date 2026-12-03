@@ -127,47 +127,21 @@ fn same_row(a: &Item, b: &Item) -> bool {
     }
 }
 
-/// Persist the first-run intro picks: theme name to `config.theme.name` and attach mode to
-/// `default_attach_mode`; the telemetry answer goes to the Daemon, which owns consent.
-/// Failures are logged and swallowed so a config write hiccup cannot block startup.
+/// Persist the first-run intro picks. The theme and attach mode are local
+/// presentation preferences; the ACP default and the telemetry answer go to the
+/// Daemon, which owns the config it reads (ADR 0004). Failures are logged and
+/// swallowed so a write hiccup cannot block startup.
 fn apply_intro_outcome(outcome: &IntroOutcome) {
     if let Some(opt_in) = outcome.telemetry_opt_in {
         crate::tui::telemetry::set_consent(opt_in);
     }
-    if outcome.final_theme.is_none()
-        && outcome.final_attach_mode.is_none()
-        && outcome.acp_default_agent.is_none()
-        && outcome.acp_default_model.is_none()
-    {
+    if let Some(agent) = &outcome.acp_default_agent {
+        save_intro_acp_default(agent.clone(), outcome.acp_gateway_credential);
+    }
+    if outcome.final_theme.is_none() && outcome.final_attach_mode.is_none() {
         return;
     }
     let result = update_config(|config| {
-        if let Some(agent) = &outcome.acp_default_agent {
-            // The page preselects the current default, so this only moves a
-            // choice the user made on it.
-            if config.acp.default_agent.as_deref() != Some(agent.as_str()) {
-                config.acp.default_agent = Some(agent.clone());
-            }
-            if config.acp.structured_view == StructuredView::Auto {
-                config.acp.structured_view = StructuredView::Structured;
-            }
-        }
-        if let Some(model) = &outcome.acp_default_model {
-            // The model the first Structured session needs to reach the
-            // gateway; a model already set for the bundled agent is kept.
-            let entry = config
-                .acp
-                .acp_defaults
-                .entry(crate::acp::quickstart::BUNDLED_AGENT.to_string())
-                .or_default();
-            if entry
-                .model
-                .as_deref()
-                .is_none_or(|current| current.trim().is_empty())
-            {
-                entry.model = Some(model.clone());
-            }
-        }
         if let Some(theme) = &outcome.final_theme {
             config.theme.name = theme.clone();
         }
@@ -178,6 +152,44 @@ fn apply_intro_outcome(outcome: &IntroOutcome) {
     if let Err(e) = result {
         tracing::warn!(target: "tui.input", "Failed to persist intro outcome: {e}");
     }
+}
+
+/// Save the wizard's Structured-view default where the Daemon reads it. The
+/// choice is explicit: the page preselects the saved default, so a different
+/// row is the user asking for that default. The Daemon applies the same
+/// `[acp] allowed_agents` and model rules `aoe setup` sends it.
+fn save_intro_acp_default(
+    agent: String,
+    gateway_credential: Option<crate::acp::quickstart::GatewayCredential>,
+) {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    runtime.spawn(async move {
+        let body = serde_json::json!({
+            "agent": agent,
+            "explicit": true,
+            "gateway_credential": gateway_credential,
+        });
+        let saved = async {
+            let endpoint = crate::acp::client::locate_daemon()
+                .await
+                .map_err(|e| e.to_string())?;
+            crate::acp::client::HttpClient::new(endpoint)
+                .map_err(|e| e.to_string())?
+                .mutate(reqwest::Method::POST, "/api/acp/quickstart", Some(body))
+                .await
+                .map(drop)
+                .map_err(|e| e.to_string())
+        }
+        .await;
+        if let Err(error) = saved {
+            tracing::warn!(
+                target: "tui.input",
+                "Failed to persist the wizard's ACP default: {error}"
+            );
+        }
+    });
 }
 
 /// Decompose pasted text into `TmuxKey`s safe for the live-send worker.

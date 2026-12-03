@@ -25,10 +25,11 @@ pub struct IntroOutcome {
     /// `acp.default_agent` picked on the Structured view page; the plan it came
     /// from already folded in detection, so it names an agent that can start.
     pub acp_default_agent: Option<String>,
-    /// `acp.acp_defaults.<bundled>.model` for that choice: with only the Otari
-    /// key the adapter's own default is an Anthropic id it has no credential
-    /// for, so the first Structured session needs this model.
-    pub acp_default_model: Option<String>,
+    /// The gateway credential detection found when the chosen row is the
+    /// bundled agent. The Daemon derives the model to pin from it, the same way
+    /// `aoe setup` does: with only the Otari key the adapter's own default is an
+    /// Anthropic id it has no credential for.
+    pub acp_gateway_credential: Option<quickstart::GatewayCredential>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,7 +156,12 @@ impl IntroDialog {
         // `aoe setup` cannot disagree. Installing the adapter needs consent the
         // wizard cannot ask for here, so the page names the command instead.
         let plan = quickstart::plan(detection, acp, false);
-        let mut agent_options = vec![quickstart::BUNDLED_AGENT.to_string()];
+        // Only agents `[acp] allowed_agents` permits are offered: a saved
+        // default the supervisor would refuse at launch is not a choice.
+        let mut agent_options = Vec::new();
+        if quickstart::agent_allowed(acp, quickstart::BUNDLED_AGENT) {
+            agent_options.push(quickstart::BUNDLED_AGENT.to_string());
+        }
         agent_options.extend(
             plan.alternatives
                 .iter()
@@ -163,7 +169,7 @@ impl IntroDialog {
                 .cloned(),
         );
         // A default the user already set is preselected, never replaced.
-        if !agent_options.contains(&plan.agent) {
+        if !agent_options.contains(&plan.agent) && quickstart::agent_allowed(acp, &plan.agent) {
             agent_options.push(plan.agent.clone());
         }
         let agent_cursor = agent_options
@@ -290,13 +296,14 @@ impl IntroDialog {
             },
             // Keyed off the chosen row, not the plan: the user can pick the
             // bundled agent on a machine whose configured default was another.
-            // The model is saved before any Otari key exists, so a user who
-            // creates one afterwards reaches a turn on it without editing
+            // The credential is carried before any Otari key exists, so a user
+            // who creates one afterwards reaches a turn on it without editing
             // configuration.
-            acp_default_model: (self.structured_visited && self.chosen_agent_is_bundled())
-                .then(|| quickstart::bundled_gateway_model(self.plan.gateway_credential))
-                .flatten()
-                .map(str::to_string),
+            acp_gateway_credential: if self.structured_visited && self.chosen_agent_is_bundled() {
+                self.plan.gateway_credential
+            } else {
+                None
+            },
         }
     }
 
@@ -922,6 +929,13 @@ impl IntroDialog {
         let selected = self.agent_options.get(self.agent_cursor);
         let selected_bundled = selected.is_some_and(|agent| agent == quickstart::BUNDLED_AGENT);
         let mut guidance = Vec::new();
+        if self.agent_options.is_empty() {
+            guidance.push(
+                "No agent is permitted by [acp] allowed_agents, so there is no default to set."
+                    .to_string(),
+            );
+            return guidance;
+        }
         if selected_bundled && self.plan.needs_gateway_key {
             guidance.push(format!(
                 "The bundled agent needs an Otari key: {}.",
@@ -1360,7 +1374,7 @@ mod tests {
     }
 
     #[test]
-    fn the_bundled_choice_carries_the_otari_model() {
+    fn the_bundled_choice_carries_the_detected_credential() {
         let acp = crate::session::config::AcpConfig::default();
         let bundled_row = |credential| {
             park(
@@ -1378,31 +1392,74 @@ mod tests {
         };
 
         // The adapter's own default model needs an Anthropic credential the
-        // Otari key cannot supply, so the session is given an Otari model.
+        // Otari key cannot supply, so the Daemon pins an Otari model.
         let mut dialog = bundled_row(Some(quickstart::GatewayCredential::Otari));
         assert_eq!(dialog.agent_cursor, 0);
         let _ = dialog.handle_key(key(KeyCode::Enter));
         assert_eq!(
-            dialog.outcome().acp_default_model.as_deref(),
-            Some(quickstart::OTARI_MODEL_EXAMPLE)
+            dialog.outcome().acp_gateway_credential,
+            Some(quickstart::GatewayCredential::Otari)
         );
 
-        // A detected OpenAI-compatible gateway picks its own models.
+        // A detected OpenAI-compatible gateway picks its own models, so no
+        // Otari model is pinned for it.
         let mut dialog = bundled_row(Some(quickstart::GatewayCredential::Gateway));
         let _ = dialog.handle_key(key(KeyCode::Enter));
-        assert_eq!(dialog.outcome().acp_default_model, None);
-
-        // No key yet: the model is saved anyway, so exporting the Otari key
-        // after onboarding still reaches a turn on it (#5836).
-        let mut dialog = bundled_row(None);
-        let _ = dialog.handle_key(key(KeyCode::Enter));
         assert_eq!(
-            dialog.outcome().acp_default_model.as_deref(),
-            Some(quickstart::OTARI_MODEL_EXAMPLE)
+            dialog.outcome().acp_gateway_credential,
+            Some(quickstart::GatewayCredential::Gateway)
         );
 
+        // No key yet: the credential is saved as absent, and the Daemon still
+        // pins the Otari model, so exporting the key after onboarding reaches a
+        // turn on it (#5836).
+        let mut dialog = bundled_row(None);
+        let _ = dialog.handle_key(key(KeyCode::Enter));
+        assert_eq!(dialog.outcome().acp_gateway_credential, None);
+
         // Skipping the wizard writes nothing.
-        assert_eq!(fresh().outcome().acp_default_model, None);
+        assert_eq!(fresh().outcome().acp_gateway_credential, None);
+    }
+
+    #[test]
+    fn a_restricted_allowlist_decides_the_offered_agents() {
+        let acp = crate::session::config::AcpConfig {
+            restrict_agents: true,
+            allowed_agents: vec!["claude".to_string()],
+            ..Default::default()
+        };
+        let detection = quickstart::Detection {
+            present_agents: vec!["aoe-agent".to_string(), "claude".to_string()],
+            bundled_installed: true,
+            gateway_credential: None,
+        };
+        let dialog = park(
+            IntroDialog::with_detection("zinc", &acp, &detection),
+            Page::StructuredDefault,
+        );
+        // The bundled agent is ready but not permitted, so it is not offered.
+        assert_eq!(dialog.agent_options, vec!["claude"]);
+        assert_eq!(dialog.agent_cursor, 0);
+
+        // Nothing permitted: the page explains the refusal instead of offering
+        // a default the supervisor would reject.
+        let denied = park(
+            IntroDialog::with_detection(
+                "zinc",
+                &crate::session::config::AcpConfig {
+                    restrict_agents: true,
+                    ..Default::default()
+                },
+                &detection,
+            ),
+            Page::StructuredDefault,
+        );
+        assert!(denied.agent_options.is_empty());
+        assert!(denied
+            .structured_guidance()
+            .iter()
+            .any(|line| line.contains("allowed_agents")));
+        assert_eq!(denied.outcome().acp_default_agent, None);
     }
 
     #[test]

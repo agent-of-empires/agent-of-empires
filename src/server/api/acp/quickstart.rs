@@ -36,14 +36,27 @@ pub async fn apply_quickstart(
         Err(rejection) => return rejection.into_response(),
     };
     let plan = Plan::requested(&req.agent, req.gateway_credential);
-    let applied = tokio::task::spawn_blocking(move || -> anyhow::Result<Applied> {
+    let write = tokio::task::spawn_blocking(move || -> anyhow::Result<Write> {
         crate::session::config::update_config(|config| {
-            quickstart::apply(&mut config.acp, &plan, req.explicit)
+            if !quickstart::agent_allowed(&config.acp, &plan.agent) {
+                return Write::NotAllowed(plan.agent.clone());
+            }
+            Write::Applied(quickstart::apply(&mut config.acp, &plan, req.explicit))
         })
     })
     .await;
-    match applied {
-        Ok(Ok(applied)) => (StatusCode::OK, Json(applied)).into_response(),
+    match write {
+        Ok(Ok(Write::Applied(applied))) => (StatusCode::OK, Json(applied)).into_response(),
+        // A default the supervisor would refuse at launch is not saved, however
+        // the caller planned it: `[acp] allowed_agents` is the Daemon's rule.
+        Ok(Ok(Write::NotAllowed(agent))) => super::super::api_error(
+            StatusCode::FORBIDDEN,
+            "agent_not_allowed",
+            format!(
+                "{agent} is not permitted by [acp] allowed_agents on this host; \
+                 ask the operator to allow it or pick a permitted agent"
+            ),
+        ),
         Ok(Err(e)) => {
             tracing::warn!(target: "http.api.acp", "quickstart config write failed: {e}");
             config_write_failed()
@@ -53,6 +66,13 @@ pub async fn apply_quickstart(
             config_write_failed()
         }
     }
+}
+
+/// What the write did, kept separate from an I/O failure so a policy refusal
+/// answers 403 rather than a generic write error.
+enum Write {
+    Applied(Applied),
+    NotAllowed(String),
 }
 
 fn config_write_failed() -> Response {
@@ -112,6 +132,32 @@ mod tests {
         let (status, applied) = send(serde_json::json!({ "agent": agent })).await;
         assert_eq!(status, StatusCode::OK);
         assert!(applied.is_empty(), "{applied:?}");
+    }
+
+    /// A default the operator's allowlist refuses is never saved, so setup
+    /// cannot leave the Daemon with an agent its supervisor rejects at launch.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_disallowed_default_is_refused() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_config(|config| {
+            config.acp.restrict_agents = true;
+            config.acp.allowed_agents = vec!["claude".to_string()];
+        })
+        .unwrap();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let response = apply_quickstart(
+            State(state),
+            Ok(Json(QuickstartRequest {
+                agent: quickstart::BUNDLED_AGENT.to_string(),
+                explicit: true,
+                gateway_credential: None,
+            })),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let config = crate::session::Config::load().unwrap();
+        assert_eq!(config.acp.default_agent, None);
     }
 
     /// Only the bundled agent names a gateway model; the native agent the

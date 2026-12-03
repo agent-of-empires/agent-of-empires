@@ -911,7 +911,7 @@ fn the_wizard_keeps_a_native_agent_for_the_new_session_dialog() {
         final_attach_mode: None,
         telemetry_opt_in: None,
         acp_default_agent: Some(agent.to_string()),
-        acp_default_model: None,
+        acp_gateway_credential: None,
     };
 
     view.remember_first_session_agent(&outcome("claude"));

@@ -24,14 +24,16 @@ and [Choosing the model](#choosing-the-model) has the other forms. And the bundl
 has to be installed: if no install was agreed to, `aoe setup` falls back to an agent that is
 already on the machine and names it in the command it prints. On a machine with no such
 agent, it keeps `aoe-agent` and prints the install command, so install the adapter before
-running this.
+running this. With `[acp] restrict_agents` on, only agents in `acp.allowed_agents` are
+chosen; if none of them is available, setup stops and names the list instead of saving a
+default the supervisor would refuse.
 
 ## What `aoe setup` does
 
 | Step | Effect |
 |------|--------|
 | Detect | Reads what `aoe agents` and `aoe acp doctor` already report: which agents resolve on this machine, and whether the bundled adapter is installed. |
-| Default the agent | Writes `acp.default_agent = "aoe-agent"`, the one adapter AoE ships and maintains, while nothing is saved there. A saved value is kept, and `--agent` is how you change it. |
+| Default the agent | Writes `acp.default_agent = "aoe-agent"`, the one adapter AoE ships and maintains, while nothing is saved there. A saved value is kept, and `--agent` is how you change it. An agent `acp.allowed_agents` does not permit is never suggested, saved, or installed. |
 | Default the view | Writes `acp.structured_view = "structured"` while it is still `auto`. `terminal` and `off` are left alone. |
 | Pick the model | Unless a detected `OPENAI_BASE_URL` gateway supplies its own model ids, writes `acp.acp_defaults.aoe-agent.model = "openai-compatible:anthropic/claude-fable-5"` while that agent has no model. Without it the adapter's own default is an Anthropic id your Otari key cannot authenticate. The model is written before a key exists, so exporting `OTARI_API_KEY` afterwards is enough. A model you set for `aoe-agent` is kept. |
 | Install the adapter | Offers the bundled `aoe-agent` adapter with consent. It installs into the data dir with bundled Node's npm, exactly as `aoe acp doctor --fix --adapter aoe-agent` does. |

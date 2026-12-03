@@ -106,8 +106,8 @@ pub struct Plan {
     pub bundled_installed: bool,
     /// Bundled adapter to install, when it is missing and allowed.
     pub install: Option<&'static str>,
-    /// Agents already on the machine, offered as the alternative to the
-    /// bundled default.
+    /// Agents already on the machine that `[acp] allowed_agents` permits,
+    /// offered as the alternative to the bundled default.
     pub alternatives: Vec<String>,
     /// Explain how to get an Otari key: the bundled agent has no credential.
     pub needs_gateway_key: bool,
@@ -115,6 +115,9 @@ pub struct Plan {
     pub gateway_credential: Option<GatewayCredential>,
     /// Why the bundled agent did not take the default.
     pub fallback: Option<&'static str>,
+    /// No agent `[acp] allowed_agents` permits could take the default, so the
+    /// plan's agent must not be saved. Only a refusal message is left to give.
+    pub not_allowed: bool,
 }
 
 impl Plan {
@@ -130,36 +133,59 @@ impl Plan {
     }
 }
 
+/// Whether `[acp] allowed_agents` permits `agent` on this machine. The
+/// restriction is read from the global config, where the supervisor reads it.
+pub fn agent_allowed(config: &AcpConfig, agent: &str) -> bool {
+    !config.restrict_agents || config.allowed_agents.iter().any(|allowed| allowed == agent)
+}
+
 /// Decide the default from detection plus the current config. An existing
 /// value the user saved wins over everything: the quickstart never overwrites
 /// it. An absent `acp.default_agent` is the built-in default, which the plan
 /// may replace.
 pub fn plan(detection: &Detection, config: &AcpConfig, install_allowed: bool) -> Plan {
+    // An agent the operator does not permit is never suggested: the supervisor
+    // would refuse the saved default at launch.
     let alternatives: Vec<String> = detection
         .present_agents
         .iter()
         .filter(|name| name.as_str() != BUNDLED_AGENT && name.as_str() != "claude-code")
+        .filter(|name| agent_allowed(config, name))
         .cloned()
         .collect();
 
-    let (agent, bundled, fallback) = match configured_agent(config) {
+    let (agent, bundled, fallback, not_allowed) = match configured_agent(config) {
         Some(existing) => {
             let bundled = existing == BUNDLED_AGENT;
-            (existing.to_string(), bundled, None)
+            (existing.to_string(), bundled, None, false)
         }
-        None if detection.bundled_installed || install_allowed => {
-            (BUNDLED_AGENT.to_string(), true, None)
+        None if agent_allowed(config, BUNDLED_AGENT)
+            && (detection.bundled_installed || install_allowed) =>
+        {
+            (BUNDLED_AGENT.to_string(), true, None, false)
         }
+        None if !agent_allowed(config, BUNDLED_AGENT) => match alternatives.first() {
+            Some(first) => (first.clone(), false, Some(FALLBACK_NO_BUNDLE), false),
+            // Nothing permitted is present: name the bundled agent for the
+            // caller's message, but nothing may be written from this plan.
+            None => (BUNDLED_AGENT.to_string(), true, None, true),
+        },
         None => match alternatives.first() {
-            Some(first) => (first.clone(), false, Some(FALLBACK_NO_BUNDLE)),
+            Some(first) => (first.clone(), false, Some(FALLBACK_NO_BUNDLE), false),
             // Nothing is present and nothing may be installed: still name the
             // bundled default, so the doctor command the caller prints applies.
-            None => (BUNDLED_AGENT.to_string(), true, Some(FALLBACK_NO_BUNDLE)),
+            None => (
+                BUNDLED_AGENT.to_string(),
+                true,
+                Some(FALLBACK_NO_BUNDLE),
+                false,
+            ),
         },
     };
 
-    let install = (agent == BUNDLED_AGENT && !detection.bundled_installed && install_allowed)
-        .then_some(BUNDLED_AGENT);
+    let install =
+        (agent == BUNDLED_AGENT && !detection.bundled_installed && install_allowed && !not_allowed)
+            .then_some(BUNDLED_AGENT);
 
     Plan {
         agent,
@@ -170,6 +196,7 @@ pub fn plan(detection: &Detection, config: &AcpConfig, install_allowed: bool) ->
         needs_gateway_key: detection.gateway_credential.is_none(),
         gateway_credential: detection.gateway_credential,
         fallback,
+        not_allowed,
     }
 }
 
@@ -222,14 +249,18 @@ impl Changes {
 pub fn changes(config: &AcpConfig, plan: &Plan, explicit: bool) -> Changes {
     let configured = configured_agent(config);
     let still_default = configured.is_none();
+    // A refusal carries no writable default, whatever the caller asked for.
+    let writable_default = !plan.not_allowed && agent_allowed(config, &plan.agent);
     let has_model = config
         .acp_defaults
         .get(BUNDLED_AGENT)
         .and_then(|defaults| defaults.model.as_deref())
         .is_some_and(|model| !model.trim().is_empty());
     Changes {
-        default_agent: ((still_default || explicit) && configured != Some(plan.agent.as_str()))
-            .then(|| plan.agent.clone()),
+        default_agent: (writable_default
+            && (still_default || explicit)
+            && configured != Some(plan.agent.as_str()))
+        .then(|| plan.agent.clone()),
         structured_view: config.structured_view == StructuredView::Auto,
         model: (!has_model)
             .then(|| gateway_model(plan).map(str::to_string))
@@ -411,6 +442,56 @@ mod tests {
             let chosen = config(Some(DEFAULT_ACP_AGENT), view);
             assert!(!changes(&chosen, &plan, false).structured_view, "{view:?}");
         }
+    }
+
+    #[test]
+    fn an_allowlist_decides_which_defaults_are_suggested() {
+        let restricted = |allowed: &[&str]| AcpConfig {
+            restrict_agents: true,
+            allowed_agents: allowed.iter().map(|a| a.to_string()).collect(),
+            ..AcpConfig::default()
+        };
+
+        // The bundled agent is ready, but only another agent is permitted: the
+        // saved default has to name the permitted one.
+        let detection = detection(&["aoe-agent", "claude", "codex"], true, true);
+        let permitted = plan(&detection, &restricted(&["codex"]), true);
+        assert_eq!(permitted.agent, "codex");
+        assert!(!permitted.bundled);
+        assert_eq!(permitted.install, None);
+        assert_eq!(permitted.alternatives, vec!["codex"]);
+        assert!(!permitted.not_allowed);
+
+        // Nothing permitted is present: refuse rather than save a default the
+        // supervisor would reject, and offer no install either.
+        let nothing = plan(&detection, &restricted(&[]), true);
+        assert!(nothing.not_allowed);
+        assert_eq!(nothing.install, None);
+        assert_eq!(
+            changes(&restricted(&[]), &nothing, false).default_agent,
+            None
+        );
+        // An explicit request cannot write it either.
+        assert_eq!(
+            changes(&restricted(&[]), &nothing, true).default_agent,
+            None
+        );
+
+        // A saved default is the user's choice, so it is kept even when the
+        // policy would refuse it at launch: setup does not rewrite it.
+        let saved = plan(
+            &detection,
+            &AcpConfig {
+                restrict_agents: true,
+                allowed_agents: vec!["claude".to_string()],
+                default_agent: Some("codex".to_string()),
+                ..AcpConfig::default()
+            },
+            false,
+        );
+        assert_eq!(saved.agent, "codex");
+        assert!(!saved.not_allowed);
+        assert_eq!(saved.alternatives, vec!["claude"]);
     }
 
     #[test]

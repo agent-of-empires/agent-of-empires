@@ -36,12 +36,12 @@ fn read_state(h: &TuiTestHarness) -> String {
 /// Poll `config.toml` until it contains every `needle`, returning the
 /// contents, or panic after a timeout with the last-seen config.
 ///
-/// The wizard persists synchronously in the submit handler, but the home
-/// screen's empty-list placeholder ("No sessions yet") renders behind the
-/// wizard overlay, so `wait_for` on it can match before `update_config`
-/// lands. A single `read_config` then races that write. Polling closes the
-/// gap without weakening the check: a value that genuinely never persists
-/// still fails the assertion.
+/// The theme and attach mode persist in the submit handler, but the ACP default
+/// is written by the Daemon asynchronously, and the home screen's empty-list
+/// placeholder ("No sessions yet") renders behind the wizard overlay, so
+/// `wait_for` on it can match before either write lands. A single `read_config`
+/// then races those writes. Polling closes the gap without weakening the check:
+/// a value that genuinely never persists still fails the assertion.
 fn wait_for_config(h: &TuiTestHarness, needles: &[&str]) -> String {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     loop {
