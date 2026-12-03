@@ -1,11 +1,10 @@
 // @vitest-environment jsdom
 // Settings tab intros (#4594): shown until folded, folds kept in synced web UI state, reopen from "About".
-// Persistence through the Daemon and the "Show tutorial" reset run live in tests/live/onboarding.spec.ts.
+// Persistence through the Daemon runs live in tests/live/onboarding.spec.ts.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { SettingsView } from "../SettingsView";
-import { resetSettingsIntros } from "../../lib/settingsIntros";
 import { hydrateWebUiStateFromServer } from "../../lib/webUiSync";
 import * as api from "../../lib/api";
 
@@ -82,25 +81,8 @@ describe("Settings tab intros", () => {
 
     fireEvent.click(about() as HTMLElement);
     expect(intro()).not.toBeNull();
-    // Reopening is local to this visit; only "Show tutorial" unfolds the stored fold.
+    // Reopening is local to this visit; the stored fold stays.
     expect(localStorage.getItem(KEY("worktree"))).toBe("folded");
-  });
-
-  it("unfolds in an open Settings view when Show tutorial resets the intros", async () => {
-    localStorage.setItem(KEY("worktree"), "folded");
-    renderTab("worktree");
-    await waitFor(() => expect(about()).not.toBeNull());
-    act(() => resetSettingsIntros(false));
-    expect(intro()).not.toBeNull();
-    expect(about()).toBeNull();
-    // Written, not removed, so the reset reaches Devices that hydrate from the Daemon.
-    for (const id of ["worktree", "plugins", "structured-view"]) {
-      expect(localStorage.getItem(KEY(id)), id).toBe("unfolded");
-    }
-    // A hydration answered before the reset's write reached the Daemon must not fold it again.
-    vi.mocked(api.getWebUiState).mockResolvedValue({ [KEY("worktree")]: "folded" });
-    await act(() => hydrateWebUiStateFromServer());
-    expect(intro()).not.toBeNull();
   });
 
   it("re-reads the folds when the Daemon's web UI state arrives after the view mounted", async () => {
@@ -150,54 +132,6 @@ describe("Settings tab intros", () => {
     expect(about()).not.toBeNull();
   });
 
-  it("holds a replay made before the page's first hydration until it settles, with Settings closed", async () => {
-    vi.resetModules();
-    const sync = await import("../../lib/webUiSync");
-    const intros = await import("../../lib/settingsIntros");
-    const { SettingsView: FreshView } = await import("../SettingsView");
-    localStorage.setItem(KEY("worktree"), "folded");
-    let respond: (state: Record<string, string>) => void = () => {};
-    vi.mocked(api.getWebUiState).mockReturnValue(new Promise((resolve) => (respond = resolve)));
-    const hydrating = sync.hydrateWebUiStateFromServer();
-
-    intros.resetSettingsIntros(false);
-    // The Daemon's older answer arrives after the replay.
-    await act(async () => {
-      respond({ [KEY("worktree")]: "folded" });
-      await hydrating;
-    });
-    expect(localStorage.getItem(KEY("worktree"))).toBe("unfolded");
-    render(
-      <FreshView
-        onClose={() => {}}
-        tab="worktree"
-        onSelectTab={() => {}}
-        onServerAboutRefresh={() => {}}
-        readOnly={false}
-      />,
-    );
-    await waitFor(() => expect(intro()).not.toBeNull());
-    expect(about()).toBeNull();
-  });
-
-  it("gives a replay held for hydration the read-only answer that arrived meanwhile", async () => {
-    vi.resetModules();
-    const sync = await import("../../lib/webUiSync");
-    const intros = await import("../../lib/settingsIntros");
-    let respond: (state: Record<string, string>) => void = () => {};
-    vi.mocked(api.getWebUiState).mockReturnValue(new Promise((resolve) => (respond = resolve)));
-    const hydrating = sync.hydrateWebUiStateFromServer();
-    // "Show tutorial" before /api/about answered, then about says read-only before hydration settles.
-    intros.resetSettingsIntros(undefined);
-    intros.settleSettingsIntrosReadOnly(true);
-    await act(async () => {
-      respond({ [KEY("worktree")]: "folded" });
-      await hydrating;
-    });
-    expect(localStorage.getItem("aoe-local-settings-intro-worktree")).toBe("unfolded");
-    expect(intros.isSettingsIntroFolded("worktree")).toBe(false);
-  });
-
   /** Fresh modules, so nothing earlier in the file has told the intros whether the Daemon is read-only. */
   async function freshIntros() {
     vi.resetModules();
@@ -219,7 +153,7 @@ describe("Settings tab intros", () => {
     return { sync, intros, view };
   }
 
-  it("folds only the synced key while read-only is unknown, so a replay elsewhere still reaches it", async () => {
+  it("folds only the synced key while read-only is unknown, so the Daemon's value still reaches it", async () => {
     const { sync, view } = await freshIntros();
     const { unmount } = render(view());
     await waitFor(() => expect(intro()).not.toBeNull());
@@ -261,14 +195,6 @@ describe("Settings tab intros", () => {
     vi.mocked(api.getWebUiState).mockResolvedValue({ [KEY("worktree")]: "unfolded" });
     await act(() => hydrateWebUiStateFromServer());
     expect(about()).not.toBeNull();
-
-    // A replay is refused too, so it stays on the device and outlasts the Daemon's "folded".
-    act(() => resetSettingsIntros(true));
-    expect(intro()).not.toBeNull();
-    expect(localStorage.getItem("aoe-local-settings-intro-worktree")).toBe("unfolded");
-    vi.mocked(api.getWebUiState).mockResolvedValue({ [KEY("worktree")]: "folded" });
-    await act(() => hydrateWebUiStateFromServer());
-    expect(intro()).not.toBeNull();
   });
 
   it("drops a read-only device override once a writable dashboard folds", async () => {
@@ -282,7 +208,7 @@ describe("Settings tab intros", () => {
 
   it.each<[string, string, Record<string, string>, "intro" | "about" | "neither"]>([
     ["folded on another Device, then hydrated", "worktree", { worktree: "folded" }, "about"],
-    ["unfolded by a replay on another Device", "worktree", { worktree: "unfolded" }, "intro"],
+    ["stored unfolded", "worktree", { worktree: "unfolded" }, "intro"],
     ["another tab folded", "worktree", { plugins: "folded" }, "intro"],
     ["a tab without an intro", "sandbox", {}, "neither"],
   ])("%s", async (_label, tab, stored, shown) => {

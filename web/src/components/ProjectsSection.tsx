@@ -12,6 +12,8 @@ import { usePersistedFlag } from "./usePersistedFlag";
 interface ProjectsSectionProps {
   // Registered projects to list, one entry per path (`unpinnedSavedProjects`).
   projects: RepoGroup[];
+  /** Any Project is registered; defaults to whether `projects` has one. */
+  hasProjects?: boolean;
   // Whether the sidebar grouping draws repository headers. Without them the section lists every Project, not
   // only those without a session (#5065), and its label says so.
   drawsRepoHeaders?: boolean;
@@ -27,6 +29,7 @@ interface ProjectsSectionProps {
 
 export function ProjectsSection({
   projects,
+  hasProjects = projects.length > 0,
   drawsRepoHeaders = true,
   query,
   readOnly,
@@ -43,7 +46,8 @@ export function ProjectsSection({
     ? projects.filter((p) => p.displayName.toLowerCase().includes(query) || p.repoPath.toLowerCase().includes(query))
     : projects;
 
-  // With CRUD available the header stays so Add is reachable with zero projects.
+  // A new install has no Projects, so the section waits for the first one.
+  if (!hasProjects) return null;
   const canAdd = !readOnly && !offline;
   if (visible.length === 0 && !canAdd) return null;
   const label = drawsRepoHeaders ? "Projects, no sessions" : "Projects";
@@ -60,12 +64,12 @@ export function ProjectsSection({
           }`}
         >
           <FoldChevron className={`shrink-0 transition-transform duration-75 ${expanded ? "" : "-rotate-90"}`} />
-          {/* A clipped count is exactly what looks broken, so the label truncates and the count never
-              does; the rail has room for neither (#2288). */}
+          {/* Only a folded section counts. A clipped count looks broken, so the label truncates and the count
+              never does; the rail has room for neither (#2288). */}
           <span className="truncate" title={label}>
             {compact ? "Projects" : label}
           </span>
-          {!compact && <span className="shrink-0">({visible.length})</span>}
+          {!compact && !expanded && <span className="shrink-0">({visible.length})</span>}
         </button>
         {canAdd && !compact && (
           <button
@@ -91,12 +95,6 @@ export function ProjectsSection({
             onRemoveProject={onRemoveProject}
           />
         ))}
-      {expanded && visible.length === 0 && !compact && (
-        // A phone keeps the list to sessions; the add button says the rest.
-        <p className="px-3 py-2 text-[12px] text-text-dim max-md:hidden">
-          No registered Projects. Add one to keep a repo handy without a session.
-        </p>
-      )}
     </div>
   );
 }

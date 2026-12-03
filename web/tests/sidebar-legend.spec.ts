@@ -54,7 +54,7 @@ test.describe("sidebar legend on desktop", () => {
     // The compact rail, where the glyph is the only signal left on a row, still reaches it.
     await page.getByRole("separator", { name: "Resize sidebar" }).focus();
     await page.keyboard.press("Home");
-    await expect(page.locator('[data-tour="sidebar"]')).toHaveAttribute("data-compact", "true");
+    await expect(page.getByRole("navigation", { name: "Sessions sidebar" })).toHaveAttribute("data-compact", "true");
     await open();
   });
 

@@ -3,7 +3,7 @@ import { CARD, CAPTION } from "../lib/surfaces";
 
 import { installHint } from "../lib/platform";
 import { deniedGuidance, type PushHealth } from "../lib/pushHealth";
-import { INSTALL_STEPS } from "../lib/tourSteps";
+import { INSTALL_STEPS } from "../lib/installSteps";
 
 // Push-notifications settings section.
 

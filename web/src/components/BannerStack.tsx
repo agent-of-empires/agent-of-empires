@@ -14,15 +14,11 @@ import { UpdateBanner } from "./UpdateBanner";
 /**
  * The connection and update banners, one at a time, most urgent first: Disconnected, server settings
  * unavailable, Dashboard updated, the Reconnected flash, Update available, then the sandbox image. The push
- * banner may sit below that one, then the phone install banner, both except while Disconnected; the install
- * banner also waits out the tour, whose last step says the same. `onRetryServerSettings` is set while
+ * banner may sit below that one, then the phone install banner, both except while Disconnected. `onRetryServerSettings` is set while
  * /api/about has no answer. The sandbox banner comes from `SandboxImageProvider`, which also learns whether
  * a higher banner is covering it.
  */
-export function BannerStack({
-  onRetryServerSettings,
-  tourActive = false,
-}: { onRetryServerSettings?: () => void; tourActive?: boolean } = {}) {
+export function BannerStack({ onRetryServerSettings }: { onRetryServerSettings?: () => void } = {}) {
   const connection = useConnectionBanner();
   const dashboardVersion = useDashboardUpdate();
   const update = useUpdateBanner();
@@ -48,7 +44,7 @@ export function BannerStack({
     <>
       {top}
       <PushHealthBanner hidden={connection === "down"} />
-      <InstallBanner hidden={connection === "down" || tourActive} />
+      <InstallBanner hidden={connection === "down"} />
     </>
   );
 }

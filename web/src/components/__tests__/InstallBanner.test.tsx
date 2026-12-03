@@ -6,7 +6,7 @@ import { MemoryRouter, Route, Routes } from "react-router-dom";
 
 import type { PushState } from "../../hooks/usePushSubscription";
 import type { InstallHint } from "../../lib/platform";
-import { INSTALL_STEPS } from "../../lib/tourSteps";
+import { INSTALL_STEPS } from "../../lib/installSteps";
 import { noteDaemonChanged, setServerDown } from "../../lib/connectionState";
 
 const mocks = vi.hoisted(() => ({
@@ -100,8 +100,8 @@ describe("InstallBanner", () => {
     { name: "an installed app, desktop or insecure origin", hint: null, shown: false },
     { name: "a dismissed iPhone tab", hint: "ios", dismissed: true, shown: false },
     { name: "a dismissed push tab", hint: "push", dismissed: true, shown: false },
-    { name: "an iPhone tab while hidden (tour or Disconnected)", hint: "ios", hidden: true, shown: false },
-    { name: "a push tab while hidden (tour or Disconnected)", hint: "push", hidden: true, shown: false },
+    { name: "an iPhone tab while Disconnected", hint: "ios", hidden: true, shown: false },
+    { name: "a push tab while Disconnected", hint: "push", hidden: true, shown: false },
   ])("$name: shown $shown", async ({ hint, state, server, hidden, dismissed, shown }) => {
     mocks.hint = hint;
     if (state) mocks.state = state;
