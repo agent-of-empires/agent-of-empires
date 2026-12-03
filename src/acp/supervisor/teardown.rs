@@ -29,6 +29,7 @@ type RetiringDrain = Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>
 
 #[derive(Clone, Copy, Default)]
 struct StopFence<'a> {
+    stop_reason: Option<&'a str>,
     observed: Option<&'a Lease>,
     activity_seq: Option<u64>,
     admissions: Option<u64>,
@@ -1130,6 +1131,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 preserve_restart: true,
                 claim: None,
                 dormancy_stamp: Some(stamp),
+                stop_reason: None,
             },
         )
         .await?
@@ -1185,7 +1187,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         let stopped = self
             .shutdown_with_reason_and_pending_cancellation(
                 session_id,
-                "user_stopped",
+                fence.stop_reason.unwrap_or("user_stopped"),
                 delete_adapter_state,
                 expected,
                 fence,
@@ -2063,6 +2065,29 @@ impl<S: BroadcastSink> Supervisor<S> {
                 preserve_restart: true,
                 ..StopFence::default()
             },
+        )
+        .await
+    }
+
+    /// [`Self::shutdown_and_wait`] for a session parked on a usage limit: the
+    /// closing `Stopped` is `rate_limited`, so the park stands.
+    pub(crate) async fn shutdown_captured_parked_and_wait(
+        &self,
+        session_id: &str,
+        target: &RetirementTarget,
+        deadline: Duration,
+    ) -> Result<(), SupervisorError> {
+        self.cancel_restart_request(session_id).await;
+        self.shutdown_and_wait_with_pending_cancellation(
+            session_id,
+            deadline,
+            false,
+            Some(target),
+            StopFence {
+                stop_reason: Some("rate_limited"),
+                ..StopFence::default()
+            },
+            true,
         )
         .await
     }

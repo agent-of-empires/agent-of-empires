@@ -1700,6 +1700,12 @@ pub(super) enum LifecycleTargetError {
     /// A requested account swap that would not keep the conversation.
     #[error("{0}")]
     AccountSwapRefused(String),
+    /// A sandboxed restart onto an agent that only runs on the host.
+    #[error("{0}")]
+    HostOnlyRefused(String),
+    /// The same refusal, found after a structured worker was stopped.
+    #[error("{0}")]
+    HostOnlyRefusedAfterStop(String),
     /// An archived or trashed session refuses to launch or resume (#4116).
     #[error(transparent)]
     Blocked(#[from] crate::session::StartBlocked),
@@ -1736,6 +1742,18 @@ pub(crate) fn lifecycle_rejection(
         Some(LifecycleTargetError::AccountSwapRefused(message)) => {
             return Some(crate::server::api::api_error_with_code_header(
                 crate::daemon::ApiErrorCode::AccountSwapUnavailable,
+                message.clone(),
+            ))
+        }
+        Some(LifecycleTargetError::HostOnlyRefused(message)) => {
+            return Some(crate::server::api::api_error_with_code_header(
+                crate::daemon::ApiErrorCode::HostOnlyAgentInSandbox,
+                message.clone(),
+            ))
+        }
+        Some(LifecycleTargetError::HostOnlyRefusedAfterStop(message)) => {
+            return Some(crate::server::api::api_error_with_code_header(
+                crate::daemon::ApiErrorCode::HostOnlyAgentWorkerStopped,
                 message.clone(),
             ))
         }
@@ -2105,6 +2123,12 @@ pub(crate) async fn stop_structured_with_commit(
     finish_structured_user_stop(state, id, committed).await
 }
 
+/// A stop the restart reservation consumes, so any refusal before it keeps the stop.
+struct PendingResume {
+    observed_stop: Option<crate::process::worker_registry::StopIntent>,
+    context: crate::acp::state::NativeEventContext,
+}
+
 /// Explicit resume consumes only the stop observed before original retirement.
 pub(crate) async fn resume_structured_stop(
     state: &Arc<AppState>,
@@ -2123,14 +2147,35 @@ pub(crate) async fn resume_structured_stop_with_restart(
     allow_explicit_stop: bool,
 ) -> Result<(Instance, Option<crate::acp::supervisor::ResumeReservation>), axum::response::Response>
 {
+    begin_structured_resume(state, expected, kind, restart, allow_explicit_stop, None)
+        .await
+        .map(|(row, reservation, _)| (row, reservation))
+}
+
+async fn begin_structured_resume(
+    state: &Arc<AppState>,
+    expected: Instance,
+    kind: Option<crate::acp::supervisor::ResumeKind>,
+    restart: Option<&crate::acp::supervisor::RestartRequestGuard>,
+    allow_explicit_stop: bool,
+    restart_body: Option<Arc<crate::daemon::RestartSessionBody>>,
+) -> Result<
+    (
+        Instance,
+        Option<crate::acp::supervisor::ResumeReservation>,
+        Option<PendingResume>,
+    ),
+    axum::response::Response,
+> {
     use crate::process::worker_registry::{self, ResumeAuthority};
     use crate::session::SessionStore;
     if expected.status != Status::Stopped && !expected.is_idle_dormant() {
-        return Ok((expected, None));
+        return Ok((expected, None, None));
     }
     let probe_state = state.clone();
     let probe_profile = expected.source_profile.clone();
     let probe_id = expected.id.clone();
+    let probe_restart = restart_body.clone();
     let expected_generation = expected.lifecycle_generation;
     let expected_created_at = expected.created_at;
     let (native, observed_stop, stopped_record, context, expected) =
@@ -2149,6 +2194,9 @@ pub(crate) async fn resume_structured_stop_with_restart(
                 .find(|row| row.id == probe_id)
                 .ok_or(crate::session::SessionGone)?;
             row.ensure_startable()?;
+            if let Some(body) = &probe_restart {
+                resume_host_only_check(&row, body)?;
+            }
             anyhow::ensure!(row.is_structured(), LifecycleTargetError::NotStructured);
             if row.terminal_handoff.is_some()
                 || matches!(row.status, Status::Creating | Status::Deleting)
@@ -2178,7 +2226,7 @@ pub(crate) async fn resume_structured_stop_with_restart(
         .and_then(|result| result)
         .map_err(|error| structured_lifecycle_error(state, error))?;
     if !allow_explicit_stop && observed_stop.is_some() {
-        return Ok((expected, None));
+        return Ok((expected, None, None));
     }
     let target = state
         .acp_supervisor
@@ -2241,6 +2289,18 @@ pub(crate) async fn resume_structured_stop_with_restart(
         .acp_supervisor
         .acknowledge_retirement(&target)
         .map_err(|error| structured_lifecycle_error(state, error.into()))?;
+    #[cfg(test)]
+    launch_hook_gate::pause(&expected.id, launch_hook_gate::Stage::AfterResumeRetirement).await;
+    if restart_body.is_some() {
+        return Ok((
+            expected,
+            None,
+            Some(PendingResume {
+                observed_stop,
+                context,
+            }),
+        ));
+    }
     let kind = kind.unwrap_or(if expected.acp_session_id.is_some() {
         crate::acp::supervisor::ResumeKind::Spawn
     } else {
@@ -2288,12 +2348,25 @@ pub(crate) async fn resume_structured_stop_with_restart(
             .map_err(|error| error.context(crate::session::SessionCommitApplied))?;
         reservation.stop_committed();
         reservation.expected_lifecycle_generation = Some(resumed.lifecycle_generation);
-        Ok((resumed, Some(reservation)))
+        Ok((resumed, Some(reservation), None))
     })
     .await
     .map_err(anyhow::Error::from)
     .and_then(|result| result)
     .map_err(|error| structured_lifecycle_error(state, error))
+}
+
+/// Refuses a host-only destination before a resume changes anything.
+fn resume_host_only_check(
+    row: &Instance,
+    body: &crate::daemon::RestartSessionBody,
+) -> Result<(), LifecycleTargetError> {
+    match host_only_refusal(row, body) {
+        Some(message) => Err(LifecycleTargetError::HostOnlyRefused(format!(
+            "{message} Nothing changed."
+        ))),
+        None => Ok(()),
+    }
 }
 
 // The caller retains namespace, submission, and instance exclusion.
@@ -2744,6 +2817,60 @@ fn account_swap_precondition<'a>(
     Ok(Some(tool))
 }
 
+/// Why a sandboxed or worktree-backed session cannot restart onto a host-only `body.tool`,
+/// decided on `row` alone. Callers that run before any effect append "Nothing changed."
+pub(super) fn host_only_refusal(
+    row: &Instance,
+    body: &crate::daemon::RestartSessionBody,
+) -> Option<String> {
+    let tool = body.tool.as_deref().filter(|tool| *tool != row.tool)?;
+    let sandboxed = row.is_sandboxed();
+    if !(sandboxed || row.worktree_info.is_some() || row.workspace_info.is_some())
+        || !tool_is_host_only(tool, body.profile.as_deref().unwrap_or(&row.source_profile))
+    {
+        return None;
+    }
+    Some(if sandboxed {
+        format!("'{tool}' can only run on the host, not in a sandbox.")
+    } else {
+        format!("'{tool}' does not support worktree mode.")
+    })
+}
+
+/// Mirrors the host-only resolution of a new session: the registry entry, or a plugin or
+/// custom agent whose launch is declared host-only.
+fn tool_is_host_only(tool: &str, profile: &str) -> bool {
+    if let Some(agent) = crate::agents::get_agent(tool) {
+        return agent.host_only;
+    }
+    let config = crate::session::config::profile_config::resolve_config_or_warn(profile);
+    if config
+        .session
+        .agent_command_override
+        .get(tool)
+        .is_some_and(|command| !command.trim().is_empty())
+    {
+        return false;
+    }
+    crate::plugin::agent_integration::declared_agent(
+        crate::plugin::registry(),
+        tool,
+        config
+            .session
+            .custom_agents
+            .iter()
+            .filter(|(_, command)| !command.trim().is_empty())
+            .map(|(name, _)| name.as_str()),
+    )
+    .is_some_and(|agent| {
+        agent
+            .contribution()
+            .launch
+            .as_ref()
+            .is_some_and(|launch| launch.host_only)
+    })
+}
+
 /// A plain tool swap would park the ids and start a fresh conversation instead.
 fn park_refusal(tool: &str) -> String {
     format!(
@@ -2969,6 +3096,7 @@ fn reserve_structured_restart(
     expected_generation: Option<u64>,
     body: &crate::daemon::RestartSessionBody,
     restart_origin: RestartOrigin,
+    pending: Option<PendingResume>,
 ) -> anyhow::Result<(
     crate::server::session_store::NativeSessionStore,
     Instance,
@@ -2996,6 +3124,10 @@ fn reserve_structured_restart(
             && expected_generation.is_none_or(|expected| expected == probe.lifecycle_generation),
         crate::session::LifecycleReservationError::Superseded
     );
+    if pending.is_some() {
+        // Checks below see the row as resumed; only the reservation write resumes it.
+        probe.resume_structured_after_retirement(instance.lifecycle_generation)?;
+    }
     // Decided on the durable row, before the reservation and before the worker stops.
     if let Some(message) = account_swap_refusal(&probe, body) {
         return Err(LifecycleTargetError::AccountSwapRefused(message).into());
@@ -3006,6 +3138,16 @@ fn reserve_structured_restart(
             .ensure_startable()
             .map_err(LifecycleTargetError::Blocked)?;
         return Err(LifecycleTargetError::Busy.into());
+    }
+    // A row a peer shelved since the early check keeps its own refusal.
+    probe
+        .ensure_startable()
+        .map_err(LifecycleTargetError::Blocked)?;
+    // The early check ran on an unlocked row; admit_restart swaps the tool, so check first.
+    if let Some(message) = host_only_refusal(&probe, body) {
+        return Err(
+            LifecycleTargetError::HostOnlyRefused(format!("{message} Nothing changed.")).into(),
+        );
     }
     let account_swap = keeps_account(
         &probe,
@@ -3060,6 +3202,21 @@ fn reserve_structured_restart(
     } else {
         (&native as &dyn SessionStore).launch_configuration(instance.repo_config_path())?;
     }
+    use crate::process::worker_registry::{self, ResumeAuthority};
+    let target = state.acp_supervisor.capture_retirement(&instance.id)?;
+    let registry = pending
+        .as_ref()
+        .map(|pending| -> anyhow::Result<_> {
+            anyhow::ensure!(
+                target.identity.is_none() && target.lease.is_none(),
+                crate::session::LifecycleReservationError::Superseded
+            );
+            let registry = worker_registry::try_registry_lock(&instance.id)?
+                .ok_or(worker_registry::RegistryBusy)?;
+            registry.verify_resume(ResumeAuthority::Explicit, &pending.observed_stop)?;
+            Ok(registry)
+        })
+        .transpose()?;
     let mut binding = None;
     let reserved = (&native as &dyn SessionStore).update(|rows, _| {
         let row = rows
@@ -3071,13 +3228,30 @@ fn reserve_structured_restart(
             row.lifecycle_generation == instance.lifecycle_generation,
             crate::session::LifecycleReservationError::Superseded
         );
+        let resumes_stop = pending.is_some()
+            && row.lifecycle_reservation_is_owned(
+                LifecycleOperation::Stop,
+                instance.lifecycle_generation,
+            );
         if matches!(row.status, Status::Creating | Status::Deleting)
-            || row.has_fresh_lifecycle_reservation(crate::time::Timestamp::now())
+            || (row.has_fresh_lifecycle_reservation(crate::time::Timestamp::now()) && !resumes_stop)
         {
             return Err(LifecycleTargetError::Busy.into());
         }
-        let mut prepared =
-            crate::server::acp_events::BindingRetirement::prepare(&state, row, native.storage())?;
+        if let Some(pending) = &pending {
+            anyhow::ensure!(
+                crate::acp::state::NativeEventContext::capture(row, native.storage())?
+                    == pending.context,
+                crate::session::LifecycleReservationError::Superseded
+            );
+            row.resume_structured_after_retirement(instance.lifecycle_generation)?;
+        }
+        let mut prepared = crate::server::acp_events::BindingRetirement::prepare_captured(
+            &state,
+            target,
+            row,
+            native.storage(),
+        )?;
         row.try_acquire_lifecycle_reservation(
             LifecycleOperation::Launch,
             Instance::LIFECYCLE_RESERVATION_TTL,
@@ -3088,6 +3262,15 @@ fn reserve_structured_restart(
         binding = Some(prepared);
         Ok(row.clone())
     });
+    let reserved = reserved.and_then(|row| {
+        if let Some((registry, pending)) = registry.as_ref().zip(pending.as_ref()) {
+            registry
+                .admit_resume(ResumeAuthority::Explicit, &pending.observed_stop)
+                .map_err(|error| error.context(crate::session::SessionCommitApplied))?;
+        }
+        Ok(row)
+    });
+    drop(registry);
     if reserved.is_ok()
         || reserved
             .as_ref()
@@ -3739,6 +3922,25 @@ async fn prepare_agent_session_inner(
         .as_deref()
         .filter(|_| matches!(restart_origin, RestartOrigin::Explicit))
     {
+        let row = state
+            .instances
+            .read()
+            .await
+            .iter()
+            .find(|row| row.id == id)
+            .cloned();
+        // Before the sandbox login admission, which can run the `before_start` hook.
+        // A shelved row keeps its own refusal (#4116), decided further down.
+        if let Some(message) = row
+            .as_ref()
+            .filter(|row| row.ensure_startable().is_ok())
+            .and_then(|row| host_only_refusal(row, body))
+        {
+            return crate::server::api::api_error_with_code_header(
+                crate::daemon::ApiErrorCode::HostOnlyAgentInSandbox,
+                format!("{message} Nothing changed."),
+            );
+        }
         if let Some(response) = admit_restart_sandbox_login(&state, &id, body).await {
             return response;
         }
@@ -3861,24 +4063,35 @@ async fn prepare_agent_session_inner(
             message,
         );
     }
+    // Failover is excluded: the reaper never picks a stopped or dormant row, so one found here
+    // is an owner stop that automatic work must not consume.
+    let mut pending_resume = None;
     let mut resume_reservation = None;
-    // Automatic failover must not consume an owner's stop.
     if instance.is_structured()
         && matches!(restart_origin, RestartOrigin::Explicit)
         && (instance.status == Status::Stopped || instance.is_idle_dormant())
     {
-        let (resumed, reservation) = match resume_structured_stop(&state, instance, None).await {
-            Ok(prepared) => prepared,
+        (instance, resume_reservation, pending_resume) = match begin_structured_resume(
+            &state,
+            instance,
+            None,
+            None,
+            true,
+            restart.clone(),
+        )
+        .await
+        {
+            Ok(resumed) => resumed,
             Err(response) => return response,
         };
-        instance = resumed;
-        resume_reservation = reservation;
     }
     let structured = instance.is_structured();
     if structured && restart.is_some() {
         let worker_state = state.clone();
         let candidate = instance.clone();
         let restart_body = restart.clone().expect("restart body");
+        #[cfg(test)]
+        launch_hook_gate::pause(&id, launch_hook_gate::Stage::BeforeReservation).await;
         let reserved = tokio::task::spawn_blocking(move || {
             reserve_structured_restart(
                 worker_state,
@@ -3886,6 +4099,7 @@ async fn prepare_agent_session_inner(
                 expected_generation,
                 &restart_body,
                 restart_origin,
+                pending_resume,
             )
         })
         .await;
@@ -3907,6 +4121,18 @@ async fn prepare_agent_session_inner(
         }
         let stopped = if resume_reservation.is_some() {
             Ok(())
+        } else if crate::server::api::acp::rate_limit_resume_probe(&state, &id)
+            .await
+            .is_some()
+        {
+            state
+                .acp_supervisor
+                .shutdown_captured_parked_and_wait(
+                    &id,
+                    &binding.target,
+                    std::time::Duration::from_secs(5),
+                )
+                .await
         } else {
             state
                 .acp_supervisor
@@ -3954,6 +4180,8 @@ async fn prepare_agent_session_inner(
             }
         }
     }
+    #[cfg(test)]
+    launch_hook_gate::pause(&id, launch_hook_gate::Stage::AfterTeardown).await;
     let size = restart
         .as_ref()
         .and_then(|body| body.size.as_ref())
@@ -3983,6 +4211,7 @@ async fn prepare_agent_session_inner(
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
     };
+    let explicit_restart = matches!(restart_origin, RestartOrigin::Explicit);
     let worker_state = state.clone();
     let worker_claim = failover_claim.clone();
     let result = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
@@ -4100,6 +4329,22 @@ async fn prepare_agent_session_inner(
             let mut probe = outgoing.clone();
             if let Some(target) = target {
                 probe.source_profile = target.into();
+            }
+            // The early check ran on an unlocked row and a profile that may have changed since.
+            if explicit_restart {
+                // A row a peer shelved since the early check keeps its own refusal.
+                probe
+                    .ensure_startable()
+                    .map_err(LifecycleTargetError::Blocked)?;
+                if let Some(message) = host_only_refusal(&probe, body) {
+                    // A structured worker was stopped before this check.
+                    return Err(if instance.is_structured() {
+                        LifecycleTargetError::HostOnlyRefusedAfterStop(message)
+                    } else {
+                        LifecycleTargetError::HostOnlyRefused(format!("{message} Nothing changed."))
+                    }
+                    .into());
+                }
             }
             admit_restart(&mut probe, body, account_swap)?;
             if probe.is_sandboxed() && !instance.is_structured() {
@@ -4750,6 +4995,12 @@ pub(super) mod launch_hook_gate {
         BeforeLocks,
         /// After the locks are released, before the pre-launch hooks run.
         BeforeHooks,
+        /// After a structured restart stopped its worker, before the worker thread rechecks.
+        AfterTeardown,
+        /// After a resume retired the original worker, before the second transaction.
+        AfterResumeRetirement,
+        /// Before a structured restart takes its reservation.
+        BeforeReservation,
     }
 
     type Gate = (
@@ -5477,6 +5728,7 @@ mod durable_stop_tests {
                 None,
                 &crate::daemon::RestartSessionBody::default(),
                 RestartOrigin::Explicit,
+                None,
             )
         })
         .await

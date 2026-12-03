@@ -125,6 +125,7 @@ pub(super) fn session_response_from_instance_with_plan(
         unread: inst.unread,
         has_managed_worktree: row.has_managed_worktree(),
         has_cleanable_worktree: inst.has_managed_worktree_or_workspace(),
+        has_worktree: inst.worktree_info.is_some() || inst.workspace_info.is_some(),
         // Overlaid per-profile in list_sessions; see the field doc.
         tie_workdir_to_name: false,
         // Overlaid in list_sessions; single-session responses stay inactive.
