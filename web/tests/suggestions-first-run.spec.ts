@@ -38,22 +38,19 @@ async function mockFirstRun(page: import("@playwright/test").Page) {
   return uiStatePatches;
 }
 
-test("hint sits under the cards and above the 'press n' line", async ({ page }) => {
+test("hint sits under the empty state's New session line", async ({ page }) => {
   await mockFirstRun(page);
   await page.goto("/");
   const hint = page.getByTestId("suggestions-hint");
   await expect(hint).toBeVisible();
   await expect(hint).toContainText("based on your GitHub issues and PRs?");
 
-  const [cards, hintBox, pressN] = await Promise.all([
-    // The Dashboard's card; the phone list's New session pill shares the tour anchor.
-    page.locator("[data-tour=dashboard-new-session]").filter({ visible: true }).boundingBox(),
+  const [line, hintBox] = await Promise.all([
+    page.getByTestId("dashboard-new-session").boundingBox(),
     hint.boundingBox(),
-    page.getByText("to create a", { exact: false }).boundingBox(),
   ]);
-  expect(cards && hintBox && pressN).toBeTruthy();
-  expect(hintBox!.y).toBeGreaterThanOrEqual(cards!.y + cards!.height);
-  expect(pressN!.y).toBeGreaterThanOrEqual(hintBox!.y + hintBox!.height);
+  expect(line && hintBox).toBeTruthy();
+  expect(hintBox!.y).toBeGreaterThanOrEqual(line!.y + line!.height);
 });
 
 test("More sources in the Marketplace opens it with the Works with Suggestions chip on", async ({ page }) => {

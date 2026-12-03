@@ -199,14 +199,16 @@ export function FlatGroupList({
   const live = groups.filter(sidebarGroupShouldRender);
   const block = (group: SidebarGroup, dragHandle?: DragHandleProps) => (
     <>
-      <GroupHeader
-        ctx={ctx}
-        full={{ ...(byId.get(group.id) ?? group), collapsed: group.collapsed }}
-        visible={group.workspaces}
-        onToggle={() => onToggleGroup(group.id)}
-        dragHandle={dragHandle}
-        rows={rowsId(group.id)}
-      />
+      {!group.headerless && (
+        <GroupHeader
+          ctx={ctx}
+          full={{ ...(byId.get(group.id) ?? group), collapsed: group.collapsed }}
+          visible={group.workspaces}
+          onToggle={() => onToggleGroup(group.id)}
+          dragHandle={dragHandle}
+          rows={rowsId(group.id)}
+        />
+      )}
       <GroupRows id={rowsId(group.id)}>
         {(ctx.hasFilter || !group.collapsed) && <SortableRows ctx={ctx} group={group} drag={drag} />}
       </GroupRows>

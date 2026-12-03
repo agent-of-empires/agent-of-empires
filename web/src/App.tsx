@@ -57,7 +57,6 @@ import { useOrphanSweep } from "./hooks/useOrphanSweep";
 import { AcpPrefsProvider } from "./lib/acpPrefs";
 import { SessionActionProvider } from "./components/sidebar/SessionActionProvider";
 import { recreateContainer, sessionActionEligible } from "./components/sidebar/sessionActionTargets";
-import { safeGetItem, safeRemoveItem } from "./lib/safeStorage";
 import { isAutomatedSession } from "./lib/onboarding";
 import { useWorkspaces } from "./hooks/useWorkspaces";
 import { useLastSessionRestore } from "./hooks/useLastSessionRestore";
@@ -120,7 +119,6 @@ import {
   fetchSettings,
   reportTelemetrySeen,
   isDebugBuild,
-  markWebTourSeen,
   createProject,
   updateProject,
   projectTarget,
@@ -300,7 +298,6 @@ import { OPEN_HEADER_MENU_EVENT, type OverflowItem } from "./components/Overflow
 import { TopBar, type PhoneViewChoice } from "./components/TopBar";
 import { appMenuItems } from "./lib/appMenu";
 import { PHONE_BANNER_CARD } from "./lib/surfaces";
-import { TOUR_ANCHORS, findTourAnchor } from "./lib/tourSteps";
 import { SidebarLegend } from "./components/sidebar/SidebarLegend";
 import { MAIN_VIEW_IDS } from "./lib/mainViewIds";
 import { DiffScopeContext, loadDiffScope, saveDiffScope, type DiffScope, type DiffScopeState } from "./lib/diffScope";
@@ -327,10 +324,8 @@ import { MobileRightPanelPicker } from "./components/MobileRightPanelPicker";
 import { MobileMainPane } from "./components/MobileMainPane";
 import { ProjectFormModal } from "./components/ProjectFormModal";
 import { ScratchOverridesModal } from "./components/ScratchOverridesModal";
-import { useTour } from "./hooks/useTour";
 import { useFirstSessionOpen, useSetupStatus } from "./hooks/useSetupStatus";
 import { shouldOpenFirstSession } from "./lib/setup";
-import type { TourScope } from "./lib/tourSteps";
 import type { WizardPrefill } from "./components/session-wizard/SessionWizard";
 import { DialogLoading } from "./components/DialogLoading";
 import type { NewSessionLike } from "./components/acp/ContainerGoneBanner";
@@ -347,9 +342,13 @@ import { BannerStack } from "./components/BannerStack";
 import { SandboxImageProvider } from "./components/SandboxImageProvider";
 import { ElevationPrompt } from "./components/ElevationPrompt";
 
-// Pre-#1832 per-browser tour-seen flag. Read once on load to migrate users who
-// already dismissed the tour to the backend; no longer written.
-const LEGACY_TOUR_SEEN_KEY = "aoe-tour-seen";
+/** The shown app ⋯: a phone hides one layout's while the other shows its own. */
+function findAppMenuTrigger(): HTMLElement | null {
+  for (const el of document.querySelectorAll<HTMLElement>("[data-app-menu]")) {
+    if (typeof el.checkVisibility !== "function" || el.checkVisibility({ visibilityProperty: true })) return el;
+  }
+  return null;
+}
 
 export default function App() {
   useMobileViewportLock();
@@ -972,10 +971,6 @@ function AppContent({
   // Pending `requestAnimationFrame` id for the tips auto-pop, cancelled only on
   // unmount so a dep-change re-render cannot orphan a committed open.
   const tipsAutoPopFrameRef = useRef<number | null>(null);
-  // Whether the tour was already seen when this page loaded (set in the settings
-  // fetch below). Auto-pop keys off this, not the live tourSeen, so finishing
-  // the tour this session does not then pop tips on top of the first-run flow.
-  const tourSeenAtLoadRef = useRef<boolean | null>(null);
   // All tips orchestration (open state, mark-seen, the show toggle, the auto-pop
   // decision) lives in the hook / lib so it stays out of this component and is
   // unit-tested directly.
@@ -1346,7 +1341,7 @@ function AppContent({
   const [stoppingSessionId, setStoppingSessionId] = useState<string | null>(null);
   const [switchViewTarget, setSwitchViewTarget] = useState<{ sessionId: string; toStructured: boolean } | null>(null);
   // `serverAbout === null` conflates "not fetched yet" with "fetch failed", so
-  // the tour gates auto-launch on an explicit loaded flag instead.
+  // the tips auto-pop gates on an explicit loaded flag instead.
   const [serverAboutLoaded, setServerAboutLoaded] = useState(false);
   const [servedProfileReady, setServedProfileReady] = useState(false);
   const [aboutRequests] = useState(() =>
@@ -2061,11 +2056,6 @@ function AppContent({
     setWizardPrefill({ scratch: true });
     setShowSessionWizard(true);
   }, [caps.readOnly]);
-
-  const handleCloneFromUrl = useCallback(() => {
-    setWizardPrefill({ initialTab: "clone" });
-    setShowSessionWizard(true);
-  }, []);
 
   const showMobileShell = useCallback((shell: TerminalRef) => {
     setMobileShell(shell);
@@ -2847,7 +2837,7 @@ function AppContent({
           sessions={sessions}
           onSelectSession={handleSelectSession}
           onNewSession={handleNewSession}
-          onCloneFromUrl={handleCloneFromUrl}
+          sessionsLoaded={sessionsLoaded}
           readOnly={caps.readOnly}
           canManageProjects={caps.canManageProjects}
           canLinkSuggestions={!caps.nameOnlyWizard}
@@ -2866,7 +2856,6 @@ function AppContent({
           }}
           onViewAllSuggestions={() => requestNavigate("/suggestions")}
           onOpenSuggestionsMarketplace={() => requestNavigate("/settings/plugins?marketplace=suggestions")}
-          tourActive={tour.isTourActive}
         />
       );
     }
@@ -2968,56 +2957,8 @@ function AppContent({
     ],
   );
 
-  const tourScope: TourScope =
-    !activeWorkspace || !activeSession
-      ? "dashboard"
-      : activeSession.view === "structured"
-        ? "structured-view"
-        : "session";
-  // First-run tour "seen" state, sourced from the backend (app_state) so it
-  // follows the user across browsers and devices. `tourSeenKnown` stays false
-  // until settings resolve, so the tour never flashes on a `false` default
-  // while the request is in flight (and never auto-launches when the fetch
-  // fails). Fetched here in AppContent (post-auth) so the request runs as the
-  // authenticated user. `LEGACY_TOUR_SEEN_KEY` is the pre-#1832 per-browser
-  // flag, read once to migrate existing users so they are not re-shown the tour.
-  const [tourSeen, setTourSeen] = useState(false);
-  const [tourSeenKnown, setTourSeenKnown] = useState(false);
-
-  useEffect(() => {
-    fetchSettings().then((settings) => {
-      // Fetch failed: leave the seen state unknown so the tour does not
-      // auto-launch over an error/recovery screen. The menu trigger still works.
-      if (!settings) return;
-      const backendSeen = settings.app_state?.has_seen_web_tour === true;
-      const legacySeen = safeGetItem(LEGACY_TOUR_SEEN_KEY) === "1";
-      // Treat the legacy local flag as a suppression hint while the migration
-      // POST is in flight, so the tour cannot flash before the backend agrees.
-      const seenAtLoad = backendSeen || legacySeen;
-      setTourSeen(seenAtLoad);
-      setTourSeenKnown(true);
-      // Capture whether onboarding was already done at load so completing the
-      // tour this session does not then pop the tip-of-the-day on top of it.
-      tourSeenAtLoadRef.current = seenAtLoad;
-      if (legacySeen && !backendSeen) {
-        void markWebTourSeen().then((ok) => {
-          if (ok) safeRemoveItem(LEGACY_TOUR_SEEN_KEY);
-        });
-      }
-    });
-  }, []);
-
-  // Persist the seen flag when the user finishes or skips the tour. Optimistic:
-  // flip local state immediately so a failed POST (e.g. read-only 403) cannot
-  // re-auto-launch the tour for the rest of this page's lifetime.
-  const handleTourSeen = useCallback(() => {
-    setTourSeen(true);
-    void markWebTourSeen();
-  }, []);
-
-  // Only auto-launch on a settled, unobstructed dashboard. Any open overlay or
-  // an in-flight session route defers it (the flag stays unset until then).
-  const tourAutoLaunchReady =
+  // Tips auto-pop only on a settled, unobstructed dashboard.
+  const dashboardSettled =
     serverAboutLoaded &&
     // The shell stays behind a placeholder until setup status answers, and first run opens the form first.
     setup.status !== undefined &&
@@ -3030,60 +2971,49 @@ function AppContent({
     !showAbout &&
     !showPalette &&
     !projectForm;
-  const tour = useTour({
-    scope: tourScope,
-    readOnly: caps.readOnly,
-    isDesktop: !isCoarse,
-    autoLaunchReady: tourAutoLaunchReady,
-    seen: tourSeen,
-    seenKnown: tourSeenKnown,
-    onSeen: handleTourSeen,
-  });
+  // Whether a Session existed when the list first loaded, so a first run's empty dashboard gets no tip.
+  const [hadSessionsAtLoad, setHadSessionsAtLoad] = useState<boolean | null>(null);
+  if (sessionsLoaded && hadSessionsAtLoad === null) setHadSessionsAtLoad(sessions.length > 0);
   // The symbol legend opens from the app's ⋯, beside whichever ⋯ opened it.
   const [legend, setLegend] = useState<{ anchor: { x: number; y: number }; opener: HTMLElement | null } | null>(null);
   const openLegend = useCallback(() => {
-    const opener = findTourAnchor(TOUR_ANCHORS.topbarMore);
+    const opener = findAppMenuTrigger();
     const r = opener?.getBoundingClientRect();
     setLegend({ anchor: { x: r ? r.right - 340 : 8, y: r ? r.bottom + 6 : 56 }, opener });
   }, []);
   const closeLegend = useCallback(() => setLegend(null), []);
-  const startTour = tour.startTour;
   const appMenu = useMemo(
     () =>
       appMenuItems({
         onOpenHelp: handleOpenHelp,
         onOpenLegend: openLegend,
-        onStartTutorial: startTour,
         onOpenTips: tips.open,
         onOpenAbout: handleOpenAbout,
         onLogout,
         loginRequired,
       }),
-    [handleOpenHelp, openLegend, startTour, tips.open, handleOpenAbout, onLogout, loginRequired],
+    [handleOpenHelp, openLegend, tips.open, handleOpenAbout, onLogout, loginRequired],
   );
 
-  // Auto-pop the tip-of-the-day once per load, after onboarding settles, like
-  // GIMP/DBeaver. Gated like the tour: only on a settled dashboard, only when a
-  // tip is unseen and tips are enabled, never while the welcome/telemetry/tour
-  // flows are up, and never in an automated browser session (so the modal can't
-  // intercept the rest of the Playwright suite). Only for users who already
-  // finished onboarding before this load: first-run users get the welcome and
-  // tour, not a tips modal piled on top. Reopen any time from the menu.
+  // Auto-pop the tip-of-the-day once per load, like GIMP/DBeaver: only on a
+  // settled dashboard, only when a tip is unseen and tips are enabled, never in
+  // an automated browser session (so the modal can't intercept the Playwright
+  // suite), and only for users who already had a Session at load. Reopen any
+  // time from the menu.
   useEffect(() => {
     if (tipsAutoPoppedRef.current) return;
     const gate = shouldAutoPopTips({
       loaded: tips.loaded,
       hasUnseen: tips.hasUnseen,
-      tourSeenAtLoad: tourSeenAtLoadRef.current,
-      onboardingReady: tourAutoLaunchReady,
-      tourActive: tour.isTourActive,
+      hadSessionsAtLoad,
+      dashboardSettled,
       automated: isAutomatedSession(),
     });
     if (!gate) return;
     tipsAutoPoppedRef.current = true;
-    // Defer one frame so the open happens off the effect body (mirrors the
-    // tour's begin()), keeping the state change out of the effect. The frame is
-    // deliberately NOT cancelled when this effect re-runs: `useTips()` returns a
+    // Defer one frame so the open happens off the effect body, keeping the
+    // state change out of the effect. The frame is deliberately NOT cancelled
+    // when this effect re-runs: `useTips()` returns a
     // fresh object each render, so `tips` changes identity on every render and
     // this effect re-runs constantly. Cancelling on re-run meant any render in
     // the ~16ms before the frame fired (an in-flight fetch resolving, the 3s
@@ -3092,7 +3022,7 @@ function AppContent({
     // appeared for that load. The ref already makes the pop one-shot, so the
     // only cleanup needed is on unmount (below).
     tipsAutoPopFrameRef.current = requestAnimationFrame(() => tips.open());
-  }, [tips, tourSeenKnown, tourAutoLaunchReady, tour.isTourActive]);
+  }, [tips, hadSessionsAtLoad, dashboardSettled]);
 
   // Drop a still-pending auto-pop frame on unmount only, so a committed open is
   // never cancelled by an unrelated re-render (see the effect above).
@@ -3125,7 +3055,6 @@ function AppContent({
   const bannerStack = (
     <BannerStack
       onRetryServerSettings={serverAbout ? undefined : () => void recoverServerAbout()}
-      tourActive={tour.isTourActive}
       askUsageCounts={!caps.readOnly && !caps.cityhall && !isAutomatedSession()}
     />
   );
@@ -3425,8 +3354,6 @@ function AppContent({
                   onClose={() => setScratchSettingsOpen(false)}
                 />
               )}
-
-              {tour.tourElement}
 
               {showHelp && <HelpOverlay onClose={() => setShowHelp(false)} />}
               {terminalSwitcherOpen && canOpenTerminals && (

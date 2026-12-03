@@ -5,7 +5,7 @@ import { usePushSubscription } from "../hooks/usePushSubscription";
 import { onDaemonChanged } from "../lib/connectionState";
 import { installHint } from "../lib/platform";
 import { safeGetItem, safeSetItem } from "../lib/safeStorage";
-import { INSTALL_STEPS } from "../lib/tourSteps";
+import { INSTALL_STEPS } from "../lib/installSteps";
 import { BUTTON_INLINE } from "../lib/surfaces";
 
 export const INSTALL_BANNER_DISMISSED_KEY = "aoe-install-banner-dismissed";

@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { SuggestionsView } from "../SuggestionsView";
 import { DashboardSuggestions } from "../DashboardSuggestions";
-import type { SuggestionsSnapshot } from "../../lib/types";
+import type { SuggestionItem, SuggestionsSnapshot } from "../../lib/types";
 
 const { fetchSuggestions } = vi.hoisted(() => ({ fetchSuggestions: vi.fn() }));
 
@@ -51,7 +51,20 @@ describe("focus after the setup sheet finishes", () => {
   });
 
   it("the Dashboard section leaves focus alone on an ordinary mount", async () => {
-    fetchSuggestions.mockResolvedValue(snapshot);
+    const item: SuggestionItem = {
+      id: "i1",
+      provider_id: "github",
+      title: "Item 1",
+      reason: "Assigned to you",
+      source_url: "https://example.test/1",
+      source_ref: "ex/1",
+      preview: "",
+      project: "aoe",
+      criterion: "assigned",
+      draft: { title: "Item 1", prompt: "p" },
+      dismissed: false,
+    };
+    fetchSuggestions.mockResolvedValue({ ...snapshot, items: [item] });
     render(<DashboardSuggestions onPrepare={vi.fn()} onViewAll={vi.fn()} onOpenSession={vi.fn()} />);
     await screen.findByRole("heading", { name: "Suggested sessions" });
     expect(document.activeElement).toBe(document.body);

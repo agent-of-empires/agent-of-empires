@@ -4,14 +4,14 @@ import { fetchTips, markTipSeen, setShowTips, type TipDto } from "../lib/api";
 export interface TipsAutoPopGate {
   loaded: boolean;
   hasUnseen: boolean;
-  tourSeenAtLoad: boolean | null;
-  onboardingReady: boolean;
-  tourActive: boolean;
+  /** Null until the session list loads; false on a first run, which gets an empty dashboard and no tip. */
+  hadSessionsAtLoad: boolean | null;
+  dashboardSettled: boolean;
   automated: boolean;
 }
 
 export function shouldAutoPopTips(g: TipsAutoPopGate): boolean {
-  return g.loaded && g.hasUnseen && g.tourSeenAtLoad === true && g.onboardingReady && !g.tourActive && !g.automated;
+  return g.loaded && g.hasUnseen && g.hadSessionsAtLoad === true && g.dashboardSettled && !g.automated;
 }
 
 export interface UseTipsResult {
