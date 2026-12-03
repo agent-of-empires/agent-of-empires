@@ -567,8 +567,9 @@ fn prune_completed_background_work(
 /// Folds the task events up to `cutoff` with the live fold and deletes every
 /// one of them except the latest start of each task it keeps, and the finish
 /// of that run once closed, plus the start and finish of every workflow run
-/// (runs are never evicted and may share a task id), so replay rebuilds the
-/// same tasks and runs.
+/// (runs are never evicted and may share a task id) and, for a run closed by a
+/// reusing start, that start and its own finish, so replay rebuilds the same
+/// tasks and runs.
 fn prune_background_tasks(
     conn: &Connection,
     schema: &events::Schema,
@@ -590,10 +591,15 @@ fn prune_background_tasks(
     let mut state = super::state::AcpState::default();
     let mut starts = std::collections::HashMap::new();
     let mut finishes = std::collections::HashMap::new();
-    // Per workflow run by tool call id: (start seq, finish seq).
-    let mut runs: std::collections::HashMap<String, (i64, Option<i64>)> =
+    // Per workflow run by tool call id: (start seq, closing seq, finish seq of
+    // the shell that reused its id). The closing seq is its finish or the
+    // reusing start.
+    let mut runs: std::collections::HashMap<String, (i64, Option<i64>, Option<i64>)> =
         std::collections::HashMap::new();
     let mut open_run: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    // Run closed by the task id's latest reusing start, awaiting that task's finish.
+    let mut closed_by_reuse: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
     for (seq, json) in rows {
         let event = decode(&json).with_context(|| format!("decode task event {seq}"))?;
         match &event {
@@ -606,9 +612,17 @@ fn prune_background_tasks(
                 starts.insert(task_id.clone(), seq);
                 finishes.remove(task_id);
                 // A reused id closes the prior run without a finish event.
-                open_run.remove(task_id);
+                closed_by_reuse.remove(task_id);
+                if let Some(run) = open_run.remove(task_id) {
+                    if let Some(r) = runs.get_mut(&run) {
+                        r.1 = Some(seq);
+                    }
+                    if workflow.is_none() {
+                        closed_by_reuse.insert(task_id.clone(), run);
+                    }
+                }
                 if let (Some(_), Some(tool_call_id)) = (workflow, tool_call_id) {
-                    runs.insert(tool_call_id.clone(), (seq, None));
+                    runs.insert(tool_call_id.clone(), (seq, None, None));
                     open_run.insert(task_id.clone(), tool_call_id.clone());
                 }
             }
@@ -618,6 +632,12 @@ fn prune_background_tasks(
                 }) =>
             {
                 finishes.insert(task_id.clone(), seq);
+                if let Some(run) = closed_by_reuse
+                    .remove(task_id)
+                    .and_then(|id| runs.get_mut(&id))
+                {
+                    run.2 = Some(seq);
+                }
             }
             _ => {}
         }
@@ -636,8 +656,8 @@ fn prune_background_tasks(
         .copied()
         .collect();
     for run in &state.workflow_runs {
-        if let Some(&(start, finish)) = runs.get(&run.tool_call_id) {
-            kept.extend([Some(start), finish].into_iter().flatten());
+        if let Some(&(start, close, shell_finish)) = runs.get(&run.tool_call_id) {
+            kept.extend([Some(start), close, shell_finish].into_iter().flatten());
         }
     }
     conn.execute(
