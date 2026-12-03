@@ -1,8 +1,7 @@
 //! Prompts accepted before the session is assigned. A restart takes them once;
 //! the old worker then skips them.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use super::commands::PromptInput;
@@ -18,8 +17,6 @@ pub(super) struct PreAssignment {
     /// Tokens a force stop dropped; this client's loop skips them.
     discarded: Mutex<Vec<u64>>,
     next_token: AtomicU64,
-    /// A turn adopted on resume is outstanding. Shared with the connection.
-    pub(super) adopted_turn: Arc<AtomicBool>,
 }
 
 impl PreAssignment {
@@ -33,7 +30,6 @@ impl PreAssignment {
             }),
             discarded: Mutex::new(Vec::new()),
             next_token: AtomicU64::new(1),
-            adopted_turn: Arc::new(AtomicBool::new(false)),
         }
     }
 

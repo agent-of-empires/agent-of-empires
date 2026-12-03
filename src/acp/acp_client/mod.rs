@@ -1086,21 +1086,18 @@ impl AcpClient {
             token: 0,
         });
         let token = prompt.token;
-        // Behind carried prompts it must survive a second restart that takes
-        // the carrier before the command loop reads this channel. Tokens are
-        // per client, so a carried prompt has none.
-        if self
-            .pre_assignment
-            .adopted_turn
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            prompt.token = 0;
-            match self.carried_prompts.append_if_queued(prompt) {
-                Ok(()) => return Ok(()),
-                Err(mut back) => {
-                    back.token = token;
-                    prompt = back;
-                }
+        // Behind carried prompts it must keep their order and survive a second
+        // restart that takes the carrier. Tokens are per client, so a carried
+        // prompt has none.
+        prompt.token = 0;
+        match self.carried_prompts.append_if_queued(prompt) {
+            Ok(()) => {
+                self.pre_assignment.unregister(token);
+                return Ok(());
+            }
+            Err(mut back) => {
+                back.token = token;
+                prompt = back;
             }
         }
         let sent = self.send_cmd(ClientCmd::Prompt(prompt)).await;

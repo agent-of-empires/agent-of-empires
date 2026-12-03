@@ -339,9 +339,8 @@ async fn adopted_turn_with_carried_prompt(scenario: Scenario) {
     let (cmd_tx, cmd_rx) = mpsc::channel::<ClientCmd>(4);
     let (ready_tx, ready_rx) = oneshot::channel::<Result<(), AcpError>>();
     let cwd = tmp.path().to_path_buf();
-    let pre_assignment = Arc::new(PreAssignment::new(true));
     let params = ConnectionParams {
-        pre_assignment: pre_assignment.clone(),
+        pre_assignment: Arc::new(PreAssignment::new(true)),
         carried_prompts: carried.clone(),
         claude_home: None,
         event_tx,
@@ -400,7 +399,6 @@ async fn adopted_turn_with_carried_prompt(scenario: Scenario) {
             crate::acp::state::AcpSessionId("s-adopted".into()),
             Some(cmd_tx.clone()),
         );
-        client.pre_assignment = pre_assignment;
         client.carried_prompts = carried.clone();
         client.send_prompt("c", &[]).await.unwrap();
     } else {
@@ -2902,6 +2900,84 @@ async fn carried_prompt_stop_leaves_the_rate_limit_last() {
     assert!(state.rate_limit.is_some());
     fx.agent.abort();
     fx.connection.abort();
+}
+
+/// Every prompt accepted behind a non-empty carrier queues behind it, so a
+/// newer prompt never overtakes a carried one while an earlier carried turn
+/// runs. With an empty carrier it takes the command channel.
+#[tokio::test]
+async fn a_prompt_accepted_behind_a_carrier_never_overtakes_it() {
+    let client_for = |fx: &CarriedFixture| {
+        let (mut client, _events) = crate::acp::acp_client::AcpClient::fake(
+            crate::acp::state::AcpSessionId("s-owned".into()),
+            Some(fx.cmd_tx.clone()),
+        );
+        client.carried_prompts = fx.carried.clone();
+        client
+    };
+
+    // Empty carrier: the prompt reaches the loop, which refuses it as busy.
+    let mut fx = carried_fixture(&["a"], NEW_SESSION).await;
+    let first = tokio::time::timeout(Duration::from_secs(10), fx.prompt_rx.recv())
+        .await
+        .expect("the agent receives a");
+    assert_eq!(first.as_deref(), Some("a"));
+    assert!(fx.carried.is_empty());
+    client_for(&fx).send_prompt("x", &[]).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(event) = fx.event_rx.recv().await {
+            if matches!(&event, Event::PromptRejected { text, .. } if text == "x") {
+                return;
+            }
+        }
+        panic!("event stream closed");
+    })
+    .await
+    .expect("x went through the command channel");
+    fx.agent.abort();
+    fx.connection.abort();
+    let _ = tokio::join!(fx.agent, fx.connection);
+
+    // Carried a runs, b is still queued: c lands behind b.
+    let mut fx = carried_fixture(&["a", "b"], NEW_SESSION).await;
+    let first = tokio::time::timeout(Duration::from_secs(10), fx.prompt_rx.recv())
+        .await
+        .expect("the agent receives a");
+    assert_eq!(first.as_deref(), Some("a"));
+    client_for(&fx).send_prompt("c", &[]).await.unwrap();
+    let held = fx.carried.take();
+    assert_eq!(
+        held.iter().map(PromptInput::text).collect::<Vec<_>>(),
+        ["b", "c"]
+    );
+    assert!(held.iter().all(|prompt| prompt.token == 0));
+    fx.carried.extend(held);
+    for expected in ["b", "c"] {
+        fx.answer_tx.send(END_TURN).unwrap();
+        let next = tokio::time::timeout(Duration::from_secs(10), fx.prompt_rx.recv())
+            .await
+            .expect("the next carried prompt runs");
+        assert_eq!(next.as_deref(), Some(expected));
+    }
+    fx.agent.abort();
+    fx.connection.abort();
+    let _ = tokio::join!(fx.agent, fx.connection);
+}
+
+/// A prompt on the carrier is not also an unassigned one, or a second restart
+/// would take it twice.
+#[tokio::test]
+async fn a_carried_behind_prompt_is_not_also_unassigned() {
+    let (cmd_tx, _cmd_rx) = mpsc::channel::<ClientCmd>(1);
+    let (client, _events) = crate::acp::acp_client::AcpClient::fake(
+        crate::acp::state::AcpSessionId("s-owned".into()),
+        Some(cmd_tx),
+    );
+    let mut client = client.unassigned_for_test();
+    client.carried_prompts = CarriedPrompts::for_test(&["b"]);
+    client.send_prompt("c", &[]).await.unwrap();
+    assert!(client.take_unassigned_prompts().0.is_empty());
+    assert_eq!(client.carried_prompts.take_texts_for_test(), ["b", "c"]);
 }
 
 /// A lost control channel leaves the carried prompts alone, acked or not: the
