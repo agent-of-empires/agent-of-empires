@@ -1,5 +1,5 @@
 {
-  "current_version": 70,
+  "current_version": 71,
   "types": {
     "AppStateConfig": {
       "archived_section_collapsed": "boolean",
@@ -149,6 +149,9 @@
         "targets": {
           "aoe": "string"
         }
+      },
+      "mcp": {
+        "enabled": "boolean"
       },
       "plugins": {
         "aoe.web": {
@@ -362,7 +365,6 @@
         "auto_open_diff_pane": "boolean",
         "auto_open_plugin_panes": "boolean",
         "auto_open_terminal_pane": "boolean",
-        "mcp_enabled": "boolean",
         "notifications_enabled": "boolean",
         "notify_on_error": "boolean",
         "notify_on_idle": "boolean",
