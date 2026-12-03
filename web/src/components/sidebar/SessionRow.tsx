@@ -120,8 +120,9 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
   }
 
   const attention = model.needsAttention && !model.showUnreadGlyph;
-  // The tint, weight and spoken hint carry it, so the phone line doesn't repeat it.
-  const waiting = attention && model.status === "Waiting";
+  const waiting = attention && model.hasWaiting;
+  // The tint, weight and spoken hint carry it, so a Waiting row's phone line and glyph don't repeat it.
+  const statusWaiting = attention && model.status === "Waiting";
   const labelTone = model.showUnreadGlyph
     ? "text-status-unread font-semibold"
     : isSessionActive({ status: model.status, idle_entered_at: model.idleEnteredAt }, idleDecayWindowMs)
@@ -141,7 +142,7 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
   const errorLine = tooltip.detail;
   // A phone row reads in two lines, as Claude's app lists sessions: what is happening, then where.
   const phoneStatusLine = [
-    waiting
+    statusWaiting
       ? null
       : attention
         ? model.attentionHint.charAt(0).toUpperCase() + model.attentionHint.slice(1)
@@ -220,8 +221,8 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
               }`}
               data-attention={attention ? "true" : undefined}
               data-testid="sidebar-status-glyph"
-              aria-label={attention && !waiting ? `${model.status} · ${model.attentionHint}` : undefined}
-              aria-hidden={waiting || undefined}
+              aria-label={attention && !statusWaiting ? `${model.status} · ${model.attentionHint}` : undefined}
+              aria-hidden={statusWaiting || undefined}
               aria-describedby={errorLine ? errorLineId : undefined}
               // Only a mouse hover opens it; a tap fires emulated mouse events and must not.
               onPointerEnter={(e) => e.pointerType === "mouse" && setGlyphTip((tip) => tip ?? "hover")}
@@ -264,7 +265,7 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
               <span className="truncate" title={label}>
                 {label}
               </span>
-              {waiting && <span className="sr-only">, {model.attentionHint}</span>}
+              {waiting && <span className="sr-only">, waiting for you</span>}
               {!compact && <RowTrailingBadges workspace={workspace} model={model} />}
               {!compact && (
                 <GroupExpandToggle
