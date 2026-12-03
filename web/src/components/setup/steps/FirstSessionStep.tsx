@@ -8,7 +8,8 @@ interface Props {
   scratch: boolean;
   hooksApproved: boolean;
   /** False when the passphrase prompt opened instead. */
-  onAllowHooks: () => Promise<boolean>;
+  /** Resolves to null once allowed, or the sentence to show. */
+  onAllowHooks: () => Promise<string | null>;
 }
 
 export function FirstSessionStep({ projectPath, scratch, hooksApproved, onAllowHooks }: Props) {
@@ -33,13 +34,7 @@ export function FirstSessionStep({ projectPath, scratch, hooksApproved, onAllowH
           <span>
             {hooksNote ?? "aoe adds status hooks to your agent's settings so it can tell when a session needs you."}
           </span>
-          <GhostButton
-            onClick={() =>
-              void onAllowHooks().then((ok) => ok || setHooksNote("Confirm your passphrase, then allow again."))
-            }
-          >
-            Allow
-          </GhostButton>
+          <GhostButton onClick={() => void onAllowHooks().then(setHooksNote)}>Allow</GhostButton>
         </div>
       )}
       <p className="text-sm text-text-secondary">
