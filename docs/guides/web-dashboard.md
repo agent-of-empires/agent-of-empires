@@ -41,7 +41,10 @@ unreachable while retaining the last session list and workspace order. A later
 successful poll restores the online state; **Try again** on the banner reloads
 at once. An installed dashboard that loads with no connection shows the last
 copy of the app it fetched, with that banner, or a page with **Try again** if it
-has none yet. A save acknowledgement alone does not
+has none yet. When only the live status stream is down and the Daemon still answers,
+the header says **Live updates are delayed** instead: the session list keeps
+refreshing, and status changes and their sounds follow that refresh rather than
+arriving at once. **Reconnect** retries the stream without reloading the page. A save acknowledgement alone does not
 clear a cancelled notification choice; it is reconciled against the
 affected session's canonical mutation result.
 
