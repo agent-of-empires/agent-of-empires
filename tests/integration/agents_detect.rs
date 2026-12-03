@@ -94,13 +94,13 @@ fn agents_detect_reports_the_deciding_rule_and_exit_code() {
     );
     for (pane, code, rule, mode) in [
         (
-            "working on it\n> \n\u{bb} auto mode on\n",
+            "working on it\n> \n\u{2500}\u{2500}\u{2500}\n\u{bb} auto mode on\n",
             0,
             "working",
             "auto mode on",
         ),
         (
-            "nothing to see\n> \n\u{bb} plan mode on\n",
+            "nothing to see\n> \n\u{2500}\u{2500}\u{2500}\n\u{bb} plan mode on\n",
             1,
             "",
             "plan mode on",

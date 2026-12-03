@@ -414,9 +414,10 @@ impl Instance {
         // Only the manifest path reads the screen, so every other return leaves no mode.
         let prior_mode = self.agent_mode.take();
         let had_mode = prior_mode.is_some();
-        if !self.poll_reads_screen(metadata, resolved_name, prior_mode) && had_mode {
-            // The capture that read the mode must not be reused by the next poll, which would skip
-            // and leave the mode absent on an unchanged screen.
+        let read = self.poll_reads_screen(metadata, resolved_name, prior_mode);
+        if !read && had_mode && self.agent_mode.is_none() {
+            // The capture that read the dropped mode must not be reused by the next poll, which
+            // would skip and leave the mode absent on an unchanged screen.
             self.detection.activity = None;
         }
     }
@@ -528,6 +529,8 @@ impl Instance {
                         self.ever_confirmed_present,
                         self.status
                     );
+                    // The status and the capture stand through the window, so the mode does too.
+                    self.agent_mode = prior_mode;
                     return false;
                 }
                 tracing::trace!(target: "session.store",
@@ -1532,6 +1535,23 @@ provider_versions = ["^18"]
                 "{case}: the same screen is read again"
             );
         }
+
+        // An unreachable tmux keeps the status and the capture, and so the mode.
+        settle(&mut inst);
+        let status = inst.status;
+        cache.force_unreachable();
+        inst.update_status_with_metadata_inner(Some(&claude), Some(&session_name));
+        assert_eq!(
+            (inst.status, inst.agent_mode.as_deref()),
+            (status, Some("auto mode on")),
+            "unreachable: the mode stands with the status"
+        );
+        poll(&mut inst, &claude);
+        assert_eq!(
+            inst.agent_mode.as_deref(),
+            Some("auto mode on"),
+            "reachable again: the mode is still there"
+        );
 
         // A rule that says Running decides the status, not whose footer is on screen.
         let _registry = install_status_rules(
