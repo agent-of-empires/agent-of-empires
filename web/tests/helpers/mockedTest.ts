@@ -13,16 +13,16 @@
 // when `AOE_COVERAGE=1`). Without that env var, coverage collection is a
 // no-op and the override is invisible.
 
-import { test as base, expect, type Page } from "@playwright/test";
+import { test as base, expect, type BrowserContext, type Page } from "@playwright/test";
 import { collectPageErrors } from "./pageErrors";
 import { startCoverage, stopAndWriteCoverage } from "./coverageCapture";
 
-// Unmocked /api requests per fixture page; installDefaultMocks drops those recorded while it runs.
-const unmockedByPage = new WeakMap<Page, string[]>();
+// Unmocked /api requests per context; installDefaultMocks drops those recorded while it runs.
+const unmockedByContext = new WeakMap<BrowserContext, string[]>();
 
 /** Default answers for the shell's boot calls. Call again after `page.unrouteAll()` or on an extra page. */
 export async function installDefaultMocks(page: Page) {
-  const reset = unmockedByPage.get(page)?.length ?? 0;
+  const reset = unmockedByContext.get(page.context())?.length ?? 0;
   // Inert, real-shaped answers for the endpoints the shell polls on every boot. A spec that wants another
   // answer routes it itself (later routes win).
   const inert = (path: string | RegExp, json: unknown, headers?: Record<string, string>) =>
@@ -127,7 +127,7 @@ export async function installDefaultMocks(page: Page) {
     }),
   );
   // Requests polled while routes were being reset hit the catch-all; they are not the spec's.
-  unmockedByPage.get(page)?.splice(reset);
+  unmockedByContext.get(page.context())?.splice(reset);
 }
 
 export const test = base.extend<{ allowUnmockedApi: boolean }>({
@@ -136,13 +136,10 @@ export const test = base.extend<{ allowUnmockedApi: boolean }>({
   page: async ({ page, allowUnmockedApi }, use, testInfo) => {
     const pageErrors = collectPageErrors(page);
     const unmocked: string[] = [];
-    unmockedByPage.set(page, unmocked);
+    unmockedByContext.set(page.context(), unmocked);
     // Context level: page routes win over it, and it survives `page.unrouteAll()` and extra pages.
-    // Only the fixture page's requests are recorded: a popup a spec opens boots without mocks.
     await page.context().route("**/api/**", (r) => {
-      if (r.request().frame().page() === page) {
-        unmocked.push(`${r.request().method()} ${new URL(r.request().url()).pathname}`);
-      }
+      unmocked.push(`${r.request().method()} ${new URL(r.request().url()).pathname}`);
       return r.fulfill({ status: 404, json: { error: "unmocked" } });
     });
     await page.addInitScript(() => {
