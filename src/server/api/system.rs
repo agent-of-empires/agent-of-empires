@@ -4409,6 +4409,7 @@ primitive_schema_version = 2
                             manifest.as_bytes(),
                         ),
                         capabilities: vec!["acp.agent.provide".into()],
+                        env_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..Default::default()
