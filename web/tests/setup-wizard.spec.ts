@@ -105,6 +105,26 @@ test("a fresh install lands on /setup without the dashboard flashing first", asy
   await expect(page.getByRole("button", { name: "Skip for now" })).toHaveCount(0);
 });
 
+test("the usage-counts line stays beside Next under a long agent list", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 600 });
+  await installSetupMocks(page);
+  const agents = Array.from({ length: 16 }, (_, i) => ({
+    name: `agent-${i}`,
+    display_name: `Agent ${i}`,
+    kind: "builtin",
+    installed: true,
+    acp_capable: false,
+  }));
+  await page.route(
+    (url) => url.pathname === "/api/agents",
+    (r) => r.fulfill({ json: agents }),
+  );
+  await page.goto("/setup?step=agents");
+  await expect(page.getByRole("heading", { name: "Agent", exact: true })).toBeVisible();
+  await expect(page.getByText("Agent 15")).toBeAttached();
+  await expect(page.getByRole("checkbox", { name: /Share anonymous usage counts/ })).toBeInViewport();
+});
+
 test("a finished setup stays on the dashboard", async ({ page }) => {
   const handle = await installSetupMocks(page, { finished: true });
   await page.goto("/");

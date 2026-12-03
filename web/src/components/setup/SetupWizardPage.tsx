@@ -338,12 +338,6 @@ export function SetupWizardPage({ status, profile, refresh, onLeave }: Props) {
                 onAgentsChecked={onAgentsChecked}
               />
             )}
-            {asksTelemetry && (
-              <label className="flex items-center gap-2 text-sm text-text-secondary">
-                <input type="checkbox" checked={share} onChange={(e) => setShare(e.target.checked)} />
-                Share anonymous usage counts (never prompts or paths)
-              </label>
-            )}
             {step.key === "project" && (
               <ProjectStep
                 profile={profile}
@@ -379,10 +373,19 @@ export function SetupWizardPage({ status, profile, refresh, onLeave }: Props) {
           </div>
         </div>
 
+        {/* Beside Next, never below a long step, since Next saves the answer. */}
+        {asksTelemetry && !elevation && (
+          <label className="border-t border-surface-700 px-4 md:px-16 py-3 flex items-center gap-2 text-sm text-text-secondary">
+            <input type="checkbox" checked={share} onChange={(e) => setShare(e.target.checked)} />
+            Share anonymous usage counts (never prompts or paths)
+          </label>
+        )}
         {elevation ? (
           <SetupElevationBar request={elevation} />
         ) : (
-          <footer className="border-t border-surface-700 px-4 md:px-16 h-20 flex items-center gap-3">
+          <footer
+            className={`${asksTelemetry ? "" : "border-t border-surface-700 "}px-4 md:px-16 h-20 flex items-center gap-3`}
+          >
             {step.required ? (
               <span className="text-sm text-text-dim">Required to start Sessions</span>
             ) : (
