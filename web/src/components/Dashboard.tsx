@@ -21,7 +21,6 @@ interface Props {
    *  cloning a repo is a project-management action. Defaults to true. See #7. */
   canManageProjects?: boolean;
   readOnly?: boolean;
-  /** Shown above the action panes, e.g. the setup checklist. */
   /** Both required to show the Suggested sessions section. */
   onPrepareSuggestion?: (prefill: WizardPrefill) => void;
   onEditSuggestionPreset?: (providerId: string, criterion: string) => void;

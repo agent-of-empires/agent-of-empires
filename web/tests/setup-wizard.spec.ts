@@ -76,6 +76,10 @@ async function installSetupMocks(page: Page, opts: { finished?: boolean; readOnl
     (r) => r.fulfill({ json: { enabled: false, responded: false, do_not_track: false } }),
   );
   await page.route(
+    (url) => url.pathname === "/api/telemetry/consent",
+    (r) => r.fulfill({ json: { enabled: false, responded: true, do_not_track: false } }),
+  );
+  await page.route(
     (url) => url.pathname === "/api/agents",
     (r) =>
       r.fulfill({

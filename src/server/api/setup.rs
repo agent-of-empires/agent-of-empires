@@ -424,10 +424,7 @@ mod tests {
                 serde_json::json!({ "project_path": " /src/app " }),
                 Some("/src/app"),
             ),
-            (
-                serde_json::json!({ "deferred": true }),
-                Some("/src/app"),
-            ),
+            (serde_json::json!({ "deferred": true }), Some("/src/app")),
             (serde_json::json!({ "project_path": "" }), None),
         ] {
             assert_eq!(send(body.clone()).await, StatusCode::NO_CONTENT);
