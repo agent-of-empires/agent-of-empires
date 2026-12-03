@@ -74,15 +74,16 @@ export function filterNested(groups: NestedSidebarGroup[], keep: RowFilter): Nes
     .filter((ng) => ng.subgroups.length > 0);
 }
 
-/** Archived, snoozed and trashed Sessions sink to the footer; the rest show in the list. */
-const sessionIsLive = (s: Session) => s.archived_at == null && s.snoozed_until == null && s.trashed_at == null;
-
-/** Each live Session once, with its row's project path, for the Filter menu's counts. A Groups slice holds only its Group's Sessions, so a
- *  workspace spanning Groups yields each Session once. */
-export function liveSessions(groups: SidebarGroup[]): { session: Session; projectPath: string }[] {
+/** Each Session of the rows above the footer once, with its row's project path: what an expanded row lists, archived
+ *  and snoozed siblings of a live Session included. A Groups slice holds only its Group's Sessions, so a workspace
+ *  spanning Groups yields each Session once. The Filter menu's options and counts read it; `rowSessionCount` counts
+ *  the same Sessions. */
+export function shownSessions(groups: SidebarGroup[]): { session: Session; projectPath: string }[] {
   return groups.flatMap((g) =>
     g.workspaces.flatMap((v) =>
-      v.workspace.sessions.filter(sessionIsLive).map((session) => ({ session, projectPath: v.workspace.projectPath })),
+      workspaceIsSunk(v.workspace)
+        ? []
+        : v.workspace.sessions.map((session) => ({ session, projectPath: v.workspace.projectPath })),
     ),
   );
 }
@@ -112,7 +113,7 @@ export const MENU_STATUSES: SessionStatus[] = [
   "Deleting",
 ];
 
-/** Live Sessions per Status, Agent and project path, for the Filter menu's options. */
+/** Shown Sessions per Status, Agent and project path, for the Filter menu's options. */
 export function menuOptionCounts(groups: SidebarGroup[]) {
   const counts = {
     status: new Map<string, number>(),
@@ -120,7 +121,7 @@ export function menuOptionCounts(groups: SidebarGroup[]) {
     project: new Map<string, number>(),
   };
   const bump = (m: Map<string, number>, k: string) => m.set(k, (m.get(k) ?? 0) + 1);
-  for (const { session, projectPath } of liveSessions(groups)) {
+  for (const { session, projectPath } of shownSessions(groups)) {
     bump(counts.status, session.status);
     bump(counts.agent, session.tool);
     bump(counts.project, projectPath);

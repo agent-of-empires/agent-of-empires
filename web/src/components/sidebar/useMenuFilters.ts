@@ -4,7 +4,7 @@ import type { SidebarGroup } from "../../lib/sidebarGroups";
 import { useAgentDisplayNames } from "../../lib/agentDisplayName";
 import { normalizeProjectPathKey } from "../../lib/registeredProjects";
 import { toneTextClass } from "../../lib/pluginUi";
-import { liveSessions, MENU_STATUSES, menuOptionCounts, menuTests, type MenuSelection } from "./filterGroups";
+import { MENU_STATUSES, menuOptionCounts, menuTests, shownSessions, type MenuSelection } from "./filterGroups";
 import type { useFacetFilter } from "./useFacetFilter";
 
 export interface MenuOption {
@@ -59,7 +59,7 @@ function projectLabeller(paths: string[], projects: ProjectInfo[]) {
 }
 
 /** The Filter menu's Status, Agent and Project picks, plus its sections and chips with the plugin facets. Counts are
- *  over every live Session, whatever else is on. */
+ *  over the Sessions of the rows above the footer, as the result line counts, whatever else is on. */
 export function useMenuFilters(
   groups: SidebarGroup[],
   projects: ProjectInfo[],
@@ -79,7 +79,7 @@ export function useMenuFilters(
   const clear = useCallback(() => setSelection(EMPTY), []);
   const tests = useMemo(() => menuTests(selection), [selection]);
   const counts = useMemo(() => menuOptionCounts(groups), [groups]);
-  const sessions = useMemo(() => liveSessions(groups).map((l) => l.session), [groups]);
+  const sessions = useMemo(() => shownSessions(groups).map((l) => l.session), [groups]);
   const agentName = useAgentDisplayNames();
 
   // A pick whose last Session went keeps its row, so it can still be turned off.

@@ -263,7 +263,7 @@ describe("the Filter menu", () => {
     expect(shown(pick({}))).toEqual(["mixed", "idle"]);
   });
 
-  it("counts live Sessions per option, each once, across Groups slices", () => {
+  it("counts the Sessions an expanded row lists per option, each once, across Groups slices", () => {
     const counts = menuOptionCounts([
       ...groups,
       group("h", [
@@ -273,8 +273,29 @@ describe("the Filter menu", () => {
         ]),
       ]),
     ]);
-    expect(Object.fromEntries(counts.status)).toEqual({ Running: 2, Idle: 2 });
-    expect(Object.fromEntries(counts.agent)).toEqual({ claude: 3, codex: 1 });
-    expect(Object.fromEntries(counts.project)).toEqual({ "/r/aoe": 3, "/r/thyme": 1 });
+    // m4, archived beside the live m3, is listed by its expanded row, so it counts as the line counts it.
+    expect(Object.fromEntries(counts.status)).toEqual({ Running: 2, Idle: 2, Waiting: 1 });
+    expect(Object.fromEntries(counts.agent)).toEqual({ claude: 4, codex: 1 });
+    expect(Object.fromEntries(counts.project)).toEqual({ "/r/aoe": 4, "/r/thyme": 1 });
+  });
+
+  it("lists, counts and keeps an archived sibling's Status as the line counts it, and leaves the footer out", () => {
+    const pickable = [
+      group("g", [
+        view("busy", "/r/aoe", [
+          { id: "b1", status: "Running" },
+          { id: "b2", status: "Idle", archived_at: "2026-01-01" },
+        ]),
+        view("gone", "/r/old", [{ id: "g1", status: "Idle", archived_at: "2026-01-01" }]),
+      ]),
+    ];
+    // Idle is listed for busy's archived b2 only; the archived-only row sits in the footer and adds nothing.
+    expect(menuOptionCounts(pickable).status.get("Idle")).toBe(1);
+    const t = menuTests(pick({ status: ["Idle"] }));
+    const keep = makeRowFilter("", t.path, [t.session!]);
+    const shownRows = filterFlat(pickable, keep);
+    // busy shows for its archived b2; gone is sunk, so neither the line nor the menu counts it.
+    expect(shownRows.flatMap((g) => g.workspaces.map((v) => v.key))).toContain("busy");
+    expect(shownSessionCount(shownRows, t.session!)).toBe(1);
   });
 });
