@@ -107,7 +107,7 @@ describe("useDiffFiles", () => {
     await mountLoaded(resp({ files: [] }));
   });
 
-  it("bumps revision only when the fingerprint changes (#3329)", async () => {
+  it("bumps revision for bases, warning and scope but not for a list-only change (#3329)", async () => {
     const files = [file("same.ts")];
     const { result, refetch } = await mountLoaded(resp({ files }));
 
@@ -127,8 +127,20 @@ describe("useDiffFiles", () => {
     expect(result.current.warning).toBe("api: no merge base");
 
     await refetch(resp({ files: [file("two.ts")], per_repo_bases: [override], warning: "api: no merge base" }));
-    expect(result.current.revision).toBe(4);
+    expect(result.current.revision).toBe(3);
     expect(result.current.files[0]!.path).toBe("two.ts");
+  });
+
+  it("does not bump revision when only another file's entry changes", async () => {
+    const a = file("a.ts");
+    const b = file("b.ts");
+    const { result, refetch } = await mountLoaded(resp({ files: [a, b] }));
+
+    for (let n = 2; n < 7; n++) {
+      await refetch(resp({ files: [{ ...a, additions: n }, b] }));
+    }
+    expect(result.current.files[0]!.additions).toBe(6);
+    expect(result.current.revision).toBe(1);
   });
 
   it("polls every 10s while enabled and stops once disabled", async () => {

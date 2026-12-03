@@ -37,18 +37,19 @@ with `403 read_only`. Read endpoints work normally.
 
 ## MCP server
 
-Set `[web] mcp_enabled = true` in global `config.toml`, then restart the
+Set `[mcp] enabled = true` in global `config.toml`, then restart the
 Daemon to enable Streamable HTTP at `/mcp`. The route is absent by default.
 It shares the existing API router and does not expose TCP or web assets when
 running core-only. With token authentication, `/mcp` requires a valid token,
 sent as an `Authorization: Bearer` header (the form `aoe mcp config`
 generates), an `aoe_token` cookie, or a `?token=` query parameter, and returns
 `401` when it is missing or invalid. With passphrase authentication, a request
-needs a valid `aoe_session` login cookie, accepts no bearer token, and gets
-`401 login_required` without one. The login wall covers loopback callers as
+needs a valid `aoe_session` login cookie, accepts no daemon bearer token, and
+gets `401 login_required` without one. The login wall covers loopback callers as
 well as remote ones. A token-authenticated daemon that also has a passphrase,
 such as `--remote`, still requires that login session on `/mcp`, so a bearer
-token alone is not enough. A daemon running `--auth none` needs no credential.
+token alone is not enough. The one exception is a session's scoped credential,
+below. A daemon running `--auth none` needs no credential.
 The private `daemon/api.sock` accepts the authenticated same-UID owner peer
 without a token. To connect an agent, see
 [Controlling AoE over MCP](guides/mcp-control.md).
@@ -76,10 +77,48 @@ daemon-wide bearer keeps working unchanged. A session credential has the same
 authority as the daemon-wide bearer on `/mcp`: `list_sessions` is not scoped to the
 caller, so one session can list every session.
 
+With `[mcp] enabled`, every Session AoE launches under an agent that expands
+`${VAR}` in MCP entries (Claude Code, `claude` and `claude-code`) gets an `aoe`
+entry pointing at `/mcp`, unless a server already holds that key. It carries a
+second credential, derived from the same secret but distinct from the one above:
+`hex(HMAC-SHA256(secret, "aoe-scoped-mcp-v1" ‖ len(session_id) ‖ session_id))`,
+sent with `X-AoE-Session`, by reference (`Authorization: Bearer ${AOE_PLUGIN_MCP_CRED_<id>}`),
+so the value lives in the agent's environment and not on its command line. Like
+the one above it works only while the session is neither archived nor trashed.
+Unlike it, this one passes the passphrase login, from any source, on exactly
+`/mcp`, so a Session works under `--auth=passphrase` and `--behind-proxy`. Anyone
+holding the value can use it that way, including through a tunnel, which is why
+the tools confine it to its own tree:
+
+- It lists `whoami`, `list_sessions`, `create_session`, `send`, `send_to_parent`,
+  `read_output`, `wait_for`, `list_approvals` and `approve`. `suggest_session` is
+  refused with `out_of_scope`.
+- `send`, `read_output`, `wait_for`, `list_approvals` and `approve` accept only a
+  `session_id` that is the caller or a Session it started, directly or through
+  others; any other id, whether or not it exists, is `out_of_scope`.
+- `send_to_parent` is the one tool that reaches outside the caller's own tree: it
+  puts a prompt into the caller's parent session, so a leaked scoped credential can
+  prompt that parent.
+- `list_sessions` defaults `children_of` to the caller and refuses a value
+  outside its tree (`out_of_scope`).
+- `create_session` always creates a child: an omitted `parent_session_id` becomes
+  the caller, and one outside its tree is `out_of_scope`. A child can still run
+  code on the host, so the credential is as strong as the Sessions in its tree.
+  A caller that is itself a sub-session cannot create sessions, since sessions nest
+  one level deep: it gets `parent_is_sub_session`, with the parent omitted or named.
+  A sandboxed caller cannot create sessions at all (`out_of_scope`), since the new
+  session could run outside the sandbox.
+
+It reaches `/mcp` only: the REST API, the plugin endpoints, and a trashed or
+archived session's `/mcp` all answer `401`. A sandboxed session gets the `aoe` entry
+only over the sandbox HTTP address (a wildcard bind, `host.containers.internal` in the
+allowed hosts and plaintext remote access enabled), even where the plugin socket is
+reachable, because that forwarder serves plugin endpoints only.
+
 Every tool declares an `outputSchema` and returns `structuredContent`. A refusal is a
 tool error (`isError`) whose `structuredContent` carries a `code`, such as
 `read_only`, `not_found`, `not_running`, `busy` (retryable), `invalid_request`,
-`waiting` (a terminal pane shows a dialog), `input_line_busy` (a terminal agent's input box holds a person's unsent text), `send_failed`, `internal`, `no_parent`, `parent_not_found`, `parent_is_sub_session` or
+`waiting` (a terminal pane shows a dialog), `input_line_busy` (a terminal agent's input box holds a person's unsent text), `send_failed`, `internal`, `no_parent`, `parent_not_found`, `parent_is_sub_session`, `out_of_scope` (a scoped credential reached outside its tree) or
 `hooks_need_trust`, and a `message`.
 `create_session` takes no hook-trust, callback, command-override, environment or
 fork fields, so repository hooks that need approval are refused with
@@ -819,16 +858,21 @@ remain sanitized rather than exposing their internal causes.
 agent is ready. Structured sessions deliver it once the worker is live and
 retry until it lands. A terminal session running an agent with a ready marker
 waits up to 60 seconds for that marker, then types it. A terminal session that has not been launched (`aoe add` without
-`--launch`, status `stopped`) keeps its prompt until the agent starts. A shell, a
-command-override session or an agent without a ready marker is refused
+`--launch`, status `stopped`) keeps its prompt until the agent starts. An agent
+without a ready marker has none to wait for: it gets a full 5 seconds to start,
+then is typed into. Its status rules are still read before typing, so a dialog
+they report holds the prompt back, and a markerless agent with no status rules
+gets no dialog check. A shell or a command-override session is refused
 immediately and surfaces `initial_prompt_error`. On timeout nothing is typed;
 a send error can leave partial input in the pane. Either way the session row
 carries `initial_prompt_error`. Claude Code's first-run folder-trust dialog and
 its one-time Bypass Permissions screen stop the wait within about a second;
 nothing is typed and neither screen is ever accepted for the user. The row
 then also carries `initial_prompt_error_code`: `agent_folder_not_trusted`
-(turn on `session.pre_trust_agent_folders`, or trust the folder once) or
-`agent_bypass_not_accepted` (open the session once and accept it). Text a
+(turn on `session.pre_trust_agent_folders`, or trust the folder once),
+`agent_bypass_not_accepted` (open the session once and accept it), or
+`agent_waiting` (a markerless agent is waiting on a dialog: answer it in the
+session). Text a
 person typed into Claude Code's input box and has not sent keeps the wait
 going; if it is still there at the end, nothing is typed and the code is
 `input_line_busy`. The code is

@@ -63,6 +63,7 @@ struct AgentConfigMount {
     sqlite_seed_files: &'static [&'static str],
     /// Known native state paths/globs relative to this mount, for resource alias checks.
     native_state_paths: &'static [&'static str],
+    host_process_markers: &'static [&'static str],
 }
 
 /// The sole source-copy registry. Unknown root files never gain copy authority.
@@ -102,6 +103,7 @@ const AGENT_CONFIG_MOUNTS: &[AgentConfigMount] = &[
             "shell-snapshots",
             "tasks",
         ],
+        host_process_markers: &[".in_use", ".last_inuse_sweep"],
     },
     AgentConfigMount {
         tool_name: "opencode",
@@ -118,6 +120,7 @@ const AGENT_CONFIG_MOUNTS: &[AgentConfigMount] = &[
         credential_pairs: &[],
         sqlite_seed_files: &[],
         native_state_paths: &["opencode.db*", "storage", "log", "snapshot"],
+        host_process_markers: &[],
     },
     AgentConfigMount {
         tool_name: "opencode",
@@ -134,6 +137,7 @@ const AGENT_CONFIG_MOUNTS: &[AgentConfigMount] = &[
         credential_pairs: &[],
         sqlite_seed_files: &[],
         native_state_paths: &[],
+        host_process_markers: &[],
     },
     AgentConfigMount {
         tool_name: "codex",
@@ -160,6 +164,7 @@ const AGENT_CONFIG_MOUNTS: &[AgentConfigMount] = &[
             "logs",
             "tmp",
         ],
+        host_process_markers: &[],
     },
     AgentConfigMount {
         tool_name: "gemini",
@@ -184,6 +189,7 @@ const AGENT_CONFIG_MOUNTS: &[AgentConfigMount] = &[
         credential_pairs: &[],
         sqlite_seed_files: &[],
         native_state_paths: &["tmp", "history", "sessions", "cache"],
+        host_process_markers: &[],
     },
     AgentConfigMount {
         tool_name: "vibe",
@@ -200,6 +206,7 @@ const AGENT_CONFIG_MOUNTS: &[AgentConfigMount] = &[
         credential_pairs: &[],
         sqlite_seed_files: &[],
         native_state_paths: &["logs", "sessions", "history"],
+        host_process_markers: &[],
     },
     AgentConfigMount {
         tool_name: "cursor",
@@ -222,6 +229,7 @@ const AGENT_CONFIG_MOUNTS: &[AgentConfigMount] = &[
         credential_pairs: &[],
         sqlite_seed_files: &[],
         native_state_paths: &["chats", "projects", "agent-transcripts", "store.db*"],
+        host_process_markers: &[],
     },
     AgentConfigMount {
         tool_name: "copilot",
@@ -244,6 +252,7 @@ const AGENT_CONFIG_MOUNTS: &[AgentConfigMount] = &[
         credential_pairs: &[],
         sqlite_seed_files: &[],
         native_state_paths: &["session-state", "sessions", "history.jsonl", "logs"],
+        host_process_markers: &[],
     },
     AgentConfigMount {
         tool_name: "pi",
@@ -279,6 +288,7 @@ const AGENT_CONFIG_MOUNTS: &[AgentConfigMount] = &[
         credential_pairs: &[],
         sqlite_seed_files: &[],
         native_state_paths: &["agent/sessions", "agent/pi-debug.log", "agent/tmp"],
+        host_process_markers: &[],
     },
     AgentConfigMount {
         tool_name: "omp",
@@ -357,6 +367,7 @@ const AGENT_CONFIG_MOUNTS: &[AgentConfigMount] = &[
             "agent/debug",
             "agent/crashes",
         ],
+        host_process_markers: &[],
     },
     AgentConfigMount {
         tool_name: "hermes",
@@ -382,6 +393,7 @@ const AGENT_CONFIG_MOUNTS: &[AgentConfigMount] = &[
         // (`seed/hermes/state.rs`), which registers through `register_home`
         // before this list is ever read.
         native_state_paths: &[],
+        host_process_markers: &[],
     },
     AgentConfigMount {
         tool_name: "droid",
@@ -407,6 +419,7 @@ const AGENT_CONFIG_MOUNTS: &[AgentConfigMount] = &[
         ],
         sqlite_seed_files: &[],
         native_state_paths: &["sessions", "history.json", "logs", "cache"],
+        host_process_markers: &[],
     },
     AgentConfigMount {
         tool_name: "kiro",
@@ -423,6 +436,7 @@ const AGENT_CONFIG_MOUNTS: &[AgentConfigMount] = &[
         credential_pairs: &[],
         sqlite_seed_files: &[],
         native_state_paths: &["sessions", "logs", "cache"],
+        host_process_markers: &[],
     },
     AgentConfigMount {
         tool_name: "qwen",
@@ -445,6 +459,7 @@ const AGENT_CONFIG_MOUNTS: &[AgentConfigMount] = &[
         credential_pairs: &[],
         sqlite_seed_files: &[],
         native_state_paths: &["sessions", "tmp", "cache", "history"],
+        host_process_markers: &[],
     },
     AgentConfigMount {
         tool_name: "antigravity",
@@ -480,6 +495,7 @@ const AGENT_CONFIG_MOUNTS: &[AgentConfigMount] = &[
             "cache",
             "logs",
         ],
+        host_process_markers: &[],
     },
     AgentConfigMount {
         tool_name: "kimi",
@@ -496,6 +512,7 @@ const AGENT_CONFIG_MOUNTS: &[AgentConfigMount] = &[
         credential_pairs: &[],
         sqlite_seed_files: &[],
         native_state_paths: &["sessions", "session_index.jsonl", "logs", "cache", "agents"],
+        host_process_markers: &[],
     },
     AgentConfigMount {
         tool_name: "prime-agent",
@@ -512,6 +529,7 @@ const AGENT_CONFIG_MOUNTS: &[AgentConfigMount] = &[
         credential_pairs: &[],
         sqlite_seed_files: &[],
         native_state_paths: &["sessions", "kernel-venv"],
+        host_process_markers: &[],
     },
 ];
 
@@ -1956,32 +1974,23 @@ pub(crate) struct LoginTarget {
     pub credential_in_container: String,
 }
 
-/// The sandbox login of the agent `tool` resolves to under `profile` for `command`, or
+/// The sandbox login of the agent `tool` resolves to under `session` for `command`, or
 /// `None` when that agent declares none. The identity is resolved from the profile's
 /// settings alone, as the container mount resolves the agent it mounts
 /// ([`build_container_config`]): a target the mount would not honour must not be gated on.
-pub(crate) fn login_target_for(
-    profile: &str,
-    tool: &str,
-    command: Option<&str>,
-) -> Option<LoginTarget> {
-    login_target_in(AGENT_CONFIG_MOUNTS, profile, tool, command)
-}
-
 fn login_target_in(
     mounts: &[AgentConfigMount],
-    profile: &str,
+    session: &super::SessionConfig,
     tool: &str,
     command: Option<&str>,
 ) -> Option<LoginTarget> {
     let home = dirs::home_dir()?;
-    let config = super::profile_config::resolve_config_or_warn(profile);
-    let agent = resolve_active_agent(tool, command, &config.session)?;
+    let agent = resolve_active_agent(tool, command, session)?;
     let mount = mounts
         .iter()
         .find(|m| m.tool_name == agent.name && m.login.is_some())?;
     let name = mount.shared_credential_files.first()?;
-    let declared = config.session.agent_config_dir_for(tool, &home);
+    let declared = session.agent_config_dir_for(tool, &home);
     let root = sandbox_store_roots(agent.name, &home, declared.as_deref())
         .into_iter()
         .next()?;
@@ -2004,30 +2013,33 @@ pub(crate) fn login_target(profile: &str, tool: &str) -> Option<LoginTarget> {
 
 /// The login target of a launch of `tool` under `profile`. `command` is the session's own
 /// command for the tool, a per-session override; `None` or empty leaves the launch command
-/// to [`effective_launch_command`]. The gate and every login surface resolve through this
+/// to the profile's settings for the tool. The gate and every login surface resolve through this
 /// one function.
 pub(crate) fn login_target_with_command(
     profile: &str,
     tool: &str,
     command: Option<&str>,
 ) -> Option<LoginTarget> {
-    let command = effective_launch_command(profile, tool, command.unwrap_or(""));
-    login_target_for(
-        profile,
+    let session = super::profile_config::resolve_config_or_warn(profile).session;
+    login_target_with_session(&session, tool, command)
+}
+
+/// [`login_target_with_command`] on the profile's `session` settings already resolved, for a
+/// caller that resolved them once for many sessions.
+pub(crate) fn login_target_with_session(
+    session: &super::SessionConfig,
+    tool: &str,
+    command: Option<&str>,
+) -> Option<LoginTarget> {
+    let command = command
+        .filter(|c| !c.is_empty())
+        .map_or_else(|| session.launch_command_for(tool), str::to_string);
+    login_target_in(
+        AGENT_CONFIG_MOUNTS,
+        session,
         tool,
         Some(command.as_str()).filter(|c| !c.is_empty()),
     )
-}
-
-/// The command a launch of `tool` runs: the session's own command when it has one, else
-/// the one the profile's settings give the tool.
-pub(crate) fn effective_launch_command(profile: &str, tool: &str, session_command: &str) -> String {
-    if !session_command.is_empty() {
-        return session_command.to_string();
-    }
-    super::profile_config::resolve_config_or_warn(profile)
-        .session
-        .launch_command_for(tool)
 }
 
 /// The refusal of a launch of `tool` under `profile` that waits on `target`, and so the
@@ -6293,6 +6305,43 @@ mod tests {
         }
     }
 
+    #[test]
+    #[serial_test::serial]
+    fn login_target_with_session_matches_the_resolving_form() {
+        let (_hg, _, _base) = BaseGuard::ready();
+        let home = TempDir::new().unwrap();
+        let _home_guard = crate::session::test_support::isolate_home(home.path());
+        let profile = crate::session::config::effective_profile("");
+        let session =
+            crate::session::config::profile_config::resolve_config_or_warn(&profile).session;
+        for (tool, command) in [
+            ("claude", None),
+            ("claude", Some("")),
+            ("claude", Some("claude --flag")),
+            ("claude", Some("codex")),
+            ("codex", None),
+            ("unknown", None),
+        ] {
+            let paths =
+                |t: Option<LoginTarget>| t.map(|t| (t.credential, t.credential_in_container));
+            assert_eq!(
+                paths(login_target_with_session(&session, tool, command)),
+                paths(login_target_with_command(&profile, tool, command)),
+                "{tool} {command:?}"
+            );
+        }
+
+        let mut overridden = session.clone();
+        overridden
+            .agent_execution_as
+            .insert("claude".into(), "codex".into());
+        assert!(login_target_with_session(&session, "claude", None).is_some());
+        assert!(
+            login_target_with_session(&overridden, "claude", None).is_none(),
+            "the passed session decides the agent"
+        );
+    }
+
     /// A second integration, with another credential file, format, command and auth route,
     /// runs through target resolution, the gate and the seeding fold without any Claude code.
     #[test]
@@ -6314,7 +6363,9 @@ mod tests {
         };
         let mounts = [mount];
 
-        let target = login_target_in(&mounts, &profile, "codex", None).unwrap();
+        let session =
+            crate::session::config::profile_config::resolve_config_or_warn(&profile).session;
+        let target = login_target_in(&mounts, &session, "codex", None).unwrap();
         assert_eq!(
             target.credential,
             home.path()
@@ -6322,8 +6373,8 @@ mod tests {
                 .join(fake::CREDENTIAL_FILE)
         );
         assert_eq!(target.credential_in_container, "/root/.codex/auth.token");
-        assert!(login_target_in(&mounts, &profile, "claude", None).is_none());
-        assert!(login_target_in(&[], &profile, "codex", None).is_none());
+        assert!(login_target_in(&mounts, &session, "claude", None).is_none());
+        assert!(login_target_in(&[], &session, "codex", None).is_none());
 
         let keyed = LaunchAuth::from_env(&[EnvEntry::Literal {
             key: "FAKE_AGENT_API_KEY".to_string(),
@@ -6418,11 +6469,11 @@ mod tests {
             .join(SANDBOX_PRIVATE_SUBDIR)
             .join(".credentials.json");
         assert_eq!(
-            login_target_for(&profile, "claude", None).map(|t| t.credential),
+            login_target_with_command(&profile, "claude", None).map(|t| t.credential),
             Some(shared.clone())
         );
         assert_eq!(
-            login_target_for(&profile, "codex", None).map(|t| t.credential),
+            login_target_with_command(&profile, "codex", None).map(|t| t.credential),
             None
         );
         assert_eq!(
@@ -6505,7 +6556,7 @@ mod tests {
             .join(SANDBOX_PRIVATE_SUBDIR)
             .join(".credentials.json");
         assert_eq!(
-            login_target_for(&profile, "claude", None).map(|t| t.credential),
+            login_target_with_command(&profile, "claude", None).map(|t| t.credential),
             Some(declared.clone())
         );
         assert_eq!(

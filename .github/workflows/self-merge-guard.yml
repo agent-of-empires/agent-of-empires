@@ -1,0 +1,41 @@
+name: Self-merge guard
+
+# Required check; rules are in .github/scripts/self-merge-guard.cjs. merge_group
+# runs the queued workflow file but loads the script and CODEOWNERS from the base.
+# A PR run loads them from the base branch tip, so a re-run applies current rules.
+# Resolving a review thread fires no event: edit the PR or submit a review.
+
+on:
+  pull_request_target: # zizmor: ignore[dangerous-triggers]
+    types: [opened, edited, synchronize, reopened, ready_for_review, labeled, unlabeled]
+  merge_group:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+# A re-run joins this group, so only a first attempt may cancel others;
+# otherwise re-runs of two runs on one head cancel each other.
+concurrency:
+  group: self-merge-guard-${{ github.event.pull_request.number || github.ref }}-${{ github.event.pull_request.head.sha }}
+  cancel-in-progress: ${{ github.run_attempt == 1 }}
+
+jobs:
+  guard:
+    name: Self-merge guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.ref }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/scripts/
+            /.github/CODEOWNERS
+      - uses: actions/github-script@v9.0.0
+        with:
+          script: |
+            const guard = require('./.github/scripts/self-merge-guard.cjs');
+            await guard({ github, context, core });

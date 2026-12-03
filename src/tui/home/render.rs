@@ -2757,6 +2757,9 @@ impl HomeView {
             worker.set_clipboard_capture_enabled(self.agent_clipboard_forward);
             self.preview_capture_worker = Some(worker);
         }
+        if let Some(worker) = self.preview_capture_worker.as_ref() {
+            worker.set_native_input_lease(self.session_feed.native_input_lease());
+        }
         if self.preview_capture_target != desired {
             if let Some(worker) = self.preview_capture_worker.as_ref() {
                 worker.set_target(desired.clone().unwrap_or_default());
@@ -4633,7 +4636,9 @@ impl HomeView {
             // On a session row Enter and Tab are complements: `default_attach_mode` routes
             // Enter to live-send or tmux attach and Tab does the other, so both labels resolve
             // here and can never advertise the same action. Acp rows ignore the setting and
-            // keep the plain "Attach" label. Mirrors `HelpOverlay`'s wording.
+            // keep the plain "Attach" label. The Suggested row takes both keys into its pane,
+            // so it advertises only Enter and the hints never repeat a label. Mirrors
+            // `HelpOverlay`'s wording.
             let on_suggested = self.on_suggested_row();
             let (enter_action_text, tab_action_text) = match self.flat_items.get(self.cursor) {
                 Some(Item::Group {

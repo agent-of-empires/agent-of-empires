@@ -6,9 +6,9 @@ Host architecture and security boundaries. Plugin authors want [Writing plugins]
 
 | Area | Source |
 | --- | --- |
-| Public manifest types | `aoe-plugin-api/` |
+| Public manifest types and source tree hash | `aoe-plugin-api/`, `aoe-plugin-api/src/integrity.rs` |
 | Registry and contributions | `src/plugin/registry.rs`, `contributions.rs` |
-| Install and update | `install.rs`, `fetch.rs`, `integrity.rs`, `lockfile.rs` |
+| Install and update | `install.rs`, `fetch.rs`, `lockfile.rs` |
 | Discovery | `discover.rs`, `featured.rs`, `update_check.rs` |
 | Worker launch and supervision | `launch.rs`, `host.rs`, `protocol.rs` |
 | Worker RPCs | `host_api.rs`, `session_api.rs` |

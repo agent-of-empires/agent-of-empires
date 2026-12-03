@@ -36,6 +36,8 @@ const MAX_CHECKS: usize = 32;
 /// How long an item stays listed after its provider marked it stale.
 const STALE_TTL_SECS: i64 = 24 * 60 * 60;
 const MAX_CHECK_TEXT_BYTES: usize = 2048;
+/// The payload `api_version` a suggestion's `author` field needs.
+const AUTHOR_API_VERSION: u32 = 33;
 pub(crate) const MAX_MAPPING_PROJECTS: usize = 16;
 
 /// An active plugin that declares `[suggestions]` and has a worker.
@@ -269,6 +271,7 @@ mod fixtures {
             source_url: "https://example.com/1".into(),
             source_ref: "example/1".into(),
             preview: "body".into(),
+            author: None,
             project: None,
             mapping_key: None,
             criterion: criterion.into(),
@@ -305,6 +308,7 @@ mod fixtures {
             profile,
             "acme.github",
             &spec(),
+            aoe_plugin_api::API_VERSION,
             &json!({ "items": items }),
         )
         .unwrap()

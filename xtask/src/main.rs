@@ -1,7 +1,5 @@
 //! xtask: development tasks for agent-of-empires.
 
-mod featured_pins;
-
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -27,17 +25,8 @@ enum Commands {
     GenMetaSchema,
     /// Check that contrib skill files reference valid CLI commands
     CheckSkill,
-    /// Pin featured plugin releases newer than the newest pinned version
-    BumpFeaturedPins(BumpFeaturedPinsArgs),
     /// Run the web dashboard backend and Vite dev server together (Ctrl-C stops both)
     Dev(DevArgs),
-}
-
-#[derive(Args)]
-struct BumpFeaturedPinsArgs {
-    /// Write one line per added pin naming the source tree it was hashed from
-    #[arg(long)]
-    summary: Option<std::path::PathBuf>,
 }
 
 #[derive(Args)]
@@ -67,7 +56,6 @@ fn main() {
         Commands::GenLiveWire => generate_live_wire(),
         Commands::GenMetaSchema => generate_meta_schema(),
         Commands::CheckSkill => check_skill(),
-        Commands::BumpFeaturedPins(args) => featured_pins::run(args.summary.as_deref()),
         Commands::Dev(dev) => run_dev(dev),
     }
 }
@@ -122,6 +110,7 @@ fn run_dev(args: DevArgs) {
         Command::new(&bin)
             .args([
                 "serve",
+                "--no-open",
                 "--no-auth",
                 "--behind-proxy",
                 "--allowed-host",
@@ -378,7 +367,8 @@ fn is_watch_relevant(path: &Path) -> bool {
 }
 
 fn generate_cli_docs() {
-    let markdown = clap_markdown::help_markdown::<agent_of_empires::cli::Cli>();
+    let markdown =
+        strip_empty_subcommands(&clap_markdown::help_markdown::<agent_of_empires::cli::Cli>());
 
     let docs_dir = Path::new("docs/cli");
     fs::create_dir_all(docs_dir).expect("Failed to create docs/cli directory");
@@ -387,6 +377,26 @@ fn generate_cli_docs() {
     fs::write(&output_path, markdown).expect("Failed to write CLI reference");
 
     println!("Generated CLI documentation at {}", output_path.display());
+}
+
+/// clap-markdown prints the heading even when every child is hidden.
+fn strip_empty_subcommands(markdown: &str) -> String {
+    let lines: Vec<&str> = markdown.lines().collect();
+    let mut out = Vec::with_capacity(lines.len());
+    for (i, line) in lines.iter().enumerate() {
+        if *line == "###### **Subcommands:**" {
+            let next = lines[i + 1..].iter().find(|l| !l.trim().is_empty());
+            if !next.is_some_and(|l| l.starts_with("* ")) {
+                continue;
+            }
+        }
+        out.push(*line);
+    }
+    let mut joined = out.join("\n");
+    if markdown.ends_with('\n') {
+        joined.push('\n');
+    }
+    joined
 }
 
 const LIVE_WIRE_PATH: &str = "web/src/lib/generated/liveWire.ts";
@@ -824,6 +834,29 @@ mod skill_check_tests {
                 .all(|alias| !cli.commands.contains(alias)),
             "an alias must not also be advertised as a canonical command"
         );
+    }
+
+    #[test]
+    fn empty_subcommand_sections_are_dropped() {
+        let h = "###### **Subcommands:**";
+        let cases = [
+            (
+                format!("## a\n\n{h}\n\n\n## b\n"),
+                format!("## a\n\n\n\n## b\n"),
+            ),
+            (format!("## a\n\n{h}\n"), "## a\n\n".to_string()),
+            (
+                format!("## a\n\n{h}\n\n<hr/>\n"),
+                "## a\n\n\n<hr/>\n".to_string(),
+            ),
+            (
+                format!("## a\n\n{h}\n\n* `x` - y\n"),
+                format!("## a\n\n{h}\n\n* `x` - y\n"),
+            ),
+        ];
+        for (input, want) in cases {
+            assert_eq!(super::strip_empty_subcommands(&input), want, "{input:?}");
+        }
     }
 }
 

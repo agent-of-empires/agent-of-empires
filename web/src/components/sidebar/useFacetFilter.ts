@@ -23,6 +23,8 @@ export function useFacetFilter(entries: ReturnType<typeof usePluginUiEntries>) {
     });
   }, []);
 
+  const clearFacets = useCallback(() => setSelection(new Map()), []);
+
   const activeFacets = useMemo<ActiveFacet[]>(
     () =>
       facetSpecs.flatMap((f) => {
@@ -40,5 +42,5 @@ export function useFacetFilter(entries: ReturnType<typeof usePluginUiEntries>) {
 
   const selectedValues = (pluginId: string, entryId: string) => selection.get(facetKey(pluginId, entryId));
 
-  return { facetSpecs, activeFacets, toggleValue, matchesFacets, selectedValues };
+  return { facetSpecs, activeFacets, toggleValue, clearFacets, matchesFacets, selectedValues };
 }

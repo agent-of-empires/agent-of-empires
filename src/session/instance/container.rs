@@ -864,13 +864,15 @@ impl Instance {
 
     /// The hold decision of [`Self::ensure_sandbox_login`] on `config`, for the launch of the
     /// stored agent: reads only what the session already holds (its fresh hook resolution,
-    /// never a hook run), so a poller can ask for every held session.
+    /// never a hook run), so a poller can ask for every held session. `repo_session` is the
+    /// profile and repository `session` settings a poller resolved once for many sessions.
     pub(crate) fn ensure_sandbox_login_with(
         &self,
         config: &crate::session::LaunchConfig,
+        repo_session: Option<&crate::session::config::SessionConfig>,
     ) -> Result<(), SandboxLoginRequired> {
         let hook_env = self.trusted_before_start_env(config, std::time::Duration::ZERO);
-        match self.sandbox_login_gate_with(config, None, &[], hook_env) {
+        match self.sandbox_login_gate_with(config, repo_session, None, &[], hook_env) {
             Some((container_config::LoginGate::LoginRequired, target)) => {
                 Err(self.login_required(&target))
             }
@@ -1008,6 +1010,7 @@ impl Instance {
         };
         let mut gate = self.sandbox_login_gate_with(
             config,
+            None,
             launch_agent,
             request_env,
             self.trusted_before_start_env(config, margin),
@@ -1027,13 +1030,15 @@ impl Instance {
             }
             gate = self.sandbox_login_gate_with(
                 config,
+                None,
                 launch_agent,
                 request_env,
                 self.trusted_before_start_env(config, margin),
             );
             if refused(&gate) && self.before_start_hook_pending(config, margin) {
                 let resolved = self.resolve_before_start_in_slot(config, margin, run_hook)?;
-                gate = self.sandbox_login_gate_with(config, launch_agent, request_env, resolved);
+                gate =
+                    self.sandbox_login_gate_with(config, None, launch_agent, request_env, resolved);
             }
         }
         Ok(gate)
@@ -1052,6 +1057,7 @@ impl Instance {
         let config = store.launch_configuration(Path::new(&self.project_path))?;
         let gate = self.sandbox_login_gate_with(
             &config,
+            None,
             None,
             &[],
             self.trusted_before_start_env(&config, RESTART_RESOLUTION_MARGIN),
@@ -1334,6 +1340,7 @@ impl Instance {
         let config = self.test_launch_config();
         self.sandbox_login_gate_with(
             &config,
+            None,
             launch_agent,
             request_env,
             self.trusted_before_start_env(&config, std::time::Duration::ZERO),
@@ -1345,6 +1352,7 @@ impl Instance {
     fn sandbox_login_gate_with(
         &self,
         config: &crate::session::LaunchConfig,
+        repo_session: Option<&crate::session::config::SessionConfig>,
         launch_agent: Option<&str>,
         request_env: &[(String, String)],
         hook_env: Vec<(String, String)>,
@@ -1361,13 +1369,30 @@ impl Instance {
         // shared credential mount, so gating on its file would hold the session for a login
         // the sandbox never reads. Only the env route below follows the repository too,
         // because the launch reads profile and repository for its adapter's allowlist.
-        let target =
-            container_config::login_target_with_command(&profile, &self.tool, Some(&self.command))?;
+        let target = match repo_session {
+            Some(_) => container_config::login_target_with_session(
+                &config.profile.session,
+                &self.tool,
+                Some(&self.command),
+            ),
+            None => container_config::login_target_with_command(
+                &profile,
+                &self.tool,
+                Some(&self.command),
+            ),
+        }?;
         let gate = container_config::login_gate(
             mode,
             containers::get_container_runtime().kind,
             target.login,
-            &self.launch_auth(config, &profile, launch_agent, request_env, hook_env),
+            &self.launch_auth(
+                config,
+                &profile,
+                repo_session,
+                launch_agent,
+                request_env,
+                hook_env,
+            ),
             || {
                 container_config::read_shared_credential(&target.credential).unwrap_or_else(|e| {
                 tracing::warn!(target: "session.profile", session = %self.id, "Failed to read the shared credential: {e:#}");
@@ -1384,6 +1409,7 @@ impl Instance {
         &self,
         launch_config: &crate::session::LaunchConfig,
         profile: &str,
+        repo_session: Option<&crate::session::config::SessionConfig>,
         launch_agent: Option<&str>,
         request_env: &[(String, String)],
         hook_env: Vec<(String, String)>,
@@ -1409,12 +1435,20 @@ impl Instance {
                 .or(self.agent_name.as_deref())
                 .unwrap_or(&self.tool);
             // The launch resolves profile and repository settings, so admission does too.
-            let session = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
-                profile,
-                std::path::Path::new(&self.project_path),
-            )
-            .session;
-            env = crate::acp::sandbox::effective_launch_env(agent, &session, &env, request_env);
+            let resolved;
+            let session = match repo_session {
+                Some(session) => session,
+                None => {
+                    resolved =
+                        crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+                            profile,
+                            std::path::Path::new(&self.project_path),
+                        )
+                        .session;
+                    &resolved
+                }
+            };
+            env = crate::acp::sandbox::effective_launch_env(agent, session, &env, request_env);
         }
         LaunchAuth::from_env(&env)
     }
@@ -1684,6 +1718,7 @@ impl Instance {
                     .unwrap_or_default();
                 let gate = this.sandbox_login_gate_with(
                     config,
+                    None,
                     admission.agent.as_deref(),
                     &admission.request_env,
                     minted,

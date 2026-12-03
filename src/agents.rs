@@ -1001,6 +1001,12 @@ impl AgentDef<'_> {
         if !matches!(self.fork_strategy, ForkStrategy::ValueFlag(_)) {
             return true;
         }
+        self.captures_minted_child_in(sandboxed)
+    }
+
+    /// Whether a child id this agent mints after launch can be captured in
+    /// this context.
+    pub fn captures_minted_child_in(&self, sandboxed: bool) -> bool {
         self.session_support
             .and_then(|support| support.capture)
             .is_some_and(|capture| {

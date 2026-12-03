@@ -56,6 +56,7 @@ struct Update {
     expected_prior: ConversationState,
     profile: String,
     observation: SessionIdObservation,
+    completes_fork: bool,
 }
 
 struct Rollback {
@@ -271,12 +272,17 @@ fn drain_and_persist_session_ids_inner(
             already_current.push((inst.id.clone(), observation));
             continue;
         }
+        let expected_prior = inst.conversation_state();
+        let completes_fork =
+            crate::session::instance::fork_capture_gate(&inst.resume_intent, &expected_prior, &sid)
+                == Some(true);
         updates.push(Update {
             id: inst.id.clone(),
             sid,
-            expected_prior: inst.conversation_state(),
+            expected_prior,
             profile: inst.source_profile.clone(),
             observation,
+            completes_fork,
         });
     }
 
@@ -482,6 +488,10 @@ fn drain_and_persist_session_ids_inner(
         if let Some(inst) = instances.iter_mut().find(|i| i.id == update.id) {
             inst.apply_conversation_observation(&update.observation);
             inst.resume_probe_failed_sid = failed_sid.take();
+            if update.completes_fork {
+                inst.resume_intent = ResumeIntent::Default;
+                inst.resume_binding = None;
+            }
             // The conversation CAS already stored a path that names the same file.
             let path_committed_with_sid = matches!(
                 &update.observation.guard,
@@ -783,11 +793,16 @@ fn persist_conversation_observation_to_store(
             return Ok(CaptureCommit::unapplied(SidWrite::Failed));
         };
         let instance = &instances[index];
-        if !expected.matches(instance)
-            || matches!(instance.resume_intent, ResumeIntent::Fork { .. })
-        {
+        if !expected.matches(instance) {
             return Ok(CaptureCommit::unapplied(SidWrite::Skipped));
         }
+        let Some(completes_fork) = crate::session::instance::fork_capture_gate(
+            &instance.resume_intent,
+            expected,
+            session_id,
+        ) else {
+            return Ok(CaptureCommit::unapplied(SidWrite::Skipped));
+        };
         if let ResumeIntent::Use(pinned) = &instance.resume_intent {
             if pinned != session_id {
                 return Ok(CaptureCommit::unapplied(SidWrite::PinnedForeign));
@@ -830,6 +845,10 @@ fn persist_conversation_observation_to_store(
         instance.apply_conversation_observation(observation);
         if new_conversation {
             instance.resume_probe_failed_sid = None;
+        }
+        if completes_fork {
+            instance.resume_intent = ResumeIntent::Default;
+            instance.resume_binding = None;
         }
         Ok(CaptureCommit {
             outcome: SidWrite::Applied,
@@ -954,6 +973,102 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    #[test]
+    #[serial]
+    fn drain_commit_binds_a_minting_forks_child_and_refuses_its_parent() {
+        const PARENT: &str = "019342ab-1234-7def-8901-abcdef000001";
+        const CHILD: &str = "019342ab-1234-7def-8901-abcdef012345";
+        let temp = tempdir().unwrap();
+        let _home = storage_home_guard(&temp);
+        let profile = "sync-fork-child";
+        let mut inst = Instance::new("fork", "/tmp/x");
+        inst.source_profile = profile.into();
+        inst.resume_intent = ResumeIntent::Fork {
+            from: PARENT.into(),
+        };
+        inst.resume_binding = Some(crate::session::ConversationBinding {
+            session_id: PARENT.into(),
+            execution: None,
+            provenance: crate::session::ConversationProvenance::Observed,
+            transcript_path: None,
+        });
+        seed_instance_on_disk(profile, &inst);
+        let storage = Storage::new_unwatched(profile).unwrap();
+        let expected = inst.conversation_state();
+        let commit = |sid: &str| {
+            persist_conversation_observation_to_store(
+                &storage,
+                &inst.id,
+                &SessionIdObservation::unguarded(sid.to_owned()),
+                &expected,
+            )
+            .unwrap()
+            .outcome
+        };
+
+        assert_eq!(commit(PARENT), SidWrite::Skipped);
+        assert!(matches!(
+            storage.load().unwrap()[0].resume_intent,
+            ResumeIntent::Fork { .. }
+        ));
+        assert_eq!(commit(CHILD), SidWrite::Applied);
+        let row = storage.load().unwrap().remove(0);
+        assert_eq!(row.agent_session_id.as_deref(), Some(CHILD));
+        assert_eq!(row.resume_intent, ResumeIntent::Default);
+        assert!(row.resume_binding.is_none());
+    }
+
+    #[test]
+    #[serial]
+    fn drain_clears_a_live_minting_forks_intent_on_its_child_only() {
+        const PARENT: &str = "019342ab-1234-7def-8901-abcdef000001";
+        const CHILD: &str = "019342ab-1234-7def-8901-abcdef012345";
+        let temp = tempdir().unwrap();
+        let _home = storage_home_guard(&temp);
+        let profile = "sync-fork-drain";
+        let mut inst = Instance::new("fork", "/tmp/x");
+        inst.tool = "codex".into();
+        inst.source_profile = profile.into();
+        inst.agent_session_id = None;
+        inst.resume_intent = ResumeIntent::Fork {
+            from: PARENT.into(),
+        };
+        inst.resume_binding = Some(crate::session::ConversationBinding {
+            session_id: PARENT.into(),
+            execution: None,
+            provenance: crate::session::ConversationProvenance::Observed,
+            transcript_path: None,
+        });
+        seed_instance_on_disk(profile, &inst);
+
+        let file_watch = FileWatchService::noop();
+        let mut drain = |sid: &str| {
+            attach_poller_with_update(&mut inst, sid);
+            let mut instances = vec![inst.clone()];
+            drain_and_persist_session_ids(&mut instances, &file_watch);
+            instances.remove(0)
+        };
+
+        let after_parent = drain(PARENT);
+        assert!(matches!(
+            after_parent.resume_intent,
+            ResumeIntent::Fork { .. }
+        ));
+
+        let after_child = drain(CHILD);
+        assert_eq!(after_child.agent_session_id.as_deref(), Some(CHILD));
+        assert_eq!(after_child.resume_intent, ResumeIntent::Default);
+        assert!(after_child.resume_binding.is_none());
+        let row = Storage::new_unwatched(profile)
+            .unwrap()
+            .load()
+            .unwrap()
+            .remove(0);
+        assert_eq!(row.agent_session_id.as_deref(), Some(CHILD));
+        assert_eq!(row.resume_intent, ResumeIntent::Default);
+        assert!(row.resume_binding.is_none());
     }
 
     fn seed_instances_on_disk(profile: &str, insts: &[&Instance]) {
