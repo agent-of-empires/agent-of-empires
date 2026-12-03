@@ -1613,8 +1613,40 @@ const DESCENDANT_CAPTURE_BUDGET: Duration = Duration::from_secs(2);
 struct Descendant {
     pid: u32,
     handle: platform::ProcessHandle,
-    /// Read at capture, before any signal: only then can the group TERM have reached it.
-    in_group_at_capture: bool,
+}
+
+/// Capture handles reserved by settlements in flight, so concurrent ones share the
+/// daemon-wide descriptor headroom instead of each spending all of it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+static RESERVED_HANDLES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A claim on `RESERVED_HANDLES`, held until the captured handles are released.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct HandleReservation<'a> {
+    granted: usize,
+    pool: &'a std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl<'a> HandleReservation<'a> {
+    /// Up to `wanted` handles from what `budget` leaves after the claims already held.
+    fn take(pool: &'a std::sync::atomic::AtomicUsize, wanted: usize, budget: usize) -> Self {
+        use std::sync::atomic::Ordering::SeqCst;
+        let mut granted = 0;
+        let _ = pool.try_update(SeqCst, SeqCst, |held| {
+            granted = wanted.min(budget.saturating_sub(held));
+            Some(held + granted)
+        });
+        Self { granted, pool }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Drop for HandleReservation<'_> {
+    fn drop(&mut self) {
+        self.pool
+            .fetch_sub(self.granted, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// Whether `pid` still sits in the runner's process group. An unreadable group reads as
@@ -1861,7 +1893,7 @@ impl RunnerProcessGuard {
     /// before any signal: once the group dies, a `setsid` child is reparented and no walk finds
     /// it. Best effort: a process forked after this snapshot is missed.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn capture_descendants(&self) -> anyhow::Result<(Vec<Descendant>, bool)> {
+    fn capture_descendants(&self, budget: usize) -> anyhow::Result<(Vec<Descendant>, bool)> {
         let attested = !self.obsolete
             && self.fingerprint.is_some()
             && runner_birth_identity(self.pid)?
@@ -1874,7 +1906,6 @@ impl RunnerProcessGuard {
         let mut owned: std::collections::HashMap<u32, Option<usize>> =
             std::collections::HashMap::from([(self.pid, None)]);
         let mut unproven = false;
-        let budget = MAX_DESCENDANT_HANDLES.min(platform::descriptor_budget());
         let deadline = Instant::now() + DESCENDANT_CAPTURE_BUDGET;
         // The walk is in parent-first order, so a parent is accepted before its children.
         let Some((tree, complete)) = platform::collect_descendant_pids(self.pid, deadline) else {
@@ -1921,11 +1952,7 @@ impl RunnerProcessGuard {
             match parent_alive {
                 Ok(true) => {
                     owned.insert(pid, Some(handles.len()));
-                    handles.push(Descendant {
-                        pid,
-                        handle,
-                        in_group_at_capture: in_runner_group(pid, self.pid),
-                    });
+                    handles.push(Descendant { pid, handle });
                 }
                 _ => unproven = true,
             }
@@ -1935,8 +1962,14 @@ impl RunnerProcessGuard {
 
     pub(crate) fn settle(&self, grace: Duration) -> anyhow::Result<()> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let reservation = HandleReservation::take(
+            &RESERVED_HANDLES,
+            MAX_DESCENDANT_HANDLES,
+            platform::descriptor_budget(),
+        );
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let (descendants, descendants_unproven) =
-            discovery_or_incomplete(self.pid, self.capture_descendants());
+            discovery_or_incomplete(self.pid, self.capture_descendants(reservation.granted));
         // Descendants are best effort: an error on one never skips the group's KILL escalation.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let term_covered = std::cell::RefCell::new(Vec::<bool>::new());
@@ -1961,13 +1994,13 @@ impl RunnerProcessGuard {
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let (signal_descendants, descendants_executing) = (|_: i32| (), || false);
         self.signal(libc::SIGTERM)?;
-        // Skip the direct TERM only for descendants the group TERM provably reached.
+        // Skip the direct TERM only for descendants still in the group the TERM just reached.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             *term_covered.borrow_mut() = descendants
                 .iter()
                 .map(|descendant| {
-                    descendant.in_group_at_capture && self.signal_covers(descendant.pid)
+                    in_runner_group(descendant.pid, self.pid) && self.signal_covers(descendant.pid)
                 })
                 .collect();
         }
@@ -2873,13 +2906,16 @@ mod tests {
         use std::io::{BufRead, BufReader};
         use std::os::unix::process::CommandExt;
         use std::process::{Command, Stdio};
-        struct KillOnDrop(u32);
+        /// Kills the child through its incarnation-bound handle, so a reused PID is never hit.
+        struct KillOnDrop(Option<platform::ProcessHandle>);
         impl Drop for KillOnDrop {
             fn drop(&mut self) {
-                let _ = nix::sys::signal::kill(
-                    nix::unistd::Pid::from_raw(self.0 as i32),
-                    nix::sys::signal::Signal::SIGKILL,
-                );
+                if let Some(handle) = &self.0 {
+                    if matches!(handle.physically_exited(), Ok(false)) {
+                        let _ = handle
+                            .signal_owned(libc::SIGKILL, Instant::now() + Duration::from_secs(2));
+                    }
+                }
             }
         }
         struct Reap(std::process::Child);
@@ -2925,7 +2961,14 @@ mod tests {
                 "ready" => ready = true,
                 pid => {
                     let pid = pid.parse::<u32>().unwrap();
-                    child_guard = Some(KillOnDrop(pid));
+                    child_guard = Some(KillOnDrop(
+                        platform::ProcessHandle::capture_descendant(
+                            pid,
+                            Instant::now() + Duration::from_secs(2),
+                        )
+                        .ok()
+                        .flatten(),
+                    ));
                     child = Some(pid);
                 }
             }
@@ -3013,6 +3056,22 @@ mod tests {
         let _ = (member.wait(), escaped.wait());
         assert!(member_in && !escaped_in);
         assert!(!in_runner_group(u32::MAX, group));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn concurrent_settlements_share_the_descriptor_headroom() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let pool = AtomicUsize::new(0);
+        let first = HandleReservation::take(&pool, 256, 300);
+        let second = HandleReservation::take(&pool, 256, 300);
+        let third = HandleReservation::take(&pool, 256, 300);
+        assert_eq!((first.granted, second.granted, third.granted), (256, 44, 0));
+        drop(first);
+        let fourth = HandleReservation::take(&pool, 256, 300);
+        assert_eq!(fourth.granted, 256);
+        drop((second, third, fourth));
+        assert_eq!(pool.load(SeqCst), 0);
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
