@@ -131,6 +131,18 @@ impl WsHandle {
         }
     }
 
+    /// A handle fed by the test, with no socket behind it.
+    #[cfg(test)]
+    pub(crate) fn for_test_with(rx: mpsc::Receiver<Result<WsMessage, WsError>>) -> Self {
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        Self {
+            rx,
+            task: tokio::spawn(async {}),
+            _drop_guard: shutdown.clone().drop_guard(),
+            shutdown,
+        }
+    }
+
     pub async fn recv(&mut self) -> Option<Result<WsMessage, WsError>> {
         self.rx.recv().await
     }
