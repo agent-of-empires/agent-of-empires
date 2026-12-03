@@ -1008,11 +1008,7 @@ pub struct AppStateConfig {
     /// The user closed the dashboard's "Finish setting up" banner.
     #[serde(default)]
     pub setup_banner_dismissed: bool,
-    /// What the user wants done first, from either first-run surface; prefills the first
-    /// session's prompt.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub setup_goal: Option<String>,
-    /// Where that first session starts.
+    /// Where the first session starts, from either first-run surface.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup_project_path: Option<String>,
 
