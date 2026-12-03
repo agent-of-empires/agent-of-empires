@@ -342,9 +342,124 @@ pub async fn install_agent(
     .into_response()
 }
 
+#[derive(Serialize)]
+pub struct InstallAdapterResponse {
+    pub agent: String,
+    pub package: String,
+    pub success: bool,
+    pub exit_code: Option<i32>,
+    pub stderr: String,
+}
+
+/// `POST /api/acp/agents/{agent}/install`: install an Agent's ACP adapter on the
+/// host, the first time the wizard picks Structured view for it. Elevated, so a
+/// remote dashboard confirms the passphrase; the package comes from the static
+/// table. Unlike `install-agent` it needs no `acp.allow_agent_install`: it
+/// never runs inside a container and only for an Agent the user just picked.
+pub async fn install_adapter(
+    State(state): State<Arc<AppState>>,
+    Path(agent): Path<String>,
+) -> impl IntoResponse {
+    if let Some(resp) = crate::server::api::read_only_block(&state) {
+        return resp;
+    }
+    if state.cityhall_mode {
+        return crate::server::api::cityhall_response();
+    }
+    let binary = match state.acp_supervisor.resolve_agent(&agent).await {
+        Ok(spec) => spec.command,
+        Err(e) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "agent_resolve_failed",
+                format!("could not resolve agent `{agent}`: {e}"),
+            );
+        }
+    };
+    let binary_name = std::path::Path::new(&binary)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(&binary)
+        .to_string();
+    let Some(package) = crate::acp::install_hints::npm_package_for(&binary_name) else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "not_npm_installable",
+            format!("`{binary_name}` can't be installed from the dashboard."),
+        );
+    };
+    let _install_guard = INSTALL_LOCK.lock().await;
+    let output = match install_on_host(package).await {
+        Ok(output) => output,
+        Err(resp) => return resp,
+    };
+    if output.status.success() {
+        for id in state
+            .acp_supervisor
+            .incompatible_sessions_for_binary(&binary)
+            .await
+        {
+            state.acp_supervisor.request_respawn(&id);
+        }
+    }
+    Json(InstallAdapterResponse {
+        agent,
+        package: package.to_string(),
+        success: output.status.success(),
+        exit_code: output.status.code(),
+        stderr: truncate_install_log(&output.stderr),
+    })
+    .into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Refusals come before any npm run: read-only, CityHall, an unknown Agent,
+    /// and an adapter outside the npm table.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn install_adapter_refuses_before_running_npm() {
+        let _guard = crate::session::test_support::isolate_app_dir();
+        use crate::server::test_support::*;
+        for (state, agent, status, code) in [
+            (
+                build_test_app_state_configured(vec![], |s| s.read_only = true),
+                "claude",
+                StatusCode::FORBIDDEN,
+                "read_only",
+            ),
+            (
+                build_test_app_state_cityhall(vec![]),
+                "claude",
+                StatusCode::FORBIDDEN,
+                "cityhall_mode",
+            ),
+            (
+                build_test_app_state(vec![]),
+                "no-such-agent",
+                StatusCode::BAD_REQUEST,
+                "agent_resolve_failed",
+            ),
+            (
+                build_test_app_state(vec![]),
+                "opencode",
+                StatusCode::BAD_REQUEST,
+                "not_npm_installable",
+            ),
+        ] {
+            let resp = install_adapter(State(state), Path(agent.to_string()))
+                .await
+                .into_response();
+            assert_eq!(resp.status(), status, "{agent} {code}");
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 16)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["error"], code, "{agent}");
+        }
+    }
 
     /// The banner's install command and Agent name come from the session's
     /// resolved adapter, not the session's tool or a hardcoded Claude package.
