@@ -906,7 +906,27 @@ impl<S: BroadcastSink> Supervisor<S> {
             expected_lease,
             captured,
             true,
+            None,
             terminal,
+        )
+        .await
+    }
+
+    /// A Restart's stop. A cancelled respawn's carried prompts move to the
+    /// restart in the same step as the cancel, before the drain can clear them.
+    pub(crate) async fn begin_restart_stop_request(
+        &self,
+        session_id: &str,
+        restart: &RestartRequestGuard,
+    ) -> StopRequestGuard {
+        self.begin_stop_request_with_pending_cancellation(
+            session_id,
+            "user_stopped",
+            None,
+            false,
+            true,
+            Some(restart.carried()),
+            StopTerminal::Publish,
         )
         .await
     }
@@ -924,6 +944,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             expected_lease,
             true,
             false,
+            None,
             StopTerminal::Publish,
         )
         .await
@@ -974,6 +995,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn begin_stop_request_with_pending_cancellation(
         &self,
         session_id: &str,
@@ -981,6 +1003,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         expected_lease: Option<&Lease>,
         captured: bool,
         cancel_pending: bool,
+        carry_to: Option<&crate::acp::acp_client::CarriedPrompts>,
         terminal: StopTerminal,
     ) -> StopRequestGuard {
         let mut stop_request = self.acquire_spawn_fence(session_id, true, cancel_pending);
@@ -1007,7 +1030,16 @@ impl<S: BroadcastSink> Supervisor<S> {
                 let was_cancelled = lifecycle
                     .current_lease(session_id)
                     .is_some_and(|lease| lifecycle.cancel_requested(&lease).is_some());
-                lifecycle.request_stop(session_id, reason, terminal) && !was_cancelled
+                let cancelled = lifecycle.request_stop(session_id, reason, terminal);
+                if let (true, Some(carry_to)) = (cancelled, carry_to) {
+                    let carried = lifecycle
+                        .current_lease(session_id)
+                        .and_then(|lease| lease.carried_prompts());
+                    if let Some(carried) = carried {
+                        carry_to.extend(carried.take());
+                    }
+                }
+                cancelled && !was_cancelled
             } else {
                 false
             }

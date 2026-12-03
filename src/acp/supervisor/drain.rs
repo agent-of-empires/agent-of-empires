@@ -2210,6 +2210,70 @@ mod tests {
         assert_eq!(stopped_count(&store, id), 0);
     }
 
+    /// A Restart that cancels a respawn during its backoff takes the carried
+    /// prompts synchronously; a plain Stop there leaves the restart nothing.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_restart_during_the_respawn_backoff_takes_the_carried_prompts() {
+        let (_home, _tmp) = isolate_home();
+        for restart_stop in [true, false] {
+            let id = if restart_stop {
+                "s-restart-backoff"
+            } else {
+                "s-stop-backoff"
+            };
+            let (sink, _store, _rx, _store_tmp) = channel_sink();
+            let control =
+                Arc::new(crate::acp::runner_lifecycle::test_support::FakeProcessControl::default());
+            control.alive(4343);
+            let (launcher, launches) = crate::server::test_support::counting_failing_launcher();
+            let sup = Arc::new(
+                Supervisor::new(sink)
+                    .with_process_control(control)
+                    .with_launcher(launcher),
+            );
+            let config = runner_config(worker_registry::socket_path_for(id).unwrap());
+            let lease = install_respawn_lease(&sup, &config, id).await;
+            let carried = crate::acp::acp_client::CarriedPrompts::for_test(&["queued"]);
+            lease.set_carried_prompts(carried.clone());
+            let respawn = {
+                let sup = Arc::clone(&sup);
+                let lease = lease.clone();
+                tokio::spawn(async move {
+                    recovery_test_drain(&sup, id)
+                        .respawn(&lease, config)
+                        .await
+                        .is_none()
+                })
+            };
+            // The respawn lease owns the shared carrier once it is Respawning.
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !lock_recover(&sup.lifecycle)
+                .current_lease(id)
+                .is_some_and(|current| current != lease && current.carried_prompts().is_some())
+            {
+                assert!(std::time::Instant::now() < deadline, "respawn never began");
+                tokio::task::yield_now().await;
+            }
+            let restart = sup.try_begin_restart_with_reason(id).await.unwrap();
+            let _stop = if restart_stop {
+                sup.begin_restart_stop_request(id, &restart).await
+            } else {
+                sup.begin_stop_request(id, "user_stopped", None, false)
+                    .await
+            };
+            let expected: &[&str] = if restart_stop { &["queued"] } else { &[] };
+            // The take is synchronous with the cancel, so it is visible at once.
+            assert_eq!(!restart.carried().is_empty(), restart_stop);
+            assert!(respawn.await.unwrap());
+            assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert_eq!(restart.carried().take_texts_for_test(), expected);
+            if restart_stop {
+                assert!(carried.is_empty());
+            }
+        }
+    }
+
     /// The teardown pass, before the respawn or during its append, neither
     /// drops the entry nor publishes a second `Stopped`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
