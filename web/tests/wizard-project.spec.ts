@@ -133,7 +133,8 @@ test.describe("project tabs", () => {
   });
 
   test("opening from the sidebar New session row focuses the prompt, with no project yet", async ({ page }) => {
-    await startWizard(page, { project: false });
+    // No registered Project either; a lone one would be picked for you.
+    await startWizard(page, { project: false, projects: [] });
     // No blur first: the button stays focused behind the wizard, as it does for a real click.
     await page.getByTestId("sidebar-new-session").click();
     const w = wizard(page);
