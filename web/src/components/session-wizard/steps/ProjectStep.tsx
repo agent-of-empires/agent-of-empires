@@ -136,7 +136,7 @@ export function ProjectStep({
               key={tab.id}
               type="button"
               onClick={() => {
-                if (tab.id === activeTab) return;
+                if (tab.id === activeTab && !scratchShown) return;
                 setManualTab(tab.id);
                 tabFocusRequested.current = true;
               }}
