@@ -99,7 +99,7 @@ pub(crate) async fn hand_off_to_browser(profile: &str, handoff: BrowserHandoff) 
     {
         eprintln!("Couldn't save your first-run answers: {error}");
     }
-    // `serve --daemon` only replaces a core-only Daemon; it refuses a running dashboard.
+    // `serve` only replaces a core-only Daemon; it refuses a running dashboard.
     let dashboard_running = tokio::task::spawn_blocking(crate::cli::serve::recorded_launch)
         .await
         .ok()
@@ -112,7 +112,8 @@ pub(crate) async fn hand_off_to_browser(profile: &str, handoff: BrowserHandoff) 
             if !profile.is_empty() {
                 command.args(["--profile", profile]);
             }
-            command.args(["serve", "--daemon"]).status()
+            // The handoff opens the setup page itself.
+            command.args(["serve", "--no-open"]).status()
         });
         match started {
             Ok(status) if status.success() => {}
