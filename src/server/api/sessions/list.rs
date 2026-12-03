@@ -2,15 +2,20 @@
 
 use super::*;
 
-/// A structured session's pending approvals that can still be settled. A pending nonce only
-/// exists on a running worker, and spawn/attach sweep orphaned nonces out of the durable log,
-/// so for any other worker the log's leftovers are phantoms the resolver can only 404 on.
+/// A structured session's pending approvals that can still be settled.
+///
+/// `Resuming` counts as live: a worker publishes the request from inside its startup
+/// handshake, so an approval the agent is blocked on can exist before the phase settles to
+/// `Running`, and hiding it leaves every Client with no nonce to answer. Spawn/attach sweep
+/// orphaned nonces out of the durable log, so `Absent` and `Stopping` leftovers are phantoms
+/// the resolver can only 404 on.
 pub(crate) fn settleable_approvals(
     state: &AppState,
     id: &str,
     worker: crate::daemon::AcpWorkerState,
 ) -> Vec<crate::acp::approvals::Approval> {
-    if worker != crate::daemon::AcpWorkerState::Running {
+    use crate::daemon::AcpWorkerState;
+    if !matches!(worker, AcpWorkerState::Running | AcpWorkerState::Resuming) {
         return Vec::new();
     }
     state.acp_event_store.pending_approval_requests(id)

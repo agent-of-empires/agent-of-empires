@@ -10842,7 +10842,7 @@ fn resolve_hook_plan_inherits_trust_across_worktrees() {
 }
 
 #[tokio::test]
-async fn list_sessions_projects_pending_approvals_only_for_running_workers() {
+async fn list_sessions_projects_pending_approvals_only_for_live_workers() {
     use crate::acp::permissions::build_approval;
     use crate::acp::state::ToolCall;
     use crate::acp::Event;
@@ -10876,8 +10876,28 @@ async fn list_sessions_projects_pending_approvals_only_for_running_workers() {
     let response = project_current(&state).await;
     assert!(
         response[0].pending_approvals.is_empty(),
-        "a pending approval on a non-running worker must not be projected"
+        "a pending approval on a worker the Daemon does not own must not be projected"
     );
+
+    // A worker still coming up already holds the request (the agent publishes it from
+    // inside the startup handshake), and the resolver exists, so it is answerable.
+    for worker in [
+        crate::daemon::AcpWorkerState::Resuming,
+        crate::daemon::AcpWorkerState::Running,
+    ] {
+        let projected = settleable_approvals(&state, &id, worker);
+        assert_eq!(projected.len(), 1, "{worker:?}");
+        assert_eq!(projected[0].nonce.0, nonce, "{worker:?}");
+    }
+    for worker in [
+        crate::daemon::AcpWorkerState::Absent,
+        crate::daemon::AcpWorkerState::Stopping,
+    ] {
+        assert!(
+            settleable_approvals(&state, &id, worker).is_empty(),
+            "{worker:?}"
+        );
+    }
 
     state.acp_supervisor.test_insert_worker(&id).await;
     let response = project_current(&state).await;
