@@ -133,7 +133,9 @@ impl HomeView {
             self.cursor = pos;
             self.update_selected();
         }
-        self.new_dialog = None;
+        if let Some(dialog) = self.new_dialog.take() {
+            dialog.remember_choices(Some(&data.tool));
+        }
 
         // The dialog owns the tool, so the ACP agent is the one it submitted.
         // The wizard's agent only seeded that dialog's initial default.
