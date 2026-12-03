@@ -590,15 +590,7 @@ struct PendingCreation {
     receipt: Option<Box<MutationReceipt<crate::daemon::SessionResponse>>>,
 }
 
-/// Whether a snapshot status may accompany a confirmed agent-pane receipt.
-///
-/// Readiness comes from the receipt's identity (generation, profile, tmux
-/// name) and the snapshot's pane observation, so status only has to rule out a
-/// row that is stopped, failed, or mid-teardown. `Unknown` is the live state of
-/// a pane that is alive but whose screen the detector cannot classify (see
-/// `crate::session::instance::pane_status`), which is exactly what an agent
-/// whose status adapter has not reported yet looks like; it is not evidence the
-/// pane is gone.
+/// Statuses that permit attachment without a separate confirmation that the pane survived.
 fn status_allows_attachment(status: &str) -> bool {
     matches!(
         status,
@@ -2303,8 +2295,11 @@ impl SessionFeed {
                                             let identity_matches = row.lifecycle_generation
                                                 == receipt.outcome.lifecycle_generation
                                                 && row.profile == receipt.outcome.profile;
-                                            let status_ok =
-                                                status_allows_attachment(row.status.as_str());
+                                            // A request can fail without the agent exiting. A restart
+                                            // receipt is not evidence that the original pane survived.
+                                            let status_ok = status_allows_attachment(row.status.as_str())
+                                                || (row.status == "Error"
+                                                    && matches!(receipt.outcome.status, crate::daemon::TerminalTargetStatus::Alive));
                                             let pane_ok = match row.agent_pane.state {
                                                 crate::session::PanePresence::Alive => {
                                                     row.agent_pane.tmux_session.as_deref()
@@ -5189,29 +5184,26 @@ mod tests {
         assert!(prepared.result.try_recv().unwrap().is_ok());
     }
 
-    /// An agent whose screen the detector cannot classify keeps its pane alive
-    /// and alive-pane identity is what the receipt confirms, so the row must
-    /// attach instead of failing as a stale target. A stopped or failed row is
-    /// still refused.
     #[test]
-    fn ensure_agent_accepts_an_unclassified_status_only_with_the_same_live_pane() {
+    fn ensure_agent_accepts_a_matching_live_pane_after_a_request_error() {
+        use crate::daemon::TerminalTargetStatus::{Alive, Restarted};
         use crate::session::PanePresence;
-        for (status, pane, tmux_session, generation, attach) in [
-            ("Unknown", PanePresence::Alive, Some("agent-4"), 4, true),
-            ("Idle", PanePresence::Alive, Some("agent-4"), 4, true),
-            ("Stopped", PanePresence::Alive, Some("agent-4"), 4, false),
-            ("Error", PanePresence::Alive, Some("agent-4"), 4, false),
-            ("Deleting", PanePresence::Alive, Some("agent-4"), 4, false),
-            (
-                "Unknown",
-                PanePresence::Alive,
-                Some("another-agent"),
-                4,
-                false,
-            ),
-            ("Unknown", PanePresence::Alive, Some("agent-4"), 5, false),
-            ("Unknown", PanePresence::Dead, Some("agent-4"), 4, false),
-            ("Unknown", PanePresence::Absent, Some("agent-4"), 4, false),
+        let same = Some("agent-4");
+        let other = Some("another-agent");
+        for (status, pane, tmux_session, generation, receipt_status, attach) in [
+            ("Unknown", PanePresence::Alive, same, 4, Alive, true),
+            ("Idle", PanePresence::Alive, same, 4, Alive, true),
+            ("Stopped", PanePresence::Alive, same, 4, Alive, false),
+            ("Deleting", PanePresence::Alive, same, 4, Alive, false),
+            ("Unknown", PanePresence::Alive, other, 4, Alive, false),
+            ("Unknown", PanePresence::Alive, same, 5, Alive, false),
+            ("Unknown", PanePresence::Dead, same, 4, Alive, false),
+            ("Unknown", PanePresence::Absent, same, 4, Alive, false),
+            ("Error", PanePresence::Alive, same, 4, Alive, true),
+            ("Error", PanePresence::Alive, same, 4, Restarted, false),
+            ("Error", PanePresence::Dead, same, 4, Alive, false),
+            ("Error", PanePresence::Alive, other, 4, Alive, false),
+            ("Error", PanePresence::Alive, same, 5, Alive, false),
         ] {
             let mut row: crate::daemon::SessionResponse =
                 serde_json::from_value(serde_json::json!({
@@ -5243,7 +5235,7 @@ mod tests {
                     },
                     outcome: TerminalTarget {
                         tmux_session: "agent-4".into(),
-                        status: crate::daemon::TerminalTargetStatus::Alive,
+                        status: receipt_status,
                         lifecycle_generation: 4,
                         profile: "test".into(),
                     },
