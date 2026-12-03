@@ -262,6 +262,8 @@ test.describe("mobile", () => {
   });
 
   test("the wizard is a bottom sheet sized to its rows, with Launch right under them", async ({ page }) => {
+    // A first visit's sheet, with More options folded.
+    await page.addInitScript(() => localStorage.removeItem("aoe-new-session-more-options"));
     await mockWizardApis(page);
     await page.goto("/");
     // The `n` shortcut is live once the dashboard has loaded its sessions.
@@ -277,7 +279,7 @@ test.describe("mobile", () => {
     await expect(launchBtn).toBeInViewport();
     await expect(launchBtn).not.toContainText("Enter");
     // No dead band between the last row and Launch.
-    const lastRow = (await w.getByLabel("Prompt", { exact: true }).boundingBox())!;
+    const lastRow = (await w.getByTestId("wizard-more-options").boundingBox())!;
     const launch = (await launchBtn.boundingBox())!;
     expect(launch.y - (lastRow.y + lastRow.height)).toBeLessThan(80);
   });
