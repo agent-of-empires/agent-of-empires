@@ -59,6 +59,7 @@ struct SetupInputs {
     agent_installed: bool,
     project_exists: bool,
     session_exists: bool,
+    container_runtime: bool,
     config: toml::Table,
     defaults: toml::Table,
 }
@@ -127,6 +128,7 @@ fn build_steps(inputs: &SetupInputs, app: &AppStateConfig) -> Vec<SetupStep> {
     let confirmed = known_steps(&app.setup_confirmed_steps);
     STEPS
         .iter()
+        .filter(|(key, _)| step_applies(key, inputs, app))
         .map(|(key, required)| {
             // A required step is only ever done by being configured.
             let confirmed = !required && confirmed.contains(key);
@@ -139,6 +141,17 @@ fn build_steps(inputs: &SetupInputs, app: &AppStateConfig) -> Vec<SetupStep> {
             }
         })
         .collect()
+}
+
+/// Worktrees need a repo and Sandbox a container runtime; a step whose settings
+/// were already changed stays so they can be changed back.
+fn step_applies(key: &str, inputs: &SetupInputs, app: &AppStateConfig) -> bool {
+    let usable = match key {
+        "worktrees" => inputs.project_exists || app.setup_project_path.is_some(),
+        "sandbox" => inputs.container_runtime,
+        _ => true,
+    };
+    usable || step_configured(key, inputs)
 }
 
 /// Stored skip keys a newer or older build no longer knows are dropped.
@@ -183,12 +196,22 @@ fn load_inputs(profile: &str, existing: Existing) -> SetupInputs {
         agent_installed: !detect_agents(profile).available_list().is_empty(),
         project_exists: existing.projects,
         session_exists: existing.sessions,
+        container_runtime: container_runtime_on_path(),
         config: toml::Table::try_from(&config).unwrap_or_default(),
         defaults: toml::from_str::<crate::session::Config>("")
             .ok()
             .and_then(|c| toml::Table::try_from(c).ok())
             .unwrap_or_default(),
     }
+}
+
+/// A PATH lookup, since `/api/setup` is polled; the Sandbox step probes each runtime.
+fn container_runtime_on_path() -> bool {
+    let macos = cfg!(target_os = "macos").then_some("container");
+    ["docker", "podman"]
+        .into_iter()
+        .chain(macos)
+        .any(|bin| which::which(bin).is_ok())
 }
 
 /// The Agents step lists the served Profile's Agents, so detect the same set.
@@ -424,8 +447,41 @@ mod tests {
             config: config.parse().unwrap(),
             defaults: toml::Table::try_from(toml::from_str::<crate::session::Config>("").unwrap())
                 .unwrap(),
+            container_runtime: true,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn worktrees_need_a_repo_and_sandbox_a_runtime_unless_already_changed() {
+        let keys = |inputs: &SetupInputs, app: &AppStateConfig| -> Vec<String> {
+            build_steps(inputs, app)
+                .into_iter()
+                .map(|s| s.key)
+                .filter(|k| k == "worktrees" || k == "sandbox")
+                .collect()
+        };
+        let none = AppStateConfig::default();
+        let bare = SetupInputs {
+            container_runtime: false,
+            ..inputs("")
+        };
+        assert!(keys(&bare, &none).is_empty());
+        let with_repo = SetupInputs {
+            project_exists: true,
+            ..inputs("")
+        };
+        assert_eq!(keys(&with_repo, &none), ["worktrees", "sandbox"]);
+        let handed_off = AppStateConfig {
+            setup_project_path: Some("/src/app".into()),
+            ..Default::default()
+        };
+        assert_eq!(keys(&bare, &handed_off), ["worktrees"]);
+        let changed = SetupInputs {
+            container_runtime: false,
+            ..inputs("[worktree]\nenabled = true\n[sandbox]\nenabled_by_default = true\n")
+        };
+        assert_eq!(keys(&changed, &none), ["worktrees", "sandbox"]);
     }
 
     #[test]
@@ -493,7 +549,7 @@ mod tests {
             setup_skipped_steps: vec!["retired".into(), "sandbox".into()],
             ..Default::default()
         };
-        let skipped: Vec<_> = build_steps(&SetupInputs::default(), &app)
+        let skipped: Vec<_> = build_steps(&inputs(""), &app)
             .into_iter()
             .filter(|s| s.skipped)
             .map(|s| s.key)
