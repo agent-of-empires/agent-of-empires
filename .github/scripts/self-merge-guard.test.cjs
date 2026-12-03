@@ -235,8 +235,8 @@ test('needsGuard', () => {
       run('COMPLETED', at(2), head, { path: '.github/workflows/self-merge-guard.yml', event: 'pull_request' }),
       run('IN_PROGRESS', at(2), head, { path: '.github/workflows/spoof.yml', event: 'pull_request_target' }),
     ] }, 'missing'],
-    ['posted result counts', { latestReviewAt: at(1),
-      guardRuns: [run('COMPLETED', at(2), head, { externalId: 'self-merge-guard-posted' })] }, null],
+    ['an API-posted result does not count', { latestReviewAt: at(1),
+      guardRuns: [run('COMPLETED', at(2), head, { externalId: 'self-merge-guard-posted' })] }, 'missing'],
     ['guard only on an old head', { guardRuns: [run('COMPLETED', at(1), old)] }, 'missing'],
     ['review after the guard started', { latestReviewAt: at(2), guardRuns: [run('COMPLETED', at(1))] }, 'stale'],
     ['guard started after the review', { latestReviewAt: at(1), guardRuns: [run('COMPLETED', at(2))] }, null],
@@ -298,43 +298,34 @@ test('rerun keeps a trusted guard result on the head', async () => {
   const relay = { event: 'workflow_run', workflow: 'Self-merge guard relay' };
   const ci = { event: 'workflow_run', workflow: 'CI' };
   const sweep = { event: 'schedule' };
+  const dispatch = { event: 'workflow_dispatch' };
   const comment = { event: 'issue_comment' };
   const main = 'e'.repeat(40);
   const outdated = { codeChangedAt: '2026-12-02T03:00:00Z' };
+  const noJob = /#1 has no guard job at a+ to re-run; edit the PR or push to start a new guard run/;
   const summaryAt = at => ({ author: { __typename: 'Bot', login: 'coderabbitai' }, createdAt: at, lastEditedAt: at });
   const cases = [
     { name: 'skips spoof, reruns trusted', ...relay, checks: [{ id: 60, run: 1 }, { id: 20, run: 2 }], rerun: [20] },
-    { name: 'posts when only a PR-run copy exists', ...relay, checks: [{ id: 30, run: 3 }], posted: ['failure'] },
-    { name: 'posts when no guard ran', ...relay, checks: [], posted: ['failure'] },
-    { name: 'posts a pass', ...relay, checks: [], approved: true, posted: ['success'] },
-    { name: 'skips posting when the head moves during the reads', ...relay, checks: [], movesAfter: 1 },
-    { name: 'reposts over its own result', ...relay, checks: [{ id: 40, posted: true }, { id: 20, run: 2 }], posted: ['failure'] },
+    { name: 'warns when only a PR-run copy exists', ...relay, checks: [{ id: 30, run: 3 }], warned: noJob },
+    { name: 'warns when no guard ran', ...relay, checks: [], warned: noJob },
+    { name: 'ignores an old posted result', ...relay, checks: [{ id: 40, posted: true }, { id: 20, run: 2 }], rerun: [20] },
     { name: 'skips a foreign API check', ...relay, checks: [{ id: 50, foreign: true }, { id: 20, run: 2 }], rerun: [20] },
-    { name: 'other app ignored', ...relay, checks: [{ id: 20, run: 2, app: 'evil' }], posted: ['failure'] },
+    { name: 'other app ignored', ...relay, checks: [{ id: 20, run: 2, app: 'evil' }], warned: noJob },
     { name: 'waits for a running guard run', ...relay, checks: [{ id: 20, run: 2, busy: 2 }], rerun: [20], polls: 2 },
     { name: 'waits for a newer attempt', ...relay, checks: [{ id: 20, run: 2, attemptBehind: 1 }], rerun: [20], polls: 1 },
     { name: 'retries a superseded attempt', ...relay, checks: [{ id: 20, run: 2, refuse: 1 }], rerun: [20], polls: 1 },
-    { name: 'posts when a re-run is refused for good', ...relay, checks: [{ id: 20, run: 2, final: true }], posted: ['failure'] },
-    { name: 'yields to a posted result newer than its reads', ...relay, checks: [{ id: 40, posted: true, newer: true }] },
-    { name: 'yields to a guard job newer than its reads', ...relay, checks: [{ id: 20, run: 2, final: true, newer: true }] },
-    { name: 'an older evaluation posting last takes a newer posted verdict', ...relay, checks: [],
-      late: [{ id: 50, posted: true, newer: true, conclusion: 'success' }], posted: ['failure'], updated: ['success'] },
-    { name: 'an older evaluation posting last takes a newer job verdict', ...relay, checks: [{ id: 20, run: 2, final: true }],
-      late: [{ id: 60, run: 2, newer: true, conclusion: 'success' }], posted: ['failure'], updated: ['success'] },
-    { name: 'an older evaluation waits for a newer running job', ...relay, checks: [],
-      late: [{ id: 60, run: 2, newer: true, running: 1, conclusion: 'success' }], posted: ['failure'], updated: ['success'],
-      polls: 1 },
-    { name: 'a post that stays newest keeps its verdict', ...relay, checks: [], late: [{ id: 50, posted: true }],
-      posted: ['failure'] },
-    { name: 'the freshest result wins over the highest id', ...relay,
-      checks: [{ id: 60, posted: true }, { id: 20, run: 2, started: '2001-01-01T00:00:00Z' }], rerun: [20] },
-    { name: 'ignores a newer untrusted result', ...relay, checks: [{ id: 30, run: 3, newer: true }], posted: ['failure'] },
+    { name: 'warns when a re-run is refused for good', ...relay, checks: [{ id: 20, run: 2, final: true }],
+      warned: /GitHub will not re-run guard job 20 for #1: .*over a month ago; edit the PR or push/ },
+    { name: 'the job that started last wins over the highest id', ...relay,
+      checks: [{ id: 60, run: 2 }, { id: 20, run: 2, started: '2001-01-01T00:00:00Z' }], rerun: [20] },
+    { name: 'a newer untrusted job is ignored', ...relay,
+      checks: [{ id: 30, run: 3, started: '2001-01-01T00:00:00Z' }, { id: 20, run: 2 }], rerun: [20] },
     { name: 'fails after the deadline', ...relay, checks: [{ id: 20, run: 2, busy: 99 }], failed: /did not settle/ },
     { name: 'no PR at the head', ...relay, prHead: old, checks: [{ id: 20, run: 2 }] },
     { name: 'CI refreshes a stale head', ...ci, ...stale, checks: [{ id: 20, run: 2 }], rerun: [20] },
     { name: 'CI leaves a current head', ...ci, ...fresh, checks: [{ id: 20, run: 2 }] },
-    { name: 'CI posts for a head without a guard', ...ci, ...fresh, checks: [], posted: ['failure'] },
-    { name: 'CI posts over a current untrusted guard', ...ci, ...fresh, checks: [{ id: 30, run: 3 }], posted: ['failure'] },
+    { name: 'CI warns for a head without a guard job', ...ci, ...fresh, checks: [], warned: noJob },
+    { name: 'CI warns over a current untrusted guard', ...ci, ...fresh, checks: [{ id: 30, run: 3 }], warned: noJob },
     { name: 'CI re-runs a result older than the guard code', ...ci, ...fresh, ...outdated,
       checks: [{ id: 20, run: 2 }], rerun: [20] },
     { name: 'CI sees a summary edit on the second comment page', ...ci, ...fresh,
@@ -348,23 +339,24 @@ test('rerun keeps a trusted guard result on the head', async () => {
       commentPages: [[], [summaryAt('2026-12-01T00:00:00Z')]], checks: [{ id: 20, run: 2 }] },
     { name: 'sweep skips drafts', ...sweep, draft: true, checks: [] },
     { name: 'sweep does not wait on a busy run', ...sweep, ...stale, checks: [{ id: 20, run: 2, refuse: 1 }] },
-    { name: 'manual dispatch sweeps', event: 'workflow_dispatch', ...stale, author: 'dave', checks: [{ id: 20, run: 2 }],
-      rerun: [20] },
-    { name: 'manual dispatch skips a current non-lane PR', event: 'workflow_dispatch', ...fresh, labels: [],
-      checks: [{ id: 20, run: 2 }] },
-    { name: 'manual dispatch refreshes a current lane PR', event: 'workflow_dispatch', ...fresh,
-      checks: [{ id: 20, run: 2 }], rerun: [20] },
-    { name: 'manual dispatch waits for a busy lane PR', event: 'workflow_dispatch', ...fresh,
+    { name: 'sweep only notes a head without a guard job', ...sweep, checks: [], noted: noJob },
+    { name: 'sweep only notes a job it may not re-run', ...sweep, ...stale, checks: [{ id: 20, run: 2, final: true }],
+      noted: /will not re-run guard job 20/ },
+    { name: 'manual dispatch sweeps', ...dispatch, ...stale, author: 'dave', checks: [{ id: 20, run: 2 }], rerun: [20] },
+    { name: 'manual dispatch skips a current non-lane PR', ...dispatch, ...fresh, labels: [], checks: [{ id: 20, run: 2 }] },
+    { name: 'manual dispatch refreshes a current lane PR', ...dispatch, ...fresh, checks: [{ id: 20, run: 2 }], rerun: [20] },
+    { name: 'manual dispatch waits for a busy lane PR', ...dispatch, ...fresh,
       checks: [{ id: 20, run: 2, refuse: 1 }], rerun: [20], polls: 1 },
-    { name: 'manual dispatch reports a lane PR that never settles', event: 'workflow_dispatch', ...fresh,
+    { name: 'manual dispatch reports a lane PR that never settles', ...dispatch, ...fresh,
       checks: [{ id: 20, run: 2, busy: 99 }], failed: /#1: guard run 2 for #1 did not settle/ },
-    { name: 'manual dispatch skips a forced wait near the deadline', event: 'workflow_dispatch', ...fresh,
+    { name: 'manual dispatch reports a lane PR without a guard job', ...dispatch, checks: [], failed: noJob },
+    { name: 'manual dispatch skips a forced wait near the deadline', ...dispatch, ...fresh,
       slowReads: 2.5 * 60 * 1000, checks: [{ id: 20, run: 2 }], failed: /#1: guard result requested, skipped at the sweep deadline/ },
     { name: 'sweep skips past the deadline', ...sweep, ...stale, slowReads: 4.5 * 60 * 1000, checks: [{ id: 20, run: 2 }],
       failed: /#1: guard result stale, skipped/ },
     { name: 'sweep still refreshes before the deadline', ...sweep, ...stale, slowReads: 3 * 60 * 1000,
       checks: [{ id: 20, run: 2 }], rerun: [20] },
-    { name: 'manual dispatch skips a lane draft', event: 'workflow_dispatch', ...stale, draft: true, checks: [] },
+    { name: 'manual dispatch skips a lane draft', ...dispatch, ...stale, draft: true, checks: [] },
     { name: 'sweep leaves a current lane PR', ...sweep, ...fresh, checks: [{ id: 20, run: 2 }] },
     { name: 'CodeRabbit comment re-checks a stale lane PR', ...comment, ...stale, checks: [{ id: 20, run: 2 }], rerun: [20] },
     { name: 'CodeRabbit comment waits for a guard running since before it', ...comment, ...stale,
@@ -372,28 +364,26 @@ test('rerun keeps a trusted guard result on the head', async () => {
     { name: 'CodeRabbit comment leaves a guard running since after it', ...comment, ...fresh,
       checks: [{ id: 20, run: 2, busy: 1 }] },
     { name: 'CodeRabbit comment leaves a current lane PR', ...comment, ...fresh, checks: [{ id: 20, run: 2 }] },
+    { name: 'CodeRabbit comment warns for a lane PR without a guard job', ...comment, checks: [], warned: noJob },
     { name: 'CodeRabbit comment skips an unlabeled PR', ...comment, ...stale, labels: [], checks: [{ id: 20, run: 2 }] },
     { name: 'CodeRabbit comment skips a closed PR', ...comment, ...stale, state: 'closed', checks: [{ id: 20, run: 2 }] },
   ];
-  for (const { name, event, workflow, checks, prHead = head, draft = false, approved = false,
-    latestReviewAt = null, startedAt = '2026-12-02T01:00:00Z', rerun = [], posted = [], polls = 0,
-    failed = null, movesAfter = Infinity, codeChangedAt = '2026-12-01T00:00:00Z', commentPages = [[]],
-    author = 'Seluj78', labels = ['self-merge'], state = 'open', late = [], updated = [], slowReads = 0 } of cases) {
+  for (const { name, event, workflow, checks, prHead = head, draft = false, latestReviewAt = null,
+    startedAt = '2026-12-02T01:00:00Z', rerun = [], polls = 0, failed = null, warned = null, noted = null,
+    codeChangedAt = '2026-12-01T00:00:00Z', commentPages = [[]], author = 'Seluj78', labels = ['self-merge'],
+    state = 'open', slowReads = 0 } of cases) {
     const rerunJobs = [];
-    const posts = [];
-    const updates = [];
+    const warnings = [];
+    let notes = '';
     let summary = null;
-    let created = false;
-    const listed = () => [...checks, ...(created ? late : [])];
     let clock = 0;
     let slept = 0;
     let failure = null;
-    const reads = { pr: 0 };
+    const reads = {};
     const refusals = {};
-    const byJob = id => listed().find(c => c.id === id);
-    const statusReads = {};
+    const byJob = id => checks.find(c => c.id === id);
     const workflowRun = runId => {
-      const c = listed().find(x => x.run === runId);
+      const c = checks.find(x => x.run === runId);
       reads[runId] = (reads[runId] ?? 0) + 1;
       const done = !c.busy || reads[runId] > c.busy;
       const attempt = 1 + (c.attemptBehind && reads[runId] <= c.attemptBehind ? 1 : 0);
@@ -404,43 +394,24 @@ test('rerun keeps a trusted guard result on the head', async () => {
       latestReviews: { nodes: latestReviewAt ? [{ submittedAt: latestReviewAt }] : [] },
       comments: { nodes: commentPages[0], pageInfo: { hasNextPage: commentPages.length > 1, endCursor: 'p1' } },
       timelineItems: { nodes: [] },
-      commits: { nodes: [{ commit: { oid: prHead, checkSuites: { nodes: checks.filter(c => !c.app).map(c => ({
+      commits: { nodes: [{ commit: { oid: prHead, checkSuites: { nodes: checks.filter(c => !c.app && !c.posted).map(c => ({
         workflowRun: c.run ? { event: runs[c.run].event, file: { path: runs[c.run].path } } : null,
-        checkRuns: { nodes: [{ status: c.busy ? 'IN_PROGRESS' : 'COMPLETED', startedAt, externalId: c.posted ? 'self-merge-guard-posted' : null }] },
+        checkRuns: { nodes: [{ status: c.busy ? 'IN_PROGRESS' : 'COMPLETED', startedAt }] },
       })) } } }] },
     };
     const github = {
       rest: {
-        pulls: {
-          list: () => {}, listReviews: () => {}, listFiles: () => {},
-          get: async () => ({ data: { user: { login: 'Seluj78' }, title: 'fix: x', labels: [{ name: 'self-merge' }],
-            head: { sha: ++reads.pr > movesAfter ? old : prHead }, changed_files: 1 } }),
-        },
+        pulls: { list: () => {} },
         repos: {
-          getCollaboratorPermissionLevel: async () => ({ data: { permission: 'write' } }),
           listCommits: async ({ sha, path: file }) => {
+            // Each guard input read advances the clock, to reach the sweep deadline.
             clock += slowReads;
             assert.equal(sha, main);
             const date = file.endsWith('CODEOWNERS') ? '2026-11-01T00:00:00Z' : codeChangedAt;
             return { data: [{ commit: { committer: { date } } }] };
           },
         },
-        checks: {
-          listForRef: () => {},
-          create: async args => {
-            assert.equal(args.head_sha, head);
-            assert.equal(args.external_id, 'self-merge-guard-posted');
-            assert.ok(Date.parse(args.started_at) <= Date.now(), 'started_at');
-            posts.push(args.conclusion);
-            created = true;
-            return { data: { id: 999 } };
-          },
-          update: async args => {
-            assert.equal(args.check_run_id, 999);
-            assert.match(args.output.summary, /Copied from a newer evaluation: https:\/\/x\/\d+/);
-            updates.push(args.conclusion);
-          },
-        },
+        checks: { listForRef: () => {} },
         actions: {
           getJobForWorkflowRun: async ({ job_id }) => {
             const c = byJob(job_id);
@@ -461,31 +432,15 @@ test('rerun keeps a trusted guard result on the head', async () => {
       },
       paginate: async (fn, args) => {
         if (fn === github.rest.pulls.list) return [{ number: 1, head: { sha: prHead } }];
-        if (fn === github.rest.pulls.listFiles) return [{ filename: 'src/main.rs' }];
-        if (fn === github.rest.pulls.listReviews) return approved ? [review('alice', 'APPROVED')] : [];
-        assert.equal(args.ref, head);
-        assert.equal(args.check_name, 'Self-merge guard');
-        assert.equal(args.filter, 'all');
-        return listed().map(c => {
-          statusReads[c.id] = (statusReads[c.id] ?? 0) + 1;
-          return { id: c.id, app: { slug: c.app ?? 'github-actions' },
-            external_id: c.posted ? 'self-merge-guard-posted' : 'job',
-            started_at: c.started ?? (c.newer ? '2999-01-01T00:00:00Z' : '2000-01-01T00:00:00Z'),
-            status: statusReads[c.id] > (c.running ?? 0) ? 'completed' : 'in_progress',
-            conclusion: c.conclusion ?? 'failure', html_url: `https://x/${c.id}`,
-            output: { title: c.posted ? 'Self-merge guard satisfied' : null, summary: c.posted ? 'fresh' : null } };
-        });
+        assert.deepEqual([args.ref, args.check_name, args.filter], [head, 'Self-merge guard', 'all']);
+        return checks.map(c => ({ id: c.id, app: { slug: c.app ?? 'github-actions' },
+          external_id: c.posted ? 'self-merge-guard-posted' : 'job', started_at: c.started ?? '2000-01-01T00:00:00Z' }));
       },
       graphql: async (query, { cursor }) => {
         if (query.includes('comments(first: 100, after')) {
-          const body = query.includes('body');
-          assert.equal(cursor, body ? null : 'p1');
-          const nodes = body ? [] : commentPages.slice(1).flat();
-          return { repository: { pullRequest: { comments: { nodes, pageInfo: { hasNextPage: false } } } } };
-        }
-        if (query.includes('reviewThreads')) {
-          return { repository: { pullRequest: { reviewDecision: approved ? 'APPROVED' : 'REVIEW_REQUIRED',
-            reviewThreads: { nodes: [], pageInfo: { hasNextPage: false } } } } };
+          assert.equal(cursor, 'p1');
+          return { repository: { pullRequest: { comments: { nodes: commentPages.slice(1).flat(),
+            pageInfo: { hasNextPage: false } } } } };
         }
         if (query.includes('pullRequests(')) {
           return { repository: { pullRequests: { nodes: [prNode], pageInfo: { hasNextPage: false } } } };
@@ -500,17 +455,18 @@ test('rerun keeps a trusted guard result on the head', async () => {
           labels: labels.map(l => ({ name: l })) } : undefined,
       } };
     await guard.rerun({
-      github, context, codeowners,
-      core: { info() {}, setFailed: m => { failure = m; },
+      github, context,
+      core: { info: m => { notes += `${m}\n`; }, warning: m => warnings.push(m), setFailed: m => { failure = m; },
         summary: { addHeading() { return this; }, addList(items) { summary = items; return this; }, async write() {} } },
       sleep: async ms => { slept++; clock += ms; }, now: () => clock,
     }).catch(error => { failure = error.message; });
     assert.deepEqual(rerunJobs, rerun, name);
-    assert.deepEqual(posts, posted, name);
-    assert.deepEqual(updates, updated, name);
     if (summary) assert.match(failure, /Sweep failed/, name);
     if (failed) assert.match(failure ?? '', failed, name);
     else assert.equal(failure, null, name);
+    if (warned) assert.match(warnings.join('\n'), warned, name);
+    else assert.deepEqual(warnings, [], name);
+    if (noted) assert.match(notes, noted, name);
     if (!failed) assert.equal(slept, polls, name);
   }
 });

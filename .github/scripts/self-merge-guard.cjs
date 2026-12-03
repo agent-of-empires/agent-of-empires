@@ -31,8 +31,6 @@ const GUARDED_PATHS = ['.github/workflows/self-merge-guard', '.github/scripts/se
 const SUPPLY_CHAIN_FILES = ['Cargo.toml', 'Cargo.lock', 'flake.lock'];
 const RELAY_NAME = 'Self-merge guard relay';
 const ACTIONS_APP_ID = 15368;
-// Marks results the rerun workflow posts for heads without a guard job.
-const POSTED_ID = 'self-merge-guard-posted';
 const RERUN_DEADLINE_MS = 4 * 60 * 1000;
 const RERUN_POLL_MS = 10 * 1000;
 // A sweep stops starting refreshes past this, under the job's 10-minute limit.
@@ -244,10 +242,9 @@ async function run({ github, context, core, codeowners = readCodeowners() }) {
   }
 }
 
-// A guard result this workflow trusts: one `post` wrote, or a
-// pull_request_target job of the guard workflow.
-const trusted = ({ externalId, path, event }) =>
-  externalId === POSTED_ID || (path === WORKFLOW_PATH && event === 'pull_request_target');
+// A guard result this workflow trusts: a pull_request_target job of the guard
+// workflow, which runs the default branch's code.
+const trusted = ({ path, event }) => path === WORKFLOW_PATH && event === 'pull_request_target';
 
 // Whether an open PR needs a fresh guard result: no trusted one on its head,
 // or every one started before the guard inputs last changed, or before its
@@ -272,7 +269,7 @@ const PR_FIELDS = `
   commits(last: 1) { nodes { commit { oid
     checkSuites(first: 50, filterBy: { appId: ${ACTIONS_APP_ID} }) { nodes {
       workflowRun { event file { path } }
-      checkRuns(last: 1, filterBy: { checkName: "${CHECK_NAME}" }) { nodes { status startedAt externalId } }
+      checkRuns(last: 1, filterBy: { checkName: "${CHECK_NAME}" }) { nodes { status startedAt } }
     } }
   } } }`;
 
@@ -322,18 +319,14 @@ async function openPrFacts(github, context) {
   return facts;
 }
 
-// The `trusted` guard result on `sha` that started last, so read the newest
-// state, of those that started after `since` when given. A posted result
-// starts when its evaluation does; a job when its run does.
-async function trustedGuard(github, context, sha, since = null) {
+// The `trusted` guard job on `sha` that started last, so read the newest state.
+async function trustedGuard(github, context, sha) {
   const checks = await github.paginate(github.rest.checks.listForRef, {
     ...context.repo, ref: sha, check_name: CHECK_NAME, filter: 'all', per_page: 100,
   });
   const start = c => Date.parse(c.started_at) || 0;
   for (const check of checks.sort((a, b) => start(b) - start(a) || b.id - a.id)) {
     if (check.app?.slug !== 'github-actions') continue;
-    if (since && !(start(check) > Date.parse(since))) continue;
-    if (trusted({ externalId: check.external_id })) return { posted: check, check };
     // An Actions job's id is its check run's id.
     let job;
     try {
@@ -343,68 +336,22 @@ async function trustedGuard(github, context, sha, since = null) {
       throw error;
     }
     const { data: run } = await github.rest.actions.getWorkflowRun({ ...context.repo, run_id: job.run_id });
-    if (trusted(run)) return { job, run, check };
+    if (trusted(run)) return { job, run };
   }
   return {};
 }
 
-// Publishes a trusted result for a head no guard job has run on, such as a
-// PR opened before the guard existed. GitHub may attach a GITHUB_TOKEN check
-// run to any Actions check suite on the head, and required checks read only
-// each workflow's latest suite, so a head with a guard run is re-run instead.
-// Refreshes in other concurrency groups can post for the same head in any
-// order, and GitHub shows the last one created. So after creating, a post
-// that finds a result which started later takes on its verdict: whichever
-// lands last, it carries the freshest evaluation's.
-async function post({ github, context, core, number, sha, codeowners, sleep, now, deadline }) {
-  // Before the reads, so a review landing mid-check makes the result stale.
-  const startedAt = new Date().toISOString();
-  const { pr, failures, lane } = await check(github, context, number, codeowners);
-  // Re-read so a push during the reads cannot pin this result to `sha`.
-  if (pr.head.sha !== sha ||
-    (await github.rest.pulls.get({ ...context.repo, pull_number: number })).data.head.sha !== sha) {
-    core.info(`PR #${number} moved past ${sha}; its push runs the guard.`);
-    return;
-  }
-  if ((await trustedGuard(github, context, sha, startedAt)).check) {
-    core.info(`A newer ${CHECK_NAME} result exists for #${number} at ${sha}.`);
-    return;
-  }
-  const { data: own } = await github.rest.checks.create({
-    ...context.repo,
-    name: CHECK_NAME,
-    head_sha: sha,
-    external_id: POSTED_ID,
-    started_at: startedAt,
-    status: 'completed',
-    conclusion: failures.length ? 'failure' : 'success',
-    output: failures.length
-      ? { title: `${CHECK_NAME} not satisfied`, summary: failures.map(f => `- ${f}`).join('\n') }
-      : { title: `${CHECK_NAME} satisfied`, summary: lane
-        ? 'Evaluated by the self-merge guard rerun workflow.'
-        : 'Not in the self-merge lane; ordinary review rules apply.' },
-  });
-  core.info(`Posted ${CHECK_NAME} for #${number} at ${sha}.`);
-  for (;;) {
-    const { check: newer } = await trustedGuard(github, context, sha, startedAt);
-    if (!newer) return;
-    if (newer.status === 'completed') {
-      await github.rest.checks.update({
-        ...context.repo,
-        check_run_id: own.id,
-        conclusion: newer.conclusion,
-        output: {
-          title: newer.output?.title || `${CHECK_NAME} ${newer.conclusion === 'success' ? 'satisfied' : 'not satisfied'}`,
-          summary: `${newer.output?.summary ?? ''}\n\nCopied from a newer evaluation: ${newer.html_url}`.trim(),
-        },
-      });
-      core.info(`Took the verdict of newer result ${newer.id} for #${number} at ${sha}.`);
-      return;
-    }
-    if (now() >= deadline) {
-      throw new Error(`newer guard result ${newer.id} for #${number} did not finish; run this workflow again`);
-    }
-    await sleep(RERUN_POLL_MS);
+// A head no refresh can help until a PR event starts a new guard run.
+const stuck = reason => Object.assign(
+  new Error(`${reason}; edit the PR or push to start a new guard run`), { stuck: true });
+
+// Reports a `stuck` head as a warning: only a PR event can help it.
+async function warnIfStuck(core, refreshing) {
+  try {
+    await refreshing;
+  } catch (error) {
+    if (!error.stuck) throw error;
+    core.warning(error.message);
   }
 }
 
@@ -413,17 +360,15 @@ async function post({ github, context, core, number, sha, codeowners, sleep, now
 // re-runs while the run is open or of a superseded attempt, so with `wait`
 // this polls until the newest trusted job can be re-run, and fails if it
 // cannot by the deadline; without it, a busy run is left to the next sweep.
-// Any other refusal, such as a run past the re-run age or count limit, is
-// final, so a result is posted instead.
-async function refresh(opts) {
-  const { github, context, core, number, sha, wait, now, sleep, end = Infinity } = opts;
+// It never creates a check run itself: GitHub can attach a GITHUB_TOKEN check
+// run to an older Actions suite, which required checks do not read. So a head
+// with no trusted job, or one GitHub will not re-run (past its age or attempt
+// limit), is `stuck` until a PR event starts a new guard run.
+async function refresh({ github, context, core, number, sha, wait, now, sleep, end = Infinity }) {
   const deadline = Math.min(now() + RERUN_DEADLINE_MS, end);
   for (;;) {
     const { job, run } = await trustedGuard(github, context, sha);
-    if (!job) {
-      await post({ ...opts, deadline });
-      return;
-    }
+    if (!job) throw stuck(`#${number} has no guard job at ${sha} to re-run`);
     if (run.status === 'completed' && job.run_attempt === run.run_attempt) {
       try {
         await github.rest.actions.reRunJobForWorkflowRun({ ...context.repo, job_id: job.id });
@@ -432,8 +377,7 @@ async function refresh(opts) {
       } catch (error) {
         if (!/current attempt|already running|in progress/i.test(error.message)) {
           if (![403, 422].includes(error.status)) throw error;
-          await post({ ...opts, deadline });
-          return;
+          throw stuck(`GitHub will not re-run guard job ${job.id} for #${number}: ${error.message}`);
         }
       }
     }
@@ -470,9 +414,8 @@ async function guardChangedAt(github, context) {
 // the sweep refreshes only heads `needsGuard` selects. A manual run also
 // refreshes every open lane PR, since resolving a thread changes no time it
 // reads.
-async function rerun({ github, context, core, codeowners = readCodeowners(),
-  sleep = ms => new Promise(r => setTimeout(r, ms)), now = Date.now }) {
-  const opts = { github, context, core, codeowners, sleep, now };
+async function rerun({ github, context, core, sleep = ms => new Promise(r => setTimeout(r, ms)), now = Date.now }) {
+  const opts = { github, context, core, sleep, now };
   const end = now() + SWEEP_BUDGET_MS;
   const { issue } = context.payload;
   // Only the lane reads CodeRabbit's summary.
@@ -487,7 +430,7 @@ async function rerun({ github, context, core, codeowners = readCodeowners(),
       core.info(`#${issue.number} has a current guard result at ${facts.headRefOid}.`);
       return;
     }
-    await refresh({ ...opts, number: issue.number, sha: facts.headRefOid, wait: true });
+    await warnIfStuck(core, refresh({ ...opts, number: issue.number, sha: facts.headRefOid, wait: true }));
     return;
   }
   if (context.eventName === 'schedule' || context.eventName === 'workflow_dispatch') {
@@ -506,7 +449,10 @@ async function rerun({ github, context, core, codeowners = readCodeowners(),
       try {
         await refresh({ ...opts, number: facts.number, sha: facts.headRefOid, wait: forced, end });
       } catch (error) {
-        errors.push(`#${facts.number}: ${error.message}`);
+        // The scheduled sweep would report a stuck head every run; the PR
+        // itself already shows its stale or missing result.
+        if (error.stuck && !forced) core.info(error.message);
+        else errors.push(`#${facts.number}: ${error.message}`);
       }
     }
     if (errors.length) {
@@ -525,7 +471,7 @@ async function rerun({ github, context, core, codeowners = readCodeowners(),
       core.info(`#${number} has a current guard result at ${sha}.`);
       continue;
     }
-    await refresh({ ...opts, number, sha, wait: true });
+    await warnIfStuck(core, refresh({ ...opts, number, sha, wait: true }));
   }
 }
 

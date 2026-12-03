@@ -22,7 +22,7 @@ on:
 permissions:
   contents: read
   actions: write
-  checks: write
+  checks: read
   pull-requests: read
 
 jobs:
@@ -46,7 +46,8 @@ jobs:
     # pending run; a fork PR's workflow_run lists no PR, so its head stands
     # in. The sweep and manual runs get their own groups. Job level, so runs
     # that skip the job never cancel a pending one. Across groups, refresh()
-    # waits for a busy guard run and post() yields to a newer result.
+    # waits for a busy guard run; re-runs of one job never overlap, so the
+    # last one read the newest state.
     concurrency:
       group: >-
         self-merge-guard-rerun-${{ github.event.issue.number ||
@@ -62,7 +63,6 @@ jobs:
           sparse-checkout-cone-mode: false
           sparse-checkout: |
             /.github/scripts/
-            /.github/CODEOWNERS
       - uses: actions/github-script@v9.0.0
         with:
           script: |

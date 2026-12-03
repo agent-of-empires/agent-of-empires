@@ -30,8 +30,8 @@ belongs to the `protected` or `release` team, is the root `Cargo.toml`,
 `Cargo.lock` or `flake.lock`, or configures CI, the guard or a review bot. For a
 labeled PR the check lists what is missing. CodeRabbit posts no review when an
 incremental review finds nothing, so its own summary comment naming the head
-counts as its review; past its follow-up commit cap, comment `@coderabbitai
-review`. Tessl is advisory: only its open threads block.
+counts as its review; past its follow-up commit cap, comment
+`@coderabbitai review`. Tessl is advisory: only its open threads block.
 
 For every other PR the check passes and says nothing about review: the
 code-owner rule above applies, whoever merges it. Two exceptions fail the check
@@ -45,7 +45,8 @@ and the merge queue rejects it without that approval.
 Resolving a thread fires no event, so after resolving the last one, run the
 `Self-merge guard rerun` workflow by hand on `main` (other branches skip it):
 it re-checks every open labeled PR. Editing the PR or submitting a review also
-refreshes the check.
+refreshes the check. A refresh re-runs the head's guard job; if the head has
+none, or GitHub will no longer re-run it, edit the PR or push to start one.
 
 The rulesets are versioned in [`.github/rulesets/`](.github/rulesets/).
 Required checks live in `main-ci-and-queue.json` because @Seluj78 bypasses
