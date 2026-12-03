@@ -496,7 +496,7 @@ impl Instance {
             .map(|(container, _)| container)
     }
 
-    /// A Structured session refuses to replace a container with one whose
+    /// A Structured session refuses to replace or create a container whose
     /// workspace mount is not the project; a Terminal session does not.
     pub(crate) fn ensure_container_with_hook_in(
         &mut self,
@@ -578,6 +578,9 @@ impl Instance {
                 );
                 if self.terminal_destination_preflight && container.is_running()? {
                     return Err(DestinationContainerDeferred.into());
+                }
+                if acp_workspace_guard {
+                    self.ensure_planned_mount_is_project(&launch_config)?;
                 }
                 checkpoint()?;
                 container.remove(true)?;
@@ -695,6 +698,9 @@ impl Instance {
         let mut recreate = false;
         if container.exists()? {
             if container.sandbox_store_generation_matches()? == Some(false) {
+                if acp_workspace_guard {
+                    self.ensure_planned_mount_is_project(&launch_config)?;
+                }
                 checkpoint()?;
                 container.remove(false)?;
             } else {
@@ -807,6 +813,9 @@ impl Instance {
         // container lands in its session's slice.
         config.cgroup_parent =
             crate::process::systemd::slice_for(store.storage().profile(), &self.id);
+        if acp_workspace_guard {
+            self.ensure_config_mounts_project(&config)?;
+        }
         // Still the workdir the *previous* container was created with; the pin below
         // is what moves it forward.
         let stranded = container_config::stranded_named_ignore_volumes(
@@ -1709,7 +1718,8 @@ impl Instance {
     /// absent or unreadable still counts. An unknown mount (a legacy or unlabeled
     /// container) is not a conflict. A stopped container nothing here replaces depends
     /// on the built config (shared credentials), so
-    /// [`Self::ensure_container_with_hook_in`] checks it where it reuses or removes.
+    /// [`Self::ensure_container_with_hook_in`] checks it where it reuses, removes or
+    /// creates, so a refusal changes nothing.
     pub(crate) fn ensure_workspace_mount_is_project(
         &self,
         store: &dyn SessionStore,
@@ -1726,13 +1736,6 @@ impl Instance {
             launch_config.global.sandbox.container_runtime.into(),
         );
         let exists = container.exists()?;
-        let planned = || {
-            container_config::planned_workspace_mounts(
-                &self.project_path,
-                self.workspace_info.as_ref(),
-                &launch_config.sandbox().extra_volumes,
-            )
-        };
         // A replacement discards the old container, so its planned mount decides.
         let replaced = replacing
             || (exists
@@ -1753,12 +1756,29 @@ impl Instance {
         };
         let mounted = match inspected {
             Some(inspected) => self.inspected_workspace_source(&container, &inspected),
-            None => {
-                let (volumes, working_dir) = planned()?;
-                Self::workspace_mount_source(&volumes, &working_dir)
-            }
+            None => self.planned_workspace_source(&launch_config)?,
         };
         self.ensure_mount_source_is_project(mounted)
+    }
+
+    /// Where the workspace would be mounted by a create. Prepares nothing.
+    fn planned_workspace_source(
+        &self,
+        launch_config: &crate::session::LaunchConfig,
+    ) -> Result<Option<std::path::PathBuf>> {
+        let (volumes, working_dir) = container_config::planned_workspace_mounts(
+            &self.project_path,
+            self.workspace_info.as_ref(),
+            &launch_config.sandbox().extra_volumes,
+        )?;
+        Ok(Self::workspace_mount_source(&volumes, &working_dir))
+    }
+
+    fn ensure_planned_mount_is_project(
+        &self,
+        launch_config: &crate::session::LaunchConfig,
+    ) -> Result<()> {
+        self.ensure_mount_source_is_project(self.planned_workspace_source(launch_config)?)
     }
 
     /// Where an existing container mounts the workspace, at the workdir it runs with.
