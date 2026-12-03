@@ -104,6 +104,15 @@ fn a_profile_default_tool_beats_the_global_one() {
     assert_eq!(dialog.available_tools[dialog.tool_index], "opencode");
 }
 
+/// A suggestion with an empty prompt and no source text: just the Prompt row.
+fn suggested_dialog() -> NewSessionDialog {
+    let mut dialog = single_tool_dialog();
+    let mut origin = github_origin();
+    origin.source_text = None;
+    dialog.set_suggestion(String::new(), origin);
+    dialog
+}
+
 fn github_origin() -> super::PromptOrigin {
     super::PromptOrigin {
         provider: "GitHub".to_string(),
@@ -150,19 +159,39 @@ fn a_suggested_prompt_is_one_attributed_line_edited_with_ctrl_o() {
     );
 }
 
-/// The Prompt row has focus on open and edits the same text as the Ctrl+O editor.
+/// A plain session opens on Path with no Prompt row; its ask comes once it runs.
+#[test]
+fn a_plain_dialog_has_no_prompt_row() {
+    let mut dialog = single_tool_dialog();
+    assert_eq!(dialog.field_indices().prompt, FieldIndices::ABSENT);
+    assert_eq!(dialog.focused_field, dialog.field_indices().path);
+    let screen = screen_of(&mut dialog, 100, 40);
+    for absent in ["From ", "Prompt", "Ctrl+O"] {
+        assert!(!screen.contains(absent), "{absent:?}: {screen}");
+    }
+    dialog.handle_key(ctrl_key(KeyCode::Char('o')));
+    assert!(!dialog.prompt_editor);
+    assert_eq!(
+        submitted(dialog.handle_key(key(KeyCode::Enter))).initial_prompt,
+        None
+    );
+
+    dialog.handle_key(key(KeyCode::Char('?')));
+    assert!(dialog.show_help);
+    assert!(!screen_of(&mut dialog, 100, 40).contains("Prompt"));
+}
+
+/// A suggestion's Prompt row has focus on open and edits the same text as the Ctrl+O editor.
 #[test]
 fn the_prompt_row_and_the_ctrl_o_editor_edit_one_prompt() {
-    let mut dialog = single_tool_dialog();
+    let mut dialog = suggested_dialog();
     assert_eq!(dialog.focused_field, dialog.field_indices().prompt);
     assert_eq!(
         submitted(dialog.handle_key(key(KeyCode::Enter))).initial_prompt,
         None,
         "an empty prompt is omitted"
     );
-    let screen = screen_of(&mut dialog, 100, 40);
-    assert!(!screen.contains("From "), "no source without a suggestion");
-    assert!(screen.contains("Ctrl+O long prompt"), "{screen}");
+    assert!(screen_of(&mut dialog, 100, 40).contains("Ctrl+O long prompt"));
 
     type_str(&mut dialog, "fix the build?");
     assert!(!dialog.show_help, "? is text on the Prompt row");
@@ -194,7 +223,7 @@ fn the_agent_row_warns_when_the_prompt_would_go_unsent() {
         ("my-wrapper --flag", "fix it", true),
         ("bash", "", false),
     ] {
-        let mut dialog = single_tool_dialog();
+        let mut dialog = suggested_dialog();
         dialog.command_override = Input::new(command.to_string());
         type_str(&mut dialog, prompt);
         let screen = screen_of(&mut dialog, 120, 40);
@@ -206,7 +235,7 @@ fn the_agent_row_warns_when_the_prompt_would_go_unsent() {
     }
     // The focused Agent row's hints never crowd it out.
     let mut dialog = multi_tool_dialog();
-    type_str(&mut dialog, "fix it");
+    dialog.set_suggestion("fix it".to_string(), github_origin());
     dialog.command_override = Input::new("bash".to_string());
     focus(&mut dialog, |f| f.tool);
     let screen = screen_of(&mut dialog, 120, 40);
@@ -216,7 +245,7 @@ fn the_agent_row_warns_when_the_prompt_would_go_unsent() {
 #[test]
 fn a_pasted_prompt_keeps_its_newlines_but_other_fields_stay_single_line() {
     for editor in [false, true] {
-        let mut dialog = single_tool_dialog();
+        let mut dialog = suggested_dialog();
         if editor {
             dialog.handle_key(ctrl_key(KeyCode::Char('o')));
         }
@@ -394,57 +423,63 @@ fn focused_row(dialog: &NewSessionDialog) -> &'static str {
     .map_or("none", |(name, _)| name)
 }
 
-/// Prompt, Path and Agent lead and More options folds the rest. Sub-options live in Ctrl+P
-/// overlays, so turning worktree or sandbox on adds no stop.
+/// Path and Agent lead, after a suggestion's Prompt, and More options folds the rest.
+/// Sub-options live in Ctrl+P overlays, so turning worktree or sandbox on adds no stop.
 #[test]
 fn tab_walks_the_visible_rows_in_both_directions() {
-    // (tools, container runtime, worktree on, unfolded, rows after Prompt in Tab order)
-    let cases: &[(&[&str], bool, bool, bool, &[&str])] = &[
+    // (tools, suggested, container runtime, worktree on, unfolded, Tab order from the first row)
+    type Case<'a> = (&'a [&'a str], bool, bool, bool, bool, &'a [&'a str]);
+    let cases: &[Case] = &[
+        (&["claude"], false, false, false, false, &["path", "more"]),
         (
             &["claude"],
             false,
             false,
-            false,
-            &["path", "more", "prompt"],
-        ),
-        (
-            &["claude"],
-            false,
             true,
             true,
-            &[
-                "path", "more", "title", "yolo", "aoe", "worktree", "group", "prompt",
-            ],
+            &["path", "more", "title", "yolo", "aoe", "worktree", "group"],
         ),
         (
             &["claude", "opencode"],
             false,
             false,
             false,
-            &["path", "tool", "more", "prompt"],
+            false,
+            &["path", "tool", "more"],
         ),
         (
             &["claude", "opencode"],
+            false,
             true,
             false,
             true,
             &[
                 "path", "tool", "more", "title", "yolo", "aoe", "worktree", "sandbox", "group",
-                "prompt",
             ],
         ),
+        (
+            &["claude", "opencode"],
+            true,
+            false,
+            false,
+            false,
+            &["prompt", "path", "tool", "issue", "more"],
+        ),
     ];
-    for (tools, docker, worktree, unfolded, order) in cases {
+    for (tools, suggested, docker, worktree, unfolded, order) in cases {
         let fresh = || {
             let mut dialog = NewSessionDialog::new_with_tools(tools.to_vec(), TEST_PATH.into());
+            if *suggested {
+                dialog.set_suggestion("Review".to_string(), github_origin());
+            }
             dialog.docker_available = *docker;
             dialog.worktree_enabled = *worktree;
             dialog.more_options = *unfolded;
             dialog
         };
         let mut dialog = fresh();
-        assert_eq!(focused_row(&dialog), "prompt");
-        for expected in order.iter() {
+        assert_eq!(focused_row(&dialog), order[0]);
+        for expected in order.iter().skip(1).chain(&order[..1]) {
             dialog.handle_key(key(KeyCode::Tab));
             assert_eq!(
                 focused_row(&dialog),
@@ -453,7 +488,7 @@ fn tab_walks_the_visible_rows_in_both_directions() {
             );
         }
         let mut dialog = fresh();
-        for expected in order.iter().rev().skip(1).chain(["prompt"].iter()) {
+        for expected in order.iter().rev() {
             dialog.handle_key(shift_key(KeyCode::BackTab));
             assert_eq!(
                 focused_row(&dialog),
@@ -584,12 +619,6 @@ fn text_keys_edit_the_focused_field() {
     type Pick = fn(&FieldIndices) -> usize;
     type Read = fn(&NewSessionDialog) -> String;
     let cases: &[(Pick, &str, &str, Read)] = &[
-        (
-            |f| f.prompt,
-            "Hi? ok",
-            "Hi? ok",
-            |d| d.prompt.value().to_string(),
-        ),
         (|f| f.title, "Hi", "Hi", |d| d.title.value().to_string()),
         (|f| f.path, "/a", "./a", |d| d.path.value().to_string()),
         (|f| f.group, "work", "work", |d| d.group.value().to_string()),
@@ -1536,8 +1565,8 @@ fn moving_between_repos_that_map_the_agent_differently_refreshes_its_lock_and_vi
             d.handle_key(key(KeyCode::BackTab));
             assert_eq!(
                 d.focused_field,
-                d.field_indices().prompt,
-                "BackTab moves to Prompt"
+                d.field_indices().group,
+                "BackTab wraps to Group"
             );
         }),
         ("scratch", |d, _| {
@@ -3308,5 +3337,5 @@ fn the_next_dialog_opens_on_the_last_launched_agent_and_the_chosen_fold() {
     let next = open();
     assert_eq!(next.selected_tool(), "codex");
     assert!(next.more_options);
-    assert_eq!(next.focused_field, next.field_indices().prompt);
+    assert_eq!(next.focused_field, next.field_indices().path);
 }
