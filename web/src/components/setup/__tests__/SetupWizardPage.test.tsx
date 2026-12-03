@@ -283,9 +283,11 @@ it("a failed telemetry read hides the line and Next sends no answer", async () =
     }),
   );
   renderPage(status(["agents"]), "/setup?step=agents");
-  fireEvent.click(await enabled("Next"));
+  // Next waits for the read, so once it is enabled the read has failed.
+  const next = await enabled("Next");
+  expect(screen.queryByLabelText(/usage counts/i)).toBeNull();
+  fireEvent.click(next);
   await screen.findByRole("heading", { name: "Folder" });
-  expect(screen.queryByRole("checkbox")).toBeNull();
   expect(consent).toEqual([]);
 });
 

@@ -253,7 +253,11 @@ export function SetupWizardPage({ status, profile, refresh, onLeave }: Props) {
   const done = configuredCount(steps);
   const percent = Math.round((done / steps.length) * 100);
   const needsMachine = step.key === "agents";
-  const blocked = (step.required && !step.configured) || (needsMachine && machine === null);
+  // Next answers the usage-counts line, so it waits for the saved answer to load.
+  const blocked =
+    (step.required && !step.configured) ||
+    (needsMachine && machine === null) ||
+    (step.key === "agents" && telemetry === "loading");
   const info = SETUP_STEP_INFO[step.key];
   const values = (section: string) => machine?.[section] ?? {};
 

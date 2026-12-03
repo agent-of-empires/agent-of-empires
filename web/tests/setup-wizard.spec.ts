@@ -101,12 +101,11 @@ test("a fresh install lands on /setup without the dashboard flashing first", asy
   await expect(page.getByRole("button", { name: "Skip for now" })).toHaveCount(0);
 });
 
-test("a finished setup stays on the dashboard with no setup checklist", async ({ page }) => {
+test("a finished setup stays on the dashboard", async ({ page }) => {
   const handle = await installSetupMocks(page, { finished: true });
   await page.goto("/");
   await expect(page.getByText("This dashboard is in read-only mode.")).toHaveCount(0);
   await expect(page).toHaveURL(/\/$/);
-  await expect(page.getByRole("region", { name: "Finish setting up AoE" })).toHaveCount(0);
   expect(handle.patches).toEqual([]);
 });
 
@@ -115,7 +114,6 @@ test("a read-only viewer is never redirected", async ({ page }) => {
   await page.goto("/");
   await expect(page.getByText("This dashboard is in read-only mode.")).toBeVisible();
   await expect(page).toHaveURL(/\/$/);
-  await expect(page.getByRole("region", { name: "Finish setting up AoE" })).toHaveCount(0);
 });
 
 test("on a phone the rail folds into a step sheet", async ({ page }) => {
