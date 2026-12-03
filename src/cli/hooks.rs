@@ -40,8 +40,8 @@ fn print_status(profile: &str) -> Result<()> {
         println!("Agent hooks: approved for this installation");
     } else {
         println!("Agent hooks: not approved");
-        println!("  Run `aoe hooks approve` to let AoE write them, or accept the");
-        println!("  dialog the TUI shows when you create a host session.");
+        println!("  Run `aoe hooks approve`, answer the `aoe serve` prompt, or click Allow");
+        println!("  in the TUI or web dashboard when a launch asks.");
     }
     print_disclosure(profile);
     Ok(())
@@ -61,6 +61,57 @@ fn approve(profile: &str) -> Result<()> {
     })?;
     println!();
     println!("✓ Agent hooks approved for this installation");
+    Ok(())
+}
+
+/// Built-in, custom and plugin-declared agents, once each.
+fn tool_names<'a>(
+    config: &'a crate::session::config::Config,
+    declared_tools: &'a [String],
+) -> Vec<&'a str> {
+    let mut names = crate::agents::agent_names();
+    names.extend(config.session.custom_agents.keys().map(String::as_str));
+    names.extend(declared_tools.iter().map(String::as_str));
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
+/// Whether any agent this profile can launch would get hooks written.
+fn installs_hooks(profile: &str) -> bool {
+    let profile = crate::session::config::effective_profile(profile);
+    let config = crate::session::config::profile_config::resolve_config_or_warn(&profile);
+    let declared_tools =
+        crate::plugin::agent_integration::hook_declaring_tools(&crate::plugin::registry());
+    collect_disclosures(&config, tool_names(&config, &declared_tools))
+        .0
+        .iter()
+        .any(|(_, disclosure)| !disclosure.settings_paths.is_empty())
+}
+
+/// Asks once in an interactive `aoe serve`, so a dashboard launch never stops on
+/// unapproved hooks. Enter accepts; end of input declines, and the web can still approve later.
+pub fn offer_approval(profile: &str) -> Result<()> {
+    use std::io::{BufRead, IsTerminal, Write};
+    if !std::io::stdin().is_terminal() || approved()? || !installs_hooks(profile) {
+        return Ok(());
+    }
+    print!(
+        "Let aoe add status hooks to your agents' settings so it can tell when a session \
+         needs you? (`aoe hooks status` lists the files) [Y/n] "
+    );
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    if std::io::stdin().lock().read_line(&mut answer)? == 0 {
+        println!();
+        return Ok(());
+    }
+    if matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "" | "y" | "yes"
+    ) {
+        update_app_state(|state| state.has_acknowledged_agent_hooks = true)?;
+    }
     Ok(())
 }
 
@@ -111,13 +162,8 @@ fn print_disclosure(profile: &str) {
     let config = crate::session::config::profile_config::resolve_config_or_warn(&profile);
     let declared_tools =
         crate::plugin::agent_integration::hook_declaring_tools(&crate::plugin::registry());
-    let mut tool_names = crate::agents::agent_names();
-    tool_names.extend(config.session.custom_agents.keys().map(String::as_str));
-    tool_names.extend(declared_tools.iter().map(String::as_str));
-    tool_names.sort_unstable();
-    tool_names.dedup();
-
-    let (disclosures, unresolved) = collect_disclosures(&config, tool_names);
+    let (disclosures, unresolved) =
+        collect_disclosures(&config, tool_names(&config, &declared_tools));
 
     let status_hooks_active = disclosures
         .iter()
