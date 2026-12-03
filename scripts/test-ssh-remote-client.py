@@ -150,7 +150,7 @@ if pid == 0:
         "COPY_CAPTURE": str(root / "copied"), "WAYLAND_DISPLAY": "fixture", "HOME": str(root),
         "XDG_CONFIG_HOME": str(root / "config"), "TERM": "xterm-256color", "TMPDIR": str(root)})
     os.environ.pop("AOE_DAEMON_URL", None)
-    os.execv(str(binary), [str(binary), "--remote", "fixture-host"])
+    os.execv(str(binary), [str(binary), "--remote", "fixture-host", "--remote-picker"])
 fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
 output = bytearray()
 stopped = threading.Event()

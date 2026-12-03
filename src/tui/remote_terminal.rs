@@ -130,6 +130,15 @@ async fn upload_image(
     id: &str,
     bytes: Vec<u8>,
 ) -> Result<()> {
+    let path = upload_image_path(client, id, bytes).await?;
+    control(socket, paste(path)).await
+}
+
+pub(super) async fn upload_image_path(
+    client: &crate::acp::client::HttpClient,
+    id: &str,
+    bytes: Vec<u8>,
+) -> Result<String> {
     anyhow::ensure!(
         bytes.len() <= 5 * 1024 * 1024,
         "image exceeds the 5 MiB upload limit"
@@ -142,7 +151,7 @@ async fn upload_image(
             Some(body),
         )
         .await?;
-    control(socket, paste(image_path(&value)?)).await
+    image_path(&value)
 }
 
 #[derive(Default)]

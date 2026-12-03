@@ -143,6 +143,10 @@ impl HomeView {
         &self,
         session_id: &str,
     ) -> Option<crate::session::AttachMode> {
+        #[cfg(unix)]
+        if super::super::ssh_clipboard::enabled() {
+            return Some(crate::session::AttachMode::LiveSend);
+        }
         self.resolve_session_config_for(session_id)
             .map(|s| s.default_attach_mode)
     }
@@ -152,6 +156,10 @@ impl HomeView {
         &self,
         session_id: &str,
     ) -> Option<crate::session::AttachMode> {
+        #[cfg(unix)]
+        if super::super::ssh_clipboard::enabled() {
+            return Some(crate::session::AttachMode::LiveSend);
+        }
         self.resolve_session_config_for(session_id)
             .map(|s| match s.new_session_mode {
                 crate::session::NewSessionMode::MatchDefault => s.default_attach_mode,

@@ -137,6 +137,7 @@ pub struct App {
     /// The row whose in-flight mount just took the screen for Enter: the run
     /// loop delivers paste buffered for it once the poll returns.
     structured_paste_drain: Option<String>,
+    pending_clipboard_until: Option<tokio::time::Instant>,
     pending_install_version: Option<String>,
     /// The running binary keeps its old version until restart, so this stops
     /// periodic re-checks from re-offering a release we already installed.
@@ -339,6 +340,7 @@ impl App {
             structured_mount_failed: None,
             structured_mount_activate: None,
             structured_paste_drain: None,
+            pending_clipboard_until: None,
 
             pending_view_switch: None,
             pending_smart_rename: None,
@@ -481,6 +483,14 @@ impl App {
     /// Draw inside a synchronized update. The cursor is hidden first so an IME
     /// candidate window isn't dragged by transient cursor moves.
     fn draw(&mut self, terminal: &mut Terminal<TuiBackend>) -> Result<()> {
+        #[cfg(unix)]
+        if super::ssh_clipboard::enabled() {
+            if let Err(error) =
+                super::ssh_clipboard::set_target(self.home.clipboard_image_target().as_deref())
+            {
+                tracing::warn!(%error, "could not update laptop clipboard target");
+            }
+        }
         super::draw_rate::note_draw();
         // A visible caret (active embedded view, or live-send without an
         // overlay) strobes if hidden before every redraw.
@@ -746,7 +756,7 @@ impl App {
             unpainted_deadline = embedded_deadline;
 
             tokio::select! {
-                event = self.event_stream.as_mut().expect("event_stream missing").next() => {
+                event = self.event_stream.as_mut().expect("event_stream missing").next(), if self.pending_clipboard_until.is_none() => {
                     // Keys reach the view before the next draw, so no dialog is promoted here.
                     self.home.apply_session_feed_before_input();
                     self.home.enforce_trash_read_only();
@@ -772,8 +782,8 @@ impl App {
                             None => break,
                             _ => continue,
                         }
-                        self.draw(terminal)?;
-                        continue;
+                    self.draw(terminal)?;
+                    continue;
                     }
                     match event {
                         Some(Ok(Event::Key(key))) => {
@@ -1230,6 +1240,7 @@ impl App {
                         self.draw(terminal)?;
                 }
                 _ = refresh_interval.tick() => {}
+                _ = tokio::time::sleep_until(self.pending_clipboard_until.unwrap_or_else(|| tokio::time::Instant::now() + std::time::Duration::from_secs(86400))), if self.pending_clipboard_until.is_some() => {}
                 _ = async {
                     match embedded_deadline {
                         Some(at) => tokio::time::sleep_until(at.into()).await,
@@ -1363,6 +1374,18 @@ impl App {
                 needs_full_refresh = true;
             }
             needs_full_refresh |= !had_native_error && self.home.info_dialog.is_some();
+            #[cfg(unix)]
+            if self.pending_clipboard_until.is_some_and(|deadline| {
+                !self.home.pending_clipboard_activation() || tokio::time::Instant::now() >= deadline
+            }) {
+                self.pending_clipboard_until = None;
+                let target = self.home.clipboard_image_target();
+                self.paste_laptop_image(target.clone()).await;
+                if target.is_none() {
+                    self.set_status("Live input was not ready; image clipboard was not read");
+                }
+                needs_full_refresh = true;
+            }
             needs_full_refresh |= self.home.apply_structured_approval_results();
 
             needs_full_refresh |= self.home.apply_restart_results();
@@ -2185,6 +2208,24 @@ impl App {
         key: KeyEvent,
         terminal: &mut Terminal<TuiBackend>,
     ) -> Result<()> {
+        #[cfg(unix)]
+        if super::ssh_clipboard::enabled()
+            && key.code == KeyCode::Char('v')
+            && key.modifiers == KeyModifiers::CONTROL
+            && matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
+        {
+            if self.home.pending_clipboard_activation() {
+                // Keep following input ordered behind the paste while pane activation settles.
+                self.pending_clipboard_until =
+                    Some(tokio::time::Instant::now() + std::time::Duration::from_secs(10));
+                return Ok(());
+            }
+            let target = self.home.clipboard_image_target();
+            self.paste_laptop_image(target.clone()).await;
+            if target.is_some() {
+                return Ok(());
+            }
+        }
         #[cfg(feature = "e2e-tests")]
         if key.code == KeyCode::F(12) && std::env::var_os("AOE_E2E_INPUT_BARRIER").is_some() {
             self.draw(terminal)?;
@@ -2462,6 +2503,42 @@ impl App {
             return;
         }
         self.home.handle_paste(text);
+    }
+
+    #[cfg(unix)]
+    async fn paste_laptop_image(&mut self, target: Option<String>) {
+        let expected = target.clone();
+        let image = tokio::task::spawn_blocking(move || {
+            super::ssh_clipboard::take_image(expected.as_deref())
+        })
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|image| image);
+        let Some(target) = target else {
+            if let Err(error) = image {
+                tracing::debug!(%error, "discarding unsupported clipboard gesture");
+            }
+            return;
+        };
+        let result: Result<()> = async {
+            let bytes =
+                image?.ok_or_else(|| anyhow::anyhow!("No PNG image in the laptop clipboard"))?;
+            let endpoint = crate::acp::client::discovery::discover_local()?;
+            let client = crate::acp::client::HttpClient::new(endpoint)?;
+            let id = crate::daemon::transport::path_segment(&target)?.to_string();
+            let path = super::remote_terminal::upload_image_path(&client, &id, bytes).await?;
+            anyhow::ensure!(
+                self.home.clipboard_image_target().as_deref() == Some(target.as_str()),
+                "Image paste target changed; not sent"
+            );
+            self.home.handle_paste(&path);
+            Ok(())
+        }
+        .await;
+        self.set_status(match result {
+            Ok(()) => "Image path queued; press Enter to submit".to_owned(),
+            Err(error) => format!("Image paste unconfirmed: {error}. Not retried"),
+        });
     }
 
     /// The row Enter is still connecting, while it is still the selected one.
@@ -3218,6 +3295,13 @@ impl App {
         action: Action,
         terminal: &mut Terminal<TuiBackend>,
     ) -> Result<()> {
+        #[cfg(unix)]
+        let external_terminal =
+            super::ssh_clipboard::enabled() && matches!(&action, Action::EditFile(_));
+        #[cfg(unix)]
+        if external_terminal {
+            super::ssh_clipboard::reset()?;
+        }
         let target = match &action {
             Action::AttachSession(id)
             | Action::AttachTerminal(id, _)
@@ -3333,6 +3417,10 @@ impl App {
             Action::OpenStructuredView(id) => self.pending_structured_view_open = Some(id),
             Action::SwitchSessionView(id) => self.pending_view_switch = Some(id),
             Action::SmartRenameNow(id) => self.pending_smart_rename = Some(id),
+        }
+        #[cfg(unix)]
+        if external_terminal {
+            super::ssh_clipboard::reset()?;
         }
         Ok(())
     }
@@ -3547,6 +3635,10 @@ impl App {
         if !ready.lease.is_valid() {
             return Ok(());
         }
+        #[cfg(unix)]
+        if super::ssh_clipboard::enabled() {
+            super::ssh_clipboard::reset()?;
+        }
         let target = crate::tmux::Session::from_name(&ready.tmux_name);
         let lease = ready.lease;
         self.home.clear_preview_pane_sync(&ready.id);
@@ -3558,6 +3650,10 @@ impl App {
                 target.attach()
             }),
         )?;
+        #[cfg(unix)]
+        if super::ssh_clipboard::enabled() {
+            super::ssh_clipboard::reset()?;
+        }
         self.needs_redraw = true;
         self.home.apply_session_feed_before_input();
         self.home.select_session_by_id(&ready.id);

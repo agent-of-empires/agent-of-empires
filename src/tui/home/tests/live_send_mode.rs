@@ -61,6 +61,29 @@ fn install_live_orphan(env: &mut TestEnv) {
 
 #[test]
 #[serial]
+fn clipboard_images_require_the_focused_live_agent_not_a_shell_or_overlay() {
+    let mut env = create_test_env_with_sessions(1);
+    let id = install_live_for_first_session(&mut env);
+    env.view.select_session_by_id(&id);
+    assert_eq!(
+        env.view.clipboard_image_target().as_deref(),
+        Some(id.as_str())
+    );
+    env.view.info_dialog = Some(crate::tui::dialogs::InfoDialog::new("Test", "Overlay"));
+    assert_eq!(env.view.clipboard_image_target(), None);
+    env.view.info_dialog = None;
+    env.view.live_send.as_mut().unwrap().target = super::super::live_send::LiveSendTarget::Terminal;
+    assert_eq!(env.view.clipboard_image_target(), None);
+    env.view.live_send.as_mut().unwrap().target = super::super::live_send::LiveSendTarget::Agent;
+    env.view.selected_session = Some("another-session".to_owned());
+    assert_eq!(env.view.clipboard_image_target(), None);
+    env.view.selected_session = Some(id.clone());
+    env.view.instances.get_mut(&id).unwrap().view = crate::session::View::Structured;
+    assert_eq!(env.view.clipboard_image_target(), None);
+}
+
+#[test]
+#[serial]
 fn degraded_snapshot_closes_live_send_without_disconnecting_sidebar() {
     use crate::tui::session_feed::{SessionFeedResult, SidebarSource};
     let mut env = create_test_env_with_sessions(1);

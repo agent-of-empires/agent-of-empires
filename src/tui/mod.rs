@@ -24,6 +24,12 @@ mod sandbox_login_poller;
 mod session_feed;
 pub mod settings;
 #[cfg(unix)]
+mod ssh_clipboard;
+#[cfg(unix)]
+mod ssh_input;
+#[cfg(unix)]
+mod ssh_pty;
+#[cfg(unix)]
 mod ssh_remote;
 pub(crate) mod structured_view;
 pub(crate) mod styles;
@@ -33,13 +39,40 @@ mod worker;
 
 pub use app::*;
 
-pub async fn run_ssh_remote(host: &str, socket: Option<&std::path::Path>) -> anyhow::Result<()> {
+pub async fn run_ssh_remote(
+    host: &str,
+    socket: Option<&std::path::Path>,
+    binary: Option<&std::path::Path>,
+    picker: bool,
+) -> anyhow::Result<()> {
     #[cfg(unix)]
-    return ssh_remote::run(host, socket).await;
+    return ssh_remote::run(host, socket, binary, picker).await;
     #[cfg(not(unix))]
     {
-        let _ = (host, socket);
+        let _ = (host, socket, binary, picker);
         anyhow::bail!("SSH remote access currently requires Linux or macOS")
+    }
+}
+
+/// Run only the host-side Client. The existing Daemon and schema are never changed here.
+pub async fn run_ssh_host(clipboard: std::path::PathBuf, socket: std::path::PathBuf) -> Result<()> {
+    #[cfg(unix)]
+    {
+        anyhow::ensure!(
+            crate::acp::client::discovery::discover_env().is_none(),
+            "unset AOE_DAEMON_URL on the SSH host before opening its native interface"
+        );
+        crate::migrations::assert_schema_current()?;
+        let expected = crate::daemon::host_transport::local_socket_path()?;
+        anyhow::ensure!(socket == expected, "host UI binary and daemon socket use different app namespaces; choose a matching --remote-binary");
+        ssh_clipboard::configure(clipboard)?;
+        let profile = crate::session::config::resolve_default_profile();
+        run_native(&profile, None, true).await
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (clipboard, socket);
+        anyhow::bail!("SSH UI requires Linux or macOS")
     }
 }
 
@@ -317,6 +350,10 @@ fn opens_despite_startup_error(error: &anyhow::Error) -> bool {
 }
 
 pub async fn run(profile: &str, startup_warning: Option<String>) -> Result<()> {
+    run_native(profile, startup_warning, false).await
+}
+
+async fn run_native(profile: &str, startup_warning: Option<String>, ssh_host: bool) -> Result<()> {
     // `AOE_DAEMON_URL` makes this a pure client of a remote daemon.
     if let Some(endpoint) = crate::acp::client::discovery::discover_env() {
         let _ = startup_warning; // remote mode skips the local startup-warning channel
@@ -328,12 +365,14 @@ pub async fn run(profile: &str, startup_warning: Option<String>) -> Result<()> {
     crate::session::require_known_profile(profile)?;
 
     let interactive = io::stdin().is_terminal() && io::stderr().is_terminal();
-    migrate_for_startup(
-        migrations::run_migrations_with,
-        interactive,
-        &crate::cli::migrate::LocalDaemon,
-    )
-    .await?;
+    if !ssh_host {
+        migrate_for_startup(
+            migrations::run_migrations_with,
+            interactive,
+            &crate::cli::migrate::LocalDaemon,
+        )
+        .await?;
+    }
 
     if !crate::tmux::is_tmux_available() {
         eprintln!("Error: tmux not found in PATH");
@@ -355,7 +394,7 @@ pub async fn run(profile: &str, startup_warning: Option<String>) -> Result<()> {
     // A connection that fails after the Daemon is reached is retried, and shown, by the feed.
     let prepared = match crate::acp::client::daemon_manager::ensure_native_daemon(profile).await {
         Ok(endpoint) => session_feed::prepare(endpoint, profile).await.ok(),
-        Err(error) if opens_despite_startup_error(&error) => None,
+        Err(error) if !ssh_host && opens_despite_startup_error(&error) => None,
         Err(error) => return Err(error.context("aoe needs its Daemon and could not reach one")),
     };
 

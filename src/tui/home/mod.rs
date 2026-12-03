@@ -40,6 +40,22 @@ pub(crate) mod update_bar;
 mod user_action;
 mod watchers;
 
+impl HomeView {
+    pub(in crate::tui) fn clipboard_image_target(&self) -> Option<String> {
+        if !self.is_live_send_capturing() {
+            return None;
+        }
+        let live = self.live_send.as_ref()?;
+        if live.target != live_send::LiveSendTarget::Agent
+            || self.selected_session.as_deref() != Some(live.session_id.as_str())
+            || self.get_instance(&live.session_id)?.is_structured()
+        {
+            return None;
+        }
+        Some(live.session_id.clone())
+    }
+}
+
 use std::collections::HashMap;
 
 use ratatui::prelude::Rect;

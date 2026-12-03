@@ -69,7 +69,7 @@ pub struct Cli {
     #[arg(long, global = true, value_parser = parse_daemon_url)]
     pub daemon_url: Option<String>,
 
-    /// Open the remote session picker through an SSH host alias. The client
+    /// Open the full remote AoE interface through an SSH host alias. The client
     /// keeps clipboard access local and never starts or exposes a remote daemon.
     #[arg(long, value_parser = parse_remote_host, conflicts_with_all = ["daemon_url", "profile"])]
     pub remote: Option<String>,
@@ -78,6 +78,14 @@ pub struct Cli {
     /// standard Linux socket using the remote user's XDG_CONFIG_HOME or HOME.
     #[arg(long, requires = "remote")]
     pub remote_socket: Option<std::path::PathBuf>,
+
+    /// Host-side AoE UI binary. Defaults to ~/.local/lib/aoe-remote/aoe, then aoe on PATH.
+    #[arg(long, requires = "remote", conflicts_with = "remote_picker")]
+    pub remote_binary: Option<std::path::PathBuf>,
+
+    /// Use the API-only session picker instead of the full host interface.
+    #[arg(long, requires = "remote")]
+    pub remote_picker: bool,
 
     /// Fail instead of starting a local daemon when none is running
     ///

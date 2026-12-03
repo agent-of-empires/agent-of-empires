@@ -48,6 +48,13 @@ struct Tunnel {
     child: Child,
     endpoint: DaemonEndpoint,
     _directory: tempfile::TempDir,
+    master: PathBuf,
+    remote: PathBuf,
+    remote_clipboard: PathBuf,
+    clipboard: Option<(
+        super::ssh_clipboard::Bridge,
+        super::ssh_clipboard::ClipboardGate,
+    )>,
 }
 
 impl Tunnel {
@@ -65,7 +72,7 @@ impl Tunnel {
         result
     }
 
-    async fn open(host: &str, remote: Option<&Path>) -> Result<Self> {
+    async fn open(host: &str, remote: Option<&Path>, full: bool) -> Result<Self> {
         let remote = match remote {
             Some(path) => socket_path(path.to_str().context("remote path must be UTF-8")?)?,
             None => {
@@ -98,17 +105,40 @@ impl Tunnel {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))?;
         let socket = directory.path().join("api.sock");
+        let master = directory.path().join("control.sock");
+        let remote_clipboard = remote.with_file_name(format!(
+            "c-{}.sock",
+            &uuid::Uuid::new_v4().simple().to_string()[..16]
+        ));
+        let local_clipboard = directory.path().join("clipboard.sock");
+        let clipboard = if full {
+            Some(super::ssh_clipboard::bind(&local_clipboard)?)
+        } else {
+            None
+        };
         anyhow::ensure!(
             socket.as_os_str().len() < 104,
             "temporary directory is too long for an SSH Unix socket; use a shorter TMPDIR"
         );
-        // A shared master would outlive this child and retain its forwarding.
-        let mut child = Command::new("ssh")
+        let mut command = Command::new("ssh");
+        // Full mode owns a private master; it never borrows the user's persistent master.
+        if full {
+            anyhow::ensure!(
+                remote_clipboard.as_os_str().len() < 104,
+                "remote daemon directory is too long for the clipboard socket"
+            );
+            command
+                .args(["-M", "-S"])
+                .arg(&master)
+                .args(["-o", "ControlPersist=no", "-R"])
+                .arg(forward_spec(&remote_clipboard, &local_clipboard)?);
+        } else {
+            command.args(["-S", "none"]);
+        }
+        let mut child = command
             .args([
                 "-N",
                 "-T",
-                "-S",
-                "none",
                 "-o",
                 "ExitOnForwardFailure=yes",
                 "-o",
@@ -132,7 +162,7 @@ impl Tunnel {
                     "SSH forward exited ({status}); no local or remote daemon was started"
                 );
             }
-            if socket.exists() {
+            if socket.exists() && (!full || master.exists()) {
                 break;
             }
             anyhow::ensure!(
@@ -147,20 +177,75 @@ impl Tunnel {
             child,
             endpoint,
             _directory: directory,
+            master,
+            remote,
+            remote_clipboard,
+            clipboard,
         })
     }
 }
 
-pub(super) async fn run(host: &str, socket: Option<&Path>) -> Result<()> {
+fn host_command(binary: Option<&Path>, clipboard: &Path, socket: &Path) -> Result<String> {
+    let quote = |path: &Path| -> Result<String> {
+        let raw = path.to_str().context("host path must be UTF-8")?;
+        anyhow::ensure!(
+            !raw.is_empty() && !raw.chars().any(char::is_control),
+            "invalid host binary path"
+        );
+        Ok(crate::session::environment::shell_escape(raw))
+    };
+    let choose = match binary {
+        Some(binary) => format!("p={};", quote(binary)?),
+        None => "if [ -x \"$HOME/.local/lib/aoe-remote/aoe\" ]; then p=\"$HOME/.local/lib/aoe-remote/aoe\"; else p=$(command -v aoe) || exit 127; fi;".into(),
+    };
+    Ok(format!("c={}; trap 'rm -f -- \"$c\"' EXIT HUP INT TERM; {choose} v=$(\"$p\" __ssh-ui-version) || {{ printf '%s\\n' 'Install the matching AoE remote UI helper on this host or use --remote-picker' >&2; exit 1; }}; if [ \"$v\" != aoe-ssh-ui-v1 ]; then printf '%s\\n' 'Install the matching AoE remote UI helper on this host or use --remote-picker' >&2; exit 1; fi; \"$p\" __ssh-ui \"$c\" {}", quote(clipboard)?, quote(socket)?))
+}
+
+pub(super) async fn run(
+    host: &str,
+    socket: Option<&Path>,
+    binary: Option<&Path>,
+    picker: bool,
+) -> Result<()> {
     use std::io::IsTerminal;
     anyhow::ensure!(
         std::io::stdin().is_terminal(),
         "aoe --remote needs an interactive terminal"
     );
-    let tunnel = Tunnel::open(host, socket).await?;
-    let endpoint = tunnel.endpoint.clone();
+    let mut tunnel = Tunnel::open(host, socket, !picker).await?;
+    if picker {
+        let endpoint = tunnel.endpoint.clone();
+        return tunnel
+            .supervise(super::remote_home::run_standalone(endpoint))
+            .await;
+    }
+    let (bridge, gate) = tunnel.clipboard.take().expect("full mode clipboard");
+    let mut command = Command::new("ssh");
+    command
+        .args(["-tt", "-S"])
+        .arg(&tunnel.master)
+        .args([
+            "-o",
+            "ControlMaster=no",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ProxyCommand=false",
+            "--",
+            host,
+        ])
+        .arg(host_command(
+            binary,
+            &tunnel.remote_clipboard,
+            &tunnel.remote,
+        )?);
     tunnel
-        .supervise(super::remote_home::run_standalone(endpoint))
+        .supervise(async move {
+            tokio::select! {
+                result = super::ssh_pty::run(command, gate) => result,
+                result = bridge.run() => { result?; anyhow::bail!("local clipboard bridge closed") }
+            }
+        })
         .await
 }
 
@@ -200,7 +285,7 @@ mod tests {
             ("PATH", fixture.path().to_str().unwrap()),
             ("AOE_SSH_FIXTURE_BIN", binary.to_str().unwrap()),
         ]);
-        let tunnel = Tunnel::open("fixture-host", None).await.unwrap();
+        let tunnel = Tunnel::open("fixture-host", None, false).await.unwrap();
         let pid = nix::unistd::Pid::from_raw(tunnel.child.id().unwrap() as i32);
         let path = tunnel.endpoint.unix_path().unwrap().to_owned();
         assert_eq!(
@@ -253,5 +338,27 @@ mod tests {
             .unwrap(),
             "/tmp/private/api.sock:/home/a b/api.sock"
         );
+    }
+
+    #[test]
+    fn host_command_quotes_paths_and_requires_a_matching_helper_protocol() {
+        let directory = tempfile::tempdir().unwrap();
+        let binary = directory.path().join("aoe ' helper");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(&binary, "#!/bin/sh\nif [ \"$1\" = __ssh-ui-version ]; then echo aoe-ssh-ui-v1; else printf '%s\\n' \"$@\"; fi\n").unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let clipboard = directory.path().join("clipboard ' socket");
+        let socket = directory.path().join("daemon socket");
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(host_command(Some(&binary), &clipboard, &socket).unwrap())
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!("__ssh-ui\n{}\n{}\n", clipboard.display(), socket.display())
+        );
+        assert!(host_command(Some(Path::new("/tmp/x\ncommand")), &clipboard, &socket).is_err());
     }
 }

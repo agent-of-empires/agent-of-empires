@@ -68,6 +68,18 @@ pub(super) struct PendingNativeAttachment {
 }
 
 impl HomeView {
+    pub(in crate::tui) fn pending_clipboard_activation(&self) -> bool {
+        self.pending_native_attachment
+            .as_ref()
+            .is_some_and(|pending| {
+                matches!(
+                    pending.intent,
+                    PaneIntent::LiveSend(live_send::LiveSendTarget::Agent)
+                ) && self.selected_session.as_deref() == Some(pending.id.as_str())
+                    && !self.has_non_live_send_overlay()
+            })
+    }
+
     pub(in crate::tui) fn prepare_native_attachment(
         &mut self,
         id: &str,

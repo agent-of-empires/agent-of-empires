@@ -22,6 +22,8 @@ mod linux;
 mod macos;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unix;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use unix::{resize_terminal_pty, terminal_input, terminal_pty};
 pub(crate) fn validate_recovery_file(file: &std::fs::File) -> anyhow::Result<()> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {

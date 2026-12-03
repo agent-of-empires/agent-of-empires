@@ -2,7 +2,7 @@ name: SSH remote Nix client
 
 on:
   push:
-    branches: [feature/ssh-remote-clipboard]
+    branches: [feature/ssh-remote-clipboard, feature/ssh-full-interface]
   workflow_dispatch:
 
 permissions:
@@ -12,7 +12,7 @@ jobs:
   nix-client:
     if: github.repository == 'tidley/agent-of-empires'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -29,3 +29,9 @@ jobs:
           done
       - name: Exercise the packaged client in an isolated terminal
         run: python3 scripts/test-ssh-remote-client.py ./result/bin/aoe
+      - name: Install full-interface test prerequisite
+        run: sudo apt-get update && sudo apt-get install -y tmux
+      - name: Exercise the full interface and clipboard channel
+        env:
+          AOE_TEST_APP_NAME: agent-of-empires
+        run: python3 scripts/test-ssh-full-interface.py ./result/bin/aoe

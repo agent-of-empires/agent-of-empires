@@ -43,6 +43,15 @@ pub fn copy_to_clipboard(text: &str) -> usize {
         Err(e) => std::str::from_utf8(&truncated[..e.valid_up_to()]).unwrap_or(""),
     };
 
+    #[cfg(unix)]
+    if super::ssh_clipboard::enabled() {
+        if let Err(error) = super::ssh_clipboard::copy(truncated_str) {
+            tracing::warn!(target: "tui.clipboard", %error, "laptop clipboard copy failed");
+        }
+        let _ = write_osc52(truncated_str.as_bytes());
+        return truncated_str.len();
+    }
+
     let subprocess = try_subprocess(truncated_str);
     let osc52 = write_osc52(truncated);
 
@@ -55,6 +64,11 @@ pub fn copy_to_clipboard(text: &str) -> usize {
     );
 
     truncated.len()
+}
+
+#[cfg(unix)]
+pub(super) fn copy_local(text: &str) -> anyhow::Result<()> {
+    try_subprocess(text).map(|_| ()).map_err(anyhow::Error::msg)
 }
 
 /// Run a platform-specific clipboard subprocess. `Ok(cmd_name)` on

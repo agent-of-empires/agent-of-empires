@@ -62,6 +62,23 @@ fn main() -> Result<()> {
     let mut args = std::env::args();
     let _ = args.next();
     let helper = args.next();
+    if helper.as_deref() == Some("__ssh-ui-version") {
+        println!("aoe-ssh-ui-v1");
+        return Ok(());
+    }
+    if helper.as_deref() == Some("__ssh-ui") {
+        let clipboard = args
+            .next()
+            .map(std::path::PathBuf::from)
+            .ok_or_else(|| anyhow::anyhow!("missing SSH clipboard socket"))?;
+        let socket = args
+            .next()
+            .map(std::path::PathBuf::from)
+            .ok_or_else(|| anyhow::anyhow!("missing host daemon socket"))?;
+        anyhow::ensure!(args.next().is_none(), "unexpected SSH UI argument");
+        agent_of_empires::acp::client::daemon_manager::set_autostart_disabled(true);
+        return tokio::runtime::Runtime::new()?.block_on(tui::run_ssh_host(clipboard, socket));
+    }
     if helper.as_deref() == Some("__frozen-env") {
         return agent_of_empires::process::exec_frozen_environment();
     }
@@ -120,6 +137,8 @@ fn main() -> Result<()> {
         return tokio::runtime::Runtime::new()?.block_on(agent_of_empires::tui::run_ssh_remote(
             host,
             cli.remote_socket.as_deref(),
+            cli.remote_binary.as_deref(),
+            cli.remote_picker,
         ));
     }
     if let Some(Commands::PrimeRunner(args)) = cli.command {
