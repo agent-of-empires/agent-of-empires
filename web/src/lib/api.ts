@@ -2350,24 +2350,27 @@ export async function installAcpAgent(sessionId: string): Promise<InstallAgentRe
   return payload as unknown as InstallAgentResponse;
 }
 
+/** Why an adapter install didn't finish; `retry` once the user can try again as is. */
+export interface InstallAdapterFailure {
+  message: string;
+  retry: boolean;
+}
+
 /**
- * Install an Agent's ACP adapter on the host (`npm install -g`). Resolves to null on success, or
- * the sentence to show: a passphrase prompt opens on `elevation_required`.
+ * Install an Agent's pinned ACP adapter into aoe's data dir. Resolves to null once installed. On
+ * `elevation_required` the passphrase prompt opens and the failure asks for a retry.
  */
-export async function installAgentAdapter(agent: string): Promise<string | null> {
+export async function installAgentAdapter(agent: string): Promise<InstallAdapterFailure | null> {
   try {
     const { ok, status, payload } = await send(`/api/acp/agents/${encodeURIComponent(agent)}/install`, {
       method: "POST",
     });
-    if (!ok) {
-      if (stringField(payload, "error") === "elevation_required") return "Confirm your passphrase, then try again.";
-      return rawMessage(payload) || `Server returned ${status}`;
-    }
-    if (payload?.success === true) return null;
-    const stderr = stringField(payload, "stderr")?.trim();
-    return stderr ? `npm failed: ${stderr.split("\n").slice(-1)[0]}` : "npm failed.";
+    if (ok) return null;
+    if (stringField(payload, "error") === "elevation_required")
+      return { message: "Confirm your passphrase, then install again.", retry: true };
+    return { message: rawMessage(payload) || `Server returned ${status}`, retry: false };
   } catch {
-    return "Couldn't reach the server.";
+    return { message: "Couldn't reach the server.", retry: true };
   }
 }
 

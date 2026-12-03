@@ -143,6 +143,9 @@ pub struct AgentInfo {
     /// The agent has no terminal UI and runs only in Structured view: the bundled `aoe-agent`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub structured_only: bool,
+    /// The missing adapter is one aoe pins and can install itself, from the
+    /// dashboard (`POST /api/acp/agents/{agent}/install`) or `aoe acp doctor --fix`.
+    pub acp_installable: bool,
 }
 
 /// The bundled `aoe-agent` row, when the New Session form offers it.
@@ -181,14 +184,18 @@ fn bundled_agent_info(
         acp_args,
         acp_install_command: None,
         structured_only: true,
+        acp_installable: false,
     })
 }
 
 /// The install command for an ACP adapter, keyed on its binary name since the
 /// registry command may be a data-dir path (`aoe-agent`).
 fn adapter_install_command(acp_command: Option<&str>) -> Option<String> {
-    let binary = std::path::Path::new(acp_command?).file_name()?.to_str()?;
-    crate::acp::install_hints::install_hint_for(binary).map(str::to_string)
+    crate::acp::install_hints::install_hint_for(adapter_binary(acp_command)?).map(str::to_string)
+}
+
+fn adapter_binary(acp_command: Option<&str>) -> Option<&str> {
+    std::path::Path::new(acp_command?).file_name()?.to_str()
 }
 
 /// Resolve the acp launch command + args for a built-in agent from
@@ -267,6 +274,7 @@ fn build_custom_agent_infos(
                 acp_args: Vec::new(),
                 acp_install_command: None,
                 structured_only: false,
+                acp_installable: false,
             }
         })
         .collect();
@@ -363,6 +371,7 @@ pub async fn list_agents(
                     acp_args,
                     acp_install_command: None,
                     structured_only: false,
+                    acp_installable: false,
                 }
             })
             .collect::<Vec<_>>();
@@ -445,6 +454,7 @@ pub async fn list_agents(
                 lifecycle: crate::agents::AgentLifecycle::Active,
                 acp_install_command: None,
                 structured_only: false,
+                acp_installable: false,
             });
         }
         agents.extend(build_custom_agent_infos(
@@ -478,6 +488,8 @@ pub async fn list_agents(
                 if !agent.acp_installed {
                     agent.acp_install_command =
                         adapter_install_command(agent.acp_command.as_deref());
+                    agent.acp_installable = adapter_binary(agent.acp_command.as_deref())
+                        .is_some_and(crate::acp::adapters::is_bundled);
                 }
             }
             // Every row, since the repository may give a profile-terminal agent an ACP base.

@@ -14,7 +14,7 @@ aoe refuses to start a session whose adapter is below the version floor and repo
 
 `aoe-agent` ships inside the `aoe` binary and installs into the data dir on demand: `aoe acp doctor --fix --adapter aoe-agent`. It needs Node 22.6+. An `aoe` upgrade that changes its bundled sources makes an installed copy stale, and sessions refuse it until `doctor --fix` reinstalls it.
 
-When you pick an Agent whose npm adapter isn't installed, the New Session form offers **Install it**, which runs its `npm install -g` on the host. It doesn't need `acp.allow_agent_install`, and a dashboard with a passphrase asks for it first.
+When you pick an Agent whose adapter aoe pins (Claude, Codex, Pi or `aoe-agent`) and it isn't installed, the New Session form offers **Install it**. Like `aoe acp doctor --fix --adapter`, it installs the pinned version into aoe's data directory, downloading Node first if needed, and changes nothing global, so it doesn't need `acp.allow_agent_install`. A dashboard with a passphrase asks for it first.
 
 For a session that already exists, the dashboard shows the same thing inline, as a screen that names the Agent, the installed and required versions, and numbered steps that follow what this dashboard can do:
 
