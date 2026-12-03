@@ -74,6 +74,54 @@ export function NavRow({
   );
 }
 
+/** A compact button naming one choice under the prompt; its sub-panel edits it. */
+export function ChipButton({
+  label,
+  value,
+  placeholder,
+  onOpen,
+  testId,
+  title,
+  highlight = false,
+}: {
+  /** Read before the value by assistive tech, as in "Project: my-repo". */
+  label: string;
+  value: ReactNode;
+  /** Shown when `value` is empty. */
+  placeholder?: string;
+  onOpen: () => void;
+  testId?: string;
+  title?: string;
+  highlight?: boolean | "error";
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onOpen}
+      data-testid={testId}
+      title={title}
+      className={`inline-flex max-w-full min-h-11 md:min-h-8 items-center gap-1.5 rounded-lg border border-surface-700/60 bg-surface-800 px-3 md:px-2.5 text-[15px] md:text-sm font-mono text-text-primary cursor-pointer hover:bg-surface-700/60 transition-colors ${highlightClass(
+        highlight,
+      )}`}
+    >
+      <span className="sr-only">{label}: </span>
+      <span className="min-w-0 truncate">
+        {value || <span className="font-sans text-text-secondary">{placeholder}</span>}
+      </span>
+      <svg className="w-3 h-3 shrink-0 rotate-90 text-text-dim" viewBox="0 0 12 12" aria-hidden="true">
+        <path
+          d="M4.5 2l4.5 4-4.5 4"
+          stroke="currentColor"
+          strokeWidth="1.5"
+          fill="none"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      </svg>
+    </button>
+  );
+}
+
 /** A switch row; `onConfigure` adds a tappable summary that opens its sub-panel. */
 export function SwitchRow({
   label,

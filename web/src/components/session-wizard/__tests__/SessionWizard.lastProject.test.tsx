@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
 //
-// Wizard remembers the project of the last launched session across opens,
+// Wizard remembers the project (or Scratch) of the last launched session across opens,
 // the same per-browser way it remembers the last tool and instruction.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 import { SessionWizard, type WizardPrefill } from "../SessionWizard";
 
@@ -106,26 +106,75 @@ describe("SessionWizard last-project memory", () => {
     expect(createSession.mock.calls[0][0]).toMatchObject({ path: "/tmp/remembered", group: "alpha" });
   });
 
-  it("leaves the memory alone on a scratch launch and does not seed a scratch open", async () => {
+  it("remembers a scratch launch, and a plain or group-only open preselects Scratch", async () => {
     localStorage.setItem(PROJECT_KEY, "/tmp/remembered");
-    const { getByText } = renderWizard({ scratch: true });
+    const first = renderWizard({ scratch: true });
+    await clickLaunch(first.getByText);
+    await waitFor(() => expect(localStorage.getItem(PROJECT_KEY)).toBe("scratch"));
+    cleanup();
 
-    await clickLaunch(getByText);
-
-    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
-    expect(createSession.mock.calls[0][0]).toMatchObject({ path: "" });
-    expect(localStorage.getItem(PROJECT_KEY)).toBe("/tmp/remembered");
+    for (const prefill of [undefined, { group: "alpha" }]) {
+      createSession.mockClear();
+      const { getByText, getByTestId } = renderWizard(prefill);
+      expect(getByTestId("wizard-project-row").textContent).toBe("Project: Scratch");
+      await clickLaunch(getByText);
+      await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+      expect(createSession.mock.calls[0][0]).toMatchObject({ path: "", scratch: true });
+      cleanup();
+    }
   });
 
-  it("ignores a stored value that is not an absolute path", async () => {
-    localStorage.setItem(PROJECT_KEY, "not a path");
-    const { getByRole, queryByText } = renderWizard();
+  it.each<[string, WizardPrefill, string]>([
+    ["a project prefill", { path: "/tmp/other", tool: "claude" }, "Project: other"],
+    ["a prefill that asks for a project", { initialTab: "recent" }, "Project: Choose a project"],
+  ])("a remembered Scratch yields to %s", (_label, prefill, chip) => {
+    localStorage.setItem(PROJECT_KEY, "scratch");
+    const { getByTestId } = renderWizard(prefill);
+    expect(getByTestId("wizard-project-row").textContent).toBe(chip);
+  });
 
-    await waitFor(() => expect(fetchSettings).toHaveBeenCalled());
-    expect(fetchIsGitRepo).not.toHaveBeenCalled();
-    // With no project the wizard opens on the picker, which has no Launch.
-    expect(getByRole("button", { name: "Done" })).toBeTruthy();
-    expect(queryByText(/Launch session/)).toBeNull();
+  it.each(["click", "shortcut"])(
+    "with no project the chip asks for one, and Launch (%s) opens the picker instead of sending",
+    async (how) => {
+      // Not an absolute path, so nothing is seeded.
+      localStorage.setItem(PROJECT_KEY, "not a path");
+      const { getByText, getByTestId, findByRole } = renderWizard();
+
+      expect(getByTestId("wizard-project-row").textContent).toBe("Project: Choose a project");
+      expect(getByTestId("wizard-project-row").className).toContain("outline-brand-600");
+      expect(fetchIsGitRepo).not.toHaveBeenCalled();
+      const button = launchButton(getByText);
+      expect(button.disabled).toBe(false);
+      if (how === "click") fireEvent.click(button);
+      else fireEvent.keyDown(window, { key: "Enter", metaKey: true });
+
+      expect(await findByRole("heading", { name: "Project" })).toBeTruthy();
+      expect(createSession).not.toHaveBeenCalled();
+      fireEvent.click((await screen.findByText("/tmp/proj")).closest("button")!);
+      expect(getByTestId("wizard-project-row").textContent).toBe("Project: proj");
+    },
+  );
+
+  describe("initial focus", () => {
+    const matchMedia = window.matchMedia;
+    beforeEach(() => {
+      // A fine pointer, where fields focus themselves.
+      window.matchMedia = vi.fn().mockReturnValue({ matches: true }) as never;
+    });
+    afterEach(() => {
+      window.matchMedia = matchMedia;
+    });
+
+    it.each<[string, () => void, boolean, string]>([
+      ["a remembered project", () => localStorage.setItem(PROJECT_KEY, "/tmp/remembered"), false, "Prompt"],
+      ["no project", () => {}, false, "Prompt"],
+      ["More options open", () => localStorage.setItem("aoe-new-session-more-options", "1"), false, "Prompt"],
+      ["a name-only form", () => {}, true, "Title"],
+    ])("focuses the right field with %s", (_label, setup, nameOnly, field) => {
+      setup();
+      const { getByLabelText } = renderWizard(undefined, nameOnly);
+      expect(document.activeElement).toBe(getByLabelText(field));
+    });
   });
 
   it("never seeds the hidden path of a name-only (CityHall) wizard", async () => {
@@ -146,7 +195,7 @@ describe("SessionWizard last-project memory", () => {
     const { getByText, findByText } = renderWizard();
 
     await waitFor(() => expect(launchButton(getByText).disabled).toBe(false));
-    expect(await findByText("/tmp/remembered")).toBeTruthy();
+    expect(await findByText("remembered")).toBeTruthy();
   });
 
   it("holds Launch until the profile defaults have landed, then submits them", async () => {
