@@ -29,6 +29,12 @@ describe("failureView", () => {
       { primary: "launch_without_sandbox", secondary: "retry_runtime" },
     ],
     [
+      "unapproved hooks",
+      failure("agent_hooks_not_approved", "starting"),
+      {},
+      { title: "Allow status hooks to launch", primary: "allow_hooks", secondary: null, detail: null },
+    ],
+    [
       "image pull",
       failure("sandbox_image_pull_failed", "starting_container"),
       {},

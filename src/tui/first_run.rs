@@ -105,6 +105,7 @@ impl HandoffHost for Terminal {
         let exe = std::env::current_exe()?;
         let mut command = std::process::Command::new(exe);
         command.args(args);
+        command.stdin(std::process::Stdio::null());
         for marker in crate::process::SUPERVISOR_ENV_MARKERS {
             command.env_remove(marker);
         }
@@ -154,7 +155,8 @@ async fn hand_off(host: &mut impl HandoffHost, profile: &str, handoff: BrowserHa
         if !profile.is_empty() {
             args.extend(["--profile", profile]);
         }
-        // The handoff opens the setup page itself.
+        // The handoff opens the page itself, and the dashboard asks about hooks at launch,
+        // so serve neither opens a tab nor prompts.
         args.extend(["serve", "--no-open"]);
         match host.run_aoe(&args) {
             Ok(true) => {}

@@ -202,16 +202,19 @@ it.each([
   expect(onLeave).toHaveBeenCalledWith(scratch ? { scratch: true } : { initialTab: "recent" });
 });
 
-it("the first-session step points to the host for hook approval instead of granting it", async () => {
-  const { onLeave } = renderPage(
-    { ...status(["agents"]), agent_hooks_acknowledged: false },
-    "/setup?step=first_session",
+it("Allow on the first-session step approves hooks through the elevated route", async () => {
+  const approvals: string[] = [];
+  server.use(
+    http.post("*/api/hooks/approve", ({ request }) => {
+      approvals.push(request.method);
+      return new HttpResponse(null, { status: 204 });
+    }),
   );
-  expect(screen.getByRole("note").textContent).toContain("aoe hooks approve");
-  expect(screen.queryByRole("checkbox")).toBeNull();
-  fireEvent.click(await enabled("Start session"));
-  await waitFor(() => expect(onLeave).toHaveBeenCalled());
-  expect(patches).toEqual([{ finished: true }]);
+  renderPage({ ...status(["agents"]), agent_hooks_acknowledged: false }, "/setup?step=first_session");
+  expect(screen.getByRole("note").textContent).toContain("status hooks");
+  fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+  await waitFor(() => expect(approvals).toEqual(["POST"]));
+  expect(patches).toEqual([]);
 });
 
 it("Skip on the first-session step finishes setup without opening the form", async () => {
