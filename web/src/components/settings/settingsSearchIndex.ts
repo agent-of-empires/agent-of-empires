@@ -1,6 +1,8 @@
 import { PANEL_SETTING_FIELDS } from "../../lib/panelDefaults";
 import type { SettingsFieldDescriptor } from "../../lib/types";
 import type { TabId } from "../SettingsView";
+import { groupSidebar, type SidebarItem } from "./settingsSidebar";
+import { SETTINGS_SEARCH_ROWS, type SettingsSearchRow } from "./settingsSearchRows";
 
 // Section to settings tab; sections without a web tab are not searchable.
 export const SECTION_TO_TAB: Record<string, TabId> = {
@@ -16,6 +18,7 @@ export const SECTION_TO_TAB: Record<string, TabId> = {
   logging: "logging",
   web: "notifications",
   acp: "structured-view",
+  mcp: "mcp",
 };
 
 /** The tab that renders a field: its section's, unless the field is shown on another tab. */
@@ -24,33 +27,88 @@ export function tabOf(d: Pick<SettingsFieldDescriptor, "section" | "field">): Ta
   return SECTION_TO_TAB[d.section];
 }
 
-export interface SettingsSearchHit {
-  section: string;
-  field: string;
+interface HitBase {
+  /** Unique among hits; a setting's is its `section.field` key. */
+  key: string;
   tab: TabId;
   label: string;
-  description: string;
-  category: string;
-  advanced: boolean;
-  /** Text the fuzzy filter matches against: label, the summary a row shows, section, field. */
+  /** The plain line a hit shows after its location. */
+  plain: string;
+  /** Where the hit lives, read from the sidebar: "Group › Page", or the group alone for a page. */
+  location: string;
+  keywords: readonly string[];
+  /** Text the fuzzy filter matches against, besides `keywords`. */
   searchText: string;
 }
 
-// Mirrors what SchemaSection renders: no `local_only` fields or tab-less sections.
-export function buildSettingsSearchIndex(schema: SettingsFieldDescriptor[]): SettingsSearchHit[] {
+export type SettingsSearchHit =
+  | (HitBase & { kind: "page" })
+  | (HitBase & { kind: "row"; anchor: string })
+  | (HitBase & { kind: "setting"; section: string; field: string; advanced: boolean });
+
+/** Builds the hits for the pages in `sidebar`: each page, the hand-written rows and schema fields it renders.
+ *  Locations come from `sidebar`, so renaming or regrouping a page there moves every hit with it. */
+export function buildSettingsSearchIndex(
+  schema: SettingsFieldDescriptor[],
+  sidebar: readonly SidebarItem[],
+  rows: readonly SettingsSearchRow[] = SETTINGS_SEARCH_ROWS,
+): SettingsSearchHit[] {
+  const pages = new Map<TabId, { group: string | null; label: string }>();
   const hits: SettingsSearchHit[] = [];
+  for (const group of groupSidebar(sidebar)) {
+    for (const tab of group.tabs) {
+      pages.set(tab.id, { group: group.label, label: tab.label });
+      const plain = tab.blurb ?? "";
+      hits.push({
+        kind: "page",
+        key: `page:${tab.id}`,
+        tab: tab.id,
+        label: tab.label,
+        plain,
+        location: group.label && group.label !== tab.label ? group.label : "",
+        keywords: tab.keywords ?? [],
+        searchText: `${tab.label} ${plain}`,
+      });
+    }
+  }
+  const locate = (tab: TabId) => {
+    const page = pages.get(tab);
+    if (!page) return undefined;
+    return page.group && page.group !== page.label ? `${page.group} › ${page.label}` : page.label;
+  };
+  for (const row of rows) {
+    const location = locate(row.tab);
+    if (location === undefined || row.available?.() === false) continue;
+    hits.push({
+      kind: "row",
+      key: `row:${row.id}`,
+      anchor: row.id,
+      tab: row.tab,
+      label: row.label,
+      plain: row.summary,
+      location,
+      keywords: row.keywords ?? [],
+      searchText: `${row.label} ${row.summary}`,
+    });
+  }
+  // Mirrors what SchemaSection renders: no `local_only` fields, and only fields on a page the sidebar shows.
   for (const d of schema) {
     if (d.web_write.policy === "local_only") continue;
     const tab = tabOf(d);
-    if (!tab) continue;
+    const location = tab && locate(tab);
+    if (!tab || location === undefined) continue;
+    const key = `${d.section}.${d.field}`;
     hits.push({
+      kind: "setting",
+      key,
       section: d.section,
       field: d.field,
       tab,
       label: d.label,
-      description: d.description,
-      category: d.category,
+      plain: d.summary ?? "",
+      location,
       advanced: d.advanced,
+      keywords: [],
       searchText: `${d.label} ${d.summary ?? ""} ${d.section} ${d.field}`,
     });
   }

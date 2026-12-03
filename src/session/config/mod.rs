@@ -71,6 +71,9 @@ pub struct Config {
     pub web: WebConfig,
 
     #[serde(default)]
+    pub mcp: McpConfig,
+
+    #[serde(default)]
     pub serve: ServeConfig,
 
     #[serde(default)]
@@ -2143,16 +2146,23 @@ pub struct NoticePolicy {
 }
 
 impl NoticePolicy {
-    /// Whether a notice of `severity` that has been visible for `age` is
-    /// hidden. Errors are never hidden: they are failures, not advisories.
-    pub fn hides(&self, severity: &str, age: std::time::Duration) -> bool {
+    /// When a notice of `severity` first seen at `first_seen` is hidden: `None`
+    /// if never (errors are failures, not advisories), `first_seen` itself when
+    /// hidden at once.
+    pub fn hides_at(
+        &self,
+        severity: &str,
+        first_seen: std::time::Instant,
+    ) -> Option<std::time::Instant> {
         if severity == "error" {
-            return false;
+            return None;
         }
         match self.display {
-            NoticeDisplay::Persistent => false,
-            NoticeDisplay::Hidden => true,
-            NoticeDisplay::Timeout => age.as_secs() >= u64::from(self.timeout_secs),
+            NoticeDisplay::Persistent => None,
+            NoticeDisplay::Hidden => Some(first_seen),
+            NoticeDisplay::Timeout => {
+                Some(first_seen + std::time::Duration::from_secs(u64::from(self.timeout_secs)))
+            }
         }
     }
 }
@@ -2652,20 +2662,6 @@ pub struct WebConfig {
     )]
     pub notify_on_wake_fire: bool,
 
-    /// Serve a Model Context Protocol server at `/mcp` on the daemon so MCP
-    /// clients holding the daemon token can list, create and send to sessions,
-    /// read their output, wait on them and approve requests. When false the
-    /// route does not exist. Read at daemon startup.
-    #[serde(default)]
-    #[setting(
-        label = "Let other apps control AoE",
-        widget = "toggle",
-        restart,
-        global_only,
-        summary = "Apps like Claude Code can list, create and send to your Sessions, read their output, wait on them and approve requests. Works when aoe serve uses the access link without a passphrase, or --auth none."
-    )]
-    pub mcp_enabled: bool,
-
     /// Show the diff pane when a Session opens whose pane layout the user has
     /// not changed in this browser.
     #[serde(default)]
@@ -2710,12 +2706,31 @@ impl Default for WebConfig {
             notify_on_idle: false,
             notify_on_error: true,
             notify_on_wake_fire: true,
-            mcp_enabled: false,
             auto_open_diff_pane: false,
             auto_open_terminal_pane: false,
             auto_open_plugin_panes: false,
         }
     }
+}
+
+/// The daemon's own MCP server at `/mcp`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, SettingsSection)]
+#[setting_section(name = "mcp", category = "Mcp")]
+pub struct McpConfig {
+    /// Serve a Model Context Protocol server at `/mcp` on the daemon so MCP
+    /// clients can list, create and send to sessions, read their output, wait
+    /// on them and approve requests, and so every Session AoE launches gets
+    /// the `aoe` server with its own scoped credential. When false the route
+    /// does not exist and no Session gets the server. Read at daemon startup.
+    #[serde(default)]
+    #[setting(
+        label = "Let other apps control AoE",
+        widget = "toggle",
+        restart,
+        global_only,
+        summary = "Apps like Claude Code can list, create and send to your Sessions, read their output, wait on them and approve requests. Every Session AoE launches also gets the aoe tools, limited to itself and the Sessions it started."
+    )]
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, SettingsSection)]
@@ -2903,19 +2918,31 @@ impl FunnelPort {
 impl ServeConfig {
     /// Read only `[serve]`, so an error in another section cannot block `aoe serve`.
     pub(crate) fn load() -> Result<Self> {
-        match Config::load_raw_table() {
-            Ok(table) => Self::from_table(&table),
-            Err(e) => {
-                tracing::warn!(target: "session.store", "Failed to read config, using default [serve]: {e}");
-                Ok(Self::default())
-            }
-        }
+        Self::from_table(&Self::load_table())
+    }
+
+    /// Loads the configured port or calls the fallback when the key is absent.
+    pub(crate) fn load_port(fallback: impl FnOnce() -> u16) -> Result<u16> {
+        let table = Self::load_table();
+        let config = Self::from_table(&table)?;
+        let configured = table
+            .get("serve")
+            .and_then(|serve| serve.get("port"))
+            .map(|_| config.port);
+        Ok(configured.unwrap_or_else(fallback))
     }
 
     /// Like [`ServeConfig::load`], but propagates read and parse errors, for callers that act on
     /// the result destructively. An absent config.toml still yields the defaults.
     pub(crate) fn load_strict() -> Result<Self> {
         Self::from_table(&Config::load_raw_table()?)
+    }
+
+    fn load_table() -> toml::Table {
+        Config::load_raw_table().unwrap_or_else(|error| {
+            tracing::warn!(target: "session.store", "Failed to read config, using default [serve]: {error}");
+            toml::Table::new()
+        })
     }
 
     fn from_table(table: &toml::Table) -> Result<Self> {
@@ -4839,7 +4866,7 @@ mod tests {
 
     #[test]
     fn notice_policy_hides_by_display_severity_and_age() {
-        use std::time::Duration;
+        use std::time::{Duration, Instant};
 
         let policy = |display| NoticePolicy {
             display,
@@ -4855,9 +4882,13 @@ mod tests {
             (NoticeDisplay::Timeout, "warning", 10, true),
             (NoticeDisplay::Timeout, "error", 999, false),
         ];
+        let first_seen = Instant::now();
         for (display, severity, age, hidden) in cases {
+            let now = first_seen + secs(age);
             assert_eq!(
-                policy(display).hides(severity, secs(age)),
+                policy(display)
+                    .hides_at(severity, first_seen)
+                    .is_some_and(|at| now >= at),
                 hidden,
                 "{display:?} {severity} {age}s"
             );

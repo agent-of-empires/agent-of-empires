@@ -83,6 +83,8 @@ export interface SessionResponse {
   has_managed_worktree: boolean;
   /** Delete has managed worktree state to clean up (single-repo or workspace). */
   has_cleanable_worktree?: boolean;
+  /** Any worktree or workspace, managed or not; host-only agents cannot run there. */
+  has_worktree?: boolean;
   /** Renaming also moves the worktree directory. */
   tie_workdir_to_name?: boolean;
   has_terminal: boolean;
@@ -250,6 +252,10 @@ export interface RichDiffFile {
   deletions: number;
   /** Omitted for single-repo sessions. */
   repo_name?: string;
+  /** Size and mtime of the working file; omitted when it is missing. */
+  content_token?: string;
+  /** Blob id of the comparison base; omitted for added files. */
+  base_token?: string;
 }
 
 export interface RepoBase {
@@ -727,7 +733,7 @@ export interface SuggestionProject {
   origin: string | null;
 }
 
-/** `preview` and `reason` are provider text and untrusted; only `draft` seeds a prompt. */
+/** `preview`, `reason` and `author` are provider text and untrusted; only `draft` seeds a prompt. */
 export interface SuggestionItem {
   id: string;
   provider_id: string;
@@ -736,6 +742,8 @@ export interface SuggestionItem {
   source_url: string;
   source_ref: string;
   preview: string;
+  /** The provider's login for the item's author, such as a GitHub login. */
+  author?: string | null;
   project?: string | null;
   criterion: string;
   mapping_key?: string | null;

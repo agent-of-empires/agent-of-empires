@@ -74,7 +74,7 @@ export function StartupErrorScreen({ detail, sessionId, isSandboxed = false, rec
   // A refused Update, cleared by the next detail, which arrives once the started container runs the adapter again.
   const [containerDownFor, setContainerDownFor] = useState<IncompatibleAgentDetail | null>(null);
 
-  const hostCommand = "install_command" in detail ? detail.install_command : null;
+  const hostCommand = ("install_command" in detail ? detail.install_command : null) ?? null;
   const manualCommand = sandboxed ? (info?.container_install_command ?? null) : hostCommand;
   // A sandboxed adapter npm can't install has no Daemon-built command; its hint runs in the container.
   const containerHint = sandboxed && !manualCommand ? hostCommand : null;
@@ -89,6 +89,13 @@ export function StartupErrorScreen({ detail, sessionId, isSandboxed = false, rec
       (containerDownFor === detail && install.errorCode === "container_not_running"));
   // A manual step can't run in a stopped container; Check again respawns the worker, which starts it.
   const manualWaitsOnContainer = !webInstall && info?.install_blocked === "container_not_running";
+  // Until install-info names the container's command, a sandboxed Session's fallback runs inside the container.
+  const protocolCommand =
+    detail.kind === "unsupported_protocol_version" && detail.install_command
+      ? (sandboxed && info?.container_install_command) || detail.install_command
+      : null;
+  const protocolInContainer = sandboxed && !info?.container_install_command;
+  const protocolWaitsOnContainer = protocolCommand !== null && info?.install_blocked === "container_not_running";
   const updating = install.state === "installing";
   const busy = respawnState === "retrying" || updating;
   // A stopped container, even one reported after the failure, has its own screen; every other failed update gets this card.
@@ -211,11 +218,25 @@ export function StartupErrorScreen({ detail, sessionId, isSandboxed = false, rec
               </>
             ) : detail.kind === "unsupported_protocol_version" ? (
               <>
-                <Step n={1} title={`Install an adapter that speaks ACP protocol ${detail.expected}`}>
+                {protocolWaitsOnContainer && <Step n={1} title="Click Check again to start the container" />}
+                <Step
+                  n={protocolWaitsOnContainer ? 2 : 1}
+                  title={`Install an adapter that speaks ACP protocol ${detail.expected}`}
+                >
                   This aoe build negotiates protocol {detail.expected}; the adapter speaks {detail.received}. Install an
                   adapter version for protocol {detail.expected}, or update aoe.
+                  {/* The Daemon sends a command only when the adapter is the older side. */}
+                  {protocolCommand && (
+                    <div className="mt-2">
+                      <p className="text-xs text-text-subtle" data-testid="startup-error-install-where">
+                        {protocolWaitsOnContainer ? "Once it's running, run" : "Run"} this{" "}
+                        {protocolInContainer ? "inside this Session's container" : "where the Daemon runs"}:
+                      </p>
+                      <CommandBlock {...splitInstallHint(protocolCommand)} testId="startup-error-install-command" />
+                    </div>
+                  )}
                 </Step>
-                {!observer && <Step n={2} title="Click Check again" />}
+                {!observer && <Step n={protocolWaitsOnContainer ? 3 : 2} title="Click Check again" />}
               </>
             ) : containerDown ? (
               <>

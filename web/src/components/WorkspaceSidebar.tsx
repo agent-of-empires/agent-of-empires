@@ -18,14 +18,14 @@ import { SidebarCompactContext } from "../lib/sidebarCompact";
 import { useMediaQuery } from "../hooks/useMediaQuery";
 import { TOUR_ANCHORS, tourAnchor } from "../lib/tourSteps";
 import { useServerDown } from "../lib/connectionState";
-import { workspaceAttentionCount } from "../lib/sidebarSort";
+import { sessionNeedsAttention, workspaceAttentionCount } from "../lib/sidebarSort";
 import { useUnreadIndicatorEnabled } from "../lib/unreadIndicator";
 import { useSidebarTriage } from "../hooks/useSidebarTriage";
 import { sessionWorkspaces } from "../lib/sessionWorkspace";
 import { ProjectsSection } from "./ProjectsSection";
 import { FoldChevron, PlusIcon, StrokeIcon } from "./icons";
 import { OverflowMenu, type OverflowItem } from "./OverflowMenu";
-import { Search, SquarePen } from "lucide-react";
+import { Search, SquarePen, X } from "lucide-react";
 import { usePersistedFlag } from "./usePersistedFlag";
 import { NAV_ITEM, ROWS, onSidebarArrowKey } from "./sidebar/keyboardNav";
 import { newDragClickGuard, useSuppressClickAfterDrag, type DragClickGuard } from "./sidebar/dnd";
@@ -33,7 +33,9 @@ import {
   filterFlat,
   filterNested,
   makeRowFilter,
+  noMatchSentence,
   renderedOrder,
+  shownSessionCount,
   sunkViews,
   visibleSubgroups,
 } from "./sidebar/filterGroups";
@@ -168,6 +170,7 @@ export function WorkspaceSidebar(props: Props) {
   const pluginAttention = usePluginAttention();
   const unreadCounts = useUnreadIndicatorEnabled();
   const filterRef = useRef<HTMLInputElement>(null);
+  const viewTriggerRef = useRef<HTMLButtonElement>(null);
   const [sunkExpanded, toggleSunkExpanded] = usePersistedFlag("aoe-sidebar-sunk-expanded", false);
   // The compact rail has no filter controls, so a query typed earlier stops applying without being cleared.
   const activeFilterQuery = compact ? "" : filterQuery;
@@ -185,6 +188,16 @@ export function WorkspaceSidebar(props: Props) {
     return [filterFlat(groups, keep), filterNested(nestedGroups, keep)] as const;
   }, [hasFilter, activeNeedsYou, pluginAttention, unreadCounts, q, matchesFacets, groups, nestedGroups]);
   const isNested = groupBy === "project";
+  const everyGroup = useMemo(
+    () => (isNested ? nestedGroups.flatMap((ng) => ng.subgroups) : groups),
+    [isNested, groups, nestedGroups],
+  );
+  const sessionNeedsYou = useCallback(
+    (s: Workspace["sessions"][number]) => sessionNeedsAttention(s, pluginAttention, unreadCounts),
+    [pluginAttention, unreadCounts],
+  );
+  // Global, whatever else is on: the chip says how many Sessions Needs you would show.
+  const needsYouCount = useMemo(() => shownSessionCount(everyGroup, sessionNeedsYou), [everyGroup, sessionNeedsYou]);
 
   // An expanded sibling keeps its own optimistic override, which has to reconcile against its one session,
   // also after its siblings are gone. Groups repeats a workspace per Group, so the records come from every
@@ -274,10 +287,14 @@ export function WorkspaceSidebar(props: Props) {
   };
 
   const savedProjectsMatchQuery =
+    (props.canManageProjects ?? true) &&
     !!q &&
     props.savedProjects.some((p) => p.displayName.toLowerCase().includes(q) || p.repoPath.toLowerCase().includes(q));
   const hasResults =
     (isNested ? filteredNested.length : filteredGroups.length) > 0 || (savedProjectsMatchQuery && !activeNeedsYou);
+  const noMatches = hasFilter && !hasResults;
+  // Under a filter the Projects section lists only Projects the text matches, so with none it would only be noise.
+  const showProjects = !hasFilter || (savedProjectsMatchQuery && !activeNeedsYou);
   const sunk = activeNeedsYou
     ? []
     : sunkViews(isNested ? filteredNested.flatMap((ng) => ng.subgroups) : filteredGroups);
@@ -313,6 +330,14 @@ export function WorkspaceSidebar(props: Props) {
       return !o;
     });
     if (!filterOpen) requestAnimationFrame(() => filterRef.current?.focus());
+  };
+
+  const clearAll = () => {
+    setFilterQuery("");
+    setNeedsYou(false);
+    facets.clearFacets();
+    // The pressed button goes with the filters, so focus moves to the field, or the View button with the bar closed.
+    (filterRef.current ?? viewTriggerRef.current)?.focus();
   };
 
   // A row the arrow keys focus scrolls into view clear of the pinned title row, which grows with the filter and facets.
@@ -385,6 +410,7 @@ export function WorkspaceSidebar(props: Props) {
               filterOpen={filterOpen}
               filterActive={activeNeedsYou}
               onToggleFilter={toggleFilter}
+              viewTriggerRef={viewTriggerRef}
               headingAnchored={!!props.drawer}
               onHome={props.onHome}
               phoneMenu={
@@ -395,32 +421,82 @@ export function WorkspaceSidebar(props: Props) {
             />
 
             {filterOpen && !compact && (
-              <div className="px-3 pb-2 flex items-center gap-1.5">
-                <input
-                  ref={filterRef}
-                  type="text"
-                  value={filterQuery}
-                  onChange={(e) => setFilterQuery(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Escape") toggleFilter();
-                  }}
-                  placeholder="Filter by name, branch, agent..."
-                  data-testid="sidebar-filter-input"
-                  className="min-w-0 flex-1 bg-surface-800 border border-surface-700 rounded-md px-2.5 py-1.5 text-[13px] text-text-primary placeholder:text-text-dim focus:border-brand-600 focus:outline-none"
-                />
+              <div className="px-3 pb-2 flex flex-col gap-1.5">
+                <div role="search" className="relative flex items-center">
+                  <Search size={14} aria-hidden className="pointer-events-none absolute left-2.5 text-text-dim" />
+                  <input
+                    ref={filterRef}
+                    type="text"
+                    value={filterQuery}
+                    onChange={(e) => setFilterQuery(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key !== "Escape") return;
+                      // Text clears first; Escape in an empty field hides the bar.
+                      if (filterQuery) setFilterQuery("");
+                      else toggleFilter();
+                    }}
+                    // The field handles Escape itself, so the app's Escape (dialogs, the file viewer) stays out.
+                    data-owns-escape="open"
+                    placeholder="Filter sessions"
+                    aria-label="Filter Sessions by Title, branch, path, Agent or group"
+                    data-testid="sidebar-filter-input"
+                    className="min-w-0 flex-1 h-[34px] max-md:h-11 bg-surface-800 border border-surface-700 rounded-md pl-8 pr-8 text-[13px] max-md:text-[16px] text-text-primary placeholder:text-text-dim focus:border-brand-600 focus:outline-none"
+                  />
+                  {filterQuery && (
+                    <button
+                      type="button"
+                      aria-label="Clear text"
+                      data-testid="sidebar-filter-clear-text"
+                      onClick={() => {
+                        setFilterQuery("");
+                        filterRef.current?.focus();
+                      }}
+                      className="absolute right-1 inline-flex items-center justify-center w-6 h-6 max-md:w-11 max-md:h-11 rounded text-text-dim hover:text-text-primary cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500"
+                    >
+                      <X size={14} aria-hidden />
+                    </button>
+                  )}
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    aria-pressed={needsYou}
+                    onClick={() => setNeedsYou((v) => !v)}
+                    data-testid="sidebar-filter-needs-you"
+                    title="Show only sessions that need you"
+                    className={`shrink-0 inline-flex items-center gap-1 h-[26px] max-md:h-11 px-2 rounded-full border text-[12px] cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500 ${
+                      needsYou
+                        ? "border-brand-600 bg-brand-500/15 text-brand-500"
+                        : "border-surface-700 text-text-secondary hover:text-text-primary hover:bg-surface-700/40"
+                    }`}
+                  >
+                    <span aria-hidden>⠃</span>
+                    Needs you
+                    <span data-testid="sidebar-filter-needs-you-count" className="tabular-nums">
+                      {needsYouCount}
+                    </span>
+                    {needsYou && <X size={12} aria-hidden />}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {hasFilter && !compact && (
+              <div className="px-3 pb-2 flex items-center justify-between gap-2 text-[12px] text-text-muted">
+                <span role="status" data-testid="sidebar-filter-result">
+                  {shownSessionCount(
+                    isNested ? filteredNested.flatMap((ng) => ng.subgroups) : filteredGroups,
+                    activeNeedsYou ? sessionNeedsYou : undefined,
+                  )}{" "}
+                  of {shownSessionCount(everyGroup)} Sessions
+                </span>
                 <button
                   type="button"
-                  aria-pressed={needsYou}
-                  onClick={() => setNeedsYou((v) => !v)}
-                  data-testid="sidebar-filter-needs-you"
-                  title="Show only sessions that need you"
-                  className={`shrink-0 h-8 px-2 rounded-md border text-[12px] cursor-pointer transition-colors ${
-                    needsYou
-                      ? "border-brand-600 bg-brand-500/15 text-brand-500"
-                      : "border-surface-700 text-text-secondary hover:text-text-primary hover:bg-surface-700/40"
-                  }`}
+                  onClick={clearAll}
+                  data-testid="sidebar-filter-clear-all"
+                  className="shrink-0 max-md:h-11 px-1 rounded text-text-secondary hover:text-text-primary cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500"
                 >
-                  Needs you
+                  Clear all
                 </button>
               </div>
             )}
@@ -479,7 +555,7 @@ export function WorkspaceSidebar(props: Props) {
               </div>
             )}
 
-            {(props.canManageProjects ?? true) && !activeNeedsYou && (
+            {(props.canManageProjects ?? true) && showProjects && (
               <ProjectsSection
                 projects={props.savedProjects}
                 drawsRepoHeaders={isNested}
@@ -493,17 +569,19 @@ export function WorkspaceSidebar(props: Props) {
               />
             )}
 
-            {!hasResults && hasFilter && (
-              <div className="px-4 py-8 text-center">
-                <p className="text-sm text-text-muted">
-                  {activeFilterQuery.trim() ? (
-                    <>No matches for &ldquo;{activeFilterQuery}&rdquo;</>
-                  ) : activeNeedsYou ? (
-                    "Nothing needs you"
-                  ) : (
-                    "No matching sessions"
-                  )}
+            {noMatches && (
+              <div className="px-4 py-8 text-center" data-testid="sidebar-filter-empty">
+                <p className="text-sm font-medium text-text-secondary">No Sessions match</p>
+                <p className="mt-1 text-[13px] text-text-muted">
+                  {noMatchSentence(activeFilterQuery.trim(), activeNeedsYou, facets.activeFacets.length > 0)}
                 </p>
+                <button
+                  type="button"
+                  onClick={clearAll}
+                  className="mt-4 inline-flex items-center h-8 max-md:h-11 px-3 rounded-md border border-surface-700 text-[13px] text-text-secondary hover:text-text-primary hover:bg-surface-700/40 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500"
+                >
+                  Clear filters
+                </button>
               </div>
             )}
 

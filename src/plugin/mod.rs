@@ -13,7 +13,7 @@ pub(crate) const EXECUTION_BUDGET: std::time::Duration =
 pub mod featured;
 pub mod fetch;
 pub mod install;
-pub mod integrity;
+pub use aoe_plugin_api::integrity;
 pub mod lockfile;
 pub mod registry;
 pub mod source;

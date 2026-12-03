@@ -4,6 +4,7 @@ pub mod acp;
 pub mod agent_integration;
 mod capability;
 mod id;
+pub mod integrity;
 mod manifest;
 mod mcp;
 pub mod session;

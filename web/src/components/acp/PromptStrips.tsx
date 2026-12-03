@@ -390,6 +390,10 @@ export function QueuedPromptsStrip({
           );
         })}
       </ul>
+      {/* Touch shows no tooltip, so the strip says how to edit. */}
+      <p data-testid="queued-strip-edit-hint" className="mt-1.5 text-[11px] leading-4 text-text-subtle">
+        Click the message to edit, or press ↑ in an empty composer. Enter saves, Esc cancels.
+      </p>
       {layout.toggleLabel && (
         <button
           type="button"
@@ -404,6 +408,9 @@ export function QueuedPromptsStrip({
 }
 
 const NO_ALIASES: readonly string[] = [];
+
+/** Every queued-row control is at least 32px square, the banner's size, around an unchanged icon or label. */
+const ROW_CONTROL = "inline-flex min-h-8 min-w-8 shrink-0 items-center justify-center rounded";
 
 const ACTION_TEXT: Partial<Record<QueuedAction, string>> = {
   stopAndSend: "Stop and send",
@@ -521,7 +528,7 @@ function QueuedPromptRow({
         type="button"
         onClick={onRemove}
         title="Drop this queued message"
-        className="shrink-0 rounded p-1 text-text-subtle hover:bg-surface-800 hover:text-text-secondary"
+        className={`${ROW_CONTROL} text-text-subtle hover:bg-surface-800 hover:text-text-secondary`}
       >
         <X className="h-3.5 w-3.5" />
       </button>
@@ -559,7 +566,7 @@ function QueuedRowAction({
           aria-disabled="true"
           aria-label={why}
           data-testid="queued-send-now"
-          className={`shrink-0 cursor-not-allowed rounded text-text-subtle opacity-60 ${text ? "px-1.5 py-0.5 text-[11px] font-medium" : "p-1"}`}
+          className={`${ROW_CONTROL} cursor-not-allowed text-text-subtle opacity-60 ${text ? "px-1.5 text-[11px] font-medium" : ""}`}
         >
           {text ?? <SendHorizontal className="h-3.5 w-3.5" />}
         </button>
@@ -572,7 +579,7 @@ function QueuedRowAction({
         type="button"
         onClick={handler}
         data-testid="queued-send-now"
-        className="shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium text-text-primary hover:bg-surface-800"
+        className={`${ROW_CONTROL} px-1.5 text-[11px] font-medium text-text-primary hover:bg-surface-800`}
       >
         {text}
       </button>
@@ -585,7 +592,7 @@ function QueuedRowAction({
       title="Send this message now"
       aria-label="Send this queued message now"
       data-testid="queued-send-now"
-      className="shrink-0 rounded p-1 text-status-unread hover:bg-surface-800 hover:text-text-primary"
+      className={`${ROW_CONTROL} text-status-unread hover:bg-surface-800 hover:text-text-primary`}
     >
       <SendHorizontal className="h-3.5 w-3.5" />
     </button>
@@ -626,7 +633,7 @@ function QueuedPromptEditor({
         onMouseDown={(e) => e.preventDefault()}
         onClick={() => onSave(draft)}
         title="Save (Enter)"
-        className="shrink-0 rounded p-1 text-text-dim hover:bg-surface-800 hover:text-emerald-300"
+        className={`${ROW_CONTROL} text-text-dim hover:bg-surface-800 hover:text-emerald-300`}
       >
         <Check className="h-3.5 w-3.5" />
       </button>

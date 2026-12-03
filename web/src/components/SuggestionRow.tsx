@@ -47,6 +47,8 @@ interface RowProps {
   /** One line on wide screens, with this short reference (`#12`) ahead of the reason. */
   inlineRef?: string;
   reason: string;
+  /** The provider's login for the item's author; untrusted text. */
+  author?: string | null;
   project?: string | null;
   /** Replaces the reason with the started Session's state. */
   session?: StartedSession;
@@ -86,6 +88,7 @@ export function SuggestionRow({
   sourceRef,
   inlineRef,
   reason,
+  author,
   project,
   session,
   stale,
@@ -130,6 +133,12 @@ export function SuggestionRow({
               <>
                 {" · "}
                 <span className="font-mono font-medium text-text-secondary">{project}</span>
+              </>
+            )}
+            {author && (
+              <>
+                {" · by "}
+                <span className="font-mono font-medium text-text-secondary">{author}</span>
               </>
             )}
           </p>

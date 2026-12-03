@@ -77,6 +77,7 @@ mod resume;
 mod retroactive_capture;
 mod session_id;
 mod sid_persist;
+pub(crate) use sid_persist::fork_capture_gate;
 mod start;
 mod status;
 mod status_update;
@@ -238,6 +239,8 @@ pub struct DetectionState {
     /// flipped parked sessions between Idle and Running every few seconds.
     pub pending: Option<Status>,
     pub observation_key: Option<tmux::ObservationKey>,
+    /// `status_rules::generation` at the last capture.
+    pub rules_generation: u64,
     /// The hook file at the last capture; `None` when there was none or its mtime was unreadable.
     pub hook: Option<HookStamp>,
     /// Whether the last verdict was an Error for a pane that ended, so a poll that reuses it can
@@ -268,7 +271,8 @@ pub struct PendingInitialTurn {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     /// Stable machine-readable form of `error`, for the causes a client can act
-    /// on (`agent_folder_not_trusted`, `agent_bypass_not_accepted`, `input_line_busy`).
+    /// on (`agent_folder_not_trusted`, `agent_bypass_not_accepted`,
+    /// `agent_waiting`, `input_line_busy`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,
     /// Identifies this turn across reloads, so state kept for one turn never
@@ -880,6 +884,11 @@ pub struct Instance {
     /// #2609.
     #[serde(skip)]
     pub(crate) force_fresh_next_launch: bool,
+
+    /// Runtime-only: the child sid that settled a pending fork before the
+    /// launch capture ran, so the resume policy does not drop it.
+    #[serde(skip)]
+    pub(crate) recovered_fork_child: Option<String>,
 
     /// Runtime-only: which profile this instance was loaded from. Not persisted to disk.
     #[serde(default, skip_serializing)]
