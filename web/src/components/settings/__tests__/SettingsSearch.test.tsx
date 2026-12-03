@@ -69,11 +69,22 @@ describe("SettingsSearch", () => {
   });
 
   it("finds a hand-written row and jumps to its anchor on its page", () => {
-    const { onJump } = search("passkey");
-    const row = screen.getByTestId("settings-search-hit-row-passkeys");
-    expect(row.textContent).toContain("Dashboard › Devices · Sign in with Touch ID, Face ID or a security key.");
+    const { onJump } = search("mobile key");
+    const row = screen.getByTestId("settings-search-hit-row-mobile-keys");
+    expect(row.textContent).toContain(
+      "Dashboard › Terminal · Extra keys above a phone's keyboard in the live terminal.",
+    );
     fireEvent.click(row);
-    expect(onJump).toHaveBeenCalledWith(expect.objectContaining({ kind: "row", anchor: "passkeys", tab: "devices" }));
+    expect(onJump).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: "row", anchor: "mobile-keys", tab: "terminal" }),
+    );
+  });
+
+  it("does not offer Passkeys where this browser can't add one, since the section hides there", () => {
+    // jsdom has no PublicKeyCredential, as a browser without passkey support.
+    search("passkey");
+    expect(screen.queryByTestId("settings-search-hit-row-passkeys")).toBeNull();
+    expect(screen.getByTestId("settings-search-hit-page-devices")).toBeTruthy();
   });
 
   it.each([

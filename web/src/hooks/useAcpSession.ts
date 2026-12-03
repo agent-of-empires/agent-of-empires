@@ -252,7 +252,7 @@ function markQueuedEdited(sessionId: string, id: string, text: string): void {
   queuePosts.get(sessionId)?.edited.set(id, text);
 }
 
-// Counts local queue edits and removals, bumped at issue and again when the server call settles.
+// Counts local queue edits, removals, and clears, bumped at issue and again when the server call settles.
 // One monotonic counter, not per session: another session's bump only costs a spare re-list.
 let queueMutations = 0;
 
@@ -260,7 +260,7 @@ function bumpQueueMutations(): void {
   queueMutations += 1;
 }
 
-// In-flight edit and removal requests per session; a list waits only for its own session's,
+// In-flight edit, removal, and clear requests per session; a list waits only for its own session's,
 // so it never snapshots uncommitted state and another session's write never delays it.
 const queueWrites = new Map<string, Set<Promise<unknown>>>();
 
@@ -644,7 +644,8 @@ export function useAcpSession(
       sessionId,
       queuedPromptsRef.current.map((q) => q.id),
     );
-    void clearServerQueue(sessionId);
+    bumpQueueMutations();
+    trackQueueWrite(sessionId, clearServerQueue(sessionId));
   }, [sessionId, queuedPromptsRef]);
 
   // Never bind this to Escape: an accidental press would abort work the user meant to keep.

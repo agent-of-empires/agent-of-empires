@@ -557,6 +557,22 @@
       "notes": "A held repeat stops on pad release, an off-pad pointerup or pointercancel, window blur, pagehide, a hidden page, and unmount. A fresh primary press of the same pointer type ends a gesture whose release was lost, including one reusing the lost pointer's ID, and the new drag moves from its own origin. A second finger, its release, or a primary pointer of another type leaves the held gesture repeating."
     },
     {
+      "id": "terminal.arrow-joystick-placement",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": ["src/components/__tests__/ArrowJoystick.test.tsx"],
+      "components": ["web/src/components/ArrowJoystick.tsx", "web/src/lib/arrowJoystick.ts"],
+      "notes": "A long-press inside the dead zone picks the pad up and sends no arrows while it moves; a drag past the dead zone first stays an arrow drag. Release, or a move cut short, snaps to the nearer side at the dropped height, held inside the terminal area and above the right corner's button, and stores that spot per device. A stored spot is read back, a broken one gives the default, and a shrinking terminal area re-places the pad without rewriting the spot."
+    },
+    {
+      "id": "terminal.arrow-joystick-placement-browser",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": ["tests/live-terminal-compose.spec.ts"],
+      "components": ["web/src/components/ArrowJoystick.tsx"],
+      "notes": "On a touch phone viewport, a long-press and drag to the lower left lands the pad on the left edge, inside the terminal area and clear of the key bar and control strip, and a fresh load puts it back there."
+    },
+    {
       "id": "terminal.mobile-ctrl-consumption",
       "kind": "live-playwright",
       "risk": "high",
@@ -1147,7 +1163,8 @@
       "risk": "medium",
       "specs": [
         "src/components/settings/__tests__/settingsSearchIndex.test.ts",
-        "src/components/settings/__tests__/SettingsSearch.test.tsx"
+        "src/components/settings/__tests__/SettingsSearch.test.tsx",
+        "src/components/settings/__tests__/settingsSearchRows.test.ts"
       ],
       "components": [
         "web/src/components/settings/SettingsSearch.tsx",
@@ -2582,7 +2599,7 @@
       "risk": "low",
       "specs": ["src/components/sidebar/filterGroups.test.ts"],
       "components": ["web/src/components/sidebar/filterGroups.ts"],
-      "notes": "The Snoozed & archived footer lists archived Workspaces newest archived_at first, then snoozed ones soonest snoozed_until first, across every group whatever the sidebar sort; Shift+click ranges follow that order; ties keep group order."
+      "notes": "The Snoozed & archived footer lists archived Workspaces newest archived_at first, then snoozed ones soonest snoozed_until first, across every group regardless of the sidebar sort. Trashed sessions do not affect the order. Shift+click ranges follow that order, and ties keep group order."
     },
     {
       "id": "sidebar.group-reorder",
@@ -2987,7 +3004,19 @@
         "web/src/components/sidebar/SidebarViewMenu.tsx",
         "web/src/components/plugin/PluginSlots.tsx"
       ],
-      "notes": "A facet no row matches shows \"No matching sessions\"."
+      "notes": "A facet no row matches shows \"No Sessions match\" and names the plugin filters."
+    },
+    {
+      "id": "sidebar.filter-bar",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": ["tests/sidebar-filter-bar.spec.ts"],
+      "components": [
+        "web/src/components/WorkspaceSidebar.tsx",
+        "web/src/components/sidebar/GroupLists.tsx",
+        "web/src/components/sidebar/SidebarGroupHeader.tsx"
+      ],
+      "notes": "The result line, header counts that follow the filter, Needs you's global count, the empty state, Escape kept from the app, focus after Clear text and Clear all, Clear all clearing a plugin facet, and 44px phone targets."
     },
     {
       "id": "plugins.link-navigation",
@@ -4262,10 +4291,19 @@
     },
     {
       "id": "acp.switch-agent-context-menu",
-      "kind": "vitest",
+      "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["src/components/__tests__/SessionRowTriage.test.tsx", "src/lib/__tests__/switchAgentTrigger.test.ts"],
-      "components": ["web/src/components/WorkspaceSidebar.tsx", "web/src/components/acp/Composer.tsx"]
+      "specs": [
+        "src/components/__tests__/SessionRowTriage.test.tsx",
+        "src/components/__tests__/SwitchToolDialog.test.tsx",
+        "src/lib/__tests__/switchAgentTrigger.test.ts",
+        "tests/sidebar-context-menu.spec.ts"
+      ],
+      "components": [
+        "web/src/components/WorkspaceSidebar.tsx",
+        "web/src/components/acp/Composer.tsx",
+        "web/src/components/sidebar/SwitchToolDialog.tsx"
+      ]
     },
     {
       "id": "acp.switch-account",
@@ -4835,7 +4873,7 @@
         "web/src/components/acp/RecoveryActionRow.tsx",
         "web/src/components/sidebar/RecreateContainerDialog.tsx"
       ],
-      "notes": "Headlines name the Agent from install-info (\"The Agent\" before it answers), say \"in this sandbox\" only for a sandboxed update, and drop \"ACP\"; the update's version line uses the unscoped package name. One button label, Update & restart. While the update runs only it shows: step 2 reads Updating inside the container or Updating <Agent> with the restart hint, the fallback command is hidden and Check again is disabled. A done step 1 is one line. A failed update gets its own Update failed card: npm's exit code on the version line, or the error text with no code, npm's output under Details, Try again, and the fallback command, which wraps and has a bordered Copy button; asserted at desktop and 375px with no sideways scroll. If installs are turned off after the failure, the card shows the permission step and the disabled Try again points at it; a stopped container reported after the failure gets the stopped-container steps instead of the card. The divider above Details is neutral. Steps follow install-info: installs allowed, read-only or CityHall, sandboxed, a stopped container (whose manual steps start with Check again, which starts it), npm-installable. Re-reads it on focus so a setting turned on in the TUI unlocks Update; the in-container command comes from the Daemon. Descriptive text uses text-text-subtle, with no text-text-secondary or text-text-dim classes, asserted across install-off, allowed, sandboxed, non-npm and protocol states. A sandboxed Session the Session menu could recreate (shared canRecreateContainer) gets Recreate container in every state once install-info confirms the Sandbox, never on read-only or CityHall; it opens the menu's confirmation, which fits at 375px, and Details describes it in the dialog's terms only where it's offered."
+      "notes": "Headlines name the Agent from install-info (\"The Agent\" before it answers), say \"in this sandbox\" only for a sandboxed update, and drop \"ACP\"; the update's version line uses the unscoped package name. One button label, Update & restart. While the update runs only it shows: step 2 reads Updating inside the container or Updating <Agent> with the restart hint, the fallback command is hidden and Check again is disabled. A done step 1 is one line. A failed update gets its own Update failed card: npm's exit code on the version line, or the error text with no code, npm's output under Details, Try again, and the fallback command, which wraps and has a bordered Copy button; asserted at desktop and 375px with no sideways scroll. If installs are turned off after the failure, the card shows the permission step and the disabled Try again points at it; a stopped container reported after the failure gets the stopped-container steps instead of the card. The divider above Details is neutral. Steps follow install-info: installs allowed, read-only or CityHall, sandboxed, a stopped container (whose manual steps start with Check again, which starts it), npm-installable. Re-reads it on focus so a setting turned on in the TUI unlocks Update; the in-container command comes from the Daemon. Descriptive text uses text-text-subtle, with no text-text-secondary or text-text-dim classes, asserted across install-off, allowed, sandboxed, non-npm and protocol states. A sandboxed Session the Session menu could recreate (shared canRecreateContainer) gets Recreate container in every state once install-info confirms the Sandbox, never on read-only or CityHall; it opens the menu's confirmation, which fits at 375px, and Details describes it in the dialog's terms only where it's offered. A protocol mismatch from an older adapter shows the Daemon's install command and says where it runs: inside this Session's container for a sandboxed Session with no container command, including while install-info loads or when it doesn't answer, and otherwise where the Daemon runs; a stopped container's steps start with Check again, which starts it."
     },
     {
       "id": "acp.startup-error-banner",
@@ -5338,7 +5376,13 @@
       "kind": "mocked-playwright",
       "risk": "medium",
       "specs": ["tests/auth-sign-out.spec.ts"],
-      "components": ["web/src/components/OverflowMenu.tsx", "web/src/components/TopBar.tsx"]
+      "components": [
+        "web/src/components/OverflowMenu.tsx",
+        "web/src/components/TopBar.tsx",
+        "web/src/App.tsx",
+        "web/src/hooks/acpSession/stateCache.ts"
+      ],
+      "notes": "Signing out returns to the passphrase screen and removes persisted ACP state, pending prompts, and completion markers from localStorage."
     },
     {
       "id": "story.modal-about",
@@ -5712,6 +5756,14 @@
       "risk": "medium",
       "specs": ["tests/live/acp-stories/queue.spec.ts"],
       "components": ["web/src/components/acp/StructuredView.tsx"]
+    },
+    {
+      "id": "acp.story.queue-clear-reconcile",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": ["src/hooks/useAcpSession.test.ts"],
+      "components": ["web/src/hooks/useAcpSession.ts"],
+      "notes": "Bulk clearQueue() bumps queueMutations and tracks the bulk DELETE so overlapping or stale listServerQueue() responses wait and re-list instead of restoring cleared rows (#6279)."
     },
     {
       "id": "acp.story.queue-recall-arrow",
@@ -6764,6 +6816,14 @@
       "specs": ["tests/settings-search.spec.ts"],
       "components": ["web/src/components/settings/SettingsSearch.tsx"],
       "notes": "While there's a query the field shows the result count and a clear button; the count is the one status region and, at zero, says what matched nothing. No match shows the empty state in the search panel, whose Clear search empties the field and keeps focus. #6413."
+    },
+    {
+      "id": "acp.queued-strip-edit-hint",
+      "kind": "mocked-playwright",
+      "risk": "low",
+      "specs": ["tests/acp-queued-strip-controls.spec.ts", "src/components/acp/QueuedPromptsStrip.test.tsx"],
+      "components": ["web/src/components/acp/PromptStrips.tsx"],
+      "notes": "Under the queued rows the strip says how to edit one (click it, or ↑ in an empty composer; Enter saves, Esc cancels), since touch shows no tooltip; the row text keeps its Click to edit tooltip. Send now in every form (icon, Stop and send, Start and send, unavailable or blocked), Drop and the editor's Save are at least 32px square around an unchanged icon or label, measured at 1280px and 375px, where the hint wraps without horizontal scroll. #6403."
     }
   ]
 }

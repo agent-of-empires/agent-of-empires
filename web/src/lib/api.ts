@@ -93,12 +93,19 @@ async function kindRequest<Ok>(
   return { kind: "error", message };
 }
 
-async function okWithMessage(url: string, init: RequestInit): Promise<{ ok: boolean; message?: string }> {
+async function okWithMessage(
+  url: string,
+  init: RequestInit,
+): Promise<{ ok: boolean; message?: string; code?: string }> {
   try {
     const res = await fetch(url, init);
     if (res.ok) return { ok: true };
     const payload = (await res.json().catch(() => null)) as Payload | null;
-    return { ok: false, message: stringField(payload, "message") };
+    return {
+      ok: false,
+      message: stringField(payload, "message"),
+      code: res.headers.get("AoE-Error-Code") ?? undefined,
+    };
   } catch {
     return { ok: false };
   }
@@ -2858,14 +2865,7 @@ export async function login(passphrase: string): Promise<{ ok: boolean; error?: 
   });
 }
 
-/** The browser can parse and serialize WebAuthn JSON, which the passkey calls rely on. */
-export function passkeysSupported(): boolean {
-  return (
-    typeof PublicKeyCredential !== "undefined" &&
-    typeof PublicKeyCredential.parseRequestOptionsFromJSON === "function" &&
-    typeof PublicKeyCredential.parseCreationOptionsFromJSON === "function"
-  );
-}
+export { passkeysSupported } from "./passkeySupport";
 
 interface PasskeyCeremony<Options> {
   transaction_id: string;
@@ -3061,10 +3061,17 @@ export async function recreateSessionContainer(id: string): Promise<{ ok: boolea
   return okWithMessage(`/api/sessions/${encodeURIComponent(id)}/recreate-container`, { method: "POST" });
 }
 
-/** Restarts a session's Agent, replacing a running structured worker; the conversation resumes. */
-export async function restartSession(id: string): Promise<{ ok: boolean; message?: string }> {
+/** Restarts a session's Agent, replacing a running structured worker; the conversation resumes.
+ *  With `tool`, the session restarts on that tool instead. */
+export async function restartSession(
+  id: string,
+  opts?: { tool?: string },
+): Promise<{ ok: boolean; message?: string; code?: string }> {
   try {
-    return await okWithMessage(`/api/sessions/${encodeURIComponent(id)}/restart`, { method: "POST" });
+    return await okWithMessage(
+      `/api/sessions/${encodeURIComponent(id)}/restart`,
+      opts?.tool ? jsonInit("POST", { tool: opts.tool }) : { method: "POST" },
+    );
   } catch {
     return { ok: false };
   }
