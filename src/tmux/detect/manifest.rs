@@ -543,7 +543,8 @@ impl Manifest {
 
     /// The agent's mode, read below the live input box's closing rule. The box is the last line
     /// matching its prompt, so a mode line in the scrollback is not read, and the rule bounds a
-    /// multiline draft, so a draft line is not read either.
+    /// multiline draft, so a draft line is not read either. The rule starts at column 0, where
+    /// typed rows are indented.
     pub(super) fn mode_label<'a>(&self, screen: &'a str) -> Option<&'a str> {
         let mode = self.mode.as_ref()?;
         let prompt = &self.input_box.as_ref()?.prompt;
@@ -553,7 +554,7 @@ impl Manifest {
             + 1
             + lines[box_row + 1..]
                 .iter()
-                .position(|line| super::region::line_is_horizontal_rule(line.trim()))?;
+                .position(|line| super::region::line_is_horizontal_rule(line.trim_end()))?;
         lines[rule_row + 1..].iter().find_map(|line| {
             let label = mode.captures(line.trim())?.name("label")?.as_str().trim();
             (!label.is_empty()).then_some(label)
@@ -937,9 +938,10 @@ not = [{ region = "evidence(secondary)", contains = ["cancel"] }]
         let scrollback_only =
             format!("❯ old\n{rule}\n  ⏵⏵ auto mode on\n● later output\n{rule}\n❯ \n{rule}");
         assert_eq!(manifest.mode_label(&scrollback_only), None);
-        // A multiline draft line shaped like a footer sits inside the box, above its closing rule.
+        // Draft rows shaped like a rule and a footer sit inside the box, above its closing rule,
+        // which starts at column 0 where typed rows are indented.
         let draft = format!(
-            "{rule}\n❯ Explain this footer:\n  ⏵⏵ bypass permissions on\n{rule}\n  ⏸ manual mode on"
+            "{rule}\n❯ Explain this footer:\n  ───────\n  ⏵⏵ bypass permissions on\n{rule}\n  ⏸ manual mode on"
         );
         assert_eq!(manifest.mode_label(&draft), Some("manual mode on"));
         assert_eq!(
