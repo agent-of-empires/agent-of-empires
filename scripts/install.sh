@@ -195,7 +195,7 @@ main() {
     fi
 
     echo ""
-    success "Installed. Start with:"
+    info "Start with:"
     info "  aoe          terminal UI"
     info "  aoe serve    web UI in your browser"
     echo ""
