@@ -48,7 +48,7 @@ export const SETUP_STEP_INFO: Record<SetupStepKey, SetupStepInfo> = {
   },
   first_session: {
     title: "First session",
-    lead: "Say what you want done first. It becomes the first prompt of a new session.",
+    lead: "Start a session in your Project. You write its first prompt in the next form.",
     link: "/setup?step=first_session",
     linkLabel: "Setup › First session",
   },
