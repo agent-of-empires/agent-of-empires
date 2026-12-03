@@ -42,7 +42,7 @@ If the repo defines [hooks](repo-config.md) you have not approved, Start pauses 
 
 **▾** next to Start shows what Start will use for this suggestion (Project, agent, view, worktree) and offers:
 
-- **Start with changes**: opens the New session dialog prefilled from the preset, for this one only. A strip above the form names the source and says "issue text not included", which is the default: AoE does not add the item's preview to the prompt unless you turn on the Issue text switch. The prompt itself is the preset's or the provider's draft, which the provider writes and can quote the source, so read it before you launch. The dialog also shows "From the <kind> preset" with an **Edit preset** link.
+- **Start with changes**: opens the New session dialog prefilled from the preset, for this one only. A strip above the form names the source and says "issue text not included", which is the default: AoE does not add the item's preview to the prompt unless you turn on the Issue text switch. The editable **Prompt** above the Project and Agent chips holds the preset's or the provider's draft, which the provider writes and can quote the source, so read it before you launch. The dialog also shows "From the <kind> preset" with an **Edit preset** link.
 - **Copy prompt**, **Open in <provider> ↗**, and **Edit the <kind> preset** (Settings › Suggestions).
 
 If the repo has no Project yet, **Start in… ▾** replaces Start. Picking a Project links the repo to it, then starts, so later suggestions from that repo start in one click. It is off on read-only dashboards and in CityHall mode, which cannot save the link.
@@ -99,7 +99,7 @@ If a provider is switched off, its items are hidden and the view says "<provider
 
 ### Presets
 
-Each kind of suggestion has a preset: what **Start** uses for every suggestion of that kind. **Edit** on a kind opens it with the same settings as the New session dialog: **Agent**, **View** (Structured or Terminal), **Worktree**, **Sandbox**, **Yolo mode** and **Prompt**. The Project is not part of a preset: it comes from the repo's link, so one preset works across repos.
+Each kind of suggestion has a preset: what **Start** uses for every suggestion of that kind. **Edit** on a kind opens it with the New session dialog's settings, **Agent**, **View** (Structured or Terminal), **Worktree**, **Sandbox** and **Yolo mode**, plus the **Prompt**. The Project is not part of a preset: it comes from the repo's link, so one preset works across repos.
 
 Until you edit it, a preset follows your new-session defaults (Yolo mode included) and the plugin's own prompt, so a later change to the defaults flows through. The **Agent** is settled in this order: a saved preset's own agent, then the item's Project's `default_tool` (the same agent the New session dialog and `aoe add` start with in that project, set through `PATCH /api/projects` or `projects.json`, so a repository cannot choose the agent), then the profile's `session.default_tool`, then Claude Code. An item whose repo is linked to no Project skips the Project step. **Save** stores the whole preset for the current Profile. **Reset to <source>'s settings** removes your edits.
 

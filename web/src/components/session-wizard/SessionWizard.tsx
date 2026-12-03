@@ -406,6 +406,14 @@ export function SessionWizard({
   // The form is seeded once, so a later prefill (a slow Start with changes) must not swap its provenance.
   const [prefill] = useState(openedWith);
   const issueText = prefill?.source?.text ?? restore?.issueText;
+  // Only a suggestion brings a first prompt; a plain New Session leaves the ask to the running session.
+  const [showPrompt] = useState(
+    () =>
+      !nameOnly &&
+      (restore
+        ? !!restore.data.initialPrompt.trim() || !!restore.suggestion
+        : !!(prefill?.initialPrompt || prefill?.source || prefill?.template)),
+  );
   const [state, dispatch] = useReducer(reducer, {
     data: restore?.data ?? initialWizardData(prefill, nameOnly),
     servedProfile: servedProfile ?? "",
@@ -1298,7 +1306,10 @@ export function SessionWizard({
   const alwaysYolo = (structuredOn ? selectedAgent?.acp_always_yolo : selectedAgent?.always_yolo) === true;
   // The Daemon types a first prompt only into an agent it knows: not a custom command or an override.
   const promptUndeliverable =
-    !structuredOn && !!d.initialPrompt.trim() && (selectedAgent?.kind === "custom" || !!d.commandOverride);
+    showPrompt &&
+    !structuredOn &&
+    !!d.initialPrompt.trim() &&
+    (selectedAgent?.kind === "custom" || !!d.commandOverride);
   const agentCustomized = !!(d.extraArgs || d.commandOverride || d.customInstruction);
   const openPanel = (next: Panel) => () => setPanel(next);
   // A deleted Profile needs a way out even when only one other is left.
@@ -1366,7 +1377,7 @@ export function SessionWizard({
       <input
         id="wizard-title"
         type="text"
-        // The only field of a name-only form; elsewhere the prompt comes first.
+        // The only field of a name-only form.
         autoFocus={hasFinePointer() && nameOnly}
         value={d.title}
         onChange={(e) => handleChange("title", e.target.value)}
@@ -1382,18 +1393,21 @@ export function SessionWizard({
     <div className="space-y-4">
       {prefill?.source && <SourceStrip source={prefill.source} />}
       <RowGroup>
-        <label htmlFor="wizard-initial-prompt" className="sr-only">
-          Prompt
-        </label>
-        <textarea
-          id="wizard-initial-prompt"
-          value={d.initialPrompt}
-          onChange={(e) => handleChange("initialPrompt", e.target.value)}
-          autoFocus={hasFinePointer()}
-          placeholder="Describe a task, or leave empty to start the agent idle"
-          rows={4}
-          className={`${ROW_INPUT} block resize-y px-4 md:px-3`}
-        />
+        {showPrompt && (
+          <>
+            <label htmlFor="wizard-initial-prompt" className="sr-only">
+              Prompt
+            </label>
+            <textarea
+              id="wizard-initial-prompt"
+              value={d.initialPrompt}
+              onChange={(e) => handleChange("initialPrompt", e.target.value)}
+              autoFocus={hasFinePointer()}
+              rows={4}
+              className={`${ROW_INPUT} block resize-y px-4 md:px-3`}
+            />
+          </>
+        )}
         {promptUndeliverable && (
           <p data-testid="wizard-prompt-undeliverable" className="px-4 md:px-3 pb-2 text-[11px] text-status-warning">
             {selectedAgent?.kind === "custom" ? "A custom agent" : "An agent with a command override"} won't receive
@@ -1409,10 +1423,13 @@ export function SessionWizard({
             </button>
           </p>
         )}
-        <div className="flex flex-wrap items-center gap-2 px-4 md:px-3 pb-3 md:pb-2">
+        <div
+          className={`flex flex-wrap items-center gap-2 px-4 md:px-3 pb-3 md:pb-2${showPrompt ? "" : " pt-3 md:pt-2"}`}
+        >
           <ChipButton
             label="Project"
             testId="wizard-project-row"
+            autoFocus={hasFinePointer() && !showPrompt}
             title={d.scratch ? undefined : d.path || undefined}
             value={
               d.scratch ? (

@@ -104,8 +104,11 @@ describe("SessionWizard last-project memory", () => {
     fetchProfileAgents.mockResolvedValue([
       { name: "shell", display_name: "shell", installed: true, acp_capable: false, ...agent },
     ]);
-    const { getByLabelText, findByTestId, queryByTestId } = renderWizard({ path: "/tmp/other", tool: "shell" });
-    fireEvent.change(getByLabelText("Prompt"), { target: { value: "fix the test" } });
+    const { findByTestId, queryByTestId } = renderWizard({
+      path: "/tmp/other",
+      tool: "shell",
+      initialPrompt: "fix the test",
+    });
     if (warns) expect((await findByTestId("wizard-prompt-undeliverable")).textContent).toMatch(/custom agent/);
     else {
       await waitFor(() => expect(fetchProfileAgents).toHaveBeenCalled());
@@ -199,15 +202,30 @@ describe("SessionWizard last-project memory", () => {
       window.matchMedia = matchMedia;
     });
 
-    it.each<[string, () => void, boolean, string]>([
-      ["a remembered project", () => localStorage.setItem(PROJECT_KEY, "/tmp/remembered"), false, "Prompt"],
-      ["no project", () => {}, false, "Prompt"],
-      ["More options open", () => localStorage.setItem("aoe-new-session-more-options", "1"), false, "Prompt"],
-      ["a name-only form", () => {}, true, "Title"],
-    ])("focuses the right field with %s", (_label, setup, nameOnly, field) => {
+    const projectChip = () => screen.getByTestId("wizard-project-row");
+    const labelled = (label: string) => () => screen.getByLabelText(label);
+    it.each<[string, () => void, WizardPrefill | undefined, boolean, () => HTMLElement]>([
+      [
+        "a remembered project",
+        () => localStorage.setItem(PROJECT_KEY, "/tmp/remembered"),
+        undefined,
+        false,
+        projectChip,
+      ],
+      ["no project", () => {}, undefined, false, projectChip],
+      [
+        "More options open",
+        () => localStorage.setItem("aoe-new-session-more-options", "1"),
+        undefined,
+        false,
+        projectChip,
+      ],
+      ["a suggestion's prompt", () => {}, { path: "/tmp/other", initialPrompt: "do it" }, false, labelled("Prompt")],
+      ["a name-only form", () => {}, undefined, true, labelled("Title")],
+    ])("focuses the right control with %s", (_label, setup, prefill, nameOnly, target) => {
       setup();
-      const { getByLabelText } = renderWizard(undefined, nameOnly);
-      expect(document.activeElement).toBe(getByLabelText(field));
+      renderWizard(prefill, nameOnly);
+      expect(document.activeElement).toBe(target());
     });
   });
 

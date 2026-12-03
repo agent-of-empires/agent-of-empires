@@ -1,5 +1,5 @@
-// New-session wizard DSL, shared by mocked and live specs: a prompt with Project and Agent chips,
-// then one-line rows, whose details open in sub-panels. Queries scope to the modal because the app
+// New-session wizard DSL, shared by mocked and live specs: Project and Agent chips (under a
+// suggestion's prompt), then one-line rows, whose details open in sub-panels. Queries scope to the modal because the app
 // shell behind it owns colliding labels.
 
 import { expect, type Locator, type Page, type Route } from "@playwright/test";

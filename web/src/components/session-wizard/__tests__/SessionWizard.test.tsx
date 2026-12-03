@@ -2897,9 +2897,19 @@ describe("SessionWizard initial prompt", () => {
     expect((screen.getByLabelText("Prompt") as HTMLTextAreaElement).value).toBe("do it");
   });
 
-  it("omits initial_prompt when the field is blank", async () => {
-    renderWizard();
-    fireEvent.change(screen.getByLabelText("Prompt"), { target: { value: "  " } });
+  it.each([
+    ["keeps a failed create's prompt", "fix it", "fix it"],
+    ["shows no prompt for a failed plain create", "", null],
+  ])("a reopened form %s", (_label, prompt, shown) => {
+    const failure = { code: "create_failed", stage: "preparing", message: "boom", reference: null } as const;
+    const data = { ...initialData, path: "/tmp/proj", tool: "claude", initialPrompt: prompt };
+    render(<SessionWizard servedProfile="default" onClose={vi.fn()} onCreated={vi.fn()} restore={{ data, failure }} />);
+    expect((screen.queryByLabelText("Prompt") as HTMLTextAreaElement | null)?.value ?? null).toBe(shown);
+  });
+
+  it("shows no prompt on a plain open and sends none", async () => {
+    renderWizard({ path: "/tmp/proj", tool: "claude" });
+    expect(screen.queryByLabelText("Prompt")).toBeNull();
     await launch();
     await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
     expect(payload().initial_prompt).toBeUndefined();
@@ -3109,7 +3119,6 @@ describe("SessionWizard More options", () => {
     expect(unfolded()).toBe(false);
     expect(screen.queryByRole("switch", { name: "Yolo mode" })).toBeNull();
     expect(screen.queryByLabelText("Title")).toBeNull();
-    expect(screen.getByLabelText("Prompt")).toBeTruthy();
     fireEvent.click(toggle());
     await screen.findByRole("switch", { name: "Yolo mode" });
     cleanup();
