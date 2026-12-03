@@ -911,6 +911,8 @@ mod tests {
             ProviderQueueFull,
             WorktreeRestoreFailed,
             InvalidSnoozeDuration,
+            HostOnlyAgentInSandbox,
+            HostOnlyAgentWorkerStopped,
         ];
         all.extend(TerminalSwitchReason::ALL.map(TerminalSwitchRefused));
         let source = include_str!("error.rs");
