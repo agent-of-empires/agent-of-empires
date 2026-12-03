@@ -1079,27 +1079,20 @@ impl AcpClient {
                 }
             });
         }
-        let mut prompt = self.pre_assignment.register(PromptInput {
+        // Behind carried prompts it must keep their order and survive a second
+        // restart that takes the carrier. A carried prompt has no token, and is
+        // never registered, so a restart cannot take it from both lists.
+        let prompt = match self.carried_prompts.append_if_queued(PromptInput {
             blocks,
             attachments: attachments.iter().map(AttachmentBlob::to_ref).collect(),
             original: (original != text).then(|| original.to_string()),
             token: 0,
-        });
+        }) {
+            Ok(()) => return Ok(()),
+            Err(prompt) => prompt,
+        };
+        let prompt = self.pre_assignment.register(prompt);
         let token = prompt.token;
-        // Behind carried prompts it must keep their order and survive a second
-        // restart that takes the carrier. Tokens are per client, so a carried
-        // prompt has none.
-        prompt.token = 0;
-        match self.carried_prompts.append_if_queued(prompt) {
-            Ok(()) => {
-                self.pre_assignment.unregister(token);
-                return Ok(());
-            }
-            Err(mut back) => {
-                back.token = token;
-                prompt = back;
-            }
-        }
         let sent = self.send_cmd(ClientCmd::Prompt(prompt)).await;
         if sent.is_err() {
             self.pre_assignment.unregister(token);
