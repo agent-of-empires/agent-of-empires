@@ -1,6 +1,6 @@
 import { memo, useId, useRef, useState } from "react";
 import { Folder } from "lucide-react";
-import { archivableWorkspaces, type SidebarGroup } from "../../lib/sidebarGroups";
+import { archivableWorkspaces, type SidebarGroup, type SidebarWorkspaceView } from "../../lib/sidebarGroups";
 import { SCRATCH_GROUP_ID } from "../../hooks/useRepoGroups";
 import { STATUS_DOT_CLASS } from "../../lib/session";
 import { usePluginAttention } from "../../lib/pluginUiContext";
@@ -25,6 +25,8 @@ import type { DragHandleProps } from "./types";
 
 interface Props {
   group: SidebarGroup;
+  /** The rows the list shows under this header, which its counts and pills follow; defaults to every row. */
+  rows?: SidebarWorkspaceView[];
   hasActiveChild: boolean;
   onClick: () => void;
   onNewSession: () => void;
@@ -78,13 +80,14 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
     </Tooltip>
   );
 
+  const shown = props.rows ?? group.workspaces;
   // Sunk workspaces render in the footer, so they do not count toward the visible total.
-  const sessionCount = group.workspaces.filter((v) => !workspaceIsSunk(v.workspace)).length;
-  const attentionCount = group.workspaces.reduce(
+  const sessionCount = shown.filter((v) => !workspaceIsSunk(v.workspace)).length;
+  const attentionCount = shown.reduce(
     (n, v) => n + workspaceAttentionCount(v.workspace, pluginAttention, unreadCounts),
     0,
   );
-  const errorCount = group.workspaces.reduce((n, v) => n + workspaceErrorCount(v.workspace), 0);
+  const errorCount = shown.reduce((n, v) => n + workspaceErrorCount(v.workspace), 0);
 
   return (
     <>

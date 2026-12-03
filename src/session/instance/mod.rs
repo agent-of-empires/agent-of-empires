@@ -77,6 +77,7 @@ mod resume;
 mod retroactive_capture;
 mod session_id;
 mod sid_persist;
+pub(crate) use sid_persist::fork_capture_gate;
 mod start;
 mod status;
 mod status_update;
@@ -883,6 +884,11 @@ pub struct Instance {
     /// #2609.
     #[serde(skip)]
     pub(crate) force_fresh_next_launch: bool,
+
+    /// Runtime-only: the child sid that settled a pending fork before the
+    /// launch capture ran, so the resume policy does not drop it.
+    #[serde(skip)]
+    pub(crate) recovered_fork_child: Option<String>,
 
     /// Runtime-only: which profile this instance was loaded from. Not persisted to disk.
     #[serde(default, skip_serializing)]

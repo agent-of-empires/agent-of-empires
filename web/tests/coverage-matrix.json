@@ -3004,7 +3004,19 @@
         "web/src/components/sidebar/SidebarViewMenu.tsx",
         "web/src/components/plugin/PluginSlots.tsx"
       ],
-      "notes": "A facet no row matches shows \"No matching sessions\"."
+      "notes": "A facet no row matches shows \"No Sessions match\" and names the plugin filters."
+    },
+    {
+      "id": "sidebar.filter-bar",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": ["tests/sidebar-filter-bar.spec.ts"],
+      "components": [
+        "web/src/components/WorkspaceSidebar.tsx",
+        "web/src/components/sidebar/GroupLists.tsx",
+        "web/src/components/sidebar/SidebarGroupHeader.tsx"
+      ],
+      "notes": "The result line, header counts that follow the filter, Needs you's global count, the empty state, Escape kept from the app, focus after Clear text and Clear all, Clear all clearing a plugin facet, and 44px phone targets."
     },
     {
       "id": "plugins.link-navigation",
@@ -4279,10 +4291,19 @@
     },
     {
       "id": "acp.switch-agent-context-menu",
-      "kind": "vitest",
+      "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["src/components/__tests__/SessionRowTriage.test.tsx", "src/lib/__tests__/switchAgentTrigger.test.ts"],
-      "components": ["web/src/components/WorkspaceSidebar.tsx", "web/src/components/acp/Composer.tsx"]
+      "specs": [
+        "src/components/__tests__/SessionRowTriage.test.tsx",
+        "src/components/__tests__/SwitchToolDialog.test.tsx",
+        "src/lib/__tests__/switchAgentTrigger.test.ts",
+        "tests/sidebar-context-menu.spec.ts"
+      ],
+      "components": [
+        "web/src/components/WorkspaceSidebar.tsx",
+        "web/src/components/acp/Composer.tsx",
+        "web/src/components/sidebar/SwitchToolDialog.tsx"
+      ]
     },
     {
       "id": "acp.switch-account",
@@ -6795,6 +6816,14 @@
       "specs": ["tests/settings-search.spec.ts"],
       "components": ["web/src/components/settings/SettingsSearch.tsx"],
       "notes": "While there's a query the field shows the result count and a clear button; the count is the one status region and, at zero, says what matched nothing. No match shows the empty state in the search panel, whose Clear search empties the field and keeps focus. #6413."
+    },
+    {
+      "id": "acp.queued-strip-edit-hint",
+      "kind": "mocked-playwright",
+      "risk": "low",
+      "specs": ["tests/acp-queued-strip-controls.spec.ts", "src/components/acp/QueuedPromptsStrip.test.tsx"],
+      "components": ["web/src/components/acp/PromptStrips.tsx"],
+      "notes": "Under the queued rows the strip says how to edit one (click it, or ↑ in an empty composer; Enter saves, Esc cancels), since touch shows no tooltip; the row text keeps its Click to edit tooltip. Send now in every form (icon, Stop and send, Start and send, unavailable or blocked), Drop and the editor's Save are at least 32px square around an unchanged icon or label, measured at 1280px and 375px, where the hint wraps without horizontal scroll. #6403."
     }
   ]
 }
