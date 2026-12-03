@@ -5,7 +5,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 
 import { WorkspaceSidebar } from "../WorkspaceSidebar";
 import { TrashMenu } from "../sidebar/TrashMenu";
-import type { SessionResponse, Workspace } from "../../lib/types";
+import type { RepoGroup, SessionResponse, Workspace } from "../../lib/types";
 import { makeSession, makeWorkspace, sidebarProps } from "./fixtures";
 import { SessionActionProvider } from "../sidebar/SessionActionProvider";
 
@@ -249,7 +249,18 @@ describe("WorkspaceSidebar Trash control", () => {
   });
 
   it("omits the control when nothing is trashed, and lists Projects below Snoozed & archived", () => {
-    renderSidebar([workspace("archived-ws", [{ id: "a1", archived_at: TRASHED }])]);
+    const project: RepoGroup = {
+      id: "/repos/tools",
+      repoPath: "/repos/tools",
+      displayName: "tools",
+      remoteOwner: null,
+      remoteOwnerKey: null,
+      workspaces: [],
+      status: "idle",
+      collapsed: false,
+      registeredProjects: [{ name: "tools", path: "/repos/tools", scope: "global" }],
+    };
+    renderSidebar([workspace("archived-ws", [{ id: "a1", archived_at: TRASHED }])], { savedProjects: [project] });
     expect(query("sidebar-trash-toggle")).toBeNull();
     expect(follows(screen.getByTestId("sidebar-sunk-section"), screen.getByTestId("sidebar-projects-section"))).toBe(
       true,

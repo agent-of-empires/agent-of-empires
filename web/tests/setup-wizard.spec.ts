@@ -18,7 +18,8 @@ async function installSetupMocks(page: Page, opts: { finished?: boolean; readOnl
     Object.defineProperty(navigator, "webdriver", { get: () => false });
     // Records whether the dashboard ever rendered, to prove the redirect never flashes it.
     new MutationObserver(() => {
-      if (document.body?.textContent?.includes("Pick a project, then launch a new session")) {
+      const text = document.body?.textContent ?? "";
+      if (text.includes("No sessions yet.") || text.includes("Pick a project, then launch a new session")) {
         (window as typeof window & { __dashboardSeen?: boolean }).__dashboardSeen = true;
       }
     }).observe(document, { childList: true, subtree: true });
@@ -65,7 +66,7 @@ async function installSetupMocks(page: Page, opts: { finished?: boolean; readOnl
   );
   await page.route(
     (url) => url.pathname === "/api/settings",
-    (r) => r.fulfill({ json: { app_state: { has_seen_web_tour: true } } }),
+    (r) => r.fulfill({ json: {} }),
   );
   await page.route(
     (url) => url.pathname === "/api/settings/schema",

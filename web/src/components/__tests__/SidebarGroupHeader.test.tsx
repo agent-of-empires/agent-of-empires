@@ -84,9 +84,11 @@ describe("SidebarGroupHeader", () => {
       views(workspace("live", idle(1)), workspace("arch", idle(1), "archived"), workspace("zz", idle(1), "snoozed")),
       "(1)",
     ],
-  ])("counts %s as %s", (_n, workspaces, count) => {
-    renderHeader({ group: group({ workspaces }) });
+  ])("counts %s as %s while folded, and nothing while open", (_n, workspaces, count) => {
+    const { rerender } = renderHeader({ group: group({ workspaces, collapsed: true }) });
     expect(text("sidebar-group-session-count")).toBe(count);
+    rerender({ group: group({ workspaces }) });
+    expect(text("sidebar-group-session-count")).toBeUndefined();
   });
 
   it.each([

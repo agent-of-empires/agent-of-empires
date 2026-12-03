@@ -6,7 +6,7 @@ import { fireEvent, render } from "@testing-library/react";
 import type { PushState } from "../../hooks/usePushSubscription";
 import type { InstallHint } from "../../lib/platform";
 import type { PushHealth } from "../../lib/pushHealth";
-import { INSTALL_STEPS } from "../../lib/tourSteps";
+import { INSTALL_STEPS } from "../../lib/installSteps";
 
 const enable = vi.fn();
 const disable = vi.fn();
