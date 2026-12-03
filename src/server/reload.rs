@@ -838,7 +838,10 @@ pub(super) fn seed_tick_tracking(
             inst.ever_confirmed_present = prior.ever_confirmed_present;
             inst.unknown_since = prior.unknown_since;
             inst.detection = prior.detection;
-            inst.carry_agent_mode(prior.agent_mode.clone());
+            inst.settle_mode(
+                prior.agent_mode.clone(),
+                crate::session::ModeEvidence::Kept { pane: None },
+            );
             inst.auxiliary = prior
                 .auxiliary_targets
                 .iter()
@@ -916,10 +919,12 @@ fn apply_tick_status_decision(
     now: crate::time::Timestamp,
 ) -> Option<Status> {
     if inst.status == Status::Creating {
+        inst.settle_mode(None, crate::session::ModeEvidence::Unread);
         return None;
     }
     if suppressed {
         inst.status = Status::Starting;
+        inst.settle_mode(None, crate::session::ModeEvidence::Unread);
         return None;
     }
     let baseline = if inst.is_structured() {
@@ -939,14 +944,17 @@ fn apply_tick_status_decision(
         if let Some(live) = baseline {
             inst.status = live;
         }
+        inst.settle_mode(None, crate::session::ModeEvidence::Unread);
         return baseline;
     }
     if skip_tmux_decision_for_structured(inst) {
+        inst.settle_mode(None, crate::session::ModeEvidence::Unread);
         return baseline;
     }
     if inst.has_fresh_lifecycle_reservation(now)
         || (inst.status == Status::Starting && starting_status_in_grace(inst, now))
     {
+        inst.settle_mode(None, crate::session::ModeEvidence::Unread);
         return baseline;
     }
     if inst.is_sandboxed()
@@ -969,6 +977,7 @@ fn apply_tick_status_decision(
         inst.idle_entered_at = None;
         inst.pane_dead_observed = false;
         inst.live_status_baseline = Some(Status::Error);
+        inst.settle_mode(None, crate::session::ModeEvidence::Unread);
         return Some(Status::Error);
     }
     let Some(pane_metadata) = pane_metadata else {
@@ -1553,7 +1562,10 @@ fn merge_supplementary_cache(
             row.ever_confirmed_present = tracking.ever_confirmed_present;
             row.unknown_since = tracking.unknown_since;
             row.detection = tracking.detection;
-            row.carry_agent_mode(tracking.agent_mode.clone());
+            row.settle_mode(
+                tracking.agent_mode.clone(),
+                crate::session::ModeEvidence::Kept { pane: None },
+            );
         }
         row.last_accessed_at = prior_accessed.max(row.last_accessed_at);
     }
@@ -1605,6 +1617,7 @@ pub(super) fn merge_loaded_rows(
             row.status = crate::session::Status::Creating;
         } else if suppressed_ids.contains(&row.id) {
             row.status = Status::Starting;
+            row.settle_mode(None, crate::session::ModeEvidence::Unread);
         }
         merged.push(row);
     }
@@ -2984,6 +2997,97 @@ mod tests {
                 assert!(row.last_error.is_some());
                 assert!(row.idle_entered_at.is_none());
             }
+        }
+    }
+
+    /// A tick that decides a row without reading its screen leaves it no mode; one that can't
+    /// reach tmux keeps it, as it keeps the status.
+    #[test]
+    fn a_tick_that_reads_no_screen_drops_the_carried_agent_mode() {
+        let sandboxed = |row: &mut Instance| {
+            row.sandbox_info = Some(crate::session::SandboxInfo {
+                provider: None,
+                enabled: true,
+                container_id: None,
+                image: "unused".into(),
+                container_name: "owned-container".into(),
+                extra_env: None,
+                custom_instruction: None,
+                before_start_env: Vec::new(),
+                before_start_hook_env: Vec::new(),
+                container_workdir: None,
+            });
+        };
+        // (case, status, edit, suppressed, the container is down, want)
+        let cases: [(&str, Status, fn(&mut Instance), bool, bool, Option<&str>); 5] = [
+            (
+                "container not running",
+                Status::Idle,
+                sandboxed,
+                false,
+                true,
+                None,
+            ),
+            (
+                "trashed",
+                Status::Idle,
+                |row| row.trashed_at = Some(crate::time::Timestamp::now()),
+                false,
+                false,
+                None,
+            ),
+            (
+                "starting, in grace",
+                Status::Starting,
+                |row| row.capture_started_at = Some(std::time::SystemTime::now()),
+                false,
+                false,
+                None,
+            ),
+            ("suppressed", Status::Idle, |_| {}, true, false, None),
+            (
+                "tmux unreachable",
+                Status::Idle,
+                |_| {},
+                false,
+                false,
+                Some("auto mode on"),
+            ),
+        ];
+        for (case, status, edit, suppressed, down, want) in cases {
+            let mut row = Instance::new("mode-tick", "/tmp/mode-tick");
+            row.status = status;
+            row.lifecycle_generation = 4;
+            edit(&mut row);
+            row.agent_mode = Some("auto mode on".into());
+            let mut prev = std::collections::HashMap::from([(row.id.clone(), status)]);
+            let tracking =
+                std::collections::HashMap::from([(row.id.clone(), PriorTickTracking::of(&row))]);
+            let suppressed_ids = if suppressed {
+                std::collections::HashSet::from([row.id.clone()])
+            } else {
+                Default::default()
+            };
+            let mut health = std::collections::HashMap::new();
+            if down {
+                health.insert(
+                    row.id.clone(),
+                    SandboxHealth {
+                        generation: 4,
+                        container_name: "owned-container".into(),
+                        running: false,
+                    },
+                );
+            }
+            apply_tick_status_decisions(
+                std::slice::from_mut(&mut row),
+                &mut prev,
+                &tracking,
+                &suppressed_ids,
+                None,
+                &health,
+            );
+            assert_eq!(row.agent_mode.as_deref(), want, "{case}");
         }
     }
 

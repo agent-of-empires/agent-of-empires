@@ -395,15 +395,15 @@ impl Instance {
         )
     }
 
-    /// Carries a mode observed on an earlier copy of this row, unless the row is one a poll never
-    /// reads the screen for.
-    pub(crate) fn carry_agent_mode(&mut self, mode: Option<String>) {
+    /// Sets `agent_mode` from what a poll or tick saw, by [`settle_agent_mode`].
+    pub(crate) fn settle_mode(&mut self, prior: Option<String>, evidence: ModeEvidence) {
         let unread = matches!(
             self.status,
             Status::Stopped | Status::Deleting | Status::Creating
         ) || self.is_archived()
-            || self.is_structured();
-        self.agent_mode = if unread { None } else { mode };
+            || self.is_structured()
+            || self.is_trashed();
+        self.agent_mode = settle_agent_mode(unread, prior, evidence);
     }
 
     pub(super) fn update_status_with_metadata_inner(
@@ -411,36 +411,37 @@ impl Instance {
         metadata: Option<&tmux::PaneMetadata>,
         resolved_name: Option<&str>,
     ) {
-        // Only the manifest path reads the screen, so every other return leaves no mode.
-        let prior_mode = self.agent_mode.take();
-        let had_mode = prior_mode.is_some();
-        let read = self.poll_reads_screen(metadata, resolved_name, prior_mode);
-        if !read && had_mode && self.agent_mode.is_none() {
+        let prior = self.agent_mode.take();
+        let had_mode = prior.is_some();
+        let evidence = self.poll_screen(metadata, resolved_name, had_mode);
+        let unread = matches!(evidence, ModeEvidence::Unread);
+        self.settle_mode(prior, evidence);
+        if unread && had_mode {
             // The capture that read the dropped mode must not be reused by the next poll, which
             // would skip and leave the mode absent on an unchanged screen.
             self.detection.activity = None;
         }
     }
 
-    /// One poll. True when the manifest path ran, the only path that reads a mode.
-    fn poll_reads_screen(
+    /// One poll, returning what it saw of the screen the mode is read from.
+    fn poll_screen(
         &mut self,
         metadata: Option<&tmux::PaneMetadata>,
         resolved_name: Option<&str>,
-        prior_mode: Option<String>,
-    ) -> bool {
+        has_mode: bool,
+    ) -> ModeEvidence {
         if matches!(
             self.status,
             Status::Stopped | Status::Deleting | Status::Creating
         ) {
-            return false;
+            return ModeEvidence::Unread;
         }
 
         // Archived sessions have their tmux torn down on purpose, so probing tmux here only ever
         // produces a spurious "tmux session is gone" Error transition.
         if self.is_archived() {
             self.settle_archived_status();
-            return false;
+            return ModeEvidence::Unread;
         }
 
         // Acp-mode sessions are not backed by a tmux pane; the structured view worker supervisor
@@ -450,14 +451,14 @@ impl Instance {
             if self.status == Status::Error {
                 self.status = Status::Idle;
             }
-            return false;
+            return ModeEvidence::Unread;
         }
 
         // A peer process is launching this row and has not created its pane yet; the owner's
         // commit or failure write decides the outcome.
         if self.has_fresh_launch_reservation(Timestamp::now()) {
             self.status = Status::Starting;
-            return false;
+            return ModeEvidence::Unread;
         }
 
         if self.status == Status::Error && self.last_error.is_some() {
@@ -465,7 +466,7 @@ impl Instance {
                 if last_check.elapsed().as_secs() < 30 {
                     // Throttles tmux probes only; the remedy follows the row's own command.
                     self.reconcile_latched_remedy();
-                    return false;
+                    return ModeEvidence::Unread;
                 }
             }
         }
@@ -473,7 +474,7 @@ impl Instance {
         if let Some(start_time) = self.last_start_time {
             if start_time.elapsed().as_secs() < Self::STARTUP_GRACE_SECS {
                 self.status = Status::Starting;
-                return false;
+                return ModeEvidence::Unread;
             }
         }
 
@@ -489,7 +490,7 @@ impl Instance {
                     self.latch_tmux_error(
                         "Could not reach tmux. Is tmux still running on the host?",
                     );
-                    return false;
+                    return ModeEvidence::Unread;
                 }
             },
         };
@@ -507,7 +508,7 @@ impl Instance {
                     TMUX_SESSION_GONE_ERROR,
                     TMUX_SESSION_GONE_LEAD,
                 );
-                return false;
+                return ModeEvidence::Unread;
             }
             tmux::SessionExistence::Unknown => {
                 // The tmux server itself was unreachable (stale socket, refused connection), not a
@@ -530,8 +531,7 @@ impl Instance {
                         self.status
                     );
                     // The status and the capture stand through the window, so the mode does too.
-                    self.agent_mode = prior_mode;
-                    return false;
+                    return ModeEvidence::Kept { pane: None };
                 }
                 tracing::trace!(target: "session.store",
                     "status '{}': tmux server unreachable for {:?} (>= {:?} window, ever_confirmed_present={}), setting Error",
@@ -545,7 +545,7 @@ impl Instance {
                     TMUX_SERVER_UNREACHABLE_ERROR,
                     TMUX_SERVER_UNREACHABLE_LEAD,
                 );
-                return false;
+                return ModeEvidence::Unread;
             }
             tmux::SessionExistence::Present => {
                 self.unknown_since = None;
@@ -606,7 +606,7 @@ impl Instance {
             } else {
                 self.last_error.clear();
             }
-            return false;
+            return ModeEvidence::Unread;
         }
 
         // Read before the identities below, so an install landing mid-poll forces the next capture.
@@ -633,7 +633,7 @@ impl Instance {
         if is_dead && hook.is_some() {
             self.status = Status::Error;
             self.explain_error_from_pane(&session, metadata, true);
-            return false;
+            return ModeEvidence::Unread;
         }
 
         if tmux::detect::has_manifest(hook_tool) {
@@ -641,17 +641,14 @@ impl Instance {
             // mutates.
             let agent = hook_tool.to_string();
             let rules_tool = pane_tool.to_string();
-            // Kept on an unchanged screen, replaced by a fresh read.
-            self.agent_mode = prior_mode;
-            self.update_status_from_manifest(
+            return self.update_status_from_manifest(
                 &session,
                 metadata,
                 (&agent, &rules_tool),
                 hook,
-                is_dead,
+                (is_dead, has_mode),
                 rules_generation,
             );
-            return true;
         }
 
         // Agents still on hand-written detectors: the hook file decides.
@@ -671,7 +668,7 @@ impl Instance {
                 } else {
                     self.last_error.clear();
                 }
-                return false;
+                return ModeEvidence::Unread;
             }
             tracing::debug!(target: "session.store",
                 "status '{}': {} `running` hook write is {:?} old, falling back to the pane",
@@ -739,7 +736,7 @@ impl Instance {
         } else {
             self.last_error.clear();
         }
-        false
+        ModeEvidence::Unread
     }
 
     /// Whether the pane is sitting on a bare shell rather than the agent it was launched with: the
@@ -998,9 +995,9 @@ impl Instance {
         metadata: Option<&tmux::PaneMetadata>,
         (agent, rules_tool): (&str, &str),
         hook: Option<HookRead>,
-        is_dead: bool,
+        (is_dead, has_mode): (bool, bool),
         rules_generation: u64,
-    ) {
+    ) -> ModeEvidence {
         // An edited command can make a named remedy stale, or due again, without moving the
         // screen, so this runs before the returns below that reuse or keep the last verdict.
         if self.status == Status::Error {
@@ -1025,6 +1022,7 @@ impl Instance {
         };
         let live_owned =
             !policy.observe_ownership || self.live_pane_owned(session, metadata, None, is_dead);
+        let ownership = policy.observe_ownership.then_some(live_owned);
         let observation =
             tmux::Observation::new(osc_title, hook.map(HookRead::observation), live_owned);
         let observation_key = plan.observation_key(&observation);
@@ -1054,11 +1052,8 @@ impl Instance {
             // Nothing to re-decide, and nothing to re-derive from: the checks
             // below read the capture we deliberately did not take.
             self.detection.rule = Some("screen_unchanged");
-            // A pane that dies draws nothing, so its exited agent's footer is caught here.
-            if is_dead && !self.has_command_override() {
-                self.agent_mode = None;
-            }
-            return;
+            let pane = self.mode_pane(has_mode, metadata, session, is_dead, ownership);
+            return ModeEvidence::Kept { pane: Some(pane) };
         }
 
         // Stamped before the capture, never after.
@@ -1070,7 +1065,15 @@ impl Instance {
         let pane_content = captured.unwrap_or_default();
         let clean = tmux::utils::strip_ansi(&pane_content);
         let detection = plan.detect(&clean, &observation);
-        self.agent_mode = detection.mode.map(str::to_owned);
+        let label = detection.mode.map(str::to_owned);
+        let mode_evidence = if capture_ok {
+            let pane = self.mode_pane(label.is_some(), metadata, session, is_dead, ownership);
+            ModeEvidence::Read { label, pane }
+        } else {
+            // A failed capture shows nothing, so the last read stands.
+            let pane = self.mode_pane(has_mode, metadata, session, is_dead, ownership);
+            ModeEvidence::Kept { pane: Some(pane) }
+        };
 
         let Some(candidate) = detection.status else {
             // The screen is an agent-owned viewer; the last known status
@@ -1083,7 +1086,7 @@ impl Instance {
                 self.detection.rules_generation = rules_generation;
             }
             self.detection.hook = hook_stamp;
-            return;
+            return mode_evidence;
         };
 
         let has_command_override = self.has_command_override();
@@ -1098,19 +1101,6 @@ impl Instance {
             } else {
                 self.pane_is_stale_shell(metadata, session)
             };
-        // A footer above a shell prompt or in a dead pane is the exited agent's, whatever status a
-        // rule gives the pane.
-        if self.agent_mode.is_some()
-            && !has_command_override
-            && (is_dead
-                || if policy.observe_ownership {
-                    !live_owned
-                } else {
-                    self.pane_is_stale_shell(metadata, session)
-                })
-        {
-            self.agent_mode = None;
-        }
         let candidate = resolve_detected_status(
             candidate,
             is_dead,
@@ -1151,6 +1141,23 @@ impl Instance {
         tracing::trace!(target: "session.store",
             "status '{}': manifest rule={} candidate={:?} visible={} -> {:?}",
             self.title, detection.rule, candidate, detection.visible, self.status);
+        mode_evidence
+    }
+
+    /// What a poll saw of the pane a mode came from. Ownership is looked up only when there is a
+    /// mode to judge, so a poll without one adds no shell lookup.
+    fn mode_pane(
+        &self,
+        judged: bool,
+        metadata: Option<&tmux::PaneMetadata>,
+        session: &tmux::Session,
+        dead: bool,
+        ownership: Option<bool>,
+    ) -> ModePane {
+        let agent_owns = !judged
+            || self.has_command_override()
+            || ownership.unwrap_or_else(|| !self.pane_is_stale_shell(metadata, session));
+        ModePane { dead, agent_owns }
     }
 
     /// Whether `candidate` may be published now.
@@ -1171,6 +1178,55 @@ impl Instance {
                 None
             }
         }
+    }
+}
+
+/// What a poll or tick saw of the screen the agent mode is read from.
+#[derive(Debug)]
+pub(crate) enum ModeEvidence {
+    /// The screen wasn't looked at: grace, a reservation, the Error re-check throttle, a plugin
+    /// owning the status, a stopped container.
+    Unread,
+    /// The last read stands: an unchanged screen, a failed capture, a tmux outage, a reload carry.
+    /// `pane` is what the poll saw of the pane, if anything.
+    Kept { pane: Option<ModePane> },
+    /// A capture was read, and `label` is what its `[mode]` scan found.
+    Read {
+        label: Option<String>,
+        pane: ModePane,
+    },
+}
+
+/// What a poll saw of the pane a mode came from.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ModePane {
+    dead: bool,
+    /// Still the agent's: not a bare shell it exited to, or kept by a command override.
+    agent_owns: bool,
+}
+
+/// The one rule for `agent_mode`, at every return of a poll or tick: a mode stands only on a row
+/// whose screen polls read, only while its pane is alive and still the agent's, and only as the
+/// last label a successful read found.
+fn settle_agent_mode(
+    unread_row: bool,
+    prior: Option<String>,
+    evidence: ModeEvidence,
+) -> Option<String> {
+    let (mode, pane) = match evidence {
+        _ if unread_row => return None,
+        ModeEvidence::Unread => return None,
+        ModeEvidence::Kept { pane } => (prior, pane),
+        ModeEvidence::Read { label, pane } => (label, Some(pane)),
+    };
+    match pane {
+        Some(
+            ModePane { dead: true, .. }
+            | ModePane {
+                agent_owns: false, ..
+            },
+        ) => None,
+        _ => mode,
     }
 }
 
@@ -1367,6 +1423,79 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_agent_mode_stands_only_where_it_was_read() {
+        let prior = || Some("auto mode on".to_string());
+        let pane = |dead, agent_owns| ModePane { dead, agent_owns };
+        let read = |agent_owns| ModeEvidence::Read {
+            label: Some("plan mode on".into()),
+            pane: pane(false, agent_owns),
+        };
+        // (case, the row is one polls never read, evidence, want)
+        let cases = [
+            ("unread row", true, ModeEvidence::Kept { pane: None }, None),
+            ("unread row, fresh read", true, read(true), None),
+            ("screen not looked at", false, ModeEvidence::Unread, None),
+            (
+                "outage or reload",
+                false,
+                ModeEvidence::Kept { pane: None },
+                prior(),
+            ),
+            (
+                "unchanged or failed, live agent",
+                false,
+                ModeEvidence::Kept {
+                    pane: Some(pane(false, true)),
+                },
+                prior(),
+            ),
+            (
+                "dead, override or not",
+                false,
+                ModeEvidence::Kept {
+                    pane: Some(pane(true, true)),
+                },
+                None,
+            ),
+            (
+                "back at a shell",
+                false,
+                ModeEvidence::Kept {
+                    pane: Some(pane(false, false)),
+                },
+                None,
+            ),
+            ("read", false, read(true), Some("plan mode on".into())),
+            ("read on a shell", false, read(false), None),
+            (
+                "read, dead",
+                false,
+                ModeEvidence::Read {
+                    label: Some("plan mode on".into()),
+                    pane: pane(true, true),
+                },
+                None,
+            ),
+            (
+                "read, no footer",
+                false,
+                ModeEvidence::Read {
+                    label: None,
+                    pane: pane(false, true),
+                },
+                None,
+            ),
+        ];
+        for (case, unread_row, evidence, want) in cases {
+            assert_eq!(
+                settle_agent_mode(unread_row, prior(), evidence),
+                want,
+                "{case}"
+            );
+        }
+    }
+
     /// A mode is only shown for a screen a poll read; every other return clears it.
     #[test]
     #[serial_test::serial]
@@ -1422,7 +1551,10 @@ provider_versions = ["^18"]
             inst.update_status_with_metadata_inner(None, None);
             assert_eq!(inst.agent_mode, None, "{case}");
             // A reload carrying the mode onto such a row drops it too.
-            inst.carry_agent_mode(Some("auto mode on".into()));
+            inst.settle_mode(
+                Some("auto mode on".into()),
+                ModeEvidence::Kept { pane: None },
+            );
             assert_eq!(inst.agent_mode, None, "{case}, carried");
         }
         let mut owned = row(|inst| inst.tool = "modeowner".into());
@@ -1443,7 +1575,10 @@ provider_versions = ["^18"]
             "plugin-owned"
         );
         let mut live = row(|_| {});
-        live.carry_agent_mode(Some("plan mode on".into()));
+        live.settle_mode(
+            Some("plan mode on".into()),
+            ModeEvidence::Kept { pane: None },
+        );
         assert_eq!(
             live.agent_mode.as_deref(),
             Some("plan mode on"),
@@ -1569,6 +1704,90 @@ provider_versions = ["^18"]
             (Some("screen_unchanged"), None),
             "dead without new output"
         );
+
+        // A skip judges the pane as a read does: a shell left behind holds no mode.
+        settle(&mut inst);
+        let shell_unchanged = tmux::PaneMetadata {
+            pane_start_command_is_protected: false,
+            ..live_pane_metadata(&session_name, "bash", activity)
+        };
+        poll(&mut inst, &shell_unchanged);
+        assert_eq!(
+            (inst.detection.rule, inst.agent_mode.as_deref()),
+            (Some("screen_unchanged"), None),
+            "shell without new output"
+        );
+
+        // A command override keeps the mode while its wrapper lives, not once the pane has died.
+        let wrapper_shell = tmux::PaneMetadata {
+            pane_start_command_is_protected: false,
+            ..live_pane_metadata(&session_name, "bash", None)
+        };
+        let wrapper_dead = tmux::PaneMetadata {
+            pane_dead: true,
+            ..live_pane_metadata(&session_name, "claude", None)
+        };
+        for (case, metadata, mode) in [
+            ("wrapper, live", wrapper_shell, Some("auto mode on")),
+            ("wrapper, dead pane", wrapper_dead, None),
+        ] {
+            let mut wrapped = fresh(None);
+            wrapped.command = "my-claude-wrapper".into();
+            assert!(wrapped.has_command_override(), "{case}: an override");
+            poll(&mut wrapped, &metadata);
+            assert_eq!(wrapped.agent_mode.as_deref(), mode, "{case}");
+        }
+
+        // A capture that fails shows nothing, so the last read stands, then and on the skip after.
+        settle(&mut inst);
+        let gone = tmux::Session::generate_name("aoe_test_mode_gone", "mode-gone");
+        let moved = live_pane_metadata(&session_name, "claude", activity.map(|a| a + 1));
+        for case in ["failed capture", "failed capture, skipped after"] {
+            cache.force_present(&[gone.as_str()]);
+            inst.update_status_with_metadata_inner(Some(&moved), Some(&gone));
+            assert_eq!(inst.agent_mode.as_deref(), Some("auto mode on"), "{case}");
+        }
+
+        // A viewer's screen is judged before its status return, like any read.
+        let viewer = home.path().join("viewer.txt");
+        std::fs::write(
+            &viewer,
+            "earlier output\n\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n\u{276f} \n\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n  \u{23f5}\u{23f5} auto mode on\n  Showing detailed transcript \u{b7} ctrl+o to toggle\n",
+        )
+        .expect("write viewer fixture");
+        let viewer_name = tmux::Session::generate_name("aoe_test_mode_viewer", "mode-viewer");
+        let _viewer = spawn_pane(
+            &viewer_name,
+            &format!("cat {}; sleep 300", shell_quote(&viewer)),
+        );
+        assert!(wait_for_pane(&viewer_name, "detailed transcript"));
+        let viewer_bash = tmux::PaneMetadata {
+            pane_start_command_is_protected: false,
+            ..live_pane_metadata(&viewer_name, "bash", None)
+        };
+        let viewer_dead = tmux::PaneMetadata {
+            pane_dead: true,
+            ..live_pane_metadata(&viewer_name, "claude", None)
+        };
+        for (case, metadata, mode) in [
+            (
+                "viewer, live agent",
+                live_pane_metadata(&viewer_name, "claude", None),
+                Some("auto mode on"),
+            ),
+            ("viewer, exited to a shell", viewer_bash, None),
+            ("viewer, dead pane", viewer_dead, None),
+        ] {
+            let mut inst = fresh(None);
+            inst.status = Status::Idle;
+            cache.force_present(&[viewer_name.as_str()]);
+            inst.update_status_with_metadata_inner(Some(&metadata), Some(&viewer_name));
+            assert_eq!(
+                (inst.detection.rule, inst.agent_mode.as_deref()),
+                (Some("transcript_viewer"), mode),
+                "{case}"
+            );
+        }
 
         // A rule that says Running decides the status, not whose footer is on screen.
         let _registry = install_status_rules(

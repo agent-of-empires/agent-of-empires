@@ -580,7 +580,9 @@ detection manifest from `tool`, then from `detect_as`. Rows may also carry `agen
 agent's mode as its detection manifest reads it from the mode line under the input box (for
 example `"auto mode on"`); it is omitted when the agent has no mode line, none is on screen, or the
 screen is not read for the session: a plugin reports its status, it is stopped, archived or
-structured, or the agent has exited to a shell or its pane has died.
+structured, its container isn't running, or the agent has exited to a shell or its pane has died. A
+poll that skips an unchanged screen keeps the previous mode, unless the pane has died or is back at
+a shell.
 
 **Example**
 
