@@ -338,7 +338,7 @@ mod tests {
             assert_eq!(d.section, "web", "{}", d.path());
             assert_eq!(d.web_tab.as_deref(), Some("panels"), "{}", d.path());
         }
-        assert!(served_row("web.mcp_enabled")
+        assert!(served_row("web.notify_on_wake_fire")
             .as_object()
             .unwrap()
             .get("web_tab")
