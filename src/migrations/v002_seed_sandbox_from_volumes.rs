@@ -59,8 +59,9 @@ const VOLUME_MIGRATIONS: &[VolumeMigration] = &[
 
 enum Docker {
     Running,
-    /// No `docker` binary: nothing to import.
+    /// No `docker` binary was found: nothing to import.
     Missing,
+    /// `docker` did not run or `docker info` failed.
     Failed,
     TimedOut,
 }
@@ -73,7 +74,8 @@ fn probe_docker(timeout: Duration) -> Docker {
         Ok(Some(o)) if o.status.success() => Docker::Running,
         Ok(Some(_)) => Docker::Failed,
         Ok(None) => Docker::TimedOut,
-        Err(_) => Docker::Missing,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Docker::Missing,
+        Err(_) => Docker::Failed,
     }
 }
 
@@ -556,6 +558,24 @@ esac
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, content).unwrap();
         }
+    }
+
+    #[test]
+    #[serial]
+    fn a_docker_that_cannot_spawn_keeps_an_owed_import_and_a_missing_one_clears_it() {
+        let app = TempDir::new().unwrap();
+        let bin = TempDir::new().unwrap();
+        // A directory named `docker` fails to spawn with an error other than NotFound.
+        std::fs::create_dir(bin.path().join("docker")).unwrap();
+        let _guard = EnvGuard::set(&[("PATH", bin.path().as_os_str().to_owned())]);
+        std::fs::write(app.path().join(PENDING_FILE), "1").unwrap();
+
+        run_in(app.path(), TEST_IMPORT, TEST_IMPORT).unwrap();
+        assert_eq!(marker(app.path()).as_deref(), Some("2"));
+
+        std::fs::remove_dir(bin.path().join("docker")).unwrap();
+        run_in(app.path(), TEST_IMPORT, TEST_IMPORT).unwrap();
+        assert_eq!(marker(app.path()), None);
     }
 
     #[test]
