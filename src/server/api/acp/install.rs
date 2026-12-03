@@ -402,8 +402,14 @@ pub async fn install_adapter(
         }
     };
     let _install_guard = INSTALL_LOCK.lock().await;
-    let sources = crate::acp::adapters::ships_sources(adapter);
-    let node = match crate::acp::node::resolve_for("", &app_dir, sources) {
+    let probe_dir = app_dir.clone();
+    let resolved = tokio::task::spawn_blocking(move || {
+        let sources = crate::acp::adapters::ships_sources(adapter);
+        crate::acp::node::resolve_for("", &probe_dir, sources)
+    })
+    .await
+    .unwrap_or_else(|e| Err(std::io::Error::other(e).into()));
+    let node = match resolved {
         Ok(node) => node,
         Err(
             crate::acp::node::NodeError::NoNode(_) | crate::acp::node::NodeError::TooOld { .. },
@@ -435,7 +441,7 @@ pub async fn install_adapter(
             return api_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "install_failed",
-                e.to_string(),
+                format!("{e}. npm's output is in the aoe log (`aoe logs`)."),
             );
         }
         Err(e) => {
