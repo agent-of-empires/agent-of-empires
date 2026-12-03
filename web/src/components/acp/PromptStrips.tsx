@@ -8,6 +8,7 @@ import { isClearAlias } from "../../lib/agentProfile";
 import { isQueuedPromptLong, queuedStripLayout } from "./queuedPromptsLayout";
 import type { QueuedAction, QueuedReason } from "./queuedReason";
 import { TRANSCRIPT_COLUMN } from "./transcriptColumn";
+import { useIsMobileInput } from "./useComposerHooks";
 import { Tooltip } from "../Tooltip";
 import { isImeComposing } from "../../lib/ime";
 
@@ -304,6 +305,7 @@ export function QueuedPromptsStrip({
   blockedReason,
 }: QueuedPromptsStripProps) {
   const isMobile = useIsCoarsePointer();
+  const touchOnly = useIsMobileInput();
   const [expanded, setExpanded] = useState(false);
   if (queued.length === 0) return null;
   const layout = queuedStripLayout({ queuedCount: queued.length, isMobile, expanded });
@@ -390,9 +392,9 @@ export function QueuedPromptsStrip({
           );
         })}
       </ul>
-      {/* Touch shows no tooltip, so the strip says how to edit. */}
+      {/* Touch shows no tooltip, so the strip says how to edit; a touch-only device has no ↑ or Esc. */}
       <p data-testid="queued-strip-edit-hint" className="mt-1.5 text-[11px] leading-4 text-text-subtle">
-        Click a queued prompt to edit it, or press ↑ in an empty composer. Enter saves, Esc cancels.
+        {touchOnly ? TOUCH_EDIT_HINT : DESKTOP_EDIT_HINT}
       </p>
       {layout.toggleLabel && (
         <button
@@ -410,6 +412,10 @@ export function QueuedPromptsStrip({
 const NO_ALIASES: readonly string[] = [];
 
 /** Every queued-row control is at least 32px square, the banner's size, around an unchanged icon or label. */
+const DESKTOP_EDIT_HINT =
+  "Click a queued prompt to edit it, or press ↑ in an empty composer. Enter saves, Esc cancels.";
+const TOUCH_EDIT_HINT = "Tap a queued prompt to edit it, then tap ✓ to save.";
+
 const ROW_CONTROL = "inline-flex min-h-8 min-w-8 shrink-0 items-center justify-center rounded";
 
 const ACTION_TEXT: Partial<Record<QueuedAction, string>> = {

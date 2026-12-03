@@ -53,13 +53,30 @@ function renderWithProfile(
 }
 
 describe("QueuedPromptsStrip", () => {
-  it("says how to edit a queued prompt under the rows", () => {
-    renderWithProfile("claude", [mk("a", "hello")]);
-    expect(screen.getByTestId("queued-strip-edit-hint").textContent).toBe(
+  it.each([
+    [
+      "a pointer",
+      false,
       "Click a queued prompt to edit it, or press ↑ in an empty composer. Enter saves, Esc cancels.",
-    );
-    // The tooltip stays for a pointer.
-    expect(screen.getByRole("button", { name: "hello" }).getAttribute("title")).toBe("Click to edit");
+    ],
+    ["a touch-only device", true, "Tap a queued prompt to edit it, then tap ✓ to save."],
+  ])("says how to edit a queued prompt under the rows on %s", (_device, touchOnly, hint) => {
+    const original = window.matchMedia;
+    // Touch-only: a coarse pointer and no fine one, the composer's own test.
+    window.matchMedia = ((media: string) => ({
+      matches: touchOnly ? media === "(pointer: coarse)" : media === "(any-pointer: fine)",
+      media,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    })) as unknown as typeof window.matchMedia;
+    try {
+      renderWithProfile("claude", [mk("a", "hello")]);
+      expect(screen.getByTestId("queued-strip-edit-hint").textContent).toBe(hint);
+      // The tooltip stays for a pointer.
+      expect(screen.getByRole("button", { name: "hello" }).getAttribute("title")).toBe("Click to edit");
+    } finally {
+      window.matchMedia = original;
+    }
   });
 
   // jsdom has no layout, so this checks the box classes; the mocked spec measures the rendered box.
