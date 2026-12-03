@@ -910,6 +910,90 @@ esac
     #[tokio::test]
     #[serial_test::serial]
     #[serial_test::serial(hook_base)]
+    async fn a_stopped_containers_old_bind_is_judged_where_it_is_reused() {
+        let app = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_config(|config| {
+            config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+        })
+        .unwrap();
+        let claude = app.path().join(".claude");
+        std::fs::create_dir_all(&claude).unwrap();
+        std::fs::write(
+            claude.join(".credentials.json"),
+            crate::session::sandbox_login::claude::fixtures::credential(u64::MAX / 2),
+        )
+        .unwrap();
+        let (runtime, _path) = construction_runtime();
+        let project = runtime.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let mut instance = construction_instance(&project);
+        instance.tool = "claude".into();
+        let _hooks = ConstructionHookCleanup(instance.id.clone());
+        let name = instance
+            .sandbox_info
+            .as_ref()
+            .unwrap()
+            .container_name
+            .clone();
+        // Stopped, with an old bind that mounts the workspace from elsewhere.
+        seed_running_resource(runtime.path(), "old", &name);
+        let resource = runtime.path().join("resources/old");
+        std::fs::write(resource.join("running"), "false").unwrap();
+        std::fs::write(
+            resource.join("mounts"),
+            r#"[{"Type":"bind","Source":"/nonexistent/elsewhere","Destination":"/workspace/project","RW":true}]"#,
+        )
+        .unwrap();
+        let (_state, store) = native(&instance).await;
+        let launch = |mut instance: Instance, store: Arc<NativeSessionStore>| async move {
+            tokio::task::spawn_blocking(move || {
+                instance
+                    .ensure_container_with_hook_in(
+                        &*store,
+                        &tokio_util::sync::CancellationToken::new(),
+                        None,
+                        Instance::mint_before_start_env,
+                    )
+                    .map(|(_, created)| created)
+            })
+            .await
+            .unwrap()
+        };
+        let preflight = |instance: Instance, store: Arc<NativeSessionStore>| async move {
+            tokio::task::spawn_blocking(move || {
+                instance.ensure_workspace_mount_is_project(&*store, false)
+            })
+            .await
+            .unwrap()
+        };
+
+        // Same credential label: the container is reused, so its old bind is refused
+        // before it starts.
+        std::fs::write(resource.join("shared"), "/root/.claude/.credentials.json").unwrap();
+        let error = launch(instance.clone(), store.clone())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("extra_volumes"), "{error}");
+        // The launch finished the pending store move; nothing else replaces it now.
+        preflight(instance.clone(), store.clone()).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(resource.join("running")).unwrap(),
+            "false",
+            "the refused reuse never starts the container"
+        );
+
+        // A credential mismatch replaces it, so the corrected planned mount decides.
+        std::fs::write(resource.join("shared"), "").unwrap();
+        preflight(instance.clone(), store.clone()).await.unwrap();
+        assert!(launch(instance, store).await.unwrap());
+        assert!(!resource.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
     async fn unpublished_sandbox_cleanup_preserves_resource_ownership() {
         for case in ["created", "reused", "replacement", "gone", "cleanup-fails"] {
             let _app = crate::session::test_support::isolate_app_dir();

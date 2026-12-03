@@ -724,6 +724,13 @@ impl Instance {
                     checkpoint()?;
                     container.remove(false)?;
                 } else {
+                    if acp_workspace_guard {
+                        if let Some(inspected) = container.inspect()? {
+                            self.ensure_mount_source_is_project(
+                                self.inspected_workspace_source(&container, &inspected),
+                            )?;
+                        }
+                    }
                     container_config::place_shadowed_credential_mountpoints(&config);
                     checkpoint()?;
                     // Revoke before the start: its mounts are the old ones, and a
@@ -1696,12 +1703,13 @@ impl Instance {
     /// ACP opens the project directory, so a workspace mount that `extra_volumes`
     /// points elsewhere can never match, and recreating with the same configuration
     /// fails the same way. Checked before any container is touched, from the mounts of
-    /// a container that will be reused, or else the config a create or replacement would
-    /// use (`replacing`, another agent's tool, a changed store generation, or a pending
-    /// store move on a stopped container), by path: an override whose source is absent
-    /// or unreadable still counts. An unknown mount (a legacy or unlabeled container)
-    /// is not a conflict. A shared-credential replacement depends on the built config,
-    /// so [`Self::ensure_container_with_hook_in`] checks it where it removes.
+    /// a running container (always reused), or else the config a create or replacement
+    /// would use (`replacing`, another agent's tool, a changed store generation, or a
+    /// pending store move on a stopped container), by path: an override whose source is
+    /// absent or unreadable still counts. An unknown mount (a legacy or unlabeled
+    /// container) is not a conflict. A stopped container nothing here replaces depends
+    /// on the built config (shared credentials), so
+    /// [`Self::ensure_container_with_hook_in`] checks it where it reuses or removes.
     pub(crate) fn ensure_workspace_mount_is_project(
         &self,
         store: &dyn SessionStore,
@@ -1733,24 +1741,36 @@ impl Instance {
                         == Some(false)
                     || (!container.is_running()?
                         && container.sandbox_store_generation_matches()? == Some(false))));
+        // A stopped container nothing above replaces may still be replaced for its
+        // shared credential, so the launch checks its mounts where it decides.
+        if exists && !replaced && !container.is_running()? {
+            return Ok(());
+        }
         let inspected = if exists && !replaced {
             container.inspect()?
         } else {
             None
         };
         let mounted = match inspected {
-            Some(inspected) => {
-                let workdir = container
-                    .working_dir()
-                    .unwrap_or_else(|| self.container_workdir());
-                Self::workspace_mount_source(&inspected.bind_mounts, &workdir)
-            }
+            Some(inspected) => self.inspected_workspace_source(&container, &inspected),
             None => {
                 let (volumes, working_dir) = planned()?;
                 Self::workspace_mount_source(&volumes, &working_dir)
             }
         };
         self.ensure_mount_source_is_project(mounted)
+    }
+
+    /// Where an existing container mounts the workspace, at the workdir it runs with.
+    fn inspected_workspace_source(
+        &self,
+        container: &DockerContainer,
+        inspected: &containers::InspectedContainer,
+    ) -> Option<std::path::PathBuf> {
+        let workdir = container
+            .working_dir()
+            .unwrap_or_else(|| self.container_workdir());
+        Self::workspace_mount_source(&inspected.bind_mounts, &workdir)
     }
 
     /// [`Self::ensure_workspace_mount_is_project`] for a config already built.
