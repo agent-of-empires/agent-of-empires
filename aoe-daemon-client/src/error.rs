@@ -921,6 +921,8 @@ mod tests {
             ProviderRejected,
             ProviderQueueFull,
             WorktreeRestoreFailed,
+            HostOnlyAgentInSandbox,
+            HostOnlyAgentWorkerStopped,
             InvalidSnoozeDuration,
             HostOnlyAgentInSandbox,
             HostOnlyAgentWorkerStopped,
