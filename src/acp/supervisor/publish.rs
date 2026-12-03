@@ -1085,6 +1085,7 @@ inherits-claude = "claude"
     struct LockProbeSink {
         seqs: std::sync::OnceLock<std::sync::Arc<SeqMap>>,
         held: std::sync::Mutex<Vec<(u64, bool)>>,
+        notified: tokio::sync::Notify,
         stale_nonces: std::sync::Mutex<Vec<Nonce>>,
     }
 
@@ -1100,6 +1101,7 @@ inherits-claude = "claude"
                 Err(std::sync::TryLockError::WouldBlock)
             );
             self.held.lock().unwrap().push((seq, held));
+            self.notified.notify_one();
         }
     }
 
@@ -1195,14 +1197,9 @@ inherits-claude = "claude"
             })
             .await
             .unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while sink.held.lock().unwrap().is_empty() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the drain never published"
-            );
-            tokio::task::yield_now().await;
-        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), sink.notified.notified())
+            .await
+            .expect("the drain never published");
         drain.abort();
         assert_all_held(&sink, "drain");
     }
