@@ -3834,6 +3834,8 @@ export type SetupPatch = Partial<{
   banner_dismissed: boolean;
   /** An empty string clears it. */
   goal: string;
+  /** Where the first session starts. An empty string clears it. */
+  project_path: string;
 }>;
 
 export type ContainerRuntimeKind = "docker" | "podman" | "apple_container";
