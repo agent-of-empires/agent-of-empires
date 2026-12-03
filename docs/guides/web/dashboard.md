@@ -44,7 +44,7 @@ Editing is off by default. Enable **Settings > Panels > Edit project text files*
 
 ## Creating a session
 
-The **New session** wizard opens on its **Prompt**, which has focus, so you can start typing the task right away. The prompt is sent to the agent once it is ready; leave it empty to start the agent idle. Enter adds a line, and **Cmd/Ctrl+Enter** launches. Under the prompt, two chips show where and with what the session runs; each opens its details in a panel:
+The **New session** wizard asks only where and with what the session runs; you give the agent its first task in the session once it starts. Two chips lead the form, and the **Project** chip has focus; each opens its details in a panel, and **Cmd/Ctrl+Enter** launches:
 
 - **Project**: pick the working directory from the Recent tab or browse for one. **Scratch** starts in a new folder that is deleted with the session, in one click. The Recent tab lists your registered Projects under a "Projects" section above the directories of your recent sessions. The recent list keeps a project around after its last session is deleted, so you can quickly start there again; entries whose directory no longer exists are dropped.
 - **Agent**: the tool, plus instructions, command override, and extra args.
@@ -61,7 +61,9 @@ Renaming a profile in either Settings surface refreshes the served-profile
 authority before an implicit wizard reads profile settings or projects. Failed
 refreshes keep Launch disabled and offer Retry server profile without discarding edits.
 
-A plain New session opens on the project you launched last, or on Scratch if your last session was a scratch one. With nothing to remember it picks your only registered Project, if there is just one; otherwise the Project chip reads **Choose a project**, and Launch opens the Project panel instead of creating the session. A custom agent, or one with a command override, never receives the prompt, so the form says so under it.
+A plain New session opens on the project you launched last, or on Scratch if your last session was a scratch one. With nothing to remember it picks your only registered Project, if there is just one; otherwise the Project chip reads **Choose a project**, and Launch opens the Project panel instead of creating the session.
+
+A suggestion's **Start with changes** adds its editable **Prompt** above the chips, with focus; the prompt is sent to the agent once it is ready. A custom agent, or one with a command override, never receives it, so the form says so under it. See [Suggested sessions](../suggested-sessions.md).
 
 ## Command palette
 
