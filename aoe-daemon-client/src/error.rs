@@ -973,6 +973,7 @@ mod tests {
             SandboxMigrationFailed,
             PurgeFailed,
             TlsRequired,
+            ProtocolMismatch,
             RuntimeEpochMismatch,
             ResumeFailed,
             ManagedResumeRefused(ManagedResumeCause::ExecutionContextUnattested),
