@@ -56,6 +56,7 @@ async function installSetupMocks(page: Page, opts: { finished?: boolean; readOnl
           git: true,
           access: { serve_mode: "local" },
           agent_hooks_acknowledged: true,
+          project_path: "/src/app",
           steps: KEYS.map((key) => ({
             key,
             required: key === "agents",
@@ -185,4 +186,16 @@ test("on a phone the rail folds into a step sheet", async ({ page }) => {
   await expect(page.getByRole("heading", { name: "Worktrees" })).toBeVisible();
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
   expect(overflow).toBe(false);
+});
+
+test("Start session finishes setup and opens the new-session form with the goal as its prompt", async ({ page }) => {
+  const handle = await installSetupMocks(page);
+  await page.goto("/setup?step=first_session");
+  await page.getByRole("textbox", { name: "What do you want to get done first?" }).fill("Fix the login test");
+  await page.getByRole("button", { name: "Start session" }).click();
+  await expect.poll(() => handle.patches).toEqual([{ goal: "Fix the login test" }, { finished: true }]);
+  await expect(page).toHaveURL(/\/$/);
+  const form = page.getByTestId("session-wizard");
+  await expect(form).toBeVisible();
+  await expect(form.getByLabel("Prompt", { exact: true })).toHaveValue("Fix the login test");
 });

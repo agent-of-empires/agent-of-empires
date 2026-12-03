@@ -10,6 +10,15 @@ import { resetSettingsSchemaCache, type SetupStatus, type SetupStepKey } from ".
 import type { SettingsFieldDescriptor } from "../../../lib/types";
 import { SetupWizardPage } from "../SetupWizardPage";
 
+// Picking a folder is the DirectoryBrowser's job; here it only needs to hand one back.
+vi.mock("../../DirectoryBrowser", () => ({
+  DirectoryBrowser: ({ onSelect }: { onSelect: (path: string) => void }) => (
+    <button type="button" onClick={() => onSelect("/src/app")}>
+      Pick /src/app
+    </button>
+  ),
+}));
+
 const server = setupServer();
 beforeAll(() => server.listen({ onUnhandledRequest: "bypass" }));
 afterEach(() => server.resetHandlers());
@@ -127,6 +136,35 @@ it("Start session saves the goal, finishes setup and opens the new-session form 
   await waitFor(() => expect(onLeave).toHaveBeenCalled());
   expect(patches).toEqual([{ goal: "  Fix the signup test " }, { finished: true }]);
   expect(onLeave).toHaveBeenCalledWith({ path: "/src/app", initialPrompt: "Fix the signup test" });
+});
+
+it("a Project added during setup becomes where the first session starts", async () => {
+  server.use(
+    http.get("*/api/projects", () => HttpResponse.json([])),
+    http.post("*/api/projects", () => HttpResponse.json({ ok: true })),
+  );
+  renderPage(status(["agents"]), "/setup?step=project");
+  fireEvent.click(await screen.findByRole("button", { name: "Pick /src/app" }));
+  await waitFor(() => expect(patches).toContainEqual({ project_path: "/src/app" }));
+});
+
+it("Start session locks the goal and Go to dashboard while it saves", async () => {
+  let release!: () => void;
+  server.use(
+    http.patch("*/api/setup", async ({ request }) => {
+      patches.push(await request.json());
+      await new Promise<void>((r) => (release = r));
+      return new HttpResponse(null, { status: 204 });
+    }),
+  );
+  renderPage({ ...status(["agents"]), project_path: "/src/app" }, "/setup?step=first_session");
+  fireEvent.click(await enabled("Start session"));
+  await waitFor(() => expect(patches).toEqual([{ goal: "" }]));
+  expect(
+    (screen.getByRole("textbox", { name: "What do you want to get done first?" }) as HTMLTextAreaElement).disabled,
+  ).toBe(true);
+  expect((screen.getByRole("button", { name: /Go to dashboard/ }) as HTMLButtonElement).disabled).toBe(true);
+  release();
 });
 
 it.each([

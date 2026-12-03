@@ -9,9 +9,11 @@ interface Props {
   scratch: boolean;
   /** Agent hooks are approved; only the Daemon host can approve them. */
   hooksApproved: boolean;
+  /** Start session is saving; the goal it sends is already fixed. */
+  disabled?: boolean;
 }
 
-export function FirstSessionStep({ goal, onGoalChange, projectPath, scratch, hooksApproved }: Props) {
+export function FirstSessionStep({ goal, onGoalChange, projectPath, scratch, hooksApproved, disabled }: Props) {
   return (
     <div className="flex flex-col gap-6">
       <Section title="What do you want to get done first?">
@@ -19,6 +21,7 @@ export function FirstSessionStep({ goal, onGoalChange, projectPath, scratch, hoo
           aria-label="What do you want to get done first?"
           value={goal}
           onChange={(e) => onGoalChange(e.target.value)}
+          disabled={disabled}
           rows={3}
           placeholder="For example: fix the flaky login test"
           className="w-full rounded-md border border-surface-700 bg-surface-900 px-3 py-2 text-sm text-text-primary placeholder:text-text-dim focus:border-brand-600 focus:outline-none"
