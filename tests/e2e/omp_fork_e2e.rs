@@ -117,7 +117,7 @@ fn wait_for_file(path: &Path) {
 
 /// Publish the binding a declared OMP plugin's sidecar writes for `sid`: the
 /// conversation id, the execution the launch recorded, and its transcript.
-fn publish_parent_binding(h: &TuiTestHarness, title: &str, sid: &str, transcript: &Path) {
+fn publish_binding(h: &TuiTestHarness, title: &str, sid: &str, transcript: &Path) {
     let transcript = std::fs::canonicalize(transcript).expect("canonical transcript path");
     let mut sessions = h.read_sessions();
     let row = sessions
@@ -129,7 +129,7 @@ fn publish_parent_binding(h: &TuiTestHarness, title: &str, sid: &str, transcript
     let execution = row["active_execution"]["binding"].clone();
     assert!(
         !execution.is_null(),
-        "the parent launch must record the execution its binding belongs to"
+        "{title} must record the execution its binding belongs to"
     );
     row["agent_session_id"] = serde_json::json!(sid);
     row["agent_session_binding"] = serde_json::json!({
@@ -138,6 +138,26 @@ fn publish_parent_binding(h: &TuiTestHarness, title: &str, sid: &str, transcript
         "provenance": "observed",
         "transcript_path": transcript,
     });
+    std::fs::write(
+        h.sessions_path(),
+        serde_json::to_string_pretty(&sessions).unwrap(),
+    )
+    .expect("write sessions.json");
+}
+
+/// Bind `title` to the child the plugin published, as the capture commit
+/// settles a pending fork: the child is kept and the one-shot intent dropped.
+fn settle_captured_fork(h: &TuiTestHarness, title: &str, sid: &str, transcript: &Path) {
+    publish_binding(h, title, sid, transcript);
+    let mut sessions = h.read_sessions();
+    let row = sessions
+        .as_array_mut()
+        .expect("sessions file is an array")
+        .iter_mut()
+        .find(|row| row["title"].as_str() == Some(title))
+        .expect("child row exists");
+    row.as_object_mut().unwrap().remove("resume_intent");
+    row.as_object_mut().unwrap().remove("resume_binding");
     std::fs::write(
         h.sessions_path(),
         serde_json::to_string_pretty(&sessions).unwrap(),
@@ -170,7 +190,7 @@ fn omp_fork_dispatches_the_native_flag_and_does_not_fork_again_on_restart() {
         .join(".omp/agent/sessions/home-project")
         .join(format!("2026-08-05T00-00-00-000Z_{PARENT_ID}.jsonl"));
     wait_for_file(&parent_transcript);
-    publish_parent_binding(&h, "OmpParent", PARENT_ID, &parent_transcript);
+    publish_binding(&h, "OmpParent", PARENT_ID, &parent_transcript);
     let published =
         session_by_title(&h.read_sessions(), "OmpParent")["agent_session_binding"].clone();
 
@@ -198,13 +218,24 @@ fn omp_fork_dispatches_the_native_flag_and_does_not_fork_again_on_restart() {
     assert!(
         session_by_title(&h.read_sessions(), "OmpChild")
             .get("resume_intent")
-            .is_none(),
-        "the one-shot fork intent must be consumed"
+            .is_some_and(|intent| intent["kind"] == "Fork"),
+        "a minting fork stays pending until the plugin publishes its child"
     );
 
+    // The plugin's extension publishes the child's conversation id, which binds
+    // the fork to its child.
+    let child_transcript = parent_transcript
+        .parent()
+        .unwrap()
+        .join(format!("2026-08-05T00-00-00-000Z_{CHILD_ID}.jsonl"));
+    wait_for_file(&child_transcript);
+
     h.run_cli_ok(&["session", "stop", "OmpChild"]);
+    settle_captured_fork(&h, "OmpChild", CHILD_ID, &child_transcript);
+
     h.run_cli_ok(&["session", "start", "OmpChild"]);
     let restart = &next_launch(&h, &mut seen);
+    assert_eq!(flag_value(restart, "--resume"), Some(CHILD_ID));
     assert_eq!(
         flag_value(restart, "--fork"),
         None,
