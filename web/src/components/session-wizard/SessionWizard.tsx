@@ -28,6 +28,7 @@ import {
   markVolumeIgnoresGlobsAcknowledged,
   type VolumeIgnoresGlobPreview,
   type HooksNeedTrust,
+  installAgentAdapter,
 } from "../../lib/api";
 import { VolumeIgnoresGlobDialog } from "./VolumeIgnoresGlobDialog";
 import { HooksTrustDialog } from "./HooksTrustDialog";
@@ -647,6 +648,8 @@ export function SessionWizard({
     const delay = setTimeout(() => setFetchProjectKey(projectKey), PROJECT_FETCH_DELAY_MS);
     return () => clearTimeout(delay);
   }, [projectKey]);
+  // Bumped after an adapter install so the agent list re-reads `acp_installed`.
+  const [agentsReload, setAgentsReload] = useState(0);
   const { agents, agentsStatus } = useMemo(
     () => agentsView(state, agentsKey, projectKey),
     [state, agentsKey, projectKey],
@@ -685,7 +688,7 @@ export function SessionWizard({
       alive = false;
       clearTimeout(retry);
     };
-  }, [agentsProfile, agentsKey, servedProfile, fetchProjectKey]);
+  }, [agentsProfile, agentsKey, servedProfile, fetchProjectKey, agentsReload]);
 
   useEffect(() => {
     const generations = defaultsGeneration;
@@ -1702,6 +1705,14 @@ export function SessionWizard({
                     onOpenSettings={() => {
                       onClose();
                       onOpenSettingsTab("structured-view", "acp.allowed_agents");
+                    }}
+                    onInstall={async () => {
+                      const error = await installAgentAdapter(d.tool);
+                      if (error === null) {
+                        setAgentsReload((n) => n + 1);
+                        handleChange("useStructuredView", true);
+                      }
+                      return error;
                     }}
                   />
                 )

@@ -8,6 +8,7 @@ import { MORE_OPTIONS_KEY, SessionWizard, type WizardPrefill } from "../SessionW
 import { initialData } from "../wizardReducer";
 import {
   fetchProfileAgents,
+  installAgentAdapter,
   fetchCreateProgress,
   fetchDockerStatus,
   fetchGroups,
@@ -49,6 +50,7 @@ vi.mock("../../../lib/api", () => ({
   fetchCreateBootId: vi.fn().mockResolvedValue("boot-1"),
   fetchSettings: vi.fn().mockResolvedValue({}),
   fetchProfileAgents: vi.fn().mockResolvedValue([]),
+  installAgentAdapter: vi.fn().mockResolvedValue(null),
   fetchAgents: vi.fn().mockResolvedValue([]),
   fetchIsGitRepo: vi.fn().mockResolvedValue(true),
   fetchBranches: vi.fn().mockResolvedValue([]),
@@ -565,6 +567,21 @@ describe("SessionWizard rows", () => {
       cards,
     ],
   ];
+  it("Install it installs the adapter, re-reads the agents and turns on Structured view", async () => {
+    const npm = "npm install -g @agentclientprotocol/claude-agent-acp@latest";
+    vi.mocked(fetchProfileAgents)
+      .mockResolvedValueOnce([
+        agent("claude", { display_name: "Claude Code", acp_create_ready: false, acp_install_command: npm }),
+      ])
+      .mockResolvedValueOnce([agent("claude", { display_name: "Claude Code", acp_install_command: npm })]);
+    renderWizard({ path: "/tmp/proj", tool: "claude" }, "default", true);
+    fireEvent.click(await screen.findByRole("button", { name: "Install it" }));
+    await waitFor(() => expect(viewSwitch().disabled).toBe(false));
+    expect(installAgentAdapter).toHaveBeenCalledWith("claude");
+    expect(viewSwitch().getAttribute("aria-checked")).toBe("true");
+    expect(screen.queryByTestId("wizard-structured-reason")).toBeNull();
+  });
+
   it.each(viewGates)("gates the structured view: %s", async (_label, tool, agents, setup, disabled, text) => {
     if (agents) vi.mocked(fetchProfileAgents).mockResolvedValueOnce(agents);
     const { commandOverride, ...prefill } = setup;
