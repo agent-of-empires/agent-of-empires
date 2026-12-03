@@ -745,7 +745,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/acp/agents", get(api::list_acp_agents))
         .route("/api/acp/option-catalog", get(api::get_option_catalog))
-        .route("/api/acp/quickstart", post(api::apply_quickstart))
+        .route(
+            "/api/acp/quickstart",
+            post(api::apply_quickstart).layer(read_only.clone()),
+        )
         .route(
             "/api/importable-sessions",
             get(api::list_importable_sessions),
