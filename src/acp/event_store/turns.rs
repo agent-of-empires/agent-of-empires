@@ -2025,6 +2025,47 @@ mod tests {
         assert_eq!(fold_log(&store).workflow_runs, live.workflow_runs);
     }
 
+    /// A shell reusing an open workflow's task id closes the run with no
+    /// finish event. When the shell later ages out, replay must still close it.
+    #[test]
+    fn pruning_keeps_the_reuse_that_closed_a_workflow_run() {
+        use crate::acp::state::MAX_FINISHED_BACKGROUND_TASKS;
+
+        let (_tmp, store) = open_store(3);
+        let mut events = vec![
+            Event::BackgroundTaskStarted {
+                task_id: "x".into(),
+                tool_call_id: Some("call-1".into()),
+                description: None,
+                workflow: Some(WorkflowLaunch {
+                    run_id: "run-1".into(),
+                    name: "drafts".into(),
+                    summary: None,
+                    transcript_dir: String::new(),
+                }),
+                started_at: None,
+            },
+            task_started("x", false),
+            task_finished("x"),
+        ];
+        for i in 0..=MAX_FINISHED_BACKGROUND_TASKS {
+            events.push(task_started(&format!("s{i}"), false));
+            events.push(task_finished(&format!("s{i}")));
+        }
+        for _ in 0..150 {
+            events.push(Event::AgentMessageChunk {
+                text: "x".into(),
+                message_id: None,
+            });
+        }
+        let live = record_and_fold(&store, events);
+        assert!(live.background_tasks.iter().all(|t| t.task_id != "x"));
+        assert!(live.workflow_runs[0].finished);
+        let replayed = fold_log(&store);
+        assert_eq!(replayed.background_tasks, live.background_tasks);
+        assert_eq!(replayed.workflow_runs, live.workflow_runs);
+    }
+
     /// An id restarting after the cap evicted an older task must not hand that
     /// task's slot back: a cold replay has to match the live fold.
     #[test]
