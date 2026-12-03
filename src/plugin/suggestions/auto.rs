@@ -8,14 +8,25 @@ use super::*;
 pub(crate) const DEFAULT_CAP: u32 = 3;
 pub(crate) const MAX_CAP: u32 = 10;
 
-/// `Some(cap)` turns auto start on for the criterion, `None` off.
+/// `Some(cap)` turns auto start on for the criterion, `None` off. `true` only
+/// when this turned it on from off: a cap change or a repeated request leaves
+/// the refresh's allowance alone, so it must not wake the sweep.
 pub(crate) fn set_auto_start(
     conn: &Connection,
     profile: &str,
     provider_id: &str,
     criterion: &str,
     cap: Option<u32>,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<bool> {
+    let was_on = conn
+        .query_row(
+            "SELECT 1 FROM suggestion_auto_start
+             WHERE profile = ?1 AND provider_id = ?2 AND criterion = ?3",
+            params![profile, provider_id, criterion],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
     match cap {
         Some(cap) => conn.execute(
             "INSERT INTO suggestion_auto_start (profile, provider_id, criterion, cap)
@@ -29,7 +40,7 @@ pub(crate) fn set_auto_start(
             params![profile, provider_id, criterion],
         )?,
     };
-    Ok(())
+    Ok(cap.is_some() && !was_on)
 }
 
 /// The per-refresh cap of each criterion with auto start on, by `(provider, criterion)`.
@@ -76,18 +87,23 @@ pub(crate) fn fail_auto(
     Ok(())
 }
 
-/// Replaces the provider's skip notes: `(item_id, note)`.
+/// Writes the provider's skip notes, `(item_id, note)`. A pass over every kind
+/// replaces what was there; a pass for one kind (`prune` false) leaves the
+/// notes the other kinds' last pass wrote.
 pub(crate) fn set_auto_skips(
     conn: &Connection,
     profile: &str,
     provider_id: &str,
     skips: &[(String, String)],
+    prune: bool,
 ) -> rusqlite::Result<()> {
     let tx = conn.unchecked_transaction()?;
-    tx.execute(
-        "DELETE FROM suggestion_auto_skips WHERE profile = ?1 AND provider_id = ?2",
-        params![profile, provider_id],
-    )?;
+    if prune {
+        tx.execute(
+            "DELETE FROM suggestion_auto_skips WHERE profile = ?1 AND provider_id = ?2",
+            params![profile, provider_id],
+        )?;
+    }
     for (item_id, note) in skips {
         tx.execute(
             "INSERT OR REPLACE INTO suggestion_auto_skips (profile, provider_id, item_id, note)
@@ -211,6 +227,19 @@ mod tests {
         assert!(auto_starts(&conn, "p").unwrap().is_empty());
     }
 
+    /// Only turning the switch on from off is an activation. A cap change and a
+    /// repeat leave the refresh's allowance alone, so neither may wake a sweep.
+    #[test]
+    fn only_a_switch_turned_on_from_off_reports_activation() {
+        let conn = store();
+        assert!(set_auto_start(&conn, "p", P, "assigned", Some(3)).unwrap());
+        assert!(!set_auto_start(&conn, "p", P, "assigned", Some(5)).unwrap());
+        assert!(!set_auto_start(&conn, "p", P, "assigned", Some(3)).unwrap());
+        set_auto_start(&conn, "p", P, "assigned", None).unwrap();
+        assert!(!set_auto_start(&conn, "p", P, "assigned", None).unwrap());
+        assert!(set_auto_start(&conn, "p", P, "assigned", Some(1)).unwrap());
+    }
+
     #[test]
     fn an_item_is_a_candidate_until_attempted_dismissed_linked_or_stale() {
         let conn = store();
@@ -263,7 +292,7 @@ mod tests {
             "Auto start failed: boom. Start it by hand.",
         )
         .unwrap();
-        set_auto_skips(&conn, "p", P, &[("b".into(), "ambiguous".into())]).unwrap();
+        set_auto_skips(&conn, "p", P, &[("b".into(), "ambiguous".into())], true).unwrap();
         set_auto_start(&conn, "p", P, "assigned", Some(3)).unwrap();
         let read = |conn: &Connection| {
             let mut snapshot = json!({

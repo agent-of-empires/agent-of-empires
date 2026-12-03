@@ -223,6 +223,16 @@ impl PluginHost {
         self.api.wait_published().await;
     }
 
+    /// Wakes the sweep for the criterion whose switch was just turned on.
+    pub(crate) fn wake_auto_start(&self, provider_id: String, criterion: String) {
+        self.api.wake_auto_start(provider_id, criterion);
+    }
+
+    /// One wake per switch turned on; see [`Self::wake_auto_start`].
+    pub(crate) fn auto_start_wakes(&self) -> tokio::sync::broadcast::Receiver<(String, String)> {
+        self.api.auto_start_wakes()
+    }
+
     /// The profile workers publish suggestions under; takes no lock.
     pub(crate) fn suggestions_profile(&self) -> String {
         self.api.suggestions_profile()

@@ -63,6 +63,8 @@ AoE sweeps the kind as soon as you turn the switch on and again after each provi
 - resolve to exactly one Start project (a linked repo, a mapped Linear team or project, the Reminders plugin's Start project), need no hooks or MCP review, and use a preset with Yolo off,
 - were never auto started before (each item is tried once, even if the start fails).
 
+Turning the switch on spends the current refresh's cap: a kind that has already started its cap since the last publish starts nothing more until the next one. Changing the cap of a kind that is already on does not sweep.
+
 Nothing starts for a provider that is switched off, and nothing starts when the daemon does not accept changes (not on a read-only dashboard or in CityHall mode). Items left alone show a "Not auto started: <reason>" note while the switch is on; turning it off clears it. A failed start keeps "Auto start failed: <reason>. Start it by hand." on the row until you turn the switch off, and is not retried.
 
 ### After starting
