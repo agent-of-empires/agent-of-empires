@@ -167,6 +167,23 @@ describe("reconnect (#1130)", () => {
     expect(reload).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    ["123", 123],
+    ["a string", "x"],
+    ["null", null],
+    ["true", true],
+  ])("refuses a peer whose first frame is the JSON primitive %s", async (_name, first) => {
+    const { result } = render("sess-peer-primitive");
+    await flushAsync();
+    lastSocket().openRaw();
+    expect(() => lastSocket().message(first)).not.toThrow();
+    expect(lastSocket().readyState).toBe(FakeWebSocket.CLOSED);
+    lastSocket().message({ kind: "protocol", version: RUNTIME_PROTOCOL_VERSION });
+    await flushAsync();
+    expect(result.current.status).not.toBe("open");
+    expect(result.current.hasEverOpened).toBe(false);
+  });
+
   it("applies frames only after a matching hello", async () => {
     const { result } = render("sess-peer-match");
     await flushAsync();
