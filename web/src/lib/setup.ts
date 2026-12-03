@@ -9,11 +9,16 @@ export interface SetupStepInfo {
 export const SETUP_STEP_INFO: Record<SetupStepKey, SetupStepInfo> = {
   agents: { title: "Agent", lead: "Pick the coding agent you use most." },
   project: { title: "Folder", lead: "Pick a repo to work in, or skip to start in a scratch folder." },
-  first_session: { title: "First session", lead: "Start a session in that folder. You write its first prompt in the next form." },
+  first_session: {
+    title: "First session",
+    lead: "Start a session in that folder. You write its first prompt in the next form.",
+  },
 };
 
-/** Done for the wizard rail: configured, or deliberately skipped. */
-export const stepResolved = (step: SetupStep) => step.configured || step.skipped;
+/** Done for the rail: set up, and for a required step also seen, so a detected agent isn't chosen for you. */
+export const stepDone = (step: SetupStep) => step.configured && (!step.required || step.confirmed);
+
+const stepResolved = (step: SetupStep) => stepDone(step) || step.skipped;
 
 export const configuredCount = (steps: SetupStep[]) => steps.filter((s) => s.configured).length;
 

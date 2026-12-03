@@ -217,8 +217,9 @@ export function SetupWizardPage({ status, profile, refresh, onLeave }: Props) {
         await finish(current, prefill);
         return;
       }
-      // Next on an optional step keeps its defaults, which counts as set up.
-      if (!step.required && !current.steps.find((s) => s.key === step.key)?.configured) {
+      // Next on an optional step keeps its defaults, which counts as set up; on Agent it records the choice.
+      const saved = current.steps.find((s) => s.key === step.key);
+      if (step.required ? !saved?.confirmed : !saved?.configured) {
         const result = await updateSetup({ confirm_step: step.key });
         if (!result.ok) {
           setError(result.message ?? "Couldn't save this step.");
