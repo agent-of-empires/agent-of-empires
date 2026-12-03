@@ -1749,7 +1749,10 @@ impl Instance {
         };
         let mounted = match inspected {
             Some(inspected) => {
-                Self::workspace_mount_source(&inspected.bind_mounts, &self.container_workdir())
+                let workdir = container
+                    .working_dir()
+                    .unwrap_or_else(|| self.container_workdir());
+                Self::workspace_mount_source(&inspected.bind_mounts, &workdir)
             }
             None => {
                 let (volumes, working_dir) = planned()?;
