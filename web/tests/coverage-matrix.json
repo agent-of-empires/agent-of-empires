@@ -1264,7 +1264,7 @@
         "web/src/components/settings/useSuggestionsSnapshot.ts",
         "web/src/lib/suggestionTemplate.ts"
       ],
-      "notes": "Each kind opens its own preset editor, and a save that lands after leaving it does not close the next. Auto start is off until the warning about running an agent on other people's text is accepted. Opening the editor or Linked repos moves focus into it, and going back returns focus to the Edit button that opened it."
+      "notes": "Each kind opens its own preset editor, and a save that lands after leaving it does not close the next. Auto start is off until the warning about running an agent on other people's text is accepted, and a kind with it on says so on its row. Opening the editor or Linked repos moves focus into it, and going back returns focus to the Edit button that opened it."
     },
     {
       "id": "settings.advanced-fold",
@@ -3023,7 +3023,7 @@
         "web/src/components/sidebar/GroupLists.tsx",
         "web/src/components/sidebar/SidebarGroupHeader.tsx"
       ],
-      "notes": "The result line, header counts that follow the filter, Needs you's global count, the empty state, Escape kept from the app, focus after Clear text and Clear all, Clear all clearing a plugin facet, and 44px phone targets."
+      "notes": "The result line, header counts in Sessions on the result line's basis, Needs you's global count, the empty state, Escape kept from the app, focus after Clear text and Clear all, Clear all clearing a plugin facet, and 44px phone targets."
     },
     {
       "id": "plugins.link-navigation",
@@ -6830,7 +6830,7 @@
       "risk": "low",
       "specs": ["tests/acp-queued-strip-controls.spec.ts", "src/components/acp/QueuedPromptsStrip.test.tsx"],
       "components": ["web/src/components/acp/PromptStrips.tsx"],
-      "notes": "Under the queued rows the strip says how to edit one (click it, or ↑ in an empty composer; Enter saves, Esc cancels), since touch shows no tooltip; the row text keeps its Click to edit tooltip. Send now in every form (icon, Stop and send, Start and send, unavailable or blocked), Drop and the editor's Save are at least 32px square around an unchanged icon or label, measured at 1280px and 375px, where the hint wraps without horizontal scroll. #6403."
+      "notes": "Under the queued rows the strip says how to edit one (click it, or ↑ in an empty composer; Enter saves, Esc cancels), since touch shows no tooltip; a touch-only device gets the tap wording instead (tap a row, tap ✓ to save), in Vitest and in the spec's touch-emulated block; the row text keeps its Click to edit tooltip. Every queued-row control shares one 32px minimum box around an unchanged icon or label. The spec measures the rendered box of the icon Send now, Drop, the long-prompt toggle and the editor's Save at 1280px and 375px, where the hint is visible and wraps without horizontal scroll. Vitest pins the box class on Stop and send, Start and send, the unavailable forms and a blocked row (which renders the unavailable control). #6403."
     }
   ]
 }
