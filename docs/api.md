@@ -578,8 +578,9 @@ Each row also carries `detect_as`, the session's persisted `detect_as` alias (em
 when unset). A client that reads the session's prompt footer resolves the tool's
 detection manifest from `tool`, then from `detect_as`. Rows may also carry `agent_mode`, the
 agent's mode as its detection manifest reads it from the mode line under the input box (for
-example `"auto mode on"`); it is omitted when the agent has no mode line, none is on screen, or a
-plugin reports the status, since the screen is not read then.
+example `"auto mode on"`); it is omitted when the agent has no mode line, none is on screen, or the
+screen is not read for the session: a plugin reports its status, it is stopped, archived or
+structured, or the agent has exited to a shell.
 
 **Example**
 
