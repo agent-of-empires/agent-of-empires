@@ -59,6 +59,7 @@ export function SetupWizardPage({ status, profile, refresh, onLeave }: Props) {
   const [machineChecks, setMachineChecks] = useState(0);
   const [share, setShare] = useState(false);
   const [doNotTrack, setDoNotTrack] = useState(false);
+  const [responded, setResponded] = useState(false);
   const [telemetry, setTelemetry] = useState<TelemetryLoad>("loading");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -92,6 +93,7 @@ export function SetupWizardPage({ status, profile, refresh, onLeave }: Props) {
       if (t) {
         setShare(t.enabled);
         setDoNotTrack(t.do_not_track);
+        setResponded(t.responded);
       }
       setTelemetry(t ? "loaded" : "failed");
     });
@@ -197,12 +199,13 @@ export function SetupWizardPage({ status, profile, refresh, onLeave }: Props) {
   const next = () =>
     run(async () => {
       let current = status;
-      // Next answers the telemetry line, ticked or not, so no one asks again.
-      if (step.key === "agents" && telemetry === "loaded" && !doNotTrack) {
+      // Next answers the usage-counts line, ticked or not, so no one asks again.
+      if (asksTelemetry) {
         if (!(await setTelemetryConsent(share))) {
           setError("Couldn't save your usage-counts choice. Try again.");
           return;
         }
+        setResponded(true);
       }
       if (step.key === "first_session") {
         // With a repo but no recorded folder, the form opens on its picker, never a remembered project.
@@ -253,11 +256,10 @@ export function SetupWizardPage({ status, profile, refresh, onLeave }: Props) {
   const done = configuredCount(steps);
   const percent = Math.round((done / steps.length) * 100);
   const needsMachine = step.key === "agents";
-  // Next answers the usage-counts line, so it waits for the saved answer to load.
-  const blocked =
-    (step.required && !step.configured) ||
-    (needsMachine && machine === null) ||
-    (step.key === "agents" && telemetry === "loading");
+  // Most users open past Agent, so the line rides along on each step until it is answered.
+  const asksTelemetry = telemetry === "loaded" && !doNotTrack && (step.key === "agents" || !responded);
+  // Next may answer the usage-counts line, so it waits for the saved answer to load.
+  const blocked = (step.required && !step.configured) || (needsMachine && machine === null) || telemetry === "loading";
   const info = SETUP_STEP_INFO[step.key];
   const values = (section: string) => machine?.[section] ?? {};
 
@@ -336,7 +338,7 @@ export function SetupWizardPage({ status, profile, refresh, onLeave }: Props) {
                 onAgentsChecked={onAgentsChecked}
               />
             )}
-            {step.key === "agents" && telemetry === "loaded" && !doNotTrack && (
+            {asksTelemetry && (
               <label className="flex items-center gap-2 text-sm text-text-secondary">
                 <input type="checkbox" checked={share} onChange={(e) => setShare(e.target.checked)} />
                 Share anonymous usage counts (never prompts or paths)

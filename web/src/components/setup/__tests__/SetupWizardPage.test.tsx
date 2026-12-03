@@ -32,6 +32,9 @@ beforeEach(() => {
     http.get("*/api/telemetry/status", () =>
       HttpResponse.json({ enabled: false, responded: false, do_not_track: false }),
     ),
+    http.post("*/api/telemetry/consent", () =>
+      HttpResponse.json({ enabled: false, responded: true, do_not_track: false }),
+    ),
     http.get("*/api/themes", () => HttpResponse.json([{ name: "empire", label: "empire" }])),
     http.get("*/api/agents", () => HttpResponse.json([])),
     http.get("*/api/projects", () => HttpResponse.json([])),
@@ -271,6 +274,23 @@ it.each([
   await screen.findByRole("heading", { name: "Folder" });
   expect(consent).toEqual(sent);
   expect(patches).toEqual([]);
+});
+
+it("an unanswered usage-counts line rides along on the step setup opens on, until Next answers it", async () => {
+  const consent: unknown[] = [];
+  server.use(
+    http.post("*/api/telemetry/consent", async ({ request }) => {
+      consent.push(await request.json());
+      return HttpResponse.json({ enabled: true, responded: true, do_not_track: false });
+    }),
+  );
+  renderPage(status(["agents"]));
+  expect(await screen.findByRole("heading", { name: "Folder" })).toBeTruthy();
+  fireEvent.click(await screen.findByRole("checkbox", { name: /Share anonymous usage counts/ }));
+  fireEvent.click(await enabled("Next"));
+  await screen.findByRole("heading", { name: "First session" });
+  expect(consent).toEqual([{ enabled: true }]);
+  expect(screen.queryByLabelText(/usage counts/i)).toBeNull();
 });
 
 it("a failed telemetry read hides the line and Next sends no answer", async () => {
