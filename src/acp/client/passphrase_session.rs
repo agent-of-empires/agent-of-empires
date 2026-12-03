@@ -402,7 +402,8 @@ mod tests {
             }
         }
         for address in ["127.0.0.1:0", "[::1]:0"] {
-            let (listener, _sibling) = bind_holding_sibling_port(address).await;
+            // The named binding keeps the sibling socket open to the end of the iteration; `_` would drop it.
+            let (listener, _sibling_port_guard) = bind_holding_sibling_port(address).await;
             let port = listener.local_addr().unwrap().port();
             let router = axum::Router::new().route(
                 "/api/login",
