@@ -181,7 +181,7 @@ pub(crate) async fn ensure_container_for_session_with_request_env(
             crate::containers::DockerContainer::from_session_id(id).discard()
         })?;
         let (container, created) = instance
-            .ensure_acp_container_with_hook_in(
+            .ensure_container_with_hook_in(
                 &*store,
                 &tokio_util::sync::CancellationToken::new(),
                 None,
@@ -878,11 +878,11 @@ esac
         std::fs::write(runtime.path().join("resources/old/running"), "false").unwrap();
         let (_state, store) = native(&instance).await;
 
-        let acp_store = store.clone();
-        let mut acp = instance.clone();
+        let structured_store = store.clone();
+        let mut structured = instance.clone();
         let error = tokio::task::spawn_blocking(move || {
-            acp.ensure_acp_container_with_hook_in(
-                &*acp_store,
+            structured.ensure_container_with_hook_in(
+                &*structured_store,
                 &tokio_util::sync::CancellationToken::new(),
                 None,
                 Instance::mint_before_start_env,
@@ -891,7 +891,7 @@ esac
         .await
         .unwrap()
         .err()
-        .expect("the ACP launch is refused")
+        .expect("the Structured launch is refused")
         .to_string();
         assert!(error.contains("extra_volumes"), "{error}");
         assert!(
@@ -899,8 +899,10 @@ esac
             "the refused replacement leaves the old container"
         );
 
-        let (_built, _container, created) = construct_for_test(store, instance).await;
-        assert!(created, "a non-ACP launch still replaces it");
+        let mut terminal = instance;
+        terminal.view = crate::session::View::Terminal;
+        let (_built, _container, created) = construct_for_test(store, terminal).await;
+        assert!(created, "a Terminal launch still replaces it");
         assert!(!runtime.path().join("resources/old").exists());
     }
 
