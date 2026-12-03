@@ -1063,10 +1063,13 @@ export function SessionWizard({
       case "try_again":
         await handleSubmit();
         return;
-      case "allow_hooks":
-        // False when a passphrase prompt opened; the box stays for the retry.
-        if (await approveAgentHooks()) await handleSubmit();
+      case "allow_hooks": {
+        // The box stays for a retry, such as after the passphrase prompt.
+        const error = await approveAgentHooks();
+        if (error === null) await handleSubmit();
+        else toastBus.handler?.error(error);
         return;
+      }
       case "create_without_setup":
         // A new key: the server answers a reused key with the failed create's stored result.
         await handleSubmit({}, false, { skipOnCreate: true });
