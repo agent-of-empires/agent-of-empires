@@ -1651,7 +1651,7 @@ impl Drop for HandleReservation<'_> {
 
 /// Whether `pid` still sits in the runner's process group. An unreadable group reads as
 /// "not in it", so the descendant is signalled directly.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 fn in_runner_group(pid: u32, runner: u32) -> bool {
     i32::try_from(pid).is_ok_and(|pid| unsafe { libc::getpgid(pid) } == runner as i32)
 }
@@ -1874,13 +1874,13 @@ impl RunnerProcessGuard {
         Ok(())
     }
 
-    /// Whether the last [`Self::signal`] reached `pid`: always on the group path, and on the
-    /// per-process fallback only for a tracked member.
+    /// Whether the last [`Self::signal`] reached `pid`: on the group path, if it is still in
+    /// the group; on the per-process fallback, if it is a tracked member, wherever its group.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn signal_covers(&self, pid: u32) -> bool {
         #[cfg(target_os = "linux")]
         if self.group_anchor.is_some() {
-            return true;
+            return in_runner_group(pid, self.pid);
         }
         self.members
             .lock()
@@ -1994,14 +1994,12 @@ impl RunnerProcessGuard {
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let (signal_descendants, descendants_executing) = (|_: i32| (), || false);
         self.signal(libc::SIGTERM)?;
-        // Skip the direct TERM only for descendants still in the group the TERM just reached.
+        // Skip the direct TERM only for descendants the signal path just reached.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             *term_covered.borrow_mut() = descendants
                 .iter()
-                .map(|descendant| {
-                    in_runner_group(descendant.pid, self.pid) && self.signal_covers(descendant.pid)
-                })
+                .map(|descendant| self.signal_covers(descendant.pid))
                 .collect();
         }
         signal_descendants(libc::SIGTERM);
@@ -3034,7 +3032,7 @@ mod tests {
         );
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     #[test]
     fn only_a_member_of_the_runner_group_skips_the_direct_term() {
         use std::os::unix::process::CommandExt as _;
