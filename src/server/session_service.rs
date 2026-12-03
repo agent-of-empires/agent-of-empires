@@ -1446,28 +1446,42 @@ impl SessionService {
                 },
             )
             .await;
-        let receiver_ready = match &receiver {
-            Some((_, _, epoch)) => {
-                self.acp_supervisor
-                    .classified_receiver_is_ready(id, *epoch)
-                    .await
-            }
-            None => true,
-        };
-        // A journaled prompt consumes the claim even when its receiver rotated.
-        let eligible = receiver_ready
-            && matches!(
+        // Spawned before any await, so a dropped request cannot skip the claim.
+        let claim = tokio::spawn({
+            let service = Arc::clone(self);
+            let (id, text) = (id.to_string(), text.to_string());
+            let epoch = receiver.as_ref().map(|(_, _, epoch)| *epoch);
+            let journaled = published.seq.is_some();
+            let forward = matches!(
                 published.disposition,
                 crate::acp::supervisor::PromptDisposition::Forward
-            )
-            && takes_default_instructions(text, synthesized, origin);
-        // One neither journaled nor delivered leaves the claim for its retry.
-        let forwarded = if published.seq.is_none() && !receiver_ready {
-            text.to_string()
-        } else {
-            self.with_default_instructions(id, text, published.seq.is_some(), eligible)
-                .await
-        };
+            );
+            async move {
+                let receiver_ready = match epoch {
+                    Some(epoch) => {
+                        service
+                            .acp_supervisor
+                            .classified_receiver_is_ready(&id, epoch)
+                            .await
+                    }
+                    None => true,
+                };
+                // A journaled prompt consumes the claim even when its receiver rotated;
+                // one neither journaled nor delivered leaves it for its retry.
+                if !journaled && !receiver_ready {
+                    return (receiver_ready, text);
+                }
+                let eligible = receiver_ready
+                    && forward
+                    && takes_default_instructions(&text, synthesized, origin);
+                let forwarded = service
+                    .with_default_instructions(&id, &text, journaled, eligible)
+                    .await;
+                (receiver_ready, forwarded)
+            }
+        });
+        // Only a panic in the claim task fails the join; deliver nothing.
+        let (receiver_ready, forwarded) = claim.await.unwrap_or_else(|_| (false, text.to_string()));
         let forwarded = forwarded.as_str();
         let outcome = if !receiver_ready {
             Err(crate::acp::supervisor::SupervisorError::spawn_cancelled(id))
@@ -4362,6 +4376,61 @@ mod tests {
         drop(fx.service.disk_reload_guard().await);
         drop(failing);
         reload_restores_the_unclaimed_flag(&fx).await;
+
+        send_text(&fx.service, id, "two").await;
+        fx.service
+            .acp_supervisor
+            .test_flush_worker_commands(id)
+            .await;
+        assert_eq!(*fx.prompts.lock().unwrap(), ["two"]);
+        crate::process::worker_registry::delete(id).ok();
+    }
+
+    /// A send dropped after publishing and before its claim starts still
+    /// claims, so the next prompt stays raw.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn default_instructions_stay_consumed_when_the_send_drops_before_the_claim() {
+        use std::time::Duration;
+        let id = "claim-cancel-early";
+        let fx = instructions_fixture(id, false).await;
+        let published = Arc::new(tokio::sync::Barrier::new(2));
+        fx.service
+            .acp_supervisor
+            .test_gate_prompt_publish(Arc::clone(&published));
+        let send = tokio::spawn({
+            let service = Arc::clone(&fx.service);
+            async move { send_text(&service, id, "one").await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), published.wait())
+            .await
+            .unwrap();
+        // Holding the persist lock parks the claim before its write starts.
+        let persist_lock = fx.service.persist_lock(id).await;
+        let held = Arc::clone(&persist_lock).lock_owned().await;
+        tokio::time::timeout(Duration::from_secs(10), published.wait())
+            .await
+            .unwrap();
+        // The map, `persist_lock` and `held`, plus the parked claim's clone.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while Arc::strong_count(&persist_lock) < 4 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the claim waits on the persist lock");
+        send.abort();
+        assert!(send.await.unwrap_err().is_cancelled());
+
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !fx.storage.load().unwrap()[0].default_instructions_sent {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the claim lands on disk");
+        *fx.service.instances.write().await = fx.storage.load().unwrap();
 
         send_text(&fx.service, id, "two").await;
         fx.service
