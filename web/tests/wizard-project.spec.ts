@@ -132,13 +132,13 @@ test.describe("project tabs", () => {
     await expect(done).toBeFocused();
   });
 
-  test("opening from the sidebar New session row focuses the prompt, with no project yet", async ({ page }) => {
+  test("opening from the sidebar New session row focuses the Project chip, with no project yet", async ({ page }) => {
     // No registered Project either; a lone one would be picked for you.
     await startWizard(page, { project: false, projects: [] });
     // No blur first: the button stays focused behind the wizard, as it does for a real click.
     await page.getByTestId("sidebar-new-session").click();
     const w = wizard(page);
-    await expect(w.getByLabel("Prompt", { exact: true })).toBeFocused();
+    await expect(w.getByTestId("wizard-project-row")).toBeFocused();
     await expect(w.getByTestId("wizard-project-row")).toHaveText("Project: Choose a project");
   });
 
