@@ -677,11 +677,9 @@ fn wizard_created_structured_session_opens_structured_view() {
     h.wait_for_runtime_ready();
     h.send_keys("n");
     h.wait_for(" New Session ");
-    // Prompt has focus: Tab to Path, then Shift+Tab twice wraps to the folded More options.
-    h.send_keys("Tab");
+    // Path has focus; Shift+Tab wraps to the folded More options.
     h.send_keys("C-u");
     h.type_text(project.to_str().unwrap());
-    h.send_keys("BTab");
     h.send_keys("BTab");
     h.send_keys("Space");
     h.wait_for("▾ More options");

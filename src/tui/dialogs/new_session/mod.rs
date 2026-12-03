@@ -1302,7 +1302,7 @@ impl NewSessionDialog {
             index
         };
         FieldIndices {
-            prompt: take(true),
+            prompt: take(self.has_prompt()),
             path: take(true),
             tool: take(self.available_tools.len() > 1),
             issue_text: take(self.has_issue_text()),
@@ -1395,6 +1395,11 @@ impl NewSessionDialog {
         if index != FieldIndices::ABSENT {
             self.focused_field = index;
         }
+    }
+
+    /// Only a suggestion brings a first prompt; a plain session takes its ask once running.
+    pub(super) fn has_prompt(&self) -> bool {
+        self.prompt_origin.is_some()
     }
 
     /// The Issue text row exists only for a suggestion that carries source text.
@@ -2015,7 +2020,10 @@ impl NewSessionDialog {
             }
         }
 
-        if key.code == KeyCode::Char('o') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        if key.code == KeyCode::Char('o')
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+            && self.has_prompt()
+        {
             self.prompt_editor = true;
             return DialogResult::Continue;
         }

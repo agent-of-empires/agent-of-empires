@@ -204,10 +204,11 @@ impl NewSessionDialog {
 
         let mut constraints = Vec::new();
         if self.prompt_origin.is_some() {
-            constraints.push(Constraint::Length(2)); // From and attribution lines
+            // From and attribution lines, then the Prompt row.
+            constraints.extend([Constraint::Length(2), Constraint::Length(1)]);
         }
-        // Prompt, Path and Agent; the Agent row shows even when there is nothing to pick.
-        constraints.extend([Constraint::Length(1); 3]);
+        // Path and Agent; the Agent row shows even when there is nothing to pick.
+        constraints.extend([Constraint::Length(1); 2]);
         for (field, height) in [
             (fields.issue_text, 1),
             (fields.more, 1),
@@ -275,28 +276,28 @@ impl NewSessionDialog {
             ];
             frame.render_widget(Paragraph::new(lines), chunks[ci]);
             ci += 1;
-        }
 
-        // Newlines from the Ctrl+O editor show as one cell each, so the cursor still lines up.
-        let prompt_focused = self.focused_field == fields.prompt;
-        let shown = Input::new(prompt_display(self.prompt.value()));
-        let shown = if prompt_focused {
-            shown.with_cursor(self.prompt.cursor())
-        } else {
-            shown.with_cursor(0)
-        };
-        let area = chunks[ci];
-        render_text_field(
-            frame,
-            area,
-            "Prompt:",
-            &shown,
-            prompt_focused,
-            Some("(optional first message for the agent)"),
-            theme,
-        );
-        self.focusable_rects.push((fields.prompt, area));
-        ci += 1;
+            // Newlines from the Ctrl+O editor show as one cell each, so the cursor still lines up.
+            let prompt_focused = self.focused_field == fields.prompt;
+            let shown = Input::new(prompt_display(self.prompt.value()));
+            let shown = if prompt_focused {
+                shown.with_cursor(self.prompt.cursor())
+            } else {
+                shown.with_cursor(0)
+            };
+            let area = chunks[ci];
+            render_text_field(
+                frame,
+                area,
+                "Prompt:",
+                &shown,
+                prompt_focused,
+                Some("(optional first message for the agent)"),
+                theme,
+            );
+            self.focusable_rects.push((fields.prompt, area));
+            ci += 1;
+        }
 
         let path_placeholder = if self.focused_field == fields.path {
             Some("(Ctrl+P to browse directories)")
@@ -596,8 +597,10 @@ impl NewSessionDialog {
             };
             hint_spans.push(Span::styled(enter, Style::default().fg(theme.hint)));
             hint_spans.push(Span::raw(verb));
-            hint_spans.push(Span::styled("Ctrl+O", Style::default().fg(theme.hint)));
-            hint_spans.push(Span::raw(" long prompt  "));
+            if self.has_prompt() {
+                hint_spans.push(Span::styled("Ctrl+O", Style::default().fg(theme.hint)));
+                hint_spans.push(Span::raw(" long prompt  "));
+            }
             // On the Prompt row `?` is text.
             if self.focused_field != fields.prompt {
                 hint_spans.push(Span::styled("?", Style::default().fg(theme.hint)));
@@ -1414,9 +1417,10 @@ impl NewSessionDialog {
 
         let dialog_width: u16 = HELP_DIALOG_WIDTH;
         let has_profile_selection = self.has_profile_selection();
-        // Base fields: Prompt, Scratch, Title, Path, More options, YOLO, Worktree, Group + close hint
-        let base_height: u16 = 26;
+        // Base fields: Scratch, Title, Path, More options, YOLO, Worktree, Group + close hint
+        let base_height: u16 = 23;
         let dialog_height: u16 = base_height
+            + if self.has_prompt() { 3 } else { 0 }
             + if has_profile_selection { 3 } else { 0 }
             + if has_tool_selection { 3 } else { 0 }
             + if has_sandbox { 3 } else { 0 }
@@ -1443,6 +1447,7 @@ impl NewSessionDialog {
         // not silently shift every condition by one.
         for help in FIELD_HELP {
             let show = match help.name {
+                "Prompt" => self.has_prompt(),
                 "Profile" => has_profile_selection,
                 "Agent" => has_tool_selection,
                 "YOLO Mode" => !self.selected_tool_always_yolo(),

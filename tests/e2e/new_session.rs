@@ -22,8 +22,7 @@ fn test_ctrl_p_browse_dir_picker_renders_as_full_overlay() {
     h.wait_for("No sessions yet");
     h.send_keys("n");
     h.wait_for(" New Session ");
-    // Prompt has focus; Ctrl+P on Path opens the dir picker.
-    h.send_keys("Tab");
+    // Path has focus; Ctrl+P on it opens the dir picker.
     h.send_keys("C-p");
     h.wait_for("Browse:");
     let screen = h.capture_screen();
@@ -43,17 +42,15 @@ fn test_ctrl_p_browse_dir_picker_renders_as_full_overlay() {
     );
 }
 
-/// From the focused Prompt row, replace the Path with `path`.
+/// From the focused Path row, replace the Path with `path`.
 fn enter_path(h: &TuiTestHarness, path: &str) {
-    h.send_keys("Tab");
     h.send_keys("C-u");
     h.type_text(path);
 }
 
 /// From the Path row, unfold More options and focus Title, its first row. More options is the
-/// last row while folded, so Shift+Tab from Prompt wraps to it.
+/// last row while folded, so Shift+Tab from Path wraps to it.
 fn focus_title_row(h: &TuiTestHarness) {
-    h.send_keys("BTab");
     h.send_keys("BTab");
     h.send_keys("Space");
     h.wait_for("▾ More options");
