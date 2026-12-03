@@ -364,7 +364,16 @@ impl DeclaredAgent {
             .capabilities
             .iter()
             .any(|capability| capability.as_str() == "session.integration");
-        Some(use_agent(&data.definition(entry, status)?))
+        let mut definition = data.definition(entry, status)?;
+        // A manifest declares no fork mechanism, so a declaration that takes
+        // over a bundled tool keeps that fallback's: without it AoE reads a
+        // `--fork` launch as one that honours a reserved child id, and adopts a
+        // placeholder the agent never learns.
+        if let Some(fallback) = super::bundled_agents::definition(&entry.tool) {
+            definition.fork_strategy = fallback.fork_strategy;
+            definition.fork_host_only = fallback.fork_host_only;
+        }
+        Some(use_agent(&definition))
     }
 
     fn plugin_id(&self) -> &str {
@@ -971,11 +980,23 @@ pub fn snapshot(instance: &Instance) -> Option<AgentIntegrationSnapshot> {
     .flatten()
 }
 
+/// The launch a sandboxed report has to name.
+///
+/// A launch with a native execution records its id there. One AoE prepared
+/// without an execution, such as a declared command it runs as a wrapper, mints
+/// an id into `sandbox_launch` and exports the same id as `AOE_SESSION_SOURCE`,
+/// so its reports bind to it rather than to the freshness bound alone.
 fn active_launch(instance: &Instance) -> Option<&str> {
     instance
         .active_execution
         .as_ref()
         .map(|execution| execution.launch_id.as_str())
+        .or_else(|| {
+            instance
+                .sandbox_launch
+                .as_ref()
+                .map(|launch| launch.launch_id.as_str())
+        })
 }
 
 pub(crate) fn session_status(status: AgentIntegrationStatus) -> crate::session::Status {
@@ -1317,8 +1338,8 @@ fn read_report(
     // A container pid cannot prove the writer is the pane's current provider, so
     // a sandboxed report names the launch that wrote it and liveness is that
     // match: an earlier launch's fresh report never describes the replacement.
-    // An unmanaged launch holds no launch id, and the freshness bound is the
-    // only liveness it can offer, so binding applies only where one exists.
+    // A launch AoE minted no id for offers nothing to match, so the freshness
+    // bound is the only liveness it has.
     if sandboxed && !launch.is_none_or(|active| report.launch_id.as_deref() == Some(active)) {
         return Err(ReportFailure::rejected(
             "integration report is not for the active launch",
@@ -4173,6 +4194,27 @@ command = "acme-omp-shim"
             );
             assert_eq!(read.is_ok(), accepted, "mode {mode:o}");
         }
+    }
+
+    /// A launch AoE prepared without a native execution mints an id, exports it
+    /// and records it, so its reports bind to that launch rather than to the
+    /// freshness bound alone, and a restart's record replaces it.
+    #[test]
+    fn a_fallback_sandbox_launch_binds_reports_to_the_id_it_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = |launch_id: &str| {
+            crate::session::test_support::sandbox_launch_record(dir.path(), launch_id)
+        };
+        let mut instance = Instance::new("sandbox-fallback", "/tmp");
+        assert_eq!(active_launch(&instance), None);
+        instance.sandbox_launch = Some(record("fallback-a"));
+        assert_eq!(active_launch(&instance), Some("fallback-a"));
+        instance.sandbox_launch = Some(record("fallback-b"));
+        assert_eq!(
+            active_launch(&instance),
+            Some("fallback-b"),
+            "a restart binds to its own launch"
+        );
     }
 
     fn bundled_manifest(id: &str, api_version: u32, tool: &str, shape: &str) -> String {

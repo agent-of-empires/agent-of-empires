@@ -143,6 +143,18 @@ pub(crate) fn fake_sandbox_pin(
     (pin, calls)
 }
 
+/// A sandbox launch record, as a launch AoE prepared without a native
+/// execution leaves it.
+pub(crate) fn sandbox_launch_record(
+    root: &Path,
+    launch_id: &str,
+) -> super::instance::SandboxLaunch {
+    super::instance::SandboxLaunch {
+        launch_id: launch_id.to_owned(),
+        container: crate::containers::launch_stop::fake_container(root, "docker", ""),
+    }
+}
+
 /// Writes an executable stub named `name` into `dir`, for a structured create to find
 /// on hosts without the real ACP adapter (CI runners). It speaks no ACP.
 pub(crate) fn write_stub_adapter(dir: &Path, name: &str) {

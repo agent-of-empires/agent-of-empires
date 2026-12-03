@@ -1961,6 +1961,24 @@ impl Instance {
         Ok(actual)
     }
 
+    /// Whether the target conversation was launched by the bundled identity.
+    ///
+    /// A declaration that appears later must not reinterpret that launch: the
+    /// store and configuration it recorded are the route recovery validates, so
+    /// an explicit use or fork would otherwise fail the binding check and a
+    /// default restart would lose the recorded store.
+    fn retains_bundled_execution(
+        &self,
+        target: Option<(&str, Option<&ConversationBinding>, bool)>,
+    ) -> bool {
+        crate::plugin::bundled_agents::definition(&self.tool).is_some()
+            && target
+                .and_then(|(_, binding, _)| binding)
+                .filter(|binding| binding.is_known())
+                .and_then(|binding| binding.execution.as_ref())
+                .is_some_and(|execution| !execution.stores.is_empty())
+    }
+
     pub(super) fn managed_user_argv(&self, agent: &AgentDef<'_>) -> Result<Option<String>> {
         let extra = if self.command.is_empty() {
             crate::session::config::quote_model_value_in_args(&self.extra_args)
@@ -2001,6 +2019,7 @@ impl Instance {
                 .agent_command_override
                 .get(&self.tool)
                 .is_some_and(|command| !command.trim().is_empty())
+            && !self.retains_bundled_execution(target)
         {
             if let Some(declared) = crate::plugin::agent_integration::declared_agent(
                 crate::plugin::registry(),
@@ -4677,6 +4696,100 @@ sandbox = "pane_scoped"
                 .map(|(capture, _)| capture.backend),
             Some(crate::agents::SessionCaptureBackend::Omp)
         );
+    }
+
+    /// A launch the bundled fallback recorded keeps its store and configuration
+    /// when an extension-sidecar declaration appears later. A takeover must not
+    /// reinterpret the earlier launch, or an explicit use or fork fails the
+    /// binding check and a default restart loses the recorded store.
+    #[test]
+    #[serial_test::serial]
+    fn an_omp_takeover_keeps_the_route_of_a_retained_binding() {
+        let temp = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("HOME", temp.path().to_path_buf()),
+            ("XDG_CONFIG_HOME", temp.path().join(".config")),
+            ("USERPROFILE", temp.path().to_path_buf()),
+        ]);
+        let _featured = crate::session::test_support::EnvGuard::unset(&["AOE_FEATURED_INDEX_PATH"]);
+        let _bin = crate::session::test_support::install_login_shell_path_command(
+            temp.path(),
+            "omp",
+            "#!/bin/sh\nexit 0\n",
+        );
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let mut instance = Instance::new("omp-takeover", project.to_str().unwrap());
+        instance.tool = "omp".into();
+        instance.command = "omp".into();
+
+        // The pre-takeover launch, resolved while the bundled fallback lists OMP.
+        let recorded = instance
+            .resolve_native_execution(None)
+            .expect("the bundled fallback resolves")
+            .binding;
+        assert!(
+            !recorded.stores.is_empty(),
+            "the bundled route records a store"
+        );
+        let sid = "33333333-4444-4555-8666-777777777777";
+        let transcript = recorded.stores[0].join(format!("2026-08-05T00-00-00-000Z_{sid}.jsonl"));
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        std::fs::write(
+            &transcript,
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "session",
+                    "version": 3,
+                    "id": sid,
+                    "cwd": project.to_str().unwrap(),
+                })
+            ),
+        )
+        .unwrap();
+
+        install_declared_sidecar_plugin("aoe.sidecar", "omp");
+        assert!(crate::agents::get_agent("omp").is_none());
+
+        instance.agent_session_id = Some(sid.into());
+        instance.agent_session_binding = Some(ConversationBinding {
+            session_id: sid.into(),
+            execution: Some(recorded.clone()),
+            provenance: ConversationProvenance::Observed,
+            transcript_path: Some(transcript),
+        });
+
+        // A default restart keeps the recorded store and still validates.
+        let resumed = instance
+            .resolve_native_execution(instance.conversation_target())
+            .expect("a retained binding resolves through its own route");
+        assert_eq!(resumed.binding.stores, recorded.stores);
+        assert_eq!(resumed.target_session_id.as_deref(), Some(sid));
+        instance
+            .validate_conversation_target(&resumed.binding, Some(sid))
+            .expect("the retained binding still names this launch");
+
+        // So does an explicit fork, which stays pinned to the parent's store.
+        instance.resume_intent = ResumeIntent::Fork { from: sid.into() };
+        instance.resume_binding = instance.agent_session_binding.clone();
+        let fork = instance
+            .resolve_native_execution(instance.conversation_target())
+            .expect("a fork of a retained binding resolves");
+        assert_eq!(fork.binding.stores, recorded.stores);
+        let parent_store = recorded.stores[0].to_str().unwrap();
+        assert!(
+            fork.namespace_arguments
+                .windows(2)
+                .any(|pair| pair[0] == "--session-dir" && pair[1] == parent_store),
+            "the fork stays pinned to the parent's store: {:?}",
+            fork.namespace_arguments
+        );
+        instance
+            .validate_conversation_target(&fork.binding, Some(sid))
+            .expect("the fork validates against the parent binding");
     }
 
     /// Installs an OMP-backed declaration for `example-helper` in the isolated

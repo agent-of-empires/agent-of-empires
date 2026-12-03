@@ -15,7 +15,7 @@ A cached tmux session snapshot cannot suppress recreation of a missing pane.
 | Codex | Yes | Yes | Pane-scoped native hook (host), isolated managed store (sandbox). On a macOS host the capture is unbound: no launch binding and no final flush at teardown; see [Codex](#supported-managed-contexts). |
 | Cursor Agent | Yes | Yes | `beforeSubmitPrompt` hook `conversation_id` |
 | Pi | Yes | Yes | Pane-scoped AoE extension |
-| OMP | Plugin | Plugin | `session.integration` capture backend; the plugin publishes through the pane-scoped routed terminal store |
+| OMP | Plugin | Plugin | Pane-scoped hook sidecar; the plugin's extension publishes the conversation id there |
 | OpenCode | Opt-in | No | AoE-preassigned native id |
 | Hermes | Yes | Yes | `pre_llm_call` hook of the CLI or TUI foreground agent (host; subagents and background tasks are never adopted), isolated managed store (sandbox) |
 | Gemini CLI, Kimi CLI | No | Yes | Isolated managed store |
