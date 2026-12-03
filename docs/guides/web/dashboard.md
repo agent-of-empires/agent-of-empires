@@ -61,7 +61,7 @@ Renaming a profile in either Settings surface refreshes the served-profile
 authority before an implicit wizard reads profile settings or projects. Failed
 refreshes keep Launch disabled and offer Retry server profile without discarding edits.
 
-A plain New session opens on the project you launched last, or on Scratch if your last session was a scratch one. With nothing to remember, the Project chip reads **Choose a project**, and Launch opens the Project panel instead of creating the session.
+A plain New session opens on the project you launched last, or on Scratch if your last session was a scratch one. With nothing to remember it picks your only registered Project, if there is just one; otherwise the Project chip reads **Choose a project**, and Launch opens the Project panel instead of creating the session. A custom agent, or one with a command override, never receives the prompt, so the form says so under it.
 
 ## Command palette
 
