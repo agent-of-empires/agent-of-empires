@@ -2324,6 +2324,27 @@ export async function installAcpAgent(sessionId: string): Promise<InstallAgentRe
   return payload as unknown as InstallAgentResponse;
 }
 
+/**
+ * Install an Agent's ACP adapter on the host (`npm install -g`). Resolves to null on success, or
+ * the sentence to show: a passphrase prompt opens on `elevation_required`.
+ */
+export async function installAgentAdapter(agent: string): Promise<string | null> {
+  try {
+    const { ok, status, payload } = await send(`/api/acp/agents/${encodeURIComponent(agent)}/install`, {
+      method: "POST",
+    });
+    if (!ok) {
+      if (stringField(payload, "error") === "elevation_required") return "Confirm your passphrase, then try again.";
+      return rawMessage(payload) || `Server returned ${status}`;
+    }
+    if (payload?.success === true) return null;
+    const stderr = stringField(payload, "stderr")?.trim();
+    return stderr ? `npm failed: ${stderr.split("\n").slice(-1)[0]}` : "npm failed.";
+  } catch {
+    return "Couldn't reach the server.";
+  }
+}
+
 /** How to install a session's ACP adapter, from `GET /acp/install-info`. */
 export interface AgentInstallInfo {
   agent: string;

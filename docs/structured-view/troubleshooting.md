@@ -14,7 +14,9 @@ aoe refuses to start a session whose adapter is below the version floor and repo
 
 `aoe-agent` ships inside the `aoe` binary and installs into the data dir on demand: `aoe acp doctor --fix --adapter aoe-agent`. It needs Node 22.6+. An `aoe` upgrade that changes its bundled sources makes an installed copy stale, and sessions refuse it until `doctor --fix` reinstalls it.
 
-The dashboard shows the same thing inline, as a screen that names the Agent, the installed and required versions, and numbered steps that follow what this dashboard can do:
+When you pick an Agent whose npm adapter isn't installed, the New Session form offers **Install it**, which runs its `npm install -g` on the host. It doesn't need `acp.allow_agent_install`, and a dashboard with a passphrase asks for it first.
+
+For a session that already exists, the dashboard shows the same thing inline, as a screen that names the Agent, the installed and required versions, and numbered steps that follow what this dashboard can do:
 
 - **An npm adapter, with installs allowed:** **Update & restart** runs the agent's `npm install -g` on the host as the daemon user and respawns, queueing every other session blocked on that adapter for a respawn too. In a sandboxed session the same button installs inside the session's container instead. That fixes this session only; refresh the sandbox image so new sessions don't hit it. If the install fails, the screen shows npm's exit code, or why there is none, with **Try again**, the command to run by hand, and npm's output under **Details**.
 - **Installs not allowed yet:** step 1 is to turn on `acp.allow_agent_install`, and the button stays disabled until it's on. The setting is **off by default**, because a global install runs the package's lifecycle scripts as the daemon user. It is `local_only`, so the dashboard can't turn it on: enable it from the TUI settings (Advanced) or the config file. The screen notices the change when you come back to the tab.

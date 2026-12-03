@@ -652,6 +652,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             post(api::restart_acp).layer(read_only.clone()),
         )
         .route(
+            "/api/acp/agents/{agent}/install",
+            post(api::install_adapter),
+        )
+        .route(
             "/api/sessions/{id}/acp/install-agent",
             post(api::install_agent),
         )
