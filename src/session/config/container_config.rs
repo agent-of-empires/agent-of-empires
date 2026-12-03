@@ -3249,6 +3249,47 @@ pub(crate) struct SandboxYolo {
     pub(crate) enabled: bool,
 }
 
+/// `host:container[:ro]`, or `None` when malformed.
+fn parse_extra_volume(entry: &str) -> Option<VolumeMount> {
+    let parts: Vec<&str> = entry.splitn(3, ':').collect();
+    (parts.len() >= 2).then(|| VolumeMount {
+        host_path: parts[0].to_string(),
+        container_path: parts[1].to_string(),
+        read_only: parts.get(2) == Some(&"ro"),
+    })
+}
+
+/// The project mounts and the `extra_volumes` that override them, with the working
+/// directory a create would use. Reads configuration only: no credentials, agent
+/// content or launch state is prepared.
+pub(crate) fn planned_workspace_mounts(
+    project_path_str: &str,
+    workspace_info: Option<&crate::session::WorkspaceInfo>,
+    extra_volumes: &[String],
+) -> Result<(Vec<VolumeMount>, String)> {
+    let project_path = Path::new(project_path_str);
+    let (mut volumes, working_dir) = if let Some(ws_info) = workspace_info {
+        compute_workspace_volume_paths(project_path, ws_info)?
+    } else {
+        let (volumes, path, _) = compute_volume_paths_with_resolve(project_path, project_path_str)?;
+        (volumes, path)
+    };
+    volumes.extend(
+        extra_volumes
+            .iter()
+            .filter_map(|entry| parse_extra_volume(entry)),
+    );
+    // Last writer wins, as in the launch's own deduplication.
+    let mut seen = std::collections::HashSet::new();
+    let mut planned: Vec<VolumeMount> = volumes
+        .into_iter()
+        .rev()
+        .filter(|volume| seen.insert(volume.container_path.clone()))
+        .collect();
+    planned.reverse();
+    Ok((planned, working_dir))
+}
+
 /// Build a sandboxed container config with the selected profile's overrides.
 /// An empty profile uses the configured default.
 pub(crate) fn build_container_config(
@@ -3829,20 +3870,15 @@ pub(crate) fn build_container_config(
     let mut extra_volume_container_paths: std::collections::HashSet<String> =
         std::collections::HashSet::new();
     for entry in &sandbox_config.extra_volumes {
-        let parts: Vec<&str> = entry.splitn(3, ':').collect();
-        if parts.len() >= 2 {
+        if let Some(volume) = parse_extra_volume(entry) {
             tracing::info!(target: "session.profile",
                 "Mounting extra volume: {} -> {} (ro: {})",
-                parts[0],
-                parts[1],
-                parts.get(2) == Some(&"ro")
+                volume.host_path,
+                volume.container_path,
+                volume.read_only
             );
-            extra_volume_container_paths.insert(parts[1].to_string());
-            volumes.push(VolumeMount {
-                host_path: parts[0].to_string(),
-                container_path: parts[1].to_string(),
-                read_only: parts.get(2) == Some(&"ro"),
-            });
+            extra_volume_container_paths.insert(volume.container_path.clone());
+            volumes.push(volume);
         } else {
             tracing::warn!(target: "session.profile", "Ignoring malformed extra_volume entry: {}", entry);
         }
