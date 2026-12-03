@@ -10100,21 +10100,29 @@ async fn sandbox_login_gate_tmux_start_ensure_and_send_are_409() {
         let state = crate::server::test_support::build_test_app_state(vec![inst]);
         crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
         let response = match which {
-            "start" => start_session(State(state.clone()), Path(id.clone()), Ok(None))
-                .await
-                .into_response(),
-            "ensure" => ensure_session(State(state.clone()), Path(id.clone()), Ok(None))
-                .await
-                .into_response(),
+            "start" => Box::pin(start_session(
+                State(state.clone()),
+                Path(id.clone()),
+                Ok(None),
+            ))
+            .await
+            .into_response(),
+            "ensure" => Box::pin(ensure_session(
+                State(state.clone()),
+                Path(id.clone()),
+                Ok(None),
+            ))
+            .await
+            .into_response(),
             // A terminal session has no queue: the send fails with the error text.
-            _ => send_message(
+            _ => Box::pin(send_message(
                 State(state.clone()),
                 Path(id.clone()),
                 Ok(Json(SendMessageRequest {
                     message: "hello".into(),
                     revive: true,
                 })),
-            )
+            ))
             .await
             .into_response(),
         };
