@@ -152,7 +152,9 @@ describe("SidebarGroupHeader", () => {
     expect(pill?.querySelector(".sr-only")?.textContent).toBe(waiting && `${waiting} waiting for you`);
     // Inside the header's button, so a collapsed group still shows it and names it.
     if (waiting) {
-      expect(pill!.closest("button")?.getAttribute("aria-expanded")).not.toBeNull();
+      const button = pill!.closest("button");
+      expect(button).not.toBeNull();
+      expect(button!.getAttribute("aria-expanded")).not.toBeNull();
       fireEvent.mouseEnter(pill!.parentElement!);
       expect(screen.getByRole("tooltip").textContent).toBe(`${waiting} waiting for you`);
       fireEvent.mouseLeave(pill!.parentElement!);
