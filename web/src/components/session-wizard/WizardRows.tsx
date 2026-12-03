@@ -74,7 +74,7 @@ export function NavRow({
   );
 }
 
-/** A compact button naming one choice under the prompt; its sub-panel edits it. */
+/** A compact button naming one choice; its sub-panel edits it. */
 export function ChipButton({
   label,
   value,
@@ -83,6 +83,7 @@ export function ChipButton({
   testId,
   title,
   highlight = false,
+  autoFocus = false,
 }: {
   /** Read before the value by assistive tech, as in "Project: my-repo". */
   label: string;
@@ -93,6 +94,7 @@ export function ChipButton({
   testId?: string;
   title?: string;
   highlight?: boolean | "error";
+  autoFocus?: boolean;
 }) {
   return (
     <button
@@ -100,6 +102,7 @@ export function ChipButton({
       onClick={onOpen}
       data-testid={testId}
       title={title}
+      autoFocus={autoFocus}
       className={`inline-flex max-w-full min-h-11 md:min-h-8 items-center gap-1.5 rounded-lg border border-surface-700/60 bg-surface-800 px-3 md:px-2.5 text-[15px] md:text-sm font-mono text-text-primary cursor-pointer hover:bg-surface-700/60 transition-colors ${highlightClass(
         highlight,
       )}`}
