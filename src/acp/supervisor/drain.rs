@@ -58,6 +58,8 @@ impl<S: BroadcastSink> Supervisor<S> {
             context_reset,
             respawned_in_place: Arc::clone(&self.respawned_in_place),
             recovery: None,
+            #[cfg(test)]
+            respawn_published_gate: None,
         };
         crate::task_util::spawn_supervised(
             "supervisor.drain",
@@ -84,6 +86,8 @@ struct Drain<S> {
     context_reset: Option<PendingContextReset>,
     respawned_in_place: SharedSet,
     recovery: Option<Recovery>,
+    #[cfg(test)]
+    respawn_published_gate: Option<Arc<tokio::sync::Barrier>>,
 }
 
 impl<S> Drain<S> {
@@ -853,6 +857,10 @@ impl<S: BroadcastSink> Drain<S> {
             }
             let begun = lock_recover(&self.lifecycle).begin_respawn(lease);
             if let Ok((next, _)) = &begun {
+                // A Restart sees the new lease only with its carrier attached.
+                if let Some(carried) = lease.carried_prompts() {
+                    next.set_carried_prompts(carried);
+                }
                 workers
                     .get_mut(session_id)
                     .expect("matching handle checked above")
@@ -868,9 +876,10 @@ impl<S: BroadcastSink> Drain<S> {
             );
             return None;
         };
-        // The replacement connects with the prompts the old worker never ran.
-        if let Some(carried) = lease.carried_prompts() {
-            respawn_lease.set_carried_prompts(carried);
+        #[cfg(test)]
+        if let Some(gate) = &self.respawn_published_gate {
+            gate.wait().await;
+            gate.wait().await;
         }
         let reservation = self.reservation_for_lease(respawn_lease.clone());
         config.generation = respawn_lease.epoch();
@@ -2272,6 +2281,49 @@ mod tests {
                 assert!(carried.is_empty());
             }
         }
+    }
+
+    /// A Restart landing right after the respawn lease is published still
+    /// takes the carried prompts: the carrier is attached under the gate.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_restart_cannot_take_the_new_lease_before_its_carrier_is_attached() {
+        let (_home, _tmp) = isolate_home();
+        let id = "s-restart-published";
+        let (sink, _store, _rx, _store_tmp) = channel_sink();
+        let control =
+            Arc::new(crate::acp::runner_lifecycle::test_support::FakeProcessControl::default());
+        control.alive(4343);
+        let (launcher, launches) = crate::server::test_support::counting_failing_launcher();
+        let sup = Arc::new(
+            Supervisor::new(sink)
+                .with_process_control(control)
+                .with_launcher(launcher),
+        );
+        let config = runner_config(worker_registry::socket_path_for(id).unwrap());
+        let lease = install_respawn_lease(&sup, &config, id).await;
+        let carried = crate::acp::acp_client::CarriedPrompts::for_test(&["queued"]);
+        lease.set_carried_prompts(carried);
+        let gate = Arc::new(tokio::sync::Barrier::new(2));
+        let respawn = {
+            let sup = Arc::clone(&sup);
+            let lease = lease.clone();
+            let gate = Arc::clone(&gate);
+            tokio::spawn(async move {
+                let mut drain = recovery_test_drain(&sup, id);
+                drain.respawn_published_gate = Some(gate);
+                drain.respawn(&lease, config).await.is_none()
+            })
+        };
+        // The new lease is published and the gate is free again.
+        gate.wait().await;
+        let restart = sup.try_begin_restart_with_reason(id).await.unwrap();
+        let _stop = sup.begin_restart_stop_request(id, &restart).await;
+        assert!(!restart.carried().is_empty());
+        gate.wait().await;
+        assert!(respawn.await.unwrap());
+        assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(restart.carried().take_texts_for_test(), ["queued"]);
     }
 
     /// The teardown pass, before the respawn or during its append, neither
@@ -4189,6 +4241,8 @@ mod tests {
             context_reset: None,
             respawned_in_place: Arc::clone(&supervisor.respawned_in_place),
             recovery: None,
+            #[cfg(test)]
+            respawn_published_gate: None,
         }
     }
 
