@@ -133,7 +133,9 @@ impl HomeView {
             self.cursor = pos;
             self.update_selected();
         }
-        self.new_dialog = None;
+        if let Some(dialog) = self.new_dialog.take() {
+            dialog.remember_choices(Some(&data.tool));
+        }
 
         let mut body = wizard_create_body(
             &request.data,
