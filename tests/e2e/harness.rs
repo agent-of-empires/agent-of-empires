@@ -1142,7 +1142,7 @@ last_seen_version = "{}"
     /// later client cannot override them. A bare `Command::new("tmux")`
     /// pre-create therefore pins the *real* environment onto the server and
     /// `spawn`'s env is silently ignored: the TUI reads the real `$HOME`
-    /// (no seeded `config.toml` or `sessions.json`, so a first-run intro over
+    /// (no seeded `config.toml` or `sessions.json`, so a first-run welcome over
     /// an empty list) and talks to the wrong tmux socket.
     pub fn tmux_new_detached(&self, name: &str, cmd: &str) {
         let output = Command::new("tmux")
