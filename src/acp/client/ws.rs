@@ -147,6 +147,12 @@ impl WsHandle {
         self.rx.recv().await
     }
 
+    /// Non-blocking receive. Unlike polling `recv()` once, it never reports
+    /// "empty" for a queued frame because tokio's cooperative budget ran out.
+    pub fn try_recv(&mut self) -> Result<Result<WsMessage, WsError>, mpsc::error::TryRecvError> {
+        self.rx.try_recv()
+    }
+
     /// Ask the reader task to send a Close frame and finish cleanly.
     /// Falls back to `abort()` if the task doesn't finish within
     /// `SHUTDOWN_GRACE` so a stuck or already-aborted task can't
