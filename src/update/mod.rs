@@ -40,7 +40,7 @@ pub fn release_tag(version: &str) -> String {
     }
 }
 
-fn is_nightly(version: &str) -> bool {
+pub(crate) fn is_nightly(version: &str) -> bool {
     version.contains("-nightly.")
 }
 
