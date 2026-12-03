@@ -583,6 +583,43 @@ pub(crate) fn takes_over(plugin_id: &str, integration: &AgentIntegrationContribu
         && aoe_plugin_api::PluginId::new(plugin_id).is_ok_and(|id| id.is_reserved_namespace())
 }
 
+/// Digest of the bundled env every inheriting takeover in `integrations` keeps,
+/// so a grant is bound to it. `None` when no takeover inherits.
+pub(crate) fn inherited_env_policy(
+    plugin_id: &str,
+    integrations: &[AgentIntegrationContribution],
+) -> Option<String> {
+    let inherited: Vec<(String, AcpEnv)> = integrations
+        .iter()
+        .filter(|integration| {
+            integration
+                .acp
+                .as_ref()
+                .is_some_and(|acp| acp.env == AcpEnv::default())
+                && takes_over(plugin_id, integration)
+        })
+        .filter_map(|integration| {
+            let env = crate::acp::AgentRegistry::builtin_env_for(&integration.tool)?;
+            Some((integration.tool.clone(), env))
+        })
+        .collect();
+    inherited_env_digest(inherited)
+}
+
+/// `sha256:<hex>` over the tool-sorted envs, with each env's lists sorted.
+pub(super) fn inherited_env_digest(mut inherited: Vec<(String, AcpEnv)>) -> Option<String> {
+    if inherited.is_empty() {
+        return None;
+    }
+    inherited.sort_by(|a, b| a.0.cmp(&b.0));
+    for (_, env) in &mut inherited {
+        env.allowlist.sort();
+        env.host_only.sort();
+    }
+    let bytes = serde_json::to_vec(&inherited).expect("env serializes");
+    Some(aoe_plugin_api::PluginManifest::hash_bytes(&bytes))
+}
+
 /// Display every declaration without interpreting its contents as terminal control sequences.
 pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution) -> Vec<String> {
     let mut lines = vec![format!(
@@ -2314,6 +2351,7 @@ send_keys_enter_delay_ms = {delay_ms}
                             manifest.as_bytes(),
                         ),
                         capabilities: vec!["session.integration".into()],
+                        env_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..PluginConfig::default()
@@ -2360,6 +2398,7 @@ oneshot_flag = "-p"
                             manifest.as_bytes(),
                         ),
                         capabilities: Vec::new(),
+                        env_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..Default::default()
@@ -2445,6 +2484,7 @@ oneshot_flag = "-p"
                                 manifest.as_bytes(),
                             ),
                             capabilities: Vec::new(),
+                            env_policy: None,
                             granted_at: crate::time::Timestamp::now(),
                         }),
                         ..Default::default()
@@ -2616,6 +2656,7 @@ mode = "native_only"
                             manifest.as_bytes(),
                         ),
                         capabilities: vec!["session.integration".into()],
+                        env_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..Default::default()
@@ -2711,6 +2752,7 @@ sandbox = "unsupported"
                             manifest.as_bytes(),
                         ),
                         capabilities: Vec::new(),
+                        env_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..Default::default()
@@ -3528,6 +3570,7 @@ command = "acme-omp-shim"
                             manifest.as_bytes(),
                         ),
                         capabilities: Vec::new(),
+                        env_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..Default::default()
