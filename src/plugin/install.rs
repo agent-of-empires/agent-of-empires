@@ -848,6 +848,7 @@ struct PreparedInstall {
     id: String,
     capabilities: Vec<String>,
     manifest_hash: String,
+    env_policy: Option<String>,
     fingerprint: String,
     validation: ValidationState,
 }
@@ -895,7 +896,16 @@ async fn prepare_install(
         let capabilities = capability_strings(&fetched.manifest)?;
         let manifest_hash = PluginManifest::hash_bytes(&fetched.manifest_bytes);
         let trust = trust_label(featured_verified, dev);
-        let fingerprint = fingerprint(&fetched.tree_hash, fetched.asset_sha256.as_deref(), trust);
+        let env_policy = super::agent_integration::inherited_env_policy(
+            &id,
+            &fetched.manifest.agent_integrations,
+        );
+        let fingerprint = fingerprint(
+            &fetched.tree_hash,
+            fetched.asset_sha256.as_deref(),
+            trust,
+            env_policy.as_deref(),
+        );
         let persisted_source = persisted_source(&resolved.source, input);
         let validation = install_validation(featured_verified, dev, &persisted_source);
 
@@ -909,6 +919,7 @@ async fn prepare_install(
             id,
             capabilities,
             manifest_hash,
+            env_policy,
             fingerprint,
             validation,
         })
@@ -1054,10 +1065,7 @@ fn settle_install(
             &p.id,
             &p.capabilities,
             &p.manifest_hash,
-            super::agent_integration::inherited_env_policy(
-                &p.id,
-                &p.fetched.manifest.agent_integrations,
-            ),
+            p.env_policy.clone(),
             p.dev,
         )?;
         write_lock(
@@ -1314,8 +1322,18 @@ fn escape_acp(acp: &mut AcpDeclaration) {
         .for_each(|mode| mode.id = esc(&mode.id));
 }
 
-fn fingerprint(tree_hash: &str, asset_sha256: Option<&str>, trust: &str) -> String {
-    format!("{tree_hash}|{}|{trust}", asset_sha256.unwrap_or(""))
+/// Binds a confirmation to the package and to the inherited env policy it was shown with.
+fn fingerprint(
+    tree_hash: &str,
+    asset_sha256: Option<&str>,
+    trust: &str,
+    env_policy: Option<&str>,
+) -> String {
+    format!(
+        "{tree_hash}|{}|{trust}|{}",
+        asset_sha256.unwrap_or(""),
+        env_policy.unwrap_or("")
+    )
 }
 
 fn installed_manifest(id: &str) -> Option<(PluginManifest, String)> {
@@ -1418,9 +1436,27 @@ async fn prepare_update(
         let target_resolved_commit = fetched.resolved_commit.clone();
 
         let trust = trust_label(featured_verified, dev);
-        let prior_fingerprint =
-            prior_locked.map(|l| fingerprint(&l.tree_hash, l.asset_sha256.as_deref(), &l.trust));
-        let fingerprint = fingerprint(&fetched.tree_hash, fetched.asset_sha256.as_deref(), trust);
+        let env_policy = super::agent_integration::inherited_env_policy(
+            id,
+            &fetched.manifest.agent_integrations,
+        );
+        let prior_fingerprint = prior_locked.map(|l| {
+            let prior_policy = installed.as_ref().and_then(|(manifest, _)| {
+                super::agent_integration::inherited_env_policy(id, &manifest.agent_integrations)
+            });
+            fingerprint(
+                &l.tree_hash,
+                l.asset_sha256.as_deref(),
+                &l.trust,
+                prior_policy.as_deref(),
+            )
+        });
+        let fingerprint = fingerprint(
+            &fetched.tree_hash,
+            fetched.asset_sha256.as_deref(),
+            trust,
+            env_policy.as_deref(),
+        );
 
         let prior_caps: BTreeSet<&str> = prior_grant
             .as_ref()
@@ -1469,10 +1505,6 @@ async fn prepare_update(
         };
         let trust_downgrade = prior_trust == "featured" && !featured_verified;
 
-        let env_policy = super::agent_integration::inherited_env_policy(
-            id,
-            &fetched.manifest.agent_integrations,
-        );
         let env_changed = prior_grant
             .as_ref()
             .is_some_and(|g| g.env_policy != env_policy);
@@ -3049,6 +3081,7 @@ mod tests {
                     id: PUBLICATION_ID.to_owned(),
                     capabilities: Vec::new(),
                     manifest_hash,
+                    env_policy: None,
                     fingerprint: String::new(),
                     validation: install_validation(false, false, PUBLICATION_SOURCE),
                 };
@@ -5062,6 +5095,48 @@ mod tests {
         );
         assert!(covers(&grant(None), &manifest));
         assert!(!covers(&grant(Some("sha256:x".into())), &manifest));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial]
+    async fn confirmation_is_bound_to_the_previewed_env_policy() {
+        assert_ne!(
+            fingerprint("t", None, "dev", None),
+            fingerprint("t", None, "dev", Some("sha256:a"))
+        );
+
+        let _reload = super::super::ReloadRegistryOnDrop;
+        let _home = isolate_app_dir();
+        let source = tempfile::tempdir().unwrap();
+        let input = source.path().to_str().unwrap().to_owned();
+        let manifest = |version: &str| {
+            format!(
+                "id = \"acme.bound\"\nname = \"Bound\"\nversion = \"{version}\"\napi_version = 2\n"
+            )
+        };
+        std::fs::write(source.path().join("aoe-plugin.toml"), manifest("1.0.0")).unwrap();
+        let consent = preview_install(&input, false).await.unwrap();
+        let stale = format!("{}sha256:stale", consent.fingerprint);
+        let error = apply_install(&input, &stale, false, OperationLog::Inherit)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("changed since it was shown"));
+        apply_install(&input, &consent.fingerprint, false, OperationLog::Inherit)
+            .await
+            .unwrap();
+
+        std::fs::write(source.path().join("aoe-plugin.toml"), manifest("2.0.0")).unwrap();
+        let fingerprint = match preview_update("acme.bound", true).await.unwrap() {
+            UpdatePreview::SafeUpdate { fingerprint, .. } => fingerprint,
+            UpdatePreview::ConsentRequired { consent, .. } => consent.fingerprint,
+            UpdatePreview::NoUpdate { .. } => panic!("fixture must update"),
+        };
+        let stale = format!("{fingerprint}sha256:stale");
+        let error = apply_update("acme.bound", Some(stale), true, OperationLog::Inherit)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("changed since it was shown"));
     }
 
     #[test]
