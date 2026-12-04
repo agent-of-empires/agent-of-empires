@@ -14,6 +14,12 @@ pub enum ApiErrorCode {
     CityhallMode,
     LocalPluginSourceRequired,
     PluginPreviewFailed,
+    /// A reserved-namespace plugin id that the featured index does not list.
+    PluginReservedNamespace,
+    /// A reserved-namespace candidate whose version this build has not pinned.
+    PluginVersionUnpinned,
+    /// A pinned version whose fetched tree hash is not the attested one.
+    PluginTreeHashMismatch,
     PluginJobActive,
     PluginAlreadyInstalled,
     LifecycleLocked,
@@ -93,6 +99,9 @@ impl ApiErrorCode {
             Self::CityhallMode => "cityhall_mode",
             Self::LocalPluginSourceRequired => "local_plugin_source_required",
             Self::PluginPreviewFailed => "preview_failed",
+            Self::PluginReservedNamespace => "plugin_reserved_namespace",
+            Self::PluginVersionUnpinned => "plugin_version_unpinned",
+            Self::PluginTreeHashMismatch => "plugin_tree_hash_mismatch",
             Self::PluginJobActive => "plugin_job_active",
             Self::PluginAlreadyInstalled => "plugin_already_installed",
             Self::LifecycleLocked => "lifecycle_locked",
@@ -209,7 +218,11 @@ impl ApiErrorCode {
             | Self::UnknownAgent
             | Self::InvalidSnoozeDuration => StatusCode::BAD_REQUEST,
             Self::SmartRenameSkipped => StatusCode::CONFLICT,
-            Self::SmartRenameFailed | Self::PluginPreviewFailed => StatusCode::BAD_GATEWAY,
+            Self::SmartRenameFailed
+            | Self::PluginPreviewFailed
+            | Self::PluginReservedNamespace
+            | Self::PluginVersionUnpinned
+            | Self::PluginTreeHashMismatch => StatusCode::BAD_GATEWAY,
             Self::SmartRenameTimeout => StatusCode::GATEWAY_TIMEOUT,
             Self::StartFailed | Self::SandboxMigrationFailed => StatusCode::INTERNAL_SERVER_ERROR,
             Self::PinSelectionRefused | Self::SetBaseSelectionRefused => {
@@ -257,6 +270,9 @@ impl ApiErrorCode {
             b"cityhall_mode" => Self::CityhallMode,
             b"local_plugin_source_required" => Self::LocalPluginSourceRequired,
             b"preview_failed" => Self::PluginPreviewFailed,
+            b"plugin_reserved_namespace" => Self::PluginReservedNamespace,
+            b"plugin_version_unpinned" => Self::PluginVersionUnpinned,
+            b"plugin_tree_hash_mismatch" => Self::PluginTreeHashMismatch,
             b"plugin_job_active" => Self::PluginJobActive,
             b"plugin_already_installed" => Self::PluginAlreadyInstalled,
             b"lifecycle_locked" => Self::LifecycleLocked,
@@ -670,6 +686,25 @@ mod tests {
                 Some(ApiErrorCode::PluginPreviewFailed),
             ),
             (StatusCode::CONFLICT, "preview_failed", false, None),
+            (
+                StatusCode::BAD_GATEWAY,
+                "plugin_reserved_namespace",
+                false,
+                Some(ApiErrorCode::PluginReservedNamespace),
+            ),
+            (
+                StatusCode::BAD_GATEWAY,
+                "plugin_version_unpinned",
+                false,
+                Some(ApiErrorCode::PluginVersionUnpinned),
+            ),
+            (
+                StatusCode::BAD_GATEWAY,
+                "plugin_tree_hash_mismatch",
+                false,
+                Some(ApiErrorCode::PluginTreeHashMismatch),
+            ),
+            (StatusCode::CONFLICT, "plugin_version_unpinned", false, None),
             (
                 StatusCode::CONFLICT,
                 "plugin_job_active",
