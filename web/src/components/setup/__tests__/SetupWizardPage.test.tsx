@@ -202,6 +202,17 @@ it("Next on the last configuration step keeps its defaults and moves to the firs
   expect(patches).toEqual([{ confirm_step: "notifications" }]);
 });
 
+it("the Access section names the origin the user is on, and a tunnel only as the remote address", async () => {
+  const tunnel = "https://aoe.example.trycloudflare.com";
+  renderPage(
+    { ...status(["agents"]), access: { serve_mode: "tunnel", tunnel_url: tunnel } },
+    "/setup?step=notifications",
+  );
+  const text = (await screen.findByRole("heading", { name: "Access" })).closest("section")?.textContent ?? "";
+  expect(text).toContain(`You're on ${window.location.origin}`);
+  expect(text).toContain(`Remotely it's at ${tunnel}`);
+});
+
 it("Go to dashboard defers setup so / stops redirecting", async () => {
   const { onLeave } = renderPage(status());
   fireEvent.click(screen.getAllByRole("button", { name: /Go to dashboard/ })[0]!);
