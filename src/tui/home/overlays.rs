@@ -85,7 +85,7 @@ impl HomeView {
             || self.info_dialog.is_some()
             || self.changelog_dialog.is_some()
             || self
-                .intro_dialog
+                .welcome_dialog
                 .as_ref()
                 .is_some_and(|d| d.wants_text_selection())
     }
@@ -120,7 +120,7 @@ impl HomeView {
             || self.create_hook_failed.is_some()
             || self.hooks_install_dialog.is_some()
             || self.volume_ignores_glob_dialog.is_some()
-            || self.intro_dialog.is_some()
+            || self.welcome_dialog.is_some()
             || self.no_agents_dialog.is_some()
             || self.changelog_dialog.is_some()
             || self.info_dialog.is_some()
@@ -140,7 +140,6 @@ impl HomeView {
             || self.permission_response_dialog.is_some()
             || self.agent_question_dialog.is_some()
             || self.update_confirm_dialog.is_some()
-            || self.telemetry_consent_dialog.is_some()
             || self.tips_dialog.is_some()
             || self.serve_view.is_some()
             || self.settings_view.is_some()

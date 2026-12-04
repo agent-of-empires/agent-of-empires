@@ -55,10 +55,10 @@ use super::dialogs::ServeView;
 use super::dialogs::{
     AttachProjectDialog, ChangelogDialog, CommandPaletteDialog, ConfirmDialog, ContextMenuDialog,
     CreateHookFailedDialog, GroupDeleteOptionsDialog, GroupPickerDialog, HooksInstallDialog,
-    InfoDialog, IntroDialog, NewSessionData, NewSessionDialog, NoAgentsDialog, ProfilePickerDialog,
+    InfoDialog, NewSessionData, NewSessionDialog, NoAgentsDialog, ProfilePickerDialog,
     ProjectSessionPickerDialog, ProjectsDialog, RenameDialog, RepoTrustDialog, RestartDialog,
     SnoozeDurationDialog, SortPickerDialog, UnifiedDeleteDialog, UpdateConfirmDialog,
-    WorktreeNameDialog,
+    WelcomeDialog, WorktreeNameDialog,
 };
 use super::diff::DiffView;
 use super::settings::SettingsView;
@@ -385,8 +385,9 @@ pub struct HomeView {
     pub(super) pending_hooks_install_data: Option<NewSessionData>,
     pub(super) volume_ignores_glob_dialog: Option<ConfirmDialog>,
     pub(super) pending_volume_ignores_glob_data: Option<NewSessionData>,
-    pub(super) intro_dialog: Option<IntroDialog>,
-    pub(super) pending_intro_theme: Option<String>,
+    pub(super) welcome_dialog: Option<WelcomeDialog>,
+    /// Set when the welcome hands first run to the web setup; read after the TUI exits.
+    pub(super) browser_handoff: Option<crate::tui::first_run::BrowserHandoff>,
     pub(super) no_agents_dialog: Option<NoAgentsDialog>,
     pub(super) changelog_dialog: Option<ChangelogDialog>,
     pub(super) info_dialog: Option<InfoDialog>,
@@ -425,7 +426,8 @@ pub struct HomeView {
     pub(super) dashboard_launch: Option<super::dialogs::DashboardLaunch>,
     pub(super) dashboard_stop: Option<super::dialogs::DashboardStop>,
     pub(super) update_confirm_dialog: Option<UpdateConfirmDialog>,
-    pub(super) telemetry_consent_dialog: Option<super::dialogs::TelemetryConsentDialog>,
+    /// The one-line usage-count question on Home, answered with `+` or `-`.
+    pub(super) telemetry_ask: bool,
     pub(super) tips_dialog: Option<super::dialogs::TipsDialog>,
     pub(super) tips_unseen: usize,
     pub(super) pending_tip_pop: Option<&'static crate::tips::Tip>,
