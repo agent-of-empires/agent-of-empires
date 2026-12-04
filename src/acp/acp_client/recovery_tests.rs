@@ -584,9 +584,10 @@ async fn a_failed_named_cancel_of_a_prompted_turn_arms_no_escalation() {
 }
 
 /// A named cancel of an agent-initiated turn ends only the turn it claimed:
-/// one that begins while the control write is in flight keeps its identity.
+/// the tracker keeps the identity of one that begins while the control write
+/// is in flight. The fold still goes idle (#6226), which this test does not cover.
 #[tokio::test]
-async fn a_named_idle_cancel_leaves_a_turn_that_began_during_its_write() {
+async fn a_named_idle_cancel_leaves_the_tracker_of_a_turn_that_began_during_its_write() {
     let _env = crate::session::test_support::EnvGuard::read_lock();
     let runner = Runner::new();
     let first = runner.attach(false).await;

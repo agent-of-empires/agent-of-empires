@@ -286,6 +286,8 @@ impl Session {
                     if self.shared.turns.current() == claimed {
                         self.stand_down_idle_completion();
                     }
+                    // The `Stopped` carries no turn identity, so the fold still goes
+                    // idle if a newer turn began meanwhile (#6226).
                     self.shared
                         .publish_terminal(claimed, "cancelled".into(), vec![])
                         .await;
