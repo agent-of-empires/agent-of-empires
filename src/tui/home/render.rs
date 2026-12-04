@@ -13,7 +13,8 @@ use super::update_bar::UpdateBar;
 use super::{
     get_indent, live_send, DragKind, HomeView, TerminalMode, ViewMode, ICON_ARCHIVED_SECTION,
     ICON_COLLAPSED, ICON_DELETING, ICON_DORMANT, ICON_ERROR, ICON_EXPANDED, ICON_IDLE, ICON_PINNED,
-    ICON_STOPPED, ICON_SUGGESTED, ICON_TERMINAL, ICON_TRASH_SECTION, ICON_UNKNOWN, ICON_UNREAD,
+    ICON_RUNNING, ICON_STOPPED, ICON_SUGGESTED, ICON_TERMINAL, ICON_TRASH_SECTION, ICON_UNKNOWN,
+    ICON_UNREAD,
 };
 use crate::session::config::{GroupByMode, NarrowLayout, RowTagMode, SidebarPosition, SortOrder};
 use crate::session::{Item, Status};
@@ -2104,6 +2105,9 @@ impl HomeView {
                                         spinner_idle_fresh(&inst.created_at, inst.idle_entered_at)
                                     }
                                     Status::Idle => ICON_IDLE,
+                                    Status::Unknown if inst.is_live_without_detection() => {
+                                        ICON_RUNNING
+                                    }
                                     Status::Unknown => ICON_UNKNOWN,
                                     Status::Stopped => ICON_STOPPED,
                                     Status::Error => ICON_ERROR,
@@ -2136,6 +2140,9 @@ impl HomeView {
                                         theme.idle_color_at_age(idle_age, self.idle_decay_window)
                                     }
                                     Status::Unknown if unread_resting => theme.unread,
+                                    Status::Unknown if inst.is_live_without_detection() => {
+                                        theme.terminal_active
+                                    }
                                     Status::Unknown => theme.waiting,
                                     Status::Stopped => theme.dimmed,
                                     Status::Error => theme.error,
@@ -3405,6 +3412,9 @@ impl HomeView {
                                 ICON_IDLE,
                                 theme.idle_color_at_age(idle_age, self.idle_decay_window),
                             ),
+                            Status::Unknown if inst.is_live_without_detection() => {
+                                (ICON_RUNNING, theme.terminal_active)
+                            }
                             Status::Unknown => (ICON_UNKNOWN, theme.waiting),
                             Status::Stopped => (ICON_STOPPED, theme.dimmed),
                             Status::Error => (ICON_ERROR, theme.error),

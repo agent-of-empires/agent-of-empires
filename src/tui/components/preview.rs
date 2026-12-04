@@ -352,6 +352,9 @@ impl Preview {
                     // Stop or a live Idle. See #2250.
                     let (label, color) = if instance.is_shown_dormant() {
                         ("Dormant".to_string(), theme.dormant())
+                    } else if instance.is_live_without_detection() {
+                        // Like a terminal pane: alive is all a shell can tell us.
+                        ("Running".to_string(), theme.terminal_active)
                     } else {
                         (
                             format!("{:?}", instance.status),
