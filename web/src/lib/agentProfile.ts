@@ -32,6 +32,8 @@ export interface AgentProfile {
   };
   /** JS RegExp source matched against a tool's file path; null means the agent has no memory files. */
   memory_path_regex: string | null;
+  /** The regex comes from a plugin: run it over a bounded path. Absent from an older daemon. */
+  memory_path_bounded?: boolean;
   mobile_monitor_only: boolean;
   fullscreen: boolean;
 }

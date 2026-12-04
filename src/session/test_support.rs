@@ -191,6 +191,22 @@ pub(crate) fn probing_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
     )
 }
 
+/// As [`probing_container_runtime`], except every session container already exists, built for
+/// `agent_tool` and `running` or stopped; any other call is logged and fails.
+#[cfg(unix)]
+pub(crate) fn existing_container_runtime(
+    root: &Path,
+    agent_tool: &str,
+    running: bool,
+) -> (EnvGuard, PathBuf) {
+    fake_container_runtime(
+        root,
+        &format!(
+            "case \"$*\" in --version|info|'system status') exit 0;; 'container inspect -f {{{{.State.Running}}}} '*) echo {running}; exit 0;; 'container inspect -f '*) echo '{agent_tool}'; exit 0;; 'container inspect '*) exit 0;; esac\n"
+        ),
+    )
+}
+
 /// As [`probing_container_runtime`], except an image pull logs itself and then runs for a
 /// minute, as a slow registry would; the image is never present.
 #[cfg(unix)]

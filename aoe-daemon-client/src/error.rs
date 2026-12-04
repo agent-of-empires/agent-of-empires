@@ -489,10 +489,15 @@ pub enum TerminalSwitchReason {
     /// With `blocked`: the command's native session selector and AoE's own conversation
     /// would both reach the launch, which refuses them together.
     CommandSelectorConflict,
+    /// Refusal only: a sandboxed Session's container did not start, so the switch never began.
+    SandboxStartFailed,
+    /// With `starts_fresh`: the Session stores a conversation that Terminal view would resume,
+    /// but its launch cannot attest it, so only a `fresh` switch replaces it.
+    ResumeUnverifiable,
 }
 
 impl TerminalSwitchReason {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 15] = [
         Self::AgentNotResumable,
         Self::NoConversationYet,
         Self::EarlierConversation,
@@ -506,6 +511,8 @@ impl TerminalSwitchReason {
         Self::NotStructured,
         Self::CommandSelectsConversation,
         Self::CommandSelectorConflict,
+        Self::SandboxStartFailed,
+        Self::ResumeUnverifiable,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -523,6 +530,8 @@ impl TerminalSwitchReason {
             Self::NotStructured => "not_structured",
             Self::CommandSelectsConversation => "command_selects_conversation",
             Self::CommandSelectorConflict => "command_selector_conflict",
+            Self::SandboxStartFailed => "sandbox_start_failed",
+            Self::ResumeUnverifiable => "resume_unverifiable",
         }
     }
 }
@@ -782,6 +791,8 @@ mod tests {
                     ("command_selects_conversation", StatusCode::CONFLICT)
                 }
                 CommandSelectorConflict => ("command_selector_conflict", StatusCode::CONFLICT),
+                SandboxStartFailed => ("sandbox_start_failed", StatusCode::CONFLICT),
+                ResumeUnverifiable => ("resume_unverifiable", StatusCode::CONFLICT),
             };
             assert_eq!(reason.as_str(), wire);
             let code = ApiErrorCode::TerminalSwitchRefused(reason);
@@ -945,9 +956,9 @@ mod tests {
             ProviderRejected,
             ProviderQueueFull,
             WorktreeRestoreFailed,
-            InvalidSnoozeDuration,
             HostOnlyAgentInSandbox,
             HostOnlyAgentWorkerStopped,
+            InvalidSnoozeDuration,
         ];
         all.extend(TerminalSwitchReason::ALL.map(TerminalSwitchRefused));
         let source = include_str!("error.rs");

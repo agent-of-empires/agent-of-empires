@@ -2,6 +2,7 @@
 //! status line, with pickers floating above the composer.
 
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -13,6 +14,7 @@ use similar::{ChangeTag, TextDiff};
 use aoe_plugin_api::UiSlot;
 
 use ansi_to_tui::IntoText;
+use rattles::presets::prelude as spinners;
 
 use super::input::{Focus, Intent};
 use super::reducer::{
@@ -1931,16 +1933,16 @@ fn render_status(
             "· ○ Native input unconfirmed "
         };
         spans.push(Span::styled(label, Style::default().fg(theme.hint)));
-    } else if !state.transcript.turn_active && !state.transcript.background_agent_active {
+    } else if !state.is_working() {
         spans.push(Span::styled(
             "· ● Ready ",
             Style::default().fg(theme.running),
         ));
     }
-    if state.transcript.turn_active || state.transcript.background_agent_active {
+    if state.is_working() {
         let banner = state.transcript.status_text.as_deref().unwrap_or("working");
         spans.push(Span::styled(
-            format!("· ● {banner} "),
+            format!("· {} {banner} ", working_glyph()),
             Style::default().fg(theme.running),
         ));
     }
@@ -2067,6 +2069,20 @@ fn render_status(
     frame.render_widget(para, left_area);
 }
 
+/// The banner's frame cadence, as on the home list's running spinner.
+const WORKING_GLYPH: Duration = Duration::from_millis(220);
+
+/// Columns the prefixed working hint needs. The chrome row neither wraps nor
+/// scrolls, so a narrower composer keeps the half that acts on Enter.
+const HINT_WIDTH: u16 = 32;
+
+/// A ticking frame rather than a static dot, so a turn that streams nothing for
+/// a while still reads as running. The view repaints while working (see
+/// `next_wake`).
+fn working_glyph() -> &'static str {
+    spinners::dots().set_interval(WORKING_GLYPH).current_frame()
+}
+
 const USAGE_WARN_PERCENT: u64 = 90;
 
 /// Rounded context-fill percentage, capped at 100 since agents can report
@@ -2137,6 +2153,18 @@ fn render_composer(
         format!(
             "Editing queued message {pos} of {total} (Enter=save, Esc=restore draft, ↑/↓=browse)"
         )
+    } else if active && state.is_working() && state.transcript.turn_active {
+        // Steering and queueing both stay available mid-turn; say so where the
+        // user is typing instead of leaving the composer looking inert. Only a
+        // main turn steers or queues: with a background sub-agent alone Enter
+        // starts a new turn. The chrome row neither wraps nor scrolls, so a
+        // narrower composer keeps the half that names Enter.
+        if area.width >= HINT_WIDTH {
+            "Working · Enter steers or queues"
+        } else {
+            "Enter steers or queues"
+        }
+        .to_string()
     } else if active {
         String::new()
     } else {
@@ -3103,6 +3131,14 @@ mod tests {
         let endpoint = DaemonEndpoint::new("http://127.0.0.1:8080".into(), None, Source::Env);
         let http = HttpClient::new(endpoint.clone()).unwrap();
         StructuredViewState::new("s-1".into(), endpoint, http, None)
+    }
+
+    /// A state with a live socket, which the working banner and the steering
+    /// hint both require.
+    fn live_state() -> StructuredViewState {
+        let mut state = test_state();
+        state.ws = Some(crate::acp::client::WsHandle::for_test());
+        state
     }
 
     /// #4242: the strip is the TUI's only dismissible advisory surface, and the
@@ -5160,13 +5196,25 @@ mod tests {
 
     /// #4001: the banner lights up for a background sub-agent even while the
     /// main turn is idle.
-    #[test]
-    fn status_line_shows_working_banner_for_a_background_agent_alone() {
-        let mut state = test_state();
+    #[tokio::test]
+    async fn status_line_shows_working_banner_for_a_background_agent_alone() {
+        let mut state = live_state();
         state.transcript.turn_active = false;
         state.transcript.background_agent_active = true;
         let dump = render_dump(&state, 80, 24);
         assert!(dump.contains("working"), "{dump}");
+    }
+
+    /// A dropped socket keeps the turn flags, but nothing is live: the status
+    /// line says so and the composer stops promising steering.
+    #[test]
+    fn status_line_says_disconnected_when_the_socket_drops_mid_turn() {
+        let mut state = test_state();
+        state.transcript.turn_active = true;
+        let dump = render_dump(&state, 80, 24);
+        assert!(dump.contains("Disconnected"), "{dump}");
+        assert!(!dump.contains("working"), "{dump}");
+        assert!(!dump.contains("steers or queues"), "{dump}");
     }
 
     #[test]
@@ -5214,6 +5262,50 @@ mod tests {
         for gone in ["task", "workflow", "wakeup", "monitor"] {
             assert!(!dump.contains(gone), "{gone:?} should be gone: {dump}");
         }
+    }
+
+    /// Steering and queueing stay open mid-turn; the composer says so instead of
+    /// looking inert while the agent works.
+    #[tokio::test]
+    async fn composer_hints_that_enter_steers_or_queues_while_working() {
+        let mut state = live_state();
+        assert!(
+            !render_dump(&state, 80, 24).contains("steers or queues"),
+            "an idle composer keeps the row clear"
+        );
+
+        state.transcript.turn_active = true;
+        let dump = render_dump(&state, 80, 24);
+        assert!(dump.contains("Working · Enter steers or queues"), "{dump}");
+
+        // A preview has no keyboard, so it makes no promise about Enter.
+        let rows = render_rows(&state, 80, 24, false);
+        assert!(!rows.concat().contains("steers or queues"));
+    }
+
+    /// A background sub-agent leaves the main turn idle, where Enter starts a
+    /// new turn, so only a main turn may promise steering or queueing.
+    #[tokio::test]
+    async fn composer_promises_nothing_while_only_a_sub_agent_runs() {
+        let mut state = live_state();
+        state.transcript.background_agent_active = true;
+        let dump = render_dump(&state, 80, 24);
+        assert!(
+            dump.contains("working"),
+            "the banner still animates: {dump}"
+        );
+        assert!(!dump.contains("steers or queues"), "{dump}");
+    }
+
+    /// The chrome row neither wraps nor scrolls, so a narrow composer keeps the
+    /// part that names Enter.
+    #[tokio::test]
+    async fn narrow_composer_keeps_the_enter_hint() {
+        let mut state = live_state();
+        state.transcript.turn_active = true;
+        let dump = render_dump(&state, 24, 24);
+        assert!(dump.contains("Enter steers or queues"), "{dump}");
+        assert!(!dump.contains("Working · Enter"), "{dump}");
     }
 
     #[test]

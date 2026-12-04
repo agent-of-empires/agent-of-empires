@@ -628,6 +628,15 @@ impl StructuredViewState {
         self.transcript.revoke_native_authority();
     }
 
+    /// Whether the status line shows the working banner: a turn in progress, or
+    /// a background sub-agent still running after the turn ended (#4001). A
+    /// dropped socket keeps those transcript flags, so it reports nothing live:
+    /// Disconnected wins the status line and the banner stops animating.
+    pub fn is_working(&self) -> bool {
+        self.ws.is_some()
+            && (self.transcript.turn_active || self.transcript.background_agent_active)
+    }
+
     /// Drain the composer's current text and clear it so the user can
     /// start the next prompt.
     pub fn take_composer_text(&mut self) -> String {
