@@ -3447,10 +3447,20 @@ fn ctrl_p_on_path_offers_recent_projects_then_the_browser() {
         }
         assert!(!dialog.recent_picker.is_active(), "click={by_click}");
         assert!(dialog.dir_picker.is_active(), "click={by_click}");
+        // Esc steps back one level at a time: browser, Recent projects, dialog.
+        dialog.handle_key(key(KeyCode::Esc));
+        assert!(!dialog.dir_picker.is_active(), "click={by_click}");
+        assert!(dialog.recent_picker.is_active(), "click={by_click}");
+        dialog.handle_key(key(KeyCode::Esc));
+        assert!(!dialog.recent_picker.is_active(), "click={by_click}");
+        assert!(!dialog.dir_picker.is_active(), "click={by_click}");
     }
 
-    // Nothing recent: straight to the browser.
-    let dialog = open(&[]);
+    // Nothing recent: straight to the browser, and Esc returns to the dialog.
+    let mut dialog = open(&[]);
     assert!(!dialog.recent_picker.is_active());
     assert!(dialog.dir_picker.is_active());
+    dialog.handle_key(key(KeyCode::Esc));
+    assert!(!dialog.dir_picker.is_active());
+    assert!(!dialog.recent_picker.is_active());
 }
