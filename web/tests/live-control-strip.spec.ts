@@ -176,14 +176,14 @@ test.describe("Live terminal control strip at 375px", () => {
     });
   });
 
-  test("Tab on App's keyboard proxy reaches Take control only during a blocked key's hold", async ({ page }) => {
+  test("Tab in the agent's typing field reaches Take control only during a blocked key's hold", async ({ page }) => {
     const handle = await mockTerminalApis(page, { viewOnly: { owner: "tui" } });
     await openLiveSession(page, handle, { mobile: true });
     const strip = page.locator("[data-live-control-strip]");
     await expect(strip.getByRole("status")).toHaveText("Open in the TUI. Take control to type.");
-    const proxy = page.locator("[data-keyboard-proxy]");
+    const proxy = page.getByRole("textbox", { name: "Message pinch-test", exact: true });
     await proxy.focus();
-    // Outside the hold Tab is terminal input: view only blocks it, which starts the hold.
+    // Outside the hold Tab on the empty field is terminal input: view only blocks it, which starts the hold.
     await page.keyboard.press("Tab");
     await expect(strip.getByRole("status")).toHaveText("Not sent. Take control to type.");
     await expect(proxy).toBeFocused();
@@ -191,7 +191,7 @@ test.describe("Live terminal control strip at 375px", () => {
     await expect(page.locator("[data-live-take-control]")).toBeFocused();
     await page.keyboard.press("Enter");
     await expect(strip).toHaveCount(0);
-    // The button is gone; focus is back on the proxy, so typing goes on without a tap.
+    // The button is gone; focus is back on the field, so typing goes on without a tap.
     await expect(proxy).toBeFocused();
     // Holding control, Tab goes to the pane again.
     await sendUntilDelivered(page, handle, "Tab", "\t", false);

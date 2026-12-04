@@ -16,8 +16,9 @@ test("Only with keyboard shows the key bar just while the keyboard is up", async
   await openLiveSession(page, handle, { mobile: true, settings: { autoOpenKeyboard: false } });
 
   const keys = page.locator("[data-terminal-toolbar]");
-  const bar = page.getByRole("button", { name: "Message pinch-test", exact: true });
-  await expect(bar).toBeVisible();
+  const field = page.getByRole("textbox", { name: "Message pinch-test", exact: true });
+  const bar = page.locator("[data-terminal-typing-bar] label");
+  await expect(field).toBeVisible();
   await expect(keys).toHaveCount(0);
   // The row's gap stays under the bar, so its bottom border isn't cut off at the screen edge.
   const viewportBottom = page.viewportSize()!.height;
@@ -33,7 +34,7 @@ test("Only with keyboard shows the key bar just while the keyboard is up", async
     await page.locator("[data-bottom-edge]").evaluate((el) => getComputedStyle(el).paddingBottom),
   );
 
-  await bar.tap();
+  await field.tap();
   await expect(keys).toBeVisible();
   expect(
     await gapBelowBar((await keys.getByRole("button").first().boundingBox())!.y),
@@ -102,7 +103,7 @@ test("showing and hiding the key bar never resizes tmux", async ({ page }) => {
   const baseline = resizeCount(handle);
   const tall = await paneHeight(page);
 
-  await page.getByRole("button", { name: "Message pinch-test", exact: true }).tap();
+  await page.getByRole("textbox", { name: "Message pinch-test", exact: true }).tap();
   await expect(keys).toBeVisible();
   await expect.poll(() => paneHeight(page)).toBeLessThan(tall);
   await observeFor(page, 800, async () => {

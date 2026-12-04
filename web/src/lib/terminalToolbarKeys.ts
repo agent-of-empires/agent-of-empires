@@ -15,15 +15,14 @@ export type ToolbarKeyId =
   | "page-down"
   | "home"
   | "end"
-  | "paste"
-  | "compose";
+  | "paste";
 
 export interface ToolbarKeySpec {
   id: ToolbarKeyId;
   label: string;
   /** Accessible name. */
   name: string;
-  /** Bytes for a plain key; Ctrl, Paste, and Compose act instead of sending. */
+  /** Bytes for a plain key; Ctrl and Paste act instead of sending. */
   data?: string;
   repeat?: boolean;
 }
@@ -48,15 +47,17 @@ export const TOOLBAR_KEY_CATALOG: readonly ToolbarKeySpec[] = [
   { id: "home", label: "Home", name: "Home", data: "\x1b[H" },
   { id: "end", label: "End", name: "End", data: "\x1b[F" },
   { id: "paste", label: "Paste", name: "Paste from clipboard" },
-  { id: "compose", label: "Compose", name: "Compose" },
 ];
 
-// Compose opens from the typing bar; the key stays in the catalog for a row that wants it.
-export const DEFAULT_TOOLBAR_KEYS: readonly ToolbarKeyId[] = ["esc", "tab", "ctrl", "paste"];
+// ⇧Tab hides for an agent whose own mode line cycles the mode; a long-press on Tab sends it too.
+export const DEFAULT_TOOLBAR_KEYS: readonly ToolbarKeyId[] = ["esc", "tab", "shift-tab", "enter", "ctrl"];
 
 /** Bumped with the default row. Any settings write stores the row, so a stored default is not a choice. */
-export const TOOLBAR_KEYS_REVISION = 1;
-const PAST_DEFAULTS: readonly (readonly ToolbarKeyId[])[] = [["esc", "tab", "ctrl", "paste", "compose"]];
+export const TOOLBAR_KEYS_REVISION = 2;
+const PAST_DEFAULTS: readonly (readonly string[])[] = [
+  ["esc", "tab", "ctrl", "paste", "compose"],
+  ["esc", "tab", "ctrl", "paste"],
+];
 
 /** A row stored before the current revision that equals a past default follows the current default. */
 export function upgradeToolbarKeys(value: unknown, revision: unknown): unknown {
@@ -66,6 +67,9 @@ export function upgradeToolbarKeys(value: unknown, revision: unknown): unknown {
     PAST_DEFAULTS.some((row) => row.length === value.length && row.every((id, i) => id === value[i]));
   return isPastDefault ? [...DEFAULT_TOOLBAR_KEYS] : value;
 }
+
+/** How long Tab is held before it sends Shift+Tab instead. */
+export const TAB_LONG_PRESS_MS = 500;
 
 /** Eight keys stay at least 40px wide on a 360px phone, so the row never scrolls. */
 export const MAX_TOOLBAR_KEYS = 8;

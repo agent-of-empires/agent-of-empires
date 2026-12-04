@@ -1,9 +1,15 @@
-import { useCallback } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import type { Ref, RefObject } from "react";
 import { useHoldRepeat } from "../hooks/useHoldRepeat";
 import { readClipboardText } from "../lib/clipboard";
 import { invalidateRetainedImeContext } from "../lib/mobileKeyboardProxy";
-import { MAX_TOOLBAR_KEYS, toolbarKeySpec, type ToolbarKeyId, type ToolbarKeySpec } from "../lib/terminalToolbarKeys";
+import {
+  MAX_TOOLBAR_KEYS,
+  TAB_LONG_PRESS_MS,
+  toolbarKeySpec,
+  type ToolbarKeyId,
+  type ToolbarKeySpec,
+} from "../lib/terminalToolbarKeys";
 import { StrokeIcon } from "./icons";
 
 function execCommandPaste(): boolean {
@@ -14,24 +20,26 @@ function execCommandPaste(): boolean {
   }
 }
 
+/** The typing field holds the user's own text, which a key sent past it doesn't touch. */
+const hiddenInput = (el: HTMLTextAreaElement | HTMLInputElement | null) =>
+  el instanceof HTMLTextAreaElement && !el.matches("[data-terminal-typing-field]") ? el : null;
+
 interface Props {
   /** The configured row, in order. */
   keys: readonly ToolbarKeyId[];
   sendData: (data: string) => boolean;
   sendPaste: (text: string, submit: boolean) => boolean;
   captureWriteAdmission: () => () => boolean;
-  /** Opens the compose sheet, also the fallback when the clipboard cannot be read. */
-  onCompose: () => void;
-  /** At a password prompt the Compose key is disabled: the sheet would show and learn the secret. */
-  secretPrompt?: boolean;
+  /** The agent's own mode line cycles the mode, so the ⇧Tab key hides; a long-press on Tab still sends it. */
+  modeLine?: boolean;
   keyboardOpen: boolean;
   /** No soft keyboard: sit lower, smaller, inset from the rounded screen corners, and end with Enter if it fits. */
   compact: boolean;
   ctrlActive: boolean;
   onCtrlToggle: () => void;
   onCtrlClear: () => void;
-  /** The live view's hidden input element, which owns keyboard focus. */
-  inputElRef: RefObject<HTMLTextAreaElement | null>;
+  /** Where typing goes: the live view's hidden input, or the agent's typing field. */
+  inputElRef: RefObject<HTMLTextAreaElement | HTMLInputElement | null>;
   /** The row's element, for a parent that measures it. */
   rowRef?: Ref<HTMLDivElement>;
   /** Before the socket opens: the row holds its height, and no key acts. */
@@ -43,8 +51,8 @@ const KEY_BASE =
   "flex-1 min-w-0 h-10 flex items-center justify-center rounded-full border transition-[color,background-color,scale] duration-75 active:scale-95 select-none touch-manipulation [-webkit-touch-callout:none]";
 const KEY_CLASS = `${KEY_BASE} float-control text-text-primary active:bg-surface-700`;
 const LATCHED_KEY_CLASS = `${KEY_BASE} border-brand-500/80 bg-brand-600/30 text-brand-400`;
-// Compose is the primary action: a neutral cap with an accent glyph, so it never reads as latched.
-const COMPOSE_KEY_CLASS = `${KEY_BASE} float-control text-brand-400 active:bg-surface-700`;
+
+const SHIFT_TAB = "\x1b[Z";
 
 const ARROW_ROTATION = { up: 0, right: 90, down: 180, left: 270 } as const;
 
@@ -100,14 +108,76 @@ function RepeatKey({
   );
 }
 
+/** Tab on a tap, Shift+Tab once held for `TAB_LONG_PRESS_MS`. A click-only activation (keyboard, assistive tech)
+ *  has `detail` 0 and is never a held press's trailing click, so it always sends Tab. */
+function TabKey({
+  spec,
+  onSend,
+  disabled,
+}: {
+  spec: ToolbarKeySpec;
+  onSend: (data: string) => void;
+  disabled: boolean;
+}) {
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const heldRef = useRef(false);
+  const cancel = useCallback(() => {
+    if (timerRef.current) clearTimeout(timerRef.current);
+    timerRef.current = null;
+  }, []);
+  useEffect(() => cancel, [cancel]);
+  // Runs when `disabled` turns on: a press in progress sends nothing, and the click ending it is its own.
+  useEffect(() => {
+    if (disabled) return;
+    return () => {
+      if (timerRef.current) heldRef.current = true;
+      cancel();
+    };
+  }, [disabled, cancel]);
+  return (
+    <button
+      type="button"
+      aria-label={spec.name}
+      aria-description="Hold for Shift+Tab"
+      className={KEY_CLASS}
+      disabled={disabled}
+      onPointerDown={() => {
+        cancel();
+        heldRef.current = disabled;
+        if (disabled) return;
+        timerRef.current = setTimeout(() => {
+          timerRef.current = null;
+          heldRef.current = true;
+          onSend(SHIFT_TAB);
+        }, TAB_LONG_PRESS_MS);
+      }}
+      onPointerUp={cancel}
+      onPointerLeave={cancel}
+      onPointerCancel={() => {
+        cancel();
+        heldRef.current = false;
+      }}
+      onClick={(e) => {
+        // A click-only activation leaves a pointer hold's mark for that gesture's own click.
+        if (e.detail === 0) return onSend(spec.data!);
+        const trailing = heldRef.current;
+        heldRef.current = false;
+        if (!trailing) onSend(spec.data!);
+      }}
+      onContextMenu={(e) => e.preventDefault()}
+    >
+      <KeyFace spec={spec} />
+    </button>
+  );
+}
+
 /** One row of the user's configured terminal keys above the soft keyboard. */
 export function MobileTerminalToolbar({
   keys,
   sendData,
   sendPaste,
   captureWriteAdmission,
-  onCompose,
-  secretPrompt = false,
+  modeLine = false,
   keyboardOpen,
   compact,
   ctrlActive,
@@ -131,7 +201,7 @@ export function MobileTerminalToolbar({
   const send = useCallback(
     (data: string) => {
       haptic();
-      invalidateRetainedImeContext(inputElRef.current);
+      invalidateRetainedImeContext(hiddenInput(inputElRef.current));
       sendData(data);
       onCtrlClear();
       refocusTerminal();
@@ -147,18 +217,12 @@ export function MobileTerminalToolbar({
       // No Clipboard API on a plain-HTTP origin.
       const active = document.activeElement;
       const editable = active instanceof HTMLTextAreaElement || active instanceof HTMLInputElement;
-      if (keyboardOpen && editable && execCommandPaste()) return;
-      onCompose();
+      if (keyboardOpen && editable) execCommandPaste();
       return;
     }
     const text = await readClipboardText();
-    if (!canWrite()) return;
-    if (!text) {
-      // The compose sheet's native long-press paste still works.
-      onCompose();
-      return;
-    }
-    invalidateRetainedImeContext(inputElRef.current);
+    if (!canWrite() || !text) return;
+    invalidateRetainedImeContext(hiddenInput(inputElRef.current));
     sendPaste(text, false);
   };
 
@@ -197,25 +261,8 @@ export function MobileTerminalToolbar({
             </StrokeIcon>
           </button>
         );
-      case "compose":
-        return (
-          <button
-            key={spec.id}
-            type="button"
-            aria-label={spec.name}
-            disabled={disabled || secretPrompt}
-            className={`${COMPOSE_KEY_CLASS} disabled:opacity-40`}
-            onClick={() => {
-              haptic();
-              onCompose();
-            }}
-          >
-            <StrokeIcon size={18} strokeWidth="1.75" hidden>
-              <path d="M12 20h9" />
-              <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" />
-            </StrokeIcon>
-          </button>
-        );
+      case "tab":
+        return <TabKey key={spec.id} spec={spec} onSend={send} disabled={disabled} />;
       case "ctrl-c":
         return (
           <button
@@ -247,9 +294,11 @@ export function MobileTerminalToolbar({
     }
   };
 
-  if (keys.length === 0) return null;
+  const shown = modeLine ? keys.filter((id) => id !== "shift-tab") : keys;
+  if (shown.length === 0) return null;
   // The soft keyboard's return key covers Enter only while it is up; a full row has no room for it.
-  const row = compact && keys.length < MAX_TOOLBAR_KEYS && !keys.includes("enter") ? [...keys, "enter" as const] : keys;
+  const row =
+    compact && shown.length < MAX_TOOLBAR_KEYS && !shown.includes("enter") ? [...shown, "enter" as const] : shown;
   return (
     <div
       // The parent drops its home-indicator padding for this bar (index.css .home-indicator-clearance), so the bar

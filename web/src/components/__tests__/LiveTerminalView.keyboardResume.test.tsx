@@ -2,7 +2,7 @@
 
 import type { ComponentProps, RefObject } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { LiveTerminalView } from "../LiveTerminalView";
 import { makeSession } from "./fixtures";
 import type { SessionResponse } from "../../lib/types";
@@ -88,7 +88,9 @@ function setVisibility(state: DocumentVisibilityState) {
 }
 
 async function openTerminal() {
-  render(<LiveTerminalView readOnly={false} session={makeSession({ id: "ios" })} surface="agent" terminalIndex={0} />);
+  render(
+    <LiveTerminalView readOnly={false} session={makeSession({ id: "ios" })} surface="paired-host" terminalIndex={0} />,
+  );
   await screen.findByRole("button", { name: "Message row title" });
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "requestAnimationFrame", "cancelAnimationFrame"] });
   return screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Live terminal input" });
@@ -295,40 +297,31 @@ describe("LiveTerminalView typing bar", () => {
       render(
         <LiveTerminalView readOnly={false} session={makeSession({ status })} surface={surface} terminalIndex={0} />,
       );
-      const bar = await screen.findByRole("button", { name: label });
-      expect(bar.textContent, name).toBe(`❯${waiting ? "Reply to row title" : "Message row title"}`);
-      expect(bar.hasAttribute("data-waiting"), name).toBe(waiting);
+      // The agent's bar is a text field; a shell's is the per-key button.
+      const bar = await screen.findByRole(surface === "agent" ? "textbox" : "button", { name: label });
+      if (surface !== "agent")
+        expect(bar.textContent, name).toBe(`❯${waiting ? "Reply to row title" : "Message row title"}`);
+      expect(bar.closest("[data-waiting]") !== null, name).toBe(waiting);
       cleanup();
     }
   });
 
   it("never opens the keyboard when the Session starts waiting, and its close button puts it away", async () => {
-    const view = render(
-      <LiveTerminalView
-        readOnly={false}
-        session={makeSession({ status: "Running" })}
-        surface="agent"
-        terminalIndex={0}
-      />,
+    const view = (status: SessionResponse["status"]) => (
+      <LiveTerminalView readOnly={false} session={makeSession({ status })} surface="agent" terminalIndex={0} />
     );
-    await screen.findByRole("button", { name: "Message row title" });
-    const input = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Live terminal input" });
-    view.rerender(
-      <LiveTerminalView
-        readOnly={false}
-        session={makeSession({ status: "Waiting" })}
-        surface="agent"
-        terminalIndex={0}
-      />,
-    );
-    await screen.findByRole("button", { name: "Reply to row title. row title is waiting for your reply" });
-    expect(document.activeElement).not.toBe(input);
+    const { rerender } = render(view("Running"));
+    await screen.findByRole("textbox", { name: "Message row title" });
+    rerender(view("Waiting"));
+    const field = await screen.findByRole("textbox", {
+      name: "Reply to row title. row title is waiting for your reply",
+    });
+    expect(document.activeElement).not.toBe(field);
     expect(screen.queryByRole("button", { name: "Close keyboard" })).toBeNull();
 
-    act(() => screen.getByRole("button", { name: /^Reply to row title/ }).click());
-    expect(document.activeElement).toBe(input);
+    act(() => field.focus());
     act(() => screen.getByRole("button", { name: "Close keyboard" }).click());
-    expect(document.activeElement).not.toBe(input);
+    expect(document.activeElement).not.toBe(field);
     expect(screen.queryByRole("button", { name: "Close keyboard" })).toBeNull();
   });
 
@@ -337,7 +330,7 @@ describe("LiveTerminalView typing bar", () => {
       <LiveTerminalView
         readOnly={false}
         session={makeSession({ status: "Running" })}
-        surface="agent"
+        surface="paired-host"
         terminalIndex={0}
       />,
     );
@@ -372,7 +365,7 @@ describe("LiveTerminalView typing bar", () => {
       <LiveTerminalView
         readOnly={readOnly}
         session={makeSession({ id, status: "Running" })}
-        surface="agent"
+        surface="paired-host"
         terminalIndex={0}
       />
     );
@@ -534,7 +527,7 @@ describe("LiveTerminalView typing bar at a password prompt", () => {
       <LiveTerminalView
         readOnly={false}
         session={makeSession({ status: "Running" })}
-        surface="agent"
+        surface="paired-host"
         terminalIndex={0}
       />
     );
@@ -555,7 +548,7 @@ describe("LiveTerminalView typing bar at a password prompt", () => {
       <LiveTerminalView
         readOnly={false}
         session={makeSession({ status: "Running" })}
-        surface="agent"
+        surface="paired-host"
         terminalIndex={0}
       />,
     );
@@ -581,7 +574,7 @@ describe("LiveTerminalView key row before the socket opens", () => {
     live.connected = false;
     try {
       const view = () => (
-        <LiveTerminalView readOnly={false} session={makeSession()} surface="agent" terminalIndex={0} />
+        <LiveTerminalView readOnly={false} session={makeSession()} surface="paired-host" terminalIndex={0} />
       );
       const { rerender } = render(view());
       await screen.findByRole("button", { name: "Message row title" });
@@ -608,7 +601,7 @@ describe("LiveTerminalView typing bar without a key row", () => {
   it("with no keys in the row the bar keeps the bottom edge", async () => {
     localStorage.setItem("aoe-web-settings", JSON.stringify({ mobileToolbarKeys: [] }));
     try {
-      render(<LiveTerminalView readOnly={false} session={makeSession()} surface="agent" terminalIndex={0} />);
+      render(<LiveTerminalView readOnly={false} session={makeSession()} surface="paired-host" terminalIndex={0} />);
       await screen.findByRole("button", { name: "Message row title" });
       expect(document.querySelector("[data-terminal-toolbar]")).toBeNull();
       expect(document.querySelector("[data-terminal-typing-bar]")!.hasAttribute("data-bottom-edge")).toBe(true);
@@ -647,7 +640,7 @@ describe("LiveTerminalView key bar setting", () => {
       const vv = stubViewport();
       render(
         <MobileKeyBarContext.Provider value={mode}>
-          <LiveTerminalView readOnly={false} session={makeSession()} surface="agent" terminalIndex={0} />
+          <LiveTerminalView readOnly={false} session={makeSession()} surface="paired-host" terminalIndex={0} />
         </MobileKeyBarContext.Provider>,
       );
       await screen.findByRole("button", { name: "Message row title" });
@@ -670,35 +663,6 @@ describe("LiveTerminalView key bar setting", () => {
       expect(bar!.hasAttribute("data-bottom-edge"), `${name}: the bar holds the bottom gap`).toBe(!shown);
       cleanup();
       vi.useRealTimers();
-    }
-  });
-
-  it("keeps Compose in the typing bar while a row with Compose is hidden, and leaves it to the row when shown", async () => {
-    localStorage.setItem("aoe-web-settings", JSON.stringify({ mobileToolbarKeys: ["esc", "compose"] }));
-    try {
-      // (case, Key bar, key row shown)
-      const cases: [string, MobileKeyBar, boolean][] = [
-        ["only with keyboard, keyboard closed", "keyboard", false],
-        ["always", "always", true],
-      ];
-      for (const [name, mode, rowShown] of cases) {
-        render(
-          <MobileKeyBarContext.Provider value={mode}>
-            <LiveTerminalView readOnly={false} session={makeSession()} surface="agent" terminalIndex={0} />
-          </MobileKeyBarContext.Provider>,
-        );
-        await screen.findByRole("button", { name: "Message row title" });
-        const row = document.querySelector("[data-terminal-toolbar]");
-        expect(row !== null, name).toBe(rowShown);
-        const bar = document.querySelector<HTMLElement>("[data-terminal-typing-bar]")!;
-        expect(within(bar).queryByRole("button", { name: "Compose" }) !== null, `${name}: the bar's Compose`).toBe(
-          !rowShown,
-        );
-        expect(screen.getAllByRole("button", { name: "Compose" }), `${name}: one Compose control`).toHaveLength(1);
-        cleanup();
-      }
-    } finally {
-      localStorage.removeItem("aoe-web-settings");
     }
   });
 });

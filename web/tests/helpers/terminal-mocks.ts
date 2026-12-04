@@ -83,6 +83,11 @@ export async function mockTerminalApis(
       .first()
       .textContent()
       .then((text) => Number(text?.match(/ frames=(\d+)/)?.[1] ?? 0));
+  const allConsumedFrames = () =>
+    page
+      .locator("[data-live-debug]")
+      .allTextContents()
+      .then((texts) => texts.map((text) => Number(text.match(/ frames=(\d+)/)?.[1] ?? 0)));
   const handle: MockHandle = {
     wsMessages: [],
     liveMessages: [],
@@ -105,7 +110,8 @@ export async function mockTerminalApis(
       }
       const expected = liveSockets.at(-1)?.frames;
       expect(expected, "a live socket must be connected before publishing").toBeDefined();
-      await expect.poll(consumedFrames).toBe(expected);
+      // A paired shell's view keeps the agent's pane, and its overlay, mounted; the newest socket's overlay must show it.
+      await expect.poll(allConsumedFrames).toContain(expected);
     },
     pushLiveClipboard: (text) => {
       for (const ws of liveSockets) {

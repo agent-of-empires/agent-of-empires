@@ -3,6 +3,7 @@ import { openLiveSession } from "./helpers/liveTerminal";
 import { devices, type Page } from "@playwright/test";
 import { clickSidebarSession, openMobileSidebar } from "./helpers/sidebar";
 import { mockTerminalApis, seedSettings, type MockHandle } from "./helpers/terminal-mocks";
+import { pickPhoneView } from "./helpers/phoneViews";
 import { CLAUDE_PROFILE } from "../src/lib/__tests__/agentProfileFixtures";
 
 test.use({ ...devices["iPhone 13"] });
@@ -110,7 +111,9 @@ test.describe("Mobile keyboard detection and layout", () => {
     await page.route("**/api/sessions/*/ensure", (r) => r.fulfill({ json: { ok: true } }));
     // Claude's alternate-screen startup drops the first iOS input, so the selection stays a monitoring view until the keyboard opens.
     await openSession(page, handle, { mobileFontSize: 10, autoOpenKeyboard: true });
-    await expect(page.getByRole("button", { name: "Message pinch-test" })).toBeVisible();
+    const field = page.getByRole("textbox", { name: "Message pinch-test" });
+    await expect(field).toBeVisible();
+    await expect(field).not.toBeFocused();
     await expect(page.getByRole("button", { name: "Close keyboard" })).toHaveCount(0);
   });
 
@@ -119,8 +122,11 @@ test.describe("Mobile keyboard detection and layout", () => {
     const agent_profile = { ...CLAUDE_PROFILE, v: 2, mobile_monitor_only: true };
     const handle = await mockTerminalApis(page, { sessionFields: { agent_profile } });
     await page.route("**/api/sessions/*/ensure", (r) => r.fulfill({ json: { ok: true } }));
+    // App's proxy takes the keyboard within the tap and hands it to the agent's typing field once that mounts.
     const proxyFocused = () =>
-      page.evaluate(() => document.activeElement?.hasAttribute("data-keyboard-proxy") ?? false);
+      page.evaluate(
+        () => document.activeElement?.matches("[data-keyboard-proxy], [data-terminal-typing-field]") ?? false,
+      );
 
     // Workspace selection: the sidebar row.
     await openSession(page, handle, { mobileFontSize: 10, autoOpenKeyboard: true });
@@ -139,15 +145,12 @@ test.describe("Mobile keyboard detection and layout", () => {
     await setupAndOpen(page);
 
     const close = page.getByRole("button", { name: "Close keyboard" });
-    await expect(page.getByRole("button", { name: "Message pinch-test" })).toBeVisible();
+    const field = page.getByRole("textbox", { name: "Message pinch-test" });
+    await expect(field).toBeVisible();
     await expect(close).toHaveCount(0);
-    await page.evaluate(() => {
-      document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Live terminal input"]')?.focus();
-    });
+    await field.evaluate((el) => (el as HTMLElement).focus());
     await expect(close).toBeVisible();
-    await page.evaluate(() => {
-      document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Live terminal input"]')?.blur();
-    });
+    await field.evaluate((el) => (el as HTMLElement).blur());
     await expect(close).toHaveCount(0);
   });
 
@@ -169,10 +172,13 @@ test.describe("Mobile keyboard detection and layout", () => {
 });
 
 test.describe("Mobile proxy input keydown handling", () => {
+  // The agent's typing field takes the proxy over, so per-key proxy typing is a paired shell's.
   async function setupProxySession(page: Page) {
     const handle = await mockTerminalApis(page);
     await page.route("**/api/sessions/*/ensure", (r) => r.fulfill({ json: { ok: true } }));
     await openSession(page, handle);
+    await pickPhoneView(page, "Terminal");
+    await expect(page.locator('[data-term="paired"]')).toBeVisible();
     return handle;
   }
 
@@ -188,7 +194,7 @@ test.describe("Mobile proxy input keydown handling", () => {
     );
   }
 
-  test("Enter and Backspace on the proxy send CR and DEL (0x7f)", async ({ page }) => {
+  test("Enter and Backspace on the proxy send a shell CR and DEL (0x7f)", async ({ page }) => {
     const handle = await setupProxySession(page);
     await sendProxyKey(page, "Enter", "Enter");
     await expect.poll(() => handle.liveInput.map((input) => input.toString())).toContain("\r");
@@ -198,7 +204,9 @@ test.describe("Mobile proxy input keydown handling", () => {
     await expect.poll(() => handle.liveInput.map((input) => input.toString())).toContain("\x7f");
   });
 
-  test("reselecting the active session preserves keyboard-proxy input", async ({ page }) => {
+  test("reselecting the active session keeps keyboard-proxy input, in the agent's typing field, unsent", async ({
+    page,
+  }) => {
     const terminal = await mockTerminalApis(page, { tool: "codex" });
     await openSession(page, terminal);
 
@@ -220,10 +228,8 @@ test.describe("Mobile proxy input keydown handling", () => {
       proxy.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: "reselected" }));
       return { data: event.data, delivered, inputType: event.inputType };
     });
-    // An unprevented event also leaves the text in the proxy textarea as IME context.
     expect(input).toEqual({ data: "reselected", delivered: true, inputType: "insertText" });
-    await expect
-      .poll(() => terminal.liveMessages.map((message) => message.toString()).join("\n"))
-      .toContain("reselected");
+    await expect(page.getByRole("textbox", { name: "Message pinch-test" })).toHaveValue(/reselected/);
+    expect(terminal.liveMessages.map((message) => message.toString()).join("\n")).not.toContain("reselected");
   });
 });

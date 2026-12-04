@@ -152,8 +152,7 @@ describe("read-only live consumers with the real socket and terminal", () => {
       socket.deliver(frame(`passive-${surface}`));
       expect(await screen.findByText(`passive-${surface}`)).toBeTruthy();
       expect(screen.queryByRole("button", { name: "Take control" })).toBeNull();
-      expect(screen.queryByRole("button", { name: "Compose" })).toBeNull();
-      expect(screen.queryByRole("button", { name: "Message row title" })).toBeNull();
+      expect(screen.queryByRole("textbox", { name: "Message row title" })).toBeNull();
       const input = screen.getByLabelText<HTMLTextAreaElement>("Live terminal input");
       expect(input.readOnly).toBe(true);
       fireEvent.keyDown(input, { key: "Enter" });
@@ -172,7 +171,7 @@ describe("read-only live consumers with the real socket and terminal", () => {
     },
   );
 
-  it("keeps a compose draft through policy revocation and sends only a fresh writable action", async () => {
+  it("keeps the typing field's text through policy revocation and sends only a fresh writable Return", async () => {
     const session = makeSession({ id: "policy-draft" });
     const view = render(<TerminalView session={session} readOnly={false} />);
     await waitFor(() => expect(FakeWS.sockets).toHaveLength(1));
@@ -180,42 +179,34 @@ describe("read-only live consumers with the real socket and terminal", () => {
     socket.open();
     socket.deliver({ type: "size_owner", is_owner: true });
     socket.deliver(frame("before-policy"));
-    expect(await screen.findByRole("button", { name: "Message row title" })).toBeTruthy();
-    fireEvent.click(await screen.findByRole("button", { name: "Compose" }));
-    fireEvent.input(screen.getByLabelText("Message"), { target: { value: "keep this draft" } });
+    const field = () => screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Message row title" });
+    fireEvent.change(await screen.findByRole("textbox", { name: "Message row title" }), {
+      target: { value: "keep this draft" },
+    });
     const sent = socket.sent.length;
     view.rerender(<TerminalView session={session} readOnly />);
-    expect(screen.queryByRole("button", { name: "Message row title" })).toBeNull();
+    expect(screen.queryByRole("textbox", { name: "Message row title" })).toBeNull();
     socket.deliver({ type: "size_owner", is_owner: false });
     socket.deliver(frame("after-policy", 2));
     expect(await screen.findByText("after-policy")).toBeTruthy();
-    expect(screen.getByLabelText<HTMLTextAreaElement>("Message").value).toBe("keep this draft");
-    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Send" }).disabled).toBe(true);
-    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Insert" }).disabled).toBe(true);
-    fireEvent.keyDown(screen.getByLabelText("Message"), { key: "Enter", ctrlKey: true });
-    expect(socket.sent).toHaveLength(sent);
-    expect(screen.queryByRole("button", { name: "Take control" })).toBeNull();
     expect(ensureSession).toHaveBeenCalledTimes(1);
     view.rerender(<TerminalView session={session} readOnly={false} />);
+    expect(field().value).toBe("keep this draft");
+    fireEvent.keyDown(field(), { key: "Enter" });
     expect(socket.sent).toHaveLength(sent);
-    fireEvent.click(screen.getByRole("button", { name: "Send" }));
-    expect(socket.controls().filter(({ type }) => type === "paste")).toEqual([]);
-    expect(screen.getByLabelText<HTMLTextAreaElement>("Message").value).toBe("keep this draft");
-    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(field().value, "a refused send keeps the text").toBe("keep this draft");
     fireEvent.click(screen.getByRole("button", { name: "Take control" }));
     // jsdom reports no size, so the view sends no new grid and the claim waits for its deadline.
     await waitFor(() => expect(socket.controls().at(-1)).toEqual({ type: "claim" }), { timeout: 2000 });
     socket.deliver({ type: "size_owner", is_owner: true });
-    fireEvent.click(screen.getByRole("button", { name: "Compose" }));
-    expect(screen.getByLabelText<HTMLTextAreaElement>("Message").value).toBe("keep this draft");
-    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    fireEvent.keyDown(field(), { key: "Enter" });
     expect(socket.controls().filter(({ type }) => type === "paste")).toEqual([
       { type: "paste", text: "keep this draft", submit: true },
     ]);
-    expect(screen.queryByRole("dialog", { name: "Compose" })).toBeNull();
+    expect(field().value).toBe("");
   });
 
-  it("refuses proxy edits during revocation instead of buffering them for writable restoration", async () => {
+  it("refuses proxy edits during revocation, and once writable puts them in the typing field, not the pane", async () => {
     clearMobileKeyboardProxyInput();
     const proxy = document.createElement("textarea");
     proxy.dataset.keyboardProxy = "";
@@ -242,7 +233,8 @@ describe("read-only live consumers with the real socket and terminal", () => {
       const bytes = socket.sent
         .filter((data): data is ArrayBufferView<ArrayBuffer> => typeof data !== "string")
         .map((data) => new TextDecoder().decode(data));
-      expect(bytes).toEqual(["fresh"]);
+      expect(bytes).toEqual([]);
+      expect(screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Message row title" }).value).toBe("fresh");
     } finally {
       proxy.remove();
       clearMobileKeyboardProxyInput();
@@ -392,6 +384,8 @@ describe("read-only live consumers with the real socket and terminal", () => {
     "drops delayed clipboard result %j across a read-only round trip",
     async (oldText) => {
       Object.defineProperty(window, "isSecureContext", { value: true, configurable: true });
+      // Paste left the default row; a row that adds it back still reads the clipboard.
+      localStorage.setItem("aoe-web-settings", JSON.stringify({ mobileToolbarKeys: ["esc", "paste"] }));
       let finish!: (text: string) => void;
       let started!: () => void;
       const clipboardStarted = new Promise<void>((resolve) => {
@@ -418,7 +412,6 @@ describe("read-only live consumers with the real socket and terminal", () => {
         finish(oldText);
       });
       expect(socket.controls().filter(({ type }) => type === "paste")).toEqual([]);
-      expect(screen.queryByRole("dialog", { name: "Compose" })).toBeNull();
       expect(FakeWS.sockets).toHaveLength(1);
       readText.mockResolvedValueOnce("fresh clipboard");
       fireEvent.click(screen.getByRole("button", { name: "Paste from clipboard" }));
@@ -427,6 +420,7 @@ describe("read-only live consumers with the real socket and terminal", () => {
           { type: "paste", text: "fresh clipboard", submit: false },
         ]),
       );
+      localStorage.removeItem("aoe-web-settings");
     },
   );
 

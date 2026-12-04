@@ -1,24 +1,23 @@
 import { useCallback, useEffect, useLayoutEffect, useReducer, useRef, useState } from "react";
-import { flushSync } from "react-dom";
 import { useIsCoarsePointer } from "../hooks/useIsCoarsePointer";
 import { frameLines, useLiveTerminal } from "../hooks/useLiveTerminal";
 import { useMobileKeyboard } from "../hooks/useMobileKeyboard";
 import { useMobileKeyBar } from "../lib/mobileKeyBar";
 import { MobileTerminalToolbar } from "./MobileTerminalToolbar";
-import { TerminalComposeSheet } from "./TerminalComposeSheet";
 import { MobileLiveTerminal } from "./MobileLiveTerminal";
 import { TerminalTypingBar } from "./TerminalTypingBar";
-
-/** The typing bar's padding above the screen edge with no key row under it, in pixels (index.css). */
-function typingBarEdgeGap(): number {
-  return parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--typing-bar-edge-gap")) || 0;
-}
+import { TerminalTypingField } from "./TerminalTypingField";
 import { ArrowJoystick } from "./ArrowJoystick";
 import { useWebSettings } from "../hooks/useWebSettings";
-import { invalidateRetainedImeContext, resetHiddenInput } from "../lib/mobileKeyboardProxy";
+import {
+  invalidateRetainedImeContext,
+  registerMobileKeyboardProxyReceiver,
+  resetHiddenInput,
+} from "../lib/mobileKeyboardProxy";
 import { isSecretPromptAt } from "../lib/secretPrompt";
 import { cursorLineIndex } from "../lib/liveMouse";
-import { EMPTY_TYPED_LINE, typedLineEventForKeys, typedLineReducer } from "../lib/typedLine";
+import { dropCharacters, EMPTY_TYPED_LINE, typedLineEventForKeys, typedLineReducer } from "../lib/typedLine";
+import { controlCode } from "./live-terminal/keySequences";
 import { TerminalConnectionBanners } from "./TerminalConnectionBanners";
 import { SessionErrorPanel } from "./SessionErrorPanel";
 import { Spinner } from "./Dialog";
@@ -39,6 +38,11 @@ import { isSessionActive } from "../lib/session";
 import { publishLivePane } from "../lib/liveControl";
 import { LiveControlStrip } from "./LiveControlStrip";
 import { PromptBlockedNote } from "./PromptBlockedNote";
+
+/** The typing bar's padding above the screen edge with no key row under it, in pixels (index.css). */
+function typingBarEdgeGap(): number {
+  return parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--typing-bar-edge-gap")) || 0;
+}
 
 interface Props {
   readOnly: boolean;
@@ -151,8 +155,19 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   const { settings: webSettings } = useWebSettings();
   const mobileKeyBar = useMobileKeyBar();
   const [proxyFocused, setProxyFocused] = useState(false);
+  // On a phone the agent pane is typed into through the bar's own field, which holds the text until Return. A
+  // shell keeps the per-key bar: a held line would break vim, less and y/n prompts.
+  const typingField = surface === "agent" && coarse && !readOnly;
+  const [fieldEl, setFieldEl] = useState<HTMLTextAreaElement | HTMLInputElement | null>(null);
+  const fieldRef = useRef<HTMLTextAreaElement | HTMLInputElement | null>(null);
+  const setField = useCallback((el: HTMLTextAreaElement | HTMLInputElement | null) => {
+    fieldRef.current = el;
+    setFieldEl(el);
+  }, []);
+  const [fieldFocused, setFieldFocused] = useState(false);
+  const [draft, setDraft] = useState("");
   // App's keyboard proxy keeps focus after a tap on iOS and types into this terminal, so it counts as focus here.
-  const terminalFocused = inputFocused || proxyFocused;
+  const terminalFocused = inputFocused || proxyFocused || fieldFocused;
   // Focus stands in for the keyboard only until it first opens, since a tap focuses before iOS reports the keyboard.
   // After that the keyboard alone counts: Android's back gesture closes it but leaves the input focused.
   const [keyboardSeen, setKeyboardSeen] = useState(false);
@@ -195,12 +210,15 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
           frameRows,
           frame.wrapped,
           cursorLineIndex(frameRows.length, frame.rows, frame.cursor.y),
-          typedLine,
+          // The field holds its text until Return, so nothing typed sits after the prompt.
+          typingField ? EMPTY_TYPED_LINE : typedLine,
         )
       : secretPrompt;
   if (atSecretPrompt !== secretPrompt) {
     setSecretPrompt(atSecretPrompt);
     onTyped({ type: "mask", on: atSecretPrompt });
+    // Text never crosses between the password field and the plain one.
+    setDraft("");
   }
   // A new policy object revokes write admission, so only these fences replace it.
   const policyRef = useRef({ readOnly, errorHeld, sessionId: session.id, surface, terminalIndex });
@@ -225,7 +243,6 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   useEffect(() => {
     ctrlActiveRef.current = ctrlActive;
   }, [ctrlActive]);
-  const [composeOpen, setComposeOpen] = useState(false);
 
   const viewOnly = !readOnly && live.state.connected && notOwner;
   // Take control hides the strip first, so the claim resizes the pane once, to the grid without it.
@@ -286,7 +303,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     clearPipeNoticeDismissal();
     manualReconnect();
   }, [clearPipeNoticeDismissal, manualReconnect]);
-  // Explicit sends (toolbar, paste, compose) always report a drop; typed keys only when another window has
+  // Explicit sends (toolbar, paste, the typing field) always report a drop; typed keys only when another window has
   // control or the Daemon is read-only, not while the connection banner already says why.
   const sendDataOrReport = useCallback(
     (data: string) => {
@@ -356,22 +373,15 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     },
     [sendDataOrReport],
   );
-  const submitCompose = useCallback(
-    (text: string, submit: boolean) => {
-      invalidateRetainedImeContext(inputRef.current);
-      const ok = sendPasteOrReport(text, submit);
-      if (ok) onTyped(submit ? { type: "clear" } : { type: "paste", text });
-      return ok;
-    },
-    [sendPasteOrReport],
-  );
   const sendToolbarKeys = useCallback(
     (data: string) => {
+      // As in the field: with text held there, the agent's prompt doesn't hold it, so Tab passes through only empty.
+      if (typingField && data === "\t" && draft) return false;
       const ok = sendDataOrReport(data);
       if (ok) onTyped(typedLineEventForKeys(data));
       return ok;
     },
-    [sendDataOrReport],
+    [sendDataOrReport, typingField, draft],
   );
   const sendToolbarPaste = useCallback(
     (text: string, submit: boolean) => {
@@ -399,17 +409,68 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     if (active) invalidateRetainedImeContext(inputRef.current);
     else if (inputRef.current) resetHiddenInput(inputRef.current);
   }, [secretPrompt, active]);
-  const openCompose = useCallback(() => flushSync(() => setComposeOpen(true)), []);
-  const closeCompose = useCallback((refocusTerminal: boolean) => {
-    // Focus first, inside the tap, so iOS keeps the keyboard up for the terminal.
-    if (refocusTerminal && !policyRef.current.readOnly) inputRef.current?.focus();
-    setComposeOpen(false);
-  }, []);
+  // A sent line puts the keyboard away, as Enter does in the agent's pane; the blur waits out the key event.
+  const socketOpen = live.state.connected;
+  const sendField = useCallback(
+    (text: string) => {
+      // Before the socket opens input would queue, and a tab that turns out not to own the pane drops the queue;
+      // the field keeps its text instead.
+      if (text && !socketOpen) {
+        noteBlocked();
+        return false;
+      }
+      const ok = text ? sendPasteOrReport(text, true) : sendDataOrReport("\r");
+      if (!ok) return false;
+      setDraft("");
+      const field = fieldRef.current;
+      setTimeout(() => {
+        if (field && document.activeElement === field) field.blur();
+      }, 0);
+      return true;
+    },
+    [socketOpen, noteBlocked, sendPasteOrReport, sendDataOrReport],
+  );
+  const sendFieldKey = useCallback(
+    (data: string) => {
+      if (sendDataOrReport(data)) clearCtrl();
+    },
+    [sendDataOrReport, clearCtrl],
+  );
+  const sendFieldChord = useCallback(
+    (char: string) => {
+      const chord = ctrlActiveRef.current ? controlCode(char) : null;
+      if (!chord) return false;
+      if (sendDataOrReport(chord)) clearCtrl();
+      return true;
+    },
+    [sendDataOrReport, clearCtrl],
+  );
+  // App's keyboard proxy holds the keyboard from a Session tap until this view mounts. What it caught goes into
+  // the field, never to the pane, and focus moves to the field, which iOS lets keep the keyboard.
+  useEffect(() => {
+    if (!typingField || !active || !fieldEl) return;
+    const proxy = document.querySelector<HTMLTextAreaElement>("[data-keyboard-proxy]");
+    const unregister = registerMobileKeyboardProxyReceiver((input) => {
+      if (input.inputType === "edit") setDraft((d) => dropCharacters(d, input.deleted) + input.data);
+      else if (input.inputType === "insertFromPaste" && input.data) setDraft((d) => d + input.data);
+      return true;
+    });
+    const take = () => {
+      if (proxy) resetHiddenInput(proxy);
+      fieldEl.focus();
+    };
+    if (proxy && document.activeElement === proxy) take();
+    proxy?.addEventListener("focus", take);
+    return () => {
+      unregister();
+      proxy?.removeEventListener("focus", take);
+    };
+  }, [typingField, active, fieldEl]);
 
   const [trackedSessionId, setTrackedSessionId] = useState(session.id);
   if (session.id !== trackedSessionId) {
     setTrackedSessionId(session.id);
-    setComposeOpen(false);
+    setDraft("");
     setEnsureState("pending");
     setEnsureWarning(null);
     setEnsureError(null);
@@ -433,13 +494,13 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
 
   const focusSelf = useCallback(() => {
     if (policyRef.current.readOnly) return false;
-    const ta = inputRef.current;
+    const ta = (typingField ? fieldRef.current : null) ?? inputRef.current;
     if (ta) {
       ta.focus();
       return true;
     }
     return false;
-  }, []);
+  }, [typingField]);
 
   const ensureRequestRef = useRef<AbortController | null>(null);
   // Policy changes do not erase an already dispatched result. Identity changes and unmounts do.
@@ -566,8 +627,10 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     if (policyRef.current.readOnly) return;
     inputRef.current?.focus();
   }, []);
+  const focusField = useCallback(() => fieldRef.current?.focus(), []);
   const closeKeyboard = useCallback(() => {
     inputRef.current?.blur();
+    fieldRef.current?.blur();
     const focused = document.activeElement;
     if (focused instanceof HTMLElement && focused.matches("[data-keyboard-proxy]")) focused.blur();
   }, []);
@@ -690,6 +753,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
           transientRowHeight={transientRowHeight}
           onTyped={onTyped}
           onProxyFocusChange={onProxyFocusChange}
+          focusTyping={typingField ? focusField : undefined}
           inputDescription={coarse ? `Message ${session.title}` : undefined}
         />
         {!readOnly && coarse && live.state.connected && webSettings.showArrowJoystick && (
@@ -710,18 +774,37 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
       />
 
       {/* Mounted before the socket opens, so the first resize already counts its height. */}
-      {!readOnly && coarse && (
-        <TerminalTypingBar
+      {typingField ? (
+        <TerminalTypingField
           title={session.title}
-          disabled={!live.state.connected}
-          waiting={surface === "agent" && session.status === "Waiting"}
-          keyboardOpen={inputFocused || proxyFocused}
-          typed={typedLine}
-          onOpen={openKeyboard}
+          waiting={session.status === "Waiting"}
+          keyboardOpen={fieldFocused}
+          secret={secretPrompt}
+          value={draft}
+          onChange={setDraft}
+          onSend={sendField}
+          onKey={sendFieldKey}
+          onTabEscape={escapeTabToTakeControl}
+          onCtrlChord={sendFieldChord}
+          fieldRef={setField}
+          onFocusChange={setFieldFocused}
           onClose={closeKeyboard}
-          onCompose={keyRowShown && webSettings.mobileToolbarKeys.includes("compose") ? undefined : openCompose}
           bottomEdge={!keyRowShown}
         />
+      ) : (
+        !readOnly &&
+        coarse && (
+          <TerminalTypingBar
+            title={session.title}
+            disabled={!live.state.connected}
+            waiting={surface === "agent" && session.status === "Waiting"}
+            keyboardOpen={inputFocused || proxyFocused}
+            typed={typedLine}
+            onOpen={openKeyboard}
+            onClose={closeKeyboard}
+            bottomEdge={!keyRowShown}
+          />
+        )
       )}
 
       {keyRowShown && (
@@ -731,25 +814,14 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
           captureWriteAdmission={captureWriteAdmission}
           sendData={sendToolbarKeys}
           sendPaste={sendToolbarPaste}
-          onCompose={openCompose}
-          secretPrompt={typedLine.masked}
-          inputElRef={inputRef}
-          keyboardOpen={inputFocused}
-          compact={!keyboardOpen && !inputFocused}
+          modeLine={surface === "agent" && session.mode_line === true}
+          inputElRef={typingField ? fieldRef : inputRef}
+          keyboardOpen={typingField ? fieldFocused : inputFocused}
+          compact={!keyboardOpen && !inputFocused && !fieldFocused}
           ctrlActive={ctrlActive}
           onCtrlToggle={() => setCtrlActive((v) => !v)}
           onCtrlClear={clearCtrl}
           rowRef={setKeyRowEl}
-        />
-      )}
-
-      {composeOpen && (
-        <TerminalComposeSheet
-          draftKey={`${session.id}:${surface}:${terminalIndex}`}
-          bottomInset={keyboardHeight}
-          readOnly={readOnly}
-          onSubmit={submitCompose}
-          onClose={closeCompose}
         />
       )}
     </div>

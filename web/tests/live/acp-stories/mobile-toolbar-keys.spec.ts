@@ -1,4 +1,5 @@
-// The mobile key row and arrow joystick must put their byte sequences on the live PTY socket.
+// The mobile key row and arrow joystick must put their byte sequences on the live PTY socket, and the agent's typing
+// field sends its text through tmux only on Return.
 
 import { devices, type Page } from "@playwright/test";
 import { spawnSync } from "node:child_process";
@@ -60,7 +61,7 @@ while True:
     localStorage.setItem(
       "aoe-web-settings",
       JSON.stringify({
-        mobileToolbarKeys: ["ctrl", "enter", "ctrl-c", "backspace", "esc", "tab", "compose"],
+        mobileToolbarKeys: ["ctrl", "enter", "ctrl-c", "backspace", "esc", "tab"],
       }),
     );
     const w = window as unknown as WireWindow;
@@ -83,7 +84,7 @@ while True:
   await expect(page.locator("[data-live-content]").first()).toContainText("CTRL_CAPTURE_READY", { timeout: 15_000 });
   const file = join(serve.home, "received.bin");
   const ctrl = page.getByRole("button", { name: "Ctrl", exact: true });
-  const input = page.getByRole("textbox", { name: "Live terminal input", exact: true });
+  const field = page.getByRole("textbox", { name: "Message story-mobile-keys", exact: true });
   let consumed = 0;
   let barriers = 0;
   const received = async () => {
@@ -104,32 +105,26 @@ while True:
   };
 
   await test.step("Ctrl then Enter consumes the modifier without requesting keyboard focus", async () => {
-    await expect(input).not.toBeFocused();
+    await expect(field).not.toBeFocused();
     await ctrl.click();
     await page.getByRole("button", { name: "Enter", exact: true }).click();
-    const latched = await ctrl.getAttribute("aria-pressed");
-    await expect(input).not.toBeFocused();
-    expect(await page.evaluate(() => document.activeElement instanceof HTMLTextAreaElement)).toBe(false);
-    await page.getByRole("button", { name: "Message story-mobile-keys", exact: true }).click();
-    await expect(input).toBeFocused();
-    await page.keyboard.type("c");
-    expect(await received()).toEqual(Buffer.from("\rc"));
-    expect(latched).toBe("false");
+    await expect(ctrl).toHaveAttribute("aria-pressed", "false");
+    await expect(field).not.toBeFocused();
+    expect(await received()).toEqual(Buffer.from("\r"));
   });
-  await test.step("focused typing stays literal after toolbar keys", async () => {
-    for (const latch of [false, true]) {
-      if (latch) await ctrl.click();
-      await page.getByRole("button", { name: "Enter", exact: true }).click();
-      await expect(input).toBeFocused();
-      await page.keyboard.type("c");
-      expect(await received()).toEqual(Buffer.from("\rc"));
-      await expect(ctrl).toHaveAttribute("aria-pressed", "false");
-    }
-    await ctrl.click();
-    await page.getByRole("button", { name: "Ctrl+C interrupt", exact: true }).click();
-    await expect(input).toBeFocused();
+  await test.step("typed text waits in the field; with Ctrl latched a letter goes as the chord", async () => {
+    await field.click();
+    await expect(field).toBeFocused();
     await page.keyboard.type("c");
-    expect(await received()).toEqual(Buffer.from("\x03c"));
+    await page.getByRole("button", { name: "Escape", exact: true }).click();
+    expect(await received(), "the typed letter stayed in the field").toEqual(Buffer.from("\x1b"));
+    await expect(field).toHaveValue("c");
+    await expect(field).toBeFocused();
+    await field.fill("");
+    await ctrl.click();
+    await page.keyboard.type("c");
+    expect(await received()).toEqual(Buffer.from("\x03"));
+    await expect(field).toHaveValue("");
     await expect(ctrl).toHaveAttribute("aria-pressed", "false");
   });
   await test.step("held keys consume Ctrl once and preserve focus", async () => {
@@ -168,21 +163,19 @@ while True:
         await cdp.detach();
       }
     }
-    await expect(input).toBeFocused();
-    await page.keyboard.type("c");
-    const bytes = await received();
-    expect(bytes.at(-1)).toBe(0x63);
-    const repeats = bytes.subarray(0, -1);
+    await expect(field).toBeFocused();
+    const repeats = await received();
     expect(repeats.length).toBeGreaterThanOrEqual(2);
     expect(repeats.every((b) => b === 0x7f)).toBe(true);
     await expect(ctrl).toHaveAttribute("aria-pressed", "false");
   });
 
-  await test.step("compose Insert pastes through tmux into the pane", async () => {
-    await page.getByRole("button", { name: "Compose", exact: true }).click();
-    await page.getByRole("textbox", { name: "Message" }).fill("aoe-compose-marker");
-    await page.getByRole("button", { name: "Insert", exact: true }).click();
-    await expect(page.locator("[data-live-content]").first()).toContainText("aoe-compose-marker", { timeout: 10_000 });
+  await test.step("Return pastes the field's text through tmux into the pane, then Enter", async () => {
+    await field.fill("aoe-field-marker");
+    await field.press("Enter");
+    await expect(page.locator("[data-live-content]").first()).toContainText("aoe-field-marker", { timeout: 10_000 });
+    expect(await received()).toEqual(Buffer.from("aoe-field-marker\r"));
+    await expect(field).toHaveValue("");
   });
 
   await test.step("dragging the joystick up sends Arrow up", async () => {

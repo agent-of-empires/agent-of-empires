@@ -389,10 +389,9 @@
         "web/src/components/PairedTerminal.tsx",
         "web/src/components/MobileTerminalToolbar.tsx",
         "web/src/components/live-terminal/useTerminalInput.ts",
-        "web/src/components/TerminalComposeSheet.tsx",
         "web/src/components/TerminalConnectionBanners.tsx"
       ],
-      "notes": "Deterministic real WebSocket and terminal consumers cover read-only agent, host and container observation, suppressed ensure/claim/resize/input/mouse/restart writes, late open and reconnect after revocation, retained callbacks and proxy refusal, no unsent replay, preserved compose drafts, accepted in-flight ensure results, and fresh writable takeover/paste. Real consumer cases revoke and restore policy while image decoding, dispatched upload responses and toolbar clipboard reads are pending; only fresh gesture admission permits later upload/paste, while dispatched upload receipts remain accepted. API tests also gate decoding before HTTP dispatch. Backend ownership heartbeat fences require the live read-only recheck; these unit cases do not claim physical tmux-lock coverage."
+      "notes": "Deterministic real WebSocket and terminal consumers cover read-only agent, host and container observation, suppressed ensure/claim/resize/input/mouse/restart writes, late open and reconnect after revocation, retained callbacks, proxy refusal and, once writable, proxy edits held in the agent's typing field, no unsent replay, typing-field text kept through revocation, accepted in-flight ensure results, and fresh writable takeover/paste. Real consumer cases revoke and restore policy while image decoding, dispatched upload responses and toolbar clipboard reads are pending; only fresh gesture admission permits later upload/paste, while dispatched upload receipts remain accepted. API tests also gate decoding before HTTP dispatch. Backend ownership heartbeat fences require the live read-only recheck; these unit cases do not claim physical tmux-lock coverage."
     },
     {
       "id": "terminal.live-grid-transport",
@@ -520,16 +519,12 @@
       ]
     },
     {
-      "id": "terminal.compose-and-keys",
+      "id": "terminal.key-row",
       "kind": "mocked-playwright",
       "risk": "high",
       "specs": [
-        "tests/live-terminal-compose.spec.ts",
-        "src/components/__tests__/TerminalComposeSheet.test.tsx",
-        "src/components/__tests__/LiveTerminalView.compose.test.tsx",
-        "src/components/__tests__/LiveTerminalView.keyboardResume.test.tsx",
+        "tests/live-terminal-key-row.spec.ts",
         "src/components/__tests__/MobileTerminalToolbar.test.tsx",
-        "src/components/__tests__/TerminalTypingBar.test.tsx",
         "src/components/__tests__/ArrowJoystick.test.tsx",
         "src/components/settings/__tests__/MobileKeysSettings.test.tsx",
         "tests/live-terminal-forward-scrollbar.spec.ts",
@@ -540,7 +535,6 @@
       "components": [
         "web/src/components/live-terminal/ForwardScrollbar.tsx",
         "web/src/lib/forwardScrollbar.ts",
-        "web/src/components/TerminalComposeSheet.tsx",
         "web/src/components/LiveTerminalView.tsx",
         "web/src/components/MobileTerminalToolbar.tsx",
         "web/src/components/ArrowJoystick.tsx",
@@ -548,10 +542,9 @@
         "web/src/components/TerminalSettings.tsx",
         "web/src/hooks/useHoldRepeat.ts",
         "web/src/lib/terminalToolbarKeys.ts",
-        "web/src/lib/arrowJoystick.ts",
-        "web/src/components/TerminalTypingBar.tsx"
+        "web/src/lib/arrowJoystick.ts"
       ],
-      "notes": "Compose opens from a button beside the typing bar, with the keyboard open or closed; the default key row no longer has a Compose key. A row that adds the key leaves the bar without one while the row is shown; with Key bar on Only with keyboard and the row hidden, the bar keeps its button. The bar's button is hidden before the socket opens and at a password prompt, where a row's Compose key is disabled. A row stored before the default changed that still equals the old default follows the new one, once."
+      "notes": "The phone key row's default is Esc, Tab, ⇧Tab, ⏎, Ctrl and fits one line; an eight-key row still doesn't scroll. ⇧Tab hides for an agent whose manifest declares a mode line (`mode_line` on the Session), since its own mode line cycles the mode. Holding Tab sends Shift+Tab once, and that press's own click sends no Tab, while a click-only activation (keyboard, assistive tech) always sends Tab, during the hold or after it. Before the socket opens the keys are disabled and a hold on Tab arms nothing. There is no Compose: the agent's typing bar is the text field (terminal.typing-bar). Paste left the default row and stays addable. A row stored before the default changed that still equals an old default follows the new one, once, and a stored Compose key is dropped. #6561."
     },
     {
       "id": "terminal.arrow-joystick-gesture",
@@ -573,7 +566,7 @@
       "id": "terminal.arrow-joystick-placement-browser",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["tests/live-terminal-compose.spec.ts"],
+      "specs": ["tests/live-terminal-key-row.spec.ts"],
       "components": ["web/src/components/ArrowJoystick.tsx"],
       "notes": "On a touch phone viewport, a long-press and drag to the lower left lands the pad on the left edge, inside the terminal area and clear of the key bar and control strip, and a fresh load puts it back there."
     },
@@ -1749,7 +1742,6 @@
       "components": [
         "web/src/components/AboutModal.tsx",
         "web/src/components/ContextMenu.tsx",
-        "web/src/components/TerminalComposeSheet.tsx",
         "web/src/components/acp/BackgroundShells.tsx",
         "web/src/components/acp/PlanModal.tsx",
         "web/src/components/acp/SwitchAccountModal.tsx",
@@ -5665,7 +5657,8 @@
       "kind": "live-playwright",
       "risk": "high",
       "specs": ["tests/live/acp-stories/mobile-toolbar-keys.spec.ts"],
-      "components": ["web/src/components/MobileTerminalToolbar.tsx"]
+      "components": ["web/src/components/MobileTerminalToolbar.tsx", "web/src/components/TerminalTypingField.tsx"],
+      "notes": "Against a real pane: key row and joystick bytes reach the PTY, Ctrl latches once, text typed in the agent's field waits there (a latched Ctrl sends the letter as the chord), and Return pastes the text through tmux followed by Enter."
     },
     {
       "id": "story.mobile-toolbar-ctrl-modifier",
@@ -6873,7 +6866,9 @@
       "specs": [
         "tests/terminal-typing-bar.spec.ts",
         "tests/mobile-keyboard.spec.ts",
+        "src/components/__tests__/LiveTerminalView.typingField.test.tsx",
         "src/components/__tests__/LiveTerminalView.keyboardResume.test.tsx",
+        "src/components/__tests__/LiveTerminalView.restart.test.tsx",
         "src/components/__tests__/TerminalTypingBar.test.tsx",
         "src/components/live-terminal/useTerminalInput.test.ts",
         "src/lib/__tests__/typedLine.test.ts",
@@ -6881,12 +6876,13 @@
       ],
       "components": [
         "web/src/components/TerminalTypingBar.tsx",
+        "web/src/components/TerminalTypingField.tsx",
         "web/src/components/LiveTerminalView.tsx",
         "web/src/components/live-terminal/useTerminalInput.ts",
         "web/src/lib/typedLine.ts",
         "web/src/lib/secretPrompt.ts"
       ],
-      "notes": "On a phone, a 44px 'Message <Session>' bar above the key bar replaces the keyboard button: a tap opens the keyboard inside the gesture, and a Close keyboard button shows while it's up. While the Agent waits it reads 'Reply to <Session>' with an amber outline and never opens the keyboard by itself. It and the key row are there, disabled, before the socket opens, so tmux's first size leaves room for both. While the keyboard is up the bar shows the line typed so far, which Enter, a special key, closing the keyboard or another window taking control clears. At a password prompt ending at the cursor (sudo, ssh and its key passphrases, git over HTTPS, curl, OpenSSL, passwd, su, gpg, verification codes), including one soft-wrapped over rows, it shows that typing is hidden, keeps nothing typed, and the hidden inputs drop it when the prompt ends; a typed line that itself ends in 'password:' isn't taken for a prompt. With no key row below it (an empty key list), the bar keeps the row's gap above the screen edge plus the home-indicator inset. A Compose button beside it opens the compose sheet (see terminal.compose-and-keys). #6433, #6470, #6446."
+      "notes": "On a phone the agent pane's 44px typing bar is a text field ('Message <Session>', Send on the keyboard's return key). Text stays in it until Return sends the text and Enter as one paste; Return on an empty field sends Enter; Shift+Return adds a line; a sent line puts the keyboard away; a refused send, before the socket opens or while view only, keeps the text. Tab passes through only on an empty field (from the keyboard or the key row), Shift+Tab always, and during a blocked key's hold Tab reaches Take control. A tap on the pane and App's keyboard proxy both hand focus to the field, and what the proxy caught before it mounted goes into the field, never to the pane. While the Agent waits it reads 'Reply to <Session>' with an amber outline and never takes focus by itself; a chevron closes the keyboard. At a password prompt ending at the cursor it becomes a password field (no autocorrect, nothing learned), keeping focus, and no text crosses between the two fields. A paired shell keeps the per-key bar, since a held line would break vim, less and y/n: it shows the line typed so far, which Enter, a special key, closing the keyboard or another window taking control clears, and at a password prompt (including one soft-wrapped over rows) it shows that typing is hidden and keeps nothing typed. Either bar and the key row are there before the socket opens, the keys disabled, so tmux's first size leaves room for both; with no key row below it (an empty key list) the bar keeps the row's gap above the screen edge plus the home-indicator inset. #6433, #6470, #6446, #6561."
     },
     {
       "id": "terminal.key-bar-visibility",
@@ -6902,7 +6898,8 @@
         "web/src/components/SettingsView.tsx",
         "web/src/components/LiveTerminalView.tsx",
         "web/src/components/TerminalTypingBar.tsx",
-        "web/src/lib/mobileKeyBar.ts"
+        "web/src/lib/mobileKeyBar.ts",
+        "web/src/components/TerminalTypingField.tsx"
       ],
       "notes": "Settings › Terminal › Key bar, the Daemon's web.mobile_key_bar for every browser: Always (default, the compact row stays with the keyboard closed) or Only with keyboard (the row shows while the keyboard is up, and on the tap before it reports; once it has opened, closing it hides the row even if the input keeps focus). The typing bar stays either way, and with no key row below it, it keeps the row's gap above the screen edge plus the home-indicator inset. #6435."
     },

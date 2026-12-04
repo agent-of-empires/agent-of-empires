@@ -8,6 +8,7 @@ import { HOLD_REPEAT_DELAY_MS, HOLD_REPEAT_INTERVAL_MS } from "../../hooks/useHo
 import {
   DEFAULT_TOOLBAR_KEYS,
   MAX_TOOLBAR_KEYS,
+  TAB_LONG_PRESS_MS,
   TOOLBAR_KEY_CATALOG,
   type ToolbarKeyId,
 } from "../../lib/terminalToolbarKeys";
@@ -29,13 +30,12 @@ function renderToolbar(
     inputEl?: HTMLTextAreaElement | null;
     keyboardOpen?: boolean;
     compact?: boolean;
-    secretPrompt?: boolean;
+    modeLine?: boolean;
     disabled?: boolean;
   } = {},
 ) {
   const sendData = vi.fn<(data: string) => boolean>(() => true);
   const sendPaste = vi.fn<(text: string, submit: boolean) => boolean>(() => true);
-  const onCompose = vi.fn();
   const onCtrlToggle = vi.fn();
   const toolbar = (disabled: boolean | undefined) => (
     <MobileTerminalToolbar
@@ -43,8 +43,7 @@ function renderToolbar(
       keys={opts.keys ?? TOOLBAR_KEY_CATALOG.map((k) => k.id)}
       sendData={sendData}
       sendPaste={sendPaste}
-      onCompose={onCompose}
-      secretPrompt={opts.secretPrompt}
+      modeLine={opts.modeLine}
       inputElRef={{ current: opts.inputEl ?? null }}
       keyboardOpen={opts.keyboardOpen ?? false}
       compact={opts.compact ?? false}
@@ -57,18 +56,19 @@ function renderToolbar(
   const result = render(toolbar(opts.disabled));
   const enable = () => result.rerender(toolbar(false));
   const disable = () => result.rerender(toolbar(true));
-  return { ...result, sendData, sendPaste, onCompose, onCtrlToggle, enable, disable };
+  return { ...result, sendData, sendPaste, onCtrlToggle, enable, disable };
 }
 
 describe("MobileTerminalToolbar keys", () => {
-  it("renders the configured keys in order, and nothing for an empty row", () => {
+  it("renders the configured keys in order, Shift+Tab only without the agent's mode line, and nothing for an empty row", () => {
+    const labels = () => screen.getAllByRole("button").map((b) => b.getAttribute("aria-label"));
     renderToolbar({ keys: DEFAULT_TOOLBAR_KEYS });
-    expect(screen.getAllByRole("button").map((b) => b.getAttribute("aria-label"))).toEqual([
-      "Escape",
-      "Tab",
-      "Ctrl",
-      "Paste from clipboard",
-    ]);
+    expect(labels()).toEqual(["Escape", "Tab", "Shift+Tab", "Enter", "Ctrl"]);
+    cleanup();
+    renderToolbar({ keys: DEFAULT_TOOLBAR_KEYS, modeLine: true });
+    expect(labels(), "with a mode line").toEqual(["Escape", "Tab", "Enter", "Ctrl"]);
+    cleanup();
+    expect(renderToolbar({ keys: ["shift-tab"], modeLine: true }).container.firstChild, "only Shift+Tab").toBeNull();
     cleanup();
     renderToolbar({ keys: ["enter", "esc"] });
     expect(screen.getAllByRole("button").map((b) => b.getAttribute("aria-label"))).toEqual(["Enter", "Escape"]);
@@ -76,12 +76,36 @@ describe("MobileTerminalToolbar keys", () => {
     expect(renderToolbar({ keys: [] }).container.firstChild).toBeNull();
   });
 
-  it("disables the Compose key at a password prompt", () => {
-    const { onCompose } = renderToolbar({ keys: ["compose"], secretPrompt: true });
-    const compose = screen.getByRole("button", { name: "Compose" });
-    expect(compose).toHaveProperty("disabled", true);
-    fireEvent.click(compose);
-    expect(onCompose).not.toHaveBeenCalled();
+  // A pointer gesture's click has detail 1; a keyboard or assistive-tech activation has 0 and always sends Tab.
+  it.each([
+    { case: "a tap", steps: ["down", "up", "click"], sent: ["\t"] },
+    { case: "a hold", steps: ["down", "hold", "up", "click"], sent: ["\x1b[Z"] },
+    { case: "a hold the browser cancels", steps: ["down", "hold", "cancel"], sent: ["\x1b[Z"] },
+    { case: "a touch the browser cancels", steps: ["down", "cancel"], sent: [] },
+    {
+      case: "a click-only activation after a hold that ended with no click",
+      steps: ["down", "hold", "up", "invoke"],
+      sent: ["\x1b[Z", "\t"],
+    },
+    {
+      case: "a click-only activation during a hold",
+      steps: ["down", "hold", "invoke", "up", "click"],
+      sent: ["\x1b[Z", "\t"],
+    },
+  ])("Tab sends Tab on a tap and Shift+Tab once held: $case", ({ steps, sent }) => {
+    vi.useFakeTimers();
+    const { sendData } = renderToolbar({ keys: ["tab"] });
+    const tab = screen.getByRole("button", { name: "Tab" });
+    for (const step of steps) {
+      if (step === "down") fireEvent.pointerDown(tab);
+      else if (step === "hold") act(() => vi.advanceTimersByTime(TAB_LONG_PRESS_MS));
+      else if (step === "up") fireEvent.pointerUp(tab);
+      else if (step === "cancel") fireEvent.pointerCancel(tab);
+      else if (step === "click") fireEvent.click(tab, { detail: 1 });
+      else fireEvent.click(tab);
+    }
+    act(() => vi.advanceTimersByTime(TAB_LONG_PRESS_MS * 2));
+    expect(sendData.mock.calls.map(([d]) => d)).toEqual(sent);
   });
 
   it("ends the compact row with Enter unless the row already has it or is full", () => {
@@ -168,46 +192,28 @@ describe("MobileTerminalToolbar paste", () => {
       getType: async () => new Blob(["line 1\nline 2"], { type: "text/plain" }),
     };
     Object.defineProperty(navigator, "clipboard", { value: { read: async () => [item] }, configurable: true });
-    const { sendData, sendPaste, onCompose } = renderToolbar({ keyboardOpen: true });
+    const { sendData, sendPaste } = renderToolbar({ keyboardOpen: true });
 
     fireEvent.click(screen.getByLabelText("Paste from clipboard"));
     await waitFor(() => expect(sendPaste).toHaveBeenCalledWith("line 1\nline 2", false));
     expect(sendData).not.toHaveBeenCalled();
-    expect(onCompose).not.toHaveBeenCalled();
   });
 
-  it("opens the compose sheet when the clipboard read is refused", async () => {
-    secureContext(true);
-    Object.defineProperty(navigator, "clipboard", {
-      value: { read: async () => Promise.reject(new Error("denied")) },
-      configurable: true,
-    });
-    const { sendPaste, onCompose } = renderToolbar();
-
-    fireEvent.click(screen.getByLabelText("Paste from clipboard"));
-    await waitFor(() => expect(onCompose).toHaveBeenCalledTimes(1));
-    expect(sendPaste).not.toHaveBeenCalled();
-  });
-
-  it("on a plain-HTTP origin pastes through execCommand into the focused input, else opens compose", async () => {
+  it("on a plain-HTTP origin pastes through execCommand into the focused input", async () => {
     secureContext(false);
     const editable = document.createElement("textarea");
     document.body.appendChild(editable);
     editable.focus();
 
-    for (const [granted, composes] of [
-      [true, 0],
-      [false, 1],
-    ] as const) {
+    for (const granted of [true, false]) {
       const execCommand = vi.fn(() => granted);
       Object.defineProperty(document, "execCommand", { value: execCommand, configurable: true });
-      const { sendData, sendPaste, onCompose, unmount } = renderToolbar({ keyboardOpen: true });
+      const { sendData, sendPaste, unmount } = renderToolbar({ keyboardOpen: true });
       fireEvent.click(screen.getByLabelText("Paste from clipboard"));
       await waitFor(() => expect(execCommand).toHaveBeenCalledWith("paste"));
       // The focused input's own paste handler sends; the toolbar never does.
       expect(sendData).not.toHaveBeenCalled();
       expect(sendPaste).not.toHaveBeenCalled();
-      expect(onCompose).toHaveBeenCalledTimes(composes);
       unmount();
     }
     document.body.removeChild(editable);
@@ -222,7 +228,6 @@ function CtrlLatchHarness({ sendData }: { sendData: (data: string) => boolean })
       keys={["ctrl", "ctrl-c", "enter", "backspace"]}
       sendData={sendData}
       sendPaste={vi.fn()}
-      onCompose={vi.fn()}
       inputElRef={{ current: null }}
       keyboardOpen={false}
       compact={false}
@@ -280,14 +285,14 @@ describe("MobileTerminalToolbar Ctrl latch", () => {
 });
 
 describe("MobileTerminalToolbar before the socket opens", () => {
-  it("while disabled no key sends, pastes, composes, latches Ctrl or repeats, and each acts once enabled", async () => {
+  it("while disabled no key sends, pastes, latches Ctrl, repeats or long-presses, and each acts once enabled", async () => {
     vi.useFakeTimers();
     secureContext(true);
     Object.defineProperty(navigator, "clipboard", {
       value: { readText: () => Promise.resolve("x") },
       configurable: true,
     });
-    const { sendData, sendPaste, onCompose, onCtrlToggle, enable } = renderToolbar({ disabled: true });
+    const { sendData, sendPaste, onCtrlToggle, enable } = renderToolbar({ disabled: true });
     const keys = screen.getAllByRole("button");
     expect(keys.every((k) => (k as HTMLButtonElement).disabled)).toBe(true);
     for (const key of keys) fireEvent.click(key);
@@ -295,21 +300,32 @@ describe("MobileTerminalToolbar before the socket opens", () => {
     fireEvent.pointerDown(screen.getByRole("button", { name: "Backspace" }));
     act(() => vi.advanceTimersByTime(HOLD_REPEAT_DELAY_MS + 3 * HOLD_REPEAT_INTERVAL_MS));
     fireEvent.pointerUp(screen.getByRole("button", { name: "Backspace" }));
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Tab" }));
+    act(() => vi.advanceTimersByTime(TAB_LONG_PRESS_MS));
+    fireEvent.pointerUp(screen.getByRole("button", { name: "Tab" }));
     await act(async () => {});
-    const calls = () => [sendData, sendPaste, onCompose, onCtrlToggle].map((f) => f.mock.calls.length);
-    expect(calls(), "disabled: send, paste, compose, ctrl").toEqual([0, 0, 0, 0]);
+    const calls = () => [sendData, sendPaste, onCtrlToggle].map((f) => f.mock.calls.length);
+    expect(calls(), "disabled: send, paste, ctrl").toEqual([0, 0, 0]);
 
     enable();
     fireEvent.click(screen.getByRole("button", { name: "Escape" }));
-    fireEvent.click(screen.getByRole("button", { name: "Compose" }));
     fireEvent.click(screen.getByRole("button", { name: "Ctrl" }));
     fireEvent.pointerDown(screen.getByRole("button", { name: "Backspace" }));
     act(() => vi.advanceTimersByTime(HOLD_REPEAT_DELAY_MS + HOLD_REPEAT_INTERVAL_MS));
     expect(sendData.mock.calls.length, "enabled: Escape and the held Backspace send").toBeGreaterThanOrEqual(2);
-    expect(
-      [onCompose, onCtrlToggle].map((f) => f.mock.calls.length),
-      "enabled: compose, ctrl",
-    ).toEqual([1, 1]);
+    expect(onCtrlToggle.mock.calls.length, "enabled: ctrl").toBe(1);
+  });
+
+  it("a Tab hold the row's going disabled cuts short sends nothing, then or on its release", () => {
+    vi.useFakeTimers();
+    const { sendData, disable, enable } = renderToolbar({ keys: ["tab"] });
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Tab" }));
+    disable();
+    act(() => vi.advanceTimersByTime(TAB_LONG_PRESS_MS * 2));
+    enable();
+    fireEvent.pointerUp(screen.getByRole("button", { name: "Tab" }));
+    fireEvent.click(screen.getByRole("button", { name: "Tab" }), { detail: 1 });
+    expect(sendData).not.toHaveBeenCalled();
   });
 
   it("a hold never outlives a disabled spell, and the next tap or keyboard press sends once", () => {

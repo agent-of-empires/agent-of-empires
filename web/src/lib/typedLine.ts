@@ -35,7 +35,7 @@ function regionalIndicatorRunStart(text: string, at: number): number {
 /** Drops the last `count` characters as the hidden input counts them (grapheme clusters), segmenting only the tail
  *  so a long paste isn't re-split on every keystroke. A window's first boundary may fall inside a cluster, so it is
  *  never used as a cut unless the window reaches the start. */
-function dropCharacters(text: string, count: number): string {
+export function dropCharacters(text: string, count: number): string {
   if (count <= 0) return text;
   for (let size = Math.min(text.length, count * 8 + 16); ; size = Math.min(text.length, size * 2)) {
     const start = regionalIndicatorRunStart(text, text.length - size);

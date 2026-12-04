@@ -223,7 +223,7 @@ test.describe("Cmd/Ctrl+` mobile", () => {
     await page.keyboard.press("ControlOrMeta+`");
     await expect.poll(() => focusedKind(page)).toBe("paired");
   });
-  test("Ctrl+Q returns from the mobile keyboard proxy without sending a terminal control byte", async ({ page }) => {
+  test("Ctrl+Q returns from the agent's typing field without sending a terminal control byte", async ({ page }) => {
     const terminal = await mockTerminalApis(page);
     await openPanelsByDefault(page);
     await page.goto("/");
@@ -232,12 +232,10 @@ test.describe("Cmd/Ctrl+` mobile", () => {
 
     const sidebar = page.getByRole("navigation", { name: "Sessions sidebar" });
     await expect(sidebar).toBeHidden();
-    const proxy = page.locator("[data-keyboard-proxy]");
-    await expect(proxy).toHaveAttribute("data-session-input", "");
-    await proxy.focus();
-    await expect(proxy).toBeFocused();
-    await page.keyboard.press("Control+a");
-    await expect.poll(() => terminal.liveInput.some((input) => input.equals(Buffer.from([0x01])))).toBe(true);
+    // App's proxy hands focus to the field, which sits in the agent pane, so Ctrl+Q is a shortcut there too.
+    await page.locator("[data-keyboard-proxy]").focus();
+    const field = page.getByRole("textbox", { name: "Message pinch-test", exact: true });
+    await expect(field).toBeFocused();
 
     await page.keyboard.press("Control+q");
     await expect(sidebar.locator("[data-active-session-row]")).toBeFocused();

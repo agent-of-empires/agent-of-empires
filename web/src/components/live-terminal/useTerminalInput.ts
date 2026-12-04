@@ -33,6 +33,7 @@ export function useTerminalInput({
   onSubmit,
   onTyped,
   onProxyFocusChange,
+  bindKeyboardProxy = true,
 }: {
   active: boolean;
   inputRef: RefObject<HTMLTextAreaElement | null>;
@@ -51,6 +52,8 @@ export function useTerminalInput({
   onTyped?: (event: TypedLineEvent) => void;
   /** App's keyboard proxy gained or lost focus while this terminal receives its input. */
   onProxyFocusChange?: (focused: boolean) => void;
+  /** Whether App's keyboard proxy types into this terminal; off when another field takes it. */
+  bindKeyboardProxy?: boolean;
 }) {
   const composingRef = useRef(false);
   const activeRef = useRef(active);
@@ -233,7 +236,7 @@ export function useTerminalInput({
 
   // App's persistent keyboard proxy keeps focus after a session tap on iOS, so its native events are handled directly.
   useEffect(() => {
-    if (!active) return;
+    if (!active || !bindKeyboardProxy) return;
     const proxy = document.querySelector<HTMLTextAreaElement>("[data-keyboard-proxy]");
     if (!proxy) return;
     // Before the receiver takes queued edits: reporting focus clears the bar, which must not drop them.
@@ -258,6 +261,7 @@ export function useTerminalInput({
     };
   }, [
     active,
+    bindKeyboardProxy,
     onKeyDownCapture,
     onKeyDown,
     handleProxyInput,

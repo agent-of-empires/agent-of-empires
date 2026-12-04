@@ -24,6 +24,9 @@ function textBytes(handle: MockHandle, start: number) {
 const INPUT = 'textarea[aria-label="Live terminal input"]';
 // App's persistent focus proxy, which survives a session switch.
 const PROXY = "textarea[data-keyboard-proxy]";
+// The agent's typing field takes the proxy over, so per-key proxy typing is a paired shell's.
+const SHELL_INPUT = `[data-term="paired"] ${INPUT}`;
+const FIELD = "[data-terminal-typing-field]";
 
 async function softKey(
   page: Page,
@@ -190,9 +193,11 @@ test.describe("Live terminal IME syllable rewrite", () => {
   test("refused composition commits cannot seed the next rewrite", async ({ page }) => {
     const handle = await mockTerminalApis(page);
     await openSession(page, handle);
-    for (const selector of [INPUT, PROXY]) {
+    await pickPhoneView(page, "Terminal");
+    await expect(page.locator('[data-term="paired"]')).toBeVisible();
+    for (const selector of [SHELL_INPUT, PROXY]) {
       const start = handle.liveMessages.length;
-      await page.locator('button[aria-label="Ctrl"]').click();
+      await page.locator('[data-term="paired"] button[aria-label="Ctrl"]').click();
       await page.locator(selector).evaluate((element) => {
         const input = element as HTMLTextAreaElement;
         input.focus();
@@ -208,7 +213,9 @@ test.describe("Live terminal IME syllable rewrite", () => {
     }
   });
 
-  test("only the visible mobile surface owns proxy input after a round trip", async ({ page }) => {
+  test("only the visible mobile surface owns proxy input after a round trip, the agent's in its typing field", async ({
+    page,
+  }) => {
     const writes: Record<string, string> = {};
     const handle = await mockTerminalApis(page, {
       onLiveMessage: (url, message) => {
@@ -226,17 +233,12 @@ test.describe("Live terminal IME syllable rewrite", () => {
     await pickPhoneView(page, "Agent");
     expect(await valueOf(page, PROXY)).toBe(S);
     await softKey(page, "insertText", "ㄴ", PROXY);
-    await page.locator(PROXY).dispatchEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
-    await expect
-      .poll(() => writes)
-      .toEqual({
-        "/sessions/pinch-test/live-ws": "ㅎㄴ\r",
-        "/sessions/pinch-test/terminal/live-ws": "ㅏ",
-      });
+    await expect.poll(() => valueOf(page, FIELD)).toMatch(/ㄴ$/);
+    await expect.poll(() => writes).toEqual({ "/sessions/pinch-test/terminal/live-ws": "ㅏ" });
     await expect(page.locator('[data-term="paired"]')).toHaveCount(1);
   });
 
-  test("a hidden paired terminal upload preserves the agent proxy", async ({ page }) => {
+  test("a hidden paired terminal upload leaves the agent's typing field alone", async ({ page }) => {
     const writes: Record<string, string> = {};
     const handle = await mockTerminalApis(page, {
       pendingPaste: true,
@@ -263,9 +265,7 @@ test.describe("Live terminal IME syllable rewrite", () => {
       .poll(() => writes["/sessions/pinch-test/terminal/live-ws"])
       .toBe("ㄱ\x1b[200~ /tmp/paste/shot.png \x1b[201~");
     expect(await valueOf(page, pairedInput)).toBe(S);
-    expect(await valueOf(page, PROXY)).toBe(S + "ㅎ");
-    await softKey(page, "deleteContentBackward", null, PROXY);
-    await softKey(page, "insertText", "하", PROXY);
-    await expect.poll(() => writes["/sessions/pinch-test/live-ws"]).toBe("ㅎ\x7f하");
+    await expect.poll(() => valueOf(page, FIELD)).toBe("ㅎ");
+    expect(writes["/sessions/pinch-test/live-ws"]).toBeUndefined();
   });
 });

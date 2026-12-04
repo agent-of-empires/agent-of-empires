@@ -109,6 +109,9 @@ export interface MobileLiveTerminalProps {
   onTyped?: (event: TypedLineEvent) => void;
   /** App's keyboard proxy holds focus for this terminal, as auto-open leaves it after a Session tap. */
   onProxyFocusChange?: (focused: boolean) => void;
+  /** Where a tap on the pane puts focus instead of the hidden input, such as the agent's typing field. It also
+   *  takes App's keyboard proxy, so the hidden input then only serves a hardware keyboard on the pane. */
+  focusTyping?: () => void;
   /** Names where typing goes, since the typing bar shows the typed text instead while the keyboard is open. */
   inputDescription?: string;
 }
@@ -166,6 +169,7 @@ export function MobileLiveTerminal({
   transientRowHeight = 0,
   onTyped,
   onProxyFocusChange,
+  focusTyping,
   inputDescription,
 }: MobileLiveTerminalProps) {
   const inputDescriptionId = useId();
@@ -405,8 +409,9 @@ export function MobileLiveTerminal({
     if (document.activeElement === inputRef.current) return;
     const sel = window.getSelection();
     if (sel && !sel.isCollapsed) return;
-    inputRef.current?.focus();
-  }, [inputRef, readOnly]);
+    if (focusTyping) focusTyping();
+    else inputRef.current?.focus();
+  }, [inputRef, readOnly, focusTyping]);
 
   // A viewport point as a 1-based pane-0 cell, measured from the (possibly bottom-aligned) rendered content.
   const pointerCell = useCallback(
@@ -760,6 +765,7 @@ export function MobileLiveTerminal({
     onSubmit: chatStyle && coarse && keyboardOpen ? dismissSoftKeyboard : undefined,
     onTyped,
     onProxyFocusChange,
+    bindKeyboardProxy: !focusTyping,
   });
 
   const cursorRow = connected && !reading ? live.row : -1;

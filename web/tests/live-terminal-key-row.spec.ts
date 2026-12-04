@@ -1,73 +1,12 @@
 import { test, expect, observeFor } from "./helpers/mockedTest";
-import type { MockHandle } from "./helpers/terminal-mocks";
 import { openLiveTerminal } from "./helpers/liveTerminal";
 import { clickSidebarSession, openMobileSidebar } from "./helpers/sidebar";
 import { seedSettings } from "./helpers/terminal-mocks";
 import { iPhone13 } from "./helpers/viewports";
+import { TAB_LONG_PRESS_MS } from "../src/lib/terminalToolbarKeys";
 
-const pastes = (handle: MockHandle) =>
-  handle.liveMessages.flatMap((message) => {
-    try {
-      const parsed = JSON.parse(message.toString()) as { type?: string };
-      return parsed.type === "paste" ? [parsed] : [];
-    } catch {
-      return [];
-    }
-  });
-
-test.describe("Live terminal mobile controls", () => {
+test.describe("Live terminal key row on a phone", () => {
   test.use(iPhone13);
-
-  test("the sheet clears the home indicator, typing stays in it, and Send pastes once and drops focus", async ({
-    page,
-  }) => {
-    const cdp = await page.context().newCDPSession(page);
-    await cdp.send("Emulation.setSafeAreaInsetsOverride" as never, { insets: { bottom: 34 } } as never);
-    const handle = await openLiveTerminal(page, { mobile: true });
-    const typedBefore = handle.liveInput.length;
-
-    await page.getByRole("button", { name: "Compose" }).tap();
-    const message = page.getByRole("textbox", { name: "Message" });
-    await expect(message).toBeFocused();
-    const sheet = page.getByRole("dialog", { name: "Compose" });
-    expect(await sheet.evaluate((el) => innerHeight - el.getBoundingClientRect().bottom)).toBe(34);
-    await page.keyboard.type("first line");
-    await page.keyboard.press("Enter");
-    await page.keyboard.type("second");
-    await page.getByRole("button", { name: "Send" }).tap();
-
-    await expect(sheet).toHaveCount(0);
-    await expect(page.getByLabel("Live terminal input")).not.toBeFocused();
-    expect(await page.evaluate(() => document.activeElement === document.body)).toBe(true);
-    await expect.poll(() => pastes(handle)).toEqual([{ type: "paste", text: "first line\nsecond", submit: true }]);
-    expect(handle.liveInput.length).toBe(typedBefore);
-  });
-
-  test("with the keyboard up, the bar's Compose moves typing into the sheet", async ({ page }) => {
-    await openLiveTerminal(page, { mobile: true });
-    await page.getByRole("button", { name: "Message pinch-test", exact: true }).tap();
-    await expect(page.getByLabel("Live terminal input")).toBeFocused();
-
-    await page.getByRole("button", { name: "Compose" }).tap();
-    await expect(page.getByRole("textbox", { name: "Message" })).toBeFocused();
-  });
-
-  for (const chord of ["Control+Enter", "Meta+Enter"]) {
-    test(`${chord} pastes once and hands focus to the terminal`, async ({ page }) => {
-      const handle = await openLiveTerminal(page, { mobile: true });
-      const typedBefore = handle.liveInput.length;
-
-      await page.getByRole("button", { name: "Compose" }).tap();
-      await expect(page.getByRole("textbox", { name: "Message" })).toBeFocused();
-      await page.keyboard.type("go");
-      await page.keyboard.press(chord);
-
-      await expect(page.getByRole("dialog", { name: "Compose" })).toHaveCount(0);
-      await expect(page.getByLabel("Live terminal input")).toBeFocused();
-      await expect.poll(() => pastes(handle)).toEqual([{ type: "paste", text: "go", submit: true }]);
-      expect(handle.liveInput.length).toBe(typedBefore);
-    });
-  }
 
   test("Enter sends the line and puts the soft keyboard away; Shift+Enter keeps it up", async ({ page }) => {
     const handle = await openLiveTerminal(page, { mobile: true });
@@ -89,29 +28,40 @@ test.describe("Live terminal mobile controls", () => {
     await expect(input).not.toBeFocused();
   });
 
-  test("the default key row fits one line, and an eight-key row still does not scroll", async ({ page }) => {
+  test("the default key row fits one line with no Compose anywhere, and an eight-key row still does not scroll", async ({
+    page,
+  }) => {
     const handle = await openLiveTerminal(page, { mobile: true });
-    const row = ["Escape", "Tab", "Ctrl", "Paste from clipboard"];
-    for (const name of [...row, "Enter"]) await expect(page.getByRole("button", { name, exact: true })).toBeVisible();
-    // Compose sits in the typing bar, not the row.
-    await expect(page.locator("[data-terminal-toolbar]").getByRole("button", { name: "Compose" })).toHaveCount(0);
-    await expect(page.locator("[data-terminal-typing-bar]").getByRole("button", { name: "Compose" })).toBeVisible();
+    const row = ["Escape", "Tab", "Shift+Tab", "Enter", "Ctrl"];
+    const toolbar = page.locator("[data-terminal-toolbar]");
+    expect(
+      await toolbar.getByRole("button").evaluateAll((keys) => keys.map((k) => k.getAttribute("aria-label"))),
+    ).toEqual(row);
+    await expect(page.getByRole("button", { name: "Compose" })).toHaveCount(0);
     await page.getByRole("button", { name: "Tab", exact: true }).tap();
     await expect.poll(() => handle.liveInput.map((b) => b.toString())).toContain("\t");
 
     await seedSettings(page, {
-      mobileToolbarKeys: ["esc", "tab", "shift-tab", "ctrl", "backspace", "enter", "paste", "compose"],
+      mobileToolbarKeys: ["esc", "tab", "shift-tab", "ctrl", "backspace", "enter", "paste", "up"],
     });
     await page.reload();
     await openMobileSidebar(page);
     await clickSidebarSession(page, "pinch-test");
     const enter = page.getByRole("button", { name: "Enter", exact: true });
     await expect(enter).toBeVisible();
-    // A row with its own Compose key leaves the bar without one.
-    await expect(page.getByRole("button", { name: "Compose", exact: true })).toHaveCount(1);
-    await expect(page.locator("[data-terminal-typing-bar]").getByRole("button", { name: "Compose" })).toHaveCount(0);
     expect((await enter.boundingBox())!.width).toBeGreaterThanOrEqual(40);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  });
+
+  test("holding Tab sends Shift+Tab once, and the press's own click sends no Tab", async ({ page }) => {
+    const handle = await openLiveTerminal(page, { mobile: true });
+    const tab = page.locator("[data-terminal-toolbar]").getByRole("button", { name: "Tab", exact: true });
+    const sent = () => handle.liveInput.map((b) => b.toString()).filter((d) => d === "\t" || d === "\x1b[Z");
+    await tab.dispatchEvent("pointerdown");
+    await expect.poll(sent).toContain("\x1b[Z");
+    await tab.dispatchEvent("pointerup");
+    await tab.dispatchEvent("click", { detail: 1 });
+    await observeFor(page, TAB_LONG_PRESS_MS, async () => expect(sent()).toEqual(["\x1b[Z"]));
   });
 
   test("the key row sits low and inset from the corners without a keyboard, and keeps the full inset with one", async ({
