@@ -47,6 +47,7 @@ pub(crate) fn instance() -> Value {
         "binding": binding,
         "capture": {"Omp": omp},
         "container": container,
+        "container_cwd": "/workspace",
     });
     let state = json!({
         "tool": "claude",

@@ -1,5 +1,5 @@
 {
-  "current_version": 71,
+  "current_version": 72,
   "types": {
     "AppStateConfig": {
       "archived_section_collapsed": "boolean",
@@ -68,7 +68,6 @@
         "auto_stop_idle_secs": "number",
         "compaction_reminder": "boolean",
         "compaction_reminder_percent": "number",
-        "default_agent": "string",
         "max_concurrent_workers": "number",
         "node_path": "string",
         "notice_display": "string",
@@ -365,6 +364,7 @@
         "auto_open_diff_pane": "boolean",
         "auto_open_plugin_panes": "boolean",
         "auto_open_terminal_pane": "boolean",
+        "mobile_key_bar": "string",
         "notifications_enabled": "boolean",
         "notify_on_error": "boolean",
         "notify_on_idle": "boolean",
@@ -451,6 +451,7 @@
             "string"
           ]
         },
+        "container_cwd": "string",
         "launch_id": "string"
       },
       "agent_model": "string",
@@ -873,6 +874,7 @@
                   "string"
                 ]
               },
+              "container_cwd": "string",
               "launch_id": "string"
             },
             "binding": {
@@ -1000,6 +1002,7 @@
                   "string"
                 ]
               },
+              "container_cwd": "string",
               "launch_id": "string"
             },
             "binding": {
@@ -1174,6 +1177,7 @@
                 "string"
               ]
             },
+            "container_cwd": "string",
             "launch_id": "string"
           },
           "binding": {
@@ -1291,6 +1295,7 @@
                 "string"
               ]
             },
+            "container_cwd": "string",
             "launch_id": "string"
           },
           "binding": {
