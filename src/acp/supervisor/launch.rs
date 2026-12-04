@@ -3528,6 +3528,7 @@ pub(super) mod tests {
                     .spawn(config, "codex-live-fresh-contention")
                     .await
                     .unwrap();
+                client.ready().await;
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
                 let proposal = client.prepare_reset(deadline).await;
                 let original = Arc::clone(&proposal);
