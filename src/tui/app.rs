@@ -1474,6 +1474,7 @@ impl App {
                             &ready.tmux_name,
                             target,
                             ready.lease,
+                            ready.recovery.map(|target| target.pane_id),
                         ) {
                             Ok(()) => self.draw(terminal)?,
                             Err(()) => self.draw(terminal)?,
@@ -1487,6 +1488,7 @@ impl App {
                             target,
                             &message,
                             &ready.lease,
+                            ready.recovery.as_ref(),
                         );
                     }
                 }
