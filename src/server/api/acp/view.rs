@@ -1994,11 +1994,11 @@ fn drive_terminal_handoff(
                         cleanup_state
                             .acp_supervisor
                             .acknowledge_retirement(&target)?;
-                        cleanup_state.acp_supervisor.forget_session(&cleanup_id)?;
-                        cleanup_state
-                            .acp_event_store
-                            .delete_session_checked(&cleanup_id)?;
-                        cleanup_state.acp_control_cache.forget(&cleanup_id);
+                        crate::server::api::sessions::forget_structured_topic(
+                            &cleanup_state,
+                            &cleanup_id,
+                            true,
+                        )?;
                         match finish_handoff_in(&native, &cleanup_id, key) {
                             Ok(()) => {}
                             // The removal is on disk; only canonical adoption failed, which
@@ -3603,7 +3603,8 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    // Multi-threaded: the parked Retry rollback blocks the thread it runs on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     #[serial_test::serial]
     #[cfg(unix)]
     async fn durable_handoff_reconstruction_preserves_launch_and_checked_cleanup(
@@ -3946,11 +3947,68 @@ mod tests {
                 .contains_key(crate::daemon::RUNTIME_REVISION_HEADER));
             assert_eq!(projection_counts(&db, &source.id)?, counts);
             db.execute_batch("DROP TRIGGER refuse_handoff_delete")?;
+            // A failed Retry's rollback parked across the cleanup: past allocating its seq, or
+            // before it looks up the counter.
+            let at = if owed == HandoffStage::TerminalLaunchOwed {
+                "queue"
+            } else {
+                "fetch"
+            };
+            let (gate, entered) = crate::server::acp_events::retry_test_gate::BlockingGate::arm(
+                &format!("{}#{at}", source.id),
+            );
+            // A Retry of a stop starts from the Idle `resume_structured_stop` leaves.
+            recovered
+                .instances
+                .write()
+                .await
+                .iter_mut()
+                .find(|row| row.id == source.id)
+                .expect("the handed-off row")
+                .status = Status::Idle;
+            crate::server::acp_events::RetryStartingGuard::begin(
+                &recovered,
+                &source.id,
+                crate::server::acp_events::RetryOrigin::ResumedStop,
+                0,
+            )
+            .await
+            .expect("a resumed stop starts")
+            .fail(
+                "codex",
+                &crate::acp::supervisor::SupervisorError::Acp(
+                    crate::acp::acp_client::AcpError::Spawn("boom".into()),
+                ),
+            );
+            tokio::time::timeout(Duration::from_secs(10), entered).await??;
+            let startup_errors = || {
+                new_events
+                    .replay_from(&source.id, 0)
+                    .into_iter()
+                    .filter(|(_, event)| {
+                        matches!(event, crate::acp::Event::AgentStartupError { .. })
+                    })
+                    .count()
+            };
+            assert_eq!(
+                startup_errors(),
+                0,
+                "{owed:?}: the rollback parks before the cleanup"
+            );
             tokio::time::timeout(
                 Duration::from_secs(10),
                 recover_pending_terminal_handoffs(&recovered, HandoffRecovery::Maintenance),
             )
             .await?;
+            gate.release();
+            tokio::time::timeout(Duration::from_secs(10), recovered.runtime.work.drain()).await?;
+            let flushing = recovered.clone();
+            tokio::task::spawn_blocking(move || flushing.acp_supervisor.flush_events()).await?;
+            assert_eq!(
+                startup_errors(),
+                0,
+                "{owed:?}: the handed-off Structured topic stays empty"
+            );
             let complete = storage
                 .load()?
                 .into_iter()
