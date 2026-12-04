@@ -2,7 +2,7 @@
 
 import type { ComponentProps, RefObject } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import { LiveTerminalView } from "../LiveTerminalView";
 import { makeSession } from "./fixtures";
 import type { SessionResponse } from "../../lib/types";
@@ -654,6 +654,35 @@ describe("LiveTerminalView key bar setting", () => {
       expect(bar!.hasAttribute("data-bottom-edge"), `${name}: the bar holds the bottom gap`).toBe(!shown);
       cleanup();
       vi.useRealTimers();
+    }
+  });
+
+  it("keeps Compose in the typing bar while a row with Compose is hidden, and leaves it to the row when shown", async () => {
+    localStorage.setItem("aoe-web-settings", JSON.stringify({ mobileToolbarKeys: ["esc", "compose"] }));
+    try {
+      // (case, Key bar, key row shown)
+      const cases: [string, MobileKeyBar, boolean][] = [
+        ["only with keyboard, keyboard closed", "keyboard", false],
+        ["always", "always", true],
+      ];
+      for (const [name, mode, rowShown] of cases) {
+        render(
+          <MobileKeyBarContext.Provider value={mode}>
+            <LiveTerminalView readOnly={false} session={makeSession()} surface="agent" terminalIndex={0} />
+          </MobileKeyBarContext.Provider>,
+        );
+        await screen.findByRole("button", { name: "Message row title" });
+        const row = document.querySelector("[data-terminal-toolbar]");
+        expect(row !== null, name).toBe(rowShown);
+        const bar = document.querySelector<HTMLElement>("[data-terminal-typing-bar]")!;
+        expect(within(bar).queryByRole("button", { name: "Compose" }) !== null, `${name}: the bar's Compose`).toBe(
+          !rowShown,
+        );
+        expect(screen.getAllByRole("button", { name: "Compose" }), `${name}: one Compose control`).toHaveLength(1);
+        cleanup();
+      }
+    } finally {
+      localStorage.removeItem("aoe-web-settings");
     }
   });
 });
