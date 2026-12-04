@@ -210,6 +210,8 @@ const PROJECT_FETCH_DELAY_MS = 300;
 /** The agent-list project key of a scratch create; NUL can't occur in a path. */
 const SCRATCH_PROJECT = "\0scratch";
 const PROGRESS_POLL_MS = 700;
+// The progress route 404s until the create registers, just after the request lands.
+const REGISTER_RETRY_MS = 100;
 // Retries after a dropped connection; the idempotency key makes them join the running create.
 const NETWORK_RETRIES = 3;
 const MAX_RETRY_DELAY_MS = 30_000;
@@ -476,9 +478,9 @@ export function SessionWizard({
   const lastProgressRef = useRef<CreateProgress | null>(null);
   // Polls can overlap, so a response older than the last one accepted is dropped.
   const progressSeqRef = useRef({ sent: 0, accepted: 0 });
-  const fetchNewerProgress = async (key: string) => {
+  const fetchNewerProgress = async (key: string, untilNamed = false) => {
     const seq = ++progressSeqRef.current.sent;
-    const p = await fetchCreateProgress(key);
+    const p = await fetchCreateProgress(key, untilNamed);
     if (!p || seq <= progressSeqRef.current.accepted) return null;
     progressSeqRef.current.accepted = seq;
     return p;
@@ -803,21 +805,29 @@ export function SessionWizard({
     onOpenCreating(id);
   };
   const openCreatingRef = useLatestRef(openCreating);
+  // Long-polls until the Daemon names the Session, then polls the output tail.
   useEffect(() => {
     if (!progressKey) return;
     let cancelled = false;
-    const poll = () =>
-      void fetchNewerProgress(progressKey).then((p) => {
-        if (cancelled || !p) return;
-        lastProgressRef.current = p;
-        setProgress(p);
-        if (p.session_id) openCreatingRef.current(p.session_id, progressKey);
-      });
-    poll();
-    const timer = setInterval(poll, PROGRESS_POLL_MS);
+    let named = false;
+    void (async () => {
+      while (!cancelled) {
+        const p = await fetchNewerProgress(progressKey, !named);
+        if (cancelled) return;
+        if (p) {
+          lastProgressRef.current = p;
+          setProgress(p);
+          if (p.session_id && !named) {
+            named = true;
+            openCreatingRef.current(p.session_id, progressKey);
+          }
+        }
+        // The route 404s until the create registers, so retry soon.
+        await new Promise((r) => setTimeout(r, named ? PROGRESS_POLL_MS : REGISTER_RETRY_MS));
+      }
+    })();
     return () => {
       cancelled = true;
-      clearInterval(timer);
     };
   }, [progressKey, openCreatingRef]);
 

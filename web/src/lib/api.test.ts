@@ -1735,6 +1735,9 @@ describe("createSession errors", () => {
     expect(lastCall().url).toBe("/api/sessions/create-progress/k%2F1");
     fetchSpy.mockResolvedValueOnce(empty(404));
     expect(await api.fetchCreateProgress("k")).toBeNull();
+    fetchSpy.mockResolvedValueOnce(json(progress));
+    await api.fetchCreateProgress("k", true);
+    expect(lastCall().url).toBe("/api/sessions/create-progress/k?wait=session_id");
   });
 });
 

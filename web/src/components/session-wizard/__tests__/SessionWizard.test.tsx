@@ -924,7 +924,7 @@ describe("SessionWizard create progress", () => {
     const { onCreated, onCreatedInBackground } = renderWizard();
     await launch();
     const key = payload().idempotency_key;
-    await waitFor(() => expect(fetchCreateProgress).toHaveBeenCalledWith(key));
+    await waitFor(() => expect(fetchCreateProgress).toHaveBeenCalledWith(key, true));
     expect(onOpenCreating).not.toHaveBeenCalled();
     await sessionOpens();
     expect(creatingSession("s1")).toEqual({ key, waitingForUpdate: false });
@@ -932,6 +932,23 @@ describe("SessionWizard create progress", () => {
     await waitFor(() => expect(onCreatedInBackground).toHaveBeenCalledWith({ id: "s1" }));
     expect(onCreated).not.toHaveBeenCalled();
     expect(creatingSession("s1")).toBeUndefined();
+  });
+
+  it("opens the Session on the first progress answer that names it, a long-poll", async () => {
+    const pending = deferred();
+    createSession.mockReturnValueOnce(pending.promise);
+    vi.mocked(fetchCreateProgress).mockResolvedValueOnce({
+      stage: "preparing",
+      hook: null,
+      output: [],
+      session_id: "s1",
+    });
+    const { onCreatedInBackground } = renderWizard();
+    await launch();
+    await waitFor(() => expect(onOpenCreating).toHaveBeenCalledWith("s1"));
+    expect(vi.mocked(fetchCreateProgress).mock.calls).toEqual([[payload().idempotency_key, true]]);
+    pending.resolve({ ok: true, session: { id: "s1" } });
+    await waitFor(() => expect(onCreatedInBackground).toHaveBeenCalled());
   });
 
   it("retries a dropped request with the same idempotency key", async () => {

@@ -1079,14 +1079,15 @@ pub(super) async fn cityhall_block_any_non_structured(
 /// Query params for `POST /api/sessions`. `wait=ready` blocks the response
 /// until the new session's status leaves `Starting` (or a bounded timeout
 /// elapses), so a caller that sends a message immediately after create
-/// doesn't race the agent's own startup. See #3156.
+/// doesn't race the agent's own startup. See #3156. Its progress route
+/// takes `wait=session_id`.
 #[derive(Deserialize)]
 pub struct CreateSessionQuery {
     pub wait: Option<String>,
 }
 
-/// Bound on `?wait=ready`: how long `create_session` will block before
-/// returning whatever status the session has reached.
+/// Bound on `?wait=ready` and the progress route's `?wait=session_id`: how long
+/// either blocks before answering with what it has.
 const WAIT_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 async fn current_instance(state: &Arc<AppState>, id: &str) -> Option<Instance> {
@@ -1473,6 +1474,19 @@ pub(crate) async fn create_session_with(
     } else {
         None
     };
+    // Registered after the idempotency lock, so a retry waiting on it cannot replace the
+    // entry the in-flight create is writing to, and before validation, so a client's
+    // long-poll finds it at once.
+    let registration = body.idempotency_key.as_deref().map(|key| {
+        state.create_progress.register(
+            key,
+            if local_owner {
+                crate::server::create_progress::CreateProgressVisibility::UnixOwnerOnly
+            } else {
+                crate::server::create_progress::CreateProgressVisibility::WebReadable
+            },
+        )
+    });
     let namespace = state.profile_namespace.read().await;
     let default_profile = state.served_profile().to_string();
     let (mut body, mut resolution_warnings) = match super::cli_create::resolve_cli_creation(
@@ -2060,18 +2074,6 @@ pub(crate) async fn create_session_with(
     // `body.profile` is the caller's authority when it names one; otherwise
     // the served profile resolved above, which is also what the validation
     // at `validation_profile` checked against, so the two cannot disagree.
-    // Registered after the idempotency lock, so a retry waiting on it cannot
-    // replace the entry the in-flight create is writing to.
-    let registration = body.idempotency_key.as_deref().map(|key| {
-        state.create_progress.register(
-            key,
-            if local_owner {
-                crate::server::create_progress::CreateProgressVisibility::UnixOwnerOnly
-            } else {
-                crate::server::create_progress::CreateProgressVisibility::WebReadable
-            },
-        )
-    });
     let progress = registration
         .as_ref()
         .map_or_else(Default::default, |r| Arc::clone(&r.progress));
@@ -2424,12 +2426,22 @@ pub(super) fn create_failure(
 
 /// `GET /api/sessions/create-progress/{key}`: stage and hook output of an
 /// in-flight create sent with this `idempotency_key`. 404 when none is running.
+/// `?wait=session_id` holds the answer until the create names its Session or ends.
 pub async fn create_session_progress(
     State(state): State<Arc<AppState>>,
     Path(key): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<CreateSessionQuery>,
     local: Option<axum::Extension<crate::server::principal::Principal>>,
 ) -> impl IntoResponse {
-    match state.create_progress.snapshot(&key, local.as_deref()) {
+    let snapshot = if query.wait.as_deref() == Some("session_id") {
+        state
+            .create_progress
+            .snapshot_once_named(&key, local.as_deref(), WAIT_READY_TIMEOUT)
+            .await
+    } else {
+        state.create_progress.snapshot(&key, local.as_deref())
+    };
+    match snapshot {
         Some(snapshot) => Json(snapshot).into_response(),
         None => bare_not_found(),
     }
