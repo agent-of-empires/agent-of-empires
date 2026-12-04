@@ -2095,7 +2095,7 @@ fn render_composer(
         format!(
             "Editing queued message {pos} of {total} (Enter=save, Esc=restore draft, ↑/↓=browse)"
         )
-    } else if active && state.transcript.turn_active {
+    } else if active && state.is_working() && state.transcript.turn_active {
         // Steering and queueing both stay available mid-turn; say so where the
         // user is typing instead of leaving the composer looking inert. Only a
         // main turn steers or queues: with a background sub-agent alone Enter
@@ -3065,6 +3065,14 @@ mod tests {
         let endpoint = DaemonEndpoint::new("http://127.0.0.1:8080".into(), None, Source::Env);
         let http = HttpClient::new(endpoint.clone()).unwrap();
         StructuredViewState::new("s-1".into(), endpoint, http, None)
+    }
+
+    /// A state with a live socket, which the working banner and the steering
+    /// hint both require.
+    fn live_state() -> StructuredViewState {
+        let mut state = test_state();
+        state.ws = Some(crate::acp::client::WsHandle::for_test());
+        state
     }
 
     /// #4242: the strip is the TUI's only dismissible advisory surface, and the
@@ -5063,13 +5071,25 @@ mod tests {
 
     /// #4001: the banner lights up for a background sub-agent even while the
     /// main turn is idle.
-    #[test]
-    fn status_line_shows_working_banner_for_a_background_agent_alone() {
-        let mut state = test_state();
+    #[tokio::test]
+    async fn status_line_shows_working_banner_for_a_background_agent_alone() {
+        let mut state = live_state();
         state.transcript.turn_active = false;
         state.transcript.background_agent_active = true;
         let dump = render_dump(&state, 80, 24);
         assert!(dump.contains("working"), "{dump}");
+    }
+
+    /// A dropped socket keeps the turn flags, but nothing is live: the status
+    /// line says so and the composer stops promising steering.
+    #[test]
+    fn status_line_says_disconnected_when_the_socket_drops_mid_turn() {
+        let mut state = test_state();
+        state.transcript.turn_active = true;
+        let dump = render_dump(&state, 80, 24);
+        assert!(dump.contains("Disconnected"), "{dump}");
+        assert!(!dump.contains("working"), "{dump}");
+        assert!(!dump.contains("steers or queues"), "{dump}");
     }
 
     #[test]
@@ -5121,9 +5141,9 @@ mod tests {
 
     /// Steering and queueing stay open mid-turn; the composer says so instead of
     /// looking inert while the agent works.
-    #[test]
-    fn composer_hints_that_enter_steers_or_queues_while_working() {
-        let mut state = test_state();
+    #[tokio::test]
+    async fn composer_hints_that_enter_steers_or_queues_while_working() {
+        let mut state = live_state();
         assert!(
             !render_dump(&state, 80, 24).contains("steers or queues"),
             "an idle composer keeps the row clear"
@@ -5140,9 +5160,9 @@ mod tests {
 
     /// A background sub-agent leaves the main turn idle, where Enter starts a
     /// new turn, so only a main turn may promise steering or queueing.
-    #[test]
-    fn composer_promises_nothing_while_only_a_sub_agent_runs() {
-        let mut state = test_state();
+    #[tokio::test]
+    async fn composer_promises_nothing_while_only_a_sub_agent_runs() {
+        let mut state = live_state();
         state.transcript.background_agent_active = true;
         let dump = render_dump(&state, 80, 24);
         assert!(
@@ -5154,9 +5174,9 @@ mod tests {
 
     /// The chrome row neither wraps nor scrolls, so a narrow composer keeps the
     /// part that names Enter.
-    #[test]
-    fn narrow_composer_keeps_the_enter_hint() {
-        let mut state = test_state();
+    #[tokio::test]
+    async fn narrow_composer_keeps_the_enter_hint() {
+        let mut state = live_state();
         state.transcript.turn_active = true;
         let dump = render_dump(&state, 24, 24);
         assert!(dump.contains("Enter steers or queues"), "{dump}");

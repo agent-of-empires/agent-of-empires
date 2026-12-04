@@ -2203,9 +2203,16 @@ mod tests {
         assert_eq!(deadline, None);
     }
 
-    #[test]
-    fn working_view_wakes_on_the_spinner_frame() {
+    /// A state with a live socket, which the working animation requires.
+    fn live_state() -> StructuredViewState {
         let mut state = test_state();
+        state.ws = Some(crate::acp::client::WsHandle::for_test());
+        state
+    }
+
+    #[tokio::test]
+    async fn working_view_wakes_on_the_spinner_frame() {
+        let mut state = live_state();
         assert_eq!(next_wake(&state, None), None, "an idle view never wakes");
 
         state.transcript.turn_active = true;
@@ -2220,6 +2227,22 @@ mod tests {
         assert!(
             next_wake(&state, None).is_some(),
             "a background sub-agent animates too"
+        );
+    }
+
+    /// A disconnect leaves the transcript's turn flags set; the view must still
+    /// stop repainting for an animation with nothing live behind it.
+    #[tokio::test]
+    async fn a_disconnect_stops_the_working_animation() {
+        let mut state = live_state();
+        state.transcript.turn_active = true;
+        assert!(next_wake(&state, None).is_some(), "a live turn animates");
+
+        state.ws = None;
+        assert_eq!(
+            next_wake(&state, None),
+            None,
+            "a dropped socket holds no frame"
         );
     }
 
