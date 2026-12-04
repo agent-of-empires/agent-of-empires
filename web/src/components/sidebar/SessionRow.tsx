@@ -353,7 +353,7 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
             className={`max-md:hidden absolute right-1 top-1 size-6 inline-flex items-center justify-center rounded text-text-dim hover:text-text-primary hover:bg-surface-700/60 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500 ${
               isActive || menu
                 ? "opacity-100"
-                : "opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100 pointer-coarse:opacity-100"
+                : "opacity-0 group-hover/row:opacity-100 group-focus-within/row:opacity-100 pointer-coarse:opacity-100"
             }`}
           >
             <MoreHorizontal aria-hidden="true" className="h-4 w-4" />

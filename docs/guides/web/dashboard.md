@@ -120,7 +120,7 @@ replay against replacement sessions or a replacement daemon.
 
 ## Triage: pin, archive, snooze, ignore
 
-A session row's actions open from the **⋯** at its right (desktop; shown on hover, on keyboard focus and on the open row), a right-click, **Shift+F10** or the Menu key on a focused row, or a long-press on touch. They expose these triage primitives:
+A session row's actions open from the **⋯** at its right (desktop, outside the compact sidebar; shown on hover, on keyboard focus and on the open row), a right-click, **Shift+F10** or the Menu key on a focused row, or a long-press on touch. In the compact sidebar, use right-click, **Shift+F10** or the Menu key. They expose these triage primitives:
 
 - **Pin**: floats the workspace to the top of its header in every sort. The TUI honors the same Pin, marks it with `◆` and toggles it with `f` (`F` in strict mode).
 - **Archive**: tears down every tmux session the workspace owns (agent, web terminal, container terminal, and tool sub-sessions; pass `kill_pane: false` in the API body, or `--no-kill` on the CLI, to skip the tmux teardown) and shuts down the structured-view worker for ACP sessions, then sinks the row into the collapsible "Snoozed & archived" footer. Daemon restarts skip archived sessions. An archived session never starts or resumes, whether from a message, **Start**, attaching, or a daemon restart; unarchive it first. See #1868.

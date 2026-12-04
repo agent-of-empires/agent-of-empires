@@ -1,4 +1,4 @@
-// The open Session's actions sit on its sidebar row (#6425): a ⋯ shown on hover, on focus and always on the
+// The open Session's actions sit on its sidebar row (#6425): a ⋯ shown on hover, on the row's focus and always on the
 // open row, opening the row's right-click menu.
 
 import { test, expect, observeFor } from "./helpers/mockedTest";
@@ -24,6 +24,9 @@ test("a row's ⋯ shows on hover and on the open row, opens its menu, and keeps 
   await expect(row("Plan")).toHaveAttribute("data-active-session-row", "true");
   await expect(dots("Plan")).toHaveCSS("opacity", "1");
   await expect(dots("Build")).toHaveCSS("opacity", "0");
+  // Keyboard focus on the row shows it too, with no hover.
+  await row("Build").focus();
+  await expect(dots("Build")).toHaveCSS("opacity", "1");
 
   await row("Build").hover();
   await expect(dots("Build")).toHaveCSS("opacity", "1");
