@@ -9,6 +9,7 @@ import type { SessionResponse } from "../../lib/types";
 import type { TypedLineEvent } from "../../lib/typedLine";
 import type { LiveFrame } from "../../hooks/useLiveTerminal";
 import { HIDDEN_INPUT_SENTINEL } from "../../lib/hiddenInputDiff";
+import { textWidth } from "../../lib/liveTermLines";
 import { stubMatchMedia } from "../../hooks/__tests__/fixtures";
 
 const live = vi.hoisted(() => ({ connected: true, isOwner: true, frame: null as unknown }));
@@ -410,7 +411,7 @@ function frameAt(row: string, cursor = true, wrapAt?: number): LiveFrame {
     lines,
     rows: lines.length,
     history: 0,
-    cursor: cursor ? { x: lines.at(-1)!.length, y: lines.length - 1 } : null,
+    cursor: cursor ? { x: textWidth(lines.at(-1)!), y: lines.length - 1 } : null,
     altScreen: false,
     mouse: false,
     mouseSgr: false,
@@ -496,6 +497,22 @@ describe("LiveTerminalView typing bar at a password prompt", () => {
         "Password:",
         undefined,
         "Hidden while a password is typed",
+      ],
+      [
+        "a typed line after a prompt with a wide character",
+        "界 $ ",
+        "echo password:",
+        "界 $ echo password:",
+        undefined,
+        "echo password:",
+      ],
+      [
+        "a typed line after a prompt with a combining character",
+        "cafe\u0301 $ ",
+        "echo password:",
+        "cafe\u0301 $ echo password:",
+        undefined,
+        "echo password:",
       ],
     ];
     for (const [name, before, text, row, wrapAt, shown] of cases) {
