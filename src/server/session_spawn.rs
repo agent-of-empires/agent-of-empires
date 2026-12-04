@@ -524,7 +524,8 @@ pub(crate) async fn spawn_structured_session(
             instance.import_pending = Some(true);
         }
         instance.agent_name = agent_name;
-        // A CLI terminal create defers its launch; every other create launches before it answers.
+        // Refused before the row so a Client that opens the Session mid-create never sees it;
+        // a CLI create meets the same check at launch.
         if cli.is_none() {
             instance.require_host_hook_approval()?;
         }
