@@ -37,8 +37,14 @@ function Chip({
 
 const Pulse = () => <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-amber-400/80" />;
 
-function ContextResumeBadge({ availability }: { availability: ContextResumeAvailability | undefined }) {
-  const title = contextResumeBadgeTitle(availability);
+function ContextResumeBadge({
+  availability,
+  structured,
+}: {
+  availability: ContextResumeAvailability | undefined;
+  structured: boolean;
+}) {
+  const title = contextResumeBadgeTitle(availability, structured);
   if (!title) return null;
   return (
     <span
@@ -170,7 +176,10 @@ export function RowTrailingBadges({ workspace, model }: { workspace: Workspace; 
           <span>{formatSnoozeRemainingShort(effectiveSnoozedUntil)}</span>
         </Chip>
       )}
-      <ContextResumeBadge availability={model.navigationSession?.context_resume} />
+      <ContextResumeBadge
+        availability={model.navigationSession?.context_resume}
+        structured={model.navigationSession?.view === "structured"}
+      />
       {worker === "resuming" && (
         <Chip
           title={starting ? "Structured view worker is starting" : "Structured view worker is resuming"}

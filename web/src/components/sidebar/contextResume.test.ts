@@ -8,7 +8,12 @@ const unavailable = (reason: string) => ({ state: "unavailable", reason }) as Co
 describe("contextResumeBadgeTitle", () => {
   it.each([
     ["a shell or custom agent that never resumes", unavailable("agent_unsupported"), null],
-    ["a first session with nothing captured yet", unavailable("no_target"), null],
+    ["a Structured session with no ACP session yet", unavailable("no_target"), null, true],
+    [
+      "a stopped terminal session that never captured a target",
+      unavailable("no_target"),
+      "Context resume unavailable: no resume target has been captured",
+    ],
     ["an available resume", { state: "available" } as ContextResumeAvailability, null],
     ["an unreported state", undefined, null],
     [
@@ -22,7 +27,7 @@ describe("contextResumeBadgeTitle", () => {
       "Context resume unavailable: the launch command hides the agent behind a launcher",
     ],
     ["a reason this build does not know", unavailable("future_reason"), "Context resume unavailable"],
-  ])("%s", (_, availability, want) => {
-    expect(contextResumeBadgeTitle(availability)).toBe(want);
+  ] as const)("%s", (_, availability, want, structured = false) => {
+    expect(contextResumeBadgeTitle(availability, structured)).toBe(want);
   });
 });
