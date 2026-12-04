@@ -2328,6 +2328,10 @@ mod tests {
             (Method::POST, "/api/sandbox/image-pull"),
             (Method::POST, "/api/sandbox/image-pull/cancel"),
             (Method::POST, "/api/sandbox/image-dismiss"),
+            (Method::POST, "/api/sandbox/login"),
+            (Method::DELETE, "/api/sandbox/login"),
+            (Method::DELETE, "/api/sandbox/login/missing"),
+            (Method::POST, "/api/sandbox/login/missing/code"),
             (Method::PUT, "/api/sessions/missing/file"),
         ] {
             let mut request = Request::builder()

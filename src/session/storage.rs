@@ -1287,6 +1287,30 @@ pub(crate) struct NativeStoreUnavailable;
 #[error("session metadata was committed but canonical adoption failed")]
 pub(crate) struct SessionCommitApplied;
 
+#[derive(Debug, Clone)]
+pub(crate) enum LifecycleRelease {
+    Reservation(super::LifecycleOperation),
+    IndeterminateLaunch(super::LaunchFinalizationPending),
+}
+
+impl LifecycleRelease {
+    pub(crate) fn probe_birth(&self) -> Result<bool> {
+        match self {
+            Self::Reservation(_) => Ok(false),
+            Self::IndeterminateLaunch(pending) => pending.probe_birth(),
+        }
+    }
+
+    pub(crate) fn apply(&self, row: &mut Instance, generation: u64, birth_proven: bool) {
+        match self {
+            Self::Reservation(operation) => {
+                row.release_lifecycle_reservation_if_owned(*operation, generation);
+            }
+            Self::IndeterminateLaunch(pending) => pending.apply(row, birth_proven),
+        }
+    }
+}
+
 pub(crate) trait SessionStore: Send + Sync {
     fn storage(&self) -> &Storage;
     fn load(&self) -> Result<Vec<Instance>>;
@@ -1310,18 +1334,19 @@ pub(crate) trait SessionStore: Send + Sync {
     fn release_lifecycle_reservation(
         &self,
         id: &str,
-        operation: super::LifecycleOperation,
+        release: LifecycleRelease,
         generation: u64,
         lifecycle: Option<StorageFlock>,
     ) -> Result<()> {
         self.check_available()?;
+        let birth_proven = release.probe_birth()?;
         let _lifecycle = match lifecycle {
             Some(lifecycle) => lifecycle,
             None => self.storage().acquire_instance_lifecycle_lock(id)?,
         };
         self.commit(&mut |rows, _| {
             if let Some(row) = rows.iter_mut().find(|row| row.id == id) {
-                row.release_lifecycle_reservation_if_owned(operation, generation);
+                release.apply(row, generation, birth_proven);
             }
             Ok(())
         })
@@ -1329,7 +1354,7 @@ pub(crate) trait SessionStore: Send + Sync {
     fn defer_lifecycle_release(
         self,
         id: String,
-        operation: super::LifecycleOperation,
+        release: LifecycleRelease,
         generation: u64,
         lifecycle: Option<StorageFlock>,
     ) where
@@ -1339,7 +1364,7 @@ pub(crate) trait SessionStore: Send + Sync {
         if let Err(error) = std::thread::Builder::new()
             .name("aoe-lifecycle-reservation-release".into())
             .spawn(move || {
-                if let Err(error) = self.release_lifecycle_reservation(&id, operation, generation, lifecycle) {
+                if let Err(error) = self.release_lifecycle_reservation(&id, release, generation, lifecycle) {
                     tracing::warn!(target: "session.lifecycle", session = %id, %error, "deferred reservation release failed");
                 }
             })
