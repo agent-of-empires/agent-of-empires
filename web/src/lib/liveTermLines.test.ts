@@ -10,6 +10,7 @@ import {
   linkifyLine,
   linkifyWrappedRuns,
   splitCellRuns,
+  textBeforeColumn,
   splitUrls,
   textWidth,
   wrapLine,
@@ -143,6 +144,17 @@ it.each<[string, number, number | null]>([
   [FLAG_US, 2, null],
 ])("findCursorCharIndex(%j, %s) is %s", (text, col, expected) => {
   expect(findCursorCharIndex(text, col)).toBe(expected);
+});
+
+it.each<[string, number, string]>([
+  ["$ ls", 2, "$ "],
+  ["$", 2, "$ "],
+  ["界 $", 5, "界 $ "],
+  ["界", 1, ""],
+  ["e\u0301 $", 3, "e\u0301 $"],
+  ["a\u{1F600}b", 3, "a\u{1F600}"],
+])("textBeforeColumn(%j, %s) is %j", (text, col, expected) => {
+  expect(textBeforeColumn(text, col)).toBe(expected);
 });
 
 it.each([

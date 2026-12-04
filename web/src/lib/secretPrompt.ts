@@ -1,4 +1,5 @@
 import { stripAnsi } from "./ansi";
+import { textBeforeColumn } from "./liveTermLines";
 
 // The prompt must end the row: nothing typed is echoed after a non-echoing prompt, so text after a ": " means the
 // row is something else (a shell command, a config line). A colon with no space after it can be part of the prompt
@@ -11,8 +12,8 @@ export function isSecretPrompt(row: string): boolean {
   return SECRET_PROMPT.test(row.trimEnd());
 }
 
-/** The logical line ending at row `at`: soft-wrapped rows before it join it. With `column`, only the text before that
- *  column of row `at`, padded to it. */
+/** The logical line ending at row `at`: soft-wrapped rows before it join it. With `column`, a cell column as tmux
+ *  reports the cursor, only the text before that column of row `at`, padded to it past the row's end. */
 export function cursorLine(
   rows: readonly string[],
   wrapped: readonly number[] | undefined,
@@ -22,7 +23,7 @@ export function cursorLine(
   let first = at;
   while (first > 0 && wrapped?.includes(first - 1)) first--;
   const line = rows.slice(first, at + 1).map(stripAnsi);
-  if (column !== undefined) line[line.length - 1] = (line.at(-1) ?? "").padEnd(column).slice(0, column);
+  if (column !== undefined) line[line.length - 1] = textBeforeColumn(line.at(-1) ?? "", column);
   return line.join("");
 }
 
