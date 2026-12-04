@@ -81,7 +81,7 @@ mod v069_shared_custom_order;
 mod v070_favorite_to_pin;
 mod v071_mcp_section;
 mod v072_default_instructions_sent;
-mod v072_elicitation_mode_tag;
+mod v073_elicitation_mode_tag;
 
 /// Fixtures shared by migrations that rewrite agent hook files.
 #[cfg(test)]
@@ -361,7 +361,7 @@ const MIGRATIONS: &[Migration] = &[
         "default_instructions_sent",
         v072_default_instructions_sent::run,
     ),
-    (73, "elicitation_mode_tag", v072_elicitation_mode_tag::run),
+    (73, "elicitation_mode_tag", v073_elicitation_mode_tag::run),
 ];
 
 /// The data-schema version this build targets, i.e. the version every install
