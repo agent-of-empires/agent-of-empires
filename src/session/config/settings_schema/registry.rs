@@ -330,6 +330,41 @@ mod tests {
     }
 
     #[test]
+    fn web_tab_fields_are_web_panels() {
+        // SettingsView relocates only `web` fields to the Panels tab.
+        let tabbed = paths_where(|d| d.web_tab.is_some());
+        assert!(!tabbed.is_empty(), "no field carries web_tab");
+        for d in schema_ref().iter().filter(|d| d.web_tab.is_some()) {
+            assert_eq!(d.section, "web", "{}", d.path());
+            assert_eq!(d.web_tab.as_deref(), Some("panels"), "{}", d.path());
+        }
+        assert!(served_row("web.notify_on_wake_fire")
+            .as_object()
+            .unwrap()
+            .get("web_tab")
+            .is_none());
+    }
+
+    #[test]
+    fn core_fields_serve_the_default_from_config_default() {
+        let config = serde_json::to_value(crate::session::Config::default()).unwrap();
+        for path in [
+            "web.auto_open_diff_pane",
+            "web.auto_open_terminal_pane",
+            "web.auto_open_plugin_panes",
+            "web.notify_on_wake_fire",
+            "session.sidebar_position",
+        ] {
+            let (section, field) = path.split_once('.').unwrap();
+            assert_eq!(
+                served_row(path)["default"],
+                config[section][field],
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
     fn flags_are_served_only_when_set() {
         let flagged = served_row("logging.output");
         assert_eq!(flagged["restart"], true, "{flagged}");

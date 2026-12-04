@@ -296,13 +296,14 @@ pub(crate) async fn submit_prompt(
     id: &str,
     req: PromptSubmission<'_>,
 ) -> Result<PromptSubmitted, PromptSubmitError> {
-    let Some(_submission) = state
+    let Some(submission) = state
         .session_service
         .prompt_submission_for_session(id)
         .await
     else {
         return Err(PromptSubmitError::SessionNotFound);
     };
+    let submission = Arc::new(submission);
     let touch = if req.refuse_if_ignored {
         state
             .session_service
@@ -540,6 +541,7 @@ pub(crate) async fn submit_prompt(
                 origin_session: origin_session.clone(),
             },
             observed_stop.clone(),
+            Some(Arc::clone(&submission)),
         )
         .await;
     // A fresh prompt supersedes a queued rate-limit continuation (#3028),
@@ -731,13 +733,14 @@ pub async fn acp_prompt_diff_comments(
         Ok(j) => j,
         Err(rej) => return rej.into_response(),
     };
-    let Some(_submission) = state
+    let Some(submission) = state
         .session_service
         .prompt_submission_for_session(&id)
         .await
     else {
         return session_not_found();
     };
+    let submission = Arc::new(submission);
     let woke_idle_dormant = match state
         .session_service
         .touch_and_wake_on_prompt(&id, false)
@@ -791,7 +794,7 @@ pub async fn acp_prompt_diff_comments(
     if let Err(e) = state.acp_supervisor.wait_until_ready(&id).await {
         return resume_failed_response(&e);
     }
-    state
+    let journaled = state
         .acp_supervisor
         .publish_user_diff_comments_prompt(
             &id,
@@ -802,12 +805,46 @@ pub async fn acp_prompt_diff_comments(
             req.assembled_markdown.clone(),
         )
         .await;
+    let text = if journaled {
+        let eligible = crate::server::session_service::takes_default_instructions(
+            &req.assembled_markdown,
+            false,
+            crate::daemon::PromptOrigin::Dashboard,
+        );
+        // Spawned before any await and holding the submission, so a dropped
+        // request can neither skip the claim nor be overtaken by a later one.
+        let claim = tokio::spawn({
+            let service = Arc::clone(&state.session_service);
+            let (id, markdown) = (id.clone(), req.assembled_markdown.clone());
+            let submission = Arc::clone(&submission);
+            async move {
+                let _submission = submission;
+                service
+                    .with_default_instructions(&id, &markdown, eligible)
+                    .await
+            }
+        });
+        // Only a panic in the claim task fails the join; send the raw text.
+        claim
+            .await
+            .unwrap_or_else(|_| req.assembled_markdown.clone())
+    } else {
+        req.assembled_markdown.clone()
+    };
     match state
         .acp_supervisor
-        .send_prompt(&id, &req.assembled_markdown, &[])
+        .send_prompt(&id, &text, &req.assembled_markdown, &[])
         .await
     {
-        Ok(()) => StatusCode::ACCEPTED.into_response(),
+        Ok(()) => {
+            if !journaled {
+                state
+                    .session_service
+                    .consume_default_instructions_after_acceptance(&id, Some(submission))
+                    .await;
+            }
+            StatusCode::ACCEPTED.into_response()
+        }
         Err(SupervisorError::UnknownSession(_)) if needs_resume => worker_not_ready(),
         Err(e) => supervisor_error_response("prompt failed", &e),
     }

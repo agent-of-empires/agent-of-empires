@@ -27,6 +27,15 @@ impl<S: BroadcastSink> Supervisor<S> {
         *self.prompt_publish_gate.lock().unwrap() = Some(gate);
     }
 
+    /// Parks a prompt publish, journaled or not, on the gate's two waits.
+    pub(super) async fn pass_prompt_publish_gate(&self) {
+        let gate = self.prompt_publish_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.wait().await;
+            gate.wait().await;
+        }
+    }
+
     pub(crate) fn test_gate_agent_key(&self, gate: AgentKeyGate) {
         *self.agent_key_gate.lock().unwrap() = Some(gate);
     }
@@ -220,6 +229,21 @@ impl<S: BroadcastSink> Supervisor<S> {
         self.test_install_handle(session_id, client, WorkerKind::Stdio, None)
             .await;
         cmds
+    }
+
+    /// A fake worker that records the text of every prompt it receives.
+    pub(crate) async fn test_insert_worker_prompt_recording(
+        &self,
+        session_id: &str,
+    ) -> Arc<std::sync::Mutex<Vec<String>>> {
+        let prompts = Arc::default();
+        let (client, _tx, _cmds) = AcpClient::fake_for_test_cmd_recording_with_prompts(
+            AcpSessionId(format!("acp-{session_id}")),
+            Arc::clone(&prompts),
+        );
+        self.test_install_handle(session_id, client, WorkerKind::Stdio, None)
+            .await;
+        prompts
     }
 
     pub(crate) async fn test_insert_classified_worker(

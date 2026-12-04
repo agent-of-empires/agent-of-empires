@@ -1,6 +1,6 @@
 /* eslint-disable react-refresh/only-export-components */
 import { useMemo, useState, type ReactNode } from "react";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, renderHook, screen } from "@testing-library/react";
 import { vi } from "vitest";
 import { useSidebarTriage } from "../../hooks/useSidebarTriage";
 import type { RuntimeCursor, SessionMutation } from "../../lib/api";
@@ -16,6 +16,30 @@ import { SessionActionProvider } from "../sidebar/SessionActionProvider";
 import type { WorkspaceSidebar } from "../WorkspaceSidebar";
 import { buildSessionGroups } from "../../lib/sidebarGroups";
 import { compareWorkspacesByCustomOrder } from "../../lib/sidebarSort";
+import { useKeyboardShortcuts, type ShortcutActions } from "../../hooks/useKeyboardShortcuts";
+
+/** Mounts the app's capture-phase shortcuts; the returned spy counts Escapes that reach the app. */
+export function appEscape() {
+  const onEscape = vi.fn();
+  const noop = () => {};
+  const actions: ShortcutActions = {
+    onNew: noop,
+    onFocusSidebar: noop,
+    onJumpToAttention: noop,
+    onNewScratch: noop,
+    onDiff: noop,
+    onEscape,
+    onHelp: noop,
+    onSettings: noop,
+    onPalette: noop,
+    onToggleSidebar: noop,
+    onToggleRightPanel: noop,
+    onToggleTerminalFocus: noop,
+    onSwitchTerminal: noop,
+  };
+  renderHook(() => useKeyboardShortcuts(() => actions));
+  return onEscape;
+}
 
 export function makeSession(over: Partial<SessionResponse> = {}): SessionResponse {
   return {
