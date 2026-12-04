@@ -1368,6 +1368,7 @@ impl HomeView {
             rename_dialog,
             worktree_name_dialog,
             sandbox_login_dialog,
+            mcp_login_dialog,
             new_group_dialog,
             restart_dialog,
             hooks_install_dialog,
@@ -1903,6 +1904,7 @@ impl HomeView {
             || self.rename_dialog.is_some()
             || self.worktree_name_dialog.is_some()
             || self.sandbox_login_dialog.is_some()
+            || self.mcp_login_dialog.is_some()
             || self.new_group_dialog.is_some()
             || self.repo_trust_dialog.is_some()
             || self.create_hook_failed.is_some()

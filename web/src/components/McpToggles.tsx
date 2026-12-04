@@ -17,7 +17,11 @@ const onOff = (enabled: boolean) => (enabled ? "On" : "Off");
 const source = (decidedBy: McpToggleRow["decided_by"]) =>
   decidedBy === "default" ? "by default" : `from ${decidedBy}`;
 
-function decision(row: McpToggleRow, layer: McpToggleLayer): string {
+const stored = (row: McpToggleRow): McpToggleRow =>
+  row.stored ? { ...row, enabled: row.stored.enabled, decided_by: row.stored.decided_by } : row;
+
+function decision(effective: McpToggleRow, layer: McpToggleLayer): string {
+  const row = stored(effective);
   if (row.decided_by !== layer) return `${onOff(row.enabled)}, ${source(row.decided_by)}`;
   const { inherited } = row;
   const wider = inherited ? ` (inherits ${onOff(inherited.enabled)} ${source(inherited.decided_by)})` : "";
@@ -31,6 +35,8 @@ function notes(row: McpToggleRow): string[] {
   if (row.unknown) out.push("Unknown server");
   if (row.plugin_status === "no_answer") out.push("No answer from plugin, not currently offered");
   if (row.plugin_status === "not_running") out.push("Plugin not running");
+  if (row.stored) out.push("Not applied: a toggle setting could not be read, so this server stays Off");
+  if (row.loses_collision) out.push("Loses a key collision with another enabled server, not injected");
   if (row.shadowed_by) out.push(`Off here, same name still comes from ${row.shadowed_by}`);
   return out;
 }
@@ -48,8 +54,10 @@ function silentPlugins({ rows, plugins }: McpToggleList): string[] {
   });
 }
 
-const ownChoice = (row: McpToggleRow, layer: McpToggleLayer): Choice =>
-  row.decided_by !== layer ? "inherit" : row.enabled ? "on" : "off";
+const ownChoice = (effective: McpToggleRow, layer: McpToggleLayer): Choice => {
+  const row = stored(effective);
+  return row.decided_by !== layer ? "inherit" : row.enabled ? "on" : "off";
+};
 
 export function McpToggleState({ row, layer }: { row: McpToggleRow; layer: McpToggleLayer }) {
   return (
@@ -184,7 +192,7 @@ export function McpToggleNotices({ toggles }: { toggles: McpTogglesState }) {
     <>
       {list?.layers_unreadable && (
         <PanelMessage tone="warning" role="status" testId="mcp-toggles-unreadable" className="px-1 mb-2">
-          A toggle setting could not be read. Servers without an explicit choice stay off until it is fixed.
+          A toggle setting could not be read. Only Session choices apply and other servers stay off until it is fixed.
         </PanelMessage>
       )}
       {failed && (

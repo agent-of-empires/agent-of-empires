@@ -555,6 +555,7 @@ const requestCases: RequestCase[] = [
   ],
   ["GET /api/mcp/servers", () => api.fetchMcpServers()],
   ["GET /api/mcp/servers?agent=my%20agent", () => api.fetchMcpServers("my agent")],
+  ["GET /api/mcp/servers?refresh=true", () => api.fetchMcpServers(undefined, true)],
   [
     "POST /api/mcp/servers/a%2Fb/resolve",
     () => api.resolveMcpConflict("a/b", "claude", "aoe", "fp"),

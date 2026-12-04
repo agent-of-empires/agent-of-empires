@@ -98,6 +98,30 @@ describe("McpToggles", () => {
     expect((await rowOf("fs")).textContent).toContain("Off, set here (inherits On by default)");
   });
 
+  it("keeps a stored override resettable while a fail-closed row reads Off", async () => {
+    const recorded = serve(() => [
+      row({
+        key: "docs",
+        enabled: false,
+        decided_by: "default",
+        stored: { enabled: true, decided_by: "profile" },
+        inherited: { enabled: false, decided_by: "default" },
+      }),
+    ]);
+    render(<McpToggles scope={{ layer: "profile", profile: "work" }} />);
+
+    const docs = await rowOf("docs");
+    expect(docs.textContent).toContain("On, set here");
+    expect(docs.textContent).toContain("Not applied: a toggle setting could not be read");
+    expect(within(docs).getByRole("button", { name: "On" }).getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(within(docs).getByRole("button", { name: "Inherit" }));
+    await waitFor(() => expect(recorded.writes).toHaveLength(1));
+    expect(recorded.writes[0]).toEqual({
+      layer: "profile",
+      body: { key: "docs", enabled: null, profile: "work" },
+    });
+  });
+
   it.each<[McpToggleScope, Record<string, string>, Record<string, unknown>]>([
     [{ layer: "global" }, {}, {}],
     [{ layer: "profile", profile: "work" }, { profile: "work" }, { profile: "work" }],
@@ -200,6 +224,15 @@ describe("McpToggles", () => {
     render(<McpToggles scope={{ layer: "global" }} />);
 
     expect((await rowOf("docs")).textContent).toContain("Off here, same name still comes from agent-native:claude");
+  });
+
+  it("notes a plugin server that loses a key collision", async () => {
+    serve(() => [
+      row({ key: "plugin:acme.a/acme_a__docs", plugin_id: "acme.a", plugin_status: "offered", loses_collision: true }),
+    ]);
+    render(<McpToggles scope={{ layer: "global" }} />);
+
+    expect((await rowOf("plugin:acme.a/acme_a__docs")).textContent).toContain("Loses a key collision");
   });
 
   it("tells a running Session that changes apply at the next agent start", async () => {

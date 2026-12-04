@@ -81,14 +81,16 @@ pub fn load_profile_mcp_toggles(
         if content.trim().is_empty() {
             return Ok(Default::default());
         }
-        let config: ProfileConfig = toml::from_str(&content)?;
-        match config
-            .overrides
-            .get("mcp")
-            .and_then(|mcp| mcp.get("toggles"))
-        {
+        let table: toml::Table = toml::from_str(&content)?;
+        let Some(mcp) = table.get("mcp") else {
+            return Ok(Default::default());
+        };
+        let Some(mcp) = mcp.as_table() else {
+            anyhow::bail!("[mcp] in the profile config is not a table");
+        };
+        match mcp.get("toggles") {
             None => Ok(Default::default()),
-            Some(toggles) => Ok(serde_json::from_value(toggles.clone())?),
+            Some(toggles) => Ok(toggles.clone().try_into()?),
         }
     })();
     result.map_err(|error: anyhow::Error| error.context(crate::session::LoadSource(path)))

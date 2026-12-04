@@ -31,6 +31,7 @@ vi.mock("../../../lib/api", () => ({
     }),
   ),
   fetchMcpToggles: vi.fn(() => Promise.resolve({ rows: [], plugins: [] })),
+  fetchMcpLogins: vi.fn(() => Promise.resolve([])),
   fetchSettings: vi.fn(() => Promise.resolve({ mcp: { enabled: false } })),
   getSettingsSchema: vi.fn(() => Promise.resolve([MCP_ENABLED])),
   updateSettings: vi.fn(() => Promise.resolve("committed" as const)),

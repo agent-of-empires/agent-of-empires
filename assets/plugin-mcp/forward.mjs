@@ -1,19 +1,28 @@
-// Bridges a stdio MCP client to one AoE plugin MCP endpoint over the daemon's unix socket.
+// Bridges a stdio MCP client to one AoE MCP endpoint over the daemon's unix socket.
 // Usage: node forward.mjs <socket> <plugin id> <server>
-// Env: AOE_PLUGIN_MCP_TOKEN (the derived credential), AOE_PLUGIN_MCP_SESSION (the session id).
+//        node forward.mjs <socket> --oauth <key id>
+// Env: AOE_PLUGIN_MCP_TOKEN (the derived credential), AOE_PLUGIN_MCP_SESSION (the session id),
+// AOE_PLUGIN_MCP_HEADERS (optional JSON object of the server's own X- headers).
 // Stdout carries only JSON-RPC lines; the credential is never printed.
 import http from "node:http";
 import readline from "node:readline";
+import { StringDecoder } from "node:string_decoder";
 
-const [socketPath, plugin, server] = process.argv.slice(2);
+const [socketPath, first, second] = process.argv.slice(2);
 const token = process.env.AOE_PLUGIN_MCP_TOKEN ?? "";
 const session = process.env.AOE_PLUGIN_MCP_SESSION ?? "";
-const endpoint = `/mcp/plugins/${plugin}/${server}`;
+const EXTRA_NAME = /^x-[a-z0-9_-]+$/;
+const EXTRA_VALUE = /^[\x20-\x7e\t]*$/;
+const extra = extraHeaders(process.env.AOE_PLUGIN_MCP_HEADERS);
+const oauth = first === "--oauth";
+const endpoint = oauth ? `/mcp/oauth/${second}` : `/mcp/plugins/${first}/${second}`;
 // The socket router accepts only this Host.
 const HOST = "aoe-plugin-mcp.invalid";
-// Above the daemon's 600 s ceiling for one forwarded call.
+// Idle limit for one forwarded call, above the daemon's 600 s ceiling; any received bytes reset it.
 const TIMEOUT_MS = 610_000;
+const STREAM_IDLE_MS = 1_800_000;
 const EXIT_GRACE_MS = 2_000;
+const STREAM_LINGER_MS = 500;
 // Calls forwarded at once. A slot is held until the reply is flushed to stdout, so a slow
 // reader holds back new calls instead of buffering replies without limit. Calls beyond it wait
 // in a bounded queue and are refused with an error past that; stdin is always read, so a
@@ -25,6 +34,12 @@ const VERSION_SHAPE = /^\d{4}-\d{2}-\d{2}$/;
 const METHOD_SHAPE = /^[A-Za-z0-9_./-]+$/;
 // From this revision on the server checks Mcp-Method and Mcp-Name against the body.
 const STANDARD_HEADERS = "2026-07-28";
+const SESSION_ID_SHAPE = /^[\x21-\x7e]+$/;
+const REFUSAL_LIMIT = 1000;
+const MAX_BUFFERED = 4 * 1024 * 1024;
+const PROXY_REFUSAL_HEADER = "aoe-mcp-proxy-refusal";
+const UNSAFE_TEXT =
+  /[\u0000-\u001f\u007f-\u009f­؜᠎​-‏‪-‮⁠-⁯﻿￹-￻]+/g;
 const NAME_PARAM = {
   "tools/call": "name",
   "prompts/get": "name",
@@ -37,6 +52,7 @@ const NAME_PARAM = {
 };
 
 let negotiated;
+let mcpSession;
 let stdinClosed = false;
 const inFlight = new Map();
 const queue = [];
@@ -46,7 +62,21 @@ let active = 0;
 process.stdout.on("error", () => process.exit(0));
 
 function write(message, flushed) {
-  process.stdout.write(`${JSON.stringify(message)}\n`, flushed);
+  return process.stdout.write(`${JSON.stringify(message)}\n`, flushed);
+}
+
+const held = new Set();
+
+function hold(response) {
+  response.pause();
+  held.add(response);
+  if (held.size === 1) {
+    process.stdout.once("drain", () => {
+      const resumed = [...held];
+      held.clear();
+      resumed.forEach((response) => response.resume());
+    });
+  }
 }
 
 // `process.exit` can drop stdout bytes still buffered in a pipe; the empty write's callback
@@ -76,8 +106,36 @@ function headerValue(value) {
   return plain ? value : `=?base64?${Buffer.from(value, "utf8").toString("base64")}?=`;
 }
 
+function extraHeaders(raw) {
+  let parsed;
+  try {
+    parsed = JSON.parse(raw ?? "{}");
+  } catch {
+    return {};
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return {};
+  }
+  const kept = {};
+  for (const [key, value] of Object.entries(parsed)) {
+    const name = key.toLowerCase();
+    if (
+      EXTRA_NAME.test(name) &&
+      !name.startsWith("x-aoe-") &&
+      !name.startsWith("x-forwarded-") &&
+      name !== "x-real-ip" &&
+      typeof value === "string" &&
+      EXTRA_VALUE.test(value)
+    ) {
+      kept[name] = value;
+    }
+  }
+  return kept;
+}
+
 function headersFor(message, body) {
   const headers = {
+    ...extra,
     host: HOST,
     authorization: `Bearer ${token}`,
     "x-aoe-session": session,
@@ -85,6 +143,9 @@ function headersFor(message, body) {
     "content-type": "application/json",
     "content-length": Buffer.byteLength(body),
   };
+  if (mcpSession !== undefined && message?.method !== "initialize") {
+    headers["mcp-session-id"] = mcpSession;
+  }
   const meta = message?.params?._meta?.[META_VERSION];
   const version = typeof meta === "string" ? meta : message?.method === "initialize" ? undefined : negotiated;
   if (typeof version !== "string") {
@@ -111,23 +172,39 @@ function isJsonRpc(value) {
   return value !== null && typeof value === "object" && value.jsonrpc === "2.0";
 }
 
-// The endpoint answers plain JSON; an SSE-framed reply is unwrapped event by event.
-function replies(contentType, body) {
-  if (contentType.includes("text/event-stream")) {
-    return body
-      .split(/\r?\n\r?\n/)
-      .map((event) =>
-        event
-          .split(/\r?\n/)
-          .filter((line) => line.startsWith("data:"))
-          .map((line) => line.slice(5).replace(/^ /, ""))
-          .join("\n"),
-      )
-      .filter((data) => data.length > 0)
-      .map((data) => JSON.parse(data));
+function parsed(text) {
+  try {
+    const value = JSON.parse(text);
+    return Array.isArray(value) ? value : [value];
+  } catch {
+    return [];
   }
-  const value = JSON.parse(body);
-  return Array.isArray(value) ? value : [value];
+}
+
+function eventData(event) {
+  return event
+    .split(/\r?\n/)
+    .filter((line) => line.startsWith("data:"))
+    .map((line) => line.slice(5).replace(/^ /, ""))
+    .join("\n");
+}
+
+function printable(text) {
+  return text.replace(UNSAFE_TEXT, " ").trim().slice(0, REFUSAL_LIMIT);
+}
+
+function refusal(response, body) {
+  const status = response.statusCode;
+  const plain = (response.headers["content-type"] ?? "").startsWith("text/plain");
+  const marked = response.headers[PROXY_REFUSAL_HEADER] !== undefined;
+  const text = marked && plain && status >= 400 ? printable(body) : "";
+  if (text.length > 0) {
+    return text;
+  }
+  if (marked) {
+    return `The AoE MCP endpoint answered HTTP ${status} without a JSON-RPC reply.`;
+  }
+  return `The MCP server answered HTTP ${status}.`;
 }
 
 function idle() {
@@ -167,6 +244,7 @@ function forward(message, body, counted) {
   }
   let settled = false;
   let answered = false;
+  let replied = false;
   const finish = () => {
     if (!settled) {
       settled = true;
@@ -182,43 +260,115 @@ function forward(message, body, counted) {
   const request = http.request(
     { socketPath, path: endpoint, method: "POST", headers, timeout: TIMEOUT_MS },
     (response) => {
-      const chunks = [];
-      response.on("data", (chunk) => chunks.push(chunk));
-      response.on("error", () => {});
-      response.on("close", () => {
-        // After `end` the reply's flush callback releases the slot, not the close.
+      const sent = headers["mcp-session-id"];
+      if (response.statusCode === 404 && sent !== undefined && mcpSession === sent) {
+        mcpSession = undefined;
+      }
+      const assigned = response.headers["mcp-session-id"];
+      if (
+        message.method === "initialize" &&
+        typeof assigned === "string" &&
+        SESSION_ID_SHAPE.test(assigned)
+      ) {
+        mcpSession = assigned;
+      }
+      const stream = (response.headers["content-type"] ?? "").includes("text/event-stream");
+      if (oauth && stream) {
+        request.setTimeout(STREAM_IDLE_MS);
+      }
+      const decoder = new StringDecoder("utf8");
+      let buffered = "";
+      let bufferedBytes = 0;
+      let written = 0;
+      const emit = (value) => {
+        if (!isJsonRpc(value)) {
+          return;
+        }
+        if (message.method === "initialize" && typeof value.result?.protocolVersion === "string") {
+          negotiated = value.result.protocolVersion;
+        }
+        const matching = isRequest(message) && value.id === message.id && value.method === undefined;
+        if (matching) {
+          replied = true;
+        }
+        written += 1;
+        const accepted = write(value);
+        if (matching && stream) {
+          process.stdout.write("", finish);
+          setTimeout(() => {
+            answered = true;
+            request.destroy();
+          }, STREAM_LINGER_MS).unref();
+        }
+        if (!accepted && stream) {
+          hold(response);
+        }
+      };
+      const drain = (final) => {
+        if (!stream) {
+          return;
+        }
+        const events = buffered.split(/\r?\n\r?\n/);
+        buffered = final ? "" : events.pop();
+        bufferedBytes = Buffer.byteLength(buffered);
+        for (const event of events) {
+          const data = eventData(event);
+          if (data.length > 0) {
+            parsed(data).forEach(emit);
+          }
+        }
+      };
+      const done = () => {
+        if (replied || (!isRequest(message) && written > 0)) {
+          process.stdout.write("", finish);
+        } else {
+          return false;
+        }
+        return true;
+      };
+      response.on("data", (chunk) => {
         if (answered) {
           return;
         }
+        buffered += decoder.write(chunk);
+        bufferedBytes += chunk.length;
+        drain(false);
+        if (bufferedBytes > MAX_BUFFERED) {
+          answered = true;
+          request.destroy();
+          if (!done()) {
+            fail(message, -32603, "The MCP reply exceeds the 4 MiB the AoE forwarder buffers.", finish);
+          }
+        }
+      });
+      response.on("error", () => {});
+      response.on("close", () => {
+        if (answered) {
+          return;
+        }
+        answered = true;
+        if (done()) {
+          return;
+        }
         if (!settled && !request.cancelledByClient) {
-          fail(message, -32603, "The AoE plugin MCP endpoint closed the reply early.", finish);
+          fail(message, -32603, "The AoE MCP endpoint closed the reply early.", finish);
         } else {
           finish();
         }
       });
       response.on("end", () => {
+        if (answered) {
+          return;
+        }
         answered = true;
-        const text = Buffer.concat(chunks).toString("utf8");
-        let messages = [];
-        try {
-          messages = text.length > 0 ? replies(response.headers["content-type"] ?? "", text) : [];
-        } catch {
-          messages = [];
+        buffered += decoder.end();
+        if (stream) {
+          drain(true);
+        } else if (buffered.length > 0) {
+          parsed(buffered).forEach(emit);
         }
-        const rpc = messages.filter(isJsonRpc);
-        for (const [i, reply] of rpc.entries()) {
-          if (message.method === "initialize" && typeof reply.result?.protocolVersion === "string") {
-            negotiated = reply.result.protocolVersion;
-          }
-          write(reply, i === rpc.length - 1 ? finish : undefined);
-        }
-        if (rpc.length === 0) {
-          fail(
-            message,
-            -32603,
-            `The AoE plugin MCP endpoint answered HTTP ${response.statusCode} without a JSON-RPC reply.`,
-            finish,
-          );
+        if (!done()) {
+          fail(message, -32603, written > 0 ? "The AoE MCP endpoint ended the reply without an answer." : refusal(response, buffered), finish);
         }
       });
     },
@@ -231,9 +381,14 @@ function forward(message, body, counted) {
     if (answered) {
       return;
     }
+    if (replied) {
+      answered = true;
+      process.stdout.write("", finish);
+      return;
+    }
     if (!settled && !request.cancelledByClient) {
       const cause = error.message === "timeout" ? "timed out" : `is unreachable (${error.code ?? "error"})`;
-      fail(message, -32603, `The AoE plugin MCP socket ${cause}.`, finish);
+      fail(message, -32603, `The AoE MCP socket ${cause}.`, finish);
     } else {
       finish();
     }

@@ -12,9 +12,9 @@ use tracing::{debug, info, warn};
 use super::agents::log_wrapper_substitution;
 use super::launch::{
     admit_stored_row, apply_claude_store_pin, apply_declared_config_dir,
-    await_resume_to_completion, before_session_env, discovery_key, mcp_toggles_unreadable_notice,
-    neutral_boot_fallback, overlay_env, proxy_degraded_notice, publish_rejection,
-    refresh_spawn_model_effort, resolve_mcp_servers, McpHostEnv, McpPaths, McpSandboxScope,
+    await_resume_to_completion, before_session_env, discovery_key, neutral_boot_fallback,
+    overlay_env, proxy_degraded_notice, publish_rejection, refresh_spawn_model_effort,
+    resolve_mcp_servers, McpHostEnv, McpPaths, McpSandboxScope,
 };
 use super::teardown::{settle_sweeping_if_owed, tear_down_runner, wait_for_exit};
 use super::{
@@ -906,19 +906,18 @@ impl<S: BroadcastSink> Drain<S> {
             reservation.cancellation(),
             Self::refresh_launch_env(&self.session_id, &mut config, container.runtime_use()),
         )
-        .await;
-        let refreshed_ok = refreshed.is_ok();
-        let toggles_unreadable = refreshed.ok().flatten();
+        .await
+        .ok();
         self.refuse_if_dismissed(&config).await;
         let cancelled = lock_recover(&self.lifecycle).cancel_requested(&respawn_lease);
-        if !refreshed_ok || cancelled.is_some() {
+        let Some(mcp_notices) = refreshed.filter(|_| cancelled.is_none()) else {
             if lock_recover(&self.lifecycle).convert_to_stopping(&respawn_lease) {
                 self.finish_cancelled(&respawn_lease, previous).await;
             }
             return None;
-        }
-        if let Some(reason) = &toggles_unreadable {
-            self.publish(mcp_toggles_unreadable_notice(reason));
+        };
+        for notice in mcp_notices {
+            self.publish(notice);
         }
         if let Some((wrapper, base)) = &config.wrapper_substitution {
             log_wrapper_substitution(session_id, &config.tool, wrapper, base);
@@ -1091,7 +1090,7 @@ impl<S: BroadcastSink> Drain<S> {
         session_id: &str,
         config: &mut SpawnConfig,
         runtime: crate::acp::mcp_rewrite::RuntimeUse,
-    ) -> Option<String> {
+    ) -> Vec<Event> {
         let agent = config.agent_key.clone();
         let profile = config.source_profile.clone().unwrap_or_default();
         let config_path = config.config_path.clone();
@@ -1183,9 +1182,10 @@ impl<S: BroadcastSink> Drain<S> {
             "MCP re-resolution on respawn failed",
         )
         .await;
+        let notices = resolved_mcp.notices();
         config.mcp_servers = resolved_mcp.servers;
         config.mcp_credentials = resolved_mcp.credentials;
-        resolved_mcp.toggles_unreadable
+        notices
     }
 
     /// Route an archived, trashed or purged row through the stop path, so the cancellation retires
@@ -3146,17 +3146,22 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn respawn_hands_back_the_unreadable_session_row_reason() {
+    async fn respawn_hands_back_the_unreadable_session_row_notice() {
         let (_home, temp) = isolate_home();
         let _env = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
         let mut config = runner_config(worker_registry::socket_path_for("s-no-row").unwrap());
         config.base_host_environment = vec![("HOME".into(), temp.path().display().to_string())];
         config.host_environment = config.base_host_environment.clone();
 
-        let reason =
+        let notices =
             Drain::<VecSink>::refresh_launch_env("s-no-row", &mut config, Default::default()).await;
 
-        assert!(reason.is_some_and(|reason| reason.contains("s-no-row")));
+        assert!(notices.iter().any(|notice| matches!(
+            notice,
+            Event::SessionNotice { title, description, .. }
+                if title == "MCP toggles could not be read"
+                    && description.as_deref().is_some_and(|d| d.contains("s-no-row"))
+        )));
     }
     #[tokio::test]
     #[serial_test::serial]
@@ -3281,6 +3286,8 @@ mod tests {
             sandbox_socket: None,
             mcp: false,
             secret: secret.clone(),
+            plugin_endpoints: true,
+            oauth_local_only: false,
         });
 
         let mut config = runner_config(worker_registry::socket_path_for("s-plugin").unwrap());

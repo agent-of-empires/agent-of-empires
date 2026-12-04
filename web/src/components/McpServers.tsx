@@ -7,6 +7,8 @@ import {
   createMcpServer,
   updateMcpServer,
   deleteMcpServer,
+  fetchMcpLogins,
+  type McpLoginSummary,
   type McpServerInput,
   type McpServersResponse,
   type McpServerView,
@@ -20,9 +22,13 @@ import { BUTTON_DANGER_GHOST_SM, BUTTON_PRIMARY_SM, BUTTON_SECONDARY_SM, ROWS } 
 import { Notice, PanelMessage, SectionHeading } from "./panelParts";
 import { McpServerForm } from "./McpServerForm";
 import { McpToggleChoices, McpToggleNotices, McpToggleState, McpUnlistedToggles } from "./McpToggles";
+import { McpLoginState } from "./McpLogin";
 import { useMcpToggles } from "../hooks/useMcpToggles";
+import { loginFor, showsLoginState } from "../lib/mcpLogin";
 
 const GLOBAL_SCOPE = { layer: "global" } as const;
+const SETTLE_MS = 1500;
+const SETTLE_TRIES = 5;
 
 /** One-line redacted connection detail: command/args or url, plus secret NAMES. */
 function detail(s: McpServerView): string {
@@ -46,6 +52,7 @@ function ServerRow({
   onToggle,
   onEdit,
   onDelete,
+  children,
 }: {
   s: McpServerView;
   off: boolean;
@@ -56,6 +63,7 @@ function ServerRow({
   onToggle?: (enabled: boolean | null) => void;
   onEdit?: () => void;
   onDelete?: () => void;
+  children?: React.ReactNode;
 }) {
   return (
     <div data-testid="mcp-server-row" data-mcp-key={s.name} className="py-3">
@@ -103,6 +111,7 @@ function ServerRow({
           <McpToggleState row={toggle} layer="global" />
         </div>
       )}
+      {children}
     </div>
   );
 }
@@ -167,6 +176,7 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
   const [notice, setNotice] = useState<string | null>(null);
   const [form, setForm] = useState<{ server?: McpServerView } | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
+  const [logins, setLogins] = useState<McpLoginSummary[]>([]);
   const latestLoad = useRef(0);
   const toggles = useMcpToggles(
     GLOBAL_SCOPE,
@@ -181,16 +191,21 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
   const { reload: reloadToggles } = toggles;
   const { reload: reloadOwn } = own;
 
-  const loadServers = useCallback(async () => {
+  const loadServers = useCallback(async (refresh = false) => {
     const request = ++latestLoad.current;
-    const result = await fetchMcpServers();
-    if (request !== latestLoad.current) return;
-    if (result === null) {
-      setError(true);
-    } else {
-      setError(false);
-      setData(result);
+    const loginsDone = fetchMcpLogins().then((loginList) => {
+      if (request === latestLoad.current) setLogins(loginList ?? []);
+    });
+    const result = await fetchMcpServers(undefined, refresh);
+    if (request === latestLoad.current) {
+      if (result === null) {
+        setError(true);
+      } else {
+        setError(false);
+        setData(result);
+      }
     }
+    await loginsDone;
   }, []);
 
   useEffect(() => {
@@ -198,11 +213,27 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
     return () => clearTimeout(first);
   }, [loadServers]);
 
-  const load = async () => {
-    reloadToggles();
-    reloadOwn();
-    await loadServers();
-  };
+  const load = useCallback(
+    async (refresh = false) => {
+      reloadToggles();
+      reloadOwn();
+      await loadServers(refresh);
+    },
+    [reloadToggles, reloadOwn, loadServers],
+  );
+
+  const [settling, setSettling] = useState(0);
+  const checking = [...(data?.effective ?? []), ...(data?.disabled ?? [])].some(
+    (s) => s.loginSupportReason === "pending",
+  );
+  useEffect(() => {
+    if (!checking || settling >= SETTLE_TRIES) return;
+    const timer = setTimeout(() => {
+      setSettling((tries) => tries + 1);
+      void load();
+    }, SETTLE_MS);
+    return () => clearTimeout(timer);
+  }, [checking, settling, load]);
 
   const agent = data?.agent ?? "";
 
@@ -425,7 +456,17 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
                       : undefined
                   }
                   onDelete={owned ? () => onDelete(s.name) : undefined}
-                />
+                >
+                  {showsLoginState(s) && (
+                    <McpLoginState
+                      server={s}
+                      login={loginFor(s, logins)}
+                      readOnly={readOnly}
+                      onChanged={() => void load()}
+                      onRecheck={() => load(true)}
+                    />
+                  )}
+                </ServerRow>
               );
             })}
           </div>

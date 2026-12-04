@@ -23,6 +23,7 @@ vi.mock("../../lib/api", () => ({
   updateMcpServer: (name: string, input: McpServerInput) => updateMcpServer(name, input),
   deleteMcpServer: (name: string) => deleteMcpServer(name),
   fetchMcpToggles: () => Promise.resolve({ rows: [], plugins: [] }),
+  fetchMcpLogins: () => Promise.resolve([]),
 }));
 
 // Imported after the mock is registered.
