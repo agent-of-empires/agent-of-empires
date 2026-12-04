@@ -3285,10 +3285,10 @@ fn an_opted_out_yolo_survives_the_agent_the_form_picks() {
 /// The project's own agent wins, then the profile's own `default_tool`, then the one last
 /// launched here, then the inherited `default_tool`; an agent that is no longer installed is
 /// skipped.
-#[test]
+/// skipped.
 fn the_agent_defaults_to_the_project_then_the_profile_then_the_last_launch_then_the_config() {
     // (project's agent, profile's own, last launched, default_tool, preselected)
-    let cases = [
+    // (project's agent, profile's own, last launched, default_tool, preselected)
         (None, None, None, None, "claude"),
         (None, None, None, Some("codex"), "codex"),
         (None, None, Some("opencode"), Some("codex"), "opencode"),
@@ -3306,6 +3306,22 @@ fn the_agent_defaults_to_the_project_then_the_profile_then_the_last_launch_then_
             None,
             Some("uninstalled"),
             Some("opencode"),
+            None,
+            "opencode",
+        ),
+        (None, None, Some("uninstalled"), Some("codex"), "codex"),
+    for (project, profile, last, configured, want) in cases {
+            None,
+            Some("codex"),
+            Some("opencode"),
+            Some("codex"),
+            "codex",
+        ),
+        (Some("opencode"), Some("codex"), None, None, "opencode"),
+        let index = dialog.default_tool_index(project, profile, &config);
+            None,
+            Some("uninstalled"),
+            "{project:?} {profile:?} {last:?} {configured:?}"
             None,
             "opencode",
         ),
@@ -3329,7 +3345,7 @@ fn the_agent_defaults_to_the_project_then_the_profile_then_the_last_launch_then_
 /// What a dialog launched with and the fold the user picked come back in the next one.
 #[test]
 #[serial_test::serial]
-fn the_next_dialog_opens_on_the_last_launched_agent_and_the_chosen_fold() {
+    dialog.remember_choices();
     let temp_home = tempfile::tempdir().expect("temp home");
     let _home = crate::session::test_support::isolate_home(temp_home.path());
     let open = || {
@@ -3337,7 +3353,8 @@ fn the_next_dialog_opens_on_the_last_launched_agent_and_the_chosen_fold() {
             AvailableTools::with_tools(&["claude", "codex"]),
             Vec::new(),
             "default",
-            vec!["default".to_string()],
+    dialog.remember_choices();
+    remember_launch("codex", &project);
         )
     };
     let mut dialog = open();
@@ -3346,7 +3363,7 @@ fn the_next_dialog_opens_on_the_last_launched_agent_and_the_chosen_fold() {
     // An error's unfold is not the user's choice.
     dialog.reveal(|f| f.title);
     dialog.remember_choices(None);
-    assert!(!open().more_options);
+    remember_launch("codex", "");
 
     focus_more(&mut dialog);
     dialog.handle_key(key(KeyCode::Char(' ')));
