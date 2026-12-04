@@ -41,6 +41,10 @@ function profileDetails(profile: PluginAgentProfile): string[] {
   if (profile.memory_path_regex) {
     details.push(`profile memory path regex (runs in the browser): ${profile.memory_path_regex}`);
   }
+  if (profile.free_text_options) {
+    const { selected, labels } = profile.free_text_options;
+    details.push(`profile free-text options (highlighted by ${selected}): ${labels.join(", ")}`);
+  }
   return details;
 }
 
