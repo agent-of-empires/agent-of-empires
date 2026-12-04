@@ -1689,6 +1689,93 @@ fn live_send_attaches_an_agent_pane_whose_status_is_unclassified() {
     }
 }
 
+#[test]
+#[serial]
+fn live_send_recovery_refuses_a_shell_after_the_daemon_receipt() {
+    use crate::daemon::{RuntimeCursor, TerminalTarget, TerminalTargetStatus};
+    use crate::session::{PaneObservation, PanePresence};
+    use crate::tmux::test_helpers::{
+        only_pane_id, require_tmux, settle_server, wait_for_pane_command, TmuxTestSession,
+    };
+    use crate::tui::home::live_send::LiveSendTarget;
+
+    require_tmux!();
+    let mut env = create_test_env_with_sessions(1);
+    let id = env.view.instance_at(0).id.clone();
+    env.view.select_session_by_id(&id);
+    let session = TmuxTestSession::new("aoe_recovery_receipt");
+    let name = session.name();
+    let mut launch = ["new-session", "-d", "-s", name, "cat"]
+        .map(String::from)
+        .to_vec();
+    crate::tmux::utils::append_pane_base_index_args(&mut launch, name);
+    settle_server();
+    assert!(crate::tmux::tmux_command()
+        .args(launch)
+        .status()
+        .unwrap()
+        .success());
+    let pane = only_pane_id(name);
+    wait_for_pane_command(&pane, "cat");
+
+    let mut row = daemon_row(env.view.get_instance(&id).unwrap(), "Error");
+    row.view = crate::session::View::Terminal;
+    row.lifecycle_generation = 4;
+    row.agent_pane = PaneObservation {
+        state: PanePresence::Alive,
+        tmux_session: Some(name.into()),
+        legacy_tool: None,
+    };
+    let SessionFeedResult::Snapshot(mut snapshot) = snapshot_of(vec![row]) else {
+        unreachable!()
+    };
+    env.view
+        .session_feed
+        .publish_for_test(SessionFeedResult::Snapshot(snapshot.clone()));
+    env.view.apply_session_feed();
+    let mut respond = env.view.session_feed.engagement_native_driver_for_test();
+    env.view
+        .prepare_live_send_target(&id, LiveSendTarget::Agent, None)
+        .unwrap();
+    assert!(matches!(
+        respond(
+            Ok(RuntimeCursor {
+                epoch: "test".into(),
+                revision: 2,
+            }),
+            Some(TerminalTarget {
+                tmux_session: name.into(),
+                status: TerminalTargetStatus::Alive,
+                agent_process_confirmed: true,
+                lifecycle_generation: 4,
+                profile: "test".into(),
+            }),
+        ),
+        Some(crate::tui::session_feed::SessionRequest::EnsureAgent { .. })
+    ));
+
+    // Keep the same pane and session name, but replace its foreground process
+    // before applying the snapshot that would authorize the continuation.
+    assert!(crate::tmux::tmux_command()
+        .args(["respawn-pane", "-k", "-t", &pane, "sh"])
+        .status()
+        .unwrap()
+        .success());
+    wait_for_pane_command(&pane, "sh");
+    assert_eq!(only_pane_id(name), pane);
+    std::sync::Arc::make_mut(&mut snapshot).cursor.revision = 2;
+    env.view
+        .session_feed
+        .publish_for_test(SessionFeedResult::Snapshot(snapshot));
+    env.view.apply_session_feed();
+
+    assert!(env.view.take_native_attachment().is_none());
+    assert_eq!(
+        env.view.info_dialog.as_ref().map(|dialog| dialog.message()),
+        Some("Could not confirm the agent is still running in the prepared pane.")
+    );
+}
+
 /// A complete runtime row, with deliberate canonical changes for the scenario.
 fn canonical_row(
     instance: &Instance,
