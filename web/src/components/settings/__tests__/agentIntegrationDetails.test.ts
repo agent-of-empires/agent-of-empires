@@ -12,6 +12,7 @@ describe("agentIntegrationDetails", () => {
         card_aliases: { read: ["Open"] },
         special_titles: { workflow_names: ["Flow"] },
         memory_path_regex: "memory/[a-z]+$",
+        free_text_options: { selected: ">", labels: ["Other", "Tell me"] },
       },
     });
     expect(after).toEqual([
@@ -19,6 +20,7 @@ describe("agentIntegrationDetails", () => {
       "profile read cards: Open",
       "profile workflow titles: Flow",
       "profile memory path regex (runs in the browser): memory/[a-z]+$",
+      "profile free-text options (highlighted by >): Other, Tell me",
       "native replies: no",
     ]);
     expect(before).toEqual(["native replies: no"]);
