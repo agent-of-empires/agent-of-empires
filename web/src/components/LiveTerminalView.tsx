@@ -16,7 +16,7 @@ function typingBarEdgeGap(): number {
 import { ArrowJoystick } from "./ArrowJoystick";
 import { useWebSettings } from "../hooks/useWebSettings";
 import { invalidateRetainedImeContext, resetHiddenInput } from "../lib/mobileKeyboardProxy";
-import { isSecretPromptAt } from "../lib/secretPrompt";
+import { cursorLine, isSecretPromptAt } from "../lib/secretPrompt";
 import { cursorLineIndex } from "../lib/liveMouse";
 import { EMPTY_TYPED_LINE, typedLineEventForKeys, typedLineReducer } from "../lib/typedLine";
 import { TerminalConnectionBanners } from "./TerminalConnectionBanners";
@@ -188,15 +188,20 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   // the last answer, so a prompt stays masked until a frame shows it gone.
   const frame = live.state.frame;
   const frameRows = frame?.cursor ? (frame.lines ?? frameLines(frame.content)) : null;
+  const cursorAt = frame?.cursor && frameRows ? cursorLineIndex(frameRows.length, frame.rows, frame.cursor.y) : null;
+  // The cursor line as typing began: the evidence that typed text at the line's end was echoed.
+  const [typedBase, setTypedBase] = useState<string | null>(null);
+  const typing = typedLine.text !== "" || typedLine.composing !== "";
+  const baseNow = typing
+    ? typedBase
+    : frame?.cursor && frameRows && cursorAt !== null
+      ? cursorLine(frameRows, frame.wrapped, cursorAt, frame.cursor.x)
+      : null;
+  if (baseNow !== typedBase) setTypedBase(baseNow);
   const [secretPrompt, setSecretPrompt] = useState(false);
   const atSecretPrompt =
-    frame?.cursor && frameRows
-      ? isSecretPromptAt(
-          frameRows,
-          frame.wrapped,
-          cursorLineIndex(frameRows.length, frame.rows, frame.cursor.y),
-          typedLine,
-        )
+    frame?.cursor && frameRows && cursorAt !== null
+      ? isSecretPromptAt(frameRows, frame.wrapped, cursorAt, typedLine, baseNow)
       : secretPrompt;
   if (atSecretPrompt !== secretPrompt) {
     setSecretPrompt(atSecretPrompt);
