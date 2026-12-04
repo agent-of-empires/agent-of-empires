@@ -22,10 +22,11 @@ beforeEach(() => {
 describe("MobileKeysSettings", () => {
   it("edits the row: remove, reorder, add, and reset", () => {
     render(<MobileKeysSettings />);
-    expect(rowLabels()).toEqual(["EscEscape", "TabTab", "CtrlCtrl", "PastePaste from clipboard", "ComposeCompose"]);
+    expect(rowLabels()).toEqual(["EscEscape", "TabTab", "CtrlCtrl", "PastePaste from clipboard"]);
     expect(screen.getByLabelText("Move Escape up")).toHaveProperty("disabled", true);
 
     fireEvent.click(screen.getByLabelText("Remove Paste from clipboard"));
+    fireEvent.click(screen.getByLabelText("Add Compose"));
     fireEvent.click(screen.getByLabelText("Move Compose up"));
     fireEvent.click(screen.getByLabelText("Add Enter"));
     expect(stored().mobileToolbarKeys).toEqual(["esc", "tab", "compose", "ctrl", "enter"]);

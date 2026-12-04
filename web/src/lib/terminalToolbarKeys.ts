@@ -51,7 +51,8 @@ export const TOOLBAR_KEY_CATALOG: readonly ToolbarKeySpec[] = [
   { id: "compose", label: "Compose", name: "Compose" },
 ];
 
-export const DEFAULT_TOOLBAR_KEYS: readonly ToolbarKeyId[] = ["esc", "tab", "ctrl", "paste", "compose"];
+// Compose opens from the typing bar; the key stays in the catalog for a row that wants it.
+export const DEFAULT_TOOLBAR_KEYS: readonly ToolbarKeyId[] = ["esc", "tab", "ctrl", "paste"];
 
 /** Eight keys stay at least 40px wide on a 360px phone, so the row never scrolls. */
 export const MAX_TOOLBAR_KEYS = 8;

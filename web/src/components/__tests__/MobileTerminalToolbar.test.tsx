@@ -60,7 +60,6 @@ describe("MobileTerminalToolbar keys", () => {
       "Tab",
       "Ctrl",
       "Paste from clipboard",
-      "Compose",
     ]);
     cleanup();
     renderToolbar({ keys: ["enter", "esc"] });
