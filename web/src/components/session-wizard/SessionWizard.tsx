@@ -406,7 +406,7 @@ export function SessionWizard({
   // The form is seeded once, so a later prefill (a slow Start with changes) must not swap its provenance.
   const [prefill] = useState(openedWith);
   const issueText = prefill?.source?.text ?? restore?.issueText;
-  // Only a suggestion brings a first prompt; a plain New Session leaves the ask to the running session.
+  // A suggestion's prompt shows in either view; a plain form offers a First message only in Structured view.
   const [showPrompt] = useState(
     () =>
       !nameOnly &&
@@ -455,6 +455,9 @@ export function SessionWizard({
     if (!hasFinePointer() && !panelRef.current?.contains(document.activeElement)) closeRef.current?.focus();
   }, []);
   const pullLatestRef = useRef<HTMLDivElement>(null);
+  const projectChipRef = useRef<HTMLButtonElement>(null);
+  const messageRef = useRef<HTMLTextAreaElement>(null);
+  const messageFocusTried = useRef(false);
   // The create joined a running download, so its pull stage waits rather than pulls.
   const [waitingForUpdate, setWaitingForUpdate] = useState(false);
   // The failure box grows the footer and shrinks the form above it; keep the pull box it blames in view.
@@ -1039,7 +1042,13 @@ export function SessionWizard({
       return;
     }
     sentSkipOnCreateRef.current = skipOnCreate;
-    const d = { ...state.data, ...overrides };
+    const edited = { ...state.data, ...overrides };
+    const structured = structuredAvailable(
+      agents.find((a) => a.name === edited.tool),
+      edited,
+    );
+    // A plain form's First message goes only to a Structured session: a terminal agent's popup can swallow typed text.
+    const d = showPrompt || (structured && edited.useStructuredView) ? edited : { ...edited, initialPrompt: "" };
     // A seeded default can leave the sandbox on while it is unavailable; the server would reject it.
     const blocked = runtimeUp ? (isHostOnly ? hostOnlyReason : null) : sandboxBlocked;
     if (d.sandboxEnabled && blocked) {
@@ -1054,15 +1063,11 @@ export function SessionWizard({
     }
     const agent = agents.find((a) => a.name === d.tool);
     const body = {
-      ...buildCreateRequest(
-        agent?.structured_only ? { ...d, useStructuredView: true } : d,
-        structuredAvailable(agent, d),
-        {
-          skipOnCreate,
-          pullLatest: pullLatestChecked(pullOfferRef.current, d.pullLatestImage),
-          issueText,
-        },
-      ),
+      ...buildCreateRequest(d, structured, {
+        skipOnCreate,
+        pullLatest: pullLatestChecked(pullOfferRef.current, d.pullLatestImage),
+        issueText,
+      }),
       suggestion: prefill?.suggestion ?? restore?.suggestion,
       idempotency_key: newRandomId(),
     };
@@ -1311,6 +1316,16 @@ export function SessionWizard({
     !!d.initialPrompt.trim() &&
     (selectedAgent?.kind === "custom" || !!d.commandOverride);
   const agentCustomized = !!(d.extraArgs || d.commandOverride || d.customInstruction);
+  const messageShown = !nameOnly && (showPrompt || structuredOn);
+  const plainMessageReady = messageShown && !showPrompt && (d.scratch || !!d.path);
+  // Once, when a preselected project's First message appears; only from the chip focused on open.
+  useEffect(() => {
+    // The project and the agent list that shows the field arrive asynchronously, with no handler to do this in.
+    // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
+    if (!plainMessageReady || messageFocusTried.current || !hasFinePointer()) return;
+    messageFocusTried.current = true;
+    if (document.activeElement === projectChipRef.current) messageRef.current?.focus();
+  }, [plainMessageReady]);
   const openPanel = (next: Panel) => () => setPanel(next);
   // A deleted Profile needs a way out even when only one other is left.
   const profileRowShown = state.profiles.length > 1 || agentsStatus === "missing";
@@ -1393,42 +1408,11 @@ export function SessionWizard({
     <div className="space-y-4">
       {prefill?.source && <SourceStrip source={prefill.source} />}
       <RowGroup>
-        {showPrompt && (
-          <>
-            <label htmlFor="wizard-initial-prompt" className="sr-only">
-              Prompt
-            </label>
-            <textarea
-              id="wizard-initial-prompt"
-              value={d.initialPrompt}
-              onChange={(e) => handleChange("initialPrompt", e.target.value)}
-              autoFocus={hasFinePointer()}
-              rows={4}
-              className={`${ROW_INPUT} block resize-y px-4 md:px-3`}
-            />
-          </>
-        )}
-        {promptUndeliverable && (
-          <p data-testid="wizard-prompt-undeliverable" className="px-4 md:px-3 pb-2 text-[11px] text-status-warning">
-            {selectedAgent?.kind === "custom" ? "A custom agent" : "An agent with a command override"} won't receive
-            this prompt; type it in the session once it starts.
-          </p>
-        )}
-        {prefill?.template && onEditPreset && (
-          <p data-testid="wizard-template" className="px-4 md:px-3 pb-2 text-[11px] text-text-dim">
-            From the {prefill.source?.kindLabel ?? prefill.template.criterion} preset
-            {" \u00b7 "}
-            <button type="button" onClick={() => onEditPreset(prefill.template!)} className={BUTTON_INLINE}>
-              Edit preset
-            </button>
-          </p>
-        )}
-        <div
-          className={`flex flex-wrap items-center gap-2 px-4 md:px-3 pb-3 md:pb-2${showPrompt ? "" : " pt-3 md:pt-2"}`}
-        >
+        <div className="flex flex-wrap items-center gap-2 px-4 md:px-3 py-3 md:py-2">
           <ChipButton
             label="Project"
             testId="wizard-project-row"
+            buttonRef={projectChipRef}
             autoFocus={hasFinePointer() && !showPrompt}
             title={d.scratch ? undefined : d.path || undefined}
             value={
@@ -1454,6 +1438,34 @@ export function SessionWizard({
             onOpen={openPanel("agent")}
           />
         </div>
+        {messageShown && (
+          <textarea
+            id="wizard-initial-prompt"
+            ref={messageRef}
+            aria-label="First message"
+            placeholder="First message (optional)"
+            value={d.initialPrompt}
+            onChange={(e) => handleChange("initialPrompt", e.target.value)}
+            autoFocus={hasFinePointer() && showPrompt}
+            rows={4}
+            className={`${ROW_INPUT} block resize-y border-t border-surface-700/40 px-4 md:px-3`}
+          />
+        )}
+        {promptUndeliverable && (
+          <p data-testid="wizard-prompt-undeliverable" className="px-4 md:px-3 pb-2 text-[11px] text-status-warning">
+            {selectedAgent?.kind === "custom" ? "A custom agent" : "An agent with a command override"} won't receive
+            this prompt; type it in the session once it starts.
+          </p>
+        )}
+        {prefill?.template && onEditPreset && (
+          <p data-testid="wizard-template" className="px-4 md:px-3 pb-2 text-[11px] text-text-dim">
+            From the {prefill.source?.kindLabel ?? prefill.template.criterion} preset
+            {" \u00b7 "}
+            <button type="button" onClick={() => onEditPreset(prefill.template!)} className={BUTTON_INLINE}>
+              Edit preset
+            </button>
+          </p>
+        )}
         {issueText && (
           <div data-testid="wizard-issue-text-row" className="border-t border-surface-700/40 [&>div]:border-b-0">
             <SwitchRow

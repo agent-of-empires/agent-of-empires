@@ -84,6 +84,7 @@ export function ChipButton({
   title,
   highlight = false,
   autoFocus = false,
+  buttonRef,
 }: {
   /** Read before the value by assistive tech, as in "Project: my-repo". */
   label: string;
@@ -95,9 +96,11 @@ export function ChipButton({
   title?: string;
   highlight?: boolean | "error";
   autoFocus?: boolean;
+  buttonRef?: Ref<HTMLButtonElement>;
 }) {
   return (
     <button
+      ref={buttonRef}
       type="button"
       onClick={onOpen}
       data-testid={testId}
