@@ -2535,7 +2535,11 @@ function AppContent({
                     : {})}
                 >
                   {activeSession?.status === "Creating" ? (
-                    <CreatingSessionView sessionId={activeSession.id} />
+                    <CreatingSessionView
+                      sessionId={activeSession.id}
+                      idempotencyKey={activeSession.idempotency_key}
+                      onDelete={caps.readOnly ? undefined : handleDeleteSession}
+                    />
                   ) : activeSession?.view === "structured" ? (
                     <StructuredSessionStack
                       active={!fileShown}
@@ -2868,6 +2872,7 @@ function AppContent({
       return (
         <MobileMainPane
           onStartSession={(id) => void handleStartSession(id)}
+          onDeleteSession={caps.readOnly ? undefined : handleDeleteSession}
           onRestoreTrashed={(id) => handleRestoreSession(trashedWorkspaceRestoreIds(workspaces, id))}
           readOnly={caps.readOnly}
           view={rightPanelView}

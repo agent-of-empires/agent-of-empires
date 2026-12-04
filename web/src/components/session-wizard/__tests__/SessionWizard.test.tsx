@@ -44,6 +44,7 @@ const FINGERPRINT = {
 };
 
 vi.mock("../../../lib/api", () => ({
+  CREATE_OUTCOME_UNKNOWN: "create_outcome_unknown",
   fetchCreateProgress: vi.fn().mockResolvedValue(null),
   fetchCreateBootId: vi.fn().mockResolvedValue("boot-1"),
   fetchSettings: vi.fn().mockResolvedValue({}),
@@ -928,7 +929,11 @@ describe("SessionWizard create progress", () => {
     await waitFor(() => expect(fetchCreateProgress).toHaveBeenCalledWith(key, true));
     expect(onOpenCreating).not.toHaveBeenCalled();
     await sessionOpens();
-    expect(creatingSession("s1")).toEqual({ key, waitingForUpdate: false });
+    expect(creatingSession("s1")).toEqual({
+      key,
+      waitingForUpdate: false,
+      progress: expect.objectContaining({ session_id: "s1" }),
+    });
     pending.resolve({ ok: true, session: { id: "s1" } });
     await waitFor(() => expect(onCreatedInBackground).toHaveBeenCalledWith({ id: "s1" }));
     expect(onCreated).not.toHaveBeenCalled();
@@ -950,6 +955,35 @@ describe("SessionWizard create progress", () => {
     expect(vi.mocked(fetchCreateProgress).mock.calls).toEqual([[payload().idempotency_key, true]]);
     pending.resolve({ ok: true, session: { id: "s1" } });
     await waitFor(() => expect(onCreatedInBackground).toHaveBeenCalled());
+  });
+
+  it("keeps polling once the form closes, the opened Session's only poller", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    onTestFinished(() => vi.useRealTimers());
+    const pending = deferred();
+    createSession.mockReturnValueOnce(pending.promise);
+    const { unmount } = render(
+      <SessionWizard
+        onOpenSettingsTab={onOpenSettingsTab}
+        servedProfile="default"
+        onClose={vi.fn()}
+        onCreated={vi.fn()}
+        onOpenCreating={onOpenCreating}
+        prefill={{ path: "/tmp/proj", tool: "claude" }}
+      />,
+    );
+    await launch();
+    await sessionOpens();
+    unmount();
+    const polled = vi.mocked(fetchCreateProgress).mock.calls.length;
+    vi.mocked(fetchCreateProgress).mockResolvedValue({ stage: "running_hooks", hook: "npm ci", output: ["added 3"] });
+    // Three and a half intervals: one poller makes three requests, two would make six.
+    await vi.advanceTimersByTimeAsync(700 * 3.5);
+    expect(vi.mocked(fetchCreateProgress).mock.calls.length - polled).toBe(3);
+    expect(creatingSession("s1")?.progress?.output).toEqual(["added 3"]);
+    pending.resolve({ ok: true, session: { id: "s1" } });
+    await waitFor(() => expect(creatingSession("s1")).toBeUndefined());
+    vi.mocked(fetchCreateProgress).mockResolvedValue(null);
   });
 
   it("retries a dropped request with the same idempotency key", async () => {
