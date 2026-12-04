@@ -589,6 +589,26 @@ describe("SessionWizard rows", () => {
     expect(screen.queryByTestId("wizard-structured-reason")).toBeNull();
   });
 
+  it("Install it leaves the View alone when another Agent was picked during the install", async () => {
+    let installed!: (v: null) => void;
+    vi.mocked(installAgentAdapter).mockReturnValueOnce(new Promise((r) => (installed = r)));
+    vi.mocked(fetchProfileAgents).mockResolvedValue([
+      agent("claude", { display_name: "Claude Code", acp_create_ready: false, acp_installable: true }),
+      agent("codex", { display_name: "Codex" }),
+    ]);
+    renderWizard({ path: "/tmp/proj", tool: "claude" }, "default", true);
+    fireEvent.click(await screen.findByRole("button", { name: "Install it" }));
+    fireEvent.click(screen.getByTestId("wizard-agent-row"));
+    fireEvent.click(screen.getByRole("button", { name: /^codex/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
+    await waitFor(() => expect(viewSwitch().disabled).toBe(false));
+    fireEvent.click(screen.getByRole("radio", { name: "Terminal view" }));
+    expect(viewSwitch().getAttribute("aria-checked")).toBe("false");
+    installed(null);
+    await waitFor(() => expect(fetchProfileAgents).toHaveBeenCalledTimes(2));
+    expect(viewSwitch().getAttribute("aria-checked")).toBe("false");
+  });
+
   it.each(viewGates)("gates the structured view: %s", async (_label, tool, agents, setup, disabled, text) => {
     if (agents) vi.mocked(fetchProfileAgents).mockResolvedValueOnce(agents);
     const { commandOverride, ...prefill } = setup;
