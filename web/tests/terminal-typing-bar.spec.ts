@@ -76,7 +76,7 @@ test("a long line keeps its end in view keystroke after keystroke", async ({ pag
   await page.keyboard.type(typed);
   await expect(line).toHaveText(typed);
   // Each keystroke remeasures; the end (the cursor) must stay inside the line on every one, not every other.
-  for (let i = 0; i < 4; i++) {
+  for (let i = 0; i < 8; i++) {
     await page.keyboard.type("y");
     typed += "y";
     await expect(line).toHaveText(typed);
