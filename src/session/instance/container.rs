@@ -553,8 +553,14 @@ impl Instance {
             self.before_start_minted_for_launch = true;
         }
         // Migration takes the transition lock exclusively, before the shared guard below.
-        if self.sandbox_store_move_pending() && self.move_sandbox_store_in(store, &container)? {
-            self.reconcile_from_store(store)?;
+        if self.sandbox_store_move_pending() {
+            // The move may reap a stopped container, so refuse a conflicting mount first.
+            if acp_workspace_guard && container.exists()? && !container.is_running()? {
+                self.ensure_planned_mount_is_project(&launch_config)?;
+            }
+            if self.move_sandbox_store_in(store, &container)? {
+                self.reconcile_from_store(store)?;
+            }
         }
         let mut launch_locks = launch_generation
             .map(|generation| self.reacquire_launch_locks_after_hooks(store, generation, Ok(())))

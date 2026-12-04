@@ -1062,6 +1062,73 @@ esac
     #[tokio::test]
     #[serial_test::serial]
     #[serial_test::serial(hook_base)]
+    async fn a_pending_store_move_does_not_reap_a_container_a_structured_launch_refuses() {
+        for structured in [true, false] {
+            let app = crate::session::test_support::isolate_app_dir();
+            crate::session::config::update_config(|config| {
+                config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+                config.sandbox.extra_volumes =
+                    vec!["/nonexistent/elsewhere:/workspace/project".into()];
+            })
+            .unwrap();
+            let claude = app.path().join(".claude");
+            std::fs::create_dir_all(&claude).unwrap();
+            std::fs::write(
+                claude.join(".credentials.json"),
+                crate::session::sandbox_login::claude::fixtures::credential(u64::MAX / 2),
+            )
+            .unwrap();
+            let (runtime, _path) = construction_runtime();
+            let project = runtime.path().join("project");
+            std::fs::create_dir(&project).unwrap();
+            let mut instance = construction_instance(&project);
+            // The claude tool's fresh state counts as a pending store move.
+            instance.tool = "claude".into();
+            let _hooks = ConstructionHookCleanup(instance.id.clone());
+            assert!(instance.sandbox_store_move_pending());
+            let name = instance
+                .sandbox_info
+                .as_ref()
+                .unwrap()
+                .container_name
+                .clone();
+            seed_running_resource(runtime.path(), "old", &name);
+            let old = runtime.path().join("resources/old");
+            std::fs::write(old.join("running"), "false").unwrap();
+            let (_state, store) = native(&instance).await;
+            if !structured {
+                instance.view = crate::session::View::Terminal;
+            }
+            let probe = instance.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                instance
+                    .ensure_container_with_hook_in(
+                        &*store,
+                        &tokio_util::sync::CancellationToken::new(),
+                        None,
+                        Instance::mint_before_start_env,
+                    )
+                    .map(|(_, created)| created)
+            })
+            .await
+            .unwrap();
+            // The migration is what reaps a container, and it ends the pending state.
+            assert_eq!(probe.sandbox_store_move_pending(), structured);
+            if structured {
+                let error = result.expect_err("refused").to_string();
+                assert!(error.contains("extra_volumes"), "{error}");
+                assert!(old.exists(), "the refused launch keeps the container");
+            } else {
+                assert!(result.unwrap());
+                assert!(!old.exists());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
     async fn unpublished_sandbox_cleanup_preserves_resource_ownership() {
         for case in ["created", "reused", "replacement", "gone", "cleanup-fails"] {
             let _app = crate::session::test_support::isolate_app_dir();
