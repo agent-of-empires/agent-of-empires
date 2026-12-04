@@ -1294,13 +1294,19 @@ pub(crate) enum LifecycleRelease {
 }
 
 impl LifecycleRelease {
-    pub(crate) fn apply(&self, row: &mut Instance, generation: u64) -> Result<()> {
+    pub(crate) fn probe_birth(&self) -> Result<bool> {
+        match self {
+            Self::Reservation(_) => Ok(false),
+            Self::IndeterminateLaunch(pending) => pending.probe_birth(),
+        }
+    }
+
+    pub(crate) fn apply(&self, row: &mut Instance, generation: u64, birth_proven: bool) {
         match self {
             Self::Reservation(operation) => {
                 row.release_lifecycle_reservation_if_owned(*operation, generation);
-                Ok(())
             }
-            Self::IndeterminateLaunch(pending) => pending.apply(row),
+            Self::IndeterminateLaunch(pending) => pending.apply(row, birth_proven),
         }
     }
 }
@@ -1333,13 +1339,14 @@ pub(crate) trait SessionStore: Send + Sync {
         lifecycle: Option<StorageFlock>,
     ) -> Result<()> {
         self.check_available()?;
+        let birth_proven = release.probe_birth()?;
         let _lifecycle = match lifecycle {
             Some(lifecycle) => lifecycle,
             None => self.storage().acquire_instance_lifecycle_lock(id)?,
         };
         self.commit(&mut |rows, _| {
             if let Some(row) = rows.iter_mut().find(|row| row.id == id) {
-                release.apply(row, generation)?;
+                release.apply(row, generation, birth_proven);
             }
             Ok(())
         })

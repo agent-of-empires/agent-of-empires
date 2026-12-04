@@ -56,22 +56,24 @@ pub(crate) struct LaunchFinalizationPending {
 }
 
 impl LaunchFinalizationPending {
-    pub(crate) fn apply(&self, row: &mut Instance) -> Result<()> {
+    pub(crate) fn probe_birth(&self) -> Result<bool> {
+        let (_, probe, _) = self.evidence.as_ref();
+        let Some(pane) = probe.pane.as_ref() else {
+            return Ok(false);
+        };
+        Ok(crate::tmux::utils::probe_owned_pane(
+            &probe.tmux_session,
+            pane,
+            &crate::tmux::TmuxCommandDeadline::new(),
+        )?
+        .is_some_and(|observed| observed.state == crate::tmux::utils::PaneProbe::Alive))
+    }
+
+    pub(crate) fn apply(&self, row: &mut Instance, birth_proven: bool) {
         if !row.lifecycle_reservation_is_owned(LifecycleOperation::Launch, self.generation) {
-            return Ok(());
+            return;
         }
         let (source, probe, sandbox_prior) = self.evidence.as_ref();
-        let birth_proven = match probe.pane.as_ref() {
-            Some(pane) if probe.expected.matches_launch_observation(row) => {
-                crate::tmux::utils::probe_owned_pane(
-                    &probe.tmux_session,
-                    pane,
-                    &crate::tmux::TmuxCommandDeadline::new(),
-                )?
-                .is_some_and(|observed| observed.state == crate::tmux::utils::PaneProbe::Alive)
-            }
-            _ => false,
-        };
         source.apply_indeterminate_launch(
             row,
             self.generation,
@@ -79,7 +81,6 @@ impl LaunchFinalizationPending {
             sandbox_prior.as_ref(),
             birth_proven,
         );
-        Ok(())
     }
 }
 /// Finite launch observations safe to expose without tmux diagnostics.

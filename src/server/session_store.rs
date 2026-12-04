@@ -550,7 +550,11 @@ impl SessionStore for NativeSessionStore {
         generation: u64,
         lifecycle: Option<crate::session::StorageFlock>,
     ) -> Result<()> {
-        self.settle_lifecycle_reservation(id, lifecycle, |row| release.apply(row, generation))
+        let birth_proven = release.probe_birth()?;
+        self.settle_lifecycle_reservation(id, lifecycle, |row| {
+            release.apply(row, generation, birth_proven);
+            Ok(())
+        })
     }
 
     fn defer_lifecycle_release(
