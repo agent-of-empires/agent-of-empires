@@ -845,14 +845,6 @@ pub struct AppStateConfig {
     #[serde(default)]
     pub has_seen_welcome: bool,
 
-    /// Whether the user has completed or skipped the web dashboard's
-    /// first-run interactive tour. Stored server-side (rather than in
-    /// per-browser localStorage) so a new browser or device does not
-    /// re-show the tour. Distinct from `has_seen_welcome`, which gates
-    /// the native TUI welcome.
-    #[serde(default)]
-    pub has_seen_web_tour: bool,
-
     #[serde(default)]
     pub last_seen_version: Option<String>,
 
