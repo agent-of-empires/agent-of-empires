@@ -68,7 +68,7 @@ import { ProfilePresetPicker } from "./steps/ProfilePresetPicker";
 import { GroupCombobox } from "./steps/GroupCombobox";
 import { CreateFailureBox } from "./CreateFailureBox";
 import { failureFields, failureView, type FailureAction } from "./createFailureView";
-import { ChipButton, FieldRow, NavRow, PanelHeader, ROW_INPUT, RowGroup, SegmentedRow, SwitchRow } from "./WizardRows";
+import { FieldRow, NavRow, PanelHeader, ROW_INPUT, RowGroup, SegmentedRow, SwitchRow } from "./WizardRows";
 import { MCP_ACCESS_SUMMARY } from "../../lib/mcpAccess";
 import { LaunchFooter } from "./LaunchFooter";
 import { agentsView, applyEdits, initialData, reducer, type WizardData } from "./wizardReducer";
@@ -463,7 +463,7 @@ export function SessionWizard({
     if (!hasFinePointer() && !panelRef.current?.contains(document.activeElement)) closeRef.current?.focus();
   }, []);
   const pullLatestRef = useRef<HTMLDivElement>(null);
-  const projectChipRef = useRef<HTMLButtonElement>(null);
+  const projectRowRef = useRef<HTMLButtonElement>(null);
   const messageRef = useRef<HTMLTextAreaElement>(null);
   const messageFocusTried = useRef(false);
   // The create joined a running download, so its pull stage waits rather than pulls.
@@ -1350,13 +1350,13 @@ export function SessionWizard({
   const messageShown = !nameOnly && (showPrompt || structuredOn || (viewPending && d.useStructuredView));
   const messageHeld = messageShown && !showPrompt && !structuredOn;
   const plainMessageReady = messageShown && !messageHeld && !showPrompt && (d.scratch || !!d.path);
-  // Once, when a preselected project's First message appears; only from the chip focused on open.
+  // Once, when a preselected project's First message appears; only from the Project row focused on open.
   useEffect(() => {
     // The project and the agent list that shows the field arrive asynchronously, with no handler to do this in.
     // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
     if (!plainMessageReady || messageFocusTried.current || !hasFinePointer()) return;
     messageFocusTried.current = true;
-    if (document.activeElement === projectChipRef.current) messageRef.current?.focus();
+    if (document.activeElement === projectRowRef.current) messageRef.current?.focus();
   }, [plainMessageReady]);
   const openPanel = (next: Panel) => () => setPanel(next);
   // A deleted Profile needs a way out even when only one other is left.
@@ -1440,36 +1440,34 @@ export function SessionWizard({
     <div className="space-y-4">
       {prefill?.source && <SourceStrip source={prefill.source} />}
       <RowGroup>
-        <div className="flex flex-wrap items-center gap-2 px-4 md:px-3 py-3 md:py-2">
-          <ChipButton
-            label="Project"
-            testId="wizard-project-row"
-            buttonRef={projectChipRef}
-            autoFocus={hasFinePointer() && !showPrompt}
-            title={d.scratch ? undefined : d.path || undefined}
-            value={
-              d.scratch ? (
-                "Scratch"
-              ) : d.path ? (
-                <>
-                  {basename(d.path)}
-                  {failed?.row === "project" && <span className="text-status-error"> · {failed.cue}</span>}
-                </>
-              ) : (
-                ""
-              )
-            }
-            placeholder="Choose a project"
-            highlight={failed?.row === "project" ? "error" : !d.scratch && !d.path}
-            onOpen={openPanel("project")}
-          />
-          <ChipButton
-            label="Agent"
-            testId="wizard-agent-row"
-            value={`${d.tool}${agentCustomized ? " (customized)" : ""}`}
-            onOpen={openPanel("agent")}
-          />
-        </div>
+        <NavRow
+          label="Project"
+          testId="wizard-project-row"
+          buttonRef={projectRowRef}
+          autoFocus={hasFinePointer() && !showPrompt}
+          title={d.scratch ? undefined : d.path || undefined}
+          value={
+            d.scratch ? (
+              "Scratch"
+            ) : d.path ? (
+              <>
+                {basename(d.path)}
+                {failed?.row === "project" && <span className="text-status-error"> · {failed.cue}</span>}
+              </>
+            ) : (
+              ""
+            )
+          }
+          placeholder="Choose a project"
+          highlight={failed?.row === "project" ? "error" : !d.scratch && !d.path}
+          onOpen={openPanel("project")}
+        />
+        <NavRow
+          label="Agent"
+          testId="wizard-agent-row"
+          value={`${d.tool}${agentCustomized ? " (customized)" : ""}`}
+          onOpen={openPanel("agent")}
+        />
         {messageShown && (
           <textarea
             id="wizard-initial-prompt"
@@ -1481,7 +1479,7 @@ export function SessionWizard({
             disabled={messageHeld}
             autoFocus={hasFinePointer() && showPrompt}
             rows={4}
-            className={`${ROW_INPUT} block resize-y border-t border-surface-700/40 px-4 md:px-3`}
+            className={`${ROW_INPUT} block resize-y px-4 md:px-3`}
           />
         )}
         {promptUndeliverable && (

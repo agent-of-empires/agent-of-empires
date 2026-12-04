@@ -27,7 +27,7 @@ async function openWizard(page: Page, serve: ServeHandle): Promise<Locator> {
   return wizard;
 }
 
-/** A fresh server has no remembered project; its chip opens the picker. */
+/** A fresh server has no remembered project; its row opens the picker. */
 async function pickScratch(wizard: Locator) {
   await wizard.getByTestId("wizard-project-row").click();
   await wizard.getByRole("button", { name: "Scratch", exact: true }).click();
