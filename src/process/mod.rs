@@ -332,7 +332,7 @@ pub(crate) mod test_support {
             });
         }
     }
-    pub(super) fn executable() -> Option<std::path::PathBuf> {
+    pub(crate) fn executable() -> Option<std::path::PathBuf> {
         EXECUTABLE.with(|slot| slot.borrow().clone())
     }
 
@@ -1422,9 +1422,7 @@ pub struct ProcessBirthFingerprint {
     process: [u8; 32],
 }
 
-pub(crate) fn process_birth_fingerprint(
-    identity: &ProcessBirthIdentity,
-) -> ProcessBirthFingerprint {
+pub fn process_birth_fingerprint(identity: &ProcessBirthIdentity) -> ProcessBirthFingerprint {
     use sha2::{Digest, Sha256};
     ProcessBirthFingerprint {
         boot: Sha256::digest(identity.boot_id.as_bytes()).into(),
