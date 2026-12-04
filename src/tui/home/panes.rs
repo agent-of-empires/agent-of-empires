@@ -331,10 +331,10 @@ impl HomeView {
         let pending = self.pending_native_attachment.take()?;
         let error = match result {
             Ok(Ok(ready)) if pending.preparation.lease.is_valid() => {
-                if let Some(generation) = ready.recovery_generation {
+                if let Some(recovery) = &ready.recovery {
                     let current = self.session_feed.applied_session(&pending.id);
                     if !current.is_some_and(|row| {
-                        row.lifecycle_generation == generation
+                        row.lifecycle_generation == recovery.generation
                             && row.agent_pane.state == crate::session::PanePresence::Alive
                             && row.agent_pane.tmux_session.as_deref() == Some(&ready.tmux_name)
                             && !matches!(row.status.as_str(), "Stopped" | "Creating" | "Deleting")
@@ -350,7 +350,7 @@ impl HomeView {
                         std::time::Instant::now() + std::time::Duration::from_millis(250),
                     );
                     if !crate::tmux::Session::from_name(&ready.tmux_name)
-                        .confirms_live_agent(&deadline)
+                        .confirms_live_agent_in(&recovery.pane_id, &deadline)
                     {
                         return self.refuse_native_attachment(
                             pending,
@@ -361,6 +361,7 @@ impl HomeView {
                 return Some(ReadyNativeAttachment {
                     id: pending.id,
                     tmux_name: ready.tmux_name,
+                    recovery: ready.recovery,
                     lease: pending.preparation.lease,
                     intent: pending.intent,
                 });

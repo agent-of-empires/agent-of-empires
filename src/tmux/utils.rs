@@ -291,6 +291,11 @@ pub(crate) fn is_pane_dead_at(target: &str) -> bool {
     probe_pane_at(target) == PaneProbe::Dead
 }
 
+pub(super) fn is_pane_id(pane: &str) -> bool {
+    pane.strip_prefix('%')
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|ch| ch.is_ascii_digit()))
+}
+
 pub fn first_pane_id(session_name: &str) -> Option<String> {
     first_pane_id_with_deadline(session_name, &crate::tmux::TmuxCommandDeadline::new())
 }

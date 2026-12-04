@@ -125,6 +125,7 @@ fn a_takeover_ends_live_mode_with_a_footer_line_not_a_dialog() {
         "fake".to_string(),
         None,
         crate::tui::session_feed::NativeLease::valid_for_test(),
+        None,
     ));
 
     // Flag not set: the poll is a no-op and live mode stays.
@@ -207,6 +208,7 @@ fn a_takeover_yields_the_previewed_panes_vt_pipe_until_live_or_reselect() {
             "fake".to_string(),
             None,
             crate::tui::session_feed::NativeLease::valid_for_test(),
+            None,
         ));
         env.view
             .live_send_worker
@@ -246,6 +248,7 @@ fn a_takeover_yields_the_previewed_panes_vt_pipe_until_live_or_reselect() {
                         &tmux_name,
                         crate::tui::home::live_send::LiveSendTarget::Agent,
                         crate::tui::session_feed::NativeLease::valid_for_test(),
+                        None,
                     )
                     .expect("live entry");
             }
@@ -1946,6 +1949,7 @@ fn a_refused_send_keeps_its_text() {
                     tmux_session: "unused".into(),
                     status: crate::daemon::TerminalTargetStatus::Alive,
                     agent_process_confirmed: false,
+                    agent_pane_id: None,
                     lifecycle_generation: 0,
                     profile: "test".into(),
                 };
@@ -1959,11 +1963,11 @@ fn a_refused_send_keeps_its_text() {
             Refused::NativeAtReceipt => {
                 drop(native);
                 env.view
-                    .finish_send(&id, "unused", LiveSendTarget::Agent, "hello", &lease);
+                    .finish_send(&id, "unused", LiveSendTarget::Agent, "hello", &lease, None);
             }
             _ => env
                 .view
-                .finish_send(&id, "unused", LiveSendTarget::Agent, "hello", &lease),
+                .finish_send(&id, "unused", LiveSendTarget::Agent, "hello", &lease, None),
         }
         if matches!(refused, Refused::SessionGone) {
             assert!(
@@ -2261,6 +2265,7 @@ fn a_send_draft_belongs_to_its_session_until_sent() {
                     tmux_session: "unused".into(),
                     status: crate::daemon::TerminalTargetStatus::Alive,
                     agent_process_confirmed: false,
+                    agent_pane_id: None,
                     lifecycle_generation: 0,
                     profile: "test".into(),
                 };
