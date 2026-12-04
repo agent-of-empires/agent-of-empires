@@ -22,6 +22,7 @@ import {
   reviewCreationTrust,
   fetchCreateBootId,
   fetchCreateProgress,
+  CREATE_OUTCOME_UNKNOWN,
   fetchVolumeIgnoresPreview,
   fetchIsGitRepo,
   markVolumeIgnoresGlobsAcknowledged,
@@ -40,7 +41,7 @@ import {
 } from "../../lib/acpCapableTools";
 import { safeGetItem, safeSetItem } from "../../lib/safeStorage";
 import { toastBus } from "../../lib/toastBus";
-import { forgetCreatingSession, noteCreatingSession } from "../../lib/creatingSessions";
+import { forgetCreatingSession, noteCreatingProgress, noteCreatingSession } from "../../lib/creatingSessions";
 import { normalizeProjectPathKey, overridesForPath } from "../../lib/registeredProjects";
 import { useMobileKeyboard } from "../../hooks/useMobileKeyboard";
 import {
@@ -484,7 +485,7 @@ export function SessionWizard({
   const fetchNewerProgress = async (key: string, untilNamed = false) => {
     const seq = ++progressSeqRef.current.sent;
     const p = await fetchCreateProgress(key, untilNamed);
-    if (!p || seq <= progressSeqRef.current.accepted) return null;
+    if (!p || p === CREATE_OUTCOME_UNKNOWN || seq <= progressSeqRef.current.accepted) return null;
     progressSeqRef.current.accepted = seq;
     return p;
   };
@@ -803,7 +804,7 @@ export function SessionWizard({
     if (!onOpenCreating || backgroundRef.current || unmountedRef.current) return;
     backgroundRef.current = true;
     openedIdRef.current = id;
-    noteCreatingSession(id, { key, waitingForUpdate: waitingForUpdateRef.current });
+    noteCreatingSession(id, { key, waitingForUpdate: waitingForUpdateRef.current, progress: lastProgressRef.current });
     dropDraft();
     onOpenCreating(id);
   };
@@ -820,6 +821,7 @@ export function SessionWizard({
         if (p) {
           lastProgressRef.current = p;
           setProgress(p);
+          if (openedIdRef.current) noteCreatingProgress(openedIdRef.current, p);
           if (p.session_id && !named) {
             named = true;
             openCreatingRef.current(p.session_id, progressKey);
@@ -1139,12 +1141,15 @@ export function SessionWizard({
     return () => {
       backgroundRef.current = true;
       unmountedRef.current = true;
-      // A create still in flight reports its failure later, so keep its output tail current.
+      // A create still in flight reports its failure later, so keep its output tail current. This
+      // is the create's only poller once the form is gone: the opened Session's view reads it.
       const key = progressKeyRef.current;
       if (key) {
         backgroundPollRef.current = setInterval(() => {
           void fetchNewerProgress(key).then((p) => {
-            if (p && backgroundPollRef.current) lastProgressRef.current = p;
+            if (!p || !backgroundPollRef.current) return;
+            lastProgressRef.current = p;
+            if (openedIdRef.current) noteCreatingProgress(openedIdRef.current, p);
           });
         }, PROGRESS_POLL_MS);
       }

@@ -2828,14 +2828,21 @@ export async function createSession(body: CreateSessionRequest): Promise<{
   }
 }
 
+/** The Daemon's answer for a `Creating` row with no create behind it, as a restart leaves one. */
+export const CREATE_OUTCOME_UNKNOWN = "create_outcome_unknown";
+
 /** Progress of an in-flight create sent with `key`; null once it has finished, or before it
  *  is registered. `untilNamed` holds the answer until the Daemon names the Session. */
-export async function fetchCreateProgress(key: string, untilNamed = false): Promise<CreateProgress | null> {
+export async function fetchCreateProgress(
+  key: string,
+  untilNamed = false,
+): Promise<CreateProgress | typeof CREATE_OUTCOME_UNKNOWN | null> {
   try {
     const res = await fetch(
       `/api/sessions/create-progress/${encodeURIComponent(key)}${untilNamed ? "?wait=session_id" : ""}`,
     );
-    return res.ok ? ((await res.json()) as CreateProgress) : null;
+    if (res.ok) return (await res.json()) as CreateProgress;
+    return res.headers.get("aoe-error-code") === CREATE_OUTCOME_UNKNOWN ? CREATE_OUTCOME_UNKNOWN : null;
   } catch {
     return null;
   }
