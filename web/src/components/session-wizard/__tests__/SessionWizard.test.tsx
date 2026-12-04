@@ -2155,6 +2155,23 @@ describe("SessionWizard create failures", () => {
     },
   );
 
+  it("a hooks refusal that ends the wait answer unnamed keeps the form open with the question", async () => {
+    let refuse!: (r: unknown) => void;
+    createSession.mockReturnValueOnce(new Promise((r) => (refuse = r)));
+    let answer!: (p: unknown) => void;
+    vi.mocked(fetchCreateProgress).mockReturnValueOnce(new Promise((r) => (answer = r)));
+    renderWizard({ path: "/tmp/proj", tool: "claude" });
+    await launch();
+    await waitFor(() => expect(fetchCreateProgress).toHaveBeenCalledWith(payload().idempotency_key, true));
+    await act(async () => {
+      answer({ stage: "preparing", hook: null, output: [] });
+      refuse(failure("agent_hooks_not_approved", "preparing", "not approved"));
+    });
+    const question = await screen.findByRole("group", { name: "Allow agent hooks to launch" });
+    expect(question.getAttribute("data-testid")).toBe("create-failure");
+    expect(onOpenCreating).not.toHaveBeenCalled();
+  });
+
   it("Retry asks the Container runtime again and, still down, makes Launch without Sandbox the way forward", async () => {
     createSession.mockResolvedValueOnce(UNAVAILABLE);
     sandboxed();
@@ -2391,6 +2408,21 @@ describe("SessionWizard create failures", () => {
     expect(screen.getByTestId("wizard-project-row").textContent).toContain("not found where the Daemon runs");
     fireEvent.click(screen.getByTestId("create-failure-choose_project"));
     expect(screen.getByText("Back")).toBeTruthy();
+  });
+
+  it("Reopen shows a hooks refusal that came after the form closed as the question", async () => {
+    const { restore } = await backgroundFailure(failure("agent_hooks_not_approved", "starting", "not approved"));
+    render(
+      <SessionWizard
+        onOpenSettingsTab={onOpenSettingsTab}
+        servedProfile="default"
+        onClose={vi.fn()}
+        onCreated={vi.fn()}
+        restore={restore}
+      />,
+    );
+    expect(screen.getByRole("group", { name: "Allow agent hooks to launch" })).toBe(box());
+    expect(screen.getByTestId("create-failure-allow_hooks")).toBeTruthy();
   });
 
   it("Reopen keeps the suggestion link of a create that failed in the background", async () => {

@@ -524,6 +524,10 @@ pub(crate) async fn spawn_structured_session(
             instance.import_pending = Some(true);
         }
         instance.agent_name = agent_name;
+        // A CLI terminal create defers its launch; every other create launches before it answers.
+        if cli.is_none() {
+            instance.require_host_hook_approval()?;
+        }
         let lock = runtime.block_on(worker_state.instance_lock(&instance.id));
         let store: &dyn SessionStore = &native;
         let creation_guard = worker_state.session_service.register_creation(
@@ -1500,96 +1504,117 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn pre_launch_hook_failure_rolls_back_resources_and_owner() {
-        let temp = tempfile::tempdir().unwrap();
-        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let app = crate::session::get_app_dir().unwrap();
-        crate::session::purge_owners::initialize(&app).unwrap();
-        crate::tmux::tool_retirement::initialize(&app).unwrap();
-        let profile = "hook-rollback";
-        crate::session::config::profile_config::save_profile_config(profile, &Default::default())
+        // Unapproved status hooks refuse before the row exists, so a Client never sees its id;
+        // a launch step that fails after it rolls the row back.
+        for (approved, tool, extra_args) in [(false, "claude", ""), (true, "omp", "--api-key=x")] {
+            let temp = tempfile::tempdir().unwrap();
+            let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
+            let app = crate::session::get_app_dir().unwrap();
+            crate::session::purge_owners::initialize(&app).unwrap();
+            crate::tmux::tool_retirement::initialize(&app).unwrap();
+            let profile = "hook-rollback";
+            crate::session::config::profile_config::save_profile_config(
+                profile,
+                &Default::default(),
+            )
             .unwrap();
-        std::fs::write(
-            app.join("config.toml"),
-            "[hooks]\non_launch = [\"false\"]\n",
-        )
-        .unwrap();
-        crate::session::Storage::new_unwatched(profile)
-            .unwrap()
-            .update(|instances, _| {
-                *instances = Vec::new();
-                Ok(())
+            std::fs::write(
+                app.join("config.toml"),
+                "[hooks]\non_launch = [\"false\"]\n",
+            )
+            .unwrap();
+            crate::session::Storage::new_unwatched(profile)
+                .unwrap()
+                .update(|instances, _| {
+                    *instances = Vec::new();
+                    Ok(())
+                })
+                .unwrap();
+            crate::session::config::update_app_state(|app| {
+                app.has_acknowledged_agent_hooks = approved
             })
             .unwrap();
-        let state = crate::server::test_support::build_test_app_state(Vec::new());
-        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-        let spec = StructuredSessionSpec {
-            title: Some("hook rollback".into()),
-            title_typed: false,
-            size: None,
-            path: "/unused".into(),
-            group: String::new(),
-            tool: "claude".into(),
-            worktree_enabled: false,
-            worktree_branch: None,
-            create_new_branch: false,
-            base_branch: None,
-            sandbox: false,
-            sandbox_image: None,
-            pull_latest_image: false,
-            yolo_mode: false,
-            extra_env: Vec::new(),
-            before_start_hook_env: Vec::new(),
-            extra_args: String::new(),
-            command_override: String::new(),
-            extra_repo_paths: Vec::new(),
-            workspace: false,
-            repo_base_branches: Vec::new(),
-            scratch: true,
-            trust_hooks: None,
-            trust_review: None,
-            skip_on_create: false,
-            custom_instruction: None,
-            callback_url: None,
-            idempotency_key: None,
-            profile: profile.into(),
-            created_by_plugin: None,
-            plugin_create_idempotency: None,
-            suggestion: None,
-            pending_initial_turn: None,
-            parent_session_id: None,
-            acp_mode_id: None,
-            view: crate::session::View::Terminal,
-            agent_name: Some("claude".into()),
-            agent_model: None,
-            agent_effort: None,
-            import_acp_session_id: None,
-            import_binding: None,
-            fork_seed: None,
-            session_id: None,
-            progress: None,
-            cli: None,
-        };
-        let result = spawn_structured_session(&state.session_service, spec).await;
-        assert!(
-            result.is_err(),
-            "the failing on_launch hook must abort creation"
-        );
-        let rows = crate::session::Storage::open_unwatched(profile)
-            .unwrap()
-            .load()
-            .unwrap();
-        assert!(rows.is_empty());
-        assert_eq!(std::fs::read_dir(app.join("scratch")).unwrap().count(), 0);
-        let owners: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(app.join("pending-purge-owners.json")).unwrap())
-                .unwrap();
-        assert!(owners["owners"].as_array().unwrap().is_empty());
-        assert_eq!(
-            crate::session::config::AppStateConfig::load()
+            let progress = Arc::new(crate::server::create_progress::CreateProgress::default());
+            let state = crate::server::test_support::build_test_app_state(Vec::new());
+            crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+            let spec = StructuredSessionSpec {
+                title: Some("hook rollback".into()),
+                title_typed: false,
+                size: None,
+                path: "/unused".into(),
+                group: String::new(),
+                tool: tool.into(),
+                worktree_enabled: false,
+                worktree_branch: None,
+                create_new_branch: false,
+                base_branch: None,
+                sandbox: false,
+                sandbox_image: None,
+                pull_latest_image: false,
+                yolo_mode: false,
+                extra_env: Vec::new(),
+                before_start_hook_env: Vec::new(),
+                extra_args: extra_args.into(),
+                command_override: String::new(),
+                extra_repo_paths: Vec::new(),
+                workspace: false,
+                repo_base_branches: Vec::new(),
+                scratch: true,
+                trust_hooks: None,
+                trust_review: None,
+                skip_on_create: false,
+                custom_instruction: None,
+                callback_url: None,
+                idempotency_key: None,
+                profile: profile.into(),
+                created_by_plugin: None,
+                plugin_create_idempotency: None,
+                suggestion: None,
+                pending_initial_turn: None,
+                parent_session_id: None,
+                acp_mode_id: None,
+                view: crate::session::View::Terminal,
+                agent_name: Some(tool.into()),
+                agent_model: None,
+                agent_effort: None,
+                import_acp_session_id: None,
+                import_binding: None,
+                fork_seed: None,
+                session_id: None,
+                progress: Some(progress.clone()),
+                cli: None,
+            };
+            let result = spawn_structured_session(&state.session_service, spec).await;
+            let error = result
+                .err()
+                .unwrap_or_else(|| panic!("{tool}: the create must abort"));
+            assert_eq!(
+                error.is::<crate::session::HostHookApprovalRequired>(),
+                !approved,
+                "{error:#}"
+            );
+            assert_eq!(progress.snapshot().session_id.is_some(), approved);
+            let rows = crate::session::Storage::open_unwatched(profile)
                 .unwrap()
-                .sessions_created,
-            0
-        );
+                .load()
+                .unwrap();
+            assert!(rows.is_empty());
+            if !approved {
+                continue;
+            }
+            assert_eq!(std::fs::read_dir(app.join("scratch")).unwrap().count(), 0);
+            let owners: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(app.join("pending-purge-owners.json")).unwrap(),
+            )
+            .unwrap();
+            assert!(owners["owners"].as_array().unwrap().is_empty());
+            assert_eq!(
+                crate::session::config::AppStateConfig::load()
+                    .unwrap()
+                    .sessions_created,
+                0
+            );
+        }
     }
 
     /// With no `on_create`, a sandbox create's pre-launch setup pulls a missing image under the

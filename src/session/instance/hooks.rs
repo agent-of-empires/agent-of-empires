@@ -621,6 +621,37 @@ impl Instance {
         }
     }
 
+    /// The approval half of `ensure_disclosed_host_hook_path`, which a create checks before
+    /// it persists the row so the refusal reaches the form instead of the Session.
+    pub(crate) fn require_host_hook_approval(&mut self) -> Result<()> {
+        self.with_hook_agent(|this, agent| {
+            let Some(agent) = agent else {
+                return Ok(());
+            };
+            let config = crate::session::config::profile_config::resolve_config_or_warn(
+                &this.effective_profile(),
+            );
+            this.host_hook_approval_check(agent, &config).map(|_| ())
+        })
+    }
+
+    /// `Ok(false)` when this launch installs no host hooks.
+    fn host_hook_approval_check(
+        &self,
+        agent: &crate::agents::AgentDef<'_>,
+        config: &crate::session::config::Config,
+    ) -> Result<bool> {
+        if self.is_sandboxed()
+            || !crate::agents::hook_install_required(agent, config.session.agent_status_hooks)
+        {
+            return Ok(false);
+        }
+        if !host_hooks_acknowledged() {
+            return Err(HostHookApprovalRequired.into());
+        }
+        Ok(true)
+    }
+
     fn ensure_disclosed_host_hook_path(
         &self,
         agent: Option<&crate::agents::AgentDef<'_>>,
@@ -628,17 +659,11 @@ impl Instance {
         let Some(agent) = agent else {
             return Ok(());
         };
-        if self.is_sandboxed() {
-            return Ok(());
-        }
         let config = crate::session::config::profile_config::resolve_config_or_warn(
             &self.effective_profile(),
         );
-        if !crate::agents::hook_install_required(agent, config.session.agent_status_hooks) {
+        if !self.host_hook_approval_check(agent, &config)? {
             return Ok(());
-        }
-        if !host_hooks_acknowledged() {
-            return Err(HostHookApprovalRequired.into());
         }
         let profile_environment = self.profile_host_environment();
         let resolved_environment = self.resolved_host_environment();

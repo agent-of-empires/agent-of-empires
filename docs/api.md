@@ -851,7 +851,8 @@ including loopback bearer clients; the Unix owner still receives it.
 This visibility follows creation origin, not secrecy of the public correlation key.
 Once the session's row exists, the progress also carries its `session_id`, so a
 client can open the session while the create still runs. The row exists as soon as
-the create is accepted, before worktree, image pull, hooks or the agent start. With
+the create is accepted, before worktree, image pull, hooks or the agent start. A create
+without `cli` that needs agent-hook approval is refused before its row, so it never names one. With
 `?wait=session_id` the progress answers only once it names the session or the create
 ends, within 10s, so a client learns the id without polling. The key is registered as
 soon as the request holds it, but a progress request that arrives first still gets `404`.
