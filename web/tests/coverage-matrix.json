@@ -527,6 +527,7 @@
         "tests/live-terminal-compose.spec.ts",
         "src/components/__tests__/TerminalComposeSheet.test.tsx",
         "src/components/__tests__/LiveTerminalView.compose.test.tsx",
+        "src/components/__tests__/LiveTerminalView.keyboardResume.test.tsx",
         "src/components/__tests__/MobileTerminalToolbar.test.tsx",
         "src/components/__tests__/TerminalTypingBar.test.tsx",
         "src/components/__tests__/ArrowJoystick.test.tsx",
@@ -550,7 +551,7 @@
         "web/src/lib/arrowJoystick.ts",
         "web/src/components/TerminalTypingBar.tsx"
       ],
-      "notes": "Compose opens from a button beside the typing bar, with the keyboard open or closed; the default key row no longer has a Compose key. A row that adds the key leaves the bar without one. The bar's button is hidden before the socket opens and at a password prompt, where a row's Compose key is disabled. A row stored before the default changed that still equals the old default follows the new one, once."
+      "notes": "Compose opens from a button beside the typing bar, with the keyboard open or closed; the default key row no longer has a Compose key. A row that adds the key leaves the bar without one while the row is shown; with Key bar on Only with keyboard and the row hidden, the bar keeps its button. The bar's button is hidden before the socket opens and at a password prompt, where a row's Compose key is disabled. A row stored before the default changed that still equals the old default follows the new one, once."
     },
     {
       "id": "terminal.arrow-joystick-gesture",
@@ -2968,7 +2969,7 @@
         "web/src/components/Tooltip.tsx",
         "web/src/components/sidebar/SidebarToolbar.tsx"
       ],
-      "notes": "The View options menu holds the shared Group by (Repository, Groups) ending in + New group…, Sort by (Custom, Newest first, Name), this browser's plugin sorts, and Filter sessions, which shows the filter bar; the trigger marks the grouping and sort and shows a dot off the default (#5896). On a read-only Daemon or under CityHall the menu opens on the current choice and says why; the Group by and Sort by options stay focusable and announced as aria-disabled, described by that reason, and picking one does nothing, except that re-picking the shared sort still drops this browser's plugin sort; CityHall still drags Group headers under Custom and creates Groups."
+      "notes": "The List options menu holds the shared Group by (Repository, Groups) ending in + New group…, Sort by (Custom, Newest first, Name), this browser's plugin sorts, and Show filter bar; the trigger marks the grouping and sort (#5896), and sidebar.list-options-name covers its name. On a read-only Daemon or under CityHall the menu opens on the current choice and says why; the Group by and Sort by options stay focusable and announced as aria-disabled, described by that reason, and picking one does nothing, except that re-picking the shared sort still drops this browser's plugin sort; CityHall still drags Group headers under Custom and creates Groups."
     },
     {
       "id": "sidebar.new-group",
@@ -2986,7 +2987,7 @@
         "web/src/components/WorkspaceSidebar.tsx",
         "web/src/lib/api.ts"
       ],
-      "notes": "\"+ New group…\" ends the Group by list under both groupings. Its dialog asks for a name and at least one Session of one profile, with the open Session checked, and creates the Group with them through POST /api/groups with `sessions`, so the dashboard never creates an empty Group; a refusal is named in the dialog (#5896). It lists only Sessions the Daemon can move: none being created or deleted, and only Structured view ones under CityHall; the Daemon refuses a trashed one with `session_trashed`. Tab stays in the dialog and closing it returns focus to its opener, the View options trigger when picked from the keyboard. On a read-only Daemon it stays reachable, aria-disabled and described by the reason line; offline it is disabled; under CityHall it is enabled."
+      "notes": "\"+ New group…\" ends the Group by list under both groupings. Its dialog asks for a name and at least one Session of one profile, with the open Session checked, and creates the Group with them through POST /api/groups with `sessions`, so the dashboard never creates an empty Group; a refusal is named in the dialog (#5896). It lists only Sessions the Daemon can move: none being created or deleted, and only Structured view ones under CityHall; the Daemon refuses a trashed one with `session_trashed`. Tab stays in the dialog and closing it returns focus to its opener, the List options trigger when picked from the keyboard. On a read-only Daemon it stays reachable, aria-disabled and described by the reason line; offline it is disabled; under CityHall it is enabled."
     },
     {
       "id": "sidebar.popup-escape-keeps-selection",
@@ -6948,6 +6949,22 @@
       "specs": ["tests/acp-queued-strip-controls.spec.ts", "src/components/acp/QueuedPromptsStrip.test.tsx"],
       "components": ["web/src/components/acp/PromptStrips.tsx"],
       "notes": "Under the queued rows the strip says how to edit one (click it, or ↑ in an empty composer; Enter saves, Esc cancels), since touch shows no tooltip; a touch-only device gets the tap wording instead (tap a row, tap ✓ to save), in Vitest and in the spec's touch-emulated block; the row text keeps its Click to edit tooltip. Every queued-row control shares one 32px minimum box around an unchanged icon or label. The spec measures the rendered box of the icon Send now, Drop, the long-prompt toggle and the editor's Save at 1280px and 375px, where the hint is visible and wraps without horizontal scroll. Vitest pins the box class on Stop and send, Start and send, the unavailable forms and a blocked row (which renders the unavailable control). #6403."
+    },
+    {
+      "id": "sidebar.list-options-name",
+      "kind": "mocked-playwright",
+      "risk": "low",
+      "specs": [
+        "tests/sidebar-view.spec.ts",
+        "src/components/__tests__/SidebarViewMenu.test.tsx",
+        "src/components/__tests__/WorkspaceSidebarView.test.tsx"
+      ],
+      "components": [
+        "web/src/components/sidebar/SidebarViewMenu.tsx",
+        "web/src/components/sidebar/SidebarToolbar.tsx",
+        "web/src/lib/sidebarView.ts"
+      ],
+      "notes": "The list options button is a plain sliders icon with no dot, neutral rather than amber while its menu is open. Its accessible name and tooltip say the view, such as \"List options: grouped, sorted by name\", naming a plugin sort by its label. Each current choice in the menu carries a ✓, a plugin sort included. The heading above the list reads Sessions under either grouping. #6448."
     }
   ]
 }

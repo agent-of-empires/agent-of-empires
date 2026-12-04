@@ -1903,7 +1903,7 @@ provider_versions = ["^18"]
         let cache = crate::tmux::SessionCacheGuard::capture();
         cache.force_present(&[name.as_str()]);
         if !tmux_available() {
-            eprintln!("skipping: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _pane = spawn_pane(&name, "sleep 300");
@@ -1959,7 +1959,7 @@ provider_versions = ["^18"]
         let cache = crate::tmux::SessionCacheGuard::capture();
         cache.force_present(&[name.as_str()]);
         if !tmux_available() {
-            eprintln!("skipping: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _pane = spawn_pane(
@@ -2014,7 +2014,7 @@ provider_versions = ["^18"]
         let cache = crate::tmux::SessionCacheGuard::capture();
         cache.force_present(&[name.as_str()]);
         if !tmux_available() {
-            eprintln!("skipping: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _pane = spawn_pane(&name, "echo rules-marker; sleep 300");
@@ -2067,7 +2067,7 @@ provider_versions = ["^18"]
         let cache = crate::tmux::SessionCacheGuard::capture();
         cache.force_present(&[name.as_str()]);
         if !tmux_available() {
-            eprintln!("skipping: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _pane = spawn_pane(&name, "echo rules-marker; sleep 300");
@@ -2575,7 +2575,7 @@ provider_versions = ["^18"]
     fn a_pane_read_takes_that_panes_title() {
         let _home = crate::session::test_support::isolate_app_dir();
         if !tmux_available() {
-            eprintln!("skipping: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         // (case, tool, first pane's title, whether the first pane is dead, pinned pane's script
@@ -2658,7 +2658,7 @@ provider_versions = ["^18"]
     fn update_status_reconciles_running_hook_to_waiting_on_claude_approval_prompt() {
         let home = crate::session::test_support::isolate_app_dir();
         if !tmux_available() {
-            eprintln!("skipping: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 
@@ -2710,7 +2710,7 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
     fn capture_by_known_pane_id_skips_the_pane_lookup_forks() {
         let _home = crate::session::test_support::isolate_app_dir();
         if !tmux_available() {
-            eprintln!("skipping: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let name = tmux::Session::generate_name("aoe_test_5788_cap", "pane id capture");
@@ -3504,7 +3504,7 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
         // Without a hook, a pane that ended goes through detection, which reads its last frame as
         // Idle, and gets the same explanation.
         if !tmux_available() {
-            eprintln!("skipping the hookless pane: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let home = crate::session::test_support::isolate_app_dir();
@@ -3740,7 +3740,7 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
     fn idle_frame_sharing_an_activity_second_is_still_observed() {
         let home = crate::session::test_support::isolate_app_dir();
         if !tmux_available() {
-            eprintln!("skipping: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 
@@ -3826,7 +3826,7 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
     fn a_single_observation_publishes_an_unwitnessed_idle() {
         let home = crate::session::test_support::isolate_app_dir();
         if !tmux_available() {
-            eprintln!("skipping: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 
@@ -3895,7 +3895,7 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
     #[serial_test::serial]
     fn omp_pinned_error_keeps_provider_diagnostic_above_plugin_rows() {
         if !tmux_available() {
-            eprintln!("skipping: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 
@@ -3981,7 +3981,7 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
     #[serial_test::serial]
     fn omp_newer_activity_and_dialog_clear_retained_error_diagnostics() {
         if !tmux_available() {
-            eprintln!("skipping: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         for (current, expected) in [
@@ -4035,7 +4035,7 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
     #[serial_test::serial]
     fn omp_prompt_history_retains_status_but_not_stale_ownership() {
         if !tmux_available() {
-            eprintln!("skipping: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -4122,7 +4122,7 @@ HISTORY_READY",
     #[serial_test::serial]
     fn omp_title_only_transitions_and_ownership_loss_do_not_reuse_cached_status() {
         if !tmux_available() {
-            eprintln!("skipping: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let dir = tempfile::tempdir().unwrap();

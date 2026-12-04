@@ -348,7 +348,7 @@ mod tests {
             .status()
             .is_ok_and(|s| s.success());
         if !present {
-            eprintln!("skipping: jq not on PATH");
+            crate::test_require::skip_or_fail("jq not on PATH");
         }
         present
     }
@@ -955,7 +955,10 @@ mod tests {
 
     #[test]
     fn sandbox_session_id_command_skips_nested_agent() {
-        if !jq_available() || !Path::new("/proc/self/cmdline").exists() {
+        if !jq_available() {
+            return;
+        }
+        if !Path::new("/proc/self/cmdline").exists() {
             return;
         }
         let tmp = TempDir::new().unwrap();

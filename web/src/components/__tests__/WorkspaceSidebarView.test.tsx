@@ -49,9 +49,9 @@ function renderSidebar(workspaces: Workspace[], over: Partial<Props> = {}) {
 const toggle = () => screen.getByTestId("sidebar-view-toggle");
 const openMenu = () => {
   fireEvent.click(toggle());
-  return screen.getByRole("menu", { name: "View options" });
+  return screen.getByRole("menu", { name: "List options" });
 };
-/** The filter row opens from the View options menu. */
+/** The filter row opens from the List options menu. */
 const toggleFilter = () => {
   fireEvent.click(toggle());
   fireEvent.click(screen.getByTestId("sidebar-filter-toggle"));
@@ -101,6 +101,14 @@ describe("the sidebar view button", () => {
     expect(screen.queryByRole("menu")).toBeNull();
     fireEvent.click(within(openMenu()).getByText("Groups"));
     expect(onGroupByChange).toHaveBeenCalledWith("group");
+  });
+
+  it("keeps the list's heading as Sessions under either grouping", () => {
+    for (const groupBy of ["project", "group"] as const) {
+      renderSidebar([ws("a")], { groupBy });
+      expect(screen.getByTestId("sidebar-axis-heading").textContent).toBe("Sessions");
+      cleanup();
+    }
   });
 
   it.each<[string, Partial<Props>, string, boolean]>([

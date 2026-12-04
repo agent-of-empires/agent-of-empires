@@ -673,6 +673,7 @@ mod tests {
     #[serial_test::serial]
     async fn failed_startup_repair_is_not_consumed_as_a_recovery_attempt() {
         if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let _home = crate::session::test_support::isolate_app_dir();
@@ -917,7 +918,7 @@ mod tests {
     #[serial_test::serial]
     async fn daemon_recovery_ledger_and_scan_exclude_candidates() {
         if !crate::tmux::is_tmux_available() {
-            eprintln!("skipping daemon_recovery_ledger_and_scan_exclude_candidates: no tmux");
+            crate::test_require::skip_or_fail("no tmux");
             return;
         }
 

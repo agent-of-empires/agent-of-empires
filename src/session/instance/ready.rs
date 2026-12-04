@@ -545,7 +545,7 @@ mod tests {
     #[serial_test::serial]
     fn test_ensure_pane_ready_alive_pane_is_noop() {
         if crate::tmux::tmux_command().arg("-V").output().is_err() {
-            eprintln!("tmux not available; skipping");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 

@@ -846,7 +846,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         // Already running without the sentinels, so only the script can deliver them.
@@ -952,7 +952,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         for shell_name in ["csh", "tcsh"] {
@@ -1003,7 +1003,7 @@ mod tests {
     #[serial_test::serial]
     fn test_container_terminal_excludes_desktop_env() {
         if !tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
 

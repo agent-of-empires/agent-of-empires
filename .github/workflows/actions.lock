@@ -32,6 +32,9 @@ workflows:
         - 'actions/checkout@v7.0.1'
         - 'github/codeql-action@v4.39.4'
         - 'runs-on/action@v2.7.1'
+    '.github/workflows/deny-advisories.yml':
+        - 'actions/checkout@v7.0.1'
+        - 'embarkstudios/cargo-deny-action@v2.1.3'
     '.github/workflows/dependabot-auto-merge.yml':
         - 'actions/checkout@v7.0.1'
         - 'dependabot/fetch-metadata@v3.1.0'
