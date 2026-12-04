@@ -1778,7 +1778,7 @@
       "risk": "medium",
       "specs": ["tests/live/onboarding.spec.ts", "src/hooks/__tests__/useTips.test.ts"],
       "components": ["web/src/components/TipsModal.tsx", "web/src/hooks/useTips.ts", "web/src/lib/api.ts"],
-      "notes": "Tips auto-pop once per load on a settled dashboard, only when a Session existed when the list first loaded, so a first run's empty dashboard gets none (useTips.test.ts)."
+      "notes": "Tips auto-pop once per load on a settled dashboard, only once /api/tips reports five Sessions ever created, so a new user's first visits get none (useTips.test.ts)."
     },
     {
       "id": "app-shell.routing",
@@ -1986,7 +1986,7 @@
         "web/src/lib/pendingCreates.ts",
         "web/src/lib/creatingSessions.ts"
       ],
-      "notes": "Launch keeps the form, with Creating session... on its button, until the create's progress (polled by its idempotency key) names the Session; then the form closes and the app opens the Session, which shows the create's stage, running on_create hook and its output until it leaves Creating. A create sent from another tab or client shows the stage alone. A refusal before that stays in the form's failure box; one after it toasts with Reopen, and a success toasts only when another Session is open."
+      "notes": "Launch keeps the form, with Creating session... on its button, until the create's progress (long-polled by its idempotency key with wait=session_id, retried every 100ms while it 404s before the create registers) names the Session, which the Daemon does as soon as it accepts the create; then the form closes and the app opens the Session, which shows the create's stage, running on_create hook and its output until it leaves Creating. A create sent from another tab or client shows the stage alone. A refusal before that stays in the form's failure box; one after it toasts with Reopen, and a success toasts only when another Session is open."
     },
     {
       "id": "wizard.attach-existing-worktree",
@@ -6484,7 +6484,8 @@
       "kind": "vitest",
       "risk": "medium",
       "specs": ["src/components/__tests__/SessionRowTriage.test.tsx"],
-      "components": ["web/src/components/WorkspaceSidebar.tsx"]
+      "components": ["web/src/components/WorkspaceSidebar.tsx", "web/src/components/sidebar/RowBadges.tsx"],
+      "notes": "A Structured view row whose worker is coming up reads Starting on its first start (acp_worker_start.kind first_start) and Resuming otherwise."
     },
     {
       "id": "sidebar.created-without-setup-chip",

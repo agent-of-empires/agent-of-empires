@@ -2828,10 +2828,13 @@ export async function createSession(body: CreateSessionRequest): Promise<{
   }
 }
 
-/** Progress of an in-flight create sent with `key`; null once it has finished. */
-export async function fetchCreateProgress(key: string): Promise<CreateProgress | null> {
+/** Progress of an in-flight create sent with `key`; null once it has finished, or before it
+ *  is registered. `untilNamed` holds the answer until the Daemon names the Session. */
+export async function fetchCreateProgress(key: string, untilNamed = false): Promise<CreateProgress | null> {
   try {
-    const res = await fetch(`/api/sessions/create-progress/${encodeURIComponent(key)}`);
+    const res = await fetch(
+      `/api/sessions/create-progress/${encodeURIComponent(key)}${untilNamed ? "?wait=session_id" : ""}`,
+    );
     return res.ok ? ((await res.json()) as CreateProgress) : null;
   } catch {
     return null;

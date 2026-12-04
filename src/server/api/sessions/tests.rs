@@ -13611,6 +13611,7 @@ async fn a_dropped_create_finishes_and_its_retry_returns_the_same_session() {
             let response = super::create::create_session_progress(
                 State(state.clone()),
                 Path(public_key.clone()),
+                axum::extract::Query(super::create::CreateSessionQuery { wait: None }),
                 owner.then_some(axum::Extension(
                     crate::server::principal::Principal::LocalPeer {
                         uid: nix::unistd::geteuid().as_raw(),

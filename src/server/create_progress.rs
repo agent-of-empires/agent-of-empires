@@ -50,6 +50,8 @@ pub enum CreateProgressVisibility {
 pub struct CreateProgress {
     state: Mutex<State>,
     visibility: CreateProgressVisibility,
+    /// Wakes long-polls when the Session is named or the create ends.
+    changed: tokio::sync::Notify,
 }
 
 struct State {
@@ -77,6 +79,7 @@ impl CreateProgress {
                 session_id: None,
             }),
             visibility,
+            changed: tokio::sync::Notify::new(),
         }
     }
 
@@ -89,6 +92,7 @@ impl CreateProgress {
             .lock()
             .expect("create progress poisoned")
             .session_id = Some(id.to_owned());
+        self.changed.notify_waiters();
     }
 
     pub fn record(&self, progress: HookProgress) {
@@ -197,6 +201,8 @@ impl Drop for CreateProgressRegistration {
         {
             map.remove(&self.key);
         }
+        drop(map);
+        self.progress.changed.notify_waiters();
     }
 }
 
@@ -237,6 +243,43 @@ impl CreateProgressRegistry {
         key: &str,
         local: Option<&super::principal::Principal>,
     ) -> Option<CreateProgressSnapshot> {
+        self.visible(key, local).map(|p| p.snapshot())
+    }
+
+    /// Like `snapshot`, but first waits up to `timeout` for the create to name its Session or end.
+    pub async fn snapshot_once_named(
+        &self,
+        key: &str,
+        local: Option<&super::principal::Principal>,
+        timeout: Duration,
+    ) -> Option<CreateProgressSnapshot> {
+        let progress = self.visible(key, local)?;
+        let named_or_ended = async {
+            loop {
+                let changed = progress.changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                let named = progress
+                    .state
+                    .lock()
+                    .expect("create progress poisoned")
+                    .session_id
+                    .is_some();
+                if named || !self.is_live(key, &progress) {
+                    return;
+                }
+                changed.await;
+            }
+        };
+        let _ = tokio::time::timeout(timeout, named_or_ended).await;
+        Some(progress.snapshot())
+    }
+
+    fn visible(
+        &self,
+        key: &str,
+        local: Option<&super::principal::Principal>,
+    ) -> Option<Arc<CreateProgress>> {
         self.live
             .lock()
             .expect("create progress registry poisoned")
@@ -248,7 +291,15 @@ impl CreateProgressRegistry {
                         super::principal::Capability::CreationProgress,
                     )
             })
-            .map(|p| p.snapshot())
+            .cloned()
+    }
+
+    fn is_live(&self, key: &str, progress: &Arc<CreateProgress>) -> bool {
+        self.live
+            .lock()
+            .expect("create progress registry poisoned")
+            .get(key)
+            .is_some_and(|p| Arc::ptr_eq(p, progress))
     }
 
     /// Record before the create releases its idempotency lock, so a waiting retry sees it.
@@ -341,5 +392,31 @@ mod tests {
 
         drop(reg);
         assert!(registry.snapshot("k", None).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_long_poll_answers_as_soon_as_the_session_is_named_or_the_create_ends() {
+        let registry = CreateProgressRegistry::default();
+        let wait = Duration::from_secs(60);
+        assert!(registry
+            .snapshot_once_named("k", None, wait)
+            .await
+            .is_none());
+
+        let reg = registry.register("k", CreateProgressVisibility::WebReadable);
+        let named = registry.snapshot_once_named("k", None, wait);
+        tokio::pin!(named);
+        assert!(futures_util::poll!(&mut named).is_pending());
+        reg.progress.set_session_id("s1");
+        let snap = named.await.unwrap();
+        assert_eq!(snap.session_id.as_deref(), Some("s1"));
+        assert_eq!(snap.stage, CreateStage::Preparing);
+
+        let reg = registry.register("k2", CreateProgressVisibility::WebReadable);
+        let ended = registry.snapshot_once_named("k2", None, wait);
+        tokio::pin!(ended);
+        assert!(futures_util::poll!(&mut ended).is_pending());
+        drop(reg);
+        assert_eq!(ended.await.unwrap().session_id, None);
     }
 }
