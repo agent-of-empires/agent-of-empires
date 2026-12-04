@@ -57,6 +57,8 @@ pub enum ApiErrorCode {
     SessionTrashed,
     /// A conditional diff-base write named a generation that is no longer current.
     DiffBaseSuperseded,
+    SetBaseRepoRefused,
+    SetBaseSelectionRefused,
     AccountSwapUnavailable,
     /// A sandboxed Session cannot switch to an agent that only runs on the host.
     HostOnlyAgentInSandbox,
@@ -128,6 +130,8 @@ impl ApiErrorCode {
             Self::SessionArchived => "session_archived",
             Self::SessionTrashed => "session_trashed",
             Self::DiffBaseSuperseded => "diff_base_superseded",
+            Self::SetBaseRepoRefused => "set_base_repo_refused",
+            Self::SetBaseSelectionRefused => "set_base_selection_refused",
             Self::AccountSwapUnavailable => "account_swap_unavailable",
             Self::HostOnlyAgentInSandbox => "host_only_agent_in_sandbox",
             Self::HostOnlyAgentWorkerStopped => "host_only_agent_worker_stopped",
@@ -200,6 +204,7 @@ impl ApiErrorCode {
             Self::CreateHookFailed
             | Self::WorkingDirMissing
             | Self::BranchNotFound
+            | Self::SetBaseRepoRefused
             | Self::GroupSessionsRequired
             | Self::UnknownAgent
             | Self::InvalidSnoozeDuration => StatusCode::BAD_REQUEST,
@@ -207,7 +212,9 @@ impl ApiErrorCode {
             Self::SmartRenameFailed | Self::PluginPreviewFailed => StatusCode::BAD_GATEWAY,
             Self::SmartRenameTimeout => StatusCode::GATEWAY_TIMEOUT,
             Self::StartFailed | Self::SandboxMigrationFailed => StatusCode::INTERNAL_SERVER_ERROR,
-            Self::PinSelectionRefused => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::PinSelectionRefused | Self::SetBaseSelectionRefused => {
+                StatusCode::UNPROCESSABLE_ENTITY
+            }
             Self::OutcomeUnconfirmed => StatusCode::SERVICE_UNAVAILABLE,
             Self::TerminalSwitchRefused(
                 TerminalSwitchReason::HandoffPending | TerminalSwitchReason::ContextUnconfirmed,
@@ -287,6 +294,8 @@ impl ApiErrorCode {
             b"session_archived" => Self::SessionArchived,
             b"session_trashed" => Self::SessionTrashed,
             b"diff_base_superseded" => Self::DiffBaseSuperseded,
+            b"set_base_repo_refused" => Self::SetBaseRepoRefused,
+            b"set_base_selection_refused" => Self::SetBaseSelectionRefused,
             b"account_swap_unavailable" => Self::AccountSwapUnavailable,
             b"host_only_agent_in_sandbox" => Self::HostOnlyAgentInSandbox,
             b"host_only_agent_worker_stopped" => Self::HostOnlyAgentWorkerStopped,
@@ -906,6 +915,8 @@ mod tests {
             SessionArchived,
             SessionTrashed,
             DiffBaseSuperseded,
+            SetBaseRepoRefused,
+            SetBaseSelectionRefused,
             AccountSwapUnavailable,
             ModelPinned,
             UnknownAgent,
