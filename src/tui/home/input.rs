@@ -164,8 +164,9 @@ impl HomeView {
     /// The agent is held here rather than seeded into the new-session dialog: a
     /// creation that raced this write would submit no model override, resolve
     /// the defaults it replaces, and launch the bundled adapter on its direct
-    /// provider instead of the gateway the wizard configured.
-    /// [`Self::take_intro_acp_save`] seeds it once the write has landed.
+    /// provider instead of the gateway the wizard configured. New sessions are
+    /// refused until the write lands, and [`Self::take_intro_acp_save`] seeds the
+    /// agent once it does.
     fn save_intro_acp_default(
         &mut self,
         agent: String,
@@ -210,6 +211,27 @@ impl HomeView {
             agent: seed,
             outcome,
         });
+    }
+
+    /// Whether the wizard's ACP default is still being written. A creation
+    /// admitted now would submit no model override and resolve the defaults that
+    /// write replaces, so it waits for the answer instead.
+    fn intro_acp_save_pending(&self) -> bool {
+        self.intro_acp_save.is_some()
+    }
+
+    /// Refuse a creation while the wizard's ACP default is unsaved, saying why.
+    /// Returns whether the caller was refused.
+    fn refuse_while_intro_acp_save_pending(&mut self) -> bool {
+        if !self.intro_acp_save_pending() {
+            return false;
+        }
+        self.info_dialog = Some(InfoDialog::new(
+            "Please Wait",
+            "The structured view default the wizard picked is still being saved. \
+             Start a session once it lands.",
+        ));
+        true
     }
 
     /// The wizard save's answer, once the Daemon gives it. A saved default is
@@ -3976,6 +3998,9 @@ impl HomeView {
     }
 
     fn open_new_from_selection(&mut self) {
+        if self.refuse_while_intro_acp_save_pending() {
+            return;
+        }
         if self.creating_stub_id.is_some() {
             self.info_dialog = Some(InfoDialog::new(
                 "Please Wait",
@@ -6318,6 +6343,9 @@ impl HomeView {
     /// The dialog itself, for a toolset already resolved: the gate has to see
     /// the bundled adapter the dialog can offer, not only the native tools.
     pub(super) fn open_new_session_dialog_with(&mut self, tools: crate::tmux::AvailableTools) {
+        if self.refuse_while_intro_acp_save_pending() {
+            return;
+        }
         if self.creating_stub_id.is_some() {
             self.info_dialog = Some(InfoDialog::new(
                 "Please Wait",
