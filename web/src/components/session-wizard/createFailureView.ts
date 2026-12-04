@@ -34,6 +34,8 @@ export interface FailureView {
   cue: string | null;
   /** The last create-progress output lines belong in the box. */
   showOutput: boolean;
+  /** A routine question rather than a failure: calm styling and no debug.log reference. */
+  question?: true;
 }
 
 const STEP: Record<CreateStage, string> = {
@@ -141,6 +143,7 @@ export function failureView(
         secondary: null,
         row: null,
         cue: null,
+        question: true,
       };
     case "working_dir_missing":
       return {
