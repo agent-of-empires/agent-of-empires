@@ -46,7 +46,7 @@ pub(crate) use acp::{
 pub use queue::{queue_clear, queue_edit, queue_enqueue, queue_list, queue_remove};
 
 pub use client_log::post_client_log;
-pub use git::{clone_repo, is_git_repo, list_branches, list_worktrees};
+pub use git::{is_git_repo, list_branches, list_worktrees};
 pub use groups::{collapse_group, create_group, delete_group, move_group, reorder};
 pub use log_level::{get_log_level, patch_log_level};
 pub use logs::get_logs;
@@ -621,7 +621,6 @@ mod tests {
             include_str!("sessions/list.rs"),
             &["update_sidebar_view", "update_workspace_ordering"],
         ),
-        ("git.rs", include_str!("git.rs"), &["clone_repo"]),
         (
             "mcp.rs",
             include_str!("mcp.rs"),
@@ -2040,7 +2039,6 @@ mod tests {
             ("PATCH", "/api/profiles/work/settings"),
             ("PATCH", "/api/profiles/work/rename"),
             ("PATCH", "/api/default-profile"),
-            ("POST", "/api/git/clone"),
             ("POST", "/api/projects"),
             ("PATCH", "/api/projects/work"),
             ("PATCH", "/api/settings"),
