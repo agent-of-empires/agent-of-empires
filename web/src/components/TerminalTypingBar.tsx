@@ -65,7 +65,7 @@ export function TerminalTypingBar({
     <div
       data-terminal-typing-bar
       data-bottom-edge={bottomEdge || undefined}
-      className={`shrink-0 flex items-center gap-2 px-3 pt-2 bg-surface-900 ${bottomEdge ? "pb-[calc(env(safe-area-inset-bottom)+0.375rem)]" : ""}`}
+      className={`shrink-0 flex items-center gap-2 px-3 pt-2 bg-surface-900 ${bottomEdge ? "pb-[var(--typing-bar-edge-gap)]" : ""}`}
     >
       <button
         type="button"
