@@ -311,6 +311,8 @@ pub struct NewSessionDialog {
     pub(super) recent_picker: ListPicker,
     /// Project paths of the existing sessions, most recently used first.
     pub(super) recent_sessions: Vec<String>,
+    /// The directory browser was opened from `recent_picker`, so Esc returns there.
+    pub(super) browsing_from_recent: bool,
     pub(super) dir_picker: DirPicker,
     pub(super) error_message: Option<String>,
     pub(super) show_help: bool,
@@ -700,6 +702,7 @@ impl NewSessionDialog {
             available_projects: Vec::new(),
             recent_picker: recent_picker(),
             recent_sessions: Vec::new(),
+            browsing_from_recent: false,
             dir_picker: DirPicker::new(),
             worktree_enabled,
             workspace: config.worktree.workspace_by_default,
@@ -1547,6 +1550,7 @@ impl NewSessionDialog {
             available_projects: Vec::new(),
             recent_picker: recent_picker(),
             recent_sessions: Vec::new(),
+            browsing_from_recent: false,
             dir_picker: DirPicker::new(),
             worktree_enabled: config.worktree.enabled,
             workspace: config.worktree.workspace_by_default,
@@ -1643,6 +1647,7 @@ impl NewSessionDialog {
             available_projects: Vec::new(),
             recent_picker: recent_picker(),
             recent_sessions: Vec::new(),
+            browsing_from_recent: false,
             dir_picker: DirPicker::new(),
             worktree_enabled: false,
             workspace: false,
@@ -2337,9 +2342,13 @@ impl NewSessionDialog {
                     self.seed_defaults_for_path();
                     self.recompute_path_ghost();
                 }
+                self.browsing_from_recent = false;
             }
             DirPickerResult::Cancelled => {
                 self.workspace_repo_dir_picker_active = false;
+                if std::mem::take(&mut self.browsing_from_recent) {
+                    self.recent_picker.reopen();
+                }
             }
             DirPickerResult::Continue => {}
         }
@@ -2440,7 +2449,10 @@ impl NewSessionDialog {
                 self.seed_defaults_for_path();
                 self.recompute_path_ghost();
             }
-            ListPickerResult::Action => self.open_path_browser(),
+            ListPickerResult::Action => {
+                self.browsing_from_recent = true;
+                self.open_path_browser();
+            }
             ListPickerResult::Continue | ListPickerResult::Cancelled => {}
         }
     }
