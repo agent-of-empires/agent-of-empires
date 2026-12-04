@@ -119,7 +119,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y tmux
       - name: Run release-profile tests
         run: >
-          cargo nextest run --cargo-profile dev-release --features web --no-tests=fail
+          cargo nextest run --lib --cargo-profile dev-release --features web --no-tests=fail
           -E 'test(resolve_socket) | test(control_protocol)'
 
   build:
