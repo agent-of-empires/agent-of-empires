@@ -1121,13 +1121,15 @@ impl RetryStartingGuard {
     }
 
     /// The sandbox preparation failed with `error`: for a resumed stop, the Agent's startup error.
-    /// Not a refusal the handler answers itself: a superseded or gone row, a blocked start, or a
-    /// required sandbox login, whose response already tells the waiting Client what to do.
+    /// Not a refusal the handler answers itself: a superseded or gone row, a blocked start, a
+    /// required sandbox login, or an unavailable store, whose response already tells the waiting
+    /// Client what to do.
     pub(crate) fn fail_preparation(mut self, agent: &str, error: &anyhow::Error) {
         if error.is::<crate::session::LifecycleReservationError>()
             || error.is::<crate::session::SessionGone>()
             || error.is::<crate::session::StartBlocked>()
             || error.is::<crate::session::SandboxLoginRequired>()
+            || error.is::<crate::session::NativeStoreUnavailable>()
         {
             return;
         }
@@ -3403,7 +3405,7 @@ mod tests {
         }
     }
 
-    /// #6085 (4788373100): a permanent purge that lands while a failed Retry's rollback is between
+    /// A permanent purge that lands while a failed Retry's rollback is between
     /// releasing the rows and storing its startup error leaves the purged topic empty, and a row
     /// that later comes back under the same id still publishes.
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
