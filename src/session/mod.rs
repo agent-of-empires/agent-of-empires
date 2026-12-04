@@ -24,6 +24,10 @@ mod groups;
 pub mod idle_reap;
 pub mod import;
 mod instance;
+
+#[derive(Debug, thiserror::Error)]
+#[error("Terminal view cannot adopt an existing pane without a launch receipt. Inspect the pane and close it when safe before switching again.")]
+pub(crate) struct UnreceiptedTerminalPane;
 pub mod lifecycle;
 pub mod mcp;
 mod move_journal;

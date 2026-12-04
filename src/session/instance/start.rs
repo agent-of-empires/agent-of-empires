@@ -675,7 +675,7 @@ impl Instance {
         let launch = intent
             .launch
             .clone()
-            .ok_or(LaunchIndeterminateCause::OwnershipUnproven)?;
+            .ok_or(crate::session::UnreceiptedTerminalPane)?;
         anyhow::ensure!(launch.generation >= intent.target_generation,
         "previous handoff pane is live but does not apply the explicitly selected target; pane retained");
         let session = self.tmux_session()?;
