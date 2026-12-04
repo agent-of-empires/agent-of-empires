@@ -216,6 +216,7 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
           draggable={false}
           {...{ [NAV_ITEM]: "" }}
           onKeyDown={onRowKeyDown}
+          data-owns-escape={menu ? "open" : undefined}
           aria-keyshortcuts={sessionId ? "Shift+F10" : undefined}
           onFocus={(e) => {
             if (e.target === e.currentTarget && e.currentTarget.matches(":focus-visible")) setGlyphTip("focus");
@@ -341,8 +342,8 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
             type="button"
             data-testid="sidebar-row-actions"
             aria-label={`Actions for ${label}`}
-            aria-haspopup="menu"
             aria-expanded={!!menu}
+            data-owns-escape
             onKeyDown={closeOnEscape}
             onClick={(e) => {
               const rect = e.currentTarget.getBoundingClientRect();

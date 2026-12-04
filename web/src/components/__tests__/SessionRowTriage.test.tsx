@@ -7,7 +7,7 @@ import type { SessionResponse } from "../../lib/types";
 import { OPEN_SESSION_EVENT } from "../../lib/sessionRoute";
 import { clearPendingSwitchAccount, getPendingSwitchAccount } from "../../lib/switchAccountTrigger";
 import { OPEN_SWITCH_AGENT_EVENT, consumePendingSwitchAgent } from "../../lib/switchAgentTrigger";
-import { firstRequest, makeSession, makeWorkspace, openRowMenu, renderRow, stubFetch } from "./fixtures";
+import { appEscape, firstRequest, makeSession, makeWorkspace, openRowMenu, renderRow, stubFetch } from "./fixtures";
 
 const ws = (over: Partial<SessionResponse> = {}) => makeWorkspace("w", [makeSession(over)]);
 const PAST = "2026-01-01T00:00:00Z";
@@ -667,6 +667,8 @@ describe("the row's ⋯", () => {
     fireEvent.click(actions()!, { detail: 0 });
     expect(menuText()).toBe(rightClick);
     expect(actions()!.getAttribute("aria-expanded")).toBe("true");
+    // The actions are a plain popup like the sidebar's others, not a menu.
+    expect(actions()!.getAttribute("aria-haspopup")).toBeNull();
     await nextFrame();
     const menu = testId("sidebar-context-menu")!;
     expect(menu.contains(document.activeElement)).toBe(true);
@@ -678,6 +680,27 @@ describe("the row's ⋯", () => {
     expect(menuText()).toBe(rightClick);
     fireEvent.keyDown(actions()!, { key: "Escape" });
     expect(menuText()).toBeNull();
+  });
+
+  it("keeps Escape from the open actions to themselves, so it clears no file and closes no sheet", () => {
+    const row = () => testId("sidebar-session-row")!;
+    const firstAction = () => testId("sidebar-context-menu")!.querySelector<HTMLElement>("button:not([disabled])")!;
+    // (where Escape is pressed, open the actions first, whether the app's Escape runs)
+    const cases: [string, () => HTMLElement, boolean, boolean][] = [
+      ["the ⋯", () => actions()!, true, false],
+      ["the row", row, true, false],
+      ["an action", firstAction, true, false],
+      ["the row with the actions closed", row, false, true],
+    ];
+    for (const [name, target, open, reachesApp] of cases) {
+      const onEscape = appEscape();
+      renderRow(ws());
+      if (open) fireEvent.click(actions()!, { detail: 1 });
+      fireEvent.keyDown(target(), { key: "Escape" });
+      expect(onEscape.mock.calls.length, name).toBe(reachesApp ? 1 : 0);
+      expect(menuText(), name).toBeNull();
+      cleanup();
+    }
   });
 
   it("puts focus on the row when its menu closes after the ⋯ was hidden, as at phone width", async () => {

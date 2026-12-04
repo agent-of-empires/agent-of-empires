@@ -110,7 +110,7 @@ Pinned rows stay at the top of their header under every sort. The Multi-repo and
 
 **Filter sessions** opens a text filter and a **Needs you** toggle, which shows only the rows with a session waiting on you, in error, flagged urgent, flagged by a plugin, or finished and not yet seen (while the unread indicator is on), under their headers, and hides the "Snoozed & archived" footer. The Needs you chip shows how many sessions need you, whatever the text hides. While any filter is on, a line under the bar says how many sessions show ("1 of 12 Sessions"; with Needs you on, the ones that need you) with **Clear all**, and each header counts the sessions it shows, as the line does, while its badges count only the rows it shows. Escape clears the text first; Escape in an empty field closes the filter, which clears both. While the sidebar is hidden, the sidebar toggle shows how many sessions need you, counted the same way as the header counts.
 
-**Move to another group.** Right-click (long-press on touch) a session row and choose **More > Move to another group**. The dialog lists the profile's existing groups with the current one highlighted: pick one, or type a new path to create that group. **Remove from group** (or clearing the field) drops the session back to **Ungrouped**. With the list open, Enter picks the highlighted group and a second Enter saves; Escape closes the list, then the dialog. Group paths use `/` for hierarchy (e.g. `work/projects`). Hidden in read-only mode.
+**Move to another group.** Open a session row's actions (see [Triage](#triage-pin-archive-snooze-ignore)) and choose **More > Move to another group**. The dialog lists the profile's existing groups with the current one highlighted: pick one, or type a new path to create that group. **Remove from group** (or clearing the field) drops the session back to **Ungrouped**. With the list open, Enter picks the highlighted group and a second Enter saves; Escape closes the list, then the dialog. Group paths use `/` for hierarchy (e.g. `work/projects`). Hidden in read-only mode.
 
 **Add project.** Attachment results stay open through Multi-repo regrouping.
 Warnings and a failed worker restart remain visible until dismissed.
@@ -120,7 +120,7 @@ replay against replacement sessions or a replacement daemon.
 
 ## Triage: pin, archive, snooze, ignore
 
-The right-click (long-press on touch) context menu on any session row exposes these triage primitives:
+A session row's actions open from the **⋯** at its right (desktop; shown on hover, on keyboard focus and on the open row), a right-click, **Shift+F10** or the Menu key on a focused row, or a long-press on touch. They expose these triage primitives:
 
 - **Pin**: floats the workspace to the top of its header in every sort. The TUI honors the same Pin, marks it with `◆` and toggles it with `f` (`F` in strict mode).
 - **Archive**: tears down every tmux session the workspace owns (agent, web terminal, container terminal, and tool sub-sessions; pass `kill_pane: false` in the API body, or `--no-kill` on the CLI, to skip the tmux teardown) and shuts down the structured-view worker for ACP sessions, then sinks the row into the collapsible "Snoozed & archived" footer. Daemon restarts skip archived sessions. An archived session never starts or resumes, whether from a message, **Start**, attaching, or a daemon restart; unarchive it first. See #1868.
@@ -143,7 +143,7 @@ Select multiple rows to act on the whole selection:
 - **Shift+click**: select every visible row between the last clicked and this one (collapsed groups and an active filter trim the range). The row you most recently plain-clicked or toggled is the anchor, so plain-click one row then Shift+click another to select the range between them.
 - **Plain click**: clears the selection and opens that session (it stays the anchor for the next Shift+click).
 
-With more than one row selected, right-click (long-press on touch) any selected row to act on the whole selection: the menu opens with a **N selected** header and triage actions split by the rows they affect (e.g. **Pin 3** alongside **Unpin 2**). Right-clicking a row that is not in the selection resets the selection to that row and shows its single-row menu. Bulk actions are best-effort: each session updates independently, a summary is reported, then the selection clears. Clear the selection with **Escape** or by plain-clicking a row. The selection survives collapse and filter changes but is not saved across reloads. Bulk actions are hidden in read-only mode.
+With more than one row selected, open any selected row's actions (its **⋯**, a right-click, **Shift+F10**, or a long-press on touch) to act on the whole selection: the menu opens with a **N selected** header and triage actions split by the rows they affect (e.g. **Pin 3** alongside **Unpin 2**). Right-clicking a row that is not in the selection resets the selection to that row and shows its single-row menu. Bulk actions are best-effort: each session updates independently, a summary is reported, then the selection clears. Clear the selection with **Escape** or by plain-clicking a row. The selection survives collapse and filter changes but is not saved across reloads. Bulk actions are hidden in read-only mode.
 
 ## Projects
 
