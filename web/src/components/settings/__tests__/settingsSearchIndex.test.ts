@@ -14,6 +14,7 @@ const SIDEBAR: SidebarItem[] = [
   tab("theme", "Theme"),
   tab("notifications", "Notifications"),
   tab("panels", "Panels"),
+  tab("terminal", "Terminal"),
   divider("Sessions"),
   tab("session", "Session"),
   tab("structured-view", "Structured view"),
@@ -33,6 +34,7 @@ describe("buildSettingsSearchIndex", () => {
           descriptor({ section: "acp", field: "show_tool_durations", label: "Show tool-call durations" }),
           descriptor({ section: "web", field: "notify_on_idle", label: "Notify on idle" }),
           descriptor({ section: "web", field: "auto_open_diff_pane", label: "Open the diff panel", web_tab: "panels" }),
+          descriptor({ section: "web", field: "mobile_key_bar", label: "Key bar", web_tab: "terminal" }),
         ],
         SIDEBAR,
       ),
@@ -43,8 +45,10 @@ describe("buildSettingsSearchIndex", () => {
       "acp.show_tool_durations",
       "web.notify_on_idle",
       "web.auto_open_diff_pane",
+      "web.mobile_key_bar",
     ]);
     expect(index.find((h) => h.field === "auto_open_diff_pane")?.tab).toBe("panels");
+    expect(index.find((h) => h.field === "mobile_key_bar")?.tab).toBe("terminal");
     expect(index.find((h) => h.section === "acp")?.tab).toBe("structured-view");
     expect(index.find((h) => h.field === "notify_on_idle")?.tab).toBe("notifications");
     expect(index.find((h) => h.section === "sandbox")?.tab).toBe("sandbox");
@@ -137,7 +141,7 @@ describe("buildSettingsSearchIndex", () => {
       [
         divider("Dashboard"),
         tab("panels", "Panels", { blurb: "Side panels.", keywords: ["dock"] }),
-        ...SIDEBAR.slice(5),
+        ...SIDEBAR.slice(6),
       ],
       ROWS,
     );
