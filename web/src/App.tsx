@@ -383,12 +383,12 @@ export default function App() {
     setMobileKeyBar(parseMobileKeyBar(settings));
   }, []);
 
-  // A save can land while an earlier read is in flight; only the latest applies.
+  // A save can land while an earlier read is in flight; only the latest applies. A failed read keeps what is loaded.
   const settingsReadSeq = useRef(0);
   const refreshAppSettings = useCallback(async () => {
     const seq = ++settingsReadSeq.current;
     const settings = await fetchSettings();
-    if (seq !== settingsReadSeq.current) return;
+    if (!settings || seq !== settingsReadSeq.current) return;
     applyAppSettings(settings);
   }, [applyAppSettings]);
 
