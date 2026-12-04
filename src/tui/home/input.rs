@@ -937,6 +937,18 @@ impl HomeView {
         hit
     }
 
+    /// Click on the usage-count line's `+ share` or `- no`, answering it like the key.
+    pub fn handle_telemetry_ask_click(&mut self, col: u16, row: u16) -> bool {
+        if self.has_non_live_send_overlay() {
+            return false;
+        }
+        let Some(opt_in) = crate::tui::dialogs::hit(&self.telemetry_ask_targets, col, row) else {
+            return false;
+        };
+        self.answer_telemetry_ask(opt_in);
+        true
+    }
+
     /// Cancel gestures tied to old screen coordinates before moving the sidebar.
     pub(super) fn set_sidebar_position(&mut self, position: SidebarPosition) {
         if self.sidebar_position == position {
