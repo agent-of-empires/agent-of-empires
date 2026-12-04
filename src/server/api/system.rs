@@ -137,9 +137,6 @@ pub struct AgentInfo {
     /// deprecated badge in the wizard picker and switch-agent modal.
     #[serde(skip_serializing_if = "crate::agents::AgentLifecycle::is_active")]
     pub lifecycle: crate::agents::AgentLifecycle,
-    /// Resolved binary on the daemon's PATH, for installed built-in agents.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub path: Option<String>,
     /// Command that installs the ACP adapter, when it is missing and known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acp_install_command: Option<String>,
@@ -226,7 +223,6 @@ fn build_custom_agent_infos(
                 // serialized here; they can hold hostnames or secrets.
                 acp_command: None,
                 acp_args: Vec::new(),
-                path: None,
                 acp_install_command: None,
             }
         })
@@ -322,7 +318,6 @@ pub async fn list_agents(
                     acp_allowed: policy.allows(a.name),
                     acp_command,
                     acp_args,
-                    path: None,
                     acp_install_command: None,
                 }
             })
@@ -404,7 +399,6 @@ pub async fn list_agents(
                 acp_command,
                 acp_args,
                 lifecycle: crate::agents::AgentLifecycle::Active,
-                path: None,
                 acp_install_command: None,
             });
         }
@@ -448,14 +442,6 @@ pub async fn list_agents(
                 create_environment.as_deref().unwrap_or(&host_environment),
                 &hooks_apply,
             );
-        }
-        for agent in agents
-            .iter_mut()
-            .filter(|a| a.kind == "builtin" && a.installed)
-        {
-            agent.path = which::which(&agent.binary)
-                .ok()
-                .map(|p| p.display().to_string());
         }
         agents
     })

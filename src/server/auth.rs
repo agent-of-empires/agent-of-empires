@@ -150,9 +150,6 @@ fn is_mcp_path(path: &str) -> bool {
 fn is_login_session_exempt(path: &str) -> bool {
     path == "/"
         || path == "/login"
-        // Page shell only: /api/setup stays session-gated, and
-        // patch_setup checks read_only and CityHall itself.
-        || path == "/setup"
         || path.starts_with("/session/")
         || path.starts_with("/plugins/")
         || path == "/api/login"
@@ -1577,7 +1574,6 @@ mod tests {
         let exempt = [
             "/",
             "/login",
-            "/setup",
             "/session/abc",
             "/session/2626c6af68754732",
             "/plugins/github/prs",

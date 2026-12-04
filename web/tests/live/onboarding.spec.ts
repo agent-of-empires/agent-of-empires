@@ -11,10 +11,10 @@ import { commitAll, initWorkingRepo, writeFiles } from "../helpers/gitFixture";
 const presentAsRealBrowser = (page: Page) =>
   page.addInitScript(() => Object.defineProperty(navigator, "webdriver", { get: () => false }));
 
-/** Leave the setup wizard for later so `/` opens the dashboard, as "Go to dashboard" does. */
+/** Skip first run so `/` opens the dashboard without the New Session form. */
 async function deferSetup(page: Page, baseUrl: string) {
   const res = await page.request.patch(`${baseUrl}/api/setup`, { data: { deferred: true } });
-  expect(res.ok(), "failed to defer setup").toBeTruthy();
+  expect(res.ok(), "failed to defer first run").toBeTruthy();
 }
 
 type ApiJson = {
