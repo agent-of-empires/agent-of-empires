@@ -1,6 +1,13 @@
 import { useCallback, useMemo, useState } from "react";
 import type { Workspace } from "../../lib/types";
-import { type ActiveFacet, type PluginFacetSpec, pluginFacetSpecs, sessionMatchesFacets } from "../../lib/pluginUi";
+import {
+  type ActiveFacet,
+  type PluginFacetSpec,
+  facetValueIndex,
+  pluginFacetSpecs,
+  sessionMatchesFacets,
+  tallyFacetValues,
+} from "../../lib/pluginUi";
 import type { usePluginUiEntries } from "../../lib/pluginUiContext";
 
 type Session = Workspace["sessions"][number];
@@ -10,6 +17,7 @@ const facetKey = (pluginId: string, entryId: string) => `${pluginId}\u0000${entr
 /** Ephemeral plugin facet selection; a selection for a facet missing from the snapshot is ignored, not dropped. */
 export function useFacetFilter(entries: ReturnType<typeof usePluginUiEntries>) {
   const facetSpecs = useMemo(() => pluginFacetSpecs(entries), [entries]);
+  const index = useMemo(() => facetValueIndex(entries), [entries]);
   const [selection, setSelection] = useState<Map<string, Set<string>>>(new Map());
 
   const toggleValue = useCallback((pluginId: string, entryId: string, value: string) => {
@@ -38,20 +46,17 @@ export function useFacetFilter(entries: ReturnType<typeof usePluginUiEntries>) {
 
   /** Null while no facet is on, so it adds no Session test. */
   const sessionTest = useMemo(
-    () => (activeFacets.length === 0 ? null : (s: Session) => sessionMatchesFacets(entries, s.id, activeFacets)),
-    [activeFacets, entries],
+    () => (activeFacets.length === 0 ? null : (s: Session) => sessionMatchesFacets(index, s.id, activeFacets)),
+    [activeFacets, index],
   );
 
-  /** Sessions each option would keep on its own. */
-  const optionCount = useCallback(
-    (sessions: Session[], f: PluginFacetSpec, value: string) =>
-      sessions.filter((s) =>
-        sessionMatchesFacets(entries, s.id, [{ pluginId: f.pluginId, column: f.column, values: new Set([value]) }]),
-      ).length,
-    [entries],
+  /** How many of `sessionIds` carry each of the facet's values. */
+  const tally = useCallback(
+    (f: PluginFacetSpec, sessionIds: readonly string[]) => tallyFacetValues(index, f.pluginId, f.column, sessionIds),
+    [index],
   );
 
   const selectedValues = (pluginId: string, entryId: string) => selection.get(facetKey(pluginId, entryId));
 
-  return { facetSpecs, activeFacets, toggleValue, clearFacets, sessionTest, optionCount, selectedValues };
+  return { facetSpecs, activeFacets, toggleValue, clearFacets, sessionTest, tally, selectedValues };
 }

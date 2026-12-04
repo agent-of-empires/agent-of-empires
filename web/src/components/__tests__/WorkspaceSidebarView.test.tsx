@@ -17,6 +17,12 @@ vi.mock("../../lib/pluginUiContext", async (importActual) => ({
   ...(await importActual<typeof import("../../lib/pluginUiContext")>()),
   usePluginUiEntries: () => plugin.entries,
 }));
+const tally = vi.hoisted(() => ({ spy: null as null | ReturnType<typeof vi.fn> }));
+vi.mock("../../lib/pluginUi", async (importActual) => {
+  const actual = await importActual<typeof import("../../lib/pluginUi")>();
+  tally.spy = vi.fn(actual.tallyFacetValues);
+  return { ...actual, tallyFacetValues: tally.spy };
+});
 
 type Props = React.ComponentProps<typeof WorkspaceSidebar>;
 
@@ -240,6 +246,31 @@ describe("the Filter menu", () => {
   const result = () => screen.getByTestId("sidebar-filter-result").textContent;
   const legends = (dialog: HTMLElement) => [...dialog.querySelectorAll("legend")].map((l) => l.textContent);
   const optionText = (testId: string) => screen.getByTestId(testId).closest("label")?.textContent;
+
+  it("counts the facet options once per change of entries or Sessions, not on every render", () => {
+    plugin.entries = facet;
+    const workspaces = [ws("alpha"), ws("beta", { status: "Running" })];
+    const props = sidebarProps(workspaces, { sort: "custom" });
+    const tree = (over: Partial<Props>) => (
+      <SessionActionProvider
+        sessions={workspaces.flatMap((w) => w.sessions)}
+        runtimeEpoch="boot"
+        observedById={{}}
+        onSessionMutation={() => {}}
+      >
+        <WorkspaceSidebar {...props} {...over} />
+      </SessionActionProvider>
+    );
+    const { rerender } = render(tree({}));
+    const calls = () => tally.spy!.mock.calls.length;
+    const before = calls();
+    expect(before).toBeGreaterThan(0);
+    rerender(tree({ sort: "name" }));
+    expect(calls()).toBe(before);
+    plugin.entries = [...facet];
+    rerender(tree({ sort: "name" }));
+    expect(calls()).toBeGreaterThan(before);
+  });
 
   it("lists only the Statuses, Agents and Projects in use, with their Session counts, and plugin facets", () => {
     plugin.entries = facet;

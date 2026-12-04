@@ -80,6 +80,12 @@ export function useMenuFilters(
   const tests = useMemo(() => menuTests(selection), [selection]);
   const counts = useMemo(() => menuOptionCounts(groups), [groups]);
   const sessions = useMemo(() => shownSessions(groups).map((l) => l.session), [groups]);
+  // Recomputed only when the plugin entries, facets or Sessions change, not on every sidebar render.
+  const { facetSpecs, tally } = facets;
+  const facetCounts = useMemo(() => {
+    const ids = sessions.map((s) => s.id);
+    return new Map(facetSpecs.map((f) => [`${f.pluginId}\u0000${f.entryId}`, tally(f, ids)]));
+  }, [facetSpecs, tally, sessions]);
   const agentName = useAgentDisplayNames();
 
   // A pick whose last Session went keeps its row, so it can still be turned off.
@@ -126,7 +132,7 @@ export function useMenuFilters(
           value: o.value,
           label: o.label,
           className: toneTextClass(o.tone),
-          count: facets.optionCount(sessions, f, o.value),
+          count: facetCounts.get(`${f.pluginId}\u0000${f.entryId}`)?.get(o.value) ?? 0,
           checked: selected?.has(o.value) ?? false,
           testId: `sidebar-facet-option-${f.entryId}-${o.value}`,
         })),
