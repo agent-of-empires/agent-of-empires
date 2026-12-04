@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { fetchSetup, type SetupStatus } from "../lib/api";
+import { fetchSetup, updateSetup, type SetupStatus } from "../lib/api";
 import { onSettingsChanged } from "../lib/settingsEvents";
+import { reportError } from "../lib/toastBus";
 
 /**
  * First-run status for writable dashboards. `undefined` while loading; `null` when
@@ -45,4 +46,29 @@ export function useSetupStatus(enabled: boolean | null) {
   }, [enabled, refresh]);
 
   return { status: enabled === false ? null : status, refresh };
+}
+
+/**
+ * First run opens the New Session form once and records that setup is done, so neither
+ * surface asks again. True until the form opens; a failed save is reported, not retried.
+ */
+export function useFirstSessionOpen(opens: boolean, open: () => void, refresh: () => Promise<unknown>): boolean {
+  const startedRef = useRef(false);
+  const [opened, setOpened] = useState(false);
+  // A status read, not a user event, makes first run due.
+  useEffect(() => {
+    // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
+    if (!opens || startedRef.current) return;
+    startedRef.current = true;
+    // Off the effect body, as the tips auto-pop does, and never cancelled: the ref makes it one-shot.
+    requestAnimationFrame(() => {
+      setOpened(true);
+      open();
+    });
+    void updateSetup({ finished: true }).then((result) => {
+      if (result.ok) void refresh();
+      else reportError(result.message ?? "Couldn't record that setup is done, so this form opens again next time.");
+    });
+  }, [opens, open, refresh]);
+  return opens && !opened;
 }
