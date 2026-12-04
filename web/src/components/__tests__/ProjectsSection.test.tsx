@@ -200,8 +200,14 @@ describe("ProjectsSection", () => {
     }
   });
 
-  it("keeps Add when every registered Project is already shown above", () => {
-    renderSection({ projects: [], hasProjects: true });
-    expect(screen.getByTestId("sidebar-projects-add")).toBeTruthy();
+  it("drops the header once it lists nothing: every Project shown above, or none the filter matches", () => {
+    for (const [projects, query] of [
+      [[], ""],
+      [[emptyProject("/work/web-shop")], "alpha"],
+    ] as [RepoGroup[], string][]) {
+      renderSection({ projects, query });
+      expect(screen.queryByTestId("sidebar-projects-section"), query).toBeNull();
+      cleanup();
+    }
   });
 });
