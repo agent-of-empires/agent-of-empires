@@ -53,7 +53,7 @@ A session that opens in the Structured view also offers an optional **First mess
 
 **More options** holds the rest, at their defaults until you change them. While it is folded, the settings in it that are on are listed beside it, and they are still used. Once you open it, it stays open on later visits in this browser. It opens by itself when something in it needs you: a failure that blames the Sandbox, a Sandbox or Worktree that is on but can't be used, a deleted Profile, or a prefill (a suggestion, a Group's New session) that turns on one of its settings.
 
-- **Title**: auto-slugifies into a worktree branch name unless you edit the branch.
+- **Title**: auto-slugifies into a worktree branch name unless you edit the branch. Left empty, the session is named after the first line of the First message (up to 50 characters), and its worktree branch after that; with no message it gets a generated name.
 - **View** (Structured or Terminal), **Yolo mode**, **Worktree**, and **Sandbox**; the Worktree and Sandbox rows open their branch, base, image, and env options.
 - **Group**: search existing groups, including empty groups, or select the create row for a new name; surrounding spaces are trimmed on selection and `/` nests groups. Counts show sessions directly in the group, excluding archived and trashed sessions. Escape closes the suggestions without closing the wizard.
 

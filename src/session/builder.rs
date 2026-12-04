@@ -1639,6 +1639,39 @@ pub mod structured {
     }
 }
 
+const PROMPT_TITLE_MAX_CHARS: usize = 50;
+
+/// A title for an untitled session from the first line of its first message:
+/// whitespace collapsed, cut at a word boundary within the cap, and suffixed
+/// when another session already has it. `None` for a blank message.
+pub(crate) fn title_from_prompt(prompt: &str, existing_titles: &[&str]) -> Option<String> {
+    let line = prompt
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let mut title = String::new();
+    for word in words {
+        let sep = usize::from(!title.is_empty());
+        if title.chars().count() + sep + word.chars().count() > PROMPT_TITLE_MAX_CHARS {
+            if title.is_empty() {
+                title = word.chars().take(PROMPT_TITLE_MAX_CHARS).collect();
+            }
+            break;
+        }
+        if sep == 1 {
+            title.push(' ');
+        }
+        title.push_str(word);
+    }
+    if !existing_titles.contains(&title.as_str()) {
+        return Some(title);
+    }
+    (2..)
+        .map(|n| format!("{title} {n}"))
+        .find(|candidate| !existing_titles.contains(&candidate.as_str()))
+}
+
 /// Resolve the session title: use the provided title, then an explicit worktree
 /// branch name, then fall back to a random civilization name.
 pub(crate) fn resolve_title(
@@ -2347,6 +2380,48 @@ mod tests {
             }
         }
         result
+    }
+
+    #[test]
+    fn title_from_prompt_uses_the_first_line_within_the_cap() {
+        let long =
+            "Refactor the session wizard so the first message names the session and its branch";
+        for (label, prompt, existing, expected) in [
+            (
+                "first non-blank line",
+                "\n  Fix the  login bug \nmore detail",
+                &[][..],
+                Some("Fix the login bug"),
+            ),
+            ("blank message", " \n\t", &[], None),
+            (
+                "cut at a word boundary",
+                long,
+                &[],
+                Some("Refactor the session wizard so the first message"),
+            ),
+            (
+                "taken title gets a suffix",
+                "Fix it",
+                &["Fix it", "Fix it 2"],
+                Some("Fix it 3"),
+            ),
+        ] {
+            assert_eq!(
+                title_from_prompt(prompt, existing).as_deref(),
+                expected,
+                "{label}"
+            );
+        }
+        assert_eq!(
+            title_from_prompt(&"x".repeat(80), &[]),
+            Some("x".repeat(50)),
+            "one long word"
+        );
+        assert_eq!(
+            branch_name_from_title(&title_from_prompt("Fix the login bug!", &[]).unwrap()),
+            "fix-the-login-bug"
+        );
     }
 
     #[test]

@@ -109,7 +109,7 @@ test.describe("at 375px", () => {
     await expect(w.getByTestId("wizard-agent-row")).toContainText("claude");
     await expect(w.getByRole("radio", { name: "Structured view" })).toHaveAttribute("aria-checked", "true");
     await expect(w.getByRole("combobox", { name: "Group" })).toHaveValue("infra");
-    await expect(w.getByPlaceholder("Auto-generated if empty")).toHaveValue("");
+    await expect(w.locator("#wizard-title")).toHaveValue("");
   });
 });
 
