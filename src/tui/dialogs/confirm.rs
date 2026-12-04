@@ -188,17 +188,10 @@ impl ConfirmDialog {
         self.focus = order[super::cycle_focus(i, order.len(), !forward)];
     }
 
-    /// Left and Right step along the same order without wrapping, so Left from
-    /// Yes reaches a checkbox and Right on No stays put.
     fn step_focus(&mut self, forward: bool) {
         let order = self.focus_order();
         let i = order.iter().position(|f| *f == self.focus).unwrap_or(0);
-        let next = if forward {
-            (i + 1).min(order.len() - 1)
-        } else {
-            i.saturating_sub(1)
-        };
-        self.focus = order[next];
+        self.focus = order[super::step_focus(i, order.len(), forward)];
     }
 
     fn toggle_focused_checkbox(&mut self) {
@@ -347,16 +340,9 @@ impl ConfirmDialog {
         );
         self.yes_button_area = yes;
         self.no_button_area = no;
-        // The checkbox's own "(space)" shows only once it has focus, so say how
-        // to get there.
         if rows > 0 && footer.height > 1 {
-            let hint = Paragraph::new(Span::styled(
-                "Tab or arrows move · Space ticks the box",
-                Style::default().fg(theme.hint).italic(),
-            ))
-            .alignment(Alignment::Center);
             frame.render_widget(
-                hint,
+                super::checkbox_hint(theme),
                 Rect {
                     y: footer.y + 1,
                     height: 1,
