@@ -145,16 +145,18 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   const [inputFocused, setInputFocused] = useState(false);
   const { settings: webSettings } = useWebSettings();
   const mobileKeyBar = useMobileKeyBar();
+  const [proxyFocused, setProxyFocused] = useState(false);
+  // App's keyboard proxy keeps focus after a tap on iOS and types into this terminal, so it counts as focus here.
+  const terminalFocused = inputFocused || proxyFocused;
   // Focus stands in for the keyboard only until it first opens, since a tap focuses before iOS reports the keyboard.
   // After that the keyboard alone counts: Android's back gesture closes it but leaves the input focused.
   const [keyboardSeen, setKeyboardSeen] = useState(false);
-  const seen = inputFocused && (keyboardSeen || keyboardOpen);
+  const seen = terminalFocused && (keyboardSeen || keyboardOpen);
   if (seen !== keyboardSeen) setKeyboardSeen(seen);
-  const showKeyBar = mobileKeyBar === "always" || keyboardOpen || (inputFocused && !keyboardSeen);
+  const showKeyBar = mobileKeyBar === "always" || keyboardOpen || (terminalFocused && !keyboardSeen);
   // With no keys the toolbar renders nothing, so the bar keeps the bottom edge.
   const keyRowShown =
     !readOnly && coarse && live.state.connected && showKeyBar && webSettings.mobileToolbarKeys.length > 0;
-  const [proxyFocused, setProxyFocused] = useState(false);
   const [typedLine, onTyped] = useReducer(typedLineReducer, EMPTY_TYPED_LINE);
   const notOwner = live.state.ownerKnown && !live.state.isOwner;
   // A reconnect keeps the line, as tmux does; another Session, a view-only switch or another window taking

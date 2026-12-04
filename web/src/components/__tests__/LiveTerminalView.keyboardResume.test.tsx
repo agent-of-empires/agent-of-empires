@@ -604,13 +604,16 @@ describe("LiveTerminalView typing bar without a key row", () => {
 
 describe("LiveTerminalView key bar setting", () => {
   it("shows the key row always, or only while the keyboard is up, and the typing bar keeps the row's gap without it", async () => {
-    type Step = "focus" | "keyboard up" | "keyboard down";
+    type Step = "focus" | "keyboard up" | "keyboard down" | "proxy focus" | "proxy blur";
     // (case, Key bar, steps, key row shown)
     const cases: [string, MobileKeyBar, Step[], boolean][] = [
       ["always, keyboard down", "always", [], true],
       ["only with keyboard, keyboard down", "keyboard", [], false],
       ["only with keyboard, tapped before the keyboard reports", "keyboard", ["focus"], true],
       ["only with keyboard, keyboard up", "keyboard", ["focus", "keyboard up"], true],
+      // A hardware keyboard never opens the soft one; on iOS it types through App's proxy.
+      ["only with keyboard, a hardware keyboard typing through App's proxy", "keyboard", ["proxy focus"], true],
+      ["only with keyboard, App's proxy loses focus", "keyboard", ["proxy focus", "proxy blur"], false],
       [
         "only with keyboard, closed by Android's back gesture with focus kept",
         "keyboard",
@@ -637,6 +640,7 @@ describe("LiveTerminalView key bar setting", () => {
       for (const step of steps) {
         act(() => {
           if (step === "focus") input.focus();
+          else if (step === "proxy focus" || step === "proxy blur") terminal.onProxyFocusChange(step === "proxy focus");
           else {
             vv.height = step === "keyboard up" ? KEYBOARD_UP_HEIGHT : FULL_HEIGHT;
             vv.dispatchEvent(new Event("resize"));
