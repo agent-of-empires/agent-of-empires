@@ -15,12 +15,17 @@ interface Props {
   /** Must focus synchronously: iOS shows the keyboard only for focus moved inside the tap. */
   onOpen: () => void;
   onClose: () => void;
+  /** Opens the compose sheet; omitted where the key row already has a Compose key. */
+  onCompose?: () => void;
   /** No key row below: the bar keeps the row's gap and owns the home-indicator clearance. */
   bottomEdge?: boolean;
 }
 
 // A button steals focus on pointer-down, which would blur the terminal input before onClick runs.
 const keepFocus = (e: MouseEvent) => e.preventDefault();
+
+const SIDE_BUTTON =
+  "shrink-0 size-11 rounded-[10px] border border-surface-600 bg-surface-900 flex items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500";
 
 /** On a phone, where typing goes: tapping it opens the keyboard on the terminal's hidden input, and while the
  *  keyboard is open it shows the line being typed. */
@@ -32,6 +37,7 @@ export function TerminalTypingBar({
   disabled,
   onOpen,
   onClose,
+  onCompose,
   bottomEdge,
 }: Props) {
   const text = waiting ? `Reply to ${title}` : `Message ${title}`;
@@ -97,13 +103,28 @@ export function TerminalTypingBar({
           <span className="truncate">{text}</span>
         )}
       </button>
+      {/* The sheet's autocorrecting textarea would show and learn a password, so it is not offered at one. */}
+      {onCompose && !disabled && !typed.masked && (
+        <button
+          type="button"
+          aria-label="Compose"
+          onClick={onCompose}
+          onMouseDown={keepFocus}
+          className={`${SIDE_BUTTON} text-brand-400`}
+        >
+          <StrokeIcon size={18} strokeWidth="1.75" hidden>
+            <path d="M12 20h9" />
+            <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" />
+          </StrokeIcon>
+        </button>
+      )}
       {keyboardOpen && (
         <button
           type="button"
           aria-label="Close keyboard"
           onClick={onClose}
           onMouseDown={keepFocus}
-          className="shrink-0 size-11 rounded-[10px] border border-surface-600 bg-surface-900 text-text-secondary flex items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500"
+          className={`${SIDE_BUTTON} text-text-secondary`}
         >
           <StrokeIcon size={18} strokeWidth="1.75" hidden>
             <polyline points="6 9 12 15 18 9" />
