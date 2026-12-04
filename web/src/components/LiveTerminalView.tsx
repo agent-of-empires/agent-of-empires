@@ -8,6 +8,11 @@ import { MobileTerminalToolbar } from "./MobileTerminalToolbar";
 import { TerminalComposeSheet } from "./TerminalComposeSheet";
 import { MobileLiveTerminal } from "./MobileLiveTerminal";
 import { TerminalTypingBar } from "./TerminalTypingBar";
+
+/** The typing bar's padding above the screen edge with no key row under it, in pixels (index.css). */
+function typingBarEdgeGap(): number {
+  return parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--typing-bar-edge-gap")) || 0;
+}
 import { ArrowJoystick } from "./ArrowJoystick";
 import { useWebSettings } from "../hooks/useWebSettings";
 import { invalidateRetainedImeContext, resetHiddenInput } from "../lib/mobileKeyboardProxy";
@@ -157,6 +162,18 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   // With no keys the toolbar renders nothing, so the bar keeps the bottom edge.
   const keyRowShown =
     !readOnly && coarse && live.state.connected && showKeyBar && webSettings.mobileToolbarKeys.length > 0;
+  // Under Only with keyboard the row comes and goes like the keyboard, so tmux's grid ignores it, whichever state the
+  // first measurement sees. Hiding it gives the pane its height less the bottom gap the typing bar then takes. Under
+  // Always the row is part of the layout and counts.
+  const [keyRowEl, setKeyRowEl] = useState<HTMLDivElement | null>(null);
+  const [keyRowSpace, setKeyRowSpace] = useState(0);
+  useLayoutEffect(() => {
+    if (!keyRowEl) return;
+    const observer = new ResizeObserver(() => setKeyRowSpace(Math.max(0, keyRowEl.offsetHeight - typingBarEdgeGap())));
+    observer.observe(keyRowEl);
+    return () => observer.disconnect();
+  }, [keyRowEl]);
+  const transientRowHeight = keyRowShown && keyRowEl && mobileKeyBar === "keyboard" ? keyRowSpace : 0;
   const [typedLine, onTyped] = useReducer(typedLineReducer, EMPTY_TYPED_LINE);
   const notOwner = live.state.ownerKnown && !live.state.isOwner;
   // A reconnect keeps the line, as tmux does; another Session, a view-only switch or another window taking
@@ -670,6 +687,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
           onInputFocusChange={onInputFocusChange}
           chatStyle={surface === "agent"}
           keyboardOpen={keyboardOpen}
+          transientRowHeight={transientRowHeight}
           onTyped={onTyped}
           onProxyFocusChange={onProxyFocusChange}
           inputDescription={coarse ? `Message ${session.title}` : undefined}
@@ -720,6 +738,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
           ctrlActive={ctrlActive}
           onCtrlToggle={() => setCtrlActive((v) => !v)}
           onCtrlClear={clearCtrl}
+          rowRef={setKeyRowEl}
         />
       )}
 

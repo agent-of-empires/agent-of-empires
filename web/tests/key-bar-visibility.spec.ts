@@ -25,6 +25,13 @@ test("Only with keyboard shows the key bar just while the keyboard is up", async
   const gapAlone = await gapBelowBar(viewportBottom);
   // The key row's 0.375rem top padding above its keys; Chromium reports no safe-area inset to add.
   expect(gapAlone, "gap between the bar and the screen edge").toBeCloseTo(6, 0);
+  // The terminal reads the same gap from the shared token to size tmux without a key row that comes and goes.
+  const token = await page.evaluate(() =>
+    getComputedStyle(document.documentElement).getPropertyValue("--typing-bar-edge-gap").trim(),
+  );
+  expect(token, "--typing-bar-edge-gap resolves to the bar's padding").toBe(
+    await page.locator("[data-bottom-edge]").evaluate((el) => getComputedStyle(el).paddingBottom),
+  );
 
   await bar.tap();
   await expect(keys).toBeVisible();
