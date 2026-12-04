@@ -391,6 +391,20 @@ describe("the Filter menu", () => {
     expect(optionText("sidebar-filter-option-project-/repos/loose")).toBe("loosenot a registered Project1 Sessions");
   });
 
+  it("names the parent folder on the chips of two Projects that share a name", () => {
+    const at = (id: string, path: string) =>
+      makeWorkspace(id, [makeSession({ id: `s-${id}`, title: id, project_path: path, group_path: "" })], {
+        projectPath: path,
+      });
+    renderSidebar([at("one", "/work/a/api"), at("two", "/work/b/api")]);
+    toggleFilter();
+    openFilterMenu();
+    check("sidebar-filter-option-project-/work/a/api");
+    check("sidebar-filter-option-project-/work/b/api");
+    expect(chips()).toEqual(["Remove filter: api (a)", "Remove filter: api (b)"]);
+    expect(screen.getAllByTestId("sidebar-filter-chip").map((c) => c.textContent)).toEqual(["api (a)", "api (b)"]);
+  });
+
   it("shows each pick as a chip and counts what passes; removing a chip hands focus on", () => {
     renderSidebar([ws("alpha"), ws("beta", { status: "Running" }), ws("gamma", { status: "Running", tool: "codex" })]);
     toggleFilter();

@@ -12,6 +12,8 @@ export interface MenuOption {
   label: string;
   /** A second line of the label, such as the folder that tells two same-named Projects apart. */
   detail?: string;
+  /** The chip's text when the label alone is ambiguous, such as "api (a)". */
+  chipLabel?: string;
   count: number;
   checked: boolean;
   status?: SessionStatus;
@@ -49,12 +51,16 @@ function projectLabeller(paths: string[], projects: ProjectInfo[]) {
   const names = paths.map(name);
   return (path: string) => {
     const label = name(path);
-    const shared = names.filter((n) => n === label).length > 1;
+    const parent = names.filter((n) => n === label).length > 1 ? segments(path).slice(-2, -1)[0] : undefined;
     const detail = [
-      shared ? segments(path).slice(-2, -1)[0] : undefined,
+      parent,
       registered.has(normalizeProjectPathKey(path)) ? undefined : "not a registered Project",
     ].filter(Boolean);
-    return { label, detail: detail.length > 0 ? detail.join(" · ") : undefined };
+    return {
+      label,
+      detail: detail.length > 0 ? detail.join(" · ") : undefined,
+      chipLabel: parent ? `${label} (${parent})` : undefined,
+    };
   };
 }
 
@@ -151,8 +157,8 @@ export function useMenuFilters(
       .filter((o) => o.checked)
       .map((o) => ({
         key: `${s.id}\u0000${o.value}`,
-        label: o.label,
-        removeLabel: `Remove filter: ${s.plugin ? `${s.legend} ${o.label}` : o.label}`,
+        label: o.chipLabel ?? o.label,
+        removeLabel: `Remove filter: ${s.plugin ? `${s.legend} ${o.label}` : (o.chipLabel ?? o.label)}`,
         status: o.status,
         remove: () => s.toggle(o.value),
       })),
