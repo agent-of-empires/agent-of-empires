@@ -258,16 +258,25 @@ COMMENT_ID=$(gh api "repos/$REPO/issues/$DIGEST_ISSUE/comments" --paginate --slu
 ```
 
 Fetch the current comment body so previously tracked PRs can be reconciled.
+For a new report, recover the last steward report, including on closed digests.
 Generate the queue section before writing the digest:
 
 ```sh
 : > previous-digest.md
 STEWARD=tessl-plugins/aoe-maintainer/skills/pr-steward
-HANDOFF_ISSUE=$(jq -er '.digestIssue' "$STEWARD/queue-handoff.json") || exit 1
+REPO_API="repos/$REPO"
 PREVIOUS_COMMENT_ID=$COMMENT_ID
-if [ -z "$PREVIOUS_COMMENT_ID" ] && [ "$DIGEST_ISSUE" != "$HANDOFF_ISSUE" ]; then
-  PREVIOUS_COMMENT_ID=$(gh api "repos/$REPO/issues/$HANDOFF_ISSUE/comments" --paginate --slurp \
-    | jq -r --arg me "$ME" '[.[][] | select(.user.login == $me and (.body | startswith("<!-- pr-steward -->")))] | first | .id // empty') || exit 1
+if [ -z "$PREVIOUS_COMMENT_ID" ]; then
+  PREVIOUS_COMMENT_ID=$(
+    gh api "$REPO_API/issues?state=all&creator=$ME&per_page=100" --paginate --slurp \
+      | jq -r --argjson current "$DIGEST_ISSUE" '.[][] | select(.number != $current and .title == "Maintainer digest" and (has("pull_request") | not)) | .number' \
+      | while IFS= read -r issue; do
+          gh api "$REPO_API/issues/$issue/comments" --paginate --slurp \
+            | jq -c --arg me "$ME" '[.[][] | select(.user.login == $me and (.body | startswith("<!-- pr-steward -->")))] | first | select(. != null) | {id, updated_at}' \
+            || exit 1
+        done \
+      | jq -rs 'max_by([.updated_at, .id]) | .id // empty'
+  ) || exit 1
 fi
 if [ -n "$PREVIOUS_COMMENT_ID" ]; then
   gh api "repos/$REPO/issues/comments/$PREVIOUS_COMMENT_ID" --jq .body > previous-digest.md || exit 1

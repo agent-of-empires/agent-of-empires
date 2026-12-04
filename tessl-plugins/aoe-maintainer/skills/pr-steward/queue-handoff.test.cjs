@@ -140,7 +140,15 @@ if (args[1] === repo + '/rules/branches/main') {
 } else if (args[1] === 'user') data = actor;
 else if (args[1] === issue) data = {number: 6107, title: 'Maintainer digest', state: opts.closed ? 'closed' : 'open', user: actor, comments: (opts.comments ?? []).length};
 else if (args[1].startsWith(issue + '/comments?')) data = opts.comments ?? [];
-else if (args[1] === issue + '/comments' && args.includes('--paginate')) data = [opts.comments ?? []];
+else if (args[1] === repo + '/issues?state=all&creator=' + actor.login + '&per_page=100') data = opts.reportIssues ?? [[]];
+else if (args[1].startsWith(repo + '/issues/') && args[1].endsWith('/comments') && args.includes('--paginate')) {
+  const number = args[1].split('/').at(-2);
+  data = [opts.reports?.[number] ?? opts.comments ?? []];
+} else if (args[1].startsWith(repo + '/issues/comments/')) {
+  const comment = Object.values(opts.reports).flat().find(c => String(c.id) === args[1].split('/').at(-1));
+  process.stdout.write(comment.body);
+  process.exit(0);
+}
 else if (args[1] === repo + '/collaborators/visitor/permission') { console.error('gh: Not Found (HTTP 404)'); process.exit(1); }
 else if (args[1] === repo + '/collaborators/jerome-benoit/permission') data = {user: ${JSON.stringify(primary)}, permission: 'write'};
 else if (args[1] === issue + '/comments' && args.includes('POST')) {
@@ -279,6 +287,26 @@ process.stdout.write(JSON.stringify(data));
         expectPost(notification[5].slice(5), 'initial', primary.login, /use the native merge queue/);
       }
     }
+
+    const reportComment = (id, updated_at, body, user = actor) =>
+      ({ id, updated_at, user, body: `<!-- pr-steward -->\n\n### Queue follow-up\n\n${body}` });
+    const digestIssue = number => ({ number, title: 'Maintainer digest', state: 'closed', user: actor });
+    const reportIssues = [[digestIssue(6107)], [digestIssue(7100)]];
+    const reports = {
+      6107: [reportComment(100, '2026-12-01T10:00:00Z', 'None.')],
+      7100: [
+        reportComment(200, '2026-12-02T10:00:00Z', '| #6243 | tracked |'),
+        reportComment(201, '2026-12-03T10:00:00Z', 'None.', outsider),
+      ],
+    };
+    writeFileSync(log, '');
+    execFileSync('bash', ['-s'], { cwd: temp, input: `set -eo pipefail\n${script}\n`, env: {
+      ...env(pr({ isDraft: true }), {}, '', { closed: true, reportIssues, reports }),
+      REPO: repo.slice('repos/'.length), ME: actor.login,
+      DIGEST_ISSUE: '8100', COMMENT_ID: '', MAINTAINER_IDS: [...maintainers].join(' '),
+    } });
+    assert.match(readFileSync(join(temp, 'queue-follow-up.md'), 'utf8'), /^\| #6243 \|.*Draft; no queue action/m);
+    assert.equal(readFileSync(log, 'utf8'), '');
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }
