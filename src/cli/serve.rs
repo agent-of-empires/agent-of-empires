@@ -1861,9 +1861,7 @@ pub async fn run(profile: &str, mut args: ServeArgs, startup: Option<ServeStartu
              --no-open to keep the browser closed. --foreground keeps aoe in this terminal."
         );
     }
-    // systemd waits for READY=1 from its main PID, so a unit stays in the foreground.
-    let supervised = std::env::var_os("NOTIFY_SOCKET").is_some_and(|path| !path.is_empty());
-    if !args.foreground && !args.daemon_child && !supervised {
+    if !args.foreground && !args.daemon_child && !crate::process::is_supervised() {
         drop(serve_lock);
         start_daemon(profile, &args, &transaction, true).await?;
         // The child is detached, so the browser opens from here once it is ready.
@@ -2509,18 +2507,19 @@ async fn start_daemon(
         println!("aoe is running in the background (PID {pid}).");
         let urls = read_serve_urls();
         let remote = args.remote || args.tailnet;
-        // Local mode refuses plaintext LAN and tailnet URLs, so name the loopback one.
-        let shown = if remote {
-            urls.first().map(|u| u.url.clone())
-        } else {
-            loopback_url(&urls).or_else(|| urls.first().map(|u| u.url.clone()))
-        };
-        if let Some(url) = shown {
-            if remote {
-                crate::server::tunnel::print_qr_code(&url);
-            } else {
-                println!("  {url}");
+        if remote {
+            if let Some(url) = urls.first() {
+                crate::server::tunnel::print_qr_code(&url.url);
             }
+        } else if args.dangerously_allow_plaintext_remote {
+            for url in &urls {
+                println!("  {}", url.url);
+            }
+        } else if let Some(url) =
+            // Local mode refuses plaintext LAN and tailnet URLs, so name the loopback one.
+            loopback_url(&urls).or_else(|| urls.first().map(|u| u.url.clone()))
+        {
+            println!("  {url}");
         }
         println!("Stop it with `aoe serve --stop`.");
     }

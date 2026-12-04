@@ -79,12 +79,47 @@ pub(crate) fn is_tcc_protected_home_dir(parent: &Path, name: &str, home: Option<
     }
 }
 
+/// What this process can see of a supervisor that would lose it if it forked away.
+#[derive(Debug, Default)]
+pub(super) struct SupervisorSignals {
+    /// systemd `Type=notify` waits for readiness from its main PID.
+    pub(super) notify_socket: bool,
+    /// A container stops when its init exits.
+    pub(super) container_init: bool,
+    /// launchd sets this to a job's label. Terminal shells carry `0`, and apps
+    /// opened through LaunchServices (and their terminals) an `application.` name.
+    pub(super) xpc_service_name: Option<std::ffi::OsString>,
+}
+
+/// Whether a service manager or container init owns this process, so a server
+/// must stay in the foreground rather than detach from it.
+pub(crate) fn is_supervised() -> bool {
+    let mut signals = platform::supervisor_signals();
+    #[cfg(unix)]
+    {
+        signals.notify_socket = systemd::notify::requested();
+    }
+    supervised(&signals)
+}
+
+fn supervised(signals: &SupervisorSignals) -> bool {
+    let launchd_job = signals.xpc_service_name.as_deref().is_some_and(|name| {
+        let name = name.to_string_lossy();
+        !name.is_empty() && name != "0" && !name.starts_with("application.")
+    });
+    signals.notify_socket || signals.container_init || launchd_job
+}
+
 #[cfg(target_os = "linux")]
 use linux as platform;
 #[cfg(target_os = "macos")]
 use macos as platform;
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod platform {
+    pub(super) fn supervisor_signals() -> super::SupervisorSignals {
+        super::SupervisorSignals::default()
+    }
+
     pub(super) fn configure_process_group(_: &mut std::process::Command) {}
 
     pub(super) fn kill_process_group(_: &std::process::Child) {}
@@ -2658,6 +2693,33 @@ fn signal_process_tree(pid: u32, signal: Signal) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn supervised_by_systemd_container_init_or_a_launchd_job() {
+        // (notify_socket, container_init, xpc_service_name, supervised)
+        for (notify_socket, container_init, xpc, want) in [
+            (false, false, None, false),
+            (true, false, None, true),
+            (false, true, None, true),
+            (false, false, Some("com.example.aoe"), true),
+            (false, false, Some("0"), false),
+            (false, false, Some(""), false),
+            (
+                false,
+                false,
+                Some("application.com.googlecode.iterm2.1234"),
+                false,
+            ),
+            (true, false, Some("0"), true),
+        ] {
+            let signals = SupervisorSignals {
+                notify_socket,
+                container_init,
+                xpc_service_name: xpc.map(Into::into),
+            };
+            assert_eq!(supervised(&signals), want, "{signals:?}");
+        }
+    }
 
     #[test]
     fn environment_entry_must_match_a_whole_word() {
