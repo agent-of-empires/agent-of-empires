@@ -36,11 +36,17 @@ use crate::session::mcp::project_mcp::ProjectMcpServer;
 pub struct AgentQuery {
     /// Agent whose effective set to resolve; defaults to the configured tool.
     agent: Option<String>,
+    /// Profile whose set to resolve; defaults to the served profile.
+    profile: Option<String>,
+    /// Probe eligible servers that were never checked or whose answer is unknown. Without it the list never probes.
+    refresh: Option<bool>,
+    /// With `refresh`, probe only the server with this `loginId`; the others answer from the cache.
+    only: Option<String>,
 }
 
 /// Resolve the agent to inspect: explicit query value, else the profile's
 /// configured default tool, else `claude`.
-fn resolve_agent(profile: &str, requested: Option<String>) -> String {
+pub(super) fn resolve_agent(profile: &str, requested: Option<String>) -> String {
     requested.unwrap_or_else(|| {
         profile_config::resolve_config_or_warn(profile)
             .session
@@ -59,7 +65,13 @@ pub async fn get_mcp_servers(
     if let Some(resp) = super::cityhall_block(&state) {
         return resp;
     }
-    let result = state.blocking_on_served_profile(move |profile| {
+    let refresh = query.refresh.unwrap_or(false);
+    let only = query.only.clone();
+    let result = state.blocking_on_served_profile(move |served| {
+        let profile = query.profile.as_deref().unwrap_or(served);
+        if query.profile.is_some() {
+            require_listed_profile(profile)?;
+        }
         let agent = resolve_agent(profile, query.agent);
         let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
         let profile_opt = (!profile.is_empty()).then_some(profile);
@@ -68,7 +80,15 @@ pub async fn get_mcp_servers(
         let known = crate::session::list_profiles()
             .map(|listed| listed.contains(&served))
             .unwrap_or(false);
-        serde_json::json!({
+        let targets = [("effective", &view.effective), ("disabled", &view.disabled)]
+            .into_iter()
+            .flat_map(|(section, servers)| {
+                servers.iter().enumerate().filter_map(move |(index, s)| {
+                    super::mcp_auth::login_target(s).map(|target| (section, index, target))
+                })
+            })
+            .collect::<Vec<_>>();
+        Ok((targets, serde_json::json!({
             "agent": agent,
             "profile": known.then_some(served),
             "effective": view.effective.iter().map(|s| s.redacted()).collect::<Vec<_>>(),
@@ -87,12 +107,23 @@ pub async fn get_mcp_servers(
                 }))
                 .collect::<Vec<_>>(),
             "driftPaused": view.drift_paused,
-        })
+        })))
     })
     .await;
 
     match result {
-        Ok(body) => Json(body).into_response(),
+        Ok(Ok((targets, mut body))) => {
+            super::mcp_auth::annotate_login_state(
+                &state,
+                &mut body,
+                targets,
+                refresh,
+                only.as_deref(),
+            )
+            .await;
+            Json(body).into_response()
+        }
+        Ok(Err(refused)) => refused,
         Err(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"error": "resolve_failed"})),
@@ -261,7 +292,7 @@ pub struct CreateMcpServerBody {
     input: McpServerInput,
 }
 
-type JsonBody<T> = Result<Json<T>, axum::extract::rejection::JsonRejection>;
+pub(super) type JsonBody<T> = Result<Json<T>, axum::extract::rejection::JsonRejection>;
 
 fn write_error(error: McpWriteError) -> axum::response::Response {
     match error {
@@ -399,7 +430,7 @@ fn refusal_or_internal(error: anyhow::Error) -> axum::response::Response {
     }
 }
 
-fn internal_error() -> axum::response::Response {
+pub(super) fn internal_error() -> axum::response::Response {
     (
         StatusCode::INTERNAL_SERVER_ERROR,
         Json(serde_json::json!({"error": "internal"})),
@@ -435,7 +466,7 @@ fn profile_not_found(name: &str) -> axum::response::Response {
     )
 }
 
-fn require_listed_profile(name: &str) -> Result<(), axum::response::Response> {
+pub(super) fn require_listed_profile(name: &str) -> Result<(), axum::response::Response> {
     match crate::session::list_profiles() {
         Ok(known) if known.iter().any(|p| p == name) => Ok(()),
         Ok(_) => Err(profile_not_found(name)),
@@ -446,7 +477,7 @@ fn require_listed_profile(name: &str) -> Result<(), axum::response::Response> {
     }
 }
 
-fn registered_project(
+pub(super) fn registered_project(
     profile: Option<&str>,
     path: &str,
 ) -> Result<crate::session::Project, axum::response::Response> {
@@ -464,7 +495,7 @@ fn registered_project(
     }
 }
 
-fn non_empty(value: String) -> Option<String> {
+pub(super) fn non_empty(value: String) -> Option<String> {
     (!value.is_empty()).then_some(value)
 }
 
@@ -473,7 +504,17 @@ async fn toggle_scope(
     query: McpToggleQuery,
 ) -> Result<ToggleScope, axum::response::Response> {
     if let Some(id) = query.session {
-        let (profile, tool, project_path, launch_cwd, repo_config, session_toggles) = {
+        let (
+            profile,
+            tool,
+            project_path,
+            launch_cwd,
+            repo_config,
+            session_toggles,
+            sandbox_info,
+            workspace_info,
+            launch_dir,
+        ) = {
             let instances = state.instances.read().await;
             let inst = instances
                 .iter()
@@ -486,6 +527,9 @@ async fn toggle_scope(
                 (!inst.scratch).then(|| std::path::PathBuf::from(&inst.project_path)),
                 (!inst.scratch).then(|| inst.repo_config_path().to_path_buf()),
                 inst.mcp_toggles.clone(),
+                inst.sandbox_info.clone().filter(|info| info.enabled),
+                inst.workspace_info.clone(),
+                std::path::PathBuf::from(&inst.project_path),
             )
         };
         let agent = query.agent.unwrap_or(tool);
@@ -495,6 +539,15 @@ async fn toggle_scope(
                 profile.as_deref(),
                 project_path.as_deref(),
             ),
+            sandbox: sandbox_info.map(|info| {
+                crate::acp::mcp_rewrite::McpSandbox::resolve(
+                    &info,
+                    &launch_dir,
+                    workspace_info.as_ref(),
+                    &id,
+                    crate::acp::mcp_rewrite::RuntimeUse::Skip,
+                )
+            }),
             agent,
             profile,
             project_path,
@@ -506,42 +559,43 @@ async fn toggle_scope(
         .map_err(|_| internal_error());
     }
     let explicit_profile = query.profile.is_some();
-    let profile = match (query.profile, &query.project) {
-        (Some(profile), _) => Some(profile),
-        (None, Some(_)) => non_empty(state.served_profile().clone()),
-        (None, None) => None,
-    };
-    let project = query.project;
-    let agent = query.agent;
-    tokio::task::spawn_blocking(move || {
-        if let Some(name) = profile.as_deref().filter(|_| explicit_profile) {
-            require_listed_profile(name)?;
-        }
-        let project_path = project
-            .map(|path| registered_project(profile.as_deref(), &path))
-            .transpose()?
-            .map(|project| std::path::PathBuf::from(project.path));
-        let toggles = if profile.is_none() && project_path.is_none() {
-            mcp_toggle::global_toggle_layers()
-        } else {
-            mcp_toggle::load_toggle_layers(
-                &McpToggles::new(),
-                profile.as_deref(),
-                project_path.as_deref(),
-            )
-        };
-        Ok(ToggleScope {
-            agent: resolve_agent(profile.as_deref().unwrap_or_default(), agent),
-            toggles,
-            profile,
-            project_path,
-            launch_cwd: None,
-            repo_config: None,
-            session_id: None,
+    let (requested_profile, project, agent) = (query.profile, query.project, query.agent);
+    state
+        .blocking_on_served_profile(move |served| {
+            let profile = match (requested_profile, &project) {
+                (Some(profile), _) => Some(profile),
+                (None, Some(_)) => non_empty(served.to_string()),
+                (None, None) => None,
+            };
+            if let Some(name) = profile.as_deref().filter(|_| explicit_profile) {
+                require_listed_profile(name)?;
+            }
+            let project_path = project
+                .map(|path| registered_project(profile.as_deref(), &path))
+                .transpose()?
+                .map(|project| std::path::PathBuf::from(project.path));
+            let toggles = if profile.is_none() && project_path.is_none() {
+                mcp_toggle::global_toggle_layers()
+            } else {
+                mcp_toggle::load_toggle_layers(
+                    &McpToggles::new(),
+                    profile.as_deref(),
+                    project_path.as_deref(),
+                )
+            };
+            Ok(ToggleScope {
+                agent: resolve_agent(profile.as_deref().unwrap_or_default(), agent),
+                toggles,
+                profile,
+                project_path,
+                launch_cwd: None,
+                repo_config: None,
+                session_id: None,
+                sandbox: None,
+            })
         })
-    })
-    .await
-    .map_err(|_| internal_error())?
+        .await
+        .map_err(|_| internal_error())?
 }
 
 fn wire_layer(layer: ToggleLayer) -> McpToggleLayer {
@@ -575,7 +629,12 @@ fn wire_row(row: ToggleRow) -> McpToggleRow {
         shadowed_by: row.shadowed_by.as_ref().map(McpProvenance::label),
         unknown: row.unknown,
         plugin_status: row.plugin_status.map(wire_status),
+        loses_collision: row.loses_collision,
         inherited: row.inherited.map(|decision| McpToggleInherited {
+            enabled: decision.enabled,
+            decided_by: wire_layer(decision.decided_by),
+        }),
+        stored: row.stored.map(|decision| McpToggleInherited {
             enabled: decision.enabled,
             decided_by: wire_layer(decision.decided_by),
         }),
@@ -989,6 +1048,45 @@ mod tests {
             put(&f.app, "profile", body).await.status,
             StatusCode::NO_CONTENT
         );
+        let profile = crate::session::load_profile_config("work").unwrap();
+        assert!(!profile.overrides.contains_key("mcp"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_stored_override_stays_listed_and_resettable_while_another_layer_is_unreadable() {
+        let f = fixture().await;
+        let body = json!({"key": "docs", "enabled": true, "profile": "work"});
+        assert_eq!(
+            put(&f.app, "profile", body).await.status,
+            StatusCode::NO_CONTENT
+        );
+
+        let config_path = crate::session::get_app_dir().unwrap().join("config.toml");
+        std::fs::write(config_path, "[mcp.toggles]\npinned = \"nope\"\n").unwrap();
+
+        let docs = row(&f.app, "?profile=work", "docs").await;
+        assert_eq!(decision(&docs), (false, "default"));
+        assert_eq!(
+            docs["stored"],
+            json!({"enabled": true, "decided_by": "profile"})
+        );
+        let layers = crate::session::mcp::mcp_toggle::load_toggle_layers(
+            &Default::default(),
+            Some("work"),
+            None,
+        );
+        assert!(layers.unreadable);
+        assert!(!layers.enabled("docs"), "launch stays fail closed");
+
+        let body = json!({"key": "docs", "enabled": null, "profile": "work"});
+        assert_eq!(
+            put(&f.app, "profile", body).await.status,
+            StatusCode::NO_CONTENT
+        );
+        let docs = row(&f.app, "?profile=work", "docs").await;
+        assert_eq!(decision(&docs), (false, "default"));
+        assert!(docs.get("stored").is_none());
         let profile = crate::session::load_profile_config("work").unwrap();
         assert!(!profile.overrides.contains_key("mcp"));
     }

@@ -5,16 +5,22 @@ use clap::{Subcommand, ValueEnum};
 use reqwest::Method;
 
 use super::serve::{AuthMode, DaemonStatus, ServeLaunch, ServeUrl};
+use crate::acp::client::{CodedError, HttpError};
 use crate::daemon::{
-    McpPluginListStatus, McpPluginListing, McpToggleLayer, McpToggleList, McpToggleRow,
-    McpToggleTarget, McpToggleWrite, ProjectResponse,
+    ApiErrorCode, McpLoginAttemptState, McpLoginAttemptStatus, McpLoginComplete, McpLoginCompleted,
+    McpLoginList, McpLoginStart, McpLoginStarted, McpLoginSummary, McpLogoutResult,
+    McpPluginListStatus, McpPluginListing, McpRedirectMode, McpRedirectRequest, McpToggleLayer,
+    McpToggleList, McpToggleRow, McpToggleTarget, McpToggleWrite, ProjectResponse,
 };
 use crate::server::ip_discovery::IpKind;
 
-use crate::session::mcp::mcp_model::{resolve_surface, McpProvenance, McpSurfaceView};
+use crate::session::mcp::mcp_model::{
+    resolve_surface, resolve_surface_with, McpProvenance, McpSurfaceView,
+};
 use crate::session::mcp::mcp_overrides::{
     self, classify_missing, McpServerInput, McpWriteError, SecretEntry,
 };
+use crate::session::mcp::mcp_toggle::OwnedToggleLayers;
 use crate::session::mcp::project_mcp::{ProjectMcpServer, ProjectMcpTransport};
 
 #[derive(Subcommand, Debug)]
@@ -53,6 +59,23 @@ pub enum McpCommands {
     /// `AGENT_OF_EMPIRES_PROFILE` never does. With `--project`, the profile names whose
     /// registered project is meant.
     Reset(McpToggleArgs),
+    /// Log in to an HTTP MCP server that asks for OAuth. Prints an authorization URL
+    /// and waits until the browser comes back to the daemon after you sign in. With
+    /// `--paste`, or when the daemon picks paste mode at startup because the browser cannot
+    /// reach it, it reads the full address the browser ends up on from the terminal, or a
+    /// line on stdin when there is none. A callback that fails to arrive does not switch
+    /// modes: run the same command again with `--paste`.
+    ///
+    /// When several layers define the name, the definition sessions use is logged in. The
+    /// Daemon keeps the tokens and refreshes them. Running sessions need a respawn to pick
+    /// the login up. `-p/--profile` or `AGENT_OF_EMPIRES_PROFILE` picks the profile whose
+    /// servers are resolved.
+    Login(McpLoginArgs),
+    /// Delete the stored login of an MCP server and revoke its tokens when the server offers
+    /// revocation.
+    Logout(McpLogoutArgs),
+    /// List the stored MCP logins without any secret.
+    Auth(McpAuthArgs),
     /// Print an MCP client config for the running daemon's `/mcp` server, ready to paste into
     /// an agent's `mcpServers` (for example a Claude Code `.mcp.json`).
     Config,
@@ -160,6 +183,50 @@ pub struct McpToggleArgs {
 }
 
 #[derive(clap::Args, Debug)]
+pub struct McpLoginArgs {
+    /// Server name as `aoe mcp list` shows it.
+    pub name: String,
+
+    /// Registered project, by path or name, for a server that comes from that project's
+    /// `.mcp.json`.
+    #[arg(long, value_name = "PATH_OR_NAME")]
+    pub project: Option<String>,
+
+    /// Paste the address the browser ends up on instead of waiting for the browser to
+    /// return to the daemon.
+    #[arg(long)]
+    pub paste: bool,
+}
+
+#[derive(clap::Args, Debug)]
+pub struct McpLogoutArgs {
+    /// Server name as `aoe mcp auth` shows it.
+    pub name: String,
+
+    /// Registered project, by path or name, to pick the login of a project's server when
+    /// several logins share the name.
+    #[arg(long, value_name = "PATH_OR_NAME")]
+    pub project: Option<String>,
+
+    /// Pick the login of the global server when a profile's or a project's server shares the
+    /// name. Not combinable with `-p/--profile`, which picks that profile's login.
+    #[arg(long, conflicts_with_all = ["project", "id"])]
+    pub global: bool,
+
+    /// Pick one login by the `id` that `aoe mcp auth --json` shows, for logins that share
+    /// name and scope.
+    #[arg(long, value_name = "ID", conflicts_with = "project")]
+    pub id: Option<String>,
+}
+
+#[derive(clap::Args, Debug)]
+pub struct McpAuthArgs {
+    /// Output machine-readable JSON instead of a table.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(clap::Args, Debug)]
 pub struct McpListArgs {
     /// Agent whose effective set to resolve. Defaults to the configured default
     /// tool. MCP forwarding is per-agent because the agent-native layer differs.
@@ -180,8 +247,538 @@ pub async fn run(profile: &str, profile_explicit: bool, command: McpCommands) ->
         McpCommands::Enable(args) => toggle(profile, profile_explicit, args, Some(true)).await,
         McpCommands::Disable(args) => toggle(profile, profile_explicit, args, Some(false)).await,
         McpCommands::Reset(args) => toggle(profile, profile_explicit, args, None).await,
+        McpCommands::Login(args) => login(profile, args).await,
+        McpCommands::Logout(args) => logout(profile, profile_explicit, args).await,
+        McpCommands::Auth(args) => auth(args).await,
         McpCommands::Config => config(profile).await,
     }
+}
+
+async fn api<T: serde::de::DeserializeOwned>(
+    client: &crate::acp::client::HttpClient,
+    method: Method,
+    path: &str,
+    body: Option<serde_json::Value>,
+) -> Result<T, CodedError> {
+    let value = client.mutate_coded(method, path, body).await?;
+    decode(value)
+}
+
+fn decode<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> Result<T, CodedError> {
+    serde_json::from_value(value).map_err(|_| CodedError::Http(HttpError::Transport))
+}
+
+pub(crate) const LOGIN_REQUEST_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(3 * 60);
+const LOGOUT_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(75);
+
+async fn login_api<T: serde::de::DeserializeOwned>(
+    client: &crate::acp::client::HttpClient,
+    path: &str,
+    body: serde_json::Value,
+) -> Result<T, CodedError> {
+    let value = client
+        .mutate_coded_within(Method::POST, path, Some(body), LOGIN_REQUEST_TIMEOUT)
+        .await?;
+    decode(value)
+}
+
+pub(crate) fn printable(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_control() || is_format_char(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+fn is_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{61c}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+    )
+}
+
+fn candidate_lines(candidates: impl IntoIterator<Item = (String, String)>) -> String {
+    candidates
+        .into_iter()
+        .map(|(provenance, name)| format!("  {} {}\n", printable(&provenance), printable(&name)))
+        .collect()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Login,
+    Logout,
+    List,
+}
+
+fn login_failure(error: CodedError, step: Step, name: &str) -> anyhow::Error {
+    let CodedError::Api {
+        status,
+        code,
+        ref text,
+    } = error
+    else {
+        return error.into();
+    };
+    let retry = match step {
+        Step::Login => "run the same `aoe mcp login` command again".to_string(),
+        Step::Logout | Step::List => "try again".to_string(),
+    };
+    match code {
+        Some(ApiErrorCode::McpServerNotFound) => anyhow!(
+            "no MCP server named \"{name}\" can log in here; check `aoe mcp list`"
+        ),
+        Some(ApiErrorCode::McpServerUnsupported) => anyhow!(
+            "MCP server \"{name}\" has no login: only an http server without an Authorization header can log in"
+        ),
+        Some(ApiErrorCode::McpServerNotOwned) => {
+            let agent = serde_json::from_str::<serde_json::Value>(text)
+                .ok()
+                .and_then(|body| body["agent"].as_str().map(printable))
+                .unwrap_or_else(|| "the agent".to_string());
+            anyhow!(
+                "MCP server \"{name}\" comes from {agent}'s own config; aoe only logs in to servers it owns; add it to aoe's mcp.json or log in with the agent"
+            )
+        }
+        Some(ApiErrorCode::McpServerNoLoginNeeded) => {
+            anyhow!("MCP server \"{name}\" does not require login")
+        }
+        Some(ApiErrorCode::McpProjectRequired) => anyhow!(
+            "MCP server \"{name}\" comes from a project's .mcp.json; pass --project <path or name>"
+        ),
+        Some(ApiErrorCode::McpLoginNotFound) if step == Step::Logout => {
+            anyhow!("no login for {name}")
+        }
+        Some(ApiErrorCode::McpLoginNotFound) => {
+            anyhow!("that login is unknown or already finished; {retry}")
+        }
+        Some(ApiErrorCode::McpLoginExpired) => {
+            anyhow!("the login attempt expired; {retry}")
+        }
+        Some(ApiErrorCode::McpLoginInvalid) => anyhow!(
+            "the pasted address is not the redirect of this login; {retry} and paste the address the browser ends up on"
+        ),
+        Some(ApiErrorCode::McpLoginRateLimited) => {
+            anyhow!("too many logins were started; wait a minute and try again")
+        }
+        Some(ApiErrorCode::McpAuthFailed) => {
+            anyhow!("the login failed: the server or its authorization server refused it")
+        }
+        _ => match error.into_http() {
+            HttpError::Server { .. } => anyhow!("the daemon refused the request (HTTP {status})"),
+            other => other.into(),
+        },
+    }
+}
+
+const MAX_PASTED_LINE: u64 = 8 * 1024;
+
+fn read_redirect(
+    input: &mut impl std::io::BufRead,
+    prompt: &mut impl std::io::Write,
+    interactive: bool,
+) -> Result<String> {
+    if interactive {
+        write!(prompt, "Paste the full address the browser ended up on: ")?;
+        prompt.flush()?;
+    }
+    let mut bytes = Vec::new();
+    let mut limited = std::io::Read::take(input, MAX_PASTED_LINE + 1);
+    std::io::BufRead::read_until(&mut limited, b'\n', &mut bytes)
+        .map_err(|_| anyhow!("could not read the pasted address"))?;
+    if bytes.len() as u64 > MAX_PASTED_LINE {
+        bail!("the pasted address is too long to be a redirect address");
+    }
+    let line =
+        String::from_utf8(bytes).map_err(|_| anyhow!("the pasted address is not valid text"))?;
+    let line = line.trim();
+    if line.is_empty() {
+        bail!("no address was pasted");
+    }
+    Ok(line.to_string())
+}
+
+async fn named_project(
+    client: &crate::acp::client::HttpClient,
+    profile: Option<&str>,
+    wanted: Option<&str>,
+) -> Result<Option<String>> {
+    match wanted {
+        Some(wanted) => Ok(Some(
+            registered_project(client, profile, wanted)
+                .await?
+                .ok_or_else(|| anyhow!("no project is registered at or named \"{wanted}\""))?,
+        )),
+        None => Ok(None),
+    }
+}
+
+fn explicit_profile(profile: &str, profile_explicit: bool) -> Option<&str> {
+    profile_explicit
+        .then_some(profile)
+        .filter(|profile| !profile.is_empty())
+}
+
+async fn login(profile: &str, args: McpLoginArgs) -> Result<()> {
+    use std::io::IsTerminal;
+    let client = super::daemon_client().await?;
+    let profile = Some(profile).filter(|profile| !profile.is_empty());
+    let project = named_project(&client, profile, args.project.as_deref()).await?;
+    let start = McpLoginStart {
+        server: args.name.clone(),
+        profile: profile.map(str::to_string),
+        project,
+        redirect_mode: args.paste.then_some(McpRedirectRequest::Paste),
+        ..Default::default()
+    };
+    let started: McpLoginStarted = login_api(
+        &client,
+        "/api/mcp/auth/start",
+        serde_json::to_value(&start)?,
+    )
+    .await
+    .map_err(|e| login_failure(e, Step::Login, &args.name))?;
+    let verified = match started.redirect_mode {
+        McpRedirectMode::Daemon => {
+            println!(
+                "Open this URL in a browser and sign in. This waits until the browser is back at aoe; Ctrl+C abandons the login.\n{}\nIf the browser is on another machine, press Ctrl+C and rerun with `--paste`.",
+                printable(&started.authorization_url)
+            );
+            wait_for_callback(&client, &started.attempt_id, &args.name).await?
+        }
+        McpRedirectMode::Paste => {
+            println!(
+                "Open this URL in a browser and sign in. The browser then lands on an address that does not load; copy that full address.\n{}",
+                printable(&started.authorization_url)
+            );
+            let stdin = std::io::stdin();
+            let interactive = stdin.is_terminal();
+            let redirect_url =
+                read_redirect(&mut stdin.lock(), &mut std::io::stderr(), interactive)?;
+            let attempt_path = format!("/api/mcp/auth/attempts/{}", percent(&started.attempt_id));
+            let completed = login_api::<McpLoginCompleted>(
+                &client,
+                "/api/mcp/auth/complete",
+                serde_json::to_value(&McpLoginComplete {
+                    attempt_id: started.attempt_id,
+                    redirect_url,
+                })?,
+            )
+            .await;
+            match completed {
+                Ok(completed) => completed.verified,
+                Err(error) if is_ambiguous(&error) => {
+                    poll_callback(&client, &attempt_path, &args.name).await?
+                }
+                Err(error) => return Err(login_failure(error, Step::Login, &args.name)),
+            }
+        }
+    };
+    println!("Logged in. Running sessions need a respawn.");
+    if !verified {
+        eprintln!(
+            "warning: the login was saved, but the server's acceptance of the new token could not be confirmed"
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn is_ambiguous(error: &CodedError) -> bool {
+    match error {
+        CodedError::Http(_) => true,
+        CodedError::Api { status, code, .. } => {
+            code.is_none()
+                && matches!(
+                    *status,
+                    reqwest::StatusCode::BAD_GATEWAY
+                        | reqwest::StatusCode::SERVICE_UNAVAILABLE
+                        | reqwest::StatusCode::GATEWAY_TIMEOUT
+                )
+        }
+    }
+}
+
+const CALLBACK_POLL: std::time::Duration = std::time::Duration::from_secs(1);
+const CALLBACK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(11 * 60);
+const MAX_TRANSIENT_POLLS: u32 = 5;
+
+async fn wait_for_callback(
+    client: &crate::acp::client::HttpClient,
+    attempt_id: &str,
+    name: &str,
+) -> Result<bool> {
+    let path = format!("/api/mcp/auth/attempts/{}", percent(attempt_id));
+    let (waited, interrupted) = tokio::select! {
+        waited = poll_callback(client, &path, name) => (waited, false),
+        _ = tokio::signal::ctrl_c() => (Err(anyhow!("login abandoned")), true),
+    };
+    if waited.is_err() {
+        let cancelled = tokio::time::timeout(
+            CALLBACK_POLL * 5,
+            client.mutate_coded(Method::DELETE, &path, None),
+        )
+        .await;
+        if interrupted && !matches!(cancelled, Ok(Ok(_))) {
+            return Err(anyhow!(
+                "stopped waiting; the login may still complete if the browser already came back"
+            ));
+        }
+    }
+    waited
+}
+
+async fn poll_callback(
+    client: &crate::acp::client::HttpClient,
+    path: &str,
+    name: &str,
+) -> Result<bool> {
+    let deadline = tokio::time::Instant::now() + CALLBACK_DEADLINE;
+    let mut transient = 0;
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            bail!("the browser did not come back in time; run the same `aoe mcp login` command again, with `--paste` if the browser cannot reach the daemon");
+        }
+        let polled = tokio::time::timeout(
+            CALLBACK_POLL * 10,
+            api::<McpLoginAttemptStatus>(client, Method::GET, path, None),
+        )
+        .await;
+        let status = match polled {
+            Ok(Ok(status)) => {
+                transient = 0;
+                status
+            }
+            Ok(Err(CodedError::Api { status, code, text })) if !status.is_server_error() => {
+                return Err(login_failure(
+                    CodedError::Api { status, code, text },
+                    Step::Login,
+                    name,
+                ));
+            }
+            Ok(Err(error)) if transient >= MAX_TRANSIENT_POLLS => {
+                return Err(login_failure(error, Step::Login, name));
+            }
+            Err(_) if transient >= MAX_TRANSIENT_POLLS => {
+                bail!("the daemon stopped answering; run the same `aoe mcp login` command again")
+            }
+            Ok(Err(_)) | Err(_) => {
+                transient += 1;
+                tokio::time::sleep(CALLBACK_POLL).await;
+                continue;
+            }
+        };
+        match status.status {
+            McpLoginAttemptState::LoggedIn => return Ok(status.verified.unwrap_or(false)),
+            McpLoginAttemptState::Failed => {
+                bail!("the login failed: the server or its authorization server refused it")
+            }
+            McpLoginAttemptState::Expired => {
+                bail!("the login attempt expired; run the same `aoe mcp login` command again")
+            }
+            McpLoginAttemptState::Cancelled => bail!("the login was cancelled"),
+            McpLoginAttemptState::Pending => tokio::time::sleep(CALLBACK_POLL).await,
+        }
+    }
+}
+
+fn login_label(login: &McpLoginSummary) -> (String, String) {
+    let provenance = match &login.project {
+        Some(project) => format!("{} (project {project})", login.provenance),
+        None => login.provenance.clone(),
+    };
+    (provenance, login.server.clone())
+}
+
+async fn list_logins(
+    client: &crate::acp::client::HttpClient,
+    profile: Option<&str>,
+    project: Option<&str>,
+) -> Result<McpLoginList> {
+    let mut path = "/api/mcp/auth".to_string();
+    if let Some(project) = project {
+        path.push_str(&format!("?project={}", percent(project)));
+        if let Some(profile) = profile {
+            path.push_str(&format!("&profile={}", percent(profile)));
+        }
+    }
+    api(client, Method::GET, &path, None)
+        .await
+        .map_err(|e| login_failure(e, Step::List, ""))
+}
+
+#[derive(Clone, Copy)]
+enum LoginScope<'a> {
+    Any,
+    Global,
+    Profile(&'a str),
+    Project,
+    Id(&'a str),
+}
+
+fn pick_login<'a>(
+    logins: &'a [McpLoginSummary],
+    name: &str,
+    scope: LoginScope<'_>,
+) -> Result<&'a McpLoginSummary> {
+    let matching: Vec<&McpLoginSummary> = logins
+        .iter()
+        .filter(|login| login.server == name)
+        .filter(|login| match scope {
+            LoginScope::Any => true,
+            LoginScope::Global => login.provenance == "global",
+            LoginScope::Profile(profile) => {
+                login.provenance.strip_prefix("profile:") == Some(profile)
+            }
+            LoginScope::Project => login.project.is_some(),
+            LoginScope::Id(id) => login.id == id,
+        })
+        .collect();
+    match matching.as_slice() {
+        [] => match scope {
+            LoginScope::Any => bail!("no login for {}", printable(name)),
+            LoginScope::Global => bail!("no global login for {}", printable(name)),
+            LoginScope::Profile(profile) => bail!(
+                "no login for {} in profile {}",
+                printable(name),
+                printable(profile)
+            ),
+            LoginScope::Project => bail!("no login for {} in that project", printable(name)),
+            LoginScope::Id(id) => bail!("no login for {} has the id {}", printable(name), printable(id)),
+        },
+        [login] => Ok(*login),
+        several => bail!(
+            "several logins are named \"{}\", so aoe cannot tell which to delete:\n{}pass --global for the global server's login, -p <profile> for a profile's, --project <path or name> for a project's, or --id <id> for exactly one",
+            printable(name),
+            candidate_lines(several.iter().map(|login| {
+                let (provenance, server) = login_label(login);
+                (provenance, format!("{server} (id {})", login.id))
+            }))
+        ),
+    }
+}
+
+async fn logout(profile: &str, profile_explicit: bool, args: McpLogoutArgs) -> Result<()> {
+    let lookup_profile = Some(profile).filter(|profile| !profile.is_empty());
+    let profile = explicit_profile(profile, profile_explicit);
+    if args.global && profile.is_some() {
+        bail!("--global picks the global login and -p picks a profile's: pass only one");
+    }
+    let client = super::daemon_client().await?;
+    let project = named_project(&client, lookup_profile, args.project.as_deref()).await?;
+    let logins = list_logins(&client, lookup_profile, project.as_deref()).await?;
+    let scope = match (&project, args.global, &args.id, profile) {
+        (Some(_), _, _, _) => LoginScope::Project,
+        (None, _, Some(id), _) => LoginScope::Id(id),
+        (None, true, None, _) => LoginScope::Global,
+        (None, false, None, Some(profile)) => LoginScope::Profile(profile),
+        (None, false, None, None) => LoginScope::Any,
+    };
+    let login = pick_login(&logins.logins, &args.name, scope)?;
+    let result: McpLogoutResult = decode(
+        client
+            .mutate_coded_within(
+                Method::DELETE,
+                &format!("/api/mcp/auth/{}", percent(&login.id)),
+                None,
+                LOGOUT_REQUEST_TIMEOUT,
+            )
+            .await
+            .map_err(|e| login_failure(e, Step::Logout, &args.name))?,
+    )
+    .map_err(|e| login_failure(e, Step::Logout, &args.name))?;
+    println!("Logged out of {}.", args.name);
+    if result.revocation_failed {
+        eprintln!("warning: the server did not confirm revoking the tokens; they are deleted here");
+    }
+    Ok(())
+}
+
+fn expiry_text(expires_at: Option<u64>, now: u64) -> String {
+    let span = |seconds: u64| match seconds {
+        0..60 => format!("{seconds}s"),
+        60..3600 => format!("{}m", seconds / 60),
+        3600..86400 => format!("{}h", seconds / 3600),
+        _ => format!("{}d", seconds / 86400),
+    };
+    match expires_at {
+        None => "-".to_string(),
+        Some(at) if at > now => format!("in {}", span(at - now)),
+        Some(at) => format!("expired {} ago", span(now - at)),
+    }
+}
+
+fn auth_table(logins: &McpLoginList, now: u64) -> String {
+    use std::fmt::Write;
+    if logins.logins.is_empty() {
+        return "No MCP logins.\n".to_string();
+    }
+    let header = [
+        "SERVER",
+        "PROVENANCE",
+        "PROJECT",
+        "ORIGIN",
+        "STATUS",
+        "EXPIRES",
+    ]
+    .map(String::from);
+    let rows = std::iter::once(header).chain(logins.logins.iter().map(|login| {
+        [
+            printable(&login.server),
+            printable(&login.provenance),
+            login
+                .project
+                .as_deref()
+                .map_or_else(|| "-".to_string(), printable),
+            printable(&login.resource_origin),
+            if login.needs_login {
+                "needs login"
+            } else {
+                "ok"
+            }
+            .to_string(),
+            expiry_text(login.expires_at, now),
+        ]
+    }));
+    let rows: Vec<[String; 6]> = rows.collect();
+    let widths: Vec<usize> = (0..6)
+        .map(|column| rows.iter().map(|row| row[column].len()).max().unwrap_or(0))
+        .collect();
+    let mut out = String::new();
+    for row in &rows {
+        let line: Vec<String> = row
+            .iter()
+            .zip(&widths)
+            .map(|(cell, width)| format!("{cell:<width$}"))
+            .collect();
+        let _ = writeln!(out, "{}", line.join("  ").trim_end());
+    }
+    out
+}
+
+async fn auth(args: McpAuthArgs) -> Result<()> {
+    let client = super::daemon_client().await?;
+    let logins = list_logins(&client, None, None).await?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&logins)?);
+    } else {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs());
+        print!("{}", auth_table(&logins, now));
+    }
+    Ok(())
 }
 
 fn remote_daemon(url: Option<&str>) -> Option<String> {
@@ -232,12 +829,6 @@ fn percent(value: &str) -> String {
     percent_encoding::utf8_percent_encode(value, percent_encoding::NON_ALPHANUMERIC).to_string()
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum ProjectInput {
-    PathOrName,
-    PathOnly,
-}
-
 fn unique_project(candidates: Vec<&ProjectResponse>, wanted: &str) -> Result<Option<String>> {
     let mut paths: Vec<&str> = candidates.iter().map(|p| p.path.as_str()).collect();
     paths.sort_unstable();
@@ -246,53 +837,91 @@ fn unique_project(candidates: Vec<&ProjectResponse>, wanted: &str) -> Result<Opt
         [] => Ok(None),
         [path] => Ok(Some((*path).to_string())),
         _ => bail!(
-            "\"{wanted}\" matches more than one project ({})",
-            paths.join(", ")
+            "\"{}\" matches more than one project:\n{}pass the project's path instead",
+            printable(wanted),
+            paths
+                .iter()
+                .map(|path| format!("  {}\n", printable(path)))
+                .collect::<String>()
         ),
+    }
+}
+
+fn canonical_path(path: &str) -> std::path::PathBuf {
+    let path = std::path::Path::new(path);
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut missing = Vec::new();
+    let mut existing = absolute.as_path();
+    loop {
+        if let Ok(real) = std::fs::canonicalize(existing) {
+            return missing.iter().rev().fold(real, |acc, part| acc.join(part));
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                missing.push(name);
+                existing = parent;
+            }
+            _ => return absolute,
+        }
     }
 }
 
 fn match_project(
     projects: &[ProjectResponse],
     wanted: &str,
-    input: ProjectInput,
+    canonicalize: bool,
 ) -> Result<Option<String>> {
     let exact = projects
         .iter()
-        .filter(|p| p.path == wanted || (input == ProjectInput::PathOrName && p.name == wanted))
+        .filter(|p| p.path == wanted || p.name == wanted)
         .collect();
     if let Some(path) = unique_project(exact, wanted)? {
         return Ok(Some(path));
     }
-    let canonical = |path: &str| {
-        let path = std::path::Path::new(path);
-        std::fs::canonicalize(path)
-            .or_else(|_| std::path::absolute(path))
-            .unwrap_or_else(|_| path.to_path_buf())
-    };
-    let target = canonical(wanted);
+    if !canonicalize {
+        return Ok(None);
+    }
+    let target = canonical_path(wanted);
     unique_project(
         projects
             .iter()
-            .filter(|p| canonical(&p.path) == target)
+            .filter(|p| canonical_path(&p.path) == target)
             .collect(),
         wanted,
     )
+}
+
+async fn registered_projects(
+    client: &crate::acp::client::HttpClient,
+    profile: Option<&str>,
+) -> Result<Vec<ProjectResponse>> {
+    let path = match profile {
+        Some(profile) => format!("/api/projects?profile={}", percent(profile)),
+        None => "/api/projects".to_string(),
+    };
+    Ok(serde_json::from_value(
+        client.mutate(Method::GET, &path, None).await?,
+    )?)
 }
 
 async fn registered_project(
     client: &crate::acp::client::HttpClient,
     profile: Option<&str>,
     wanted: &str,
-    input: ProjectInput,
 ) -> Result<Option<String>> {
-    let path = match profile {
-        Some(profile) => format!("/api/projects?profile={}", percent(profile)),
-        None => "/api/projects".to_string(),
-    };
-    let projects: Vec<ProjectResponse> =
-        serde_json::from_value(client.mutate(Method::GET, &path, None).await?)?;
-    match_project(&projects, wanted, input)
+    let configured = crate::acp::client::discovery::discover_env().map(|e| e.base_url);
+    let local = remote_daemon(configured.as_deref()).is_none();
+    match_project(&registered_projects(client, profile).await?, wanted, local)
+}
+
+fn enclosing_project(projects: &[ProjectResponse], dir: &str) -> Option<String> {
+    let target = canonical_path(dir);
+    projects
+        .iter()
+        .map(|p| (canonical_path(&p.path), p))
+        .filter(|(root, _)| target.starts_with(root))
+        .max_by_key(|(root, _)| root.components().count())
+        .map(|(_, p)| p.path.clone())
 }
 
 async fn toggle(
@@ -306,14 +935,9 @@ async fn toggle(
         crate::acp::client::daemon_manager::require_config_daemon().await?,
     )?;
     if let Some(wanted) = write.project.take() {
-        let path = registered_project(
-            &client,
-            write.profile.as_deref(),
-            &wanted,
-            ProjectInput::PathOrName,
-        )
-        .await?
-        .ok_or_else(|| anyhow!("no project is registered at or named \"{wanted}\""))?;
+        let path = registered_project(&client, write.profile.as_deref(), &wanted)
+            .await?
+            .ok_or_else(|| anyhow!("no project is registered at or named \"{wanted}\""))?;
         write.project = Some(path);
     }
     let scope = match (target, &write) {
@@ -381,6 +1005,16 @@ fn row_state(row: &McpToggleRow) -> String {
         state.push_str(", ");
         state.push_str(note);
     }
+    if row.loses_collision {
+        state.push_str(", loses a key collision");
+    }
+    if let Some(stored) = row.stored {
+        state.push_str(&format!(
+            ", stored {} in {} is not applied",
+            on_off(stored.enabled),
+            layer_name(stored.decided_by)
+        ));
+    }
     state
 }
 
@@ -437,7 +1071,7 @@ fn list_table(agent: &str, view: &McpSurfaceView, toggles: Result<&McpToggleList
     }
     if toggles.is_ok_and(|list| list.layers_unreadable) {
         out.push_str(
-            "  (a toggle layer could not be read: servers without an explicit choice stay off)\n\n",
+            "  (a toggle layer could not be read: only session choices apply, other servers stay off)\n\n",
         );
     }
     if view.effective.is_empty() {
@@ -759,12 +1393,14 @@ async fn list(profile: &str, profile_explicit: bool, args: McpListArgs) -> Resul
     let agent = args.agent.unwrap_or_else(|| default_agent(&profile));
     let cwd = std::env::current_dir()?;
 
-    let view = resolve_surface(&agent, Some(&profile), &cwd, Some(&cwd));
-
     let queried_profile = queried_profile(&profile, profile_explicit);
     let toggles = toggle_rows(&agent, queried_profile.as_deref(), &cwd)
         .await
         .map_err(|e| format!("{e:#}"));
+    let view = match &toggles {
+        Ok(list) => resolve_surface_with(&agent, Some(&profile), &cwd, &snapshot_layers(list)),
+        Err(_) => resolve_surface(&agent, Some(&profile), &cwd, Some(&cwd)),
+    };
     let toggles = toggles.as_ref().map_err(String::as_str);
 
     if args.json {
@@ -797,6 +1433,17 @@ fn toggle_query(agent: &str, profile: Option<&str>, project: Option<&str>) -> St
     query
 }
 
+fn snapshot_layers(list: &McpToggleList) -> OwnedToggleLayers {
+    OwnedToggleLayers {
+        global: list
+            .rows
+            .iter()
+            .map(|row| (row.key.clone(), row.enabled))
+            .collect(),
+        ..Default::default()
+    }
+}
+
 async fn toggle_rows(
     agent: &str,
     profile: Option<&str>,
@@ -810,15 +1457,10 @@ async fn toggle_rows(
         crate::acp::client::daemon_manager::require_config_daemon().await?,
     )?;
     let project = match profile {
-        Some(profile) => {
-            registered_project(
-                &client,
-                Some(profile),
-                &cwd.to_string_lossy(),
-                ProjectInput::PathOnly,
-            )
-            .await?
-        }
+        Some(profile) => enclosing_project(
+            &registered_projects(&client, Some(profile)).await?,
+            &cwd.to_string_lossy(),
+        ),
         None => None,
     };
     let query = toggle_query(agent, profile, project.as_deref());
@@ -1309,47 +1951,130 @@ mod tests {
             project("api", &repo),
             project("web", &dir.path().join("web")),
         ];
-        let found = |wanted: &str| match_project(&projects, wanted, ProjectInput::PathOrName);
+        let found = |wanted: &str| match_project(&projects, wanted, true).unwrap();
+        assert_eq!(found("api"), Some(repo.to_string_lossy().into_owned()));
         assert_eq!(
-            found("api").unwrap(),
+            found(&repo.join(".").to_string_lossy()),
+            Some(repo.to_string_lossy().into_owned())
+        );
+        assert_eq!(found("nope"), None);
+
+        let sub = repo.join("src");
+        std::fs::create_dir(&sub).unwrap();
+        assert_eq!(
+            enclosing_project(&projects, &sub.to_string_lossy()),
             Some(repo.to_string_lossy().into_owned())
         );
         assert_eq!(
-            found(&repo.join(".").to_string_lossy()).unwrap(),
+            enclosing_project(&projects, &dir.path().to_string_lossy()),
+            None
+        );
+        let nested = [project("outer", &repo), project("inner", &sub)];
+        assert_eq!(
+            enclosing_project(&nested, &sub.join("deep").to_string_lossy()),
+            Some(sub.to_string_lossy().into_owned())
+        );
+
+        let squatter = [
+            project("squatter", &dir.path().join("elsewhere")),
+            project(&repo.to_string_lossy(), &dir.path().join("web")),
+            project("api", &repo),
+        ];
+        let ambiguous = match_project(&squatter, &repo.to_string_lossy(), true)
+            .unwrap_err()
+            .to_string();
+        assert!(ambiguous.contains("more than one project"), "{ambiguous}");
+
+        let shadow = dir.path().join("work-api");
+        let twins = [project("api", &repo), project("api", &shadow)];
+        let error = match_project(&twins, "api", true).unwrap_err().to_string();
+        assert!(error.contains("more than one project"), "{error}");
+        assert!(error.contains("work-api"), "{error}");
+        assert_eq!(
+            match_project(&twins, &shadow.to_string_lossy(), true).unwrap(),
+            Some(shadow.to_string_lossy().into_owned())
+        );
+        let same_path = [project("api", &repo), project("api", &repo)];
+        assert_eq!(
+            match_project(&same_path, "api", true).unwrap(),
             Some(repo.to_string_lossy().into_owned())
         );
-        assert_eq!(found("nope").unwrap(), None);
     }
 
+    #[cfg(unix)]
     #[test]
-    fn a_path_input_never_resolves_to_a_project_that_merely_carries_it_as_a_name() {
-        let project = |name: &str, path: &str| crate::daemon::ProjectResponse {
+    fn project_paths_are_compared_through_symlinks() {
+        let real = tempfile::tempdir().unwrap();
+        let links = tempfile::tempdir().unwrap();
+        let link = links.path().join("link");
+        std::os::unix::fs::symlink(real.path(), &link).unwrap();
+        let repo = real.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let project = |name: &str, path: &std::path::Path| crate::daemon::ProjectResponse {
             name: name.into(),
-            path: path.into(),
+            path: path.to_string_lossy().into_owned(),
             scope: crate::daemon::ProjectScope::Global,
             default_base_branch: None,
             pinned: false,
             overrides: Default::default(),
         };
-        let projects = [project("/repo", "/other"), project("repo", "/repo")];
+        let projects = [project("api", &repo)];
+        let through_link = link.join("repo").join("src").join("deep");
+        assert_eq!(
+            enclosing_project(&projects, &through_link.to_string_lossy()),
+            Some(repo.to_string_lossy().into_owned())
+        );
 
+        let alias = real.path().join("alias");
+        std::os::unix::fs::symlink(&repo, &alias).unwrap();
+        let both = [project("aliased", &alias), project("api", &repo)];
         assert_eq!(
-            match_project(&projects, "/repo", ProjectInput::PathOnly).unwrap(),
-            Some("/repo".to_string())
+            match_project(&both, &repo.to_string_lossy(), true).unwrap(),
+            Some(repo.to_string_lossy().into_owned()),
+            "an exact registered path wins over a canonical match"
         );
-        let ambiguous = match_project(&projects, "/repo", ProjectInput::PathOrName).unwrap_err();
+        let dotted = repo.join(".");
+        let ambiguous = match_project(&both, &dotted.to_string_lossy(), true)
+            .unwrap_err()
+            .to_string();
         assert!(
-            ambiguous.to_string().contains("more than one project"),
-            "{ambiguous}"
+            ambiguous.contains("more than one project"),
+            "a local daemon matches through symlinks: {ambiguous}"
         );
         assert_eq!(
-            match_project(&projects, "repo", ProjectInput::PathOrName).unwrap(),
-            Some("/repo".to_string())
+            match_project(
+                &[project("aliased", &alias)],
+                &dotted.to_string_lossy(),
+                true
+            )
+            .unwrap(),
+            Some(alias.to_string_lossy().into_owned()),
+            "a local daemon matches through symlinks"
         );
         assert_eq!(
-            match_project(&projects, "/other", ProjectInput::PathOnly).unwrap(),
-            Some("/other".to_string())
+            match_project(&both, &dotted.to_string_lossy(), false).unwrap(),
+            None,
+            "a remote daemon's paths are never resolved on this host"
         );
+    }
+
+    #[test]
+    fn only_gateway_failures_without_a_daemon_code_are_ambiguous() {
+        let api = |status: reqwest::StatusCode, code| CodedError::Api {
+            status,
+            code,
+            text: String::new(),
+        };
+        assert!(is_ambiguous(&api(
+            reqwest::StatusCode::GATEWAY_TIMEOUT,
+            None
+        )));
+        assert!(is_ambiguous(&CodedError::Http(HttpError::Transport)));
+        assert!(!is_ambiguous(&api(reqwest::StatusCode::BAD_REQUEST, None)));
+        assert!(!is_ambiguous(&api(
+            reqwest::StatusCode::BAD_GATEWAY,
+            Some(ApiErrorCode::McpAuthFailed)
+        )));
     }
 
     fn server(name: &str, provenance: McpProvenance, secret: &str) -> ResolvedMcpServer {
@@ -1380,7 +2105,9 @@ mod tests {
             shadowed_by: None,
             unknown: false,
             plugin_status: None,
+            loses_collision: false,
             inherited: None,
+            stored: None,
         }
     }
 
@@ -1463,6 +2190,16 @@ mod tests {
     }
 
     #[test]
+    fn the_list_applies_the_daemons_toggle_decisions_to_the_effective_set() {
+        let (_, list) = listing();
+        let layers = snapshot_layers(&list);
+        assert!(!layers.enabled("docs"));
+        assert!(!layers.enabled("prof"));
+        assert!(layers.enabled("git"));
+        assert!(layers.enabled("not-in-any-row"));
+    }
+
+    #[test]
     fn list_json_carries_the_toggle_rows() {
         let (view, list) = listing();
         let out = list_json("claude", &view, Ok(&list));
@@ -1486,6 +2223,24 @@ mod tests {
         assert_eq!(
             out["plugins"][1],
             serde_json::json!({"plugin_id": "acme.quiet", "status": "no_answer"})
+        );
+    }
+
+    #[test]
+    fn list_table_names_a_stored_choice_a_fail_closed_row_does_not_apply() {
+        let (view, mut list) = listing();
+        list.rows.retain(|row| row.key != "git");
+        list.rows.push(McpToggleRow {
+            stored: Some(aoe_daemon_client::McpToggleInherited {
+                enabled: true,
+                decided_by: McpToggleLayer::Profile,
+            }),
+            ..toggle_row("git", false, McpToggleLayer::Default)
+        });
+        let text = list_table("claude", &view, Ok(&list));
+        assert!(
+            text.contains("off by default, stored on in profile is not applied"),
+            "{text}"
         );
     }
 
@@ -1944,5 +2699,280 @@ mod tests {
         assert!(msg.contains("rotated"), "{msg}");
         assert!(msg.contains("passphrase login session"), "{msg}");
         assert!(!msg.contains("abc"), "the token is never echoed: {msg}");
+    }
+
+    #[test]
+    fn pasted_address_is_trimmed_and_prompted_only_on_a_terminal() {
+        let cases = [
+            (
+                "  http://x/cb?code=1  \n",
+                true,
+                Some("http://x/cb?code=1"),
+                true,
+            ),
+            (
+                "http://x/cb?code=1\n",
+                false,
+                Some("http://x/cb?code=1"),
+                false,
+            ),
+            ("\n", false, None, false),
+            ("", true, None, true),
+        ];
+        for (input, interactive, want, prompted) in cases {
+            let mut prompt = Vec::new();
+            let got = read_redirect(&mut input.as_bytes(), &mut prompt, interactive);
+            assert_eq!(got.ok().as_deref(), want, "{input:?}");
+            assert_eq!(!prompt.is_empty(), prompted, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn login_refusals_name_the_cause_and_never_echo_the_daemon_body() {
+        let refusal = |code, body: serde_json::Value| CodedError::Api {
+            status: reqwest::StatusCode::BAD_REQUEST,
+            code: Some(code),
+            text: body.to_string(),
+        };
+        let secret = serde_json::json!({ "message": "https://auth.example.test/?code=secret" });
+        let cases = [
+            (
+                ApiErrorCode::McpServerNotFound,
+                "no MCP server named \"docs\"",
+            ),
+            (
+                ApiErrorCode::McpServerUnsupported,
+                "only an http server without an Authorization header can log in",
+            ),
+            (ApiErrorCode::McpProjectRequired, "--project"),
+            (
+                ApiErrorCode::McpServerNoLoginNeeded,
+                "MCP server \"docs\" does not require login",
+            ),
+            (
+                ApiErrorCode::McpServerNotOwned,
+                "MCP server \"docs\" comes from the agent's own config; aoe only logs in to servers it owns",
+            ),
+            (ApiErrorCode::McpLoginExpired, "expired"),
+            (ApiErrorCode::McpLoginInvalid, "not the redirect"),
+            (ApiErrorCode::McpLoginRateLimited, "wait a minute"),
+            (ApiErrorCode::McpAuthFailed, "login failed"),
+        ];
+        for (code, want) in cases {
+            let message =
+                login_failure(refusal(code, secret.clone()), Step::Login, "docs").to_string();
+            assert!(message.contains(want), "{code:?}: {message}");
+            assert!(!message.contains("secret"), "{code:?}: {message}");
+        }
+        let not_owned = login_failure(
+            refusal(
+                ApiErrorCode::McpServerNotOwned,
+                serde_json::json!({ "agent": "claude\u{202e}", "message": "secret" }),
+            ),
+            Step::Login,
+            "docs",
+        )
+        .to_string();
+        assert!(
+            not_owned.contains("\"docs\" comes from claude"),
+            "{not_owned}"
+        );
+        assert!(!not_owned.contains('\u{202e}'), "{not_owned}");
+    }
+
+    #[test]
+    fn refusal_messages_fit_the_command_that_failed() {
+        let refusal = |code| CodedError::Api {
+            status: reqwest::StatusCode::NOT_FOUND,
+            code: Some(code),
+            text: String::new(),
+        };
+        let not_found = ApiErrorCode::McpLoginNotFound;
+        let login = login_failure(refusal(not_found), Step::Login, "docs").to_string();
+        assert!(
+            login.contains("the same `aoe mcp login` command again"),
+            "{login}"
+        );
+        let logout = login_failure(refusal(not_found), Step::Logout, "docs").to_string();
+        assert!(logout.contains("no login for docs"), "{logout}");
+        assert!(!logout.contains("aoe mcp login"), "{logout}");
+        let list = login_failure(refusal(not_found), Step::List, "").to_string();
+        assert!(!list.contains("aoe mcp login"), "{list}");
+        assert!(!list.contains("` again"), "{list}");
+    }
+
+    #[test]
+    fn pasted_line_is_capped_without_echo() {
+        let long = format!("http://x/cb?code=pasted-secret{}\n", "a".repeat(10_000));
+        let error = read_redirect(&mut long.as_bytes(), &mut Vec::new(), false).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("too long"), "{message}");
+        assert!(!message.contains("pasted-secret"), "{message}");
+
+        let multibyte = format!("{}\n", "é".repeat(MAX_PASTED_LINE as usize));
+        let message = read_redirect(&mut multibyte.as_bytes(), &mut Vec::new(), false)
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("too long"), "{message}");
+        let invalid = [0xff, 0xfe, b'\n'];
+        let message = read_redirect(&mut invalid.as_slice(), &mut Vec::new(), false)
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("not valid text"), "{message}");
+    }
+
+    #[test]
+    fn daemon_strings_lose_control_characters() {
+        let escape = "evil\u{1b}[2J\u{9b}x\u{7}\u{202e}\u{2066}\u{200b}\u{feff}";
+        let lines = candidate_lines([(escape.to_string(), escape.to_string())]);
+        let hidden = |c: char| {
+            c.is_control() || ['\u{202e}', '\u{2066}', '\u{200b}', '\u{feff}'].contains(&c)
+        };
+        assert!(!lines.chars().any(|c| hidden(c) && c != '\n'), "{lines:?}");
+        let table = auth_table(
+            &McpLoginList {
+                logins: vec![McpLoginSummary {
+                    id: "a".repeat(64),
+                    server: escape.into(),
+                    provenance: escape.into(),
+                    project: Some(escape.into()),
+                    resource_origin: escape.into(),
+                    needs_login: false,
+                    expires_at: None,
+                }],
+            },
+            0,
+        );
+        assert!(!table.chars().any(|c| hidden(c) && c != '\n'), "{table:?}");
+        assert!(table.contains("evil"), "{table:?}");
+    }
+
+    #[test]
+    fn logout_picks_by_name_provenance_and_project_label() {
+        let login = |provenance: &str, project: Option<&str>, server: &str| McpLoginSummary {
+            id: format!("id-{provenance}-{}-{server}", project.unwrap_or("none")),
+            server: server.into(),
+            provenance: provenance.into(),
+            project: project.map(str::to_string),
+            resource_origin: "https://mcp.example.test".into(),
+            needs_login: false,
+            expires_at: None,
+        };
+        let local = "project-local";
+        let logins = vec![
+            login(local, Some("aaaaaaaaaaaa"), "docs"),
+            login(local, Some("bbbbbbbbbbbb"), "docs"),
+            login("global", None, "docs"),
+            login("profile:work", None, "docs"),
+            login("global", None, "other"),
+            login(local, Some("aaaaaaaaaaaa"), "scoped"),
+        ];
+        let daemon_filtered: Vec<McpLoginSummary> = logins
+            .iter()
+            .filter(|login| login.project.as_deref() == Some("bbbbbbbbbbbb"))
+            .cloned()
+            .collect();
+        let picked = pick_login(&daemon_filtered, "docs", LoginScope::Project).unwrap();
+        assert_eq!(picked.project.as_deref(), Some("bbbbbbbbbbbb"));
+        let global = pick_login(&logins, "docs", LoginScope::Global).unwrap();
+        assert_eq!(global.provenance, "global");
+        let work = pick_login(&logins, "docs", LoginScope::Profile("work")).unwrap();
+        assert_eq!(work.provenance, "profile:work");
+        let other_profile = pick_login(&logins, "docs", LoginScope::Profile("home"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            other_profile.contains("no login for docs in profile home"),
+            "{other_profile}"
+        );
+        assert_eq!(
+            pick_login(&logins, "other", LoginScope::Any)
+                .unwrap()
+                .server,
+            "other"
+        );
+        let ambiguous = pick_login(&logins, "docs", LoginScope::Any)
+            .unwrap_err()
+            .to_string();
+        for flag in ["--project", "--global", "-p <profile>"] {
+            assert!(ambiguous.contains(flag), "{ambiguous}");
+        }
+        assert!(ambiguous.contains("--id"), "{ambiguous}");
+        assert!(
+            ambiguous.contains("id-profile:work-none-docs"),
+            "{ambiguous}"
+        );
+        let by_id =
+            pick_login(&logins, "docs", LoginScope::Id("id-profile:work-none-docs")).unwrap();
+        assert_eq!(by_id.provenance, "profile:work");
+        let wrong_name = pick_login(
+            &logins,
+            "other",
+            LoginScope::Id("id-profile:work-none-docs"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(wrong_name.contains("has the id"), "{wrong_name}");
+        assert!(ambiguous.contains("aaaaaaaaaaaa"), "{ambiguous}");
+        assert!(ambiguous.contains("profile:work docs"), "{ambiguous}");
+        let none = pick_login(&[], "docs", LoginScope::Project)
+            .unwrap_err()
+            .to_string();
+        assert!(none.contains("no login for docs"), "{none}");
+        let not_global = pick_login(&logins, "scoped", LoginScope::Global)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            not_global.contains("no global login for scoped"),
+            "{not_global}"
+        );
+        let missing = pick_login(&logins, "nope", LoginScope::Any)
+            .unwrap_err()
+            .to_string();
+        assert!(missing.contains("no login for nope"), "{missing}");
+    }
+
+    #[test]
+    fn expiry_reads_as_relative_text() {
+        let now = 1_000_000;
+        let cases = [
+            (None, "-"),
+            (Some(now + 30), "in 30s"),
+            (Some(now + 600), "in 10m"),
+            (Some(now + 7200), "in 2h"),
+            (Some(now + 3 * 86400), "in 3d"),
+            (Some(now - 120), "expired 2m ago"),
+        ];
+        for (at, want) in cases {
+            assert_eq!(expiry_text(at, now), want);
+        }
+    }
+
+    #[test]
+    fn auth_table_marks_logins_that_need_a_new_login() {
+        let login = |needs_login| McpLoginSummary {
+            id: "a".repeat(64),
+            server: "docs".into(),
+            provenance: "global".into(),
+            project: None,
+            resource_origin: "https://mcp.example.test".into(),
+            needs_login,
+            expires_at: None,
+        };
+        let table = auth_table(
+            &McpLoginList {
+                logins: vec![login(true)],
+            },
+            0,
+        );
+        assert!(table.contains("needs login"), "{table}");
+        assert!(!table.contains(&"a".repeat(64)), "{table}");
+        let table = auth_table(
+            &McpLoginList {
+                logins: vec![login(false)],
+            },
+            0,
+        );
+        assert!(table.contains("ok"), "{table}");
     }
 }

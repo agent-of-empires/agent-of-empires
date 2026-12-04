@@ -275,6 +275,16 @@ fn trusted_project_servers(repo_config_path: &Path) -> Result<Vec<ProjectMcpServ
     Ok(Vec::new())
 }
 
+pub fn resolve_disabled(
+    profile: Option<&str>,
+    toggles: &OwnedToggleLayers,
+) -> Vec<ResolvedMcpServer> {
+    resolve(owned_layers(profile).into())
+        .into_iter()
+        .filter(|server| !toggles.server_enabled(&server.def.name))
+        .collect()
+}
+
 pub struct McpSurfaceView {
     /// Same set [`resolve_effective`] forwards.
     pub effective: Vec<ResolvedMcpServer>,
@@ -294,14 +304,20 @@ pub fn resolve_surface(
     cwd: &Path,
     toggle_project: Option<&Path>,
 ) -> McpSurfaceView {
-    let session_env = session_env_for_discovery(profile);
     let toggles =
         super::mcp_toggle::load_toggle_layers(&Default::default(), profile, toggle_project);
-    let effective = resolve_effective(agent, profile, cwd, cwd, &session_env, None, &toggles);
-    let disabled = resolve(owned_layers(profile).into())
-        .into_iter()
-        .filter(|server| !toggles.server_enabled(&server.def.name))
-        .collect();
+    resolve_surface_with(agent, profile, cwd, &toggles)
+}
+
+pub fn resolve_surface_with(
+    agent: &str,
+    profile: Option<&str>,
+    cwd: &Path,
+    toggles: &OwnedToggleLayers,
+) -> McpSurfaceView {
+    let session_env = session_env_for_discovery(profile);
+    let effective = resolve_effective(agent, profile, cwd, cwd, &session_env, None, toggles);
+    let disabled = resolve_disabled(profile, toggles);
     let reconcile = load_native_mcp_servers_checked_from_home(
         agent,
         profile,
@@ -347,9 +363,11 @@ pub struct ToggleRow {
     pub kind: ToggleRowKind,
     pub enabled: bool,
     pub decided_by: ToggleLayer,
+    pub stored: Option<ToggleDecision>,
     pub shadowed_by: Option<McpProvenance>,
     pub unknown: bool,
     pub plugin_status: Option<PluginListStatus>,
+    pub loses_collision: bool,
     pub inherited: Option<ToggleDecision>,
 }
 
@@ -362,6 +380,7 @@ pub struct ToggleScope {
     pub repo_config: Option<PathBuf>,
     pub session_id: Option<String>,
     pub toggles: OwnedToggleLayers,
+    pub sandbox: Option<crate::acp::mcp_rewrite::McpSandbox>,
 }
 
 impl ToggleScope {
@@ -406,6 +425,7 @@ pub async fn toggle_rows(scope: ToggleScope) -> ToggleView {
         scope.native_cwd(),
         scope.session_id.as_deref(),
         &scope.toggles,
+        scope.sandbox.clone(),
     )
     .await;
     let layers_unreadable = scope.toggles.unreadable;
@@ -433,18 +453,19 @@ fn rows_for(scope: &ToggleScope, listings: &[PluginListing]) -> Vec<ToggleRow> {
     let layers = scope.toggles.layers();
     let own = scope.own_layer();
     let row = |key: &str, kind: ToggleRowKind| {
-        let decision = scope
-            .toggles
-            .fail_closed(super::mcp_toggle::decide(key, &layers));
+        let raw = super::mcp_toggle::decide(key, &layers);
+        let decision = scope.toggles.fail_closed(raw);
         ToggleRow {
             key: key.to_string(),
             kind,
             enabled: decision.enabled,
             decided_by: decision.decided_by,
+            stored: scope.toggles.overridden_by_fail_closed(raw),
             shadowed_by: None,
             unknown: false,
             plugin_status: None,
-            inherited: (decision.decided_by == own)
+            loses_collision: false,
+            inherited: (raw.decided_by == own)
                 .then(|| super::mcp_toggle::decide_above(key, &layers, own))
                 .flatten()
                 .map(|decision| scope.toggles.fail_closed(decision)),
@@ -503,6 +524,8 @@ fn rows_for(scope: &ToggleScope, listings: &[PluginListing]) -> Vec<ToggleRow> {
                 },
             );
             r.plugin_status = Some(listing.status);
+            r.loses_collision = served.loses_collision
+                && rows.get(&key).is_none_or(|earlier| earlier.loses_collision);
             rows.insert(key, r);
         }
     }
@@ -1393,9 +1416,11 @@ enabled = true
             kind: ToggleRowKind::Server,
             enabled,
             decided_by,
+            stored: None,
             shadowed_by: None,
             unknown: false,
             plugin_status: None,
+            loses_collision: false,
             inherited: None,
         }
     }
@@ -1657,6 +1682,99 @@ enabled = true
             !git.inherited.unwrap().enabled,
             "resetting would leave it off"
         );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_fail_closed_row_still_reports_the_stored_choice() {
+        let (_home, _env) = set_tmp_home();
+        write_servers(
+            crate::session::get_app_dir().unwrap().join("mcp.json"),
+            r#""docs": { "command": "d" }, "git": { "command": "g" }, "fs": { "command": "f" }"#,
+        );
+        let layers = OwnedToggleLayers {
+            profile: toggles(&[("docs", true), ("git", false)]),
+            unreadable: true,
+            ..Default::default()
+        };
+        assert!(!layers.enabled("docs"));
+        let view = toggle_rows(scope(Some("work"), layers)).await;
+        let find = |key: &str| view.rows.iter().find(|r| r.key == key).unwrap();
+
+        let docs = find("docs");
+        assert!(!docs.enabled);
+        assert_eq!(docs.decided_by, ToggleLayer::Default);
+        assert_eq!(
+            docs.stored,
+            Some(ToggleDecision {
+                enabled: true,
+                decided_by: ToggleLayer::Profile
+            })
+        );
+        assert_eq!(
+            find("git").stored,
+            Some(ToggleDecision {
+                enabled: false,
+                decided_by: ToggleLayer::Profile
+            })
+        );
+        assert_eq!(find("fs").stored, None);
+        assert!(!find("fs").enabled);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn variants_sharing_a_toggle_key_lose_only_when_none_survives() {
+        let (_home, _env) = set_tmp_home();
+        let served = |name: &str, loses: bool| {
+            let mut s = crate::plugin::mcp_serve::ServedServer::new("acme.a", name.into(), true);
+            s.loses_collision = loses;
+            s
+        };
+        let listing = |servers: Vec<crate::plugin::mcp_serve::ServedServer>| PluginListing {
+            plugin_id: "acme.a".into(),
+            status: PluginListStatus::Offered,
+            servers,
+        };
+        let loses = |servers| {
+            let scope = scope(None, OwnedToggleLayers::default());
+            rows_for(&scope, &[listing(servers)])
+                .into_iter()
+                .find(|r| r.key == "plugin:acme.a/docs")
+                .unwrap()
+                .loses_collision
+        };
+        assert!(!loses(vec![served("docs", true), served("docs", false)]));
+        assert!(!loses(vec![served("docs", false), served("docs", true)]));
+        assert!(loses(vec![served("docs", true), served("docs", true)]));
+        assert!(!loses(vec![served("docs", false)]));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_unreadable_layer_lists_lower_layer_choices_as_off_like_launch() {
+        let (_home, _env) = set_tmp_home();
+        write_servers(
+            crate::session::get_app_dir().unwrap().join("mcp.json"),
+            r#""docs": { "command": "d" }"#,
+        );
+        crate::session::create_profile("work").unwrap();
+        crate::session::update_config(|c| c.mcp.toggles = toggles(&[("docs", true)])).unwrap();
+        let path = crate::session::config::profile_config::get_profile_config_path("work").unwrap();
+        std::fs::write(path, "mcp = false\n").unwrap();
+
+        let layers = super::super::mcp_toggle::load_toggle_layers(
+            &super::super::mcp_toggle::McpToggles::new(),
+            Some("work"),
+            None,
+        );
+        assert!(!layers.enabled("docs"));
+        let view = toggle_rows(scope(Some("work"), layers)).await;
+
+        assert!(view.layers_unreadable);
+        let docs = view.rows.iter().find(|r| r.key == "docs").unwrap();
+        assert!(!docs.enabled);
+        assert_eq!(docs.decided_by, ToggleLayer::Default);
     }
 
     #[tokio::test]

@@ -245,6 +245,30 @@
       "components": ["web/src/components/McpServers.tsx", "web/src/components/McpServerForm.tsx"]
     },
     {
+      "id": "settings.mcp-login",
+      "kind": "live-playwright",
+      "risk": "high",
+      "specs": ["tests/live/mcp-login.spec.ts"],
+      "components": ["web/src/components/McpLogin.tsx", "web/src/components/McpServers.tsx"],
+      "notes": "A global http MCP server logs in against a loopback OAuth server whose consent page is another site, in token and passphrase mode: the browser's cookie-less cross-site redirect reaches the Daemon callback and the dialog finishes without a paste, shows as logged in, leaves no token or code in storage or the page, and logs out. The login button comes from the Daemon's probe of the server: a server that answers without a 401 shows no action, an unreachable one shows Check login with its reason."
+    },
+    {
+      "id": "settings.mcp-login.handlers",
+      "kind": "vitest",
+      "risk": "high",
+      "specs": ["src/components/__tests__/McpLogin.test.tsx"],
+      "components": ["web/src/components/McpLogin.tsx", "web/src/components/McpServers.tsx"],
+      "notes": "Start and complete payloads, polling that continues while pasting, a cancel during start that withdraws the late attempt, CityHall refusing the server and login lists, Login required only for a login that needs one, no actions in CityHall mode, the action the Daemon names per server (Log in, Log in again, Check login with a refresh probe, none), a never-checked server offering Check login because the list sends no probe, disabled servers with the same actions, polling while a probe is pending, eligibility (aoe-owned http only), elevation, error-code mapping without the daemon's text, and secret hygiene after close."
+    },
+    {
+      "id": "settings.mcp-login.browser",
+      "kind": "mocked-playwright",
+      "risk": "high",
+      "specs": ["tests/mcp-login-dialog.spec.ts", "tests/cityhall-mode.spec.ts"],
+      "components": ["web/src/components/McpLogin.tsx"],
+      "notes": "Focus and Escape, the real passphrase prompt above the dialog, the read-only CityHall tab showing Login required without actions, and Check login re-probing a server whose login need is unknown."
+    },
+    {
       "id": "settings.mcp-toggles",
       "kind": "live-playwright",
       "risk": "high",

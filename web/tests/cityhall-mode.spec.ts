@@ -78,19 +78,14 @@ async function installCityHallMocks(page: Page) {
         ],
       }),
   );
-  // Shaped so mutating controls would render outside CityHall.
+  // A CityHall daemon refuses the effective MCP surface and the login list.
   await page.route(
-    (url) => url.pathname === "/api/mcp/servers",
+    (url) => url.pathname === "/api/mcp/servers" || url.pathname === "/api/mcp/auth",
     (r) =>
       r.fulfill({
-        json: {
-          agent: "claude",
-          effective: [],
-          keptOnRemoval: [{ name: "old", transport: "stdio", provenance: "kept" }],
-          disabled: [],
-          conflicts: [{ name: "dup", agent: "claude", previous: "a", current: "b", fingerprint: "fp" }],
-          driftPaused: false,
-        },
+        status: 403,
+        headers: { "AoE-Error-Code": "cityhall_mode" },
+        json: { error: "cityhall_mode", message: "Not available in CityHall mode" },
       }),
   );
   await page.route(
@@ -189,9 +184,10 @@ test("Settings, its tabs, and settings search are curated to the CityHall subset
   // MCP and Plugins render read-only.
   await page.goto("/settings/mcp");
   await expect(page.getByRole("heading", { name: "MCP Servers" }).first()).toBeVisible();
-  await expect(page.getByRole("button", { name: /resolve dup/ })).toHaveCount(0);
-  await expect(page.getByRole("button", { name: /keep old/ })).toHaveCount(0);
-  await expect(page.getByRole("button", { name: /drop old/ })).toHaveCount(0);
+  await expect(page.getByText("Could not load MCP servers")).toBeVisible();
+  await expect(page.getByRole("button", { name: /^(resolve|keep|drop) / })).toHaveCount(0);
+  await expect(page.getByTestId("mcp-login-required")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /^(log (in|out)|check login) / })).toHaveCount(0);
 
   await page.goto("/settings/plugins");
   await expect(page.getByText("Acme").first()).toBeVisible();

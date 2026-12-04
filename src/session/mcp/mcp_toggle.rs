@@ -115,11 +115,18 @@ impl OwnedToggleLayers {
     }
 
     pub fn fail_closed(&self, decision: ToggleDecision) -> ToggleDecision {
-        ToggleDecision {
-            enabled: decision.enabled
-                && !(self.unreadable && decision.decided_by == ToggleLayer::Default),
-            ..decision
+        if self.unreadable && decision.decided_by != ToggleLayer::Session {
+            return ToggleDecision {
+                enabled: false,
+                decided_by: ToggleLayer::Default,
+            };
         }
+        decision
+    }
+
+    pub fn overridden_by_fail_closed(&self, raw: ToggleDecision) -> Option<ToggleDecision> {
+        (self.unreadable && !matches!(raw.decided_by, ToggleLayer::Session | ToggleLayer::Default))
+            .then_some(raw)
     }
 
     /// An `mcp.json` server named like a plugin key shares that toggle key, so it is never switched.
@@ -196,7 +203,9 @@ pub fn session_toggle_layers(
             let project = (!row.scratch).then(|| Path::new(row.project_registry_path()));
             let layers = load_toggle_layers(&row.mcp_toggles, Some(&name), project);
             SessionToggleLayers {
-                unreadable: layers.unreadable.then(|| LAYERS_UNREADABLE.to_string()),
+                unreadable: layers
+                    .unreadable
+                    .then(|| unreadable_layers_notice(&name, project)),
                 layers,
             }
         }
@@ -209,7 +218,10 @@ pub fn session_toggle_layers(
                 "the session's own toggles are unreadable ({reason}), so the agent started with the project, profile and global toggles only"
             );
             if layers.unreadable {
-                reason = format!("{reason}; also {LAYERS_UNREADABLE}");
+                reason = format!(
+                    "{reason}; also {}",
+                    unreadable_layers_notice(&name, Some(&project))
+                );
             }
             SessionToggleLayers {
                 layers,
@@ -219,7 +231,47 @@ pub fn session_toggle_layers(
     }
 }
 
-const LAYERS_UNREADABLE: &str = "a global, profile or project toggle layer could not be read, so servers without an explicit choice stay off";
+fn failure_note(layer: &str, error: &anyhow::Error) -> String {
+    let cause: String = error
+        .root_cause()
+        .to_string()
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(120)
+        .collect();
+    match error.downcast_ref::<crate::session::LoadSource>() {
+        Some(source) => format!(
+            "{layer} {}: {cause}",
+            crate::session::safe_load_label(&source.0.to_string_lossy())
+        ),
+        None => format!("{layer}: {cause}"),
+    }
+}
+
+fn unreadable_layers_notice(profile: &str, project: Option<&Path>) -> String {
+    let mut failures = Vec::new();
+    if let Err(error) = crate::session::Config::load_mcp_toggles() {
+        failures.push(failure_note("global layer", &error));
+    }
+    if let Err(error) = crate::session::config::profile_config::load_profile_mcp_toggles(profile) {
+        failures.push(failure_note("profile layer", &error));
+    }
+    if let Some(path) = project {
+        if let Err(error) = crate::session::projects::find_by_canonical_path_strict(profile, path) {
+            failures.push(failure_note("project registry", &error));
+        }
+    }
+    if failures.is_empty() {
+        LAYERS_UNREADABLE.to_string()
+    } else {
+        format!("{LAYERS_UNREADABLE} ({})", failures.join("; "))
+    }
+}
+
+const LAYERS_UNREADABLE: &str = "a global, profile or project toggle layer could not be read, so only the session's own choices apply and every other server stays off";
 
 pub fn plugin_key(plugin_id: &str, server_name: &str) -> String {
     format!("plugin:{plugin_id}/{server_name}")
@@ -418,6 +470,108 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
+    fn a_malformed_description_does_not_hide_the_profile_toggles() {
+        let _guard = crate::session::test_support::isolate_app_dir();
+        crate::session::create_profile("work").unwrap();
+        crate::session::update_config(|c| c.mcp.toggles = t(&[("docs", true)])).unwrap();
+        let path = crate::session::config::profile_config::get_profile_config_path("work").unwrap();
+        std::fs::write(path, "description = 42\n[mcp.toggles]\ndocs = false\n").unwrap();
+
+        let layers = load_toggle_layers(&McpToggles::new(), Some("work"), None);
+
+        assert!(!layers.unreadable);
+        assert!(!layers.enabled("docs"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_non_table_profile_mcp_value_is_unreadable_and_an_absent_one_inherits() {
+        let _guard = crate::session::test_support::isolate_app_dir();
+        crate::session::create_profile("work").unwrap();
+        crate::session::update_config(|c| c.mcp.toggles = t(&[("docs", false)])).unwrap();
+        let path = crate::session::config::profile_config::get_profile_config_path("work").unwrap();
+
+        std::fs::write(&path, "mcp = false\n").unwrap();
+        let layers = load_toggle_layers(&McpToggles::new(), Some("work"), None);
+        assert!(layers.unreadable);
+        assert!(!layers.enabled("undecided"));
+
+        std::fs::write(&path, "[mcp]\n").unwrap();
+        let layers = load_toggle_layers(&McpToggles::new(), Some("work"), None);
+        assert!(!layers.unreadable);
+        assert!(!layers.enabled("docs"));
+        assert!(layers.enabled("undecided"));
+
+        std::fs::write(&path, "description = \"x\"\n").unwrap();
+        let layers = load_toggle_layers(&McpToggles::new(), Some("work"), None);
+        assert!(!layers.unreadable);
+        assert!(!layers.enabled("docs"));
+
+        std::fs::write(&path, "[mcp.toggles]\ndocs = \"no\"\n").unwrap();
+        let layers = load_toggle_layers(&McpToggles::new(), Some("work"), None);
+        assert!(layers.unreadable);
+
+        std::fs::write(&path, "mcp = 5\n").unwrap();
+        let error =
+            crate::session::config::profile_config::load_profile_mcp_toggles("work").unwrap_err();
+        assert!(format!("{error:#}").contains("is not a table"), "{error:#}");
+        let layers = load_toggle_layers(&McpToggles::new(), Some("work"), None);
+        assert!(layers.unreadable);
+
+        std::fs::write(&path, "description = 5\n[mcp.toggles]\ndocs = false\n").unwrap();
+        let layers = load_toggle_layers(&McpToggles::new(), Some("work"), None);
+        assert!(!layers.unreadable);
+        assert_eq!(layers.profile, t(&[("docs", false)]));
+        assert!(!layers.enabled("docs"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn an_unreadable_profile_layer_does_not_let_the_global_layer_override_it() {
+        let _guard = crate::session::test_support::isolate_app_dir();
+        crate::session::create_profile("work").unwrap();
+        crate::session::update_config(|c| c.mcp.toggles = t(&[("docs", true)])).unwrap();
+        let path = crate::session::config::profile_config::get_profile_config_path("work").unwrap();
+
+        for broken in ["mcp = false\n", "[mcp\ndocs = false\n"] {
+            std::fs::write(&path, broken).unwrap();
+            let layers = load_toggle_layers(&t(&[("pinned", true)]), Some("work"), None);
+            assert!(layers.unreadable, "{broken}");
+            assert!(!layers.enabled("docs"), "{broken}");
+            assert!(layers.enabled("pinned"), "{broken}");
+            let decision = layers.fail_closed(decide("docs", &layers.layers()));
+            assert_eq!(
+                (decision.enabled, decision.decided_by),
+                (false, ToggleLayer::Default)
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn an_unreadable_project_registry_does_not_let_lower_layers_override_it() {
+        let guard = crate::session::test_support::isolate_app_dir();
+        let repo = guard.path().join("demo");
+        std::fs::create_dir_all(&repo).unwrap();
+        crate::session::create_profile("work").unwrap();
+        crate::session::update_config(|c| c.mcp.toggles = t(&[("docs", true)])).unwrap();
+        let path = crate::session::config::profile_config::get_profile_config_path("work").unwrap();
+        std::fs::write(path, "[mcp.toggles]\ndocs = true\n").unwrap();
+        std::fs::write(
+            crate::session::get_app_dir().unwrap().join("projects.json"),
+            "{ not json",
+        )
+        .unwrap();
+
+        let layers = load_toggle_layers(&t(&[("pinned", true)]), Some("work"), Some(&repo));
+
+        assert!(layers.unreadable);
+        assert!(!layers.enabled("docs"));
+        assert!(layers.enabled("pinned"));
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn an_unreadable_layer_posts_a_notice_even_when_the_session_row_is_found() {
         let guard = crate::session::test_support::isolate_app_dir();
         crate::session::create_profile("work").unwrap();
@@ -433,15 +587,19 @@ mod tests {
             })
             .unwrap();
         let path = crate::session::config::profile_config::get_profile_config_path("work").unwrap();
-        std::fs::write(path, "{ not a profile config").unwrap();
+        std::fs::write(&path, "{ not a profile config").unwrap();
 
         let got = session_toggle_layers(Some("work"), &id, &repo);
 
         assert!(got.layers.unreadable);
-        assert!(got
-            .unreadable
-            .as_deref()
-            .is_some_and(|reason| reason.contains("toggle layer")));
+        let notice = got.unreadable.as_deref().unwrap();
+        assert!(notice.contains("toggle layer"), "{notice}");
+        assert!(
+            notice.contains(&format!("profile layer {}:", path.display())),
+            "{notice}"
+        );
+        assert!(notice.contains("TOML parse error"), "{notice}");
+        assert!(!notice.contains("not a profile config"), "{notice}");
         assert!(session_toggle_layers(Some("work"), "no-such-row", &repo)
             .unreadable
             .is_some_and(|reason| reason.contains("no-such-row")));

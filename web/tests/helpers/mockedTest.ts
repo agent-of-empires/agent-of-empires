@@ -94,6 +94,8 @@ export async function installDefaultMocks(page: Page) {
   await inert("/api/sessions/search", { results: [] });
   await inert(/^\/api\/sessions\/[^/]+\/account-targets$/, { targets: [] });
   await inert("/api/docker/status", {});
+  await inert("/api/mcp/toggles", { rows: [], plugins: [] });
+  await inert("/api/mcp/auth", { logins: [] });
   await page.route("**/api/sessions/*/ensure", (r) =>
     r.request().method() === "POST" ? r.fulfill({ json: { ok: true } }) : r.fallback(),
   );

@@ -3598,7 +3598,13 @@ export interface McpServerView {
   headerNames?: string[];
   provenance: string;
   shadowed?: string[];
+  loginId?: string;
+  loginAction?: McpLoginAction;
+  loginSupport?: "required" | "not_required" | "unknown";
+  loginSupportReason?: string;
 }
+
+export type McpLoginAction = "log_in" | "log_in_again" | "check_login" | "none";
 
 export interface McpConflictView {
   name: string;
@@ -3618,8 +3624,13 @@ export interface McpServersResponse {
   driftPaused: boolean;
 }
 
-export function fetchMcpServers(agent?: string): Promise<McpServersResponse | null> {
-  const q = agent ? `?agent=${encodeURIComponent(agent)}` : "";
+export function fetchMcpServers(agent?: string, refresh: boolean | string = false): Promise<McpServersResponse | null> {
+  const params = [
+    agent ? `agent=${encodeURIComponent(agent)}` : "",
+    refresh ? "refresh=true" : "",
+    typeof refresh === "string" ? `only=${encodeURIComponent(refresh)}` : "",
+  ].filter(Boolean);
+  const q = params.length ? `?${params.join("&")}` : "";
   return fetchJson<McpServersResponse>(`/api/mcp/servers${q}`);
 }
 
@@ -3681,6 +3692,95 @@ export function deleteMcpServer(name: string): Promise<McpMutationResult> {
   return mcpMutation(`/api/mcp/servers/${encodeURIComponent(name)}`, "DELETE");
 }
 
+export interface McpLoginSummary {
+  id: string;
+  server: string;
+  provenance: string;
+  project: string | null;
+  resource_origin: string;
+  needs_login: boolean;
+  expires_at: number | null;
+}
+
+export interface McpLoginRefusal {
+  ok: false;
+  status: number;
+  code: string | null;
+}
+
+export type McpLoginStartResult =
+  | { ok: true; attemptId: string; authorizationUrl: string; redirectMode: "daemon" | "paste" }
+  | McpLoginRefusal;
+export type McpLoginAttemptResult =
+  | { ok: true; status: "pending" | "logged_in" | "failed" | "expired" | "cancelled"; verified: boolean }
+  | McpLoginRefusal;
+export type McpLoginCompleteResult = { ok: true; verified: boolean } | McpLoginRefusal;
+export type McpLogoutResult = { ok: true; revocationFailed: boolean } | McpLoginRefusal;
+
+export async function fetchMcpLogins(): Promise<McpLoginSummary[] | null> {
+  const list = await fetchJson<{ logins?: unknown } | null>("/api/mcp/auth");
+  return list && Array.isArray(list.logins) ? (list.logins as McpLoginSummary[]) : null;
+}
+
+async function mcpLoginRequest(
+  url: string,
+  init: RequestInit,
+): Promise<{ ok: true; payload: Payload } | McpLoginRefusal> {
+  try {
+    const reply = await fetch(url, init);
+    const payload = ((await reply.json().catch(() => null)) as Payload | null) ?? {};
+    if (reply.ok) return { ok: true, payload };
+    const code = reply.headers.get("aoe-error-code") ?? stringField(payload, "error") ?? null;
+    return { ok: false, status: reply.status, code };
+  } catch {
+    return { ok: false, status: 0, code: null };
+  }
+}
+
+export async function startMcpLogin(server: string, provenance?: string): Promise<McpLoginStartResult> {
+  const reply = await mcpLoginRequest(
+    "/api/mcp/auth/start",
+    jsonInit("POST", { server, ...(provenance ? { provenance } : {}) }),
+  );
+  if (!reply.ok) return reply;
+  const attemptId = stringField(reply.payload, "attempt_id");
+  const authorizationUrl = stringField(reply.payload, "authorization_url");
+  if (!attemptId || !authorizationUrl) return { ok: false, status: 200, code: null };
+  const redirectMode = stringField(reply.payload, "redirect_mode") === "daemon" ? "daemon" : "paste";
+  return { ok: true, attemptId, authorizationUrl, redirectMode };
+}
+
+const ATTEMPT_STATES = new Set(["pending", "logged_in", "failed", "expired", "cancelled"]);
+
+export async function cancelMcpLoginAttempt(attemptId: string): Promise<void> {
+  await mcpLoginRequest(`/api/mcp/auth/attempts/${encodeURIComponent(attemptId)}`, { method: "DELETE" });
+}
+
+export async function fetchMcpLoginAttempt(attemptId: string): Promise<McpLoginAttemptResult> {
+  const reply = await mcpLoginRequest(`/api/mcp/auth/attempts/${encodeURIComponent(attemptId)}`, { method: "GET" });
+  if (!reply.ok) return reply;
+  const status = stringField(reply.payload, "status");
+  if (!status || !ATTEMPT_STATES.has(status)) return { ok: false, status: 200, code: null };
+  return {
+    ok: true,
+    status: status as "pending" | "logged_in" | "failed" | "expired" | "cancelled",
+    verified: reply.payload.verified === true,
+  };
+}
+
+export async function completeMcpLogin(attemptId: string, redirectUrl: string): Promise<McpLoginCompleteResult> {
+  const reply = await mcpLoginRequest(
+    "/api/mcp/auth/complete",
+    jsonInit("POST", { attempt_id: attemptId, redirect_url: redirectUrl }),
+  );
+  return reply.ok ? { ok: true, verified: reply.payload.verified === true } : reply;
+}
+
+export async function deleteMcpLogin(id: string): Promise<McpLogoutResult> {
+  const reply = await mcpLoginRequest(`/api/mcp/auth/${encodeURIComponent(id)}`, { method: "DELETE" });
+  return reply.ok ? { ok: true, revocationFailed: reply.payload.revocation_failed === true } : reply;
+}
+
 export type McpToggleLayer = "global" | "profile" | "project" | "session";
 
 export type McpPluginListStatus = "offered" | "no_answer" | "not_running";
@@ -3694,7 +3794,9 @@ export interface McpToggleRow {
   shadowed_by: string | null;
   unknown: boolean;
   plugin_status: McpPluginListStatus | null;
+  loses_collision?: boolean;
   inherited?: { enabled: boolean; decided_by: McpToggleLayer | "default" };
+  stored?: { enabled: boolean; decided_by: McpToggleLayer | "default" };
 }
 
 export interface McpToggleList {

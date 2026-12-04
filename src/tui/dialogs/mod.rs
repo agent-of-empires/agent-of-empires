@@ -21,6 +21,7 @@ mod delete_options;
 mod group_delete_options;
 mod hooks_install;
 mod info;
+mod mcp_login;
 mod new_group;
 mod new_session;
 mod no_agents;
@@ -59,6 +60,7 @@ pub use delete_options::{DeleteDialogConfig, DeleteOptions, UnifiedDeleteDialog}
 pub use group_delete_options::{GroupDeleteAction, GroupDeleteOptions, GroupDeleteOptionsDialog};
 pub use hooks_install::HooksInstallDialog;
 pub use info::InfoDialog;
+pub(crate) use mcp_login::{McpLoginDialog, McpLoginRequest};
 pub use new_group::{NewGroupData, NewGroupDialog};
 pub(crate) use new_session::project_picker_label;
 pub use new_session::{NewSessionData, NewSessionDialog, PromptOrigin};
