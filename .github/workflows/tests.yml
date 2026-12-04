@@ -107,7 +107,7 @@ jobs:
       - uses: $/.github/actions/kache
         with:
           manifest-key: test-${{ matrix.leg }}
-      - uses: taiki-e/install-action@v2.90.8
+      - uses: taiki-e/install-action@v2.90.11
         with:
           tool: cargo-nextest
       - name: Install runtime test prerequisites
@@ -503,7 +503,7 @@ jobs:
           python3 --version
       - name: Check tmux
         run: tmux -V
-      - uses: taiki-e/install-action@v2.90.8
+      - uses: taiki-e/install-action@v2.90.11
         with:
           tool: cargo-nextest
       - uses: actions/setup-node@v7.1.0
