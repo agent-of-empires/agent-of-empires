@@ -140,7 +140,6 @@ impl HomeView {
             || self.permission_response_dialog.is_some()
             || self.agent_question_dialog.is_some()
             || self.update_confirm_dialog.is_some()
-            || self.telemetry_consent_dialog.is_some()
             || self.tips_dialog.is_some()
             || self.serve_view.is_some()
             || self.settings_view.is_some()
