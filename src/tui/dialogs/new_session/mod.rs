@@ -529,8 +529,15 @@ fn build_inherited_settings(sandbox: &SandboxConfig) -> Vec<(String, String)> {
     settings
 }
 
+fn profile_default_tool(profile: &str) -> Option<String> {
+    crate::session::load_profile_config(profile)
+        .ok()?
+        .default_tool()
+        .map(str::to_string)
+}
+
 /// The first of `candidates` that is installed, else the first tool.
-fn first_available(available: &[String], candidates: [Option<&str>; 3]) -> usize {
+fn first_available(available: &[String], candidates: [Option<&str>; 4]) -> usize {
     candidates
         .into_iter()
         .flatten()
@@ -632,6 +639,7 @@ impl NewSessionDialog {
                 initial_overrides
                     .as_ref()
                     .and_then(|o| o.default_tool.as_deref()),
+                profile_default_tool(profile).as_deref(),
                 last_tool.as_deref(),
                 config.session.default_tool.as_deref(),
             ],
@@ -1143,6 +1151,7 @@ impl NewSessionDialog {
             // this path replaced.
             let index = self.default_tool_index(
                 overrides.as_ref().and_then(|o| o.default_tool.as_deref()),
+                profile_default_tool(&profile).as_deref(),
                 &config,
             );
             self.select_tool_index(index);
@@ -1358,17 +1367,19 @@ impl NewSessionDialog {
         }
     }
 
-    /// The agent the form starts on: the project's own, then the one last launched here, then
-    /// the configured default.
+    /// The agent the form starts on: the project's own, then the profile's own `default_tool`,
+    /// then the one last launched here, then the configured default.
     fn default_tool_index(
         &self,
         project_tool: Option<&str>,
+        profile_tool: Option<&str>,
         config: &crate::session::Config,
     ) -> usize {
         first_available(
             &self.available_tools,
             [
                 project_tool,
+                profile_tool,
                 self.last_tool.as_deref(),
                 config.session.default_tool.as_deref(),
             ],
@@ -1475,6 +1486,7 @@ impl NewSessionDialog {
         };
         self.tool_index = self.default_tool_index(
             overrides.as_ref().and_then(|o| o.default_tool.as_deref()),
+            profile_default_tool(&profile).as_deref(),
             &config,
         );
 
@@ -2042,7 +2054,11 @@ impl NewSessionDialog {
                 self.refresh_path_agent_config(&config);
                 // The project's agent leaves with the project; a hand-picked one stays.
                 if !self.tool_dirty {
-                    let index = self.default_tool_index(None, &config);
+                    let index = self.default_tool_index(
+                        None,
+                        profile_default_tool(&profile).as_deref(),
+                        &config,
+                    );
                     self.select_tool_index(index);
                 }
                 self.seed_sandbox(&config, None);
