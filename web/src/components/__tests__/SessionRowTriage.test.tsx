@@ -680,6 +680,15 @@ describe("the row's ⋯", () => {
     expect(menuText()).toBe(rightClick);
     fireEvent.keyDown(actions()!, { key: "Escape" });
     expect(menuText()).toBeNull();
+
+    // A mouse open closed by a click elsewhere leaves focus where the click put it, not on the ⋯.
+    actions()!.blur();
+    fireEvent.click(actions()!, { detail: 1 });
+    expect(menuText()).toBe(rightClick);
+    await nextFrame();
+    fireEvent.click(document.body);
+    expect(menuText()).toBeNull();
+    expect(document.activeElement, "a mouse open gives the ⋯ no focus on close").toBe(document.body);
   });
 
   it("keeps Escape from the open actions to themselves, so it clears no file and closes no sheet", () => {

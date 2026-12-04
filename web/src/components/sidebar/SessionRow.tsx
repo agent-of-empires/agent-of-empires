@@ -71,9 +71,10 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
   const openedAtRef = useRef(0);
   const { menu, menuRef, openMenu, closeMenu } = useContextMenu<SessionMenuState>(openedAtRef);
   const openMenuAt = (x: number, y: number) => openMenu({ x, y, scope: bulkApi.prepareScope(rowKey) });
-  // The desktop menu isn't modal and returns no focus, so a menu opened from the ⋯ or the keyboard puts it
-  // back on its opener when closing left it nowhere, or on the row if the opener is gone or hidden (the ⋯ at
-  // phone width, where crossing the breakpoint closes the menu).
+  // The desktop menu isn't modal and returns no focus, so a menu opened from the keyboard puts it back on its
+  // opener when closing left it nowhere, or on the row if the opener is gone or hidden (the ⋯ at phone width,
+  // where crossing the breakpoint closes the menu). A mouse open restores nothing: focus on the ⋯ would let
+  // the next Enter reopen it.
   const menuOpenerRef = useRef<HTMLElement | null>(null);
   useEffect(() => {
     if (menu) return;
@@ -85,7 +86,7 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
     (shown ? opener : rowRef.current)?.focus({ preventScroll: true });
   }, [menu]);
   const openMenuFrom = (opener: HTMLElement, x: number, y: number, viaKeyboard: boolean) => {
-    menuOpenerRef.current = opener;
+    menuOpenerRef.current = viaKeyboard ? opener : null;
     openMenuAt(x, y);
     if (viaKeyboard) {
       // The header's close button is phone-only, hidden on desktop, so focus the first action instead.
