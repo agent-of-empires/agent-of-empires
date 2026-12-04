@@ -261,6 +261,25 @@ test('a later head cannot reopen a previously notified failed attempt', () => {
   assert.equal(alreadySent.posts.length, 1);
 });
 
+test('a base-only change after an ejection starts a distinct ready handoff', () => {
+  const f = fixture();
+  assert.equal(f.sweep(), 1);
+  f.add(primary, `claim queue handoff #6243 ${head} ready`);
+  f.nextDay();
+  assert.equal(f.sweep(), 0);
+
+  f.pull = ejected({ headQueueEvents: { nodes: [exit, { __typename: 'BaseRefChangedEvent' }] } });
+  assert.equal(f.sweep(), 1);
+  expectPost(f.posts[1], 'initial', primary.login, /use the native merge queue/);
+  assert.match(f.posts[1], new RegExp(`claim queue handoff #6243 ${head} ready-after-${exit.id}`));
+  assert.equal(f.sweep(), 0);
+  f.nextDay();
+  assert.equal(f.sweep(), 1);
+  expectPost(f.posts[2], 'escalate', backup.login, /use the native merge queue/);
+  f.nextDay();
+  assert.equal(f.sweep(), 0);
+});
+
 test('native intent and permissions lost during refresh suppress a send', () => {
   const native = fixture(pr({ autoMergeRequest: { enabledAt: exit.createdAt } }));
   assert.equal(native.sweep(), 0);

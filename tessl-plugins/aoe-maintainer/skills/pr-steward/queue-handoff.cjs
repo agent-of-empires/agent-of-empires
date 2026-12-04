@@ -7,7 +7,7 @@ const commentsRoute = `${issueRoute}/comments`;
 const loginPattern = /^[a-z\d][a-z\d-]{0,38}$/i;
 const writeRoles = new Set(['write', 'maintain', 'admin']);
 const commentLimit = 60_000;
-const receiptPattern = /^<!-- pr-steward-handoff (\d+:[a-f0-9]{40}:(?:ready|failed-[\w-]+)) (initial|escalate) ([a-z\d-]+) -->$/gim;
+const receiptPattern = /^<!-- pr-steward-handoff (\d+:[a-f0-9]{40}:(?:ready(?:-after-[\w-]+)?|failed-[\w-]+)) (initial|escalate) ([a-z\d-]+) -->$/gim;
 const equalLogin = (a, b) => a.toLowerCase() === b.toLowerCase();
 const day = date => date.slice(0, 10);
 
@@ -35,14 +35,17 @@ function candidate(pr, base) {
   if (pr.state !== 'OPEN' || pr.isDraft || pr.baseRefName !== base || pr.mergeQueueEntry || pr.reviewDecision !== 'APPROVED') return;
   const [event] = pr.queueEvents.nodes;
   const superseded = supersededFailure(pr);
-  if (!superseded && event?.__typename === 'RemovedFromMergeQueueEvent' && event.reason === 'failed_checks') {
+  if (event?.__typename === 'RemovedFromMergeQueueEvent' && event.reason === 'failed_checks') {
     requireComplete(typeof event.id === 'string' && /^[\w-]+$/.test(event.id));
-    const history = pr.headQueueEvents.nodes;
-    if (history.at(-1)?.id !== event.id || history.at(-2)?.__typename !== 'AddedToMergeQueueEvent') return;
-    return { key: `${pr.number}:${pr.headRefOid}:failed-${event.id}`, pr, event };
+    if (!superseded) {
+      const history = pr.headQueueEvents.nodes;
+      if (history.at(-1)?.id !== event.id || history.at(-2)?.__typename !== 'AddedToMergeQueueEvent') return;
+      return { key: `${pr.number}:${pr.headRefOid}:failed-${event.id}`, pr, event };
+    }
   }
   if ((!event || superseded) && !pr.autoMergeRequest && queueEligible(pr)) {
-    return { key: `${pr.number}:${pr.headRefOid}:ready`, pr };
+    const attempt = superseded ? `ready-after-${event.id}` : 'ready';
+    return { key: `${pr.number}:${pr.headRefOid}:${attempt}`, pr };
   }
 }
 
