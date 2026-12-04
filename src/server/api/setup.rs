@@ -1,7 +1,7 @@
-//! First-run setup state, shared by the web wizard and the TUI welcome. Step progress is
-//! derived from real configuration on every read; `state.toml` only records which steps
-//! were skipped or confirmed, the first session's folder, and whether setup was finished, deferred,
-//! or its banner dismissed. Finishing or deferring on either surface ends first run on both.
+//! First-run setup state for the web wizard. Step progress is derived from real
+//! configuration on every read; `state.toml` only records which steps were skipped or
+//! confirmed, the first session's folder, and whether setup was finished, deferred, or its
+//! banner dismissed. Finishing or deferring the wizard also marks the TUI welcome seen.
 
 use std::sync::Arc;
 
