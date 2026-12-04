@@ -271,7 +271,7 @@ pub(super) async fn spawn_runner_detached(
     session_sandbox: Option<&SessionSandbox>,
 ) -> Result<
     (
-        u32,
+        crate::acp::runner_lifecycle::RunnerIdentity,
         Option<crate::session::ExecutionBinding>,
         tokio::sync::watch::Receiver<Option<String>>,
     ),
@@ -587,7 +587,7 @@ pub(super) async fn spawn_runner_detached(
     let lease = config.launch_lease.clone();
     let admission = lease.as_ref().and_then(|lease| lease.admission());
     let generation = config.generation;
-    let pid = crate::acp::supervisor::with_durable_launch(admission, session_id, move || {
+    let identity = crate::acp::supervisor::with_durable_launch(admission, session_id, move || {
         let mut birth = lease.as_ref().map(|lease| lease.lock_birth());
         if lease
             .as_ref()
@@ -611,20 +611,17 @@ pub(super) async fn spawn_runner_detached(
         let pid = child
             .id()
             .ok_or_else(|| AcpError::Spawn("runner exited before it could be identified".into()))?;
+        let identity = crate::acp::runner_lifecycle::RunnerIdentity {
+            pid,
+            generation,
+            birth_fingerprint: crate::process::process_birth_identity(pid)
+                .ok()
+                .flatten()
+                .map(|identity| crate::process::process_birth_fingerprint(&identity)),
+        };
         // Transfer reaping before the blocking result can be dropped.
         if let Some(lease) = &lease {
-            lease.record_spawned_child(
-                child,
-                crate::acp::runner_lifecycle::RunnerIdentity {
-                    pid,
-                    generation,
-                    birth_fingerprint: crate::process::process_birth_identity(pid)
-                        .ok()
-                        .flatten()
-                        .map(|identity| crate::process::process_birth_fingerprint(&identity)),
-                },
-                exited_tx,
-            );
+            lease.record_spawned_child(child, identity, exited_tx);
         } else {
             tokio::spawn(async move {
                 let status = child.wait().await.map_or_else(
@@ -634,11 +631,11 @@ pub(super) async fn spawn_runner_detached(
                 let _ = exited_tx.send(Some(status));
             });
         }
-        Ok(pid)
+        Ok(identity)
     })
     .await
     .map_err(|error| AcpError::Spawn(error.to_string()))?;
-    Ok((pid, native_store, exited_rx))
+    Ok((identity, native_store, exited_rx))
 }
 
 #[cfg(test)]

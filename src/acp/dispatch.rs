@@ -14,6 +14,10 @@ pub enum PromptDispatch {
     Steered,
     /// Park it on the server-owned queue; the turn-end drain delivers it.
     Queued { reason: QueueReason },
+    /// A current, scoped observation forbids native delivery and queue drain.
+    Unavailable {
+        unavailability: super::state::AcpConnectionUnavailability,
+    },
 }
 
 pub use aoe_daemon_client::QueueReason;
@@ -34,6 +38,9 @@ pub struct WorkerLiveness {
 
 /// Decide what to do with a prompt arriving for `state`.
 pub fn decide(state: &AcpState, worker: WorkerLiveness) -> PromptDispatch {
+    if let Some(unavailability) = state.connection_unavailable {
+        return PromptDispatch::Unavailable { unavailability };
+    }
     if !worker.running && !worker.idle_dormant && !worker.rate_limit_parked {
         return PromptDispatch::Queued {
             reason: QueueReason::WorkerDown,
@@ -85,7 +92,7 @@ pub fn queue_hold(
 ) -> Option<QueueReason> {
     match hold_solo_command(decide(state, worker), first_is_solo) {
         PromptDispatch::Queued { reason } => Some(reason),
-        PromptDispatch::Sent | PromptDispatch::Steered => None,
+        PromptDispatch::Sent | PromptDispatch::Steered | PromptDispatch::Unavailable { .. } => None,
     }
 }
 
