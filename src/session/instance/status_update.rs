@@ -414,11 +414,11 @@ impl Instance {
         let prior = self.agent_mode.take();
         let had_mode = prior.is_some();
         let evidence = self.poll_screen(metadata, resolved_name, had_mode);
-        let unread = matches!(evidence, ModeEvidence::Unread);
+        let read_none = matches!(evidence, ModeEvidence::Read { label: None, .. });
         self.settle_mode(prior, evidence);
-        if unread && had_mode {
-            // The capture that read the dropped mode must not be reused by the next poll, which
-            // would skip and leave the mode absent on an unchanged screen.
+        if had_mode && self.agent_mode.is_none() && !read_none {
+            // A mode dropped without a read that showed none: the next poll must capture again,
+            // or it would skip and leave the mode absent on an unchanged screen.
             self.detection.activity = None;
         }
     }
