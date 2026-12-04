@@ -582,7 +582,7 @@ example `"auto mode on"`); it is omitted when the agent has no mode line, none i
 screen is not read for the session: a plugin reports its status, it is stopped, archived or
 structured, its container isn't running, or the agent has exited to a shell or its pane has died. A
 poll that skips an unchanged screen keeps the previous mode, unless the pane has died or is back at
-a shell.
+a shell. A command-override session keeps its mode at a shell while its pane lives.
 
 **Example**
 
