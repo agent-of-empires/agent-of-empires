@@ -1880,16 +1880,20 @@
         "src/components/session-wizard/__tests__/SessionWizard.test.tsx",
         "src/lib/api.test.ts",
         "src/components/session-wizard/__tests__/CreateProgressView.test.tsx",
+        "src/components/__tests__/CreatingSessionView.test.tsx",
         "src/lib/pendingCreates.test.ts",
         "src/lib/__tests__/createRecovery.test.ts"
       ],
       "components": [
         "web/src/components/session-wizard/CreateProgressView.tsx",
+        "web/src/components/CreatingSessionView.tsx",
         "web/src/components/session-wizard/SessionWizard.tsx",
         "web/src/components/session-wizard/LaunchFooter.tsx",
         "web/src/lib/api.ts",
-        "web/src/lib/pendingCreates.ts"
-      ]
+        "web/src/lib/pendingCreates.ts",
+        "web/src/lib/creatingSessions.ts"
+      ],
+      "notes": "Launch keeps the form, with Creating session... on its button, until the create's progress (polled by its idempotency key) names the Session; then the form closes and the app opens the Session, which shows the create's stage, running on_create hook and its output until it leaves Creating. A create sent from another tab or client shows the stage alone. A refusal before that stays in the form's failure box; one after it toasts with Reopen, and a success toasts only when another Session is open."
     },
     {
       "id": "wizard.attach-existing-worktree",

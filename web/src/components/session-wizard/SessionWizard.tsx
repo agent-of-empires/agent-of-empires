@@ -40,6 +40,7 @@ import {
 } from "../../lib/acpCapableTools";
 import { safeGetItem, safeSetItem } from "../../lib/safeStorage";
 import { toastBus } from "../../lib/toastBus";
+import { forgetCreatingSession, noteCreatingSession } from "../../lib/creatingSessions";
 import { normalizeProjectPathKey, overridesForPath } from "../../lib/registeredProjects";
 import { useMobileKeyboard } from "../../hooks/useMobileKeyboard";
 import {
@@ -67,7 +68,6 @@ import { ProfilePresetPicker } from "./steps/ProfilePresetPicker";
 import { GroupCombobox } from "./steps/GroupCombobox";
 import { CreateFailureBox } from "./CreateFailureBox";
 import { failureFields, failureView, type FailureAction } from "./createFailureView";
-import { CreateProgressView } from "./CreateProgressView";
 import { ChipButton, FieldRow, NavRow, PanelHeader, ROW_INPUT, RowGroup, SegmentedRow, SwitchRow } from "./WizardRows";
 import { LaunchFooter } from "./LaunchFooter";
 import { agentsView, applyEdits, initialData, reducer, type WizardData } from "./wizardReducer";
@@ -206,8 +206,6 @@ const PANEL_TITLE: Record<Panel, string> = {
   sandbox: "Sandbox",
 };
 
-// Hook output appears only for creates slow enough to notice.
-const PROGRESS_DELAY_MS = 800;
 const PROJECT_FETCH_DELAY_MS = 300;
 /** The agent-list project key of a scratch create; NUL can't occur in a path. */
 const SCRATCH_PROJECT = "\0scratch";
@@ -297,7 +295,10 @@ interface Props {
   /** Opens a Settings tab in the app, on `field` when given; the wizard closes first. */
   onOpenSettingsTab: (tab: string, field?: string) => void;
   onCreated: (session?: SessionResponse) => void;
-  /** A create the user sent to the background finished; the wizard is already closed. */
+  /** The Daemon accepted the create and its Session exists: open it and close the wizard, which then
+   *  reports the outcome through `onCreatedInBackground` or a failure toast. */
+  onOpenCreating?: (sessionId: string) => void;
+  /** A create that outlived the wizard finished. */
   onCreatedInBackground?: (session?: SessionResponse) => void;
   /** Reopens the wizard on a background create's failure, from its toast. */
   onReopenFailure?: (restore: WizardRestore) => boolean | void;
@@ -391,6 +392,7 @@ export function SessionWizard({
   opener,
   onOpenSettingsTab,
   onCreated,
+  onOpenCreating,
   onCreatedInBackground,
   onReopenFailure,
   restore,
@@ -462,7 +464,7 @@ export function SessionWizard({
   const messageRef = useRef<HTMLTextAreaElement>(null);
   const messageFocusTried = useRef(false);
   // The create joined a running download, so its pull stage waits rather than pulls.
-  const [waitingForUpdate, setWaitingForUpdate] = useState(false);
+  const waitingForUpdateRef = useRef(false);
   // The failure box grows the footer and shrinks the form above it; keep the pull box it blames in view.
   useEffect(() => {
     if (state.failure && failureFields(state.failure).includes("pullLatestImage"))
@@ -492,7 +494,6 @@ export function SessionWizard({
     progressKeyRef.current = key;
     setProgressKeyState(key);
   };
-  const [showProgress, setShowProgress] = useState(false);
   // A create whose response never arrived; Launch and reconnects retry it under its key.
   // Seeded from a create an earlier wizard left unresolved, so Launch retries it under its key.
   // A wizard reopened from a failure resends its own form, never another create.
@@ -791,24 +792,34 @@ export function SessionWizard({
     dispatch({ type: "APPLY_PROFILE_DEFAULTS", ...rest });
   }, []);
 
+  // The Session the running create opened, which the wizard no longer waits on.
+  const openedIdRef = useRef<string | null>(null);
+  const openCreating = (id: string, key: string) => {
+    if (!onOpenCreating || backgroundRef.current || unmountedRef.current) return;
+    backgroundRef.current = true;
+    openedIdRef.current = id;
+    noteCreatingSession(id, { key, waitingForUpdate: waitingForUpdateRef.current });
+    dropDraft();
+    onOpenCreating(id);
+  };
+  const openCreatingRef = useLatestRef(openCreating);
   useEffect(() => {
     if (!progressKey) return;
     let cancelled = false;
-    const delay = setTimeout(() => !cancelled && setShowProgress(true), PROGRESS_DELAY_MS);
-    const poll = setInterval(() => {
+    const poll = () =>
       void fetchNewerProgress(progressKey).then((p) => {
         if (cancelled || !p) return;
         lastProgressRef.current = p;
         setProgress(p);
+        if (p.session_id) openCreatingRef.current(p.session_id, progressKey);
       });
-    }, PROGRESS_POLL_MS);
+    poll();
+    const timer = setInterval(poll, PROGRESS_POLL_MS);
     return () => {
       cancelled = true;
-      clearTimeout(delay);
-      clearInterval(poll);
-      setShowProgress(false);
+      clearInterval(timer);
     };
-  }, [progressKey]);
+  }, [progressKey, openCreatingRef]);
 
   const handleProfileChange = async (profileName: string) => {
     const d = state.data;
@@ -955,7 +966,7 @@ export function SessionWizard({
       const send = (retry: boolean) => {
         // Decided at each send, network retries and resends included: the download this create
         // would join may have ended.
-        setWaitingForUpdate(!!body.pull_latest_image && !!pullOfferRef.current?.running);
+        waitingForUpdateRef.current = !!body.pull_latest_image && !!pullOfferRef.current?.running;
         return createSession(pending && retry ? retryBody(pending) : body);
       };
       if (body.pull_latest_image) notifySandboxImagePullStarted();
@@ -968,6 +979,7 @@ export function SessionWizard({
         result = await send(true);
       }
       setProgressKey(null);
+      if (openedIdRef.current) forgetCreatingSession(openedIdRef.current);
       const background = backgroundRef.current;
       // No answer is not a refusal: the detached server create may still finish, so
       // keep the key and reconcile under it rather than report a failure.
@@ -1242,11 +1254,6 @@ export function SessionWizard({
         await handleSubmit({}, false, { skipOnCreate: true });
         return;
     }
-  };
-
-  const handleBackground = () => {
-    backgroundRef.current = true;
-    onClose();
   };
 
   const d = state.data;
@@ -1653,8 +1660,6 @@ export function SessionWizard({
     </div>
   );
 
-  const creating = state.isSubmitting && showProgress && !globConfirm && !hooksTrust;
-
   const footerClass = "px-5 max-md:px-4 py-3 border-t border-surface-700/50";
 
   // Portaled to the body: under the app shell's fixed layers its z-[60] would only rank
@@ -1662,7 +1667,7 @@ export function SessionWizard({
   return createPortal(
     <ModalFrame
       layer="z-[60]"
-      onBackdrop={creating ? undefined : onClose}
+      onBackdrop={onClose}
       // Phones get a bottom sheet sized to its content, so Launch sits under the last row
       // within thumb reach; a long panel grows it to just below the notch and scrolls.
       panelClassName="md:max-w-lg md:max-h-[min(720px,90vh)]"
@@ -1697,8 +1702,8 @@ export function SessionWizard({
       <DialogHeader
         as="h1"
         titleId="session-wizard-title"
-        title={creating ? "Creating session" : "New session"}
-        end={<CloseButton buttonRef={closeRef} onClick={creating ? handleBackground : onClose} />}
+        title="New session"
+        end={<CloseButton buttonRef={closeRef} onClick={onClose} />}
       />
       <div data-wizard-scroll className={DIALOG_BODY}>
         {!nameOnly && !state.data.profile && !servedProfile && (
@@ -1717,9 +1722,7 @@ export function SessionWizard({
             </button>
           </div>
         )}
-        {creating ? (
-          <CreateProgressView progress={progress} waitingForUpdate={waitingForUpdate} />
-        ) : panel ? (
+        {panel ? (
           <>
             <PanelHeader title={PANEL_TITLE[panel]} onBack={() => setPanel(null)} />
             {renderPanel(panel)}
@@ -1728,7 +1731,7 @@ export function SessionWizard({
           form
         )}
       </div>
-      {!panel || creating ? (
+      {!panel ? (
         <div className={footerClass}>
           <LaunchFooter
             data={d}
@@ -1760,7 +1763,6 @@ export function SessionWizard({
             onChooseProject={!nameOnly && !d.scratch && !d.path && !unknownOutcome ? openPanel("project") : undefined}
             nameOnly={nameOnly}
             defaultsReady={formReady && !(d.sandboxEnabled && !state.dockerChecked)}
-            onBackground={creating && onCreatedInBackground ? handleBackground : undefined}
           />
         </div>
       ) : (

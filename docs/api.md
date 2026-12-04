@@ -849,6 +849,8 @@ Browser-created progress remains readable under ordinary HTTP authentication.
 Progress created through the owner Unix socket returns `404` to TCP clients,
 including loopback bearer clients; the Unix owner still receives it.
 This visibility follows creation origin, not secrecy of the public correlation key.
+Once the session's row exists, the progress also carries its `session_id`, so a
+client can open the session while the create still runs.
 
 **Query parameters**
 

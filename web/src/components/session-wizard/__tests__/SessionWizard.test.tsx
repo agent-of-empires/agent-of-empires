@@ -26,6 +26,7 @@ import { toWizardPrefill } from "../../../lib/suggestionPrefill";
 import type { SuggestionPrepared } from "../../../lib/types";
 import { useAgentDisplayNames } from "../../../lib/agentDisplayName";
 import { startPendingCreates } from "../../../lib/pendingCreates";
+import { creatingSession } from "../../../lib/creatingSessions";
 import type { AgentInfo, DockerStatusResponse } from "../../../lib/types";
 import { SANDBOX_IMAGE_PULLED_EVENT, SANDBOX_IMAGE_PULL_STARTED_EVENT } from "../../../lib/sandboxImageEvents";
 import { RUNNING_RECHECK_MS } from "../useSandboxImageRowStatus";
@@ -33,6 +34,7 @@ import { RUNNING_RECHECK_MS } from "../useSandboxImageRowStatus";
 const createSession = vi.fn();
 const approveAgentHooks = vi.fn();
 const onOpenSettingsTab = vi.fn();
+const onOpenCreating = vi.fn();
 const reviewCreationTrust = vi.fn();
 const FINGERPRINT = {
   project_path: "/tmp/proj",
@@ -87,6 +89,7 @@ beforeEach(() => {
   vi.mocked(fetchProfileAgents)
     .mockReset()
     .mockResolvedValue([agent("claude")]);
+  vi.mocked(fetchCreateProgress).mockReset().mockResolvedValue(null);
   localStorage.clear();
   // Most cases drive the folded rows; the More options cases start folded.
   localStorage.setItem(MORE_OPTIONS_KEY, "1");
@@ -129,6 +132,7 @@ function renderWizard(
       servedProfile={servedProfile}
       onClose={onClose}
       onCreated={onCreated}
+      onOpenCreating={onOpenCreating}
       onCreatedInBackground={onCreatedInBackground}
       prefill={prefill}
       canFixStructuredView={canFixStructuredView}
@@ -144,6 +148,17 @@ const launch = async () => {
   fireEvent.click(button);
 };
 const payload = (call = 0) => createSession.mock.calls[call]![0];
+/** The Daemon names the running create's Session, so the wizard opens it and leaves the create in the background. */
+const sessionOpens = async () => {
+  const before = onOpenCreating.mock.calls.length;
+  vi.mocked(fetchCreateProgress).mockResolvedValueOnce({
+    stage: "running_hooks",
+    hook: null,
+    output: [],
+    session_id: "s1",
+  });
+  await waitFor(() => expect(onOpenCreating.mock.calls.slice(before)).toEqual([["s1"]]), { timeout: 3000 });
+};
 
 describe("SessionWizard dialog semantics", () => {
   it("is a modal dialog named by its heading", async () => {
@@ -897,37 +912,20 @@ describe("SessionWizard create progress", () => {
     return { promise, resolve };
   };
 
-  it("shows hook output while a slow create runs, polled by its idempotency key", async () => {
+  it("opens the Session once the Daemon names it and reports the outcome in the background", async () => {
     const pending = deferred();
     createSession.mockReturnValueOnce(pending.promise);
-    vi.mocked(fetchCreateProgress).mockResolvedValue({
-      stage: "running_hooks",
-      hook: "npm install",
-      output: ["added 12 packages"],
-    });
-    const { onCreated } = renderWizard();
+    const { onCreated, onCreatedInBackground } = renderWizard();
     await launch();
     const key = payload().idempotency_key;
-    expect(key).toBeTruthy();
-    await waitFor(() => expect(screen.getByTestId("create-progress-hook").textContent).toContain("npm install"), {
-      timeout: 3000,
-    });
-    expect(screen.getByTestId("create-progress-output").textContent).toContain("added 12 packages");
-    expect(fetchCreateProgress).toHaveBeenCalledWith(key);
-    pending.resolve({ ok: true, session: { id: "s1" } });
-    await waitFor(() => expect(onCreated).toHaveBeenCalledWith({ id: "s1" }));
-  });
-
-  it("hands a backgrounded create to onCreatedInBackground instead of navigating", async () => {
-    const pending = deferred();
-    createSession.mockReturnValueOnce(pending.promise);
-    const { onClose, onCreated, onCreatedInBackground } = renderWizard();
-    await launch();
-    fireEvent.click(await screen.findByText("Continue in background", undefined, { timeout: 3000 }));
-    expect(onClose).toHaveBeenCalled();
+    await waitFor(() => expect(fetchCreateProgress).toHaveBeenCalledWith(key));
+    expect(onOpenCreating).not.toHaveBeenCalled();
+    await sessionOpens();
+    expect(creatingSession("s1")).toEqual({ key, waitingForUpdate: false });
     pending.resolve({ ok: true, session: { id: "s1" } });
     await waitFor(() => expect(onCreatedInBackground).toHaveBeenCalledWith({ id: "s1" }));
     expect(onCreated).not.toHaveBeenCalled();
+    expect(creatingSession("s1")).toBeUndefined();
   });
 
   it("retries a dropped request with the same idempotency key", async () => {
@@ -1074,12 +1072,16 @@ describe("SessionWizard unknown create outcome", () => {
         servedProfile="default"
         onClose={() => view.unmount()}
         onCreated={vi.fn()}
+        onOpenCreating={(id) => {
+          onOpenCreating(id);
+          view.unmount();
+        }}
         onCreatedInBackground={onCreatedInBackground}
         prefill={{ path: "/tmp/proj", tool: "claude" }}
       />,
     );
     await launch();
-    fireEvent.click(await screen.findByText("Continue in background", undefined, { timeout: 3000 }));
+    await sessionOpens();
     expect(screen.queryByTestId("session-wizard")).toBeNull();
     await vi.advanceTimersByTimeAsync(5 * 60_000);
     const key = payload(0).idempotency_key;
@@ -1156,6 +1158,7 @@ describe("SessionWizard unknown create outcome", () => {
         servedProfile="default"
         onClose={vi.fn()}
         onCreated={vi.fn()}
+        onOpenCreating={onOpenCreating}
         onCreatedInBackground={vi.fn()}
         onReopenFailure={vi.fn()}
         prefill={{ path: "/tmp/other", tool: "claude" }}
@@ -1163,7 +1166,7 @@ describe("SessionWizard unknown create outcome", () => {
     );
     await waitFor(() => expect(screen.getByText(/may still be created/)).toBeTruthy());
     await launch();
-    fireEvent.click(await screen.findByText("Continue in background", undefined, { timeout: 3000 }));
+    await sessionOpens();
     await act(async () => finish(REFUSED));
     await waitFor(() => expect(toastError).toHaveBeenCalledWith("Session was not created: boom"));
     expect(action).not.toHaveBeenCalled();
@@ -1903,7 +1906,8 @@ describe("SessionWizard Pull latest image first", () => {
       await waitFor(() => expect(createSession).toHaveBeenCalledOnce());
       expect(payload(0).pull_latest_image).toBe(true);
       expect(started).toHaveBeenCalledOnce();
-      await screen.findByText("Waiting for the sandbox image update…", undefined, { timeout: 3000 });
+      await sessionOpens();
+      expect(creatingSession("s1")?.waitingForUpdate).toBe(true);
     });
 
     it("says a resend pulls on its own once the download it would have joined has ended", async () => {
@@ -1932,8 +1936,8 @@ describe("SessionWizard Pull latest image first", () => {
       await launch();
       await waitFor(() => expect(createSession).toHaveBeenCalledTimes(sent + 1));
       expect(payload(sent).pull_latest_image).toBe(true);
-      await screen.findByText("Pulling latest image...", undefined, { timeout: 3000 });
-      expect(screen.queryByText("Waiting for the sandbox image update…")).toBeNull();
+      await sessionOpens();
+      expect(creatingSession("s1")?.waitingForUpdate).toBe(false);
     });
 
     it("says a network retry pulls on its own once the download it would have joined has ended", async () => {
@@ -1953,15 +1957,15 @@ describe("SessionWizard Pull latest image first", () => {
       createSession.mockReturnValue(new Promise(() => {}));
       vi.mocked(fetchCreateProgress).mockResolvedValue({ stage: "pulling_image", hook: null, output: [] });
       await launch();
-      await screen.findByText("Waiting for the sandbox image update…", undefined, { timeout: 3000 });
+      await waitFor(() => expect(createSession).toHaveBeenCalledOnce());
       // The download ends while the first send is out, and then its answer is lost.
       current = { ...UPDATE, state: "current", pull: { state: "done" } };
       await vi.advanceTimersByTimeAsync(RUNNING_RECHECK_MS * 2);
       loseFirst({ ok: false, error: "Network error: offline", network: true });
       await vi.advanceTimersByTimeAsync(2_000);
       await waitFor(() => expect(createSession).toHaveBeenCalledTimes(2));
-      await screen.findByText("Pulling latest image...", undefined, { timeout: 3000 });
-      expect(screen.queryByText("Waiting for the sandbox image update…")).toBeNull();
+      await sessionOpens();
+      expect(creatingSession("s1")?.waitingForUpdate).toBe(false);
     });
 
     it("Start now launches on the current image without joining", async () => {
@@ -2318,6 +2322,7 @@ describe("SessionWizard create failures", () => {
         servedProfile="default"
         onClose={vi.fn()}
         onCreated={vi.fn()}
+        onOpenCreating={onOpenCreating}
         onCreatedInBackground={vi.fn()}
         onReopenFailure={onReopenFailure}
         prefill={{ path: "/tmp/proj", tool, ...extra }}
@@ -2326,7 +2331,7 @@ describe("SessionWizard create failures", () => {
     beforeLaunch?.();
     await launch();
     whileSending?.();
-    fireEvent.click(await screen.findByText("Continue in background", undefined, { timeout: 3000 }));
+    await sessionOpens();
     await act(async () => finish(sent));
     await waitFor(() => expect(toastAction).toHaveBeenCalledOnce());
     toastBus.handler = null;
@@ -2418,13 +2423,14 @@ describe("SessionWizard create failures", () => {
         servedProfile="default"
         onClose={vi.fn()}
         onCreated={vi.fn()}
+        onOpenCreating={onOpenCreating}
         onCreatedInBackground={vi.fn()}
         onReopenFailure={onReopenFailure}
         restore={restore}
       />,
     );
     fireEvent.click(await screen.findByTestId("create-failure-try_again"));
-    fireEvent.click(await screen.findByText("Continue in background", undefined, { timeout: 3000 }));
+    await sessionOpens();
     await act(async () => finish(failure("validation_failed", null, "Title is too long.")));
     await waitFor(() => expect(toastAction).toHaveBeenCalledOnce());
     toastBus.handler = null;
@@ -2518,7 +2524,7 @@ describe("SessionWizard create failures", () => {
   );
 
   // The wizard really unmounts on close, as in App, so only the background poll can see later output.
-  describe("after Continue in background", () => {
+  describe("after the Session opens", () => {
     beforeEach(() => {
       vi.useFakeTimers({ shouldAdvanceTime: true });
     });
@@ -2541,13 +2547,17 @@ describe("SessionWizard create failures", () => {
           servedProfile="default"
           onClose={() => view.unmount()}
           onCreated={vi.fn()}
+          onOpenCreating={(id) => {
+            onOpenCreating(id);
+            view.unmount();
+          }}
           onCreatedInBackground={onCreatedInBackground}
           onReopenFailure={onReopenFailure}
           prefill={{ path: "/tmp/proj", tool: "claude" }}
         />,
       );
       await launch();
-      fireEvent.click(await screen.findByText("Continue in background", undefined, { timeout: 3000 }));
+      await sessionOpens();
       expect(screen.queryByTestId("session-wizard")).toBeNull();
       return { finish: (r: unknown) => act(async () => finish(r)), onReopenFailure, onCreatedInBackground };
     };
