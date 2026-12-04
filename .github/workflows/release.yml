@@ -75,6 +75,7 @@ jobs:
       - name: Require green tests and CI on the tagged commit
         env:
           GH_TOKEN: ${{ github.token }}
+          WAIT_TIMEOUT_SECONDS: 5400
         run: bash .workflow-tools/.github/scripts/require-green-workflows.sh "$(git rev-parse "$RELEASE_REF^{commit}")"
 
   deny-advisories:
