@@ -2386,7 +2386,7 @@
         "web/src/components/session-wizard/SessionWizard.tsx",
         "web/src/components/session-wizard/LaunchFooter.tsx"
       ],
-      "notes": "A plain or group-only open preselects the last launched project, or Scratch when the last session was a scratch one; a project prefill or a prefill that asks for a project overrides it, and a name-only form never seeds it. With nothing remembered the Project chip asks for one and Launch opens the picker. A remembered project wins over a lone registered one. With a project chosen, a Structured view form's First message takes initial focus once it appears, a suggestion's always does, and otherwise the Project chip does whether or not More options is open; a name-only form focuses Title."
+      "notes": "A plain or group-only open preselects the last launched project, or Scratch when the last session was a scratch one; a project prefill or a prefill that asks for a project overrides it, and a name-only form never seeds it. With nothing remembered the Project chip asks for one and Launch opens the picker. A remembered project wins over a lone registered one. With a project chosen, a Structured view form's First message takes initial focus once it appears, a suggestion's always does, and otherwise the Project chip does whether or not More options is open; a name-only form focuses Title. Until /api/agents answers, the view is unknown: the First message holds its place, disabled, and neither the folded summary nor the View row names a view, so a Structured Agent's form never shows terminal view first."
     },
     {
       "id": "wizard.scratch-shortcut",
