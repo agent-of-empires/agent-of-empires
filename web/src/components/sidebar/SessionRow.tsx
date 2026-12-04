@@ -114,14 +114,16 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
     closeMenu();
     return true;
   };
+  // Shift+F10 or the Menu key on the row or its ⋯; handled on keydown so no contextmenu event follows.
+  const openOnMenuKey = (e: KeyboardEvent<HTMLElement>) => {
+    if (!sessionId || isDeleting || !(e.key === "ContextMenu" || (e.shiftKey && e.key === "F10"))) return false;
+    e.preventDefault();
+    const rect = e.currentTarget.getBoundingClientRect();
+    openMenuFrom(e.currentTarget, rect.left + 12, rect.bottom + 4, true);
+    return true;
+  };
   const onRowKeyDown = (e: KeyboardEvent<HTMLAnchorElement>) => {
-    if (sessionId && !isDeleting && (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10"))) {
-      e.preventDefault();
-      const rect = e.currentTarget.getBoundingClientRect();
-      openMenuFrom(e.currentTarget, rect.left + 12, rect.bottom + 4, true);
-      return;
-    }
-    if (closeOnEscape(e)) return;
+    if (openOnMenuKey(e) || closeOnEscape(e)) return;
     onSidebarArrowKey(e);
   };
   // The ⋯ sits beside the row link, not in it, so it takes the row's right-click too.
@@ -357,7 +359,8 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
             aria-label={`Actions for ${label}`}
             aria-expanded={!!menu}
             data-owns-escape
-            onKeyDown={closeOnEscape}
+            aria-keyshortcuts="Shift+F10"
+            onKeyDown={(e) => openOnMenuKey(e) || closeOnEscape(e)}
             onContextMenu={onRowContextMenu}
             onClick={(e) => {
               const rect = e.currentTarget.getBoundingClientRect();
