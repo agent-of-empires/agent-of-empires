@@ -101,9 +101,19 @@ pub(super) const UNKNOWN_ERROR_WINDOW_CONFIRMED_PRESENT: std::time::Duration =
     std::time::Duration::from_secs(30);
 
 impl Instance {
+    /// The status the Daemon reports to Clients. A live pane whose agent cannot report status
+    /// reads Running; the stored status stays Unknown so hooks and transitions never see it.
+    pub fn shown_status(&self) -> Status {
+        if self.is_live_without_detection() {
+            Status::Running
+        } else {
+            self.status
+        }
+    }
+
     /// Unknown on a live pane whose agent cannot report status, such as a shell or a custom
-    /// agent with neither `agent_detect_as` nor status rules. Clients show it as running.
-    pub fn is_live_without_detection(&self) -> bool {
+    /// agent with neither `agent_detect_as` nor status rules.
+    fn is_live_without_detection(&self) -> bool {
         if self.status != Status::Unknown {
             return false;
         }
@@ -168,12 +178,12 @@ mod tests {
     }
 
     #[test]
-    fn only_an_agent_without_detection_reads_unknown_as_live() {
+    fn only_an_agent_without_detection_shows_unknown_as_running() {
         let cases = [
-            ("my-shell", "", Status::Unknown, true),
-            ("my-shell", "", Status::Idle, false),
-            ("my-shell", "claude", Status::Unknown, false),
-            ("claude", "", Status::Unknown, false),
+            ("my-shell", "", Status::Unknown, Status::Running),
+            ("my-shell", "", Status::Idle, Status::Idle),
+            ("my-shell", "claude", Status::Unknown, Status::Unknown),
+            ("claude", "", Status::Unknown, Status::Unknown),
         ];
         for (tool, detect_as, status, want) in cases {
             let mut inst = Instance::new("s", "/tmp");
@@ -181,11 +191,14 @@ mod tests {
             inst.tool = tool.into();
             inst.detect_as = detect_as.into();
             inst.status = status;
+            assert_eq!(inst.shown_status(), want, "{tool} {detect_as:?} {status:?}");
+            let row = crate::server::api::sessions::session_response_from_instance(&inst);
             assert_eq!(
-                inst.is_live_without_detection(),
-                want,
+                row.status,
+                want.wire_str(),
                 "{tool} {detect_as:?} {status:?}"
             );
+            assert_eq!(inst.status, status);
         }
     }
 }
