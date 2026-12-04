@@ -1,0 +1,18 @@
+name: Smoke PR (temporary)
+
+# Temporary: proves build-binaries.yml's smoke on all four targets before merge.
+# Removed before merge (PR #6364).
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/smoke-pr-tmp.yml
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    uses: ./.github/workflows/build-binaries.yml
+    with:
+      ref: ${{ github.event.pull_request.head.sha }}
