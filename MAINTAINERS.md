@@ -7,24 +7,20 @@
 | Daemon, session lifecycle, worktrees, process, containers, build | `runtime` | @jerome-benoit | @njbrake |
 | Hooks, agent integrations, OMP, tmux | `integrations` | @athal7 | @jerome-benoit |
 | Security, stored data, supply chain, governance | `protected` | @njbrake | @Seluj78, @jerome-benoit |
-| Releases | `release` | @njbrake | @Seluj78, @jerome-benoit |
+| Releases | `release` | @njbrake | @Seluj78 |
 
 [CODEOWNERS](.github/CODEOWNERS) maps paths to these `@agent-of-empires`
 teams; each auto-assigns one reviewer. Paths no area claims, such as
 `CONTRIBUTING.md`, go to the `maintainers` team. Only @njbrake and @Seluj78 cut
 [releases](docs/development/releases.md). @njbrake sets project direction.
 
-Release paths also name a backup code owner for independent review when a
-regular reviewer is the author. The release owner must approve this
-delegation. It does not delegate publishing or release environment approval.
-
 ## Merging
 
-A PR merges with green CI and valid code-owner approval for every changed
-area from someone other than the author. The `main: review` ruleset also
-requires approval of the latest reviewable push from someone other than its
-pusher. The same approval can satisfy both requirements. The author or an
-approver squash-merges the PR. No PR needs @njbrake by default.
+A PR merges with green CI and a code-owner approval: one approval, from someone
+other than its author, from each team [CODEOWNERS](.github/CODEOWNERS) assigns
+to a path the PR changes. The `main: review` ruleset enforces this by requiring
+code-owner review. The author or the approver squash-merges it. No PR needs
+@njbrake by default.
 
 @Seluj78 may self-merge a PR without approval by labeling it `self-merge`
 once the `Self-merge guard` check passes: the title is `fix:`, `test:` or
@@ -56,26 +52,22 @@ The rulesets are versioned in [`.github/rulesets/`](.github/rulesets/).
 Required checks live in `main-ci-and-queue.json` because @Seluj78 bypasses
 `main-review.json`, so checks there would be bypassed too.
 
-Protected paths require approval from the `protected` team. Release paths
-require approval from the `release` team or the backup named in
-[CODEOWNERS](.github/CODEOWNERS). Dependency manifests and lockfiles
+Protected and release paths are owned by the `protected` and `release` teams, so
+changes there need those teams' approval. Dependency manifests and lockfiles
 (`web/`, `acp-worker/` and `website/` npm files, the root `Cargo.toml` and
 `Cargo.lock`, and `flake.lock`) belong to `maintainers`, so any maintainer can
 approve a Dependabot bump. Workspace member `Cargo.toml` files stay `protected`.
 
 ## Reviewing
 
-- Keep one lead reviewer eligible to review the PR, starting with GitHub's
-  assignment. Other maintainers stay off unless asked, and comment only to flag
-  a P1.
+- One reviewer per PR: the one GitHub assigned. Other maintainers stay off
+  unless asked, and comment only to flag a P1.
 - Assign yourself when you start, so others can see the PR is taken.
-- If you cannot get to a PR, hand it off to an eligible team backup.
+- If you cannot get to a PR, re-request another team member instead of
+  letting it sit.
 - The same reviewer sees a PR through to merge.
 - A PR spanning areas gets one lead reviewer. Owners of the
   other areas it touches approve their paths only.
-- Prefer having the author push fixes. If a reviewer made the latest
-  reviewable push, obtain approval of that push from a reviewer who is neither
-  the author nor the pusher. Keep the existing reviewer push exclusions.
 
 Review with the [rubric](CONTRIBUTING.md#review-rubric).
 
