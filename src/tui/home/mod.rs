@@ -428,6 +428,8 @@ pub struct HomeView {
     pub(super) update_confirm_dialog: Option<UpdateConfirmDialog>,
     /// The one-line usage-count question on Home, answered with `+` or `-`.
     pub(super) telemetry_ask: bool,
+    /// Click targets on that line: `true` shares, `false` declines.
+    pub(super) telemetry_ask_targets: Vec<(bool, Rect)>,
     pub(super) tips_dialog: Option<super::dialogs::TipsDialog>,
     pub(super) tips_unseen: usize,
     pub(super) pending_tip_pop: Option<&'static crate::tips::Tip>,

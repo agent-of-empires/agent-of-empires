@@ -1685,16 +1685,30 @@ fn a_row_does_not_move_across_the_pinned_boundary() {
 }
 
 /// The usage-count question is a line on Home: Home keys keep acting and only a bare
-/// `+` or `-` answers it.
+/// `+` or `-`, or a click on `+ share` or `- no`, answers it.
 #[test]
 #[serial]
 fn telemetry_ask_leaves_home_keys_alone_and_only_plus_or_minus_answer_it() {
     let mut env = create_test_env_with_sessions(3);
-    for answer in ['+', '-'] {
+    for (answer, click) in [('+', false), ('-', false), ('+', true), ('-', true)] {
         env.view.ask_telemetry();
         assert!(!env.view.has_dialog(), "the question is not a dialog");
         let shown = render_home_to_string(&mut env.view, 120, 24);
         assert!(shown.contains("Share anonymous usage counts?"));
+        let labels: Vec<(bool, String)> = env
+            .view
+            .telemetry_ask_targets
+            .iter()
+            .map(|&(opt_in, rect)| {
+                let row = shown.lines().nth(rect.y as usize).unwrap();
+                let label = row.chars().skip(rect.x as usize).take(rect.width as usize);
+                (opt_in, label.collect())
+            })
+            .collect();
+        assert_eq!(
+            labels,
+            [(true, "+ share".to_string()), (false, "- no".to_string())]
+        );
 
         env.view.cursor = 0;
         assert_eq!(env.view.handle_key(key(KeyCode::Char('j')), None), None);
@@ -1703,9 +1717,45 @@ fn telemetry_ask_leaves_home_keys_alone_and_only_plus_or_minus_answer_it() {
         env.view.handle_key(ctrl, None);
         assert!(env.view.telemetry_ask, "a chord with Ctrl is not an answer");
 
-        env.view.handle_key(key(KeyCode::Char(answer)), None);
+        if click {
+            let (_, rect) = env.view.telemetry_ask_targets[usize::from(answer == '-')];
+            assert!(!env.view.handle_telemetry_ask_click(rect.x, rect.y + 1));
+            assert!(env
+                .view
+                .handle_telemetry_ask_click(rect.right() - 1, rect.y));
+        } else {
+            env.view.handle_key(key(KeyCode::Char(answer)), None);
+        }
         assert!(!env.view.telemetry_ask, "{answer} answers the question");
         let hidden = render_home_to_string(&mut env.view, 120, 24);
         assert!(!hidden.contains("Share anonymous usage counts?"));
+        assert!(env.view.telemetry_ask_targets.is_empty());
+    }
+}
+
+/// An answer given elsewhere, such as in the dashboard, hides the line on the next
+/// heartbeat, and a key or click that would override it only hides the line.
+#[tokio::test(flavor = "current_thread")]
+#[serial]
+async fn telemetry_ask_defers_to_an_answer_given_elsewhere() {
+    for via in ["heartbeat", "key", "click"] {
+        let mut env = create_test_env_with_sessions(1);
+        env.view.ask_telemetry();
+        render_home_to_string(&mut env.view, 120, 24);
+        let (_, share) = env.view.telemetry_ask_targets[0];
+        crate::session::update_app_state(|state| state.has_responded_to_telemetry = true).unwrap();
+
+        match via {
+            "heartbeat" => env.view.reload(),
+            "key" => {
+                env.view.handle_key(key(KeyCode::Char('+')), None);
+            }
+            _ => assert!(env.view.handle_telemetry_ask_click(share.x, share.y)),
+        }
+        assert!(!env.view.telemetry_ask, "{via}");
+        assert!(
+            !crate::tui::telemetry::consent_in_flight(),
+            "{via}: the earlier answer stands"
+        );
     }
 }

@@ -201,6 +201,7 @@ impl HomeView {
             dashboard_stop: None,
             update_confirm_dialog: None,
             telemetry_ask: false,
+            telemetry_ask_targets: Vec::new(),
             tips_dialog: None,
             tips_unseen,
             pending_tip_pop: None,
@@ -493,6 +494,7 @@ impl HomeView {
     /// Refresh read-only presentation metadata, retaining the last acknowledged canonical projection.
     pub fn reload(&mut self) {
         self.refresh_shortcut_bar_tip();
+        self.drop_telemetry_ask_if_answered();
         self.reload_storage_only();
     }
 

@@ -51,13 +51,16 @@ impl HomeView {
         self.telemetry_ask = true;
     }
 
-    /// Record the answer; the Daemon marks the question answered either way.
+    /// Record the answer, unless Settings or the dashboard already gave one; the Daemon
+    /// marks the question answered either way.
     pub(super) fn answer_telemetry_ask(&mut self, opt_in: bool) {
-        self.telemetry_ask = false;
-        crate::tui::telemetry::set_consent(opt_in);
+        self.drop_telemetry_ask_if_answered();
+        if std::mem::take(&mut self.telemetry_ask) {
+            crate::tui::telemetry::set_consent(opt_in);
+        }
     }
 
-    /// Settings can answer the question too, so stop asking once it has.
+    /// Settings and the dashboard can answer the question too, so stop asking once one has.
     pub(super) fn drop_telemetry_ask_if_answered(&mut self) {
         if self.telemetry_ask
             && crate::session::config::AppStateConfig::load()
