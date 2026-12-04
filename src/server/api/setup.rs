@@ -206,11 +206,11 @@ fn load_inputs(profile: &str, existing: Existing) -> SetupInputs {
 
 /// A PATH lookup, since `/api/setup` is polled; the Sandbox step probes each runtime.
 fn container_runtime_on_path() -> bool {
-    let macos = cfg!(target_os = "macos").then_some("container");
-    ["docker", "podman"]
+    use crate::session::ContainerRuntimeName::{AppleContainer, Docker, Podman};
+    [Docker, Podman, AppleContainer]
         .into_iter()
-        .chain(macos)
-        .any(|bin| which::which(bin).is_ok())
+        .filter(|runtime| *runtime != AppleContainer || cfg!(target_os = "macos"))
+        .any(|runtime| which::which(runtime.binary()).is_ok())
 }
 
 /// The Agents step lists the served Profile's Agents, so detect the same set.
