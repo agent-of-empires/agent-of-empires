@@ -247,10 +247,28 @@ pub(crate) fn install_running_codex_sandbox(
     let bin = root.join("running-container");
     std::fs::create_dir_all(&bin).unwrap();
     let runtime = bin.join("docker");
+    let mounts = config.volumes.iter().map(|mount| {
+        serde_json::json!({
+            "Type": "bind", "Source": mount.host_path,
+            "Destination": mount.container_path, "RW": !mount.read_only,
+        })
+    });
+    std::fs::write(
+        bin.join("inspect.json"),
+        serde_json::json!([{
+            "Id": format!("fixture:{name}"),
+            "State": {"Running": true},
+            "Mounts": mounts.collect::<Vec<_>>(),
+        }])
+        .to_string(),
+    )
+    .unwrap();
     std::fs::write(
         &runtime,
         format!(
             "#!/bin/sh\ncase \"$*\" in\n\
+             'container inspect {name}') cat '{inspect}' ;;\n\
+             'container inspect -f {{{{json .Config.Labels}}}} fixture:{name}') echo null ;;\n\
              'container inspect -f {{{{.State.Running}}}} {name}') echo true ;;\n\
              'container inspect -f {{{{.Id}}}} {name}') echo 'fixture:{name}' ;;\n\
              'container inspect -f {{{{.Config.WorkingDir}}}} {name}') echo '{container_workdir}' ;;\n\
@@ -260,6 +278,7 @@ pub(crate) fn install_running_codex_sandbox(
              *) exec '{}' \"$@\" ;;\n\
              esac\n",
             root.join("transport/docker").display(),
+            inspect = bin.join("inspect.json").display(),
             generation = crate::session::config::container_config::CURRENT_SANDBOX_STORE_GENERATION,
             shared = crate::containers::container_interface::SHARED_CREDENTIAL_MOUNTS_LABEL,
         ),
