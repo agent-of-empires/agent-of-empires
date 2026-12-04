@@ -875,6 +875,9 @@ mod tests {
         fn superseded() -> anyhow::Error {
             crate::session::LifecycleReservationError::Superseded.into()
         }
+        fn store_unavailable() -> anyhow::Error {
+            crate::session::NativeStoreUnavailable.into()
+        }
         fn login_required() -> anyhow::Error {
             crate::session::SandboxLoginRequired {
                 tool: "claude".into(),
@@ -969,6 +972,26 @@ mod tests {
                 Some(StatusCode::CONFLICT),
             ),
             (
+                "prepare-store-unavailable",
+                "spawn",
+                "store",
+                &rolled_back,
+                Idle,
+                0,
+                0,
+                Some(StatusCode::SERVICE_UNAVAILABLE),
+            ),
+            (
+                "prepare-store-unavailable-restart",
+                "restart",
+                "store",
+                &rolled_back,
+                Idle,
+                0,
+                0,
+                Some(StatusCode::SERVICE_UNAVAILABLE),
+            ),
+            (
                 "prepare-failed-after-stop",
                 "spawn",
                 "stop-then-fail",
@@ -1005,6 +1028,7 @@ mod tests {
                 "fail" | "stop-then-fail" => fail_next_preparation(&id, injected),
                 "superseded" => fail_next_preparation(&id, superseded),
                 "login" => fail_next_preparation(&id, login_required),
+                "store" => fail_next_preparation(&id, store_unavailable),
                 _ => {}
             }
             let (launch_state, launch_id) = (state.clone(), id.clone());
