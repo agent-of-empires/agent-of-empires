@@ -123,6 +123,8 @@ export function RowTrailingBadges({ workspace, model }: { workspace: Workspace; 
   const queuedCounts = useQueuedCounts(workspace.sessions);
   const queuedCount = queuedCounts.reduce((total, n) => total + n, 0);
   const worker = first?.view === "structured" ? first.acp_worker_state : undefined;
+  // The Daemon reports a session's first worker start as `resuming` too.
+  const starting = first?.acp_worker_start?.kind === "first_start";
   return (
     <>
       {rowTag && (
@@ -170,9 +172,13 @@ export function RowTrailingBadges({ workspace, model }: { workspace: Workspace; 
       )}
       <ContextResumeBadge availability={model.navigationSession?.context_resume} />
       {worker === "resuming" && (
-        <Chip title="Structured view worker is resuming" label="Resuming" className={`${CHIP} gap-0.5 ${AMBER}`}>
+        <Chip
+          title={starting ? "Structured view worker is starting" : "Structured view worker is resuming"}
+          label={starting ? "Starting" : "Resuming"}
+          className={`${CHIP} gap-0.5 ${AMBER}`}
+        >
           <Pulse />
-          Resuming
+          {starting ? "Starting" : "Resuming"}
         </Chip>
       )}
       {worker === "stopping" && (

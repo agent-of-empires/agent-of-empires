@@ -103,6 +103,8 @@ export interface SessionResponse {
   /** Absent on older daemons. */
   context_resume?: ContextResumeAvailability;
   acp_worker_state?: AcpWorkerState;
+  /** How the worker is coming up; present only while `acp_worker_state` is `resuming`. */
+  acp_worker_start?: { kind: "first_start" | "resume"; started_at: string };
   /** The provider rate limit the daemon has this session parked on. */
   rate_limit?: RateLimitInfo;
   rate_limit_auto_resume?: boolean;
