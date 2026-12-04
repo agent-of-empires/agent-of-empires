@@ -39,6 +39,7 @@ mod test_helpers;
 mod tool_context;
 mod tool_output;
 mod transcript_filter;
+mod turns;
 mod update_events;
 mod watchdog;
 
@@ -58,6 +59,7 @@ pub use session_sandbox::{effective_launch_env, SessionSandbox};
 pub(crate) use session_sandbox::{known_container_workdir, SandboxLayout};
 pub(crate) use spawn::host_environment_denyreason;
 pub use spawn::{ProxyFailurePolicy, ProxySpec, SpawnConfig};
+pub use turns::{CancelClaim, CancelOutcome, StopClaim, TurnProbe, TurnTracker};
 
 use crate::acp::agent_compat::ExpectedAgent;
 use crate::acp::agent_profiles;
@@ -65,7 +67,7 @@ use crate::acp::approvals::{ApprovalDecision, Nonce};
 use crate::acp::elicitations::{build_response, summarize_answers, ElicitationResolution};
 use crate::acp::event_store::AttachmentBlob;
 use crate::acp::fs_handler::{FsPolicy, SandboxPathMap};
-use crate::acp::state::{AcpSessionId, Event};
+use crate::acp::state::{AcpSessionId, Event, TurnIdentity};
 use crate::acp::terminal_handler::TerminalManager;
 use crate::daemon::PromptAttachmentKind;
 use agent_client_protocol::v1::schema::{
@@ -133,6 +135,7 @@ pub struct AcpClient {
     _prime_runtime: Option<crate::process::prime::PrimeCleanupGuard>,
     control_loss: Option<control::ControlLossHandle>,
     reattach: Option<Box<ReattachSpec>>,
+    turns: Arc<TurnTracker>,
 }
 
 /// What dialing the same runner again needs; resume sends no session/new or load.
@@ -170,6 +173,7 @@ struct SessionState {
     terminal_claim: Arc<TerminalClaim>,
     cancel_deadline: Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
     rate_limit_rejections: Arc<std::sync::Mutex<HashMap<String, i64>>>,
+    turns: Arc<TurnTracker>,
     /// Holding its write lock stalls every cancel send.
     #[cfg(test)]
     cancel_send_gate: Arc<tokio::sync::RwLock<()>>,
@@ -195,6 +199,7 @@ impl Default for SessionState {
             terminal_claim: Arc::new(TerminalClaim::new()),
             cancel_deadline: Arc::default(),
             rate_limit_rejections: Arc::default(),
+            turns: Arc::default(),
             #[cfg(test)]
             cancel_send_gate: Arc::default(),
         }
@@ -339,6 +344,7 @@ impl Launch {
             mcp_servers: self.mcp_servers,
             claude_home: self.claude_home,
             runner,
+            state: self.state.clone(),
             cancellation: self.cancellation.clone(),
             shutdown: shutdown.clone(),
         };
@@ -357,6 +363,7 @@ impl Launch {
             _prime_runtime: None,
             control_loss: None,
             reattach: None,
+            turns: self.state.turns.clone(),
         };
         (client, ready_rx)
     }
@@ -381,6 +388,7 @@ impl AcpClient {
             _prime_runtime: None,
             control_loss: None,
             reattach: None,
+            turns: Arc::default(),
         };
         (client, event_tx)
     }
@@ -471,6 +479,18 @@ impl AcpClient {
         Self::fake(session_id, Some(cmd_tx)).0
     }
 
+    /// Every named cancel fails its runner write.
+    #[cfg(test)]
+    pub fn fake_for_test_cancel_write_fails(
+        session_id: AcpSessionId,
+    ) -> (Self, mpsc::Sender<Event>) {
+        Self::fake_with_consumer(session_id, |cmd| {
+            if let ClientCmd::Cancel { respond_to, .. } = cmd {
+                let _ = respond_to.send(Err(AcpError::NotRunning));
+            }
+        })
+    }
+
     /// Flags whether `session/delete` was issued, answering it immediately
     /// (#1710).
     #[cfg(test)]
@@ -522,7 +542,10 @@ impl AcpClient {
                         .push(steer::first_text_block(&input.blocks));
                     "prompt"
                 }
-                ClientCmd::Cancel => "cancel",
+                ClientCmd::Cancel { respond_to, .. } => {
+                    let _ = respond_to.send(Ok(CancelOutcome::Requested));
+                    "cancel"
+                }
                 ClientCmd::CancelChild { .. } => "cancel_child",
                 ClientCmd::ForceStop => "force_stop",
                 ClientCmd::SetMode(_) => "set_mode",
@@ -599,6 +622,7 @@ impl AcpClient {
         }
         let state = Arc::<SessionState>::default();
         state.pin_fs_roots(&config.cwd, &config.additional_dirs);
+        state.turns.set_generation(config.generation);
         let sandbox = match &config.sandbox_info {
             // Resolving the workdir touches git2 and may shell out to docker.
             Some(info) => {
@@ -777,7 +801,6 @@ impl AcpClient {
         let control_loss = control.loss_handle();
         let runner = RunnerLink {
             control,
-            state: launch.state.clone(),
             prompt_in_flight,
         };
         let (mut client, ready_rx) = launch.start(events, transport, None, Some(runner));
@@ -843,6 +866,9 @@ impl AcpClient {
     ) -> Result<Self, AcpError> {
         // The binary name keeps the compatibility gate active on reattach; an
         // unknown agent maps to `Other` anyway.
+        if let Some(lease) = &launch_lease {
+            spec.state.turns.set_generation(lease.epoch());
+        }
         let install_binary = crate::acp::AgentRegistry::with_defaults()
             .get(&spec.agent_key)
             .map(|agent| agent.command.clone())
@@ -984,9 +1010,26 @@ impl AcpClient {
         .await
     }
 
-    /// Best-effort `session/cancel`; Ok even with no turn in flight.
-    pub async fn cancel_prompt(&self) -> Result<(), AcpError> {
-        self.send_cmd(ClientCmd::Cancel).await
+    /// Best-effort `session/cancel`; Ok even with no turn in flight. With
+    /// `expect`, only that turn is cancelled and any other is `Stale`, which
+    /// needs the connection's reply. Without it the cancel is fire-and-forget
+    /// and reports `Requested` once enqueued.
+    pub async fn cancel_prompt(
+        &self,
+        expect: Option<TurnIdentity>,
+    ) -> Result<CancelOutcome, AcpError> {
+        let (respond_to, outcome) = oneshot::channel();
+        self.send_cmd(ClientCmd::Cancel { expect, respond_to })
+            .await?;
+        if expect.is_none() {
+            return Ok(CancelOutcome::Requested);
+        }
+        outcome.await.map_err(|_| AcpError::AgentExited)?
+    }
+
+    /// The live turn of this worker, for conditional stops.
+    pub fn turns(&self) -> &Arc<TurnTracker> {
+        &self.turns
     }
 
     /// Cancel one subagent's work without ending the root turn. False when the
