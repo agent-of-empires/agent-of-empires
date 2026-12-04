@@ -652,6 +652,9 @@ impl Instance {
         );
 
         if container.is_running()? {
+            if acp_workspace_guard {
+                self.ensure_container_mounts_project(&container)?;
+            }
             if self.sandbox_store_generation >= container_config::CURRENT_SANDBOX_STORE_GENERATION
                 && container.sandbox_store_generation_matches()? == Some(false)
             {
@@ -737,11 +740,7 @@ impl Instance {
                     container.remove(false)?;
                 } else {
                     if acp_workspace_guard {
-                        if let Some(inspected) = container.inspect()? {
-                            self.ensure_mount_source_is_project(
-                                self.inspected_workspace_source(&container, &inspected),
-                            )?;
-                        }
+                        self.ensure_container_mounts_project(&container)?;
                     }
                     container_config::place_shadowed_credential_mountpoints(&config);
                     checkpoint()?;
@@ -1785,6 +1784,16 @@ impl Instance {
         launch_config: &crate::session::LaunchConfig,
     ) -> Result<()> {
         self.ensure_mount_source_is_project(self.planned_workspace_source(launch_config)?)
+    }
+
+    /// A reused container keeps its own mounts, so those are what must be the project.
+    fn ensure_container_mounts_project(&self, container: &DockerContainer) -> Result<()> {
+        if let Some(inspected) = container.inspect()? {
+            self.ensure_mount_source_is_project(
+                self.inspected_workspace_source(container, &inspected),
+            )?;
+        }
+        Ok(())
     }
 
     /// Where an existing container mounts the workspace, at the workdir it runs with.

@@ -1129,6 +1129,73 @@ esac
     #[tokio::test]
     #[serial_test::serial]
     #[serial_test::serial(hook_base)]
+    async fn a_structured_launch_checks_a_running_containers_bind_before_reusing_it() {
+        // (structured, bind is the project, accepted)
+        for (structured, compatible, accepted) in [
+            (true, false, false),
+            (true, true, true),
+            (false, false, true),
+        ] {
+            let _app = crate::session::test_support::isolate_app_dir();
+            crate::session::config::update_config(|config| {
+                config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+            })
+            .unwrap();
+            let (runtime, _path) = construction_runtime();
+            let project = runtime.path().join("project");
+            std::fs::create_dir(&project).unwrap();
+            let mut instance = construction_instance(&project);
+            let _hooks = ConstructionHookCleanup(instance.id.clone());
+            let name = instance
+                .sandbox_info
+                .as_ref()
+                .unwrap()
+                .container_name
+                .clone();
+            seed_running_resource(runtime.path(), "old", &name);
+            let source = if compatible {
+                project.to_string_lossy().into_owned()
+            } else {
+                "/nonexistent/elsewhere".into()
+            };
+            std::fs::write(
+                runtime.path().join("resources/old/mounts"),
+                format!(
+                    r#"[{{"Type":"bind","Source":"{source}","Destination":"/workspace/project","RW":true}}]"#
+                ),
+            )
+            .unwrap();
+            let (_state, store) = native(&instance).await;
+            if !structured {
+                instance.view = crate::session::View::Terminal;
+            }
+            let result = tokio::task::spawn_blocking(move || {
+                instance
+                    .ensure_container_with_hook_in(
+                        &*store,
+                        &tokio_util::sync::CancellationToken::new(),
+                        None,
+                        Instance::mint_before_start_env,
+                    )
+                    .map(|(_, created)| created)
+            })
+            .await
+            .unwrap();
+            let label = format!("structured={structured} compatible={compatible}");
+            if accepted {
+                assert!(!result.expect(&label), "{label}: reused, not created");
+            } else {
+                let error = result.expect_err(&label).to_string();
+                assert!(error.contains("extra_volumes"), "{label}: {error}");
+            }
+            assert!(runtime.path().join("resources/old").exists(), "{label}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
     async fn unpublished_sandbox_cleanup_preserves_resource_ownership() {
         for case in ["created", "reused", "replacement", "gone", "cleanup-fails"] {
             let _app = crate::session::test_support::isolate_app_dir();
