@@ -53,6 +53,8 @@ function signIn(about: ServerAbout | null): string {
 }
 
 export function AccessStep({ status, about, schema, values, onSaveField }: Props) {
+  const origin = window.location.origin;
+  const tunnel = status.access.tunnel_url;
   return (
     <>
       <Section title="Notifications">
@@ -72,9 +74,13 @@ export function AccessStep({ status, about, schema, values, onSaveField }: Props
       </Section>
       <Section title="Access">
         <p className="text-sm text-text-secondary">
-          You're on{" "}
-          <span className="font-mono text-text-primary">{status.access.tunnel_url ?? window.location.origin}</span>
+          You're on <span className="font-mono text-text-primary">{origin}</span>
           {signIn(about)}.{" "}
+          {tunnel && tunnel !== origin && (
+            <>
+              Remotely it's at <span className="font-mono text-text-primary">{tunnel}</span>.{" "}
+            </>
+          )}
           <a
             href="https://www.agent-of-empires.com/guides/web-dashboard/"
             target="_blank"
