@@ -1350,6 +1350,7 @@ mod tests {
                     before_start_env: Vec::new(),
                     before_start_hook_env: Vec::new(),
                     container_workdir: None,
+                    workspace_root_identity: None,
                 });
             }
             let name = crate::tmux::Session::generate_name(&inst.id, &inst.title);
