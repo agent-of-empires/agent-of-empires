@@ -149,7 +149,7 @@ test("wizard starts a one-repo workspace from the setting, and attaching does no
   await wizard.getByTestId("wizard-project-row").click();
   await wizard.getByRole("option").filter({ hasText: "backend" }).click();
   await showMoreOptions(page);
-  await wizard.getByPlaceholder("Auto-generated if empty").fill("solo");
+  await wizard.locator("#wizard-title").fill("solo");
   await wizard.getByRole("switch", { name: "Create a worktree" }).click();
   const summary = wizard.getByRole("button", { name: "Configure worktree" });
   await expect(summary).toContainText("workspace");

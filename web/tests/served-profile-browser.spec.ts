@@ -254,7 +254,7 @@ for (const origin of ["session", "profiles"] as const) {
     for (const route of held.splice(0)) await failRead(page, route);
     await w.getByRole("button", { name: "Retry server profile" }).click();
     await expect(w.getByRole("button", { name: /Launch session/ })).toBeEnabled();
-    await expect(w.getByPlaceholder("Auto-generated if empty")).toHaveValue("rename-dirty-title");
+    await expect(w.locator("#wizard-title")).toHaveValue("rename-dirty-title");
     await expect(w.getByRole("switch", { name: "Yolo mode" })).toHaveAttribute("aria-checked", "true");
     await openPanel(page, "Project");
     await w.getByRole("button", { name: "Recent", exact: true }).click();

@@ -80,7 +80,7 @@ export async function selectAgent(page: Page, name: string | RegExp) {
 
 export async function setTitle(page: Page, title: string) {
   await showMoreOptions(page);
-  await wizard(page).getByPlaceholder("Auto-generated if empty").fill(title);
+  await wizard(page).locator("#wizard-title").fill(title);
 }
 
 export async function launch(page: Page) {
