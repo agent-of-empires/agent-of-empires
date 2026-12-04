@@ -403,7 +403,14 @@ impl Instance {
         ) || self.is_archived()
             || self.is_structured()
             || self.is_trashed();
+        let held = prior.is_some() || self.agent_mode.is_some();
+        let read_none = matches!(evidence, ModeEvidence::Read { label: None, .. });
         self.agent_mode = settle_agent_mode(unread, prior, evidence);
+        if held && self.agent_mode.is_none() && !read_none {
+            // A mode dropped without a read that showed none: the next poll must capture again,
+            // or it would skip and leave the mode absent on an unchanged screen.
+            self.detection.activity = None;
+        }
     }
 
     pub(super) fn update_status_with_metadata_inner(
@@ -414,13 +421,7 @@ impl Instance {
         let prior = self.agent_mode.take();
         let had_mode = prior.is_some();
         let evidence = self.poll_screen(metadata, resolved_name, had_mode);
-        let read_none = matches!(evidence, ModeEvidence::Read { label: None, .. });
         self.settle_mode(prior, evidence);
-        if had_mode && self.agent_mode.is_none() && !read_none {
-            // A mode dropped without a read that showed none: the next poll must capture again,
-            // or it would skip and leave the mode absent on an unchanged screen.
-            self.detection.activity = None;
-        }
     }
 
     /// One poll, returning what it saw of the screen the mode is read from.
@@ -1674,6 +1675,24 @@ provider_versions = ["^18"]
                 "{case}: the same screen is read again"
             );
         }
+
+        // A tick that reads no screen drops the mode and the reusable capture, so the next poll at
+        // the same activity reads the mode back instead of skipping.
+        settle(&mut inst);
+        inst.settle_mode(None, ModeEvidence::Unread);
+        assert_eq!(
+            inst.detection.activity, None,
+            "a dropped mode leaves no reusable capture"
+        );
+        poll(&mut inst, &claude);
+        assert_eq!(
+            (
+                inst.detection.rule == Some("screen_unchanged"),
+                inst.agent_mode.as_deref()
+            ),
+            (false, Some("auto mode on")),
+            "after a tick drop: the same screen is read again"
+        );
 
         // An unreachable tmux keeps the status and the capture, and so the mode.
         settle(&mut inst);

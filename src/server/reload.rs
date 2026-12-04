@@ -1586,6 +1586,8 @@ pub(super) fn merge_loaded_rows(
             let prior_last_accessed = prior.last_accessed_at;
             let prior_idle_entered = prior.idle_entered_at;
             let prior_captured_at = prior.detection.captured_at;
+            let prior_activity = prior.detection.activity;
+            let prior_mode = prior.agent_mode.clone();
             let prior_generation = prior.lifecycle_generation;
             if matches!(status_source, StatusSource::TmuxApplied) && !row.is_structured() {
                 merge_process_runtime_fields(prior, &mut row);
@@ -1609,6 +1611,12 @@ pub(super) fn merge_loaded_rows(
                     row.status = prior_status;
                     row.idle_entered_at = prior_idle_entered;
                     row.detection.captured_at = prior_captured_at;
+                    // The merge settled the mode on the disk row's status; settle it on the one kept.
+                    row.detection.activity = prior_activity;
+                    row.settle_mode(
+                        prior_mode,
+                        crate::session::ModeEvidence::Kept { pane: None },
+                    );
                 }
             }
             row.last_accessed_at = prior_last_accessed.max(row.last_accessed_at);
@@ -3000,8 +3008,8 @@ mod tests {
         }
     }
 
-    /// A tick that decides a row without reading its screen leaves it no mode; one that can't
-    /// reach tmux keeps it, as it keeps the status.
+    /// A tick that decides a row without reading its screen leaves it no mode and no reusable
+    /// capture; one that can't reach tmux keeps both, as it keeps the status.
     #[test]
     fn a_tick_that_reads_no_screen_drops_the_carried_agent_mode() {
         let sandboxed = |row: &mut Instance| {
@@ -3068,6 +3076,7 @@ mod tests {
             row.lifecycle_generation = 4;
             edit(&mut row);
             row.agent_mode = Some("auto mode on".into());
+            row.detection.activity = Some(7);
             let mut prev = std::collections::HashMap::from([(row.id.clone(), status)]);
             let tracking =
                 std::collections::HashMap::from([(row.id.clone(), PriorTickTracking::of(&row))]);
@@ -3095,7 +3104,54 @@ mod tests {
                 None,
                 &health,
             );
-            assert_eq!(row.agent_mode.as_deref(), want, "{case}");
+            assert_eq!(
+                (row.agent_mode.as_deref(), row.detection.activity),
+                (want, want.map(|_| 7)),
+                "{case}"
+            );
+        }
+    }
+
+    /// A DiskOnly reload settles the mode on the status it keeps: the live row's for the same
+    /// launch, the disk row's for a newer one.
+    #[test]
+    fn a_disk_only_reload_settles_the_mode_on_the_status_it_keeps() {
+        for (case, disk_generation, want) in [
+            (
+                "same launch, disk says Stopped",
+                4,
+                (Status::Running, Some("auto mode on"), Some(123)),
+            ),
+            ("newer launch, Stopped", 5, (Status::Stopped, None, None)),
+        ] {
+            let mut live = Instance::new("mode-merge", "/tmp/mode-merge");
+            live.status = Status::Running;
+            live.lifecycle_generation = 4;
+            live.agent_mode = Some("auto mode on".into());
+            live.detection.activity = Some(123);
+            live.detection.captured_at = Some(456);
+            let mut disk = live.clone();
+            disk.status = Status::Stopped;
+            disk.lifecycle_generation = disk_generation;
+            disk.agent_mode = None;
+            disk.detection = Default::default();
+            let mut current = vec![live];
+            merge_loaded_rows(
+                &mut current,
+                vec![disk],
+                StatusSource::DiskOnly,
+                &Default::default(),
+            );
+            let row = &current[0];
+            assert_eq!(
+                (
+                    row.status,
+                    row.agent_mode.as_deref(),
+                    row.detection.activity
+                ),
+                want,
+                "{case}"
+            );
         }
     }
 
