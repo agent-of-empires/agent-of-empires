@@ -89,13 +89,13 @@ describe("SessionWizard last-project memory", () => {
     ["leaves the choice open with two projects", null, ["/src/app", "/src/api"], "Project: Choose a project"],
     ["keeps a remembered Scratch over the only project", "scratch", ["/src/app"], "Project: Scratch"],
     ["keeps the last launched project over the only project", "/tmp/remembered", ["/src/app"], "Project: remembered"],
-  ])("%s", async (_label, stored, paths, chip) => {
+  ])("%s", async (_label, stored, paths, row) => {
     if (stored) localStorage.setItem(PROJECT_KEY, stored);
     fetchProjects.mockResolvedValue(paths.map(project));
     const { getByTestId } = renderWizard();
     await waitFor(() => expect(fetchSettings).toHaveBeenCalled());
     await act(async () => {});
-    expect(getByTestId("wizard-project-row").textContent).toBe(chip);
+    expect(getByTestId("wizard-project-row").textContent).toBe(row);
   });
 
   it.each<[string, Record<string, unknown>, boolean]>([
@@ -165,14 +165,14 @@ describe("SessionWizard last-project memory", () => {
   it.each<[string, WizardPrefill, string]>([
     ["a project prefill", { path: "/tmp/other", tool: "claude" }, "Project: other"],
     ["a prefill that asks for a project", { initialTab: "recent" }, "Project: Choose a project"],
-  ])("a remembered Scratch yields to %s", (_label, prefill, chip) => {
+  ])("a remembered Scratch yields to %s", (_label, prefill, row) => {
     localStorage.setItem(PROJECT_KEY, "scratch");
     const { getByTestId } = renderWizard(prefill);
-    expect(getByTestId("wizard-project-row").textContent).toBe(chip);
+    expect(getByTestId("wizard-project-row").textContent).toBe(row);
   });
 
   it.each(["click", "shortcut"])(
-    "with no project the chip asks for one, and Launch (%s) opens the picker instead of sending",
+    "with no project the row asks for one, and Launch (%s) opens the picker instead of sending",
     async (how) => {
       // Not an absolute path, so nothing is seeded.
       localStorage.setItem(PROJECT_KEY, "not a path");
@@ -203,21 +203,21 @@ describe("SessionWizard last-project memory", () => {
       window.matchMedia = matchMedia;
     });
 
-    const projectChip = () => screen.getByTestId("wizard-project-row");
+    const projectRow = () => screen.getByTestId("wizard-project-row");
     const labelled = (label: string) => () => screen.getByLabelText(label);
     const remember = () => localStorage.setItem(PROJECT_KEY, "/tmp/remembered");
     const structured = [{ name: "claude", display_name: "claude", installed: true, acp_capable: true }];
     it.each<[string, () => void, WizardPrefill | undefined, boolean, unknown[], () => HTMLElement]>([
-      ["a remembered project, Terminal only", remember, undefined, false, [], projectChip],
+      ["a remembered project, Terminal only", remember, undefined, false, [], projectRow],
       ["a remembered project, Structured", remember, undefined, false, structured, labelled("First message")],
-      ["no project, Structured", () => {}, undefined, false, structured, projectChip],
+      ["no project, Structured", () => {}, undefined, false, structured, projectRow],
       [
         "More options open",
         () => localStorage.setItem("aoe-new-session-more-options", "1"),
         undefined,
         false,
         [],
-        projectChip,
+        projectRow,
       ],
       [
         "a suggestion's prompt",
