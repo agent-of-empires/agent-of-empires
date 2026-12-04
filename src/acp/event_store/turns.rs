@@ -2145,31 +2145,104 @@ mod tests {
         assert_eq!(replayed.workflow_runs, live.workflow_runs);
     }
 
+    /// Restarting a shell erases the finish that evicted a plain shell, which
+    /// no witness covers. The kept rows would replay with that shell still
+    /// finished, so the prune must keep the whole log.
     #[test]
     fn pruning_keeps_the_task_log_when_the_pruned_log_would_diverge() {
+        use crate::acp::state::MAX_FINISHED_BACKGROUND_TASKS;
+
         let (_tmp, store) = open_store(3);
-        let events = evicted_by_a_restarted_shell();
-        let task_rows = events
-            .iter()
-            .filter(|e| {
-                matches!(
-                    e,
-                    Event::BackgroundTaskStarted { .. } | Event::BackgroundTaskFinished { .. }
-                )
-            })
-            .count();
-        record_and_fold(&store, events);
-        let kept = store
-            .replay_from("s-1", 0)
-            .iter()
-            .filter(|(_, e)| {
-                matches!(
-                    e,
-                    Event::BackgroundTaskStarted { .. } | Event::BackgroundTaskFinished { .. }
-                )
-            })
-            .count();
-        assert_eq!(kept, task_rows);
+        let mut events = evicted_by_a_restarted_shell();
+        events.truncate(3 + 2 * MAX_FINISHED_BACKGROUND_TASKS);
+        events.extend([
+            task_started("n", false),
+            task_finished("n"),
+            task_started("n", false),
+        ]);
+        events.extend((0..150).map(|_| Event::AgentMessageChunk {
+            text: "x".into(),
+            message_id: None,
+        }));
+        let is_task = |e: &Event| {
+            matches!(
+                e,
+                Event::BackgroundTaskStarted { .. } | Event::BackgroundTaskFinished { .. }
+            )
+        };
+        let task_rows = events.iter().filter(|e| is_task(e)).count();
+        let live = record_and_fold(&store, events);
+        assert!(live.background_tasks.iter().all(|t| t.task_id != "s0"));
+        let log = store.replay_from("s-1", 0);
+        assert_eq!(log.iter().filter(|(_, e)| is_task(e)).count(), task_rows);
+        let replayed = fold_log(&store);
+        assert_eq!(replayed.background_tasks, live.background_tasks);
+    }
+
+    /// A workflow-owned shell evicted by newer finishes, then one shell
+    /// finishing and restarting forever: every prune must still replay to the
+    /// live state, and the kept rows must not grow with the restarts.
+    #[test]
+    fn pruning_a_mixed_history_stays_bounded_across_restarts() {
+        let (_tmp, store) = open_store(0);
+        let mut live = empty_state();
+        let mut seq = 0;
+        let mut record = |event: Event, live: &mut crate::acp::state::AcpState| {
+            seq += 1;
+            store.record("s-1", seq, &event).unwrap();
+            live.apply_event(seq, event).unwrap();
+            seq
+        };
+        let mut events = vec![
+            Event::BackgroundTaskStarted {
+                task_id: "w".into(),
+                tool_call_id: Some("call-1".into()),
+                description: None,
+                workflow: Some(WorkflowLaunch {
+                    run_id: "run-1".into(),
+                    name: "drafts".into(),
+                    summary: None,
+                    transcript_dir: String::new(),
+                }),
+                started_at: None,
+            },
+            task_started("w", false),
+            task_finished("w"),
+        ];
+        for i in 0..crate::acp::state::MAX_FINISHED_BACKGROUND_TASKS {
+            events.push(task_started(&format!("s{i}"), false));
+            events.push(task_finished(&format!("s{i}")));
+        }
+        for event in events {
+            record(event, &mut live);
+        }
+        assert!(live.background_tasks.iter().all(|t| t.task_id != "w"));
+
+        let task_rows = |store: &EventStore| {
+            store
+                .replay_from("s-1", 0)
+                .iter()
+                .filter(|(_, e)| {
+                    matches!(
+                        e,
+                        Event::BackgroundTaskStarted { .. } | Event::BackgroundTaskFinished { .. }
+                    )
+                })
+                .count()
+        };
+        let mut counts = Vec::new();
+        for _ in 0..30 {
+            record(task_started("s3", false), &mut live);
+            record(task_finished("s3"), &mut live);
+            let last = record(task_started("s3", false), &mut live);
+            super::super::prune_background_tasks(&store.conn(), &store.schema, "s-1", last as i64)
+                .unwrap();
+            let replayed = fold_log(&store);
+            assert_eq!(replayed.background_tasks, live.background_tasks);
+            assert_eq!(replayed.workflow_runs, live.workflow_runs);
+            counts.push(task_rows(&store));
+        }
+        assert_eq!(counts[9], counts[29], "kept rows grew: {counts:?}");
     }
 
     /// A second shell start on a reused id before any finish must not lose the
