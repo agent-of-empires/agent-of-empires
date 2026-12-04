@@ -839,6 +839,7 @@ pub(crate) mod test_daemon {
                 protocol_version: crate::daemon::RUNTIME_PROTOCOL_VERSION,
                 app_version: None,
                 cli_creation: true,
+                cli_set_base_selection: false,
                 epoch: "epoch".into(),
                 namespace: "ns".into(),
                 tmux_socket: None,

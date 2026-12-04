@@ -1135,6 +1135,11 @@ impl Instance {
         self.sandbox_launch = prepared.sandbox_launch.take();
         if let Some(execution) = prepared.execution.take() {
             let attested = self.attested_claude_store_route(&execution);
+            let container_cwd = execution
+                .inputs
+                .container
+                .is_some()
+                .then(|| execution.inputs.cwd.to_string_lossy().into_owned());
             self.active_execution = Some(ActiveExecution {
                 launch_id: execution.inputs.launch_id,
                 binding: execution.binding.clone(),
@@ -1142,6 +1147,7 @@ impl Instance {
                     .capture
                     .or_else(|| omp_capture_metadata.cloned().map(CaptureContext::Omp)),
                 container: execution.inputs.container,
+                container_cwd: container_cwd.clone(),
             });
 
             debug_assert!(
@@ -1180,7 +1186,10 @@ impl Instance {
                         transcript_path: None,
                     });
                 if matches!(prepared.expected_conversation.intent, ResumeIntent::Default)
-                    && super::execution::transcript_confirms_reserved_claude_conversation(&binding)
+                    && super::execution::transcript_confirms_reserved_claude_conversation(
+                        &binding,
+                        container_cwd.as_deref(),
+                    )
                 {
                     binding.provenance = ConversationProvenance::Observed;
                 }

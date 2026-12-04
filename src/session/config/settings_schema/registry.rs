@@ -317,6 +317,7 @@ mod tests {
                 "web.auto_open_diff_pane",
                 "web.auto_open_plugin_panes",
                 "web.auto_open_terminal_pane",
+                "web.mobile_key_bar",
             ]
         );
         assert!(paths_where(|d| d.web_only && d.tui_only).is_empty());
@@ -330,19 +331,28 @@ mod tests {
     }
 
     #[test]
-    fn web_tab_fields_are_web_panels() {
-        // SettingsView relocates only `web` fields to the Panels tab.
+    fn web_tab_fields_are_web_fields_on_a_relocating_tab() {
+        // SettingsView relocates only `web` fields, and only to the Panels and Terminal tabs.
         let tabbed = paths_where(|d| d.web_tab.is_some());
         assert!(!tabbed.is_empty(), "no field carries web_tab");
         for d in schema_ref().iter().filter(|d| d.web_tab.is_some()) {
             assert_eq!(d.section, "web", "{}", d.path());
-            assert_eq!(d.web_tab.as_deref(), Some("panels"), "{}", d.path());
+            assert!(
+                matches!(d.web_tab.as_deref(), Some("panels" | "terminal")),
+                "{}",
+                d.path()
+            );
         }
         assert!(served_row("web.notify_on_wake_fire")
             .as_object()
             .unwrap()
             .get("web_tab")
             .is_none());
+        assert_eq!(
+            served_row("web.mobile_key_bar")["web_tab"],
+            "terminal",
+            "Key bar renders on the Terminal tab"
+        );
     }
 
     #[test]

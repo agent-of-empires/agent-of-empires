@@ -1170,6 +1170,20 @@ pub struct Instance {
     pub(crate) file_watch: Option<std::sync::Arc<crate::file_watch::FileWatchService>>,
 }
 
+impl aoe_daemon_client::SessionRef for Instance {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn title(&self) -> &str {
+        &self.title
+    }
+
+    fn project_path(&self) -> &str {
+        &self.project_path
+    }
+}
+
 impl Instance {
     pub(crate) fn record_failed_purge(&mut self, forced: bool) {
         self.failed_purge = self.trashed_at.zip(self.trash_lifecycle_id.as_ref()).map(
