@@ -690,7 +690,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
           typed={typedLine}
           onOpen={openKeyboard}
           onClose={closeKeyboard}
-          onCompose={keyRowShown && webSettings.mobileToolbarKeys.includes("compose") ? undefined : openCompose}
+          onCompose={webSettings.mobileToolbarKeys.includes("compose") ? undefined : openCompose}
           bottomEdge={!keyRowShown}
         />
       )}
@@ -702,6 +702,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
           sendData={sendToolbarKeys}
           sendPaste={sendToolbarPaste}
           onCompose={openCompose}
+          secretPrompt={typedLine.masked}
           inputElRef={inputRef}
           keyboardOpen={inputFocused}
           compact={!keyboardOpen && !inputFocused}

@@ -29,6 +29,7 @@ function renderToolbar(
     inputEl?: HTMLTextAreaElement | null;
     keyboardOpen?: boolean;
     compact?: boolean;
+    secretPrompt?: boolean;
   } = {},
 ) {
   const sendData = vi.fn<(data: string) => boolean>(() => true);
@@ -41,6 +42,7 @@ function renderToolbar(
       sendData={sendData}
       sendPaste={sendPaste}
       onCompose={onCompose}
+      secretPrompt={opts.secretPrompt}
       inputElRef={{ current: opts.inputEl ?? null }}
       keyboardOpen={opts.keyboardOpen ?? false}
       compact={opts.compact ?? false}
@@ -66,6 +68,14 @@ describe("MobileTerminalToolbar keys", () => {
     expect(screen.getAllByRole("button").map((b) => b.getAttribute("aria-label"))).toEqual(["Enter", "Escape"]);
     cleanup();
     expect(renderToolbar({ keys: [] }).container.firstChild).toBeNull();
+  });
+
+  it("disables the Compose key at a password prompt", () => {
+    const { onCompose } = renderToolbar({ keys: ["compose"], secretPrompt: true });
+    const compose = screen.getByRole("button", { name: "Compose" });
+    expect(compose).toHaveProperty("disabled", true);
+    fireEvent.click(compose);
+    expect(onCompose).not.toHaveBeenCalled();
   });
 
   it("ends the compact row with Enter unless the row already has it or is full", () => {
