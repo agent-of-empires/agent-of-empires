@@ -775,11 +775,12 @@ describe("SessionWizard rows", () => {
     renderWizard({});
     fireEvent.click(screen.getByTestId("wizard-project-row"));
     fireEvent.click((await screen.findByText("/tmp/proj")).closest("button")!);
-    expect(screen.getByTestId("wizard-project-row").textContent).toBe("Project: proj");
+    // The exact names browser locators use, so the label's flex item can't add a space before the colon.
+    expect(screen.getByRole("button", { name: "Project: proj" })).toBe(screen.getByTestId("wizard-project-row"));
     expect(screen.getByTestId("wizard-project-row").title).toBe("/tmp/proj");
     // Two labelled rows, Project before Agent, not chips of one choice.
     const agent = screen.getByTestId("wizard-agent-row");
-    expect(agent.textContent).toMatch(/^Agent: /);
+    expect(screen.getByRole("button", { name: "Agent: claude" })).toBe(agent);
     expect(
       screen.getByTestId("wizard-project-row").compareDocumentPosition(agent) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
@@ -2862,7 +2863,9 @@ describe("SessionWizard initial prompt", () => {
     localStorage.setItem("aoe-new-session-last-project", "/other/last");
     const prepared = { title: "Fix it", initial_prompt: "do it", project: null } as unknown as SuggestionPrepared;
     renderWizard(toWizardPrefill(prepared, { label: "GitHub", title: "Fix it", url: "" }));
-    expect(screen.getByTestId("wizard-project-row").textContent).toBe("Project: Choose a project");
+    expect(screen.getByRole("button", { name: "Project: Choose a project" })).toBe(
+      screen.getByTestId("wizard-project-row"),
+    );
     expect((screen.getByLabelText("First message") as HTMLTextAreaElement).value).toBe("do it");
   });
 
