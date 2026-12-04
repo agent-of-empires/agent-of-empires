@@ -3803,7 +3803,7 @@ export interface SetupStep {
   required: boolean;
   /** Set up: a setting differs from its default wherever it was set, or the defaults were confirmed here. */
   configured: boolean;
-  /** The user kept this optional step's defaults in the wizard. */
+  /** Configured only because the user kept this optional step's defaults in the wizard. */
   confirmed: boolean;
   skipped: boolean;
 }
