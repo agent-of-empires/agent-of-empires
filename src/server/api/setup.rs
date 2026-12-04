@@ -93,7 +93,7 @@ pub struct SetupStep {
     pub required: bool,
     /// Set up, from config or by keeping the defaults in the wizard.
     pub configured: bool,
-    /// The user kept this optional step's defaults in the wizard.
+    /// Configured only because the user kept this optional step's defaults in the wizard.
     pub confirmed: bool,
     pub skipped: bool,
 }
@@ -129,11 +129,12 @@ fn build_steps(inputs: &SetupInputs, app: &AppStateConfig) -> Vec<SetupStep> {
         .filter(|(key, _)| step_applies(key, inputs, app))
         .map(|(key, required)| {
             // A required step is only ever done by being configured.
-            let confirmed = !required && confirmed.contains(key);
+            let from_config = step_configured(key, inputs);
+            let confirmed = !required && !from_config && confirmed.contains(key);
             SetupStep {
                 key: key.to_string(),
                 required: *required,
-                configured: confirmed || step_configured(key, inputs),
+                configured: confirmed || from_config,
                 confirmed,
                 skipped: skipped.contains(key),
             }
@@ -529,6 +530,24 @@ mod tests {
             .map(|s| s.key)
             .collect();
         assert_eq!(configured, ["sandbox"]);
+
+        // A Project registered after Next on an empty Project step is not a kept default.
+        let app = AppStateConfig {
+            setup_confirmed_steps: vec!["project".into()],
+            ..Default::default()
+        };
+        let project = |inputs: &SetupInputs| {
+            let step = build_steps(inputs, &app)
+                .into_iter()
+                .find(|s| s.key == "project");
+            step.map(|s| (s.configured, s.confirmed))
+        };
+        assert_eq!(project(&inputs("")), Some((true, true)));
+        let with_repo = SetupInputs {
+            project_exists: true,
+            ..inputs("")
+        };
+        assert_eq!(project(&with_repo), Some((true, false)));
     }
 
     #[test]
