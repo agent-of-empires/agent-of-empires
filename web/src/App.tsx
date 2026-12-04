@@ -3303,6 +3303,7 @@ function AppContent({
                     onUnpinProject={projectsReady ? handleUnpinProject : undefined}
                     onEditProjectSettings={handleEditProjectSettings}
                     savedProjects={sidebar.savedProjects}
+                    projects={projects}
                     onAddProject={handleAddProject}
                     onEditProject={handleEditProject}
                     onRemoveProject={handleRemoveProject}
