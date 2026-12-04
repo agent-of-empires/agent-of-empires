@@ -11,12 +11,16 @@ const UNAVAILABLE_DETAIL: Record<ContextResumeUnavailableReason, string> = {
   no_target: "no resume target has been captured",
 };
 
-// An agent that never resumes, or a session with nothing to resume yet, is not news.
-const QUIET: ReadonlySet<string> = new Set<ContextResumeUnavailableReason>(["agent_unsupported", "no_target"]);
-
-/** The `ctx:no` badge's title, or null when the row gets no badge. */
-export function contextResumeBadgeTitle(availability: ContextResumeAvailability | undefined): string | null {
-  if (availability?.state !== "unavailable" || QUIET.has(availability.reason)) return null;
+/**
+ * The `ctx:no` badge's title, or null when the row gets no badge. An agent that never resumes, or a Structured session
+ * with no ACP session yet, is not news; a terminal row reports `no_target` only once stopped without a captured target.
+ */
+export function contextResumeBadgeTitle(
+  availability: ContextResumeAvailability | undefined,
+  structured: boolean,
+): string | null {
+  if (availability?.state !== "unavailable") return null;
+  if (availability.reason === "agent_unsupported" || (structured && availability.reason === "no_target")) return null;
   const detail = UNAVAILABLE_DETAIL[availability.reason];
   return detail ? `Context resume unavailable: ${detail}` : "Context resume unavailable";
 }
