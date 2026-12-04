@@ -63,9 +63,9 @@ const RESUME_PROBE_POLL: std::time::Duration = std::time::Duration::from_millis(
 /// restart path's latency, not in agent responsiveness afterward.
 const RESUME_PROBE_POST_SHELL_GRACE: std::time::Duration = std::time::Duration::from_millis(2000);
 
-/// How long a sandboxed resume is watched for its agent dying. Its pane runs `docker exec`,
-/// never a shell, so the post-shell grace would start with the pane, before the agent in the
-/// container has read its session id.
+/// How long a sandboxed resume is watched for its agent dying, when its screen can read idle. Its
+/// pane runs `docker exec`, never a shell, so the post-shell grace would start with the pane,
+/// before the agent in the container has read its session id.
 const RESUME_PROBE_CONTAINER_MAX: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl Instance {
@@ -201,7 +201,8 @@ impl Instance {
     }
 
     /// `Dead` when the pane dies before the agent's screen reads idle by its manifest, else
-    /// `Alive` once it does or `max` passes. `None` for an agent without a manifest.
+    /// `Alive` once it does or `max` passes. `None` when the screen cannot read idle, since the
+    /// watch could then end only at `max`.
     fn probe_until_idle(
         &self,
         max: std::time::Duration,
@@ -702,11 +703,10 @@ impl Instance {
     /// through `fail_reserved_launch`, which tears the corpse down and records
     /// the pane's own message on the session. See #3399.
     ///
-    /// Latency: the same window a resume attempt pays (~2s to settle, 3s max),
-    /// on the two launch shapes that can carry a doomed id. A brand-new
-    /// session never reaches here.
+    /// Latency: the same window a resume attempt pays, sandboxed included, on the two launch
+    /// shapes that can carry a doomed id. A brand-new session never reaches here.
     fn probe_pinned_fresh_launch(&mut self, sid: &str) -> Result<()> {
-        let probe = self.probe_settle(RESUME_PROBE_MAX, RESUME_PROBE_POLL);
+        let probe = self.probe_resume(self.is_sandboxed());
         if matches!(probe, Ok(ProbeResult::Alive)) {
             return Ok(());
         }
@@ -1322,15 +1322,30 @@ mod tests {
         const LIVES: &str = "exec cat";
         const PROMPT: &str = "printf '%s\\n%s\\n%s\\n' ──────── '❯ ' ────────; exec cat";
         // (script, sandboxed, end the agent once the probe is past the host grace, want, whether the
-        // probe accepted an idle screen rather than waiting out its deadline)
-        for (script, sandboxed, end_past_grace, want, read_idle) in [
-            (LIVES, true, true, ProbeResult::Dead, false),
-            (LIVES, false, false, ProbeResult::Alive, false),
-            (PROMPT, true, false, ProbeResult::Alive, true),
+        // probe accepted an idle screen rather than waiting out its deadline, a pinned fresh launch)
+        for (script, sandboxed, end_past_grace, want, read_idle, pinned) in [
+            (LIVES, true, true, ProbeResult::Dead, false, false),
+            (LIVES, false, false, ProbeResult::Alive, false, false),
+            (PROMPT, true, false, ProbeResult::Alive, true, false),
+            (LIVES, true, true, ProbeResult::Dead, false, true),
         ] {
             READ_IDLE.with(|seen| seen.set(false));
             let mut inst = Instance::new("probe-idle", "/tmp");
             inst.tool = "claude".to_string();
+            if pinned {
+                inst.sandbox_info = Some(crate::session::SandboxInfo {
+                    provider: None,
+                    enabled: true,
+                    container_id: None,
+                    image: "alpine".to_string(),
+                    container_name: "probe-idle".to_string(),
+                    extra_env: None,
+                    custom_instruction: None,
+                    before_start_env: Vec::new(),
+                    before_start_hook_env: Vec::new(),
+                    container_workdir: None,
+                });
+            }
             let name = crate::tmux::Session::generate_name(&inst.id, &inst.title);
             let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(name.clone());
             let mut args: Vec<String> = ["new-session", "-d", "-s", &name, "-x", "80", "-y", "24"]
@@ -1359,10 +1374,17 @@ mod tests {
                 });
                 PAST_GRACE_OBSERVER.with(|slot| *slot.borrow_mut() = Some(observer));
             }
+            let probed = if pinned {
+                match inst.probe_pinned_fresh_launch("11111111-2222-3333-4444-555555555555") {
+                    Ok(()) => ProbeResult::Alive,
+                    Err(_) => ProbeResult::Dead,
+                }
+            } else {
+                inst.probe_resume(sandboxed).unwrap()
+            };
             assert_eq!(
-                inst.probe_resume(sandboxed).unwrap(),
-                want,
-                "{script} sandboxed={sandboxed}"
+                probed, want,
+                "{script} sandboxed={sandboxed} pinned={pinned}"
             );
             assert_eq!(
                 ended.get(),
@@ -1376,6 +1398,78 @@ mod tests {
             );
             PAST_GRACE_OBSERVER.with(|slot| slot.borrow_mut().take());
         }
+    }
+
+    /// The container watch runs only for an agent whose screen can read idle; for any other it
+    /// could end only at its deadline. Deadline zero, so a watch polls once and nothing is timed.
+    #[test]
+    #[serial]
+    fn a_sandboxed_resume_is_watched_only_where_its_screen_can_read_idle() {
+        if !crate::tmux::is_tmux_available() {
+            return;
+        }
+        let _app = crate::session::test_support::isolate_app_dir();
+        const CONFIGURED: &str = "configured-rules-probe";
+        let _rules = crate::tmux::status_rules::ProfileRegistryGuard::take(CONFIGURED);
+        let mut config = crate::session::Config::default();
+        config
+            .agents
+            .entry("claude".to_string())
+            .or_default()
+            .status_rules = vec![crate::session::config::StatusRule {
+            status: crate::agents::HookStatus::Running,
+            contains: Some("never-on-screen".to_string()),
+            regex: None,
+        }];
+        crate::tmux::status_rules::install_from_config(CONFIGURED, &config);
+        // (tool, profile, watched)
+        let rows = [
+            ("antigravity", "", false),
+            ("copilot", "", false),
+            ("droid", "", false),
+            ("gemini", "", false),
+            ("omp", "", false),
+            ("opencode", "", false),
+            ("pi", "", false),
+            ("qwen", "", false),
+            ("vibe", "", false),
+            ("claude", CONFIGURED, false),
+            ("claude", "", true),
+            ("codex", "", true),
+            ("cursor", "", true),
+            ("hermes", "", true),
+        ];
+        let mut wrong = Vec::new();
+        for (tool, profile, watched) in rows {
+            READ_IDLE.with(|seen| seen.set(false));
+            let mut inst = Instance::new("probe-idle", "/tmp");
+            inst.tool = tool.to_string();
+            inst.source_profile = profile.to_string();
+            let name = crate::tmux::Session::generate_name(&inst.id, &inst.title);
+            let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(name.clone());
+            let mut args: Vec<String> = ["new-session", "-d", "-s", &name, "-x", "80", "-y", "24"]
+                .map(String::from)
+                .into();
+            args.extend(["sh".to_string(), "-c".to_string(), "exec cat".to_string()]);
+            crate::tmux::utils::append_pane_base_index_args(&mut args, &name);
+            crate::tmux::utils::append_remain_on_exit_args(&mut args, &name);
+            assert!(crate::tmux::tmux_command()
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+            crate::tmux::refresh_session_cache();
+            let probe = inst
+                .probe_until_idle(std::time::Duration::ZERO, RESUME_PROBE_POLL)
+                .map(|probe| probe.unwrap());
+            let read_idle = READ_IDLE.with(std::cell::Cell::get);
+            if probe.is_some() != watched || read_idle {
+                wrong.push(format!(
+                    "{tool} {profile:?}: {probe:?}, read idle {read_idle}"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "wrongly watched: {wrong:#?}");
     }
 
     type PostShellCallback = Box<dyn FnOnce(&crate::tmux::Session)>;

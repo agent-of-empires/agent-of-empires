@@ -1464,8 +1464,9 @@ impl NativeLaunchInputs {
 }
 
 /// A launch with an id reads `session_id.<id>`, the leaf its writer names: the execution's, else
-/// the id a sandboxed launch without one exported as its marker. The plain leaf answers only when
-/// that one is missing; a launch clears the plain leaf before it starts, so an older hook wrote it.
+/// the id a sandboxed launch without one exported as its marker. With no execution, the plain leaf
+/// answers when that leaf yields no usable id (missing, invalid or stale); a launch clears the
+/// plain leaf before it starts, so an older hook wrote it.
 pub(super) fn hook_session_observation(
     instance_id: &str,
     active_execution: Option<&ActiveExecution>,
