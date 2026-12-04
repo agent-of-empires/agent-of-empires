@@ -6893,6 +6893,18 @@
       "notes": "A Session waiting for you gets an amber-tinted, semibold row whose name ends ', waiting for you'; its phone line keeps only the branch. Its group's header counts Waiting Sessions in an amber pill, visible when collapsed, while the red pill counts the rest of attention. #6427."
     },
     {
+      "id": "sidebar.row-actions",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": [
+        "tests/sidebar-row-actions.spec.ts",
+        "src/components/__tests__/SessionRowTriage.test.tsx",
+        "src/lib/__tests__/sessionRowChrome.test.ts"
+      ],
+      "components": ["web/src/components/sidebar/SessionRow.tsx", "web/src/lib/sessionRowChrome.ts"],
+      "notes": "A desktop Session row has a ⋯ ('Actions for <title>'), shown on hover, on focus and always on the open row, that opens the row's right-click menu; Shift+F10 or the ContextMenu key on a focused row opens it too, and closing returns focus to whichever opened it. The row stays lit while the pointer is on its ⋯. #6425."
+    },
+    {
       "id": "acp.queued-strip-edit-hint",
       "kind": "mocked-playwright",
       "risk": "low",
