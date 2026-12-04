@@ -6,7 +6,9 @@ use crate::server::api::{api_error, find_instance};
 
 use super::*;
 
-/// Serializes installs process-wide: `npm install -g` shares one global prefix.
+/// Serializes the Daemon's installs: `install-agent`'s `npm install -g` into one global prefix,
+/// and `install_adapter`'s Node download and `npm ci`. Each of those is bounded by
+/// `INSTALL_TIMEOUT`, so a stalled registry cannot hold the lock.
 static INSTALL_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
     std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
@@ -43,6 +45,25 @@ pub struct InstallAgentResponse {
     pub recovered_sessions: usize,
 }
 
+fn install_timed_out(message: &str) -> Response {
+    api_error(StatusCode::GATEWAY_TIMEOUT, "install_timeout", message)
+}
+
+/// The refusal for a failed `adapters::install`; a timeout is one the form offers to retry.
+fn adapter_install_failure(e: crate::acp::adapters::AdapterError) -> Response {
+    match e {
+        crate::acp::adapters::AdapterError::NpmTimedOut(limit) => install_timed_out(&format!(
+            "`npm ci` did not finish within {}s.",
+            limit.as_secs()
+        )),
+        e => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "install_failed",
+            format!("{e}. npm's output is in the aoe log (`aoe logs`)."),
+        ),
+    }
+}
+
 /// Run a bounded install command; `kill_on_drop` reaps it on timeout.
 async fn run_install(
     mut command: tokio::process::Command,
@@ -56,11 +77,7 @@ async fn run_install(
             start_error.0,
             format!("{}: {e}", start_error.1),
         )),
-        Err(_) => Err(api_error(
-            StatusCode::GATEWAY_TIMEOUT,
-            "install_timeout",
-            timeout_message,
-        )),
+        Err(_) => Err(install_timed_out(timeout_message)),
     }
 }
 
@@ -413,16 +430,25 @@ pub async fn install_adapter(
         Ok(node) => node,
         Err(
             crate::acp::node::NodeError::NoNode(_) | crate::acp::node::NodeError::TooOld { .. },
-        ) => match crate::acp::node::download(&app_dir).await {
-            Ok(node) => node,
-            Err(e) => {
-                return api_error(
-                    StatusCode::BAD_GATEWAY,
-                    "node_download_failed",
-                    format!("Couldn't download Node: {e}"),
-                );
+        ) => {
+            match tokio::time::timeout(INSTALL_TIMEOUT, crate::acp::node::download(&app_dir)).await
+            {
+                Ok(Ok(node)) => node,
+                Ok(Err(e)) => {
+                    return api_error(
+                        StatusCode::BAD_GATEWAY,
+                        "node_download_failed",
+                        format!("Couldn't download Node: {e}"),
+                    );
+                }
+                Err(_) => {
+                    return install_timed_out(&format!(
+                        "Downloading Node did not finish within {}s.",
+                        INSTALL_TIMEOUT.as_secs()
+                    ));
+                }
             }
-        },
+        }
         Err(e) => {
             return api_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -432,18 +458,13 @@ pub async fn install_adapter(
         }
     };
     let dir = app_dir.clone();
-    let installed =
-        tokio::task::spawn_blocking(move || crate::acp::adapters::install(&dir, &node, adapter))
-            .await;
+    let installed = tokio::task::spawn_blocking(move || {
+        crate::acp::adapters::install(&dir, &node, adapter, Some(INSTALL_TIMEOUT))
+    })
+    .await;
     match installed {
         Ok(Ok(())) => {}
-        Ok(Err(e)) => {
-            return api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "install_failed",
-                format!("{e}. npm's output is in the aoe log (`aoe logs`)."),
-            );
-        }
+        Ok(Err(e)) => return adapter_install_failure(e),
         Err(e) => {
             return api_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -512,6 +533,32 @@ mod tests {
                 .unwrap();
             let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(body["error"], code, "{agent}");
+        }
+    }
+
+    /// A timed-out `npm ci` is a retryable `install_timeout`; any other failure stays `install_failed`.
+    #[tokio::test]
+    async fn adapter_install_failures_tell_a_timeout_apart() {
+        use crate::acp::adapters::AdapterError;
+        for (error, status, code) in [
+            (
+                AdapterError::NpmTimedOut(INSTALL_TIMEOUT),
+                StatusCode::GATEWAY_TIMEOUT,
+                "install_timeout",
+            ),
+            (
+                AdapterError::NpmFailed("exit status: 1".into()),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "install_failed",
+            ),
+        ] {
+            let resp = adapter_install_failure(error);
+            assert_eq!(resp.status(), status, "{code}");
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 16)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["error"], code);
         }
     }
 
