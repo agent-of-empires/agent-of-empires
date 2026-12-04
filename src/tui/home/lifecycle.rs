@@ -200,7 +200,7 @@ impl HomeView {
             dashboard_launch: None,
             dashboard_stop: None,
             update_confirm_dialog: None,
-            telemetry_consent_dialog: None,
+            telemetry_ask: false,
             tips_dialog: None,
             tips_unseen,
             pending_tip_pop: None,

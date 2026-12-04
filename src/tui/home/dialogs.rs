@@ -45,9 +45,26 @@ impl HomeView {
         self.changelog_dialog = Some(ChangelogDialog::new(from_version));
     }
 
-    pub fn show_telemetry_consent(&mut self) {
-        tracing::info!(target: "tui.dialog", dialog = "telemetry_consent", "opening");
-        self.telemetry_consent_dialog = Some(crate::tui::dialogs::TelemetryConsentDialog::new());
+    /// Show the usage-count question as a line on Home; it never takes keys Home binds.
+    pub fn ask_telemetry(&mut self) {
+        tracing::info!(target: "tui.dialog", dialog = "telemetry_ask", "opening");
+        self.telemetry_ask = true;
+    }
+
+    /// Record the answer; the Daemon marks the question answered either way.
+    pub(super) fn answer_telemetry_ask(&mut self, opt_in: bool) {
+        self.telemetry_ask = false;
+        crate::tui::telemetry::set_consent(opt_in);
+    }
+
+    /// Settings can answer the question too, so stop asking once it has.
+    pub(super) fn drop_telemetry_ask_if_answered(&mut self) {
+        if self.telemetry_ask
+            && crate::session::config::AppStateConfig::load()
+                .is_ok_and(|state| state.has_responded_to_telemetry)
+        {
+            self.telemetry_ask = false;
+        }
     }
 
     /// Show the profile picker for the profiles in the latest Daemon snapshot.
