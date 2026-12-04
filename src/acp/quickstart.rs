@@ -23,6 +23,10 @@ pub const OTARI_SUPPORT_URL: &str = "https://discord.gg/4gf3zXrQUc";
 /// An `AOE_AGENT_MODEL` value that routes the bundled agent through Otari.
 pub const OTARI_MODEL_EXAMPLE: &str = "openai-compatible:anthropic/claude-fable-5";
 
+/// The legacy name of `claude` in the ACP registry. It is offered by its own
+/// name, so it only takes the default when nothing else is permitted.
+const CLAUDE_CODE_ALIAS: &str = "claude-code";
+
 /// The bundled agent cannot start a turn here (missing, or its Node is too old)
 /// and no install is permitted, so a detected agent takes the default.
 const FALLBACK_NO_BUNDLE: &str =
@@ -145,16 +149,35 @@ pub fn agent_allowed(config: &AcpConfig, agent: &str) -> bool {
 /// may replace.
 pub fn plan(detection: &Detection, config: &AcpConfig, install_allowed: bool) -> Plan {
     // An agent the operator does not permit is never suggested: the supervisor
-    // would refuse the saved default at launch.
-    let alternatives: Vec<String> = detection
+    // would refuse the saved default at launch. `claude-code` is the legacy name
+    // of `claude`, which is offered on its own name here; it only falls back in
+    // when `[acp] allowed_agents` permits nothing else, so a machine whose only
+    // permitted agent is the alias still gets a default instead of a refusal.
+    let permitted = |name: &&String| agent_allowed(config, name);
+    let mut alternatives: Vec<String> = detection
         .present_agents
         .iter()
-        .filter(|name| name.as_str() != BUNDLED_AGENT && name.as_str() != "claude-code")
-        .filter(|name| agent_allowed(config, name))
+        .filter(|name| name.as_str() != BUNDLED_AGENT && name.as_str() != CLAUDE_CODE_ALIAS)
+        .filter(permitted)
         .cloned()
         .collect();
+    if alternatives.is_empty() {
+        alternatives = detection
+            .present_agents
+            .iter()
+            .filter(|name| name.as_str() == CLAUDE_CODE_ALIAS)
+            .filter(permitted)
+            .cloned()
+            .collect();
+    }
 
     let (agent, bundled, fallback, not_allowed) = match configured_agent(config) {
+        // A saved default the operator forbids is still named, so a refusal can
+        // report it, but nothing may be written or installed from this plan: the
+        // supervisor would refuse the saved default at launch.
+        Some(existing) if !agent_allowed(config, existing) => {
+            (existing.to_string(), existing == BUNDLED_AGENT, None, true)
+        }
         Some(existing) => {
             let bundled = existing == BUNDLED_AGENT;
             (existing.to_string(), bundled, None, false)
@@ -279,6 +302,12 @@ pub struct Applied {
     pub structured_view: bool,
     /// `acp.acp_defaults.<bundled>.model`, when it was written.
     pub model: Option<String>,
+    /// The model the bundled agent runs with once this write landed, whether it
+    /// was set here or was already configured. A caller printing a session
+    /// command reads this instead of the config it read before the write, which
+    /// a concurrent change would make stale.
+    #[serde(default)]
+    pub effective_model: Option<String>,
 }
 
 impl Applied {
@@ -309,6 +338,11 @@ pub fn apply(config: &mut AcpConfig, plan: &Plan, explicit: bool) -> Applied {
             .model = Some(model.clone());
         applied.model = Some(model);
     }
+    applied.effective_model = config
+        .acp_defaults
+        .get(BUNDLED_AGENT)
+        .and_then(|defaults| defaults.model.clone())
+        .filter(|model| !model.trim().is_empty());
     applied
 }
 
@@ -477,21 +511,47 @@ mod tests {
             None
         );
 
-        // A saved default is the user's choice, so it is kept even when the
-        // policy would refuse it at launch: setup does not rewrite it.
-        let saved = plan(
-            &detection,
-            &AcpConfig {
-                restrict_agents: true,
-                allowed_agents: vec!["claude".to_string()],
-                default_agent: Some("codex".to_string()),
-                ..AcpConfig::default()
-            },
-            false,
-        );
+        // A saved default is the user's choice, so it is named and never
+        // rewritten, but a policy that would refuse it at launch cannot be the
+        // target either: setup reports the refusal instead of installing or
+        // saving around it.
+        let forbidden = AcpConfig {
+            restrict_agents: true,
+            allowed_agents: vec!["claude".to_string()],
+            default_agent: Some("codex".to_string()),
+            ..AcpConfig::default()
+        };
+        // `install_allowed` says a missing adapter could be installed: a refused
+        // target still installs nothing.
+        let saved = plan(&detection, &forbidden, true);
         assert_eq!(saved.agent, "codex");
-        assert!(!saved.not_allowed);
+        assert!(saved.not_allowed);
+        assert_eq!(saved.install, None);
         assert_eq!(saved.alternatives, vec!["claude"]);
+        assert_eq!(changes(&forbidden, &saved, false).default_agent, None);
+        assert_eq!(changes(&forbidden, &saved, true).default_agent, None);
+    }
+
+    /// `claude-code` is the legacy name of `claude`, which is offered on its own
+    /// name. A machine whose policy permits only the alias still gets a default
+    /// rather than a refusal.
+    #[test]
+    fn a_sole_permitted_alias_takes_the_default() {
+        let restricted = AcpConfig {
+            restrict_agents: true,
+            allowed_agents: vec![CLAUDE_CODE_ALIAS.to_string()],
+            ..AcpConfig::default()
+        };
+        let both = detection(&["claude", CLAUDE_CODE_ALIAS], false, true);
+        let alias = plan(&both, &restricted, false);
+        assert_eq!(alias.agent, CLAUDE_CODE_ALIAS);
+        assert!(!alias.bundled);
+        assert!(!alias.not_allowed);
+        assert_eq!(alias.alternatives, vec![CLAUDE_CODE_ALIAS]);
+
+        // The alias does not shadow `claude` when both are permitted.
+        let open = AcpConfig::default();
+        assert_eq!(plan(&both, &open, false).alternatives, vec!["claude"]);
     }
 
     #[test]

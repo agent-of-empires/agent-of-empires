@@ -1466,6 +1466,9 @@ impl App {
             needs_full_refresh |= self.home.try_clear_recovered_reload_dialog();
             needs_full_refresh |= self.home.poll_live_send_takeover();
             needs_full_refresh |= self.home.try_present_shortcut_bar_tip();
+            // The wizard's ACP default seeds the first session only once the
+            // Daemon has confirmed the write.
+            needs_full_refresh |= self.home.take_intro_acp_save();
 
             if last_heartbeat.elapsed() >= HEARTBEAT_INTERVAL {
                 crate::session::write_tui_heartbeat();

@@ -199,6 +199,15 @@ pub(super) enum CreationConfirmation {
     Canonical(crate::daemon::SessionResponse),
 }
 
+/// One wizard save the Daemon has not answered yet, and the agent the first
+/// session is seeded with once it does.
+pub(super) struct IntroAcpSave {
+    pub(super) agent: String,
+    /// The task's result, filled in when it finishes so the tick loop can read it
+    /// without awaiting.
+    pub(super) outcome: std::sync::Arc<std::sync::Mutex<Option<Result<(), String>>>>,
+}
+
 /// What the wizard submitted, kept so a creation refused by its `on_create` hook can be sent
 /// again without re-filling the form.
 #[derive(Clone)]
@@ -391,6 +400,9 @@ pub struct HomeView {
     /// terminal tool maps to the bundled agent, so the wizard's choice has to
     /// reach the session explicitly; the next creation consumes it.
     pub(super) first_session_agent: Option<String>,
+    /// The wizard's ACP default while the Daemon write is still unanswered. It
+    /// seeds `first_session_agent` only once that write landed.
+    pub(super) intro_acp_save: Option<IntroAcpSave>,
     pub(super) no_agents_dialog: Option<NoAgentsDialog>,
     pub(super) changelog_dialog: Option<ChangelogDialog>,
     pub(super) info_dialog: Option<InfoDialog>,

@@ -914,14 +914,12 @@ fn the_wizard_keeps_a_native_agent_for_the_new_session_dialog() {
         acp_gateway_credential: None,
     };
 
-    view.remember_first_session_agent(&outcome("claude"));
+    let chosen = outcome("claude");
+    view.remember_first_session_agent(chosen.acp_default_agent.as_deref());
     assert_eq!(view.first_session_agent.as_deref(), Some("claude"));
 
     // A wizard skipped before the Structured page seeds nothing.
-    view.remember_first_session_agent(&crate::tui::dialogs::IntroOutcome {
-        acp_default_agent: None,
-        ..outcome("claude")
-    });
+    view.remember_first_session_agent(None);
     assert_eq!(view.first_session_agent, None);
 }
 

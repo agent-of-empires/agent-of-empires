@@ -99,14 +99,22 @@ pub async fn run(args: SetupArgs) -> Result<()> {
         plan.install = (plan.bundled && adapter_missing && install_allowed)
             .then_some(quickstart::BUNDLED_AGENT);
         plan.fallback = None;
+        // The automatic plan's refusal is about the agent it chose, not this
+        // one; the target is validated once, below.
+        plan.not_allowed = false;
     }
-    if plan.not_allowed {
+    // `[acp] allowed_agents` is the Daemon's rule, and a plan can only judge the
+    // agent it picked. The agent this run will actually save is therefore
+    // checked once here, before the adapter install or the write: an explicit
+    // `--agent` was checked above (which also keeps the install prompt from
+    // firing), and an implicit plan arrives with the flag its own choice set.
+    if !quickstart::agent_allowed(&config.acp, &plan.agent) {
         bail!(
-            "No agent in [acp] allowed_agents is available here, so there is no \
-             default to set. Permitted: {}. Install one of them, or ask the \
-             operator to allow {agent}.",
+            "`{agent}` is not permitted by [acp] allowed_agents on this host, so \
+             there is no default to set. Permitted: {}. Install one of them, or \
+             ask the operator to allow {agent}.",
             allowed_agents(&config.acp),
-            agent = quickstart::BUNDLED_AGENT
+            agent = plan.agent
         );
     }
 
@@ -192,22 +200,17 @@ pub async fn run(args: SetupArgs) -> Result<()> {
 
     println!();
     // The bundled agent's default model routes straight to Anthropic, so its
-    // session line pins a gateway model id. A model the write just set, or one
-    // the config already pinned, is the one to print: copying the line must not
-    // override the selection the setup preserved. Pinning is per session, since
-    // the Daemon forwards only allowlisted provider variables, so an exported
-    // AOE_AGENT_MODEL would be dropped.
+    // session line pins a gateway model id. Pinning is per session, since the
+    // Daemon forwards only allowlisted provider variables, so an exported
+    // AOE_AGENT_MODEL would be dropped. The model comes from the Daemon's answer
+    // rather than from the config read above: that read predates the write, so it
+    // could pin a value the Daemon has since replaced, and it is empty when the
+    // write failed.
     let own_gateway =
         plan.bundled && detection.gateway_credential == Some(GatewayCredential::Gateway) && !otari;
-    let configured_model = config
-        .acp
-        .acp_defaults
-        .get(quickstart::BUNDLED_AGENT)
-        .and_then(|defaults| defaults.model.clone())
-        .filter(|model| !model.trim().is_empty());
     let session_model = plan
         .bundled
-        .then(|| applied.model.clone().or(configured_model))
+        .then(|| applied.effective_model.clone())
         .flatten();
     let otari_pending = otari && session_model.as_deref() == Some(quickstart::OTARI_MODEL_EXAMPLE);
     if plan.bundled && otari_pending {
@@ -273,7 +276,17 @@ fn session_command(agent: &str, bundled: bool, model: Option<&str>, own_gateway:
         None if own_gateway => "openai-compatible:<vendor>/<model>".to_string(),
         None => quickstart::OTARI_MODEL_EXAMPLE.to_string(),
     };
-    format!("aoe add . --agent {agent} --structured-view --model {model}")
+    format!(
+        "aoe add . --agent {agent} --structured-view --model {}",
+        shell_word(&model)
+    )
+}
+
+/// The printed shell word for `value`: single-quoted, so a configured model id
+/// reaches `aoe` as one argument even when it contains whitespace, and so the
+/// `<vendor>/<model>` placeholder stays a placeholder rather than a redirection.
+fn shell_word(value: &str) -> String {
+    format!("'{}'", value.replace('\'', r"'\''"))
 }
 
 /// The permitted agent keys, for a refusal message.
@@ -429,14 +442,26 @@ mod tests {
     }
 
     /// The printed session line carries the model the config actually holds, so
-    /// copying it cannot override a selection setup preserved.
+    /// copying it cannot override a selection setup preserved. The model is one
+    /// quoted shell word: a saved value with whitespace no longer splits, and the
+    /// `<vendor>/<model>` placeholder is not a redirection.
     #[test]
     fn the_session_line_keeps_the_configured_model() {
         let saved = "openai-compatible:moonshotai/kimi-k3.1-pro";
         assert_eq!(
             session_command(quickstart::BUNDLED_AGENT, true, Some(saved), false),
             format!(
-                "aoe add . --agent {} --structured-view --model {saved}",
+                "aoe add . --agent {} --structured-view --model '{saved}'",
+                quickstart::BUNDLED_AGENT
+            )
+        );
+        // Whitespace and an embedded quote survive as a single argument.
+        let spaced = "openai-compatible:vendor/a model with 'quotes'";
+        assert_eq!(
+            session_command(quickstart::BUNDLED_AGENT, true, Some(spaced), false),
+            format!(
+                "aoe add . --agent {} --structured-view --model \
+                 'openai-compatible:vendor/a model with '\\''quotes'\\'''",
                 quickstart::BUNDLED_AGENT
             )
         );
@@ -445,7 +470,8 @@ mod tests {
         assert_eq!(
             session_command(quickstart::BUNDLED_AGENT, true, None, true),
             format!(
-                "aoe add . --agent {} --structured-view --model openai-compatible:<vendor>/<model>",
+                "aoe add . --agent {} --structured-view \
+                 --model 'openai-compatible:<vendor>/<model>'",
                 quickstart::BUNDLED_AGENT
             )
         );
@@ -454,7 +480,7 @@ mod tests {
         assert_eq!(
             session_command(quickstart::BUNDLED_AGENT, true, None, false),
             format!(
-                "aoe add . --agent {} --structured-view --model {}",
+                "aoe add . --agent {} --structured-view --model '{}'",
                 quickstart::BUNDLED_AGENT,
                 quickstart::OTARI_MODEL_EXAMPLE
             )

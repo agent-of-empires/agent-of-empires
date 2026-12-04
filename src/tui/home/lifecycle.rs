@@ -173,6 +173,7 @@ impl HomeView {
             pending_intro_theme: None,
             no_agents_dialog: None,
             first_session_agent: None,
+            intro_acp_save: None,
             changelog_dialog: None,
             info_dialog: None,
             pending_indeterminate_resolution: None,

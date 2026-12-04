@@ -92,8 +92,8 @@ impl HomeView {
     /// Hold the wizard's agent as the new-session dialog's default tool, native
     /// or bundled. The dialog's tool list decides whether it can be honoured, so
     /// seeding it here cannot offer something the dialog lacks.
-    pub(super) fn remember_first_session_agent(&mut self, outcome: &IntroOutcome) {
-        self.first_session_agent = outcome.acp_default_agent.clone();
+    pub(super) fn remember_first_session_agent(&mut self, agent: Option<&str>) {
+        self.first_session_agent = agent.map(str::to_string);
     }
 }
 
@@ -127,69 +127,125 @@ fn same_row(a: &Item, b: &Item) -> bool {
     }
 }
 
-/// Persist the first-run intro picks. The theme and attach mode are local
-/// presentation preferences; the ACP default and the telemetry answer go to the
-/// Daemon, which owns the config it reads (ADR 0004). Failures are logged and
-/// swallowed so a write hiccup cannot block startup.
-fn apply_intro_outcome(outcome: &IntroOutcome) {
-    if let Some(opt_in) = outcome.telemetry_opt_in {
-        crate::tui::telemetry::set_consent(opt_in);
-    }
-    if let Some(agent) = &outcome.acp_default_agent {
-        save_intro_acp_default(agent.clone(), outcome.acp_gateway_credential);
-    }
-    if outcome.final_theme.is_none() && outcome.final_attach_mode.is_none() {
-        return;
-    }
-    let result = update_config(|config| {
-        if let Some(theme) = &outcome.final_theme {
-            config.theme.name = theme.clone();
+impl HomeView {
+    /// Persist the first-run intro picks. The theme and attach mode are local
+    /// presentation preferences; the ACP default and the telemetry answer go to
+    /// the Daemon, which owns the config it reads (ADR 0004). A local write
+    /// hiccup cannot block startup, so those are only logged; the ACP default is
+    /// the pick a later action depends on, so its failure is reported instead.
+    fn apply_intro_outcome(&mut self, outcome: &IntroOutcome) {
+        if let Some(opt_in) = outcome.telemetry_opt_in {
+            crate::tui::telemetry::set_consent(opt_in);
         }
-        if let Some(mode) = outcome.final_attach_mode {
-            config.session.default_attach_mode = mode;
+        if let Some(agent) = &outcome.acp_default_agent {
+            self.save_intro_acp_default(agent.clone(), outcome.acp_gateway_credential);
         }
-    });
-    if let Err(e) = result {
-        tracing::warn!(target: "tui.input", "Failed to persist intro outcome: {e}");
-    }
-}
-
-/// Save the wizard's Structured-view default where the Daemon reads it. The
-/// choice is explicit: the page preselects the saved default, so a different
-/// row is the user asking for that default. The Daemon applies the same
-/// `[acp] allowed_agents` and model rules `aoe setup` sends it.
-fn save_intro_acp_default(
-    agent: String,
-    gateway_credential: Option<crate::acp::quickstart::GatewayCredential>,
-) {
-    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-        return;
-    };
-    runtime.spawn(async move {
-        let body = serde_json::json!({
-            "agent": agent,
-            "explicit": true,
-            "gateway_credential": gateway_credential,
+        if outcome.final_theme.is_none() && outcome.final_attach_mode.is_none() {
+            return;
+        }
+        let result = update_config(|config| {
+            if let Some(theme) = &outcome.final_theme {
+                config.theme.name = theme.clone();
+            }
+            if let Some(mode) = outcome.final_attach_mode {
+                config.session.default_attach_mode = mode;
+            }
         });
-        let saved = async {
-            let endpoint = crate::acp::client::locate_daemon()
-                .await
-                .map_err(|e| e.to_string())?;
-            crate::acp::client::HttpClient::new(endpoint)
-                .map_err(|e| e.to_string())?
-                .mutate(reqwest::Method::POST, "/api/acp/quickstart", Some(body))
-                .await
-                .map(drop)
-                .map_err(|e| e.to_string())
+        if let Err(e) = result {
+            tracing::warn!(target: "tui.input", "Failed to persist intro outcome: {e}");
         }
-        .await;
-        if let Err(error) = saved {
-            tracing::warn!(
-                target: "tui.input",
-                "Failed to persist the wizard's ACP default: {error}"
-            );
+    }
+
+    /// Save the wizard's Structured-view default where the Daemon reads it. The
+    /// choice is explicit: the page preselects the saved default, so a different
+    /// row is the user asking for that default. The Daemon applies the same
+    /// `[acp] allowed_agents` and model rules `aoe setup` sends it.
+    ///
+    /// The agent is held here rather than seeded into the new-session dialog: a
+    /// creation that raced this write would submit no model override, resolve
+    /// the defaults it replaces, and launch the bundled adapter on its direct
+    /// provider instead of the gateway the wizard configured.
+    /// [`Self::take_intro_acp_save`] seeds it once the write has landed.
+    fn save_intro_acp_default(
+        &mut self,
+        agent: String,
+        gateway_credential: Option<crate::acp::quickstart::GatewayCredential>,
+    ) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            // No runtime means no write to wait for, so nothing may seed the
+            // first session either.
+            self.report_intro_acp_failure("the Daemon could not be reached".to_string());
+            return;
+        };
+        let seed = agent.clone();
+        let outcome = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let slot = std::sync::Arc::clone(&outcome);
+        runtime.spawn(async move {
+            let body = serde_json::json!({
+                "agent": agent,
+                "explicit": true,
+                "gateway_credential": gateway_credential,
+            });
+            let saved = async {
+                let endpoint = crate::acp::client::locate_daemon()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                crate::acp::client::HttpClient::new(endpoint)
+                    .map_err(|e| e.to_string())?
+                    .mutate(reqwest::Method::POST, "/api/acp/quickstart", Some(body))
+                    .await
+                    .map(drop)
+                    .map_err(|e| e.to_string())
+            }
+            .await;
+            if let Err(error) = &saved {
+                tracing::warn!(
+                    target: "tui.input",
+                    "Failed to persist the wizard's ACP default: {error}"
+                );
+            }
+            *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(saved);
+        });
+        self.intro_acp_save = Some(super::IntroAcpSave {
+            agent: seed,
+            outcome,
+        });
+    }
+
+    /// The wizard save's answer, once the Daemon gives it. A saved default is
+    /// what enables the first-session seed; a failed one is shown and the seed
+    /// stays off, so the new-session dialog never claims a default the config
+    /// does not hold. Returns whether anything changed for the renderer.
+    pub(in crate::tui) fn take_intro_acp_save(&mut self) -> bool {
+        let answered = self.intro_acp_save.as_ref().and_then(|save| {
+            save.outcome
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+        });
+        let Some(answered) = answered else {
+            return false;
+        };
+        let agent = self.intro_acp_save.take().map(|save| save.agent);
+        match answered {
+            Ok(()) => self.remember_first_session_agent(agent.as_deref()),
+            Err(error) => self.report_intro_acp_failure(error),
         }
-    });
+        true
+    }
+
+    /// Report a wizard ACP write that did not land. The wizard page it came from
+    /// is already closed, so the failure has to surface where the user can act.
+    fn report_intro_acp_failure(&mut self, error: String) {
+        self.info_dialog = Some(InfoDialog::sized_to_fit(
+            "Structured View Not Configured",
+            &format!(
+                "The default agent the wizard picked was not saved: {error}\n\n\
+                 Run `aoe setup` to configure it, or pick the agent in the \
+                 new-session dialog."
+            ),
+        ));
+    }
 }
 
 /// Decompose pasted text into `TmuxKey`s safe for the live-send worker.
@@ -1805,8 +1861,8 @@ impl HomeView {
                     }
                     DialogResult::Submit(outcome) => {
                         self.intro_dialog = None;
-                        apply_intro_outcome(&outcome);
-                        self.remember_first_session_agent(&outcome);
+                        // The seed waits for the Daemon to confirm the write.
+                        self.apply_intro_outcome(&outcome);
                         // No pending_intro_theme: the live preview already applied
                         // the chosen theme, and re-applying would force a
                         // `clear_terminal` close-flash. Same as the keyboard Submit.
@@ -2676,8 +2732,8 @@ impl HomeView {
                 }
                 DialogResult::Submit(outcome) => {
                     self.intro_dialog = None;
-                    apply_intro_outcome(&outcome);
-                    self.remember_first_session_agent(&outcome);
+                    // The seed waits for the Daemon to confirm the write.
+                    self.apply_intro_outcome(&outcome);
                     // No SetTheme dispatch: the live preview already applied the theme
                     // on the picker page, and re-dispatching would re-trigger
                     // `set_theme -> needs_redraw`, forcing the close-flash
