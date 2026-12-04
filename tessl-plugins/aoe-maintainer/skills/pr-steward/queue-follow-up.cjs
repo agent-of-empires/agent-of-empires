@@ -22,7 +22,9 @@ const fields = `
       ... on BaseRefForcePushedEvent { createdAt }
     }
   }
-  currentApprovals: reviews(last: 10, states: APPROVED) { nodes { submittedAt commit { oid } } }
+  currentApprovals: reviews(last: 10, states: [APPROVED, DISMISSED]) {
+    nodes { submittedAt state authorCanPushToRepository commit { oid } }
+  }
 `;
 const repository = 'repository(owner: "agent-of-empires", name: "agent-of-empires")';
 const openQuery = `query($endCursor: String) {
@@ -47,11 +49,16 @@ function branchRules(base) {
   { encoding: 'utf8', timeout: 60_000 }));
 }
 
+function actionsJob(id) {
+  return JSON.parse(execFileSync('gh', ['api', `repos/agent-of-empires/agent-of-empires/actions/jobs/${id}`],
+    { encoding: 'utf8', timeout: 60_000 }));
+}
+
 const passing = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED']);
 const workflowEvents = new Set(['push', 'pull_request', 'pull_request_review', 'pull_request_target',
   'deployment', 'deployment_status']);
 
-function effectiveRuns(checks) {
+function effectiveRuns(checks, sha, readJob) {
   const workflows = new Map();
   const current = [];
   for (const check of checks) {
@@ -61,57 +68,82 @@ function effectiveRuns(checks) {
       current.push(check);
       continue;
     }
-    if (!workflowEvents.has(run.event) || !Number.isSafeInteger(run.workflow?.databaseId) ||
-        !Number.isSafeInteger(run.runNumber) || !Number.isSafeInteger(run.runAttempt)) continue;
+    requireSnapshot(typeof run.event === 'string');
+    if (!workflowEvents.has(run.event)) continue;
+    requireSnapshot(Number.isSafeInteger(run.workflow?.databaseId) && Number.isSafeInteger(run.runNumber));
     const key = `${app}:${run.workflow.databaseId}`;
     const latest = workflows.get(key);
-    const order = latest ? run.runNumber - latest.runNumber || run.runAttempt - latest.runAttempt : 1;
-    if (order > 0) workflows.set(key, { runNumber: run.runNumber, runAttempt: run.runAttempt, checks: [check] });
-    else if (order === 0) latest.checks.push(check);
+    if (!latest || run.runNumber > latest.number) workflows.set(key, { number: run.runNumber, checks: [check] });
+    else if (run.runNumber === latest.number) latest.checks.push(check);
   }
-  return current.concat(...[...workflows.values()].map(generation => generation.checks));
+  for (const { checks: group } of workflows.values()) {
+    if (group.length === 1) {
+      current.push(group[0]);
+      continue;
+    }
+    // A check suite can point both the old and new job at the latest run attempt.
+    let attempt = 0;
+    let latest = [];
+    for (const check of group) {
+      requireSnapshot(Number.isSafeInteger(check.databaseId));
+      const job = readJob(check.databaseId);
+      requireSnapshot(job?.id === check.databaseId && job.run_id === check.checkSuite.workflowRun.databaseId &&
+        job.head_sha === sha && Number.isSafeInteger(job.run_attempt) && job.run_attempt > 0);
+      if (job.run_attempt > attempt) {
+        attempt = job.run_attempt;
+        latest = [check];
+      } else if (job.run_attempt === attempt) latest.push(check);
+    }
+    current.push(...latest);
+  }
+  return current;
 }
 
-function requiredChecksPass(pr, required, read) {
-  if (!required.length) return false;
+function readContexts(pr, read, mergeOid) {
   const n = pr.number;
+  const commitFields = `oid statusCheckRollup {
+    contexts(first: 100, after: $endCursor) {
+      totalCount pageInfo { hasNextPage endCursor }
+      nodes {
+        __typename
+        ... on Node { id }
+        ... on CheckRun {
+          name databaseId isRequired(pullRequestNumber: ${n}) status conclusion
+          checkSuite { app { databaseId } workflowRun { databaseId event runNumber file { path } workflow { databaseId } } }
+        }
+        ... on StatusContext { context isRequired(pullRequestNumber: ${n}) state }
+      }
+    }
+  }`;
   const pages = read(`query($endCursor: String) {
     ${repository} { pullRequest(number: ${n}) {
-      headRefOid baseRefName
-      potentialMergeCommit { oid statusCheckRollup { contexts(first: 1) { totalCount } } }
-      commits(last: 1) { nodes { commit { oid statusCheckRollup {
-        contexts(first: 100, after: $endCursor) {
-          totalCount pageInfo { hasNextPage endCursor }
-          nodes {
-            __typename
-            ... on Node { id }
-            ... on CheckRun {
-              name isRequired(pullRequestNumber: ${n}) status conclusion
-              checkSuite { app { databaseId } workflowRun { event runNumber runAttempt workflow { databaseId } } }
-            }
-            ... on StatusContext { context isRequired(pullRequestNumber: ${n}) state }
-          }
-        }
-      } } } }
+      state isDraft reviewDecision headRefOid baseRefName
+      ${mergeOid ? `potentialMergeCommit { ${commitFields} }` : `
+        potentialMergeCommit { oid statusCheckRollup { contexts(first: 1) { totalCount } } }
+        commits(last: 1) { nodes { commit { ${commitFields} } } }
+      `}
     } }
   }`, true);
   requireSnapshot(Array.isArray(pages) && pages.length > 0);
   const contexts = new Map();
+  const sha = mergeOid ?? pr.headRefOid;
   let total;
   for (const [i, response] of pages.entries()) {
     const live = readRepository(response).pullRequest;
-    requireSnapshot(live);
-    if (live.headRefOid !== pr.headRefOid || live.baseRefName !== pr.baseRefName) return false;
+    requireSnapshot(live && live.headRefOid === pr.headRefOid && live.baseRefName === pr.baseRefName &&
+      live.state === pr.state && live.isDraft === pr.isDraft && live.reviewDecision === pr.reviewDecision);
     const merge = live.potentialMergeCommit;
     requireSnapshot(merge === null || typeof merge?.oid === 'string');
-    if (merge && merge.oid !== pr.headRefOid && merge.statusCheckRollup !== null) {
-      requireSnapshot(Number.isSafeInteger(merge.statusCheckRollup?.contexts?.totalCount));
-      if (merge.statusCheckRollup.contexts.totalCount > 0) return false;
+    if (!mergeOid && merge && merge.oid !== sha && merge.statusCheckRollup !== null) {
+      const count = merge.statusCheckRollup?.contexts?.totalCount;
+      requireSnapshot(Number.isSafeInteger(count));
+      if (count > 0) return readContexts(pr, read, merge.oid);
     }
-    const [node] = live.commits?.nodes ?? [];
-    if (node?.commit?.oid !== pr.headRefOid) return false;
-    const connection = node.commit.statusCheckRollup?.contexts;
-    if (!connection) return false;
+    const commit = mergeOid ? merge : live.commits?.nodes[0]?.commit;
+    requireSnapshot(commit?.oid === sha);
+    if (commit.statusCheckRollup === null) return { sha, contexts: [] };
+    const connection = commit.statusCheckRollup?.contexts;
+    requireSnapshot(connection);
     total ??= connection.totalCount;
     requireSnapshot(Number.isSafeInteger(total) && total === connection.totalCount &&
       Array.isArray(connection.nodes) && connection.pageInfo?.hasNextPage === (i < pages.length - 1));
@@ -122,13 +154,23 @@ function requiredChecksPass(pr, required, read) {
     }
   }
   requireSnapshot(contexts.size === total);
-  const requiredContexts = [...contexts.values()].filter(check => check.isRequired);
+  return { sha, contexts: [...contexts.values()].filter(check => check.isRequired) };
+}
+
+function requiredChecksPass(pr, required, read) {
+  if (!required.length) return false;
+  const { sha, contexts: requiredContexts } = readContexts(pr, read);
   return required.every(({ context, integration_id }) => {
-    const matching = requiredContexts.filter(check => (check.name ?? check.context) === context);
+    const matching = requiredContexts.filter(check => {
+      if ((check.name ?? check.context) !== context) return false;
+      if (context !== 'Self-merge guard' || check.__typename === 'StatusContext') return true;
+      const run = check.checkSuite?.workflowRun;
+      return run?.event === 'pull_request_target' && run.file?.path === '.github/workflows/self-merge-guard.yml';
+    });
     const statuses = matching.filter(check => check.__typename === 'StatusContext');
     if (integration_id != null && statuses.length) return false;
     const runs = effectiveRuns(matching.filter(check => check.__typename === 'CheckRun' &&
-      (integration_id == null || check.checkSuite?.app?.databaseId === integration_id)));
+      (integration_id == null || check.checkSuite?.app?.databaseId === integration_id)), sha, actionsJob);
     return runs.length + statuses.length > 0 && statuses.every(check => check.state === 'SUCCESS') &&
       runs.every(check => check.status === 'COMPLETED' && passing.has(check.conclusion));
   });
@@ -167,7 +209,7 @@ function readRepository(response) {
 function previousRows(body) {
   const section = body.split(/^### /m).find(s => /^(Queue follow-up|Ready to merge)\n/.test(s));
   return new Map(Array.from((section ?? '').matchAll(/^\| #(\d+) \|(.+)$/gm),
-    ([, n, row]) => [Number(n), /last exit:|In queue \(|Queue entry not confirmed/.test(row)]));
+    ([, n, row]) => [Number(n), /<!-- queue-history -->|last exit:|In queue \(|Queue entry not confirmed/.test(row)]));
 }
 
 function verifyPull(pr) {
@@ -180,12 +222,13 @@ function verifyPull(pr) {
     pr.assignees.nodes.every(user => typeof user?.login === 'string' && /^[a-z\d-]+(?:\[bot\])?$/i.test(user.login) &&
       (user.databaseId === null || Number.isSafeInteger(user.databaseId))) &&
     (pr.mergeQueueEntry === null || /^[A-Z_]+$/.test(pr.mergeQueueEntry?.state ?? '')) &&
-    (pr.autoMergeRequest === null || typeof pr.autoMergeRequest?.enabledAt === 'string') &&
+    (pr.autoMergeRequest === null || typeof pr.autoMergeRequest === 'object' && !Array.isArray(pr.autoMergeRequest)) &&
     Array.isArray(pr.queueEvents?.nodes) && pr.queueEvents.nodes.length <= 1 &&
     Array.isArray(pr.latestHeadChange?.nodes) && pr.latestHeadChange.nodes.length <= 1 &&
     pr.latestHeadChange.nodes.every(event => typeof event?.id === 'string' && typeof event.createdAt === 'string') &&
     Array.isArray(pr.currentApprovals?.nodes) &&
     pr.currentApprovals.nodes.every(review => typeof review?.submittedAt === 'string' &&
+      ['APPROVED', 'DISMISSED'].includes(review.state) && typeof review.authorCanPushToRepository === 'boolean' &&
       (review.commit === null || typeof review.commit?.oid === 'string')));
   const [event] = pr.queueEvents.nodes;
   if (pr.queueEvents.nodes.length) {
@@ -203,7 +246,7 @@ function lookup(numbers, read, base) {
     const batch = numbers.slice(i, i + 25);
     const aliases = batch.map(n => `p${n}: pullRequest(number: ${n}) { ${fields} }`).join('\n');
     const found = readRepository(read(`query { ${repository} { defaultBranchRef { name } ${aliases} } }`));
-    requireSnapshot(base === undefined || found.defaultBranchRef?.name === base);
+    requireSnapshot(found.defaultBranchRef?.name === base);
     for (const n of batch) {
       const pr = verifyPull(found[`p${n}`]);
       requireSnapshot(pr.number === n);
@@ -235,7 +278,7 @@ function collect(tracked, read) {
 
   // An open-list scan can race with PR state changes. Confirm absent tracked PRs individually.
   const missing = [...tracked.keys()].filter(n => !pulls.has(n));
-  for (const [n, pr] of lookup(missing, read)) pulls.set(n, pr);
+  for (const [n, pr] of lookup(missing, read, base)) pulls.set(n, pr);
   return { base, pulls };
 }
 
@@ -252,7 +295,7 @@ function verdict(pr, base, tracked) {
   if (pr.isDraft) return `Draft; no queue action${exit}`;
   if (entry) return `In queue (${entry.state}); wait for merge-group checks`;
   if (pr.reviewDecision !== 'APPROVED') return `Review not approved on current head; obtain valid approval${exit}`;
-  if (exit && !removalRenewal(pr)) return `Removed from queue; inspect the prior attempt before taking action${exit}`;
+  if (exit && reason === 'failed_checks' && !removalRenewal(pr)) return `Removed from queue; inspect the prior attempt before taking action${exit}`;
   if (event?.__typename === 'AddedToMergeQueueEvent') {
     return 'Queue entry not confirmed; inspect the queue timeline';
   }
@@ -282,7 +325,8 @@ function buildReport({ base, pulls, tracked }, result) {
     if (!action) continue;
     const assignees = pr.assignees.nodes.map(u => u.login).sort().join(', ') || 'unassigned';
     const claim = result ? result.accepted.get(pr.number) ?? 'none' : 'not checked';
-    rows.push(`| #${pr.number} | \`${pr.headRefOid.slice(0, 12)}\` | ${assignees} | ${claim} | ${action} |`);
+    const queueHistory = pr.mergeQueueEntry || pr.queueEvents.nodes.length ? ' <!-- queue-history -->' : '';
+    rows.push(`| #${pr.number} | \`${pr.headRefOid.slice(0, 12)}\` | ${assignees} | ${claim} | ${action}${queueHistory} |`);
   }
   const table = rows.length
     ? ['| PR | Current head | Assignees | Accepted handoff | Status and next action |', '| --- | --- | --- | --- | --- |', ...rows].join('\n')

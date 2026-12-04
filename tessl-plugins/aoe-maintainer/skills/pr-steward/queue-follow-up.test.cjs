@@ -36,6 +36,7 @@ test('current GitHub facts distinguish first entry, pending native intent and bl
   assert.match(render(known), /\| merge-lead \| not checked \| Ready; verify the merge box and queue manually/);
   assert.match(render(pull({ autoMergeRequest: { enabledAt: failed.createdAt } })),
     /unassigned \| not checked \| Merge when ready enabled/);
+  assert.match(render(pull({ autoMergeRequest: { enabledAt: null } })), /Merge when ready enabled/);
   for (const mergeStateStatus of ['BLOCKED', 'UNSTABLE', 'UNKNOWN']) {
     const report = render(pull({ mergeStateStatus }));
     assert.match(report, /Eligibility not confirmed; inspect required checks, conflicts and policy/);
@@ -81,7 +82,7 @@ test('drafts pause follow-up, and only a confirmed terminal state retires an abs
   const previous = render(pull(events(failed)));
   assert.match(render(pull({ isDraft: true, ...events(failed) }), previous), /Draft; no queue action; last exit: failed_checks/);
   const readMissing = replacement => (_query, paginated) => paginated ? [page([])] : {
-    data: { repository: { p6243: replacement } },
+    data: { repository: { defaultBranchRef: { name: 'main' }, p6243: replacement } },
   };
   assert.match(followUp(previous, readMissing(pull(events(failed)))), /last exit: failed_checks/);
   for (const state of ['MERGED', 'CLOSED']) {
@@ -120,4 +121,15 @@ test('descriptive removal reasons are not partial reads or executable Markdown',
 test('loss of history for a previously queued PR is incomplete', () => {
   const previous = render(pull({ ...events(added), mergeQueueEntry: { state: 'QUEUED' } }));
   assert.throws(() => render(pull(), previous), /incomplete GitHub queue snapshot/);
+  const draft = render(pull({ ...events(added), isDraft: true }), previous);
+  assert.match(draft, /Draft; no queue action/);
+  assert.throws(() => render(pull({ isDraft: true }), draft), /incomplete GitHub queue snapshot/);
+});
+
+test('a tracked PR lookup cannot mix default branches', () => {
+  const previous = render(pull());
+  const read = (_, paginated) => paginated ? [page([])] : { data: { repository: {
+    defaultBranchRef: { name: 'next' }, p6243: pull(),
+  } } };
+  assert.throws(() => followUp(previous, read), /incomplete GitHub queue snapshot/);
 });

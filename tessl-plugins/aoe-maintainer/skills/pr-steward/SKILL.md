@@ -236,10 +236,10 @@ whose author is `$ME`, with the lowest number.
 
 ```sh
 DIGEST_ISSUE=$(gh issue list -R $REPO --state open --author "$ME" --search '"Maintainer digest" in:title' \
-  --json number,title --jq '[.[] | select(.title == "Maintainer digest") | .number] | min') || exit 1
+  --json number,title --jq '[.[] | select(.title == "Maintainer digest") | .number] | min // "missing"') || exit 1
 ```
 
-Only if it prints `null`, create it:
+Only if it prints `missing`, create it:
 
 ```sh
 gh issue create -R $REPO --title "Maintainer digest" \
@@ -262,11 +262,16 @@ Generate the queue section before writing the digest:
 
 ```sh
 : > previous-digest.md
-if [ -n "$COMMENT_ID" ]; then
-  gh api "repos/$REPO/issues/comments/$COMMENT_ID" --jq .body > previous-digest.md || exit 1
-fi
 STEWARD=tessl-plugins/aoe-maintainer/skills/pr-steward
 HANDOFF_ISSUE=$(jq -er '.digestIssue' "$STEWARD/queue-handoff.json") || exit 1
+PREVIOUS_COMMENT_ID=$COMMENT_ID
+if [ -z "$PREVIOUS_COMMENT_ID" ] && [ "$DIGEST_ISSUE" != "$HANDOFF_ISSUE" ]; then
+  PREVIOUS_COMMENT_ID=$(gh api "repos/$REPO/issues/$HANDOFF_ISSUE/comments" --paginate --slurp \
+    | jq -r --arg me "$ME" '[.[][] | select(.user.login == $me and (.body | startswith("<!-- pr-steward -->")))] | first | .id // empty') || exit 1
+fi
+if [ -n "$PREVIOUS_COMMENT_ID" ]; then
+  gh api "repos/$REPO/issues/comments/$PREVIOUS_COMMENT_ID" --jq .body > previous-digest.md || exit 1
+fi
 NOTIFY=()
 if [ "$DIGEST_ISSUE" = "$HANDOFF_ISSUE" ]; then
   NOTIFY=(--notify "$MAINTAINER_IDS")

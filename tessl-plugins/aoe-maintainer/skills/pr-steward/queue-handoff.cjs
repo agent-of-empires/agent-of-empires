@@ -30,9 +30,15 @@ function removalRenewal(pr) {
   if (event?.__typename !== 'RemovedFromMergeQueueEvent' || removalReason(event.reason) === 'merged') return;
   const changed = pr.latestHeadChange?.nodes[0];
   if (/^[\w-]+$/.test(changed?.id ?? '') && changed.createdAt > event.createdAt) return changed.id;
-  if (pr.currentApprovals?.nodes.some(review => review.commit?.oid === pr.headRefOid && review.submittedAt > event.createdAt)) {
-    return 'review';
+  let earlier;
+  let approvedCurrent = false;
+  for (const review of pr.currentApprovals.nodes) {
+    if (!review.authorCanPushToRepository || !review.commit) continue;
+    if (review.submittedAt <= event.createdAt && (!earlier || review.submittedAt > earlier.submittedAt)) earlier = review;
+    if (review.state === 'APPROVED' && review.submittedAt > event.createdAt &&
+        review.commit.oid === pr.headRefOid) approvedCurrent = true;
   }
+  if (approvedCurrent && earlier && earlier.commit.oid !== pr.headRefOid) return 'review';
 }
 
 function queueEligible(pr) {
@@ -40,21 +46,25 @@ function queueEligible(pr) {
     (pr.mergeStateStatus === 'CLEAN' || pr.mergeStateStatus === 'UNSTABLE' && pr.requiredChecksPass === true);
 }
 
-function candidate(pr, base) {
+function candidate(pr, base, includeBlocked = false) {
   if (pr.state !== 'OPEN' || pr.isDraft || pr.baseRefName !== base || pr.mergeQueueEntry || pr.reviewDecision !== 'APPROVED') return;
   const [event] = pr.queueEvents.nodes;
   if (event?.__typename === 'RemovedFromMergeQueueEvent' && removalReason(event.reason) !== 'merged') {
     requireComplete(typeof event.id === 'string' && /^[\w-]+$/.test(event.id));
     const renewed = removalRenewal(pr);
-    if (renewed && !pr.autoMergeRequest && queueEligible(pr)) {
-      return { key: `${pr.number}:${pr.headRefOid}:ready-after-${event.id}-${renewed}`, pr, prior: event };
+    if ((renewed || removalReason(event.reason) !== 'failed_checks') && !pr.autoMergeRequest) {
+      const blocked = !queueEligible(pr);
+      if (includeBlocked || !blocked) return {
+        key: `${pr.number}:${pr.headRefOid}:ready-after-${event.id}-${renewed ?? 'verify'}`, pr, prior: event, blocked,
+      };
     }
     if (!renewed && removalReason(event.reason) === 'failed_checks') {
       return { key: `${pr.number}:${pr.headRefOid}:failed-${event.id}`, pr, event };
     }
   }
-  if (!event && !pr.autoMergeRequest && queueEligible(pr)) {
-    return { key: `${pr.number}:${pr.headRefOid}:ready`, pr };
+  if (!event && !pr.autoMergeRequest) {
+    const blocked = !queueEligible(pr);
+    if (includeBlocked || !blocked) return { key: `${pr.number}:${pr.headRefOid}:ready`, pr, blocked };
   }
 }
 
@@ -150,11 +160,12 @@ function choose(candidates, comments, actor, authorized, today) {
         accepted.set(item.pr.number, claim.user.login);
         continue;
       }
-      if (escalate || day(initial.comment.created_at) >= today) continue;
+      if (item.blocked || escalate || day(initial.comment.created_at) >= today) continue;
       const next = equalLogin(initial.login, policy.backup) ? policy.primary : policy.backup;
       const recipient = authorized(next);
       if (recipient && !equalLogin(recipient.login, initial.login)) actions.push({ ...item, stage: 'escalate', recipient });
     } else {
+      if (item.blocked) continue;
       const lead = item.pr.assignees.nodes.find(u => authorized(u.login, u.databaseId));
       const recipient = lead ? authorized(lead.login, lead.databaseId) : authorized(policy.primary);
       if (!escalate && recipient) actions.push({ ...item, stage: 'initial', recipient });
@@ -194,7 +205,7 @@ function commentBody(actions) {
 
 function handoff({ base, pulls }, refresh, maintainers, api = rest, now = () => new Date()) {
   const result = { sent: 0, accepted: new Map() };
-  const candidates = [...pulls.values()].map(pr => candidate(pr, base)).filter(Boolean);
+  const candidates = [...pulls.values()].map(pr => candidate(pr, base, true)).filter(Boolean);
   if (!candidates.length) return result;
   requireComplete(!equalLogin(policy.primary, policy.backup) && maintainers.size > 0);
   const actor = api('user');
@@ -211,18 +222,22 @@ function handoff({ base, pulls }, refresh, maintainers, api = rest, now = () => 
   const latestComments = readChannel(api, actor);
   if (!latestComments) return result;
   const fresh = choose(actions.flatMap(a => {
-    const live = candidate(current.get(a.pr.number), base);
+    const live = candidate(current.get(a.pr.number), base, true);
     return live?.key === a.key ? [live] : [];
   }), latestComments, actor, directory(maintainers, api), today);
   for (const [number, login] of fresh.accepted) accepted.set(number, login);
   if (!fresh.actions.length || JSON.stringify(latestComments) !== JSON.stringify(readChannel(api, actor))) return result;
 
   const final = refresh(fresh.actions.map(a => a.pr.number), base);
-  const send = fresh.actions.filter(a => {
-    const pr = final.get(a.pr.number);
-    return candidate(pr, base)?.key === a.key && (a.stage !== 'initial' ||
-      JSON.stringify(pr.assignees.nodes) === JSON.stringify(a.pr.assignees.nodes));
-  });
+  const finalComments = readChannel(api, actor);
+  if (!finalComments) return result;
+  const verified = choose(fresh.actions.flatMap(a => {
+    const live = candidate(final.get(a.pr.number), base, true);
+    return live?.key === a.key ? [live] : [];
+  }), finalComments, actor, directory(maintainers, api), today);
+  for (const [number, login] of verified.accepted) accepted.set(number, login);
+  const send = verified.actions.filter(action => fresh.actions.some(old => old.key === action.key &&
+    old.stage === action.stage && old.recipient.id === action.recipient.id));
   send.sort((a, b) => Number(a.stage === 'initial') - Number(b.stage === 'initial') || a.pr.number - b.pr.number);
   const { body, sent } = commentBody(send);
   if (sent) {

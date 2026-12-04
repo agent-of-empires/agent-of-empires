@@ -31,6 +31,10 @@ function ejected(overrides = {}) {
   return pr({ queueEvents: { nodes: [exit] }, headQueueEvents: { nodes: [entry, exit] }, ...overrides });
 }
 
+function approval(oid, submittedAt, state = 'APPROVED') {
+  return { submittedAt, state, authorCanPushToRepository: true, commit: { oid } };
+}
+
 function fixture(pull = pr()) {
   const { handoff } = require('./queue-handoff.cjs');
   const comments = [];
@@ -42,7 +46,7 @@ function fixture(pull = pr()) {
   const f = { posts, comments, add, roles, pull, fresh: undefined, partial: false, freshReadFails: false };
   function api(path, ...args) {
     if (path === 'user') return actor;
-    if (path === issue) return { number: 6107, state: 'open', title: 'Maintainer digest', user: actor, comments: comments.length };
+    if (path === issue) return { number: 6107, state: f.closed ? 'closed' : 'open', title: 'Maintainer digest', user: actor, comments: comments.length };
     const commentPage = path.match(/\/comments\?per_page=20&page=(\d+)$/);
     if (commentPage) {
       f.duringReceiptRead?.(refreshes);
@@ -69,6 +73,7 @@ function fixture(pull = pr()) {
       f.duringRefresh?.();
       return new Map([f.fresh ?? f.pull, ...(f.more ?? [])].map(p => [p.number, p]));
     }, maintainers, api, () => time);
+    f.accepted = result.accepted;
     return result.sent ?? result;
   };
   return f;
@@ -101,16 +106,21 @@ if (args[1] === repo + '/rules/branches/main') {
 } else if (args[1] === 'graphql' && args.some(a => a.includes('statusCheckRollup'))) {
   const check = {id: 'build', __typename: 'CheckRun', name: 'Build', isRequired: true, status: 'COMPLETED', conclusion: 'SUCCESS',
     checkSuite: {app: {databaseId: 7}}, ...JSON.parse(process.env.FAKE_CHECK)};
-  const sha = process.env.FAKE_CHECK_HEAD || fixture.headRefOid;
-  const pages = opts.pages ?? [[check, {id: 'advisory', __typename: 'CheckRun', name: 'Advisory', isRequired: false, conclusion: 'FAILURE'}]];
+  const headSha = process.env.FAKE_CHECK_HEAD || fixture.headRefOid;
+  const onMerge = !args.some(a => a.includes('commits(last: 1)'));
+  const pages = (onMerge ? opts.mergePages : opts.pages) ??
+    [[check, {id: 'advisory', __typename: 'CheckRun', name: 'Advisory', isRequired: false, conclusion: 'FAILURE'}]];
   const totalCount = opts.totalCount ?? pages.flat().length;
   data = pages.map((nodes, i) => {
     const contexts = {totalCount, nodes, pageInfo: {hasNextPage: i < pages.length - 1}};
-    const commit = {oid: sha, statusCheckRollup: {contexts}};
-    const pullRequest = {headRefOid: sha, baseRefName: 'main', potentialMergeCommit: opts.merge ?? null,
+    const commit = {oid: onMerge ? opts.merge.oid : headSha, statusCheckRollup: {contexts}};
+    const pullRequest = {state: fixture.state, isDraft: fixture.isDraft, reviewDecision: fixture.reviewDecision,
+      headRefOid: headSha, baseRefName: 'main', potentialMergeCommit: onMerge ? commit : opts.merge ?? null,
       commits: {nodes: [{commit}]}};
     return {data: {repository: {pullRequest}}};
   });
+} else if (args[1].startsWith(repo + '/actions/jobs/')) {
+  data = opts.jobs[args[1].split('/').at(-1)];
 } else if (args[1] === 'graphql') {
   const repository = {defaultBranchRef: {name: 'main'}};
   if (args.includes('--paginate')) {
@@ -149,34 +159,53 @@ process.stdout.write(JSON.stringify(data));
     const unstable = pr({ mergeStateStatus: 'UNSTABLE' });
     const notify = ['--notify', [...maintainers].join(' ')];
     for (const [check, sha] of [[{ conclusion: 'FAILURE' }, ''], [{ name: 'Other' }, ''],
-      [{ checkSuite: { app: { databaseId: 9 } } }, ''], [{}, 'b'.repeat(40)]]) {
+      [{ checkSuite: { app: { databaseId: 9 } } }, '']]) {
       writeFileSync(log, '');
       assert.match(command(unstable, check, sha, {}, ...notify), /Eligibility not confirmed/);
       assert.equal(readFileSync(log, 'utf8'), '');
     }
+    assert.throws(() => command(unstable, {}, 'b'.repeat(40), {}, ...notify), /incomplete Github queue snapshot/i);
     assert.match(command(unstable, {}, '', {}, ...notify), /queue manually/);
     const [readyWrite] = readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse);
     expectPost(readyWrite[5].slice(5), 'initial', primary.login, /use the native merge queue/);
 
-    const build = { id: 'new', __typename: 'CheckRun', name: 'Build', isRequired: true, status: 'COMPLETED',
+    const build = { id: 'new', databaseId: 2, __typename: 'CheckRun', name: 'Build', isRequired: true, status: 'COMPLETED',
       conclusion: 'SUCCESS', checkSuite: { app: { databaseId: 7 }, workflowRun: {
-        event: 'pull_request', runNumber: 8, runAttempt: 2, workflow: { databaseId: 12 },
+        databaseId: 81, event: 'pull_request', runNumber: 8, runAttempt: 2, workflow: { databaseId: 12 },
       } } };
-    const older = { ...build, id: 'old', conclusion: 'CANCELLED', checkSuite: { ...build.checkSuite,
-      workflowRun: { ...build.checkSuite.workflowRun, runAttempt: 1 } } };
+    const older = { ...build, id: 'old', databaseId: 1, conclusion: 'CANCELLED' };
+    const jobs = { 1: { id: 1, run_id: 81, run_attempt: 1, head_sha: head },
+      2: { id: 2, run_id: 81, run_attempt: 2, head_sha: head } };
     const legacy = { id: 'legacy', __typename: 'StatusContext', context: 'Build', isRequired: true, state: 'SUCCESS' };
     writeFileSync(log, '');
-    assert.match(command(unstable, {}, '', { pages: [[older, build]] }, ...notify), /queue manually/);
+    assert.match(command(unstable, {}, '', { pages: [[older, build]], jobs }, ...notify), /queue manually/);
     assert.equal(readFileSync(log, 'utf8').trim().split('\n').length, 1);
-    for (const opts of [{ pages: [[older, { ...build, conclusion: 'FAILURE' }]] },
+    const merge = { oid: 'c'.repeat(40), statusCheckRollup: { contexts: { totalCount: 1 } } };
+    for (const opts of [{ pages: [[older, { ...build, conclusion: 'FAILURE' }]], jobs },
       { pages: [[legacy]] }, { pages: [[build, legacy]] },
-      { merge: { oid: 'c'.repeat(40), statusCheckRollup: { contexts: { totalCount: 1 } } } }]) {
+      { merge, mergePages: [[{ ...build, conclusion: 'FAILURE' }]] }]) {
       writeFileSync(log, '');
       assert.match(command(unstable, {}, '', opts, ...notify), /Eligibility not confirmed/);
       assert.equal(readFileSync(log, 'utf8'), '');
     }
+    assert.match(command(unstable, { conclusion: 'FAILURE' }, '', { merge, mergePages: [[build]] }, ...notify), /queue manually/);
+    writeFileSync(log, '');
     assert.throws(() => command(unstable, {}, '', { pages: [[build], [build]] }, ...notify), /incomplete Github queue snapshot/i);
     assert.throws(() => command(unstable, {}, '', { rules: [{ type: 'required_status_checks' }] }, ...notify), /incomplete Github queue snapshot/i);
+    const guard = { ...build, name: 'Self-merge guard', checkSuite: { ...build.checkSuite,
+      workflowRun: { ...build.checkSuite.workflowRun, event: 'pull_request_target',
+        file: { path: '.github/workflows/other.yml' } } } };
+    const guardRules = [{ type: 'required_status_checks',
+      parameters: { required_status_checks: [{ context: guard.name, integration_id: 7 }] } }];
+    assert.match(command(unstable, {}, '', { pages: [[guard]], rules: guardRules }, ...notify), /Eligibility not confirmed/);
+    assert.equal(readFileSync(log, 'utf8'), '');
+    guard.checkSuite.workflowRun.file.path = '.github/workflows/self-merge-guard.yml';
+    assert.match(command(unstable, {}, '', { pages: [[guard]], rules: guardRules }, ...notify), /queue manually/);
+    writeFileSync(log, '');
+    const malformed = { ...older, checkSuite: { ...older.checkSuite,
+      workflowRun: { ...older.checkSuite.workflowRun, runNumber: undefined } } };
+    assert.throws(() => command(unstable, {}, '', { pages: [[malformed, build]] }, ...notify), /incomplete Github queue snapshot/i);
+    assert.equal(readFileSync(log, 'utf8'), '');
 
     const later = pr({ headRefOid: 'b'.repeat(40), reviewDecision: 'REVIEW_REQUIRED' });
     const freshReport = command(pr(), {}, '', { fresh: later }, ...notify);
@@ -302,7 +331,9 @@ test('a later head cannot reopen a previously notified failed attempt', () => {
   const laterPush = fixture(ejected({
     headRefOid: 'b'.repeat(40), reviewDecision: 'REVIEW_REQUIRED',
     headQueueEvents: { nodes: [exit, { __typename: 'PullRequestCommit' }] },
-    currentApprovals: { nodes: [{ submittedAt: '2026-12-04T20:00:00Z', commit: { oid: 'b'.repeat(40) } }] },
+    currentApprovals: { nodes: [
+      approval(head, '2026-12-03T15:00:00Z', 'DISMISSED'), approval('b'.repeat(40), '2026-12-04T20:00:00Z'),
+    ] },
   }));
   assert.equal(laterPush.sweep(), 0);
   laterPush.pull.reviewDecision = 'APPROVED';
@@ -346,7 +377,9 @@ test('a later approval recovers other removals despite a backdated fast-forward 
     const f = fixture(ejected({
       headRefOid: updated, reviewDecision: 'REVIEW_REQUIRED', queueEvents: { nodes: [removal] },
       headQueueEvents: { nodes: [commit, removal] },
-      currentApprovals: { nodes: [{ submittedAt: '2026-12-04T07:00:00Z', commit: { oid: updated } }] },
+      currentApprovals: { nodes: [
+        approval(head, '2026-12-03T15:30:00Z', 'DISMISSED'), approval(updated, '2026-12-04T07:00:00Z'),
+      ] },
     }));
     assert.equal(f.sweep(), 0);
     f.pull.reviewDecision = 'APPROVED';
@@ -375,6 +408,51 @@ test('the final queue refresh catches changes while reading receipts', () => {
   };
   assert.equal(f.sweep(), 0);
   assert.deepEqual(f.posts, []);
+});
+
+test('a same-head reapproval does not turn an unresolved failure into a fresh queue instruction', () => {
+  const f = fixture(ejected());
+  assert.equal(f.sweep(), 1);
+  f.pull.currentApprovals.nodes = [
+    approval(head, '2026-12-03T15:30:00Z'), approval(head, '2026-12-04T07:00:00Z'),
+  ];
+  assert.equal(f.sweep(), 0);
+  f.nextDay();
+  assert.equal(f.sweep(), 1);
+  expectPost(f.posts[1], 'escalate', backup.login, /Inspect the failed merge-group attempt/);
+});
+
+test('an explicit claim during final PR validation stops escalation', () => {
+  const f = fixture();
+  assert.equal(f.sweep(), 1);
+  f.nextDay();
+  let calls = 0;
+  f.duringRefresh = () => {
+    if (++calls === 2) f.add(primary, `claim queue handoff #6243 ${head} ready`);
+  };
+  assert.equal(f.sweep(), 0);
+  assert.equal(f.posts.length, 1);
+});
+
+test('permission loss or digest closure during final PR validation cancels the send', () => {
+  for (const change of [f => { f.closed = true; }, f => { f.roles.get(primary.login).role_name = 'read'; }]) {
+    const f = fixture();
+    let calls = 0;
+    f.duringRefresh = () => { if (++calls === 2) change(f); };
+    assert.equal(f.sweep(), 0);
+    assert.deepEqual(f.posts, []);
+  }
+});
+
+test('a CI block keeps an accepted handoff visible without escalating', () => {
+  const f = fixture();
+  assert.equal(f.sweep(), 1);
+  f.add(primary, `claim queue handoff #6243 ${head} ready`);
+  f.nextDay();
+  f.pull.mergeStateStatus = 'BLOCKED';
+  assert.equal(f.sweep(), 0);
+  assert.equal(f.accepted.get(6243), primary.login);
+  assert.equal(f.posts.length, 1);
 });
 
 test('receipts remain effective past the first comment page', () => {
