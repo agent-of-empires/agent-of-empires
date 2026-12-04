@@ -1266,10 +1266,10 @@ export function SessionWizard({
   const acpCapable = isAcpEligible(selectedAgent);
   // `agents` is the list loaded for the selected Profile and project, whose hooks `acp_create_ready` counts.
   const adapterMissing = acpCapable && acpAdapterMissing(selectedAgent, d);
-  // The bundled agent has no terminal UI, so it runs Structured whatever the stored choice.
-  const structuredOnly = selectedAgent?.structured_only === true;
-  const structuredOn = acpCapable && !adapterMissing && (d.useStructuredView || structuredOnly);
-  const structuredBlocked = structuredBlock(selectedAgent, acpCapable, adapterMissing);
+  // Until the agent list answers, the view is unknown: show neither a terminal guess nor a block.
+  const viewPending = !nameOnly && (agentsStatus === "loading" || agentsStatus === "failed");
+  const structuredOn = acpCapable && !adapterMissing && d.useStructuredView;
+  const structuredBlocked = viewPending ? null : structuredBlock(selectedAgent, acpCapable, adapterMissing);
   const isHostOnly = selectedAgent?.host_only ?? false;
   const hostOnlyReason = `${d.tool} runs on the host only`;
   const worktreeBlocked = d.scratch
@@ -1316,8 +1316,10 @@ export function SessionWizard({
     !!d.initialPrompt.trim() &&
     (selectedAgent?.kind === "custom" || !!d.commandOverride);
   const agentCustomized = !!(d.extraArgs || d.commandOverride || d.customInstruction);
-  const messageShown = !nameOnly && (showPrompt || structuredOn);
-  const plainMessageReady = messageShown && !showPrompt && (d.scratch || !!d.path);
+  // Held in place, disabled, while the view is pending, so the form doesn't grow when it resolves.
+  const messageShown = !nameOnly && (showPrompt || structuredOn || (viewPending && d.useStructuredView));
+  const messageHeld = messageShown && !showPrompt && !structuredOn;
+  const plainMessageReady = messageShown && !messageHeld && !showPrompt && (d.scratch || !!d.path);
   // Once, when a preselected project's First message appears; only from the chip focused on open.
   useEffect(() => {
     // The project and the agent list that shows the field arrive asynchronously, with no handler to do this in.
@@ -1332,7 +1334,7 @@ export function SessionWizard({
   const foldedSummary = [
     profileRowShown && d.profile && `profile ${d.profile}`,
     d.extraRepoPaths.length > 0 && "extra repos",
-    d.structuredViewOffered && !structuredOn && "terminal view",
+    d.structuredViewOffered && !viewPending && !structuredOn && "terminal view",
     (alwaysYolo || d.yoloMode) && "yolo",
     d.useWorktree && "worktree",
     d.sandboxEnabled && "sandbox",
@@ -1446,6 +1448,7 @@ export function SessionWizard({
             placeholder="First message (optional)"
             value={d.initialPrompt}
             onChange={(e) => handleChange("initialPrompt", e.target.value)}
+            disabled={messageHeld}
             autoFocus={hasFinePointer() && showPrompt}
             rows={4}
             className={`${ROW_INPUT} block resize-y border-t border-surface-700/40 px-4 md:px-3`}
@@ -1502,7 +1505,7 @@ export function SessionWizard({
               label="View"
               testId="wizard-view-row"
               groupRef={viewGroupRef}
-              value={structuredOn ? "structured" : "terminal"}
+              value={structuredOn || (viewPending && d.useStructuredView) ? "structured" : "terminal"}
               onChange={(v) => handleChange("useStructuredView", v === "structured")}
               options={[
                 {
@@ -1514,11 +1517,13 @@ export function SessionWizard({
                 { value: "terminal", label: "Terminal", name: "Terminal view" },
               ]}
               summary={
-                structuredBlocked
-                  ? "Terminal view only"
-                  : d.useStructuredView
-                    ? "plan, tool calls and diffs as cards"
-                    : "the Agent's own terminal UI"
+                viewPending
+                  ? "checking the agent…"
+                  : structuredBlocked
+                    ? "Terminal view only"
+                    : d.useStructuredView
+                      ? "plan, tool calls and diffs as cards"
+                      : "the Agent's own terminal UI"
               }
               note={
                 structuredBlocked && (
