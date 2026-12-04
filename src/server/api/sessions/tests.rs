@@ -6996,35 +6996,67 @@ fn session_response_flags_a_working_directory_outside_any_repository() {
 
 #[tokio::test]
 #[serial_test::serial]
-async fn diff_base_patch_is_conditional_on_the_generation_shared_with_the_cli() -> anyhow::Result<()>
-{
+async fn diff_base_patch_is_conditional_on_the_generation_shared_with_post() -> anyhow::Result<()> {
+    use crate::daemon::{ApiErrorCode, SetBaseRefusal, RUNTIME_EPOCH_HEADER};
+    use tower::ServiceExt;
+
     let _guard = crate::session::test_support::isolate_app_dir();
     crate::session::purge_owners::initialize(&crate::session::get_app_dir()?)?;
     crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir()?)?;
     let mut row = Instance::new("diff base", "/tmp/diff-base");
     row.source_profile = "receipt".into();
     let id = row.id.clone();
-    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+    let state = crate::server::test_support::build_test_app_state_with_policy(
+        vec![row.clone()],
+        vec!["localhost".into()],
+        Vec::new(),
+        None,
+    );
     let storage = Storage::new("receipt", state.file_watch.clone())?;
     storage.update(|rows, _| {
         rows.push(row);
         Ok(())
     })?;
+    let moved = Storage::new("moved-receipt", state.file_watch.clone())?;
     *state.canonical_metadata.write().await =
         crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
 
+    let snapshot = state.runtime.publish(&state).await?;
+    let epoch = &snapshot.value.cursor.epoch;
+    let app = crate::server::test_support::build_router_for_test(state);
+    let request = |method: &str, path: String, body: serde_json::Value| {
+        let request = axum::http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", "localhost")
+            .header("content-type", "application/json")
+            .header(RUNTIME_EPOCH_HEADER, epoch)
+            .extension(axum::extract::ConnectInfo(
+                crate::server::peer::ConnectionPeer::UnixOwner {
+                    uid: nix::unistd::geteuid().as_raw(),
+                },
+            ))
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        let app = app.clone();
+        async move { app.oneshot(request).await.unwrap() }
+    };
     let patch = |id: String, base: Option<&str>, expected: Option<u64>| {
-        let state = state.clone();
-        let body = UpdateDiffBaseBody {
-            base_branch: base.map(str::to_string),
-            repo: None,
-            expected_generation: expected,
-        };
-        async move {
-            update_session_diff_base(State(state), Path(id), Ok(Json(body)))
-                .await
-                .into_response()
-        }
+        request(
+            "PATCH",
+            format!("/api/sessions/{id}/diff-base"),
+            serde_json::json!({"base_branch": base, "expected_generation": expected}),
+        )
+    };
+    let post = |base: Option<&str>, expected: u64| {
+        request(
+            "POST",
+            format!("/api/sessions/{id}/diff-base"),
+            serde_json::json!({
+                "profile": "receipt", "identifier": id, "selected_repo": null,
+                "base_branch": base, "expected_generation": expected,
+            }),
+        )
     };
     let stored = || -> anyhow::Result<(Option<String>, u64)> {
         let rows = storage.load()?;
@@ -7046,11 +7078,23 @@ async fn diff_base_patch_is_conditional_on_the_generation_shared_with_the_cli() 
     assert_eq!(body["diff_base_generation"], 2);
     assert_eq!(stored()?, (Some("develop".into()), 2));
 
-    // The CLI path writes through the same function, so a pending token goes stale.
-    storage.update(|rows, _| {
-        crate::session::diff_base::apply_diff_base_update(rows, &id, None, None, Some(2))?;
-        Ok(())
-    })?;
+    let before = std::fs::read(storage.sessions_path())?;
+    let stale_post = post(None, 1).await;
+    assert_eq!(stale_post.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        stale_post.headers()[crate::daemon::ERROR_CODE_HEADER],
+        ApiErrorCode::DiffBaseSuperseded.as_str()
+    );
+    let refusal = axum::body::to_bytes(stale_post.into_body(), 8192).await?;
+    assert_eq!(
+        serde_json::from_slice::<SetBaseRefusal>(&refusal)?,
+        SetBaseRefusal::GenerationMismatch {
+            expected: 1,
+            actual: 2
+        }
+    );
+    assert_eq!(std::fs::read(storage.sessions_path())?, before);
+    assert_eq!(post(None, 2).await.status(), StatusCode::OK);
     let before = std::fs::read(storage.sessions_path())?;
     let response = patch(id.clone(), Some("release"), Some(2)).await;
     let response = assert_response_status(response, StatusCode::CONFLICT, "stale token").await;
@@ -7074,18 +7118,42 @@ async fn diff_base_patch_is_conditional_on_the_generation_shared_with_the_cli() 
     let response = patch("missing".into(), Some("x"), None).await;
     assert_response_status(response, StatusCode::NOT_FOUND, "missing session").await;
 
-    storage.update(|rows, _| {
+    let response = request(
+        "PATCH",
+        format!("/api/sessions/{id}"),
+        serde_json::json!({"profile": "moved-receipt"}),
+    )
+    .await;
+    assert_response_status(response, StatusCode::OK, "profile move").await;
+    assert!(storage.load()?.is_empty());
+    assert_eq!(moved.load()?[0].id, id);
+    let before = std::fs::read(moved.sessions_path())?;
+    for base in [None, Some("HEAD")] {
+        let response = post(base, 4).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            response.headers()[crate::daemon::ERROR_CODE_HEADER],
+            ApiErrorCode::DiffBaseSuperseded.as_str()
+        );
+        let refusal = axum::body::to_bytes(response.into_body(), 8192).await?;
+        assert_eq!(
+            serde_json::from_slice::<SetBaseRefusal>(&refusal)?,
+            SetBaseRefusal::TargetChanged
+        );
+    }
+    assert_eq!(std::fs::read(moved.sessions_path())?, before);
+    moved.update(|rows, _| {
         rows[0].trash();
         Ok(())
     })?;
-    let before = std::fs::read(storage.sessions_path())?;
+    let before = std::fs::read(moved.sessions_path())?;
     let response = patch(id.clone(), Some("x"), None).await;
     let response = assert_response_status(response, StatusCode::CONFLICT, "trashed").await;
     assert_eq!(
         response.headers()[crate::daemon::ERROR_CODE_HEADER],
         crate::daemon::ApiErrorCode::SessionTrashed.as_str()
     );
-    assert_eq!(std::fs::read(storage.sessions_path())?, before);
+    assert_eq!(std::fs::read(moved.sessions_path())?, before);
     Ok(())
 }
 

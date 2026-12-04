@@ -131,7 +131,7 @@ async fn update_pin_by_selector(
             {
                 return Err(pin_selection_refused(SessionLookupError::NotFound));
             }
-            let (index, _) = crate::cli::lookup_session(
+            let (index, _) = aoe_daemon_client::lookup_session(
                 &selector,
                 rows.iter()
                     .enumerate()
@@ -163,7 +163,14 @@ async fn update_pin_by_selector(
     }
 }
 
-fn pin_selection_refused(mut error: crate::daemon::SessionLookupError) -> axum::response::Response {
+fn pin_selection_refused(error: crate::daemon::SessionLookupError) -> axum::response::Response {
+    session_selection_refused(error, crate::daemon::ApiErrorCode::PinSelectionRefused)
+}
+
+pub(super) fn session_selection_refused(
+    mut error: crate::daemon::SessionLookupError,
+    code: crate::daemon::ApiErrorCode,
+) -> axum::response::Response {
     if let crate::daemon::SessionLookupError::Ambiguous { candidates, .. } = &mut error {
         candidates.sort_unstable();
         // Budget for worst-case JSON escaping within the client's error response limit.
@@ -188,7 +195,6 @@ fn pin_selection_refused(mut error: crate::daemon::SessionLookupError) -> axum::
             name.push('…');
         }
     }
-    let code = crate::daemon::ApiErrorCode::PinSelectionRefused;
     (code.status(), code.header(), Json(error)).into_response()
 }
 

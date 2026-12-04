@@ -131,6 +131,10 @@ impl Detector {
         self.adapter.capture
     }
 
+    pub(super) fn screen_can_read_idle(&self) -> bool {
+        self.manifest.screen_can_read_idle()
+    }
+
     pub(super) fn hook_age_bounds(&self) -> impl Iterator<Item = std::time::Duration> + '_ {
         self.manifest.hook_age_bounds()
     }

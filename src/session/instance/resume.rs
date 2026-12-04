@@ -217,6 +217,11 @@ const RESUME_PROBE_POLL: std::time::Duration = std::time::Duration::from_millis(
 /// restart path's latency, not in agent responsiveness afterward.
 const RESUME_PROBE_POST_SHELL_GRACE: std::time::Duration = std::time::Duration::from_millis(2000);
 
+/// How long a sandboxed resume is watched for its agent dying, when its screen can read idle. Its
+/// pane runs `docker exec`, never a shell, so the post-shell grace would start with the pane,
+/// before the agent in the container has read its session id.
+const RESUME_PROBE_CONTAINER_MAX: std::time::Duration = std::time::Duration::from_secs(10);
+
 impl Instance {
     pub(crate) fn observe_native_pane(
         &self,
@@ -344,7 +349,11 @@ impl Instance {
         let session = crate::tmux::Session::from_name(&probe.tmux_session);
         #[cfg(test)]
         let max = tests::probe_max(max);
-        let deadline = std::time::Instant::now() + max;
+        let started_at = std::time::Instant::now();
+        let mut deadline = started_at + max;
+        let mut watch_screen = self.is_sandboxed();
+        #[cfg(test)]
+        let mut past_host_grace = false;
         let mut first_post_shell = None;
         if let Err(cause) = self.fence_launch_probe(storage, generation, probe) {
             return ProbeResult::Indeterminate(cause);
@@ -375,7 +384,49 @@ impl Instance {
                 PaneProbe::Alive => {}
             }
             let now = std::time::Instant::now();
-            if !shell {
+            if watch_screen {
+                match self.screen_reads_idle(&session, &pane.identity.pane_id) {
+                    Some(idle) => {
+                        deadline = started_at + RESUME_PROBE_CONTAINER_MAX;
+                        #[cfg(test)]
+                        if !past_host_grace
+                            && now.duration_since(started_at) >= RESUME_PROBE_POST_SHELL_GRACE
+                        {
+                            past_host_grace = true;
+                            tests::container_probe_past_host_grace(&session);
+                        }
+                        if idle && !shell {
+                            match crate::tmux::utils::probe_owned_pane(
+                                session.name(),
+                                pane,
+                                &command_deadline,
+                            ) {
+                                Ok(Some(observation))
+                                    if observation.state == PaneProbe::Alive
+                                        && !observation.shell =>
+                                {
+                                    #[cfg(test)]
+                                    tests::container_probe_read_idle();
+                                    return match self.fence_launch_probe(storage, generation, probe)
+                                    {
+                                        Ok(()) => ProbeResult::Alive,
+                                        Err(cause) => ProbeResult::Indeterminate(cause),
+                                    };
+                                }
+                                Ok(Some(_)) => {}
+                                Ok(None) => {
+                                    return ProbeResult::Indeterminate(
+                                        LaunchIndeterminateCause::OwnershipUnproven,
+                                    )
+                                }
+                                Err(error) => return self.indeterminate_probe(error),
+                            }
+                        }
+                    }
+                    None => watch_screen = false,
+                }
+            }
+            if !watch_screen && !shell {
                 #[cfg(test)]
                 let entered_post_shell = first_post_shell.is_none();
                 let started = *first_post_shell.get_or_insert(now);
@@ -395,7 +446,7 @@ impl Instance {
             if now >= deadline {
                 return ProbeResult::Indeterminate(LaunchIndeterminateCause::StabilizationExpired);
             }
-            std::thread::sleep(poll.min(deadline.saturating_duration_since(now)));
+            std::thread::sleep(poll);
         }
     }
 
@@ -1692,6 +1743,7 @@ mod tests {
             binding,
             capture: Some(CaptureContext::Hooks(directory.join(leaf.as_ref()))),
             container: None,
+            container_cwd: None,
         });
         let storage = crate::session::Storage::new_unwatched(&inst.source_profile).unwrap();
         storage
@@ -2150,9 +2202,221 @@ mod tests {
             "account swap must consume target store"
         );
     }
+    /// A sandboxed resume is watched past the host's 2 s grace until its agent's screen reads
+    /// idle. Each fake lives until the test ends it, so rows assert order, not timing: the
+    /// sandboxed agent dies only once the probe has watched past the host's grace.
+    #[test]
+    #[serial]
+    fn a_sandboxed_resume_is_watched_until_its_screen_reads_idle() {
+        if !crate::tmux::is_tmux_available() {
+            return;
+        }
+        let _app = crate::session::test_support::isolate_app_dir();
+        const LIVES: &str = "exec cat";
+        const PROMPT: &str = "printf '%s\\n%s\\n%s\\n' ──────── '❯ ' ────────; exec cat";
+        // (script, sandboxed, end the agent once the probe is past the host grace, want, whether the
+        // probe accepted an idle screen rather than waiting out its deadline, a pinned fresh launch)
+        for (script, sandboxed, end_past_grace, want, read_idle, pinned) in [
+            (LIVES, true, true, ProbeResult::Dead, false, false),
+            (LIVES, false, false, ProbeResult::Alive, false, false),
+            (PROMPT, true, false, ProbeResult::Alive, true, false),
+            (LIVES, true, true, ProbeResult::Dead, false, true),
+        ] {
+            READ_IDLE.with(|seen| seen.set(false));
+            let mut inst = Instance::new("probe-idle", "/tmp");
+            inst.tool = "claude".to_string();
+            if sandboxed {
+                inst.sandbox_info = Some(crate::session::SandboxInfo {
+                    provider: None,
+                    enabled: true,
+                    container_id: None,
+                    image: "alpine".to_string(),
+                    container_name: "probe-idle".to_string(),
+                    extra_env: None,
+                    custom_instruction: None,
+                    before_start_env: Vec::new(),
+                    before_start_hook_env: Vec::new(),
+                    container_workdir: None,
+                });
+            }
+            let name = crate::tmux::Session::generate_name(&inst.id, &inst.title);
+            let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(name.clone());
+            let storage = crate::session::Storage::new_unwatched("default").unwrap();
+            inst.source_profile = "default".into();
+            storage
+                .update(|rows, _| {
+                    rows.push(inst.clone());
+                    Ok(())
+                })
+                .unwrap();
+            let generation = inst
+                .acquire_lifecycle_reservation(
+                    &storage,
+                    LifecycleOperation::Launch,
+                    Some(Status::Starting),
+                )
+                .unwrap();
+            let pane = crate::tmux::Session::from_name(&name)
+                .create_with_size_env_and_container_env(
+                    "/tmp",
+                    Some(script),
+                    Some((80, 24)),
+                    "default",
+                    &[],
+                    &[],
+                    None,
+                )
+                .unwrap()
+                .expect("capture the launched pane");
+            let probe = LaunchProbe {
+                tmux_session: name,
+                pane: Some(pane.into()),
+                expected: inst.conversation_state(),
+            };
+            let ended = std::rc::Rc::new(std::cell::Cell::new(false));
+            if end_past_grace {
+                let ended = ended.clone();
+                let observer: PostShellCallback = Box::new(move |session| {
+                    // EOF on the tty ends `cat`, so the pane dies.
+                    assert!(crate::tmux::tmux_command()
+                        .args(["send-keys", "-t", session.name(), "C-d"])
+                        .status()
+                        .unwrap()
+                        .success());
+                    ended.set(true);
+                });
+                PAST_GRACE_OBSERVER.with(|slot| *slot.borrow_mut() = Some(observer));
+            }
+            let probed = if pinned {
+                match inst.probe_pinned_fresh_launch(
+                    "11111111-2222-3333-8444-555555555555",
+                    &storage,
+                    generation,
+                    &probe,
+                ) {
+                    Ok(result) => result,
+                    Err(error) => {
+                        assert!(
+                            error.to_string().contains("exited immediately"),
+                            "{error:#}"
+                        );
+                        ProbeResult::Dead
+                    }
+                }
+            } else {
+                inst.probe_settle(
+                    &storage,
+                    generation,
+                    &probe,
+                    RESUME_PROBE_MAX,
+                    RESUME_PROBE_POLL,
+                )
+            };
+            assert_eq!(
+                probed, want,
+                "{script} sandboxed={sandboxed} pinned={pinned}"
+            );
+            assert_eq!(
+                ended.get(),
+                end_past_grace,
+                "{script} sandboxed={sandboxed}"
+            );
+            assert_eq!(
+                READ_IDLE.with(std::cell::Cell::get),
+                read_idle,
+                "{script} sandboxed={sandboxed}: idle accepted"
+            );
+            PAST_GRACE_OBSERVER.with(|slot| slot.borrow_mut().take());
+        }
+    }
+
+    /// The container watch runs only for an agent whose screen can read idle; for any other it
+    /// could end only at its deadline. Deadline zero, so a watch polls once and nothing is timed.
+    #[test]
+    #[serial]
+    fn a_sandboxed_resume_is_watched_only_where_its_screen_can_read_idle() {
+        if !crate::tmux::is_tmux_available() {
+            return;
+        }
+        let _app = crate::session::test_support::isolate_app_dir();
+        const CONFIGURED: &str = "configured-rules-probe";
+        let _rules = crate::tmux::status_rules::ProfileRegistryGuard::take(CONFIGURED);
+        let mut config = crate::session::Config::default();
+        config
+            .agents
+            .entry("claude".to_string())
+            .or_default()
+            .status_rules = vec![crate::session::config::StatusRule {
+            status: crate::agents::HookStatus::Running,
+            contains: Some("never-on-screen".to_string()),
+            regex: None,
+        }];
+        crate::tmux::status_rules::install_from_config(CONFIGURED, &config);
+        // (tool, profile, watched)
+        let rows = [
+            ("antigravity", "", false),
+            ("copilot", "", false),
+            ("droid", "", false),
+            ("gemini", "", false),
+            ("omp", "", false),
+            ("opencode", "", false),
+            ("pi", "", false),
+            ("qwen", "", false),
+            ("vibe", "", false),
+            ("claude", CONFIGURED, false),
+            ("claude", "", true),
+            ("codex", "", true),
+            ("cursor", "", true),
+            ("hermes", "", true),
+        ];
+        let mut wrong = Vec::new();
+        for (tool, profile, watched) in rows {
+            READ_IDLE.with(|seen| seen.set(false));
+            let mut inst = Instance::new("probe-idle", "/tmp");
+            inst.tool = tool.to_string();
+            inst.source_profile = profile.to_string();
+            let name = crate::tmux::Session::generate_name(&inst.id, &inst.title);
+            let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(name.clone());
+            let mut args: Vec<String> = ["new-session", "-d", "-s", &name, "-x", "80", "-y", "24"]
+                .map(String::from)
+                .into();
+            args.extend(["sh".to_string(), "-c".to_string(), "exec cat".to_string()]);
+            crate::tmux::utils::append_pane_base_index_args(&mut args, &name);
+            crate::tmux::utils::append_remain_on_exit_args(&mut args, &name);
+            assert!(crate::tmux::tmux_command()
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+            crate::tmux::refresh_session_cache();
+            let pane = crate::tmux::first_pane_id(&name).unwrap();
+            let probe = inst.screen_reads_idle(&crate::tmux::Session::from_name(&name), &pane);
+            let read_idle = READ_IDLE.with(std::cell::Cell::get);
+            if probe.is_some() != watched || read_idle {
+                wrong.push(format!(
+                    "{tool} {profile:?}: {probe:?}, read idle {read_idle}"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "wrongly watched: {wrong:#?}");
+    }
+
     type PostShellCallback = Box<dyn FnOnce(&crate::tmux::Session)>;
     thread_local! {
         static POST_SHELL_OBSERVER: std::cell::RefCell<Option<PostShellCallback>> = const { std::cell::RefCell::new(None) };
+        static PAST_GRACE_OBSERVER: std::cell::RefCell<Option<PostShellCallback>> = const { std::cell::RefCell::new(None) };
+        static READ_IDLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    pub(super) fn container_probe_read_idle() {
+        READ_IDLE.with(|seen| seen.set(true));
+    }
+
+    pub(super) fn container_probe_past_host_grace(session: &crate::tmux::Session) {
+        let observer = PAST_GRACE_OBSERVER.with(|slot| slot.borrow_mut().take());
+        if let Some(observer) = observer {
+            observer(session);
+        }
     }
 
     thread_local! {
@@ -5692,6 +5956,7 @@ exec sleep 60
                 binding: inst.resolve_native_execution(None).unwrap().binding,
                 capture: Some(CaptureContext::Hooks(dir.join(leaf.as_ref()))),
                 container: None,
+                container_cwd: None,
             });
             dir
         });
