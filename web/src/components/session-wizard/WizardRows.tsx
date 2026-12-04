@@ -38,44 +38,8 @@ export function RowGroup({ children }: { children: ReactNode }) {
   return <div className={INSET_CARD}>{children}</div>;
 }
 
-/** A row whose value is edited in a sub-panel, like a TUI Ctrl+P overlay. */
+/** A row whose value is edited in a sub-panel, like a TUI Ctrl+P overlay. Its name reads "Label: value". */
 export function NavRow({
-  label,
-  value,
-  placeholder,
-  onOpen,
-  testId,
-  highlight = false,
-}: {
-  label: string;
-  value: ReactNode;
-  /** Shown dimmed when `value` is empty. */
-  placeholder?: string;
-  onOpen: () => void;
-  testId?: string;
-  /** Draws attention to a required, still-empty row, or to one a failed create blames. */
-  highlight?: boolean | "error";
-}) {
-  return (
-    <button
-      type="button"
-      onClick={onOpen}
-      data-testid={testId}
-      className={`${ROW} w-full text-left cursor-pointer hover:bg-surface-800 transition-colors ${highlightClass(
-        highlight,
-      )}`}
-    >
-      <Label>{label}</Label>
-      <span className="flex-1 min-w-0 truncate text-[15px] md:text-sm font-mono text-text-primary">
-        {value || <span className="text-text-dim">{placeholder}</span>}
-      </span>
-      <Chevron />
-    </button>
-  );
-}
-
-/** A compact button naming one choice; its sub-panel edits it. */
-export function ChipButton({
   label,
   value,
   placeholder,
@@ -86,14 +50,14 @@ export function ChipButton({
   autoFocus = false,
   buttonRef,
 }: {
-  /** Read before the value by assistive tech, as in "Project: my-repo". */
   label: string;
   value: ReactNode;
-  /** Shown when `value` is empty. */
+  /** Shown dimmed when `value` is empty. */
   placeholder?: string;
   onOpen: () => void;
   testId?: string;
   title?: string;
+  /** Draws attention to a required, still-empty row, or to one a failed create blames. */
   highlight?: boolean | "error";
   autoFocus?: boolean;
   buttonRef?: Ref<HTMLButtonElement>;
@@ -106,25 +70,19 @@ export function ChipButton({
       data-testid={testId}
       title={title}
       autoFocus={autoFocus}
-      // Plain :focus, since the form focuses a chip on open and browsers skip :focus-visible for that.
-      className={`inline-flex max-w-full min-h-11 md:min-h-8 items-center gap-1.5 rounded-lg border border-surface-700/60 bg-surface-800 px-3 md:px-2.5 text-[15px] md:text-sm font-mono text-text-primary cursor-pointer hover:bg-surface-700/60 focus:border-brand-600 transition-colors ${highlightClass(
-        highlight,
-      )}`}
+      // Plain :focus, since the form focuses a row on open and browsers skip :focus-visible for that.
+      className={`${ROW} w-full text-left cursor-pointer hover:bg-surface-800 focus:bg-surface-800 transition-colors ${
+        highlightClass(highlight) || "focus:outline focus:outline-1 focus:-outline-offset-1 focus:outline-brand-600"
+      }`}
     >
-      <span className="sr-only">{label}: </span>
-      <span className="min-w-0 truncate">
-        {value || <span className="font-sans text-text-secondary">{placeholder}</span>}
+      <Label>
+        {label}
+        <span className="sr-only">: </span>
+      </Label>
+      <span className="flex-1 min-w-0 truncate text-[15px] md:text-sm font-mono text-text-primary">
+        {value || <span className="text-text-dim">{placeholder}</span>}
       </span>
-      <svg className="w-3 h-3 shrink-0 rotate-90 text-text-dim" viewBox="0 0 12 12" aria-hidden="true">
-        <path
-          d="M4.5 2l4.5 4-4.5 4"
-          stroke="currentColor"
-          strokeWidth="1.5"
-          fill="none"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        />
-      </svg>
+      <Chevron />
     </button>
   );
 }

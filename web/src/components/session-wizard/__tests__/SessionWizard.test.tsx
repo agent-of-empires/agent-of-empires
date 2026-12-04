@@ -771,12 +771,18 @@ describe("SessionWizard rows", () => {
     expect(toggle().getAttribute("aria-checked")).toBe("false");
   });
 
-  it("opens the project picker from its chip, and returns to the form on a pick", async () => {
+  it("opens the project picker from its row, and returns to the form on a pick", async () => {
     renderWizard({});
     fireEvent.click(screen.getByTestId("wizard-project-row"));
     fireEvent.click((await screen.findByText("/tmp/proj")).closest("button")!);
     expect(screen.getByTestId("wizard-project-row").textContent).toBe("Project: proj");
     expect(screen.getByTestId("wizard-project-row").title).toBe("/tmp/proj");
+    // Two labelled rows, Project before Agent, not chips of one choice.
+    const agent = screen.getByTestId("wizard-agent-row");
+    expect(agent.textContent).toMatch(/^Agent: /);
+    expect(
+      screen.getByTestId("wizard-project-row").compareDocumentPosition(agent) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
   });
 
   describe("profile", () => {

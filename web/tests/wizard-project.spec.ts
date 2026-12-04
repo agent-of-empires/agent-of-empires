@@ -55,7 +55,7 @@ const builtin = (name: string, acp_command: string) => ({
   acp_command,
 });
 
-/** A pick returns to the form, whose Project chip names it. */
+/** A pick returns to the form, whose Project row names it. */
 async function expectSelected(page: Page, path: string) {
   await expect(wizard(page).getByTestId("wizard-project-row")).toHaveAttribute("title", path);
 }
@@ -132,7 +132,7 @@ test.describe("project tabs", () => {
     await expect(done).toBeFocused();
   });
 
-  test("opening from the sidebar New session row focuses the Project chip, with no project yet", async ({ page }) => {
+  test("opening from the sidebar New session row focuses the Project row, with no project yet", async ({ page }) => {
     // No registered Project either; a lone one would be picked for you.
     await startWizard(page, { project: false, projects: [] });
     // No blur first: the button stays focused behind the wizard, as it does for a real click.
