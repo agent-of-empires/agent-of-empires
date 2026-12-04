@@ -549,6 +549,7 @@ async fn stop_newer_than_the_observed_one_refuses_the_prompt_start() {
                 no_revive: false,
             },
             Some(observed),
+            None,
         )
         .await;
 
@@ -1550,6 +1551,103 @@ async fn diff_comments_dropped_after_publish_still_claim_the_default_instruction
     );
     state.acp_supervisor.test_flush_worker_commands(&id).await;
     assert!(prompts.lock().unwrap().is_empty());
+}
+
+/// A prompt dropped while its default instructions claim is parked keeps its
+/// submission until the claim returns, so a later submission cannot overtake it.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_dropped_prompt_keeps_admission_order_through_its_claim() {
+    for diff in [false, true] {
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_config(|c| {
+            c.session.default_instructions = Some("Be terse.".into());
+        })
+        .unwrap();
+        let id = format!("sess-claim-order-{diff}");
+        let state = structured_state(&id, true).await;
+        let storage = crate::session::Storage::new_unwatched("default").unwrap();
+        storage
+            .update(|instances, _| {
+                instances.push(structured_instance(&id, true));
+                Ok(())
+            })
+            .unwrap();
+        let prompts = state
+            .acp_supervisor
+            .test_insert_worker_prompt_recording(&id)
+            .await;
+        let published_gate = Arc::new(tokio::sync::Barrier::new(2));
+        state
+            .acp_supervisor
+            .test_gate_prompt_publish(Arc::clone(&published_gate));
+        let handler = tokio::spawn({
+            let (state, id) = (Arc::clone(&state), id.clone());
+            async move {
+                if diff {
+                    acp_prompt_diff_comments(State(state), Path(id), diff_req("one"))
+                        .await
+                        .into_response()
+                } else {
+                    acp_prompt(
+                        State(state),
+                        Path(id),
+                        dashboard_headers(),
+                        prompt_req("one"),
+                    )
+                    .await
+                    .into_response()
+                }
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(10), published_gate.wait())
+            .await
+            .unwrap();
+        let persist_lock = state.session_service.persist_lock(&id).await;
+        let held = Arc::clone(&persist_lock).lock_owned().await;
+        tokio::time::timeout(Duration::from_secs(10), published_gate.wait())
+            .await
+            .unwrap();
+        // The map, `persist_lock` and `held`, plus the parked claim's clone.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while Arc::strong_count(&persist_lock) < 4 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the claim waits on the persist lock");
+        handler.abort();
+        assert!(handler.await.unwrap_err().is_cancelled(), "diff={diff}");
+
+        let mut second = tokio::spawn({
+            let (service, id) = (Arc::clone(&state.session_service), id.clone());
+            async move { service.prompt_submission_for_session(&id).await }
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), &mut second)
+                .await
+                .is_err(),
+            "diff={diff}: a later submission overtook the parked claim"
+        );
+        assert_eq!(Arc::strong_count(&persist_lock), 4, "diff={diff}");
+
+        drop(held);
+        let _second = tokio::time::timeout(Duration::from_secs(10), second)
+            .await
+            .expect("the submission frees once the claim returns")
+            .unwrap()
+            .expect("session exists");
+        assert_eq!(
+            state
+                .session_service
+                .with_default_instructions(&id, "two", true)
+                .await,
+            "two",
+            "diff={diff}"
+        );
+        state.acp_supervisor.test_flush_worker_commands(&id).await;
+        assert!(prompts.lock().unwrap().is_empty(), "diff={diff}");
+    }
 }
 
 /// Seed the rate-limit state a resume acts on: prompt A interrupted by a limit

@@ -284,13 +284,14 @@ pub(crate) async fn submit_prompt(
     id: &str,
     req: PromptSubmission<'_>,
 ) -> Result<PromptSubmitted, PromptSubmitError> {
-    let Some(_submission) = state
+    let Some(submission) = state
         .session_service
         .prompt_submission_for_session(id)
         .await
     else {
         return Err(PromptSubmitError::SessionNotFound);
     };
+    let submission = Arc::new(submission);
     let touch = if req.refuse_if_ignored {
         state
             .session_service
@@ -518,6 +519,7 @@ pub(crate) async fn submit_prompt(
                 origin_session: origin_session.clone(),
             },
             observed_stop.clone(),
+            Some(Arc::clone(&submission)),
         )
         .await;
     // A fresh prompt supersedes a queued rate-limit continuation (#3028),
@@ -709,13 +711,14 @@ pub async fn acp_prompt_diff_comments(
         Ok(j) => j,
         Err(rej) => return rej.into_response(),
     };
-    let Some(_submission) = state
+    let Some(submission) = state
         .session_service
         .prompt_submission_for_session(&id)
         .await
     else {
         return session_not_found();
     };
+    let submission = Arc::new(submission);
     let woke_idle_dormant = match state
         .session_service
         .touch_and_wake_on_prompt(&id, false)
@@ -780,11 +783,14 @@ pub async fn acp_prompt_diff_comments(
             false,
             crate::daemon::PromptOrigin::Dashboard,
         );
-        // Spawned before any await, so a dropped request cannot skip the claim.
+        // Spawned before any await and holding the submission, so a dropped
+        // request can neither skip the claim nor be overtaken by a later one.
         let claim = tokio::spawn({
             let service = Arc::clone(&state.session_service);
             let (id, markdown) = (id.clone(), req.assembled_markdown.clone());
+            let submission = Arc::clone(&submission);
             async move {
+                let _submission = submission;
                 service
                     .with_default_instructions(&id, &markdown, eligible)
                     .await
@@ -806,7 +812,7 @@ pub async fn acp_prompt_diff_comments(
             if !journaled {
                 state
                     .session_service
-                    .consume_default_instructions_after_acceptance(&id)
+                    .consume_default_instructions_after_acceptance(&id, Some(submission))
                     .await;
             }
             StatusCode::ACCEPTED.into_response()

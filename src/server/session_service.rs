@@ -37,6 +37,10 @@ enum ClaimOutcome {
     Conflict,
 }
 
+/// A shared prompt submission guard: released once every holder is done,
+/// so an owned task can keep admission order after its caller is dropped.
+pub(crate) type SubmissionHold = Arc<tokio::sync::OwnedMutexGuard<()>>;
+
 /// Marker error for a plugin create that reused an idempotency key with a
 /// different request payload. Callers downcast it the same way the HTTP
 /// handler downcasts `SessionBuildPanicked` / `HooksNeedTrust`.
@@ -1211,14 +1215,17 @@ impl SessionService {
 
     /// [`Self::send_turn`] admitting its resume against `observed_stop` (`Some`: the stop
     /// intent the caller decided on), so a newer stop is refused instead of cleared.
+    /// `submission` is the caller's submission guard, held through the default
+    /// instructions claim even if the caller is dropped.
     pub(crate) async fn send_turn_observing(
         self: &Arc<Self>,
         caller: &SessionCaller,
         id: &str,
         turn: SendTurnRequest<'_>,
         observed_stop: Option<Option<crate::process::worker_registry::StopIntent>>,
+        submission: Option<SubmissionHold>,
     ) -> Result<Option<u64>, SendTurnError> {
-        self.send_turn_inner(caller, id, turn, None, observed_stop)
+        self.send_turn_inner(caller, id, turn, None, observed_stop, submission)
             .await
     }
 
@@ -1231,7 +1238,7 @@ impl SessionService {
         turn: SendTurnRequest<'_>,
         classified_as: Option<crate::acp::supervisor::Classified>,
     ) -> Result<Option<u64>, SendTurnError> {
-        self.send_turn_inner(caller, id, turn, classified_as, None)
+        self.send_turn_inner(caller, id, turn, classified_as, None, None)
             .await
     }
 
@@ -1242,6 +1249,7 @@ impl SessionService {
         turn: SendTurnRequest<'_>,
         classified_as: Option<crate::acp::supervisor::Classified>,
         observed_stop: Option<Option<crate::process::worker_registry::StopIntent>>,
+        submission: Option<SubmissionHold>,
     ) -> Result<Option<u64>, SendTurnError> {
         let SendTurnRequest {
             resume_authority,
@@ -1456,7 +1464,9 @@ impl SessionService {
                 published.disposition,
                 crate::acp::supervisor::PromptDisposition::Forward
             );
+            let submission = submission.clone();
             async move {
+                let _submission = submission;
                 let receiver_ready = match epoch {
                     Some(epoch) => {
                         service
@@ -1520,7 +1530,8 @@ impl SessionService {
             }
         };
         if !journaled && outcome.is_ok() {
-            self.consume_default_instructions_after_acceptance(id).await;
+            self.consume_default_instructions_after_acceptance(id, submission)
+                .await;
         }
         if receiver.is_some() && outcome.is_err() {
             if let Some(seq) = published.last_seq {
@@ -1610,10 +1621,16 @@ impl SessionService {
     /// Consumes `default_instructions_sent` for an unjournaled prompt the worker
     /// accepted; owned, so a dropped request cannot skip it. A request dropped
     /// during the send itself can leave the flag for one later prompt.
-    pub(crate) async fn consume_default_instructions_after_acceptance(self: &Arc<Self>, id: &str) {
+    pub(crate) async fn consume_default_instructions_after_acceptance(
+        self: &Arc<Self>,
+        id: &str,
+        submission: Option<SubmissionHold>,
+    ) {
         let (service, id) = (Arc::clone(self), id.to_string());
-        let consumed =
-            tokio::spawn(async move { service.with_default_instructions(&id, "", false).await });
+        let consumed = tokio::spawn(async move {
+            let _submission = submission;
+            service.with_default_instructions(&id, "", false).await
+        });
         let _ = consumed.await;
     }
 
