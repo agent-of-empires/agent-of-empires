@@ -116,6 +116,7 @@ impl Instance {
             super::execution::hook_session_observation(
                 &self.id,
                 self.active_execution.as_ref(),
+                self.sandbox_launch.as_ref(),
                 None,
             )
         } else if self.uses_pi_session_sidecar() {
@@ -878,6 +879,7 @@ mod tests {
                         },
                         capture: None,
                         container: Some(container),
+                        container_cwd: Some("/workspace".into()),
                     }),
                     None,
                 ),
@@ -1057,6 +1059,7 @@ mod tests {
                 },
                 capture: Some(CaptureContext::PrimeStatus(runtime.clone())),
                 container: None,
+                container_cwd: None,
             });
             storage
                 .update(|instances, _| {
@@ -1287,6 +1290,7 @@ mod tests {
                     runtime: Some(runtime.clone()),
                 }),
                 container: None,
+                container_cwd: None,
             });
             storage
                 .update(|rows, _| {
@@ -1462,6 +1466,7 @@ mod tests {
             binding: execution,
             capture: Some(CaptureContext::Hooks(sidecar.clone())),
             container: None,
+            container_cwd: None,
         });
         let storage = crate::session::storage::Storage::new_unwatched(profile).unwrap();
         storage

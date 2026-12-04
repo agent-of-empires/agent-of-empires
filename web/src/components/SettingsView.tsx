@@ -852,7 +852,7 @@ export function SettingsView({
                     focusRequest={focusRequest}
                     values={web}
                     onSaveField={sendSave}
-                    hideFields={fieldsOnTab(schema, "web", "panels")}
+                    hideFields={[...fieldsOnTab(schema, "web", "panels"), ...fieldsOnTab(schema, "web", "terminal")]}
                   />
                 ))}
             </div>
@@ -860,7 +860,30 @@ export function SettingsView({
         );
 
       case "terminal":
-        return <TerminalSettings />;
+        return (
+          <div className="space-y-6">
+            <TerminalSettings />
+            <div className="space-y-4">
+              <div>
+                <h3 className={CAPTION}>Every browser</h3>
+                <p className="px-1 -mt-1 text-[13px] text-text-dim">
+                  Saved by AoE, so each browser you use shows the same.
+                </p>
+              </div>
+              {schemaGuard() ??
+                (settings && (
+                  <SchemaSection
+                    section="web"
+                    schema={schema}
+                    focusRequest={focusRequest}
+                    values={web}
+                    onSaveField={sendSave}
+                    onlyFields={fieldsOnTab(schema, "web", "terminal")}
+                  />
+                ))}
+            </div>
+          </div>
+        );
       case "security":
         return <SecuritySettings />;
       case "devices":

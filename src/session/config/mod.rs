@@ -2710,6 +2710,28 @@ pub struct WebConfig {
         summary = "Add panes from installed plugins, such as the GitHub pull-request pane, as they load."
     )]
     pub auto_open_plugin_panes: bool,
+
+    /// When the phone key row shows in the live terminal: always, or only
+    /// while the soft keyboard is open.
+    #[serde(default)]
+    #[setting(
+        label = "Key bar",
+        widget = "select",
+        options = "always:Always,keyboard:Only with keyboard",
+        web_only,
+        web_tab = "terminal",
+        global_only,
+        summary = "Only with keyboard hides the phone key row while the keyboard is closed; the typing bar stays."
+    )]
+    pub mobile_key_bar: MobileKeyBar,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MobileKeyBar {
+    #[default]
+    Always,
+    Keyboard,
 }
 
 impl Default for WebConfig {
@@ -2723,6 +2745,7 @@ impl Default for WebConfig {
             auto_open_diff_pane: false,
             auto_open_terminal_pane: false,
             auto_open_plugin_panes: false,
+            mobile_key_bar: MobileKeyBar::default(),
         }
     }
 }
