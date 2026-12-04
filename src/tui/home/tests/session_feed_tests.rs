@@ -1692,6 +1692,16 @@ fn live_send_attaches_an_agent_pane_whose_status_is_unclassified() {
 #[test]
 #[serial]
 fn live_send_recovery_refuses_a_shell_after_the_daemon_receipt() {
+    check_recovery_handoff(false);
+}
+
+#[test]
+#[serial]
+fn live_send_recovery_refuses_a_new_generation_after_settlement() {
+    check_recovery_handoff(true);
+}
+
+fn check_recovery_handoff(replace_generation: bool) {
     use crate::daemon::{RuntimeCursor, TerminalTarget, TerminalTargetStatus};
     use crate::session::{PaneObservation, PanePresence};
     use crate::tmux::test_helpers::{
@@ -1754,25 +1764,40 @@ fn live_send_recovery_refuses_a_shell_after_the_daemon_receipt() {
         Some(crate::tui::session_feed::SessionRequest::EnsureAgent { .. })
     ));
 
-    // Keep the same pane and session name, but replace its foreground process
-    // before applying the snapshot that would authorize the continuation.
-    assert!(crate::tmux::tmux_command()
-        .args(["respawn-pane", "-k", "-t", &pane, "sh"])
-        .status()
-        .unwrap()
-        .success());
-    wait_for_pane_command(&pane, "sh");
-    assert_eq!(only_pane_id(name), pane);
+    if !replace_generation {
+        assert!(crate::tmux::tmux_command()
+            .args(["respawn-pane", "-k", "-t", &pane, "sh"])
+            .status()
+            .unwrap()
+            .success());
+        wait_for_pane_command(&pane, "sh");
+        assert_eq!(only_pane_id(name), pane);
+    }
     std::sync::Arc::make_mut(&mut snapshot).cursor.revision = 2;
     env.view
         .session_feed
-        .publish_for_test(SessionFeedResult::Snapshot(snapshot));
+        .publish_for_test(SessionFeedResult::Snapshot(snapshot.clone()));
     env.view.apply_session_feed();
+    if replace_generation {
+        // The result is already queued. Apply a later run under the same name
+        // while the physical pane still passes the foreground process probe.
+        let next = std::sync::Arc::make_mut(&mut snapshot);
+        next.cursor.revision += 1;
+        next.contents.sessions[0].lifecycle_generation += 1;
+        env.view
+            .session_feed
+            .publish_for_test(SessionFeedResult::Snapshot(snapshot));
+        env.view.apply_session_feed();
+    }
 
     assert!(env.view.take_native_attachment().is_none());
     assert_eq!(
         env.view.info_dialog.as_ref().map(|dialog| dialog.message()),
-        Some("Could not confirm the agent is still running in the prepared pane.")
+        Some(if replace_generation {
+            "The prepared agent changed before input could be delivered."
+        } else {
+            "Could not confirm the agent is still running in the prepared pane."
+        })
     );
 }
 

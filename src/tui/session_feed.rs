@@ -376,7 +376,7 @@ pub(crate) struct NativePreparation {
 
 pub(crate) struct PreparedTerminal {
     pub tmux_name: String,
-    pub recheck_agent: bool,
+    pub recovery_generation: Option<u64>,
 }
 
 enum CommandRequest {
@@ -2301,7 +2301,7 @@ impl SessionFeed {
                             result: terminal,
                             ..
                         } = terminal;
-                        let mut recheck_agent = false;
+                        let mut recovery_generation = None;
                         let alive = snapshot
                             .contents
                             .sessions
@@ -2325,7 +2325,7 @@ impl SessionFeed {
                                             let recovering = matches!(receipt.outcome.status, crate::daemon::TerminalTargetStatus::Alive)
                                                 && (row.status == "Error"
                                                     || agent_origin.as_ref().is_some_and(|origin| origin.live_error));
-                                            recheck_agent = recovering;
+                                            recovery_generation = recovering.then_some(receipt.outcome.lifecycle_generation);
                                             let status_ok = (recovering && row.status == "Error")
                                                 || status_allows_attachment(row.status.as_str());
                                             let recovery_ok = !recovering
@@ -2374,7 +2374,7 @@ impl SessionFeed {
                                 _ => None,
                             };
                             let _ = terminal.send(name
-                                .map(|tmux_name| PreparedTerminal { tmux_name, recheck_agent })
+                                .map(|tmux_name| PreparedTerminal { tmux_name, recovery_generation })
                                 .ok_or_else(|| "Prepared target unavailable".into()));
                         }
                     }
