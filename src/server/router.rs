@@ -697,7 +697,7 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         )
         .route(
             "/api/sessions/{id}/acp/cancel/{if_turn_seq}",
-            post(api::acp_cancel_turn),
+            post(api::acp_cancel_turn).layer(read_only.clone()),
         )
         .route(
             "/api/sessions/{id}/acp/tasks/{task_id}/output",
