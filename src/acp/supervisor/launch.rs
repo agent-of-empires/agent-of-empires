@@ -487,10 +487,11 @@ impl<S: BroadcastSink> Supervisor<S> {
                 "{session_id}#mode"
             ))
             .await;
-            let mode_id = req
-                .acp_mode_id
-                .as_deref()
-                .or_else(|| crate::acp::agent_profiles::resolve(&req.agent).yolo_mode_id);
+            let mode_id = req.acp_mode_id.as_deref().or_else(|| {
+                crate::acp::agent_profiles::resolve(&req.agent)
+                    .yolo_mode_id
+                    .as_deref()
+            });
             apply_mode(&client, session_id, mode_id, "spawn").await;
         }
         Ok(())

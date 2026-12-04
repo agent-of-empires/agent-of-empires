@@ -5165,7 +5165,7 @@ mod tests {
                         },
                         Some(crate::acp::supervisor::Classified {
                             agent: "opencode".into(),
-                            profile: &crate::acp::agent_profiles::OPENCODE,
+                            profile: crate::acp::agent_profiles::resolve("opencode"),
                         }),
                     )
                     .await
@@ -5246,7 +5246,7 @@ mod tests {
         let _live = save_agent_record(id, "claude", true);
         let cut_for_bridge = crate::acp::supervisor::Classified {
             agent: "bridge".into(),
-            profile: &crate::acp::agent_profiles::CUSTOM_NEW,
+            profile: crate::acp::agent_profiles::alias_profile("/new").unwrap(),
         };
         let outcome = service
             .send_classified_turn(

@@ -14,6 +14,7 @@ pub mod slash;
 pub mod state;
 
 use std::io::Stdout;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -1147,13 +1148,37 @@ pub(super) fn handle_hover(state: &mut StructuredViewState, col: u16, row: u16) 
     changed
 }
 
+/// Repaint interval while the working banner animates. Shorter than the frame
+/// itself, so no frame is skipped; the home list's spinners tick at the same
+/// cadence.
+pub(crate) const WORKING_FRAME: Duration = Duration::from_millis(120);
+
+/// Frame boundaries are counted from one origin so a pass that paints nothing,
+/// such as pointer motion over an unchanged target, hands on the boundary it
+/// found instead of scheduling one further out.
+static FRAME_ORIGIN: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+/// The next working frame after `now`.
+fn next_working_frame(now: Instant) -> Instant {
+    let windows =
+        now.saturating_duration_since(*FRAME_ORIGIN).as_millis() / WORKING_FRAME.as_millis();
+    let frames = u32::try_from(windows).unwrap_or(u32::MAX);
+    *FRAME_ORIGIN + WORKING_FRAME.saturating_mul(frames) + WORKING_FRAME
+}
+
 /// The earliest instant the view changes without an event: the toast clearing,
-/// a notice timing out, or the wakeup badge changing. Shared with the embedded
-/// variant.
+/// a notice timing out, a wakeup badge changing, or the next working frame.
+/// Shared with the embedded variant.
 fn next_wake(state: &StructuredViewState, toast_deadline: Option<Instant>) -> Option<Instant> {
     let notice = state.next_notice_deadline().map(Instant::from_std);
     let wakeup = state.next_wakeup_deadline().map(Instant::from_std);
-    [toast_deadline, notice, wakeup].into_iter().flatten().min()
+    let working = state
+        .is_working()
+        .then(|| next_working_frame(Instant::now()));
+    [toast_deadline, notice, wakeup, working]
+        .into_iter()
+        .flatten()
+        .min()
 }
 
 /// Clear an elapsed toast, then let the next buffered plugin notification take
@@ -2676,6 +2701,68 @@ mod tests {
         assert!(expire_toast(&mut state, &mut deadline));
         assert!(state.toast.is_none());
         assert_eq!(deadline, None);
+    }
+
+    /// A state with a live socket, which the working animation requires.
+    fn live_state() -> StructuredViewState {
+        let mut state = test_state();
+        state.ws = Some(crate::acp::client::WsHandle::for_test());
+        state
+    }
+
+    #[tokio::test]
+    async fn working_view_wakes_on_the_spinner_frame() {
+        let mut state = live_state();
+        assert_eq!(next_wake(&state, None), None, "an idle view never wakes");
+
+        state.transcript.turn_active = true;
+        let wake = next_wake(&state, None).expect("a working view repaints");
+        assert!(
+            wake.saturating_duration_since(Instant::now()) <= WORKING_FRAME,
+            "the spinner frame is due within one interval"
+        );
+
+        state.transcript.turn_active = false;
+        state.transcript.background_agent_active = true;
+        assert!(
+            next_wake(&state, None).is_some(),
+            "a background sub-agent animates too"
+        );
+    }
+
+    /// A disconnect leaves the transcript's turn flags set; the view must still
+    /// stop repainting for an animation with nothing live behind it.
+    #[tokio::test]
+    async fn a_disconnect_stops_the_working_animation() {
+        let mut state = live_state();
+        state.transcript.turn_active = true;
+        assert!(next_wake(&state, None).is_some(), "a live turn animates");
+
+        state.ws = None;
+        assert_eq!(
+            next_wake(&state, None),
+            None,
+            "a dropped socket holds no frame"
+        );
+    }
+
+    /// A pass that paints nothing must hand on the boundary it found. Parking
+    /// the frame on `now` would let a stream of such passes starve the spinner.
+    #[test]
+    fn the_working_frame_stays_on_its_boundary() {
+        let origin = *FRAME_ORIGIN;
+        let boundary = origin + WORKING_FRAME * 10;
+        assert_eq!(next_working_frame(boundary), origin + WORKING_FRAME * 11);
+        assert_eq!(
+            next_working_frame(boundary + Duration::from_millis(119)),
+            origin + WORKING_FRAME * 11,
+            "a pass inside the window keeps the boundary"
+        );
+        assert_eq!(
+            next_working_frame(boundary + WORKING_FRAME),
+            origin + WORKING_FRAME * 12,
+            "an elapsed window moves to the next boundary"
+        );
     }
 
     #[test]

@@ -178,6 +178,12 @@ pub(crate) async fn project_sessions(
     // the constructor. Distinct `(profile, project_path)` pairs resolve once via
     // the shared cache.
     for (resp, inst) in sessions.iter_mut().zip(scoped_instances.iter().copied()) {
+        // The key the constructor resolved built-ins with: `agent_name`, else `tool`.
+        let agent_key = inst
+            .agent_name
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&inst.tool);
         let needs_identity = inst.tool != "claude"
             && matches!(resp.acp_agent.as_deref(), Some("claude" | "claude-code"));
         if !resp.acp_capable || needs_identity {
@@ -186,12 +192,6 @@ pub(crate) async fn project_sessions(
                 &inst.repo_config_path().to_string_lossy(),
             );
             if !resp.acp_capable {
-                // The key the constructor resolved built-ins with: `agent_name`, else `tool`.
-                let agent_key = inst
-                    .agent_name
-                    .as_deref()
-                    .filter(|name| !name.is_empty())
-                    .unwrap_or(&inst.tool);
                 resp.acp_capable = custom_agent_acp_capable(cfg, agent_key);
                 resp.acp_can_fork = inst.is_structured()
                     && crate::session::fork::custom_structured_fork_capable(agent_key, None, cfg);
@@ -210,18 +210,41 @@ pub(crate) async fn project_sessions(
                     explicit: inst.agent_name.clone(),
                 },
             };
-            let profile = match &agent {
+            let undeclared = match &agent {
                 SessionAgent::Worker(key) if crate::acp::agent_profiles::is_builtin(key) => {
-                    crate::acp::agent_profiles::resolve(key)
+                    crate::acp::agent_profiles::resolve_undeclared(key)
                 }
-                _ => {
+                _ => None,
+            };
+            let profile = match undeclared {
+                Some(profile) => profile,
+                None => {
                     let (session_cfg, default_agent) =
                         session_cfg_cache.profile_config(&inst.source_profile, &inst.project_path);
-                    agent.profile_with(&acp_registry, session_cfg, default_agent)
+                    let key = agent
+                        .classify_with(&acp_registry, session_cfg, default_agent)
+                        .agent;
+                    crate::acp::agent_profiles::client_profile(
+                        crate::plugin::registry(),
+                        &key,
+                        session_cfg,
+                    )
                 }
             };
             resp.agent_profile =
-                crate::acp::agent_profiles::to_wire(profile, profile.probe_fullscreen(&probes));
+                crate::acp::agent_profiles::to_wire(&profile, profile.probe_fullscreen(&probes));
+            resp.claude_fullscreen = inst.tool == "claude" && resp.agent_profile.fullscreen;
+        } else if crate::acp::agent_profiles::resolve_undeclared(agent_key).is_none() {
+            // A terminal row's tool a plugin declares: a custom agent of that name shadows it.
+            let (session_cfg, _) =
+                session_cfg_cache.profile_config(&inst.source_profile, &inst.project_path);
+            let profile = crate::acp::agent_profiles::client_profile(
+                crate::plugin::registry(),
+                agent_key,
+                session_cfg,
+            );
+            resp.agent_profile =
+                crate::acp::agent_profiles::to_wire(&profile, profile.probe_fullscreen(&probes));
             resp.claude_fullscreen = inst.tool == "claude" && resp.agent_profile.fullscreen;
         }
         // Only a terminal session that could switch needs the setting resolved.

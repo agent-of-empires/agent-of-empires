@@ -120,13 +120,19 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
   }
 
   const attention = model.needsAttention && !model.showUnreadGlyph;
+  // Not gated on `attention`: an unread fresh-Idle Session shown first must not hide a Waiting one behind it.
+  const waiting = model.hasWaiting;
+  // Only when the tint, weight and spoken hint carry it do the phone line and glyph leave it out.
+  const statusWaiting = waiting && attention && model.status === "Waiting";
   const labelTone = model.showUnreadGlyph
     ? "text-status-unread font-semibold"
-    : isSessionActive({ status: model.status, idle_entered_at: model.idleEnteredAt }, idleDecayWindowMs)
-      ? model.textClass
-      : isActive
-        ? "text-text-primary"
-        : "text-text-secondary";
+    : waiting
+      ? "text-status-waiting"
+      : isSessionActive({ status: model.status, idle_entered_at: model.idleEnteredAt }, idleDecayWindowMs)
+        ? model.textClass
+        : isActive
+          ? "text-text-primary"
+          : "text-text-secondary";
   const tooltip = model.showUnreadGlyph
     ? { text: meaningText(MARK_MEANING.unread), detail: null }
     : glyphTooltip(model.status, {
@@ -139,7 +145,11 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
   const errorLine = tooltip.detail;
   // A phone row reads in two lines, as Claude's app lists sessions: what is happening, then where.
   const phoneStatusLine = [
-    attention ? model.attentionHint.charAt(0).toUpperCase() + model.attentionHint.slice(1) : model.status,
+    statusWaiting
+      ? null
+      : attention
+        ? model.attentionHint.charAt(0).toUpperCase() + model.attentionHint.slice(1)
+        : model.status,
     model.branchLabel,
   ]
     .filter(Boolean)
@@ -181,7 +191,7 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
         data-selected={isSelected || undefined}
         className={`block w-full max-md:w-auto max-md:mx-2 text-left py-1.5 max-md:py-2.5 rounded-md max-md:rounded-2xl cursor-pointer select-none [-webkit-touch-callout:none] transition-colors duration-75 ${
           compact ? (indented ? "pl-3 pr-1" : "px-2") : indented ? "pl-5 pr-2" : "px-2.5"
-        } ${sessionRowChromeClass(isActive, isSelected)} ${isDeleting ? "opacity-50 pointer-events-none" : ""} focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-500`}
+        } ${sessionRowChromeClass(isActive, isSelected, waiting)} ${isDeleting ? "opacity-50 pointer-events-none" : ""} focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-500`}
       >
         {isSelected && <span className="sr-only">Selected</span>}
         <div className="flex items-center gap-2">
@@ -214,7 +224,8 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
               }`}
               data-attention={attention ? "true" : undefined}
               data-testid="sidebar-status-glyph"
-              aria-label={attention ? `${model.status} · ${model.attentionHint}` : undefined}
+              aria-label={attention && !statusWaiting ? `${model.status} · ${model.attentionHint}` : undefined}
+              aria-hidden={statusWaiting || undefined}
               aria-describedby={errorLine ? errorLineId : undefined}
               // Only a mouse hover opens it; a tap fires emulated mouse events and must not.
               onPointerEnter={(e) => e.pointerType === "mouse" && setGlyphTip((tip) => tip ?? "hover")}
@@ -241,7 +252,7 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
           )}
           <div className="min-w-0 flex-1">
             <span
-              className={`flex items-center gap-1.5 text-[17px] md:text-[14px] ${labelTone} ${model.effectivePinned ? "font-semibold" : ""} ${model.effectiveArchived || model.effectiveSnoozed ? "italic" : ""}`}
+              className={`flex items-center gap-1.5 text-[17px] md:text-[14px] ${labelTone} ${model.effectivePinned || waiting ? "font-semibold" : ""} ${model.effectiveArchived || model.effectiveSnoozed ? "italic" : ""}`}
             >
               {!compact && model.effectivePinned && (
                 <Tooltip text={meaningText(MARK_MEANING.pinned)}>
@@ -257,6 +268,7 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
               <span className="truncate" title={label}>
                 {label}
               </span>
+              {waiting && <span className="sr-only">, waiting for you</span>}
               {!compact && <RowTrailingBadges workspace={workspace} model={model} />}
               {!compact && (
                 <GroupExpandToggle
