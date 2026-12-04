@@ -294,6 +294,14 @@ impl CreateProgressRegistry {
             .cloned()
     }
 
+    /// Whether a create holds `key`, whoever may read its progress.
+    pub fn is_registered(&self, key: &str) -> bool {
+        self.live
+            .lock()
+            .expect("create progress registry poisoned")
+            .contains_key(key)
+    }
+
     fn is_live(&self, key: &str, progress: &Arc<CreateProgress>) -> bool {
         self.live
             .lock()

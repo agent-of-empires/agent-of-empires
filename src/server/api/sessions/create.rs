@@ -2425,7 +2425,9 @@ pub(super) fn create_failure(
 }
 
 /// `GET /api/sessions/create-progress/{key}`: stage and hook output of an
-/// in-flight create sent with this `idempotency_key`. 404 when none is running.
+/// in-flight create sent with this `idempotency_key`. 404 when none is running,
+/// or `409 create_outcome_unknown` when its row is still `Creating` with no
+/// create behind it, as a Daemon restart leaves it.
 /// `?wait=session_id` holds the answer until the create names its Session or ends.
 pub async fn create_session_progress(
     State(state): State<Arc<AppState>>,
@@ -2441,11 +2443,21 @@ pub async fn create_session_progress(
     } else {
         state.create_progress.snapshot(&key, local.as_deref())
     };
-    match snapshot {
-        Some(snapshot) => Json(snapshot).into_response(),
-        None => bare_not_found(),
+    if let Some(snapshot) = snapshot {
+        return Json(snapshot).into_response();
     }
+    let orphaned = !state.create_progress.is_registered(&key)
+        && find_by_idempotency_key(&state.instances.read().await, &key)
+            .is_some_and(|row| row.status == Status::Creating);
+    if orphaned {
+        return crate::server::api::api_error_with_code_header(
+            crate::daemon::ApiErrorCode::CreateOutcomeUnknown,
+            "This session's creation did not finish, so whether it was created is unknown.",
+        );
+    }
+    bare_not_found()
 }
+
 /// A local owner also sees why a requested image pull failed; the replayed failure stays public.
 pub(super) fn with_local_pull_detail(
     failure: crate::server::create_progress::CreateFailure,
