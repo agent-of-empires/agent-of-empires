@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { ChevronDown, ListFilter } from "lucide-react";
 import type { SessionStatus } from "../../lib/types";
 import { MENU } from "../../lib/surfaces";
@@ -22,6 +22,20 @@ export function FilterMenu({ sections, activeCount }: { sections: MenuSection[];
   const wrapRef = useRef<HTMLDivElement>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
+  // Unchecking a pick kept only because it was on unmounts its checkbox, so focus moves to a neighbour.
+  const handoff = useRef<{ from: HTMLInputElement; to: HTMLElement } | null>(null);
+  const toggleFrom = (input: HTMLInputElement, toggle: () => void) => {
+    const inputs = [...(panelRef.current?.querySelectorAll<HTMLInputElement>("input") ?? [])];
+    const i = inputs.indexOf(input);
+    const to = inputs[i + 1] ?? inputs[i - 1] ?? panelRef.current;
+    handoff.current = to ? { from: input, to } : null;
+    toggle();
+  };
+  useLayoutEffect(() => {
+    const pending = handoff.current;
+    handoff.current = null;
+    if (pending && !pending.from.isConnected) pending.to.focus();
+  });
 
   useEffect(() => {
     if (!open) return;
@@ -77,8 +91,9 @@ export function FilterMenu({ sections, activeCount }: { sections: MenuSection[];
           id={panelId}
           role="dialog"
           aria-label="Filter Sessions"
+          tabIndex={-1}
           data-testid="sidebar-filter-menu-panel"
-          className={`${MENU} absolute right-0 top-full mt-1 z-50 w-60 max-h-[calc(100vh-10rem)] overflow-y-auto overscroll-contain px-1.5`}
+          className={`${MENU} absolute right-0 top-full mt-1 z-50 w-60 focus:outline-none max-h-[calc(100vh-10rem)] overflow-y-auto overscroll-contain px-1.5`}
         >
           {sections.length === 0 && <p className="px-2 py-2 text-[12px] text-text-muted">No Sessions to filter.</p>}
           {sections.map((section) => (
@@ -97,7 +112,7 @@ export function FilterMenu({ sections, activeCount }: { sections: MenuSection[];
                   <input
                     type="checkbox"
                     checked={o.checked}
-                    onChange={() => section.toggle(o.value)}
+                    onChange={(e) => toggleFrom(e.currentTarget, () => section.toggle(o.value))}
                     data-testid={o.testId}
                     className="size-3.5 accent-brand-500"
                   />

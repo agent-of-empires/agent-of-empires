@@ -332,6 +332,36 @@ describe("the Filter menu", () => {
     expect(titles()).toHaveLength(1);
   });
 
+  it("hands focus to the next checkbox when unchecking a pick removes its own, and Escape still closes", () => {
+    const tree = (waiting: SessionResponse["status"]) => {
+      const workspaces = [ws("alpha", { status: waiting }), ws("beta")];
+      return (
+        <SessionActionProvider
+          sessions={workspaces.flatMap((w) => w.sessions)}
+          runtimeEpoch="boot"
+          observedById={{}}
+          onSessionMutation={() => {}}
+        >
+          <WorkspaceSidebar {...sidebarProps(workspaces)} />
+        </SessionActionProvider>
+      );
+    };
+    const { rerender } = render(tree("Waiting"));
+    toggleFilter();
+    openFilterMenu();
+    check("sidebar-filter-option-status-Waiting");
+    rerender(tree("Running"));
+    const waiting = screen.getByTestId("sidebar-filter-option-status-Waiting");
+    waiting.focus();
+    fireEvent.click(waiting);
+    expect(waiting.isConnected).toBe(false);
+    // Waiting is the first Status, so focus goes on to Running.
+    expect(document.activeElement).toBe(screen.getByTestId("sidebar-filter-option-status-Running"));
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "Filter Sessions" })).toBeNull();
+    expect(document.activeElement).toBe(menuButton());
+  });
+
   it("lists only the Statuses, Agents and Projects in use, with their Session counts, and plugin facets", () => {
     plugin.entries = facet;
     renderSidebar([ws("alpha"), ws("beta", { status: "Running" }), ws("gamma", { status: "Running", tool: "codex" })]);
