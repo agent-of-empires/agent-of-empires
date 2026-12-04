@@ -1616,6 +1616,37 @@ impl Session {
             .ok_or_else(|| anyhow::anyhow!("No agent pane in session {}", self.name))
     }
 
+    /// Recheck the input target without treating a surviving hook as process evidence.
+    pub(crate) fn confirms_live_agent(&self, deadline: &crate::tmux::TmuxCommandDeadline) -> bool {
+        let Ok(pane) = self.live_pane_target_with_deadline(deadline) else {
+            return false;
+        };
+        let mut command = crate::tmux::tmux_query_command();
+        command.args([
+            "display-message",
+            "-p",
+            "-t",
+            &pane,
+            "#{session_name}\t#{pane_dead}\t#{pane_current_command}\t#{pane_start_command}",
+        ]);
+        deadline.run(&mut command).is_ok_and(|output| {
+            if !output.status.success() {
+                return false;
+            }
+            let Ok(fields) = std::str::from_utf8(&output.stdout) else {
+                return false;
+            };
+            let mut fields = fields.trim_end_matches('\n').splitn(4, '\t');
+            matches!(
+                (fields.next(), fields.next(), fields.next(), fields.next()),
+                (Some(name), Some("0"), Some(current), Some(start))
+                    if name == self.name && !current.is_empty()
+                        && !super::utils::is_pane_running_shell_command(
+                            current, start.contains(PANE_ENV_FILE_PREFIX))
+            )
+        })
+    }
+
     pub(crate) fn capture_pane_with_cursor_with_deadline(
         &self,
         lines: usize,

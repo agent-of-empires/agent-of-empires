@@ -371,7 +371,12 @@ impl NativeInputLease {
 
 pub(crate) struct NativePreparation {
     pub lease: NativeLease,
-    pub result: tokio::sync::oneshot::Receiver<Result<String, String>>,
+    pub result: tokio::sync::oneshot::Receiver<Result<PreparedTerminal, String>>,
+}
+
+pub(crate) struct PreparedTerminal {
+    pub tmux_name: String,
+    pub recheck_agent: bool,
 }
 
 enum CommandRequest {
@@ -504,7 +509,7 @@ struct PendingTerminal {
     target: Option<AuxiliaryTarget>,
     agent_origin: Option<AgentPreparationOrigin>,
     cancelled: Arc<AtomicBool>,
-    result: tokio::sync::oneshot::Sender<Result<String, String>>,
+    result: tokio::sync::oneshot::Sender<Result<PreparedTerminal, String>>,
 }
 
 struct AgentPreparationOrigin {
@@ -2296,6 +2301,7 @@ impl SessionFeed {
                             result: terminal,
                             ..
                         } = terminal;
+                        let mut recheck_agent = false;
                         let alive = snapshot
                             .contents
                             .sessions
@@ -2319,6 +2325,7 @@ impl SessionFeed {
                                             let recovering = matches!(receipt.outcome.status, crate::daemon::TerminalTargetStatus::Alive)
                                                 && (row.status == "Error"
                                                     || agent_origin.as_ref().is_some_and(|origin| origin.live_error));
+                                            recheck_agent = recovering;
                                             let status_ok = (recovering && row.status == "Error")
                                                 || status_allows_attachment(row.status.as_str());
                                             let recovery_ok = !recovering
@@ -2366,7 +2373,9 @@ impl SessionFeed {
                                 Some(CommandReply::Restart(receipt)) => receipt.outcome.target.map(|target| target.tmux_session),
                                 _ => None,
                             };
-                            let _ = terminal.send(name.ok_or_else(|| "Prepared target unavailable".into()));
+                            let _ = terminal.send(name
+                                .map(|tmux_name| PreparedTerminal { tmux_name, recheck_agent })
+                                .ok_or_else(|| "Prepared target unavailable".into()));
                         }
                     }
                     if let Some(reply) = pending.reply.take() {
@@ -3653,7 +3662,8 @@ mod tests {
                 feed.publish_for_test(SessionFeedResult::Snapshot(ready.clone()));
                 feed.mark_snapshot_applied(ready);
                 assert!(feed.drain_command_errors().is_empty());
-                assert_eq!(prepared.result.try_recv().unwrap().unwrap(), "native-owned");
+                let ready = prepared.result.try_recv().unwrap().unwrap();
+                assert_eq!(ready.tmux_name, "native-owned");
                 assert!(requests.try_recv().is_err());
                 assert!(feed.can_submit("session"));
             }
