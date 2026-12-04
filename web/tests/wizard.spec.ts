@@ -220,14 +220,19 @@ test.describe("panels focus their first field", () => {
 });
 
 test.describe("create progress", () => {
-  test("a slow create shows the running hook and its output, and can continue in the background", async ({ page }) => {
+  test("a slow create opens its Session once the Daemon names it, with the running hook there", async ({ page }) => {
     let release!: () => void;
     const held = new Promise<void>((resolve) => (release = resolve));
     const polledKeys: string[] = [];
     await page.route("**/api/sessions/create-progress/**", (r) => {
       polledKeys.push(decodeURIComponent(new URL(r.request().url()).pathname.split("/").pop()!));
       return r.fulfill({
-        json: { stage: "running_hooks", hook: "npm install", output: ["resolving deps", "added 12 packages"] },
+        json: {
+          stage: "running_hooks",
+          hook: "npm install",
+          output: ["resolving deps", "added 12 packages"],
+          session_id: "slow-session",
+        },
       });
     });
     const created = await startWizard(page, {
@@ -238,15 +243,16 @@ test.describe("create progress", () => {
       },
     });
     await launch(page);
-    const w = wizard(page);
-    await expect(w.getByTestId("create-progress-hook")).toContainText("npm install");
-    await expect(w.getByTestId("create-progress-output")).toContainText("added 12 packages");
+    await expect(wizard(page)).toHaveCount(0);
+    await expect(page).toHaveURL(/\/session\/slow-session$/);
+    const creating = page.getByTestId("creating-session");
+    await expect(creating.getByTestId("create-progress-hook")).toContainText("npm install");
+    await expect(creating.getByTestId("create-progress-output")).toContainText("added 12 packages");
     expect(polledKeys[0]).toBe(created[0]?.idempotency_key);
 
-    await w.getByRole("button", { name: "Continue in background" }).click();
-    await expect(w).toHaveCount(0);
     release();
-    await expect(page.getByText('"slow-one" is ready')).toBeVisible();
+    await expect(creating).toHaveCount(0);
+    await expect(page.getByText('"slow-one" is ready')).toHaveCount(0);
   });
 });
 
@@ -966,8 +972,7 @@ test.describe("Sandbox row", () => {
       await expect(box).toBeInViewport();
       await launch(page);
 
-      await expect(w.getByTestId("create-progress")).toContainText("Pulling latest image");
-      await expect(w.getByText("A large image can take a few minutes to download.")).toBeVisible();
+      await expect(w.getByText("Creating session...")).toBeVisible();
       expect(created[0]!.pull_latest_image).toBe(true);
       release();
 
@@ -1191,9 +1196,12 @@ test.describe("create failure", () => {
         return true;
       },
     });
+    // The Daemon names the Session, so the wizard opens it and the refusal arrives after it closed.
+    await page.route("**/api/sessions/create-progress/**", (r) =>
+      r.fulfill({ json: { stage: "running_hooks", hook: null, output: [], session_id: "held-session" } }),
+    );
     await page.setViewportSize({ width: 375, height: 600 });
     await launch(page);
-    await wizard(page).getByRole("button", { name: "Continue in background" }).click();
     await expect(wizard(page)).toHaveCount(0);
     await page.evaluate(() => {
       for (let i = 1; i <= 15; i++) {

@@ -596,6 +596,9 @@ pub(crate) async fn spawn_structured_session(
                 *groups = crate::session::GroupTree::new_with_groups(std::slice::from_ref(instance), groups).get_all_groups();
                 Ok(())
             })?;
+            if let Some(progress) = progress.as_deref() {
+                progress.set_session_id(&instance.id);
+            }
             generation
         };
         drop(identity);
@@ -2133,6 +2136,13 @@ mod tests {
                     peer.unwrap_err()
                         .downcast_ref::<LifecycleReservationError>(),
                     Some(&LifecycleReservationError::Busy(LifecycleOperation::Launch)),
+                );
+                let row = Storage::open_unwatched(profile).unwrap().load().unwrap();
+                let row = row.iter().find(|row| row.title == "hooked").unwrap();
+                assert_eq!(
+                    progress.snapshot().session_id.as_deref(),
+                    Some(row.id.as_str()),
+                    "the progress names the session while its hook runs"
                 );
                 std::fs::write(&release, "").unwrap();
             }
