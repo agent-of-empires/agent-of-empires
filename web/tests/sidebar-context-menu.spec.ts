@@ -391,7 +391,7 @@ test.describe("Sidebar Switch agent on a terminal row (#4033)", () => {
 });
 
 // The `ctx:no` row badge marks sessions whose next launch cannot resume context, except
-// agents that never resume and sessions with nothing to resume yet.
+// agents that never resume and Structured sessions with nothing to resume yet.
 test.describe("Context resume badge", () => {
   const session = (id: string, title: string, fields: Record<string, unknown> = {}): MockSessionInput => ({
     id,
@@ -408,6 +408,10 @@ test.describe("Context resume badge", () => {
         context_resume: { state: "unavailable", reason: "previous_failure" },
       }),
       session("missing", "Missing target", {
+        context_resume: { state: "unavailable", reason: "no_target" },
+      }),
+      session("structured-new", "New structured", {
+        view: "structured",
         context_resume: { state: "unavailable", reason: "no_target" },
       }),
       session("shell", "Plain shell", {
@@ -434,10 +438,13 @@ test.describe("Context resume badge", () => {
     await expect(page.getByTitle("Context resume unavailable: the previous resume attempt failed")).toHaveText(
       "ctx:no",
     );
+    await expect(page.getByTitle("Context resume unavailable: no resume target has been captured")).toHaveText(
+      "ctx:no",
+    );
     await expect(page.getByTitle("Context resume unavailable", { exact: true })).toHaveText("ctx:no");
     await expect(page.getByRole("link", { name: /Failed resume/ })).toHaveAccessibleName(/Failed resume ctx:no$/);
     for (const title of [
-      "Missing target",
+      "New structured",
       "Plain shell",
       "Runtime check",
       "Available context",
