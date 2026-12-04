@@ -139,7 +139,7 @@ test.describe("project tabs", () => {
     await page.getByTestId("sidebar-new-session").click();
     const w = wizard(page);
     await expect(w.getByTestId("wizard-project-row")).toBeFocused();
-    await expect(w.getByTestId("wizard-project-row")).toHaveText("Project: Choose a project");
+    await expect(w.getByTestId("wizard-project-row")).toHaveAccessibleName("Project: Choose a project");
   });
 
   // Each tab's field remounts when a Retry reload finishes; `settled` waits until its focus effect has run.
