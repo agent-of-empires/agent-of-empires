@@ -81,13 +81,14 @@ impl HomeView {
     }
 
     /// Enter live send against a pane the daemon has already confirmed ready.
-    /// `tmux_name` is the receipt's target, so nothing is resolved locally.
+    /// Recovery keeps the receipt's physical pane for the lifetime of the input worker.
     pub(in crate::tui) fn enter_live_send_with(
         &mut self,
         session_id: &str,
         tmux_name: &str,
         target: crate::tui::home::live_send::LiveSendTarget,
         lease: crate::tui::session_feed::NativeLease,
+        pinned_pane: Option<String>,
     ) -> Result<(), ()> {
         if !lease.is_valid() || !self.session_feed.native_interaction_available() {
             return Err(());
@@ -183,15 +184,12 @@ impl HomeView {
             .preview_capture_worker
             .as_ref()
             .map(live_send::LiveCaptureWorker::waker);
-        // Spawn the background worker that dispatches translated
-        // keystrokes as one-shot `tmux send-keys` subprocesses (the
-        // pre-#1485 path; control-mode was tried as an optimization
-        // but turned out to be unreliable on real-world tmux setups
-        // and was removed in favor of this simpler model).
+        // The worker owns both the native lease and any recovery pin.
         self.live_send_worker = Some(live_send::LiveSendWorker::spawn(
             tmux_name,
             capture_wake,
             lease,
+            pinned_pane,
         ));
         // Start every live-mode entry (including a switch from another
         // session) with a disarmed leader menu, so a half-entered chord

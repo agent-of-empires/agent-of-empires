@@ -4536,6 +4536,7 @@ async fn prepare_agent_session_inner(
                 lifecycle_generation: generation,
                 profile: profile.clone(),
                 agent_process_confirmed: false,
+                agent_pane_id: None,
             })
         };
         drop(rows);

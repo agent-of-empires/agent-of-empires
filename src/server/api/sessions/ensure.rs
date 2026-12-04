@@ -183,6 +183,7 @@ pub async fn ensure_tool(
             lifecycle_generation,
             profile,
             agent_process_confirmed: false,
+            agent_pane_id: None,
         }),
     )
 }
@@ -301,6 +302,7 @@ pub(super) async fn agent_target_response(
     let lock = state.instance_lock(id).await;
     let guard = lock.lock().await;
     let worker_state = state.clone();
+    let already_running = outcome.is_none();
     let result = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         use crate::session::SessionStore;
         let native = crate::server::session_store::NativeSessionStore::open(
@@ -317,9 +319,10 @@ pub(super) async fn agent_target_response(
         );
         anyhow::ensure!(!instance.is_structured(), AgentTargetUnavailable);
         native.configuration(Some(&instance.source_profile))?;
-        let (name, agent_process_confirmed) =
-            agent_pane_in(&instance, true, |name, _, confirmed| {
-                (name.to_owned(), confirmed)
+        let (name, agent_process_confirmed, agent_pane_id) =
+            agent_pane_in(&instance, true, |name, pane_id, confirmed| {
+                let id = (already_running && confirmed).then(|| pane_id.to_owned());
+                (name.to_owned(), confirmed, id)
             })?
             .ok_or(AgentTargetUnavailable)?;
         native.adopt_agent_observation(
@@ -330,12 +333,18 @@ pub(super) async fn agent_target_response(
                 legacy_tool: None,
             },
         )?;
-        Ok((instance, name, agent_process_confirmed, ownership))
+        Ok((
+            instance,
+            name,
+            agent_process_confirmed,
+            agent_pane_id,
+            ownership,
+        ))
     })
     .await
     .map_err(anyhow::Error::from)
     .and_then(|result| result);
-    let (instance, name, agent_process_confirmed, ownership) = match result {
+    let (instance, name, agent_process_confirmed, agent_pane_id, ownership) = match result {
         Ok(target) => target,
         Err(error) => return agent_target_error(state, error),
     };
@@ -383,6 +392,9 @@ pub(super) async fn agent_target_response(
     });
     if agent_process_confirmed {
         body["agent_process_confirmed"] = true.into();
+    }
+    if let Some(id) = agent_pane_id {
+        body["agent_pane_id"] = id.into();
     }
     if let Some(outcome) = outcome {
         body["resume_outcome"] = match outcome {
@@ -531,6 +543,7 @@ pub async fn ensure_terminal(
                 lifecycle_generation,
                 profile,
                 agent_process_confirmed: false,
+                agent_pane_id: None,
             }),
         ),
     )

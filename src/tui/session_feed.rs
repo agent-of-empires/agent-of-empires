@@ -376,7 +376,12 @@ pub(crate) struct NativePreparation {
 
 pub(crate) struct PreparedTerminal {
     pub tmux_name: String,
-    pub recovery_generation: Option<u64>,
+    pub recovery: Option<RecoveryPane>,
+}
+
+pub(crate) struct RecoveryPane {
+    pub generation: u64,
+    pub pane_id: String,
 }
 
 enum CommandRequest {
@@ -2368,14 +2373,22 @@ impl SessionFeed {
                                 "Prepared target no longer matches the applied snapshot".into(),
                             ));
                         } else {
-                            let name = match pending.reply.take() {
-                                Some(CommandReply::Terminal(receipt)) => Some(receipt.outcome.tmux_session),
-                                Some(CommandReply::Restart(receipt)) => receipt.outcome.target.map(|target| target.tmux_session),
+                            let outcome = match pending.reply.take() {
+                                Some(CommandReply::Terminal(receipt)) => Some(receipt.outcome),
+                                Some(CommandReply::Restart(receipt)) => receipt.outcome.target,
                                 _ => None,
                             };
-                            let _ = terminal.send(name
-                                .map(|tmux_name| PreparedTerminal { tmux_name, recovery_generation })
-                                .ok_or_else(|| "Prepared target unavailable".into()));
+                            let ready = outcome.and_then(|outcome| {
+                                let recovery = match recovery_generation {
+                                    Some(generation) => Some(RecoveryPane {
+                                        generation,
+                                        pane_id: outcome.agent_pane_id?,
+                                    }),
+                                    None => None,
+                                };
+                                Some(PreparedTerminal { tmux_name: outcome.tmux_session, recovery })
+                            });
+                            let _ = terminal.send(ready.ok_or_else(|| "Prepared target unavailable".into()));
                         }
                     }
                     if let Some(reply) = pending.reply.take() {
@@ -3651,6 +3664,7 @@ mod tests {
                             tmux_session: "native-owned".into(),
                             status: crate::daemon::TerminalTargetStatus::Exists,
                             agent_process_confirmed: false,
+                            agent_pane_id: None,
                             lifecycle_generation: 4,
                             profile: "test".into(),
                         },
@@ -5158,6 +5172,7 @@ mod tests {
                     tmux_session: "agent-3".into(),
                     status: crate::daemon::TerminalTargetStatus::Alive,
                     agent_process_confirmed: false,
+                    agent_pane_id: None,
                     lifecycle_generation: 3,
                     profile: "test".into(),
                 },
@@ -5208,6 +5223,7 @@ mod tests {
                     tmux_session: "agent-4".into(),
                     status: crate::daemon::TerminalTargetStatus::Alive,
                     agent_process_confirmed: false,
+                    agent_pane_id: None,
                     lifecycle_generation: 4,
                     profile: "test".into(),
                 },
@@ -5235,31 +5251,55 @@ mod tests {
         let stopped = ("Error", "Stopped");
         let deleting = ("Error", "Deleting");
         let starting = ("Error", "Starting");
+        let confirmed = (true, Some("%4"));
+        let unconfirmed = (false, None);
         for (statuses, pane, tmux_session, generations, receipt, attach) in [
-            (unknown, Alive, same, (4, 4), (Existing, false), true),
-            (idle, Alive, same, (4, 4), (Existing, false), true),
-            (stopped, Alive, same, (4, 4), (Existing, true), false),
-            (deleting, Alive, same, (4, 4), (Existing, true), false),
-            (unknown, Alive, other, (4, 4), (Existing, false), false),
-            (unknown, Alive, same, (4, 5), (Existing, false), false),
-            (unknown, Dead, same, (4, 4), (Existing, false), false),
-            (unknown, Absent, same, (4, 4), (Existing, false), false),
-            (error, Alive, same, (4, 4), (Existing, true), true),
-            (error, Alive, same, (4, 4), (Existing, false), false),
-            (starting, Absent, None, (5, 5), (Restarted, true), true),
-            (cleared, Alive, same, (5, 5), (Restarted, true), true),
-            (error, Alive, same, (5, 5), (Restarted, true), false),
-            (error, Dead, same, (4, 4), (Existing, true), false),
-            (error, Alive, other, (4, 4), (Existing, true), false),
-            (error, Alive, same, (4, 5), (Existing, true), false),
-            (error, Alive, same, (5, 5), (Existing, true), false),
-            (cleared, Alive, same, (4, 4), (Existing, true), true),
-            (cleared, Alive, same, (4, 4), (Existing, false), false),
-            (cleared, Alive, same, (5, 5), (Existing, true), false),
+            (unknown, Alive, same, (4, 4), (Existing, unconfirmed), true),
+            (idle, Alive, same, (4, 4), (Existing, unconfirmed), true),
+            (stopped, Alive, same, (4, 4), (Existing, confirmed), false),
+            (deleting, Alive, same, (4, 4), (Existing, confirmed), false),
+            (
+                unknown,
+                Alive,
+                other,
+                (4, 4),
+                (Existing, unconfirmed),
+                false,
+            ),
+            (unknown, Alive, same, (4, 5), (Existing, unconfirmed), false),
+            (unknown, Dead, same, (4, 4), (Existing, unconfirmed), false),
+            (
+                unknown,
+                Absent,
+                same,
+                (4, 4),
+                (Existing, unconfirmed),
+                false,
+            ),
+            (error, Alive, same, (4, 4), (Existing, confirmed), true),
+            (error, Alive, same, (4, 4), (Existing, unconfirmed), false),
+            (error, Alive, same, (4, 4), (Existing, (true, None)), false),
+            (
+                starting,
+                Absent,
+                None,
+                (5, 5),
+                (Restarted, unconfirmed),
+                true,
+            ),
+            (cleared, Alive, same, (5, 5), (Restarted, unconfirmed), true),
+            (error, Alive, same, (5, 5), (Restarted, confirmed), false),
+            (error, Dead, same, (4, 4), (Existing, confirmed), false),
+            (error, Alive, other, (4, 4), (Existing, confirmed), false),
+            (error, Alive, same, (4, 5), (Existing, confirmed), false),
+            (error, Alive, same, (5, 5), (Existing, confirmed), false),
+            (cleared, Alive, same, (4, 4), (Existing, confirmed), true),
+            (cleared, Alive, same, (4, 4), (Existing, unconfirmed), false),
+            (cleared, Alive, same, (5, 5), (Existing, confirmed), false),
         ] {
             let (selected_status, applied_status) = statuses;
             let (receipt_generation, generation) = generations;
-            let (receipt_status, agent_process_confirmed) = receipt;
+            let (receipt_status, (agent_process_confirmed, agent_pane_id)) = receipt;
             let row: crate::daemon::SessionResponse = serde_json::from_value(serde_json::json!({
                 "id": "session",
                 "profile": "test",
@@ -5289,6 +5329,7 @@ mod tests {
                         tmux_session: "agent-4".into(),
                         status: receipt_status,
                         agent_process_confirmed,
+                        agent_pane_id: agent_pane_id.map(str::to_owned),
                         lifecycle_generation: receipt_generation,
                         profile: "test".into(),
                     },
@@ -5408,6 +5449,7 @@ mod tests {
                     tmux_session: "daemon-owned-target".into(),
                     status: crate::daemon::TerminalTargetStatus::Exists,
                     agent_process_confirmed: false,
+                    agent_pane_id: None,
                     lifecycle_generation: 4,
                     profile: "test".into(),
                 },

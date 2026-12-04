@@ -8,8 +8,8 @@
 //! encoded to raw terminal bytes and written into the pane socket, bypassing tmux's key
 //! translation, so the encoder honors the pane's DECCKM itself. That is the default:
 //! ordinary batches use the live input channel as their single writer. A batch containing
-//! `Paste` sets `force_tmux` for the entire batch, including other keys, to preserve ordering
-//! through tmux instead of mixing socket writes with `send-keys` on one pty input stream.
+//! `Paste` uses tmux for the entire batch to preserve ordering. A recovered agent also
+//! uses tmux: its session-keyed VT channel need not belong to the receipt's pane.
 //!
 //! Otherwise each action forks `tmux send-keys`: plain characters literally, every other
 //! key by tmux key name with `C-` / `M-` prefixes. That covers tmux older than 3.8 (where
@@ -514,6 +514,7 @@ impl LiveSendWorker {
         tmux_name: String,
         capture_wake: Option<LiveCaptureWake>,
         lease: crate::tui::session_feed::NativeLease,
+        pinned_pane: Option<String>,
     ) -> Self {
         let (tx, rx) = channel::<WorkerMsg>();
         let lock_lost = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -620,7 +621,13 @@ impl LiveSendWorker {
                             }
                         }
                         if !batch.is_empty() {
-                            match dispatch_batch(&tmux_name, &owner_id, batch, &lease) {
+                            match dispatch_batch(
+                                &session,
+                                &owner_id,
+                                batch,
+                                &lease,
+                                pinned_pane.as_deref(),
+                            ) {
                                 ResizeDispatchResult::Failed => {
                                     owned = false;
                                     thread_resize_failed.store(true, Ordering::Relaxed);
@@ -2234,10 +2241,11 @@ enum ResizeDispatchResult {
 /// Walk one drained batch and execute it as one-shot tmux subprocesses: coalescing merges
 /// literal runs into one send-keys call, while named keys and resizes dispatch singly.
 fn dispatch_batch(
-    tmux_name: &str,
+    session: &crate::tmux::Session,
     resize_owner: &str,
     batch: Vec<WorkerMsg>,
     lease: &crate::tui::session_feed::NativeLease,
+    pinned_pane: Option<&str>,
 ) -> ResizeDispatchResult {
     let actions = coalesce(batch);
     // A Paste can only go through tmux (`paste-buffer -p` decides whether the pane gets
@@ -2250,7 +2258,13 @@ fn dispatch_batch(
             break;
         }
         let is_resize = matches!(action, TmuxAction::Resize { .. });
-        match dispatch_via_fork(tmux_name, &action, force_tmux, Some(resize_owner)) {
+        match dispatch_via_fork(
+            session,
+            &action,
+            force_tmux,
+            Some(resize_owner),
+            pinned_pane,
+        ) {
             Ok(()) if is_resize => resize_result = ResizeDispatchResult::Succeeded,
             Ok(()) => {}
             Err(err) => {
@@ -2272,12 +2286,13 @@ fn dispatch_batch(
 /// Execute one TmuxAction as a one-shot tmux subprocess. A module-level fn rather than a
 /// method, so the spawned thread can call it without holding a worker reference.
 fn dispatch_via_fork(
-    tmux_name: &str,
+    session: &crate::tmux::Session,
     action: &TmuxAction,
     force_tmux: bool,
     resize_owner: Option<&str>,
+    pinned_pane: Option<&str>,
 ) -> anyhow::Result<()> {
-    use std::process::Stdio;
+    use crate::tmux::InputPane;
 
     // Fast path (`[tmux] vt_live`): while a live input channel is armed for this pane,
     // ordinary batches send pane input through the socket, not `send-keys`. A batch
@@ -2295,13 +2310,16 @@ fn dispatch_via_fork(
     // empty-bytes encoding still drops without forking: nothing proves the writer is dead,
     // so falling back could race a live socket writer.
     #[cfg(unix)]
-    if let Some(app_cursor) = crate::tmux::vt::input_mode(tmux_name).filter(|_| !force_tmux) {
+    if let Some(app_cursor) = (pinned_pane.is_none() && !force_tmux)
+        .then(|| crate::tmux::vt::input_mode(session.name()))
+        .flatten()
+    {
         if !matches!(action, TmuxAction::Resize { .. } | TmuxAction::Paste(_)) {
             let bytes = encode_action_bytes(action, app_cursor);
             if bytes.is_empty() {
                 return Ok(());
             }
-            if crate::tmux::vt::try_send_input(tmux_name, &bytes) {
+            if crate::tmux::vt::try_send_input(session.name(), &bytes) {
                 return Ok(());
             }
             tracing::warn!(
@@ -2313,70 +2331,36 @@ fn dispatch_via_fork(
         }
     }
 
-    let target = crate::tmux::Session::from_name(tmux_name)
-        .live_pane_target_with_deadline(&crate::tmux::TmuxCommandDeadline::new())?;
-    let mut cmd = crate::tmux::tmux_command();
-    cmd.stderr(Stdio::null());
+    let resolved;
+    let pane = match pinned_pane {
+        Some(id) => InputPane::Agent(session, id),
+        None => {
+            resolved =
+                session.live_pane_target_with_deadline(&crate::tmux::TmuxCommandDeadline::new())?;
+            InputPane::Resolved(&resolved)
+        }
+    };
     match action {
-        TmuxAction::Literal(s) => {
-            // tmux's command parser reads a trailing `;` in a `send-keys -l` payload as a
-            // command separator and drops it, even after `--`, so it never reaches the pane
-            // (#1942). Peel the trailing semicolons and send them as raw hex (`-H 3b`),
-            // which tmux passes through verbatim; embedded and leading ones survive `-l`.
-            let (head, semis) = crate::tmux::peel_trailing_semicolons(s);
-            if semis > 0 {
-                if !head.is_empty() {
-                    send_literal(&target, head)?;
-                }
-                return crate::tmux::Session::from_name(tmux_name)
-                    .send_raw_bytes(&vec![0x3b; semis]);
-            }
-            // `-l --` mirrors `send_literal_no_enter`: a literal send plus the
-            // end-of-options marker, so a payload starting with `-` isn't read as a flag.
-            cmd.args(["send-keys", "-t", &target, "-l", "--", s.as_str()]);
-        }
-        TmuxAction::Named(name) => {
-            cmd.args(["send-keys", "-t", &target, name.as_str()]);
-        }
+        TmuxAction::Literal(text) => pane.send_literal(text),
+        TmuxAction::Named(name) => pane.send_keys(&[name]),
         TmuxAction::NamedRepeat { name, count } => {
-            // `-N <count>` repeats the key in one fork. tmux renders each press in the
-            // pane's current cursor-key mode, so wheel-forward arrows honor DECCKM.
-            let count = count.to_string();
-            cmd.args(["send-keys", "-t", &target, "-N", &count, name.as_str()]);
+            pane.send_keys(&["-N", &count.to_string(), name])
         }
-        TmuxAction::HexBytes(bytes) => {
-            // `-H` sends each arg as the hex value of an ASCII character, used for control
-            // bytes (CR, TAB, ESC) and the bracketed-paste markers, none of which ride a
-            // `-l` payload safely. ARG_MAX chunking and the hex encoding live in the shared
-            // tmux layer, which the web live view's input path also uses.
-            return crate::tmux::Session::from_name(tmux_name).send_raw_bytes(bytes);
-        }
-        TmuxAction::Paste(text) => {
-            // tmux emits the bracketed-paste markers only when the program set DECSET
-            // 2004, so a raw shell gets clean text instead of literal `00~` / `01~`.
-            return crate::tmux::Session::from_name(tmux_name).paste_text(text);
-        }
+        TmuxAction::HexBytes(bytes) => pane.send_raw_bytes(bytes),
+        TmuxAction::Paste(text) => pane.paste(text),
         TmuxAction::Resize { cols, rows } => {
             // tmux checks ownership in the same command queue as the resize; the worker's
             // earlier heartbeat check only filters stale batches and cannot authorize a
             // later subprocess.
             let owner = resize_owner
                 .ok_or_else(|| anyhow::anyhow!("live-send resize has no owner token"))?;
-            if !crate::tmux::Session::from_name(tmux_name)
-                .resize_window_if_owner(owner, *cols, *rows)
-            {
+            pane.checked_id()?;
+            if !session.resize_window_if_owner(owner, *cols, *rows) {
                 anyhow::bail!("live-send resize lost ownership, failed, or timed out");
             }
-            return Ok(());
+            Ok(())
         }
     }
-    let status = cmd
-        .status()
-        .map_err(|e| anyhow::anyhow!("spawn live-send tmux subprocess: {}", e))?;
-    if !status.success() {
-        anyhow::bail!("live-send tmux subprocess exited non-zero for {:?}", action);
-    }
-    Ok(())
 }
 
 /// Encode a `TmuxAction` to raw terminal bytes for the persistent-input fast path. It
@@ -2656,7 +2640,7 @@ pub(super) fn send_key_oneshot(
         INFLIGHT_ONESHOT.fetch_sub(1, Ordering::AcqRel);
         return false;
     }
-    let tmux_name = tmux_name.to_string();
+    let session = crate::tmux::Session::from_name(tmux_name);
     let action = match key {
         TmuxKey::Literal(s) => TmuxAction::Literal(s),
         TmuxKey::Named(name) => TmuxAction::Named(name),
@@ -2672,7 +2656,7 @@ pub(super) fn send_key_oneshot(
             if !lease.is_valid() {
                 return;
             }
-            if let Err(err) = dispatch_via_fork(&tmux_name, &action, false, None) {
+            if let Err(err) = dispatch_via_fork(&session, &action, false, None, None) {
                 tracing::warn!(
                     target: "tui.live_send",
                     error = %err,
@@ -2690,25 +2674,6 @@ pub(super) fn send_key_oneshot(
         return false;
     }
     true
-}
-
-/// Send a literal string through one `tmux send-keys -l --` fork, for the head of a payload
-/// whose trailing semicolons were peeled off (see [`dispatch_via_fork`]).
-fn send_literal(target: &str, s: &str) -> anyhow::Result<()> {
-    use std::process::Stdio;
-    let mut cmd = crate::tmux::tmux_command();
-    cmd.stderr(Stdio::null());
-    cmd.args(["send-keys", "-t", target, "-l", "--", s]);
-    let status = cmd
-        .status()
-        .map_err(|e| anyhow::anyhow!("spawn live-send tmux subprocess: {}", e))?;
-    if !status.success() {
-        anyhow::bail!(
-            "live-send tmux subprocess exited non-zero for literal {:?}",
-            s
-        );
-    }
-    Ok(())
 }
 
 /// What the translator says to do with one incoming key event. The exit-chord check lives
@@ -2836,10 +2801,11 @@ mod tests {
         lease.cancel_continuation();
         assert_eq!(
             dispatch_batch(
-                "missing-native-session",
+                &crate::tmux::Session::from_name("missing-native-session"),
                 "owner",
                 vec![WorkerMsg::Resize { cols: 80, rows: 24 }],
                 &lease,
+                None,
             ),
             ResizeDispatchResult::None,
         );
@@ -3841,11 +3807,101 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
+    fn recovered_live_send_worker_keeps_every_input_on_the_receipt_pane() {
+        use crate::tmux::test_helpers::{
+            only_pane_id, require_tmux, settle_server, split_pane, wait_for_pane_command,
+            TmuxTestSession,
+        };
+        require_tmux!();
+        settle_server();
+        let fixture = TmuxTestSession::new("aoe_test_live_pin");
+        let name = fixture.name();
+        assert!(crate::tmux::tmux_command()
+            .args(["new-session", "-d", "-s", name, "cat"])
+            .status()
+            .unwrap()
+            .success());
+        let first = only_pane_id(name);
+        let pinned = split_pane(name, "exec cat");
+        wait_for_pane_command(&first, "cat");
+        wait_for_pane_command(&pinned, "cat");
+        let session = crate::tmux::Session::from_name(name);
+        for selector in [name, "%", ":^", ""] {
+            assert!(
+                !session.confirms_live_agent_in(selector, &crate::tmux::TmuxCommandDeadline::new())
+            );
+        }
+
+        let wake = CaptureWake::default();
+        let worker = LiveSendWorker::spawn(
+            name.to_string(),
+            Some(LiveCaptureWake {
+                nudge: wake.clone(),
+            }),
+            crate::tui::session_feed::NativeLease::valid_for_test(),
+            Some(pinned.clone()),
+        );
+        let send = |key| {
+            let before = *wake.0.lock().unwrap();
+            worker.send(key);
+            let mut after = before;
+            wait_for_capture_wake(&wake, &mut after, std::time::Duration::from_secs(5));
+            assert_ne!(before, after, "input worker did not finish its dispatch");
+        };
+        for key in [
+            TmuxKey::Literal("marker;;".into()),
+            TmuxKey::Named("x".into()),
+            TmuxKey::NamedRepeat {
+                name: "y".into(),
+                count: 2,
+            },
+            TmuxKey::HexBytes(vec![b'z']),
+            TmuxKey::Paste("tail".into()),
+        ] {
+            send(key);
+        }
+        let capture = |pane: &str| {
+            session
+                .capture_pane_at(pane, 10)
+                .expect("capture test pane")
+        };
+        wait_until("pinned input", std::time::Duration::from_secs(5), || {
+            capture(&pinned).contains("marker;;xyyztail")
+        });
+        assert!(crate::tmux::tmux_command()
+            .args(["kill-pane", "-t", &pinned])
+            .status()
+            .unwrap()
+            .success());
+        assert_eq!(only_pane_id(name), first);
+        send(TmuxKey::Literal("stale".into()));
+        // An ordinary write fences the observation of the still-live replacement.
+        crate::tmux::InputPane::Resolved(&first)
+            .send_literal("fence")
+            .unwrap();
+        wait_until(
+            "replacement fence",
+            std::time::Duration::from_secs(5),
+            || capture(&first).contains("fence"),
+        );
+        let replacement = capture(&first);
+        assert!(!replacement.contains("stale") && !replacement.contains("marker"));
+    }
+
+    #[test]
     fn live_send_worker_reports_failed_resize() {
         let name = "aoe_test_missing_live_resize";
         let action = TmuxAction::Resize { cols: 80, rows: 24 };
         assert!(
-            dispatch_via_fork(name, &action, false, Some("test-owner")).is_err(),
+            dispatch_via_fork(
+                &crate::tmux::Session::from_name(name),
+                &action,
+                false,
+                Some("test-owner"),
+                None,
+            )
+            .is_err(),
             "the bounded resize path must expose failure"
         );
 
@@ -3853,6 +3909,7 @@ mod tests {
             name.to_string(),
             None,
             crate::tui::session_feed::NativeLease::valid_for_test(),
+            None,
         );
         worker.resize(80, 24);
         wait_until(
@@ -3947,6 +4004,7 @@ mod tests {
             guard.name().to_string(),
             None,
             crate::tui::session_feed::NativeLease::valid_for_test(),
+            None,
         );
         wait_until(
             "worker entry steal",
@@ -4006,6 +4064,7 @@ mod tests {
             guard.name().to_string(),
             None,
             crate::tui::session_feed::NativeLease::valid_for_test(),
+            None,
         );
         wait_until(
             "worker entry steal",
@@ -4036,6 +4095,7 @@ mod tests {
             guard.name().to_string(),
             None,
             crate::tui::session_feed::NativeLease::valid_for_test(),
+            None,
         );
         worker.resize(60, 20);
         wait_until(
@@ -4096,6 +4156,7 @@ mod tests {
             guard.name().to_string(),
             None,
             crate::tui::session_feed::NativeLease::valid_for_test(),
+            None,
         );
         worker.resize(60, 20);
         wait_until(
@@ -4123,15 +4184,24 @@ mod tests {
     fn queued_resize_batch_does_not_dispatch_after_its_native_lease_is_revoked() {
         let lease = crate::tui::session_feed::NativeLease::valid_for_test();
         let queued = vec![WorkerMsg::Resize { cols: 80, rows: 24 }];
-        let missing_target = format!("aoe_absent_lease_probe_{}", uuid::Uuid::new_v4());
+        let missing_target = crate::tmux::Session::from_name(&format!(
+            "aoe_absent_lease_probe_{}",
+            uuid::Uuid::new_v4()
+        ));
         assert_eq!(
-            dispatch_batch(&missing_target, "fixture-owner", queued.clone(), &lease),
+            dispatch_batch(
+                &missing_target,
+                "fixture-owner",
+                queued.clone(),
+                &lease,
+                None,
+            ),
             ResizeDispatchResult::Failed,
             "positive control reaches real resize dispatch for a valid lease and absent target"
         );
         lease.cancel_continuation();
         assert_eq!(
-            dispatch_batch(&missing_target, "fixture-owner", queued, &lease),
+            dispatch_batch(&missing_target, "fixture-owner", queued, &lease, None),
             ResizeDispatchResult::None,
             "already queued native work must not reach resize dispatch after revocation"
         );

@@ -293,6 +293,7 @@ impl PendingStructuredInput {
 pub(in crate::tui) struct ReadyNativeAttachment {
     pub id: String,
     pub tmux_name: String,
+    pub recovery: Option<crate::tui::session_feed::RecoveryPane>,
     pub lease: crate::tui::session_feed::NativeLease,
     /// What the caller asked to do with this pane once it was ready.
     pub intent: crate::tui::home::panes::PaneIntent,
