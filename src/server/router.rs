@@ -23,6 +23,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             "/api/runtime/snapshot",
             get(super::runtime::get_runtime_snapshot),
         )
+        .route(
+            "/api/runtime/set-base-selection",
+            get(api::select_session_diff_base),
+        )
         .route("/api/runtime/ws", get(super::runtime::runtime_ws))
         // Explicit browser visibility heartbeat. Ordinary API requests do not
         // imply the dashboard is foregrounded, so they must not suppress push.
@@ -158,7 +162,9 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         )
         .route(
             "/api/sessions/{id}/diff-base",
-            patch(api::update_session_diff_base).layer(read_only.clone()),
+            patch(api::update_session_diff_base)
+                .post(api::set_session_diff_base)
+                .layer(read_only.clone()),
         )
         .route(
             "/api/sessions/{id}/worktree-name",
@@ -745,6 +751,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/acp/agents", get(api::list_acp_agents))
         .route("/api/acp/option-catalog", get(api::get_option_catalog))
+        .route(
+            "/api/acp/quickstart",
+            post(api::apply_quickstart).layer(read_only.clone()),
+        )
         .route(
             "/api/importable-sessions",
             get(api::list_importable_sessions),

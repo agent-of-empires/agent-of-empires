@@ -60,6 +60,7 @@ impl Instance {
             _ if capture.reads_hook_sidecar(context) => super::execution::hook_session_observation(
                 &self.id,
                 self.active_execution.as_ref(),
+                self.sandbox_launch.as_ref(),
                 None,
             ),
             crate::agents::SessionCaptureBackend::Pi => self.pi_published_conversation(true),

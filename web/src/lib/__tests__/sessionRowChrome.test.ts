@@ -20,8 +20,11 @@ describe("sessionRowChromeClass", () => {
     expect(
       [sessionRowChromeClass(true, false), sessionRowChromeClass(true, true)].some((c) => c.includes("hover:")),
     ).toBe(false);
-    expect(sessionRowChromeClass(false, false)).toContain("hover:bg-surface-800/60");
-    expect(sessionRowChromeClass(false, true)).toContain("hover:bg-surface-800/60");
+    // The group variant keeps a sidebar row lit while the pointer is on its ⋯, a sibling of the link.
+    for (const chrome of [sessionRowChromeClass(false, false), sessionRowChromeClass(false, true)]) {
+      expect(chrome).toContain("hover:bg-surface-800/60 group-hover/row:bg-surface-800/60");
+    }
+    expect(sessionRowChromeClass(false, false, true)).toContain("group-hover/row:bg-status-waiting/20");
   });
 
   it("tints a waiting row amber unless it's open, keeping the selection ring", () => {

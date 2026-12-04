@@ -902,6 +902,30 @@ impl Instance {
         Some((detection.status, detection.rule))
     }
 
+    /// Whether the agent's own screen reads as idle by its manifest's rules, with no pane title
+    /// or hook file (a predecessor launch can leave either behind) and not by the idle default.
+    /// `None` when no manifest rule can read idle from the screen, or configured rules replace
+    /// the manifest (their no-match default reads idle on any screen).
+    pub(crate) fn screen_reads_idle(&self, session: &tmux::Session) -> Option<bool> {
+        let profile = &self.source_profile;
+        let alias = tmux::status_rules::effective_detect_as(profile, &self.tool, &self.detect_as);
+        let manifest_tool: &str = if alias.is_empty() { &self.tool } else { &alias };
+        let rules_tool = tmux::status_rules::detection_tool(profile, &self.tool, &self.detect_as);
+        let plan = tmux::DetectionPlan::for_manifest(profile, &rules_tool, manifest_tool)?;
+        if !plan.screen_can_read_idle() {
+            return None;
+        }
+        let Ok(content) = session.try_capture_pane(plan.capture_policy().scope.lines()) else {
+            return Some(false);
+        };
+        let clean = tmux::utils::strip_ansi(&content);
+        let detection = plan.detect(&clean, &tmux::Observation::new("", None, true));
+        Some(
+            detection.status == Some(Status::Idle)
+                && detection.rule != tmux::detect::Detection::idle_by_default().rule,
+        )
+    }
+
     /// [`Self::detect_pane_now`] of `pane` and what its input box holds, both from one capture,
     /// so a frame change can't pair one screen's status with another's box. A failed capture is
     /// retried once, and both are read from the one that succeeds. The box is read from the

@@ -504,11 +504,13 @@ impl Instance {
         if reads_sidecar {
             let sidecar_id = self.id.clone();
             let active = self.active_execution.clone();
+            let launch = self.sandbox_launch.clone();
             let reserved = super::execution::ReservedClaudeConfirmation::for_instance(self);
             let poll_fn: crate::session::poller::SessionIdPollFn = Box::new(move |_| {
                 let sidecar = super::execution::hook_session_observation(
                     &sidecar_id,
                     active.as_ref(),
+                    launch.as_ref(),
                     Some(std::time::Duration::from_secs(300)),
                 );
                 match &reserved {
@@ -516,6 +518,7 @@ impl Instance {
                         super::execution::hook_session_observation(
                             &sidecar_id,
                             active.as_ref(),
+                            launch.as_ref(),
                             None,
                         )
                     }),
@@ -1686,6 +1689,7 @@ mod tests {
                     cwd: "/workspace".into(),
                 }),
                 container: None,
+                container_cwd: None,
             });
         };
         bind(&mut current, &shared_store);
@@ -2236,6 +2240,7 @@ mod tests {
             },
             capture: None,
             container: None,
+            container_cwd: None,
         };
         let mut inst = Instance::new("foreign-poller", "/tmp/foreign-poller");
         let mut poller = crate::session::poller::SessionPoller::new(

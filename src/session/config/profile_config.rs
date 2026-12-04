@@ -962,7 +962,7 @@ mod tests {
         }}));
 
         let merged = merge_configs(global, &profile);
-        assert_eq!(merged.acp.default_agent, "claude-code");
+        assert_eq!(merged.acp.default_agent.as_deref(), Some("claude-code"));
         assert_eq!(merged.acp.replay_events, 1024);
         assert_eq!(merged.acp.node_path, "/opt/node");
         // Not overridden: inherits global default.
@@ -982,13 +982,13 @@ mod tests {
     #[test]
     fn test_merge_configs_acp_inherits_when_none() {
         let mut global = Config::default();
-        global.acp.default_agent = "from-global".to_string();
+        global.acp.default_agent = Some("from-global".to_string());
         global.acp.max_concurrent_workers = 7;
 
         let profile = profile_from(json!({"acp": {"replay_events": 42}}));
         let merged = merge_configs(global, &profile);
         assert_eq!(merged.acp.replay_events, 42);
-        assert_eq!(merged.acp.default_agent, "from-global");
+        assert_eq!(merged.acp.default_agent.as_deref(), Some("from-global"));
         assert_eq!(merged.acp.max_concurrent_workers, 7);
     }
 

@@ -15,7 +15,7 @@ interface Props {
   /** Must focus synchronously: iOS shows the keyboard only for focus moved inside the tap. */
   onOpen: () => void;
   onClose: () => void;
-  /** Opens the compose sheet; omitted where the key row already has a Compose key. */
+  /** Opens the compose sheet; omitted while a shown key row has a Compose key. */
   onCompose?: () => void;
   /** No key row below: the bar keeps the row's gap and owns the home-indicator clearance. */
   bottomEdge?: boolean;
@@ -65,7 +65,7 @@ export function TerminalTypingBar({
     <div
       data-terminal-typing-bar
       data-bottom-edge={bottomEdge || undefined}
-      className={`shrink-0 flex items-center gap-2 px-3 pt-2 bg-surface-900 ${bottomEdge ? "pb-[calc(env(safe-area-inset-bottom)+0.375rem)]" : ""}`}
+      className={`shrink-0 flex items-center gap-2 px-3 pt-2 bg-surface-900 ${bottomEdge ? "pb-[var(--typing-bar-edge-gap)]" : ""}`}
     >
       <button
         type="button"

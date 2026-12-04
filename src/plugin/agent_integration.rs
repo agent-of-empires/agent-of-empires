@@ -346,6 +346,10 @@ impl DeclaredAgent {
 
     /// Whether the plugin's extension publishes the conversation id into the
     /// session's hook sidecar from a sandbox.
+    ///
+    /// `ExtensionSidecar` reads the sidecar in every context, `Unsupported`
+    /// included, so the sandbox context has to be checked here: a host-only
+    /// declaration writes nothing into a container.
     pub(crate) fn publishes_sandbox_sidecar(&self) -> bool {
         self.with_definition(|definition| {
             definition
@@ -353,7 +357,7 @@ impl DeclaredAgent {
                 .and_then(|support| support.capture)
                 .is_some_and(|capture| {
                     capture.backend == crate::agents::SessionCaptureBackend::ExtensionSidecar
-                        && capture.reads_hook_sidecar(capture.sandbox)
+                        && capture.sandbox == crate::agents::SessionCaptureContext::PaneScoped
                 })
         })
         .unwrap_or(false)
@@ -1706,9 +1710,8 @@ mod tests {
     use super::*;
     use std::time::SystemTime;
 
-    #[test]
-    fn an_extension_sidecar_declaration_reads_the_hook_sidecar() {
-        let manifest: aoe_plugin_api::PluginManifest = toml::from_str(
+    fn declared_extension_sidecar(host: &str, sandbox: &str) -> super::DeclaredAgent {
+        let manifest: aoe_plugin_api::PluginManifest = toml::from_str(&format!(
             r#"
 id = "acme.sidecar"
 name = "Sidecar"
@@ -1722,10 +1725,10 @@ kind = "flag"
 flag = "--continue"
 [agent_integrations.launch.capture]
 backend = "extension_sidecar"
-host = "pane_scoped"
-sandbox = "pane_scoped"
-"#,
-        )
+host = "{host}"
+sandbox = "{sandbox}"
+"#
+        ))
         .unwrap();
         let registry = std::sync::Arc::new(super::super::PluginRegistry::from_test_plugins(vec![
             super::super::LoadedPlugin {
@@ -1739,8 +1742,12 @@ sandbox = "pane_scoped"
                 granted: true,
             },
         ]));
-        let agent = declared_agent(registry, "example-helper", std::iter::empty()).unwrap();
-        agent
+        declared_agent(registry, "example-helper", std::iter::empty()).unwrap()
+    }
+
+    #[test]
+    fn an_extension_sidecar_declaration_reads_the_hook_sidecar() {
+        declared_extension_sidecar("pane_scoped", "pane_scoped")
             .with_definition(|definition| {
                 let capture = definition.session_support.unwrap().capture.unwrap();
                 assert_eq!(
@@ -1762,6 +1769,24 @@ sandbox = "pane_scoped"
                 );
             })
             .unwrap();
+    }
+
+    #[test]
+    fn only_a_sandbox_capture_declaration_mounts_the_hook_directory() {
+        for (sandbox, publishes) in [("pane_scoped", true), ("unsupported", false)] {
+            let agent = declared_extension_sidecar("pane_scoped", sandbox);
+            assert_eq!(
+                agent.publishes_sandbox_sidecar(),
+                publishes,
+                "sandbox capture is {sandbox}"
+            );
+            assert_eq!(
+                agent.writes_session_hook_dir(),
+                publishes,
+                "a host-only declaration reports no status and installs no hooks, \
+                 so it has no reason to mount"
+            );
+        }
     }
 
     #[test]
