@@ -118,6 +118,7 @@ pub struct WsHandle {
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(200);
 
 impl WsHandle {
+    /// Keeps the frame channel open until shutdown without yielding a frame.
     #[cfg(test)]
     pub(crate) fn for_test() -> Self {
         let (tx, rx) = mpsc::channel(1);
@@ -134,7 +135,6 @@ impl WsHandle {
             shutdown,
         }
     }
-
     pub async fn recv(&mut self) -> Option<Result<WsMessage, WsError>> {
         self.rx.recv().await
     }

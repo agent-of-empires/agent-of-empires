@@ -402,7 +402,7 @@ describe("the filter bar", () => {
 
   it("gives a header the count and pill of the rows it shows, collapsed or not", () => {
     for (const collapsed of [false, true]) {
-      const workspaces = [ws("calm"), ws("waiting", { status: "Waiting" })];
+      const workspaces = [ws("calm"), ws("waiting", { status: "Waiting" }), ws("broken", { status: "Error" })];
       const groups = buildSessionGroups(workspaces, {
         idleDecayWindowMs: 60_000,
         compareWorkspace: compareWorkspacesByCustomOrder(workspaces.map((w) => w.id)),
@@ -410,12 +410,14 @@ describe("the filter bar", () => {
       });
       renderSidebar(workspaces, { groups });
       const header = () => screen.getAllByTestId("sidebar-group-header")[0]!;
-      expect(titles()).toHaveLength(collapsed ? 0 : 2);
-      expect(within(header()).getByTestId("sidebar-group-session-count").textContent).toBe("(2)");
+      expect(titles()).toHaveLength(collapsed ? 0 : 3);
+      expect(within(header()).getByTestId("sidebar-group-session-count").textContent).toBe("(3)");
+      expect(within(header()).queryByTestId("sidebar-group-waiting-badge")).not.toBeNull();
       expect(within(header()).queryByTestId("sidebar-group-attention-badge")).not.toBeNull();
       toggleFilter();
       type("calm");
       expect(within(header()).getByTestId("sidebar-group-session-count").textContent).toBe("(1)");
+      expect(within(header()).queryByTestId("sidebar-group-waiting-badge")).toBeNull();
       expect(within(header()).queryByTestId("sidebar-group-attention-badge")).toBeNull();
       cleanup();
     }

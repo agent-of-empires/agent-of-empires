@@ -275,6 +275,7 @@ function AcpChrome({
           sessionId={sessionId}
           isSandboxed={view.isSandboxed}
           recreateContainer={view.recreateContainer}
+          onSwitchToTerminal={view.onSwitchToTerminal}
         />
       </div>
     );

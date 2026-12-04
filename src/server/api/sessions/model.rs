@@ -8,6 +8,10 @@ use crate::time::Timestamp;
 
 /// Convert session facts without runtime snapshots.
 pub(crate) fn session_response_from_instance(inst: &Instance) -> SessionResponse {
+    let profile_config = std::cell::OnceCell::new();
+    let load = || {
+        profile_config.get_or_init(|| crate::session::resume_profile_config(&inst.source_profile))
+    };
     let mut response = session_response_from_instance_with_plan(
         inst,
         &crate::json_probe::Memo::default(),
@@ -17,8 +21,27 @@ pub(crate) fn session_response_from_instance(inst: &Instance) -> SessionResponse
         None,
         None,
     );
-    response.context_resume = Some(context_resume_for(inst));
+    response.context_resume = Some(context_resume_with(inst, load));
+    // Only a plugin profile can be shadowed by a custom agent, so only then read the config.
+    let key = agent_key(inst);
+    if crate::acp::agent_profiles::resolve_undeclared(key).is_none() {
+        response.agent_profile = crate::acp::agent_profiles::wire_for(
+            crate::plugin::registry(),
+            key,
+            crate::acp::agent_profiles::custom_agent_names(load().session()),
+            &crate::json_probe::Memo::default(),
+        );
+        response.claude_fullscreen = inst.tool == "claude" && response.agent_profile.fullscreen;
+    }
     response
+}
+
+/// The agent a row resolves its profile for: `agent_name`, else `tool`.
+fn agent_key(inst: &Instance) -> &str {
+    inst.agent_name
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(inst.tool.as_str())
 }
 
 /// Convert backend session facts with the request's plan and runtime snapshots.
@@ -38,15 +61,14 @@ pub(super) fn session_response_from_instance_with_plan(
         None => (false, None),
     };
     let row = SessionProjection::new(inst, &inst.source_profile);
-    // Same agent resolution as `acp_agent`.
-    let agent_profile = crate::acp::agent_profiles::resolve(
-        inst.agent_name
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(inst.tool.as_str()),
+    // Same agent resolution as `acp_agent`; callers that hold the session config apply its
+    // custom agents afterwards.
+    let agent_profile_wire = crate::acp::agent_profiles::wire_for(
+        crate::plugin::registry(),
+        agent_key(inst),
+        std::iter::empty(),
+        probes,
     );
-    let agent_profile_wire =
-        crate::acp::agent_profiles::to_wire(agent_profile, agent_profile.probe_fullscreen(probes));
     let timestamp = |value: Option<Timestamp>| value.map(|t| t.to_rfc3339());
     let status = if inst
         .lifecycle_reservation
@@ -294,6 +316,7 @@ pub(super) fn truncate_title(s: &str, max: usize) -> String {
     out
 }
 
+#[cfg(test)]
 pub(super) fn context_resume_for(inst: &Instance) -> ContextResumeAvailability {
     let mut resolved = None;
     context_resume_with(inst, || {

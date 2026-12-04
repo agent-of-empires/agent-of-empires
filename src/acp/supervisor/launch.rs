@@ -1170,7 +1170,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             if req.yolo_mode {
                 crate::acp::agent_profiles::resolve(&req.agent)
                     .yolo_mode_id
-                    .map(str::to_owned)
+                    .clone()
             } else {
                 None
             }
