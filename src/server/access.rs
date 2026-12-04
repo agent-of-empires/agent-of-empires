@@ -2184,6 +2184,7 @@ mod tests {
         ("DELETE", "/api/sessions/{id}/acp", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/acp/approvals/{nonce}", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/acp/cancel", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/acp/cancel/{if_turn_seq}", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/acp/config-option", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/acp/disable", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/acp/elicitations/{nonce}", Elevation::NotElevated, "{}"),
