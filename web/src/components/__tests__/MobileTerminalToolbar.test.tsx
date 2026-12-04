@@ -109,7 +109,7 @@ describe("MobileTerminalToolbar keys", () => {
     act(() => vi.advanceTimersByTime(1 + 2 * HOLD_REPEAT_INTERVAL_MS));
     expect(sendData).toHaveBeenCalledTimes(3);
     fireEvent.pointerUp(back);
-    fireEvent.click(back);
+    fireEvent.click(back, { detail: 1 });
     act(() => vi.advanceTimersByTime(10 * HOLD_REPEAT_INTERVAL_MS));
     expect(sendData).toHaveBeenCalledTimes(3);
     expect(new Set(sendData.mock.calls.map(([d]) => d))).toEqual(new Set(["\x7f"]));
@@ -273,7 +273,7 @@ describe("MobileTerminalToolbar Ctrl latch", () => {
       expect(ctrl.getAttribute("aria-pressed")).toBe("false");
     }
     fireEvent.pointerUp(back);
-    fireEvent.click(back);
+    fireEvent.click(back, { detail: 1 });
     act(() => vi.advanceTimersByTime(10 * HOLD_REPEAT_INTERVAL_MS));
     expect(sendData.mock.calls).toEqual([["\r"], ["\x7f"], ["\x7f"], ["\x7f"], ["\x7f"]]);
   });
@@ -314,11 +314,12 @@ describe("MobileTerminalToolbar before the socket opens", () => {
 
   it("a hold never outlives a disabled spell, and the next tap or keyboard press sends once", () => {
     vi.useFakeTimers();
-    type Step = "down" | "release" | "disable" | "enable" | "key" | "tap" | number;
+    type Step = "down" | "release" | "disable" | "enable" | "key" | "invoke" | "tap" | number;
     const HOLD = HOLD_REPEAT_DELAY_MS;
     const REPEATS = 3 * HOLD_REPEAT_INTERVAL_MS;
-    // (case, starts disabled, steps, sends). "release" is pointerup plus the click a browser
-    // only delivers to an enabled button; "key" is a keyboard activation, keydown then click.
+    // (case, starts disabled, steps, sends). "release" is pointerup plus the click a browser only
+    // delivers to an enabled button; "key" is a keyboard activation, keydown then click; "invoke" is a
+    // click with no pointer or key before it, as voice control or switch access sends.
     const cases: [string, boolean, Step[], number][] = [
       ["armed before connect, released after", true, ["down", "enable", HOLD + REPEATS, "release", "tap"], 1],
       [
@@ -327,6 +328,7 @@ describe("MobileTerminalToolbar before the socket opens", () => {
         ["down", HOLD, "disable", REPEATS, "enable", REPEATS, "release", "tap"],
         2,
       ],
+      ["click-only activation after reconnect", false, ["down", HOLD, "disable", "release", "enable", "invoke"], 2],
       [
         "released while disconnected, then a keyboard press",
         false,
@@ -343,7 +345,7 @@ describe("MobileTerminalToolbar before the socket opens", () => {
         else if (step === "down") fireEvent.pointerDown(key());
         else if (step === "release") {
           fireEvent.pointerUp(key());
-          if (!disabled) fireEvent.click(key());
+          if (!disabled) fireEvent.click(key(), { detail: 1 });
         } else if (step === "disable") {
           toolbar.disable();
           disabled = true;
@@ -353,10 +355,12 @@ describe("MobileTerminalToolbar before the socket opens", () => {
         } else if (step === "key") {
           fireEvent.keyDown(key(), { key: "Enter" });
           fireEvent.click(key(), { detail: 0 });
+        } else if (step === "invoke") {
+          fireEvent.click(key(), { detail: 0 });
         } else {
           fireEvent.pointerDown(key());
           fireEvent.pointerUp(key());
-          fireEvent.click(key());
+          fireEvent.click(key(), { detail: 1 });
         }
       }
       expect(toolbar.sendData.mock.calls.length, label).toBe(sends);

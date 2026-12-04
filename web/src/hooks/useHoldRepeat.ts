@@ -17,8 +17,8 @@ export function useHoldRepeat(fire: () => void, disabled = false) {
   }, [fire]);
   const delayRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  // Set once a hold has fired or `disabled` ended the press, so the click that ends its gesture
-  // does not fire. The next pointerdown or keydown starts a new gesture and clears it.
+  // Set once a hold has fired or `disabled` ended the press, so the click that ends its gesture does
+  // not fire. Any click clears it, and the next pointerdown starts a new gesture.
   const heldRef = useRef(false);
 
   const stop = useCallback(() => {
@@ -50,8 +50,11 @@ export function useHoldRepeat(fire: () => void, disabled = false) {
 
   const onClick = useCallback((e: ReactMouseEvent) => {
     e.preventDefault();
-    if (heldRef.current) heldRef.current = false;
-    else fireRef.current();
+    // A pointer gesture's click has detail >= 1. A click-only activation (keyboard, assistive
+    // tech) has 0 and is never that gesture's trailing click, so it always fires.
+    const trailing = heldRef.current && e.detail > 0;
+    heldRef.current = false;
+    if (!trailing) fireRef.current();
   }, []);
 
   return {
@@ -63,9 +66,6 @@ export function useHoldRepeat(fire: () => void, disabled = false) {
       heldRef.current = false;
     },
     onPointerLeave: stop,
-    onKeyDown: () => {
-      heldRef.current = false;
-    },
     onClick,
     // A long press must not open the iOS callout or the context menu.
     onContextMenu: (e: ReactMouseEvent) => e.preventDefault(),
