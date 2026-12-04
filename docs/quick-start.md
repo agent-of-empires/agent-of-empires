@@ -10,7 +10,7 @@ aoe
 
 `aoe` starts or reuses the local Daemon, which keeps running when you quit; `aoe serve --stop` stops it. If no Daemon can be reached or started, `aoe` exits with the error. If the connection drops later, or a Daemon left over from an upgrade shows as **Outdated**, the TUI says why and `r` retries. Startup and recovery are covered in [Starting the server](guides/web-dashboard.md#starting-the-server).
 
-The first `aoe` opens a welcome screen that asks whether to work here or in the browser. Here, the new-session form opens next. The browser starts the dashboard and continues in its [setup](guides/web/dashboard.md#first-run-onboarding). Hook approval, folder trust, agent installs and usage counts are one unticked line each; answering or skipping on either surface ends first run on both.
+The first `aoe` opens a welcome screen that asks one thing: whether to work here or in the browser. Here, the new-session form opens next. The browser starts the dashboard and continues in its [setup](guides/web/dashboard.md#first-run-onboarding). Answering or skipping on either surface ends first run on both.
 
 | Key | Action |
 |-----|--------|
@@ -30,7 +30,7 @@ The first `aoe` opens a welcome screen that asks whether to work here or in the 
 | `q` | Quit |
 | `Ctrl+b d` | Detach from the tmux session |
 
-These are the defaults after you start from the welcome screen. Skipping it keeps tmux mode, which swaps `Enter` and `Tab`.
+These are the defaults. Setting **Open a Session with** to Tmux in Settings swaps `Enter` and `Tab`.
 
 ## Your first session
 
