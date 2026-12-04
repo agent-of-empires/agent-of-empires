@@ -238,6 +238,32 @@ describe("SessionWizard last-project memory", () => {
     });
   });
 
+  it("shows no terminal-view guess while a structured agent's list loads", async () => {
+    localStorage.setItem(PROJECT_KEY, "/tmp/remembered");
+    let resolveAgents!: (agents: unknown) => void;
+    fetchProfileAgents.mockReturnValue(new Promise((resolve) => (resolveAgents = resolve)));
+    const seen: string[] = [];
+    const observer = new MutationObserver(() => {
+      const fold = document.querySelector('[data-testid="wizard-more-options"]');
+      if (fold) seen.push(fold.textContent ?? "");
+    });
+    observer.observe(document.body, { subtree: true, childList: true, characterData: true });
+    renderWizard();
+    await waitFor(() => expect(fetchSettings).toHaveBeenCalled());
+    await act(async () => {});
+    const message = screen.getByLabelText("First message") as HTMLTextAreaElement;
+    expect(message.disabled).toBe(true);
+
+    await act(async () =>
+      resolveAgents([{ name: "claude", display_name: "claude", installed: true, acp_capable: true }]),
+    );
+    await waitFor(() => expect((screen.getByLabelText("First message") as HTMLTextAreaElement).disabled).toBe(false));
+    observer.disconnect();
+    expect(screen.getByLabelText("First message")).toBe(message);
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen.filter((text) => text.includes("terminal view"))).toEqual([]);
+  });
+
   it("never seeds the hidden path of a name-only (CityHall) wizard", async () => {
     localStorage.setItem(PROJECT_KEY, "/tmp/remembered");
     const { getByText } = renderWizard(undefined, true);
