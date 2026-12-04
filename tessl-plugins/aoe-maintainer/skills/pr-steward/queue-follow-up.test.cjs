@@ -7,13 +7,15 @@ const newHead = 'b'.repeat(40);
 const failed = { __typename: 'RemovedFromMergeQueueEvent', id: 'exit-6243', reason: 'failed_checks', createdAt: '2026-12-04T16:00:51Z' };
 const added = { __typename: 'AddedToMergeQueueEvent' };
 const events = (...nodes) => ({ queueEvents: { nodes }, headQueueEvents: { nodes } });
+const renewal = { latestHeadChange: { nodes: [{ id: 'later-push', createdAt: '2026-12-04T16:01:00Z' }] } };
 
 function pull(overrides = {}) {
   return {
     number: 6243, state: 'OPEN', isDraft: false, headRefOid: oldHead, baseRefName: 'main',
     reviewDecision: 'APPROVED', mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN',
     assignees: { nodes: [], pageInfo: { hasNextPage: false } },
-    autoMergeRequest: null, mergeQueueEntry: null, ...events(), ...overrides,
+    autoMergeRequest: null, mergeQueueEntry: null, latestHeadChange: { nodes: [] },
+    currentApprovals: { nodes: [] }, ...events(), ...overrides,
   };
 }
 
@@ -29,11 +31,11 @@ function render(pr, previous = '') {
 
 test('current GitHub facts distinguish first entry, pending native intent and blocked approval', () => {
   const known = pull({
-    assignees: { nodes: [{ login: 'merge-lead' }], pageInfo: { hasNextPage: false } },
+    assignees: { nodes: [{ login: 'merge-lead', databaseId: 42 }], pageInfo: { hasNextPage: false } },
   });
-  assert.match(render(known), /\| merge-lead \| Ready; verify the merge box and queue manually/);
+  assert.match(render(known), /\| merge-lead \| not checked \| Ready; verify the merge box and queue manually/);
   assert.match(render(pull({ autoMergeRequest: { enabledAt: failed.createdAt } })),
-    /unassigned — maintainer handoff needed \| Merge when ready enabled/);
+    /unassigned \| not checked \| Merge when ready enabled/);
   for (const mergeStateStatus of ['BLOCKED', 'UNSTABLE', 'UNKNOWN']) {
     const report = render(pull({ mergeStateStatus }));
     assert.match(report, /Eligibility not confirmed; inspect required checks, conflicts and policy/);
@@ -45,7 +47,7 @@ test('current GitHub facts distinguish first entry, pending native intent and bl
 test('a green PR head does not clear an ejection; observed re-entry does', () => {
   const ejected = pull(events(failed));
   const report = render(ejected);
-  assert.match(report, /Removed from queue; inspect the prior attempt before requeueing; last exit: failed_checks at 2026-12-04T16:00:51Z \(attempt PR head unknown\)/);
+  assert.match(report, /Removed from queue; inspect the prior attempt before taking action; last exit: failed_checks at 2026-12-04T16:00:51Z \(attempt PR head unknown\)/);
   assert.equal(render(ejected, report), report);
 
   const queueing = render(pull(events(added)), report);
@@ -61,13 +63,13 @@ test('a new head is independent of the exit and must earn a valid approval', () 
   const previous = render(pull(events(failed)));
   const after = pull({
     headRefOid: newHead, reviewDecision: 'REVIEW_REQUIRED', ...events(failed),
-    headQueueEvents: { nodes: [failed, { __typename: 'PullRequestCommit' }] },
+    ...renewal,
   });
   const report = render(after, previous);
   assert.match(report, /`bbbbbbbbbbbb`.*Review not approved on current head.*failed_checks.*attempt PR head unknown/);
   assert.doesNotMatch(report, /aaaaaaaaaaaa|queue manually/);
   const approved = render({ ...after, reviewDecision: 'APPROVED' }, report);
-  assert.match(approved, /`bbbbbbbbbbbb`.*queue manually; last exit: failed_checks/);
+  assert.match(approved, /`bbbbbbbbbbbb`.*verify the current merge box and prior removal; last exit: failed_checks/);
 
   const previouslyReady = render(pull());
   const withoutEvent = pull({ headRefOid: newHead, reviewDecision: null });
@@ -105,4 +107,17 @@ test('incomplete reads cannot emit a replacement section', () => {
   const complete = followUp(previous, () => [page([ejected], 2, true), page([next], 2)]);
   assert.match(complete, /#6243.*last exit: failed_checks/);
   assert.match(complete, /#6250.*queue manually/);
+});
+
+test('descriptive removal reasons are not partial reads or executable Markdown', () => {
+  for (const [reason, displayed] of [['CI failed', 'failed_checks'], ['[run](https://example.net)', 'unknown'], [null, 'unknown']]) {
+    const report = render(pull(events({ ...failed, reason })));
+    assert.ok(report.includes(`last exit: ${displayed}`));
+    assert.doesNotMatch(report, /https:\/\/example\.net/);
+  }
+});
+
+test('loss of history for a previously queued PR is incomplete', () => {
+  const previous = render(pull({ ...events(added), mergeQueueEntry: { state: 'QUEUED' } }));
+  assert.throws(() => render(pull(), previous), /incomplete GitHub queue snapshot/);
 });

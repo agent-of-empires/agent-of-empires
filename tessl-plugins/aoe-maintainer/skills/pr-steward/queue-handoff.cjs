@@ -19,11 +19,20 @@ function requireComplete(ok) {
   if (!ok) throw new Error('incomplete or unauthorized maintainer handoff snapshot');
 }
 
-function supersededFailure(pr) {
+function removalReason(reason) {
+  const key = reason?.trim().toLowerCase().replace(/[\s-]+/g, '_');
+  if (key === 'ci_failed') return 'failed_checks';
+  return /^[a-z_]+$/.test(key ?? '') ? key : 'unknown';
+}
+
+function removalRenewal(pr) {
   const [event] = pr.queueEvents.nodes;
-  return event?.__typename === 'RemovedFromMergeQueueEvent' && event.reason === 'failed_checks' &&
-    ['PullRequestCommit', 'HeadRefForcePushedEvent', 'BaseRefChangedEvent', 'BaseRefForcePushedEvent']
-      .includes(pr.headQueueEvents.nodes.at(-1)?.__typename);
+  if (event?.__typename !== 'RemovedFromMergeQueueEvent' || removalReason(event.reason) === 'merged') return;
+  const changed = pr.latestHeadChange?.nodes[0];
+  if (/^[\w-]+$/.test(changed?.id ?? '') && changed.createdAt > event.createdAt) return changed.id;
+  if (pr.currentApprovals?.nodes.some(review => review.commit?.oid === pr.headRefOid && review.submittedAt > event.createdAt)) {
+    return 'review';
+  }
 }
 
 function queueEligible(pr) {
@@ -34,28 +43,36 @@ function queueEligible(pr) {
 function candidate(pr, base) {
   if (pr.state !== 'OPEN' || pr.isDraft || pr.baseRefName !== base || pr.mergeQueueEntry || pr.reviewDecision !== 'APPROVED') return;
   const [event] = pr.queueEvents.nodes;
-  const superseded = supersededFailure(pr);
-  if (event?.__typename === 'RemovedFromMergeQueueEvent' && event.reason === 'failed_checks') {
+  if (event?.__typename === 'RemovedFromMergeQueueEvent' && removalReason(event.reason) !== 'merged') {
     requireComplete(typeof event.id === 'string' && /^[\w-]+$/.test(event.id));
-    if (!superseded) {
-      const history = pr.headQueueEvents.nodes;
-      if (history.at(-1)?.id !== event.id || history.at(-2)?.__typename !== 'AddedToMergeQueueEvent') return;
+    const renewed = removalRenewal(pr);
+    if (renewed && !pr.autoMergeRequest && queueEligible(pr)) {
+      return { key: `${pr.number}:${pr.headRefOid}:ready-after-${event.id}-${renewed}`, pr, prior: event };
+    }
+    if (!renewed && removalReason(event.reason) === 'failed_checks') {
       return { key: `${pr.number}:${pr.headRefOid}:failed-${event.id}`, pr, event };
     }
   }
-  if ((!event || superseded) && !pr.autoMergeRequest && queueEligible(pr)) {
-    const attempt = superseded ? `ready-after-${event.id}` : 'ready';
-    return { key: `${pr.number}:${pr.headRefOid}:${attempt}`, pr };
+  if (!event && !pr.autoMergeRequest && queueEligible(pr)) {
+    return { key: `${pr.number}:${pr.headRefOid}:ready`, pr };
   }
 }
 
 function readChannel(api, actor) {
   const issue = api(issueRoute);
-  requireComplete(issue.number === policy.digestIssue && issue.state === 'open' &&
-    issue.title === 'Maintainer digest' && issue.user?.id === actor.id && Number.isSafeInteger(issue.comments));
-  const pages = api(commentsRoute, '--paginate', '--slurp');
-  requireComplete(Array.isArray(pages) && pages.every(Array.isArray));
-  const comments = pages.flat();
+  requireComplete(issue.number === policy.digestIssue && issue.title === 'Maintainer digest' &&
+    issue.user?.id === actor.id && Number.isSafeInteger(issue.comments));
+  if (issue.state === 'closed') return null;
+  requireComplete(issue.state === 'open');
+  const comments = [];
+  const size = 20;
+  for (let page = 1; ; page++) {
+    const entries = api(`${commentsRoute}?per_page=${size}&page=${page}`);
+    requireComplete(Array.isArray(entries) && entries.length <= size);
+    comments.push(...entries);
+    requireComplete(comments.length <= issue.comments);
+    if (entries.length < size || comments.length === issue.comments) break;
+  }
   requireComplete(comments.length === issue.comments && comments.every(c => Number.isSafeInteger(c?.id) &&
     typeof c.body === 'string' && Number.isFinite(Date.parse(c.created_at))) &&
     new Set(comments.map(c => c.id)).size === comments.length);
@@ -86,18 +103,29 @@ function readReceipts(comments, actor) {
   return { receipts, claims, failedAttempts };
 }
 
+function httpStatus(error) {
+  return /\bHTTP (\d{3})\b/.exec(String(error.stderr ?? error.message))?.[1];
+}
+
 function directory(maintainers, api) {
   const cache = new Map();
-  return login => {
-    if (typeof login !== 'string' || !loginPattern.test(login)) return;
+  return (login, id) => {
+    if (typeof login !== 'string' || !loginPattern.test(login) ||
+        (id !== undefined && !maintainers.has(id))) return;
     const key = login.toLowerCase();
     if (!cache.has(key)) {
-      const { user, role_name, permission } = api(`${repo}/collaborators/${login}/permission`);
-      const valid = user?.type === 'User' && typeof user.login === 'string' && equalLogin(user.login, login) &&
-        maintainers.has(user.id) && (writeRoles.has(role_name) || writeRoles.has(permission));
-      cache.set(key, valid ? user : null);
+      try {
+        const { user, role_name, permission } = api(`${repo}/collaborators/${login}/permission`);
+        const valid = user?.type === 'User' && typeof user.login === 'string' && equalLogin(user.login, login) &&
+          maintainers.has(user.id) && (writeRoles.has(role_name) || writeRoles.has(permission));
+        cache.set(key, valid ? user : null);
+      } catch (error) {
+        if (httpStatus(error) !== '404') throw error;
+        cache.set(key, null);
+      }
     }
-    return cache.get(key);
+    const user = cache.get(key);
+    return id === undefined || user?.id === id ? user : null;
   };
 }
 
@@ -108,27 +136,31 @@ function claimCommand(key) {
 function choose(candidates, comments, actor, authorized, today) {
   const { receipts, claims, failedAttempts } = readReceipts(comments, actor);
   const actions = [];
+  const accepted = new Map();
   for (const item of candidates) {
     if (item.event) {
       const observed = failedAttempts.get(`${item.pr.number}:failed-${item.event.id}`);
       if (observed && observed !== item.key) continue;
     }
     const { initial, escalate } = receipts.get(item.key) ?? {};
-    if (escalate) continue;
     if (initial) {
-      if (day(initial.comment.created_at) >= today) continue;
-      if ((claims.get(claimCommand(item.key)) ?? []).some(c => c.id > initial.comment.id &&
-        Number.isSafeInteger(c.user?.id) && authorized(c.user.login)?.id === c.user.id)) continue;
+      const claim = (claims.get(claimCommand(item.key)) ?? []).find(c => c.id > initial.comment.id &&
+        Number.isSafeInteger(c.user?.id) && authorized(c.user.login, c.user.id));
+      if (claim) {
+        accepted.set(item.pr.number, claim.user.login);
+        continue;
+      }
+      if (escalate || day(initial.comment.created_at) >= today) continue;
       const next = equalLogin(initial.login, policy.backup) ? policy.primary : policy.backup;
       const recipient = authorized(next);
       if (recipient && !equalLogin(recipient.login, initial.login)) actions.push({ ...item, stage: 'escalate', recipient });
     } else {
-      const lead = item.pr.assignees.nodes.map(u => u.login).sort().find(login => authorized(login));
-      const recipient = authorized(lead ?? policy.primary);
-      if (recipient) actions.push({ ...item, stage: 'initial', recipient });
+      const lead = item.pr.assignees.nodes.find(u => authorized(u.login, u.databaseId));
+      const recipient = lead ? authorized(lead.login, lead.databaseId) : authorized(policy.primary);
+      if (!escalate && recipient) actions.push({ ...item, stage: 'initial', recipient });
     }
   }
-  return actions;
+  return { actions, accepted };
 }
 
 function commentBody(actions) {
@@ -140,8 +172,10 @@ function commentBody(actions) {
     const login = action.recipient.login;
     const group = groups.get(login);
     const task = action.event
-      ? `Inspect the failed merge-group attempt (removed at ${action.event.createdAt}) and decide whether to fix it or retry manually.`
-      : 'Verify the merge box and use the native merge queue if still eligible.';
+      ? `Inspect the failed merge-group attempt (removed at ${action.event.createdAt}). Confirm whether it applies to the current head before deciding what to fix.`
+      : action.prior
+        ? 'Check whether the prior queue removal still applies, then verify the current merge box.'
+        : 'Verify the merge box and use the native merge queue if still eligible.';
     const lines = [
       `- #${action.pr.number} (${action.stage === 'initial' ? 'handoff' : 'escalation'}): ${task}`,
       `  Reply with \`${claimCommand(action.key)}\` to take responsibility.`,
@@ -159,29 +193,48 @@ function commentBody(actions) {
 }
 
 function handoff({ base, pulls }, refresh, maintainers, api = rest, now = () => new Date()) {
+  const result = { sent: 0, accepted: new Map() };
   const candidates = [...pulls.values()].map(pr => candidate(pr, base)).filter(Boolean);
-  if (!candidates.length) return 0;
+  if (!candidates.length) return result;
   requireComplete(!equalLogin(policy.primary, policy.backup) && maintainers.size > 0);
   const actor = api('user');
   requireComplete(actor.login === policy.sender && Number.isSafeInteger(actor.id));
   const comments = readChannel(api, actor);
-  const authorized = directory(maintainers, api);
+  if (!comments) return result;
   const today = day(now().toISOString());
-  const actions = choose(candidates, comments, actor, authorized, today);
-  if (!actions.length) return 0;
+  const { actions, accepted } = choose(candidates, comments, actor, directory(maintainers, api), today);
+  result.accepted = accepted;
+  if (!actions.length) return result;
 
-  const current = refresh(actions.map(a => a.pr.number), base);
+  const numbers = actions.map(a => a.pr.number);
+  const current = refresh(numbers, base);
   const latestComments = readChannel(api, actor);
-  const freshActions = choose(actions.flatMap(a => {
+  if (!latestComments) return result;
+  const fresh = choose(actions.flatMap(a => {
     const live = candidate(current.get(a.pr.number), base);
     return live?.key === a.key ? [live] : [];
   }), latestComments, actor, directory(maintainers, api), today);
-  freshActions.sort((a, b) => Number(a.stage === 'initial') - Number(b.stage === 'initial') ||
-    a.pr.number - b.pr.number);
-  const { body, sent } = commentBody(freshActions);
-  if (!sent || JSON.stringify(latestComments) !== JSON.stringify(readChannel(api, actor))) return 0;
-  api(commentsRoute, '--method', 'POST', '-f', `body=${body}`);
-  return sent;
+  for (const [number, login] of fresh.accepted) accepted.set(number, login);
+  if (!fresh.actions.length || JSON.stringify(latestComments) !== JSON.stringify(readChannel(api, actor))) return result;
+
+  const final = refresh(fresh.actions.map(a => a.pr.number), base);
+  const send = fresh.actions.filter(a => {
+    const pr = final.get(a.pr.number);
+    return candidate(pr, base)?.key === a.key && (a.stage !== 'initial' ||
+      JSON.stringify(pr.assignees.nodes) === JSON.stringify(a.pr.assignees.nodes));
+  });
+  send.sort((a, b) => Number(a.stage === 'initial') - Number(b.stage === 'initial') || a.pr.number - b.pr.number);
+  const { body, sent } = commentBody(send);
+  if (sent) {
+    try {
+      api(commentsRoute, '--method', 'POST', '-f', `body=${body}`);
+      result.sent = sent;
+    } catch (error) {
+      if (httpStatus(error) !== '403') throw error;
+      result.denied = true;
+    }
+  }
+  return result;
 }
 
-module.exports = { handoff, queueEligible, supersededFailure };
+module.exports = { handoff, queueEligible, removalReason, removalRenewal };

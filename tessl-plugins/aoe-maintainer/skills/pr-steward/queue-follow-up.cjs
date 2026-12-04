@@ -1,11 +1,11 @@
 const { execFileSync } = require('node:child_process');
 const { readFileSync } = require('node:fs');
-const { handoff, queueEligible, supersededFailure } = require('./queue-handoff.cjs');
+const { handoff, queueEligible, removalReason, removalRenewal } = require('./queue-handoff.cjs');
 
 const heading = '### Queue follow-up';
 const fields = `
   number state isDraft headRefOid baseRefName reviewDecision mergeable mergeStateStatus
-  assignees(first: 20) { nodes { login } pageInfo { hasNextPage } }
+  assignees(first: 20) { nodes { login databaseId } pageInfo { hasNextPage } }
   mergeQueueEntry { state }
   autoMergeRequest { enabledAt }
   queueEvents: timelineItems(last: 1, itemTypes: [ADDED_TO_MERGE_QUEUE_EVENT, REMOVED_FROM_MERGE_QUEUE_EVENT]) {
@@ -14,12 +14,15 @@ const fields = `
       ... on RemovedFromMergeQueueEvent { id reason createdAt }
     }
   }
-  headQueueEvents: timelineItems(last: 2, itemTypes: [ADDED_TO_MERGE_QUEUE_EVENT, REMOVED_FROM_MERGE_QUEUE_EVENT, PULL_REQUEST_COMMIT, HEAD_REF_FORCE_PUSHED_EVENT, BASE_REF_CHANGED_EVENT, BASE_REF_FORCE_PUSHED_EVENT]) {
+  latestHeadChange: timelineItems(last: 1, itemTypes: [HEAD_REF_FORCE_PUSHED_EVENT, BASE_REF_CHANGED_EVENT, BASE_REF_FORCE_PUSHED_EVENT]) {
     nodes {
-      __typename
-      ... on RemovedFromMergeQueueEvent { id }
+      ... on Node { id }
+      ... on HeadRefForcePushedEvent { createdAt }
+      ... on BaseRefChangedEvent { createdAt }
+      ... on BaseRefForcePushedEvent { createdAt }
     }
   }
+  currentApprovals: reviews(last: 10, states: APPROVED) { nodes { submittedAt commit { oid } } }
 `;
 const repository = 'repository(owner: "agent-of-empires", name: "agent-of-empires")';
 const openQuery = `query($endCursor: String) {
@@ -45,6 +48,29 @@ function branchRules(base) {
 }
 
 const passing = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED']);
+const workflowEvents = new Set(['push', 'pull_request', 'pull_request_review', 'pull_request_target',
+  'deployment', 'deployment_status']);
+
+function effectiveRuns(checks) {
+  const workflows = new Map();
+  const current = [];
+  for (const check of checks) {
+    const app = check.checkSuite?.app?.databaseId;
+    const run = check.checkSuite?.workflowRun;
+    if (!run) {
+      current.push(check);
+      continue;
+    }
+    if (!workflowEvents.has(run.event) || !Number.isSafeInteger(run.workflow?.databaseId) ||
+        !Number.isSafeInteger(run.runNumber) || !Number.isSafeInteger(run.runAttempt)) continue;
+    const key = `${app}:${run.workflow.databaseId}`;
+    const latest = workflows.get(key);
+    const order = latest ? run.runNumber - latest.runNumber || run.runAttempt - latest.runAttempt : 1;
+    if (order > 0) workflows.set(key, { runNumber: run.runNumber, runAttempt: run.runAttempt, checks: [check] });
+    else if (order === 0) latest.checks.push(check);
+  }
+  return current.concat(...[...workflows.values()].map(generation => generation.checks));
+}
 
 function requiredChecksPass(pr, required, read) {
   if (!required.length) return false;
@@ -52,12 +78,16 @@ function requiredChecksPass(pr, required, read) {
   const pages = read(`query($endCursor: String) {
     ${repository} { pullRequest(number: ${n}) {
       headRefOid baseRefName
+      potentialMergeCommit { oid statusCheckRollup { contexts(first: 1) { totalCount } } }
       commits(last: 1) { nodes { commit { oid statusCheckRollup {
         contexts(first: 100, after: $endCursor) {
-          pageInfo { hasNextPage endCursor }
+          totalCount pageInfo { hasNextPage endCursor }
           nodes {
+            __typename
+            ... on Node { id }
             ... on CheckRun {
-              name isRequired(pullRequestNumber: ${n}) status conclusion checkSuite { app { databaseId } }
+              name isRequired(pullRequestNumber: ${n}) status conclusion
+              checkSuite { app { databaseId } workflowRun { event runNumber runAttempt workflow { databaseId } } }
             }
             ... on StatusContext { context isRequired(pullRequestNumber: ${n}) state }
           }
@@ -66,24 +96,41 @@ function requiredChecksPass(pr, required, read) {
     } }
   }`, true);
   requireSnapshot(Array.isArray(pages) && pages.length > 0);
-  const contexts = [];
+  const contexts = new Map();
+  let total;
   for (const [i, response] of pages.entries()) {
     const live = readRepository(response).pullRequest;
     requireSnapshot(live);
     if (live.headRefOid !== pr.headRefOid || live.baseRefName !== pr.baseRefName) return false;
+    const merge = live.potentialMergeCommit;
+    requireSnapshot(merge === null || typeof merge?.oid === 'string');
+    if (merge && merge.oid !== pr.headRefOid && merge.statusCheckRollup !== null) {
+      requireSnapshot(Number.isSafeInteger(merge.statusCheckRollup?.contexts?.totalCount));
+      if (merge.statusCheckRollup.contexts.totalCount > 0) return false;
+    }
     const [node] = live.commits?.nodes ?? [];
     if (node?.commit?.oid !== pr.headRefOid) return false;
     const connection = node.commit.statusCheckRollup?.contexts;
     if (!connection) return false;
-    requireSnapshot(Array.isArray(connection.nodes) && connection.pageInfo?.hasNextPage === (i < pages.length - 1));
-    for (const check of connection.nodes) if (check?.isRequired === true) contexts.push(check);
+    total ??= connection.totalCount;
+    requireSnapshot(Number.isSafeInteger(total) && total === connection.totalCount &&
+      Array.isArray(connection.nodes) && connection.pageInfo?.hasNextPage === (i < pages.length - 1));
+    for (const check of connection.nodes) {
+      requireSnapshot(typeof check?.id === 'string' && !contexts.has(check.id) &&
+        ['CheckRun', 'StatusContext'].includes(check.__typename) && typeof check.isRequired === 'boolean');
+      contexts.set(check.id, check);
+    }
   }
+  requireSnapshot(contexts.size === total);
+  const requiredContexts = [...contexts.values()].filter(check => check.isRequired);
   return required.every(({ context, integration_id }) => {
-    const matches = contexts.filter(check => (check.name ?? check.context) === context &&
-      (integration_id == null || check.checkSuite?.app?.databaseId === integration_id));
-    return matches.length > 0 && matches.every(check => check.context !== undefined
-      ? check.state === 'SUCCESS'
-      : check.status === 'COMPLETED' && passing.has(check.conclusion));
+    const matching = requiredContexts.filter(check => (check.name ?? check.context) === context);
+    const statuses = matching.filter(check => check.__typename === 'StatusContext');
+    if (integration_id != null && statuses.length) return false;
+    const runs = effectiveRuns(matching.filter(check => check.__typename === 'CheckRun' &&
+      (integration_id == null || check.checkSuite?.app?.databaseId === integration_id)));
+    return runs.length + statuses.length > 0 && statuses.every(check => check.state === 'SUCCESS') &&
+      runs.every(check => check.status === 'COMPLETED' && passing.has(check.conclusion));
   });
 }
 
@@ -95,9 +142,13 @@ function checkUnstablePulls(pulls, base, read, readRules) {
     if (!required) {
       const rules = readRules(base);
       requireSnapshot(Array.isArray(rules));
-      required = rules.filter(rule => rule.type === 'required_status_checks')
-        .flatMap(rule => rule.parameters?.required_status_checks ?? []);
-      requireSnapshot(required.every(check => typeof check?.context === 'string'));
+      required = rules.filter(rule => rule.type === 'required_status_checks').flatMap(rule => {
+        const checks = rule.parameters?.required_status_checks;
+        requireSnapshot(Array.isArray(checks) && checks.length > 0 && checks.every(check =>
+          typeof check?.context === 'string' && check.context.length > 0 &&
+          (check.integration_id == null || Number.isSafeInteger(check.integration_id) && check.integration_id > 0)));
+        return checks;
+      });
     }
     pr.requiredChecksPass = requiredChecksPass(pr, required, read);
   }
@@ -116,7 +167,7 @@ function readRepository(response) {
 function previousRows(body) {
   const section = body.split(/^### /m).find(s => /^(Queue follow-up|Ready to merge)\n/.test(s));
   return new Map(Array.from((section ?? '').matchAll(/^\| #(\d+) \|(.+)$/gm),
-    ([, n, row]) => [Number(n), row.includes('; last exit:')]));
+    ([, n, row]) => [Number(n), /last exit:|In queue \(|Queue entry not confirmed/.test(row)]));
 }
 
 function verifyPull(pr) {
@@ -126,17 +177,21 @@ function verifyPull(pr) {
     [null, 'APPROVED', 'CHANGES_REQUESTED', 'REVIEW_REQUIRED'].includes(pr.reviewDecision) &&
     typeof pr.mergeable === 'string' && typeof pr.mergeStateStatus === 'string' &&
     Array.isArray(pr.assignees?.nodes) && pr.assignees.pageInfo?.hasNextPage === false &&
-    pr.assignees.nodes.every(user => typeof user?.login === 'string' && /^[a-z\d-]+$/i.test(user.login)) &&
+    pr.assignees.nodes.every(user => typeof user?.login === 'string' && /^[a-z\d-]+(?:\[bot\])?$/i.test(user.login) &&
+      (user.databaseId === null || Number.isSafeInteger(user.databaseId))) &&
     (pr.mergeQueueEntry === null || /^[A-Z_]+$/.test(pr.mergeQueueEntry?.state ?? '')) &&
     (pr.autoMergeRequest === null || typeof pr.autoMergeRequest?.enabledAt === 'string') &&
     Array.isArray(pr.queueEvents?.nodes) && pr.queueEvents.nodes.length <= 1 &&
-    Array.isArray(pr.headQueueEvents?.nodes) && pr.headQueueEvents.nodes.length <= 2 &&
-    pr.headQueueEvents.nodes.every(event => typeof event?.__typename === 'string'));
+    Array.isArray(pr.latestHeadChange?.nodes) && pr.latestHeadChange.nodes.length <= 1 &&
+    pr.latestHeadChange.nodes.every(event => typeof event?.id === 'string' && typeof event.createdAt === 'string') &&
+    Array.isArray(pr.currentApprovals?.nodes) &&
+    pr.currentApprovals.nodes.every(review => typeof review?.submittedAt === 'string' &&
+      (review.commit === null || typeof review.commit?.oid === 'string')));
   const [event] = pr.queueEvents.nodes;
   if (pr.queueEvents.nodes.length) {
     requireSnapshot(event?.__typename === 'AddedToMergeQueueEvent' ||
       (event?.__typename === 'RemovedFromMergeQueueEvent' &&
-        typeof event.reason === 'string' && /^[a-z_]+$/.test(event.reason) &&
+        typeof event.id === 'string' && (event.reason === null || typeof event.reason === 'string') &&
         typeof event.createdAt === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(event.createdAt)));
   }
   return pr;
@@ -191,44 +246,53 @@ function verdict(pr, base, tracked) {
   if (!tracked && (!entry && !event && (pr.isDraft || pr.reviewDecision !== 'APPROVED'))) return;
 
   // GitHub removal events do not establish the PR head of that queue attempt.
-  const exit = !entry && event?.__typename === 'RemovedFromMergeQueueEvent' && event.reason !== 'merged'
-    ? `; last exit: ${event.reason} at ${event.createdAt} (attempt PR head unknown)` : '';
+  const reason = removalReason(event?.reason);
+  const exit = !entry && event?.__typename === 'RemovedFromMergeQueueEvent' && reason !== 'merged'
+    ? `; last exit: ${reason} at ${event.createdAt} (attempt PR head unknown)` : '';
   if (pr.isDraft) return `Draft; no queue action${exit}`;
   if (entry) return `In queue (${entry.state}); wait for merge-group checks`;
   if (pr.reviewDecision !== 'APPROVED') return `Review not approved on current head; obtain valid approval${exit}`;
-  if (exit && !supersededFailure(pr)) return `Removed from queue; inspect the prior attempt before requeueing${exit}`;
+  if (exit && !removalRenewal(pr)) return `Removed from queue; inspect the prior attempt before taking action${exit}`;
   if (event?.__typename === 'AddedToMergeQueueEvent') {
     return 'Queue entry not confirmed; inspect the queue timeline';
   }
   if (pr.baseRefName !== base) return 'Non-default base; check that branch’s merge policy';
   if (!queueEligible(pr)) return `Eligibility not confirmed; inspect required checks, conflicts and policy${exit}`;
   if (pr.autoMergeRequest) return `Merge when ready enabled; check progress if still outside the queue${exit}`;
-  return `Ready; verify the merge box and queue manually${exit}`;
+  return exit ? `Ready; verify the current merge box and prior removal${exit}`
+    : 'Ready; verify the merge box and queue manually';
 }
 
-function buildReport(previous, read, readRules) {
+function readSnapshot(previous, read, readRules) {
   const tracked = previousRows(previous);
   const snapshot = collect(tracked, read);
-  const { base, pulls } = snapshot;
-  checkUnstablePulls(pulls, base, read, readRules);
-  const rows = [];
-  for (const pr of [...pulls.values()].sort((a, b) => a.number - b.number)) {
+  for (const pr of snapshot.pulls.values()) {
     if (tracked.get(pr.number) && pr.state === 'OPEN' && !pr.mergeQueueEntry) {
       requireSnapshot(pr.queueEvents.nodes.length > 0);
     }
+  }
+  checkUnstablePulls(snapshot.pulls, snapshot.base, read, readRules);
+  return { ...snapshot, tracked };
+}
+
+function buildReport({ base, pulls, tracked }, result) {
+  const rows = [];
+  for (const pr of [...pulls.values()].sort((a, b) => a.number - b.number)) {
     const action = verdict(pr, base, tracked.has(pr.number));
     if (!action) continue;
-    const owner = pr.assignees.nodes.map(u => u.login).sort().join(', ') || 'unassigned — maintainer handoff needed';
-    rows.push(`| #${pr.number} | \`${pr.headRefOid.slice(0, 12)}\` | ${owner} | ${action} |`);
+    const assignees = pr.assignees.nodes.map(u => u.login).sort().join(', ') || 'unassigned';
+    const claim = result ? result.accepted.get(pr.number) ?? 'none' : 'not checked';
+    rows.push(`| #${pr.number} | \`${pr.headRefOid.slice(0, 12)}\` | ${assignees} | ${claim} | ${action} |`);
   }
   const table = rows.length
-    ? ['| PR | Current head | Responsible | Status and next action |', '| --- | --- | --- | --- |', ...rows].join('\n')
+    ? ['| PR | Current head | Assignees | Accepted handoff | Status and next action |', '| --- | --- | --- | --- | --- |', ...rows].join('\n')
     : 'None.';
-  return { body: `${heading}\n\n${table}\n\n`, snapshot };
+  const note = result?.denied ? 'Handoff write denied. Unsent requests remain pending.\n\n' : '';
+  return `${heading}\n\n${note}${table}\n\n`;
 }
 
 function followUp(previous, read = graph, readRules = branchRules) {
-  return buildReport(previous, read, readRules).body;
+  return buildReport(readSnapshot(previous, read, readRules));
 }
 
 if (require.main === module) {
@@ -237,12 +301,23 @@ if (require.main === module) {
     if (flag !== undefined && (flag !== '--notify' || !/^\d+( \d+)*$/.test(ids ?? '') || extra.length)) {
       throw new Error('expected --notify followed by the steward maintainer IDs');
     }
-    const { body, snapshot } = buildReport(readFileSync(previous, 'utf8'), graph, branchRules);
+    const snapshot = readSnapshot(readFileSync(previous, 'utf8'), graph, branchRules);
+    let result;
     if (flag) {
-      const refresh = (numbers, base) => checkUnstablePulls(lookup(numbers, graph, base), base, graph, branchRules);
-      handoff(snapshot, refresh, new Set(ids.split(' ').map(Number)));
+      const refresh = (numbers, base) => {
+        const pulls = checkUnstablePulls(lookup(numbers, graph, base), base, graph, branchRules);
+        for (const [number, pr] of pulls) {
+          const previous = snapshot.pulls.get(number);
+          const hadQueue = Boolean(snapshot.tracked.get(number) || previous.mergeQueueEntry || previous.queueEvents.nodes.length);
+          if (hadQueue && pr.state === 'OPEN' && !pr.mergeQueueEntry) requireSnapshot(pr.queueEvents.nodes.length > 0);
+          snapshot.tracked.set(number, hadQueue);
+          snapshot.pulls.set(number, pr);
+        }
+        return pulls;
+      };
+      result = handoff(snapshot, refresh, new Set(ids.split(' ').map(Number)));
     }
-    process.stdout.write(body);
+    process.stdout.write(buildReport(snapshot, result));
   } catch (error) {
     console.error(`Queue follow-up not published: ${error.message}`);
     process.exitCode = 1;

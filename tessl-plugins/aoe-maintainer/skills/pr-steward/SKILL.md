@@ -95,7 +95,7 @@ once with `gh pr view <n> -R $REPO --json mergeable`. If it is still
 
 ## 2. Queue follow-up
 
-The report step runs `queue-follow-up.cjs` on a separate read-only snapshot.
+The report step runs `queue-follow-up.cjs` to reconcile the GitHub snapshot.
 It covers approved PRs, PRs with queue activity and PRs already in the digest,
 including release and factory PRs. The exclusions in step 1 still apply to
 nudges, reruns and takeover candidates.
@@ -235,8 +235,8 @@ Find the digest issue: the open issue titled exactly `Maintainer digest`
 whose author is `$ME`, with the lowest number.
 
 ```sh
-gh issue list -R $REPO --state open --author "$ME" --search '"Maintainer digest" in:title' \
-  --json number,title --jq '[.[] | select(.title == "Maintainer digest") | .number] | min'
+DIGEST_ISSUE=$(gh issue list -R $REPO --state open --author "$ME" --search '"Maintainer digest" in:title' \
+  --json number,title --jq '[.[] | select(.title == "Maintainer digest") | .number] | min') || exit 1
 ```
 
 Only if it prints `null`, create it:
@@ -246,12 +246,15 @@ gh issue create -R $REPO --title "Maintainer digest" \
   --body "The weekly maintainer digest and the daily PR steward report live here."
 ```
 
+Resolve the new issue number into `DIGEST_ISSUE` before continuing.
+
 Find this run's report comment, the oldest comment by `$ME` whose body
 starts with `<!-- pr-steward -->`:
 
 ```sh
-COMMENT_ID=$(gh api "repos/$REPO/issues/<digest>/comments" --paginate --slurp \
-  | jq -r --arg me "$ME" '[.[][] | select(.user.login == $me and (.body | startswith("<!-- pr-steward -->")))] | first | .id // empty')
+set -o pipefail
+COMMENT_ID=$(gh api "repos/$REPO/issues/$DIGEST_ISSUE/comments" --paginate --slurp \
+  | jq -r --arg me "$ME" '[.[][] | select(.user.login == $me and (.body | startswith("<!-- pr-steward -->")))] | first | .id // empty') || exit 1
 ```
 
 Fetch the current comment body so previously tracked PRs can be reconciled.
@@ -262,10 +265,17 @@ Generate the queue section before writing the digest:
 if [ -n "$COMMENT_ID" ]; then
   gh api "repos/$REPO/issues/comments/$COMMENT_ID" --jq .body > previous-digest.md || exit 1
 fi
-node tessl-plugins/aoe-maintainer/skills/pr-steward/queue-follow-up.cjs \
-  previous-digest.md --notify "$MAINTAINER_IDS" > queue-follow-up.md || exit 1
+STEWARD=tessl-plugins/aoe-maintainer/skills/pr-steward
+HANDOFF_ISSUE=$(jq -er '.digestIssue' "$STEWARD/queue-handoff.json") || exit 1
+NOTIFY=()
+if [ "$DIGEST_ISSUE" = "$HANDOFF_ISSUE" ]; then
+  NOTIFY=(--notify "$MAINTAINER_IDS")
+fi
+node "$STEWARD/queue-follow-up.cjs" previous-digest.md "${NOTIFY[@]}" > queue-follow-up.md || exit 1
 ```
 
+Handoff notifications stay pinned to the configured issue. A replacement
+digest still receives a report without notifications.
 If snapshot or receipt collection fails, stop and leave the existing report
 unchanged. The helper posts any handoff batch directly after revalidation.
 Do not post, edit or repeat a handoff comment by hand. Assemble the report with
@@ -277,7 +287,7 @@ Never PATCH without a real id.
 if [ -n "$COMMENT_ID" ]; then
   gh api -X PATCH "repos/$REPO/issues/comments/$COMMENT_ID" -F body=@digest.md
 else
-  gh api -X POST "repos/$REPO/issues/<digest>/comments" -F body=@digest.md
+  gh api -X POST "repos/$REPO/issues/$DIGEST_ISSUE/comments" -F body=@digest.md
 fi
 ```
 

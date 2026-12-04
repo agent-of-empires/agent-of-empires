@@ -11,10 +11,10 @@ const head = '7983b55eac171cd234bde2179e8acbf2ac5e36a4';
 const exit = { __typename: 'RemovedFromMergeQueueEvent', id: 'exit-6243', reason: 'failed_checks', createdAt: '2026-12-03T16:00:51Z' };
 const entry = { __typename: 'AddedToMergeQueueEvent' };
 const actor = { login: 'agent-of-empires-bot', id: 100 };
-const primary = { login: 'jerome-benoit', id: 6537332, type: 'User' };
-const backup = { login: 'Seluj78', id: 4641317, type: 'User' };
-const lead = { login: 'merge-lead', id: 42, type: 'User' };
-const outsider = { login: 'visitor', id: 43, type: 'User' };
+const primary = { login: 'jerome-benoit', id: 6537332, databaseId: 6537332, type: 'User' };
+const backup = { login: 'Seluj78', id: 4641317, databaseId: 4641317, type: 'User' };
+const lead = { login: 'merge-lead', id: 42, databaseId: 42, type: 'User' };
+const outsider = { login: 'visitor', id: 43, databaseId: 43, type: 'User' };
 const maintainers = new Set([primary.id, backup.id, lead.id]);
 
 function pr(overrides = {}) {
@@ -23,7 +23,7 @@ function pr(overrides = {}) {
     reviewDecision: 'APPROVED', mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN',
     assignees: { nodes: [], pageInfo: { hasNextPage: false } },
     autoMergeRequest: null, mergeQueueEntry: null, queueEvents: { nodes: [] },
-    headQueueEvents: { nodes: [] }, ...overrides,
+    headQueueEvents: { nodes: [] }, latestHeadChange: { nodes: [] }, currentApprovals: { nodes: [] }, ...overrides,
   };
 }
 
@@ -36,12 +36,19 @@ function fixture(pull = pr()) {
   const comments = [];
   const posts = [];
   let time = new Date('2026-12-04T07:30:00Z');
+  let refreshes = 0;
   const add = (user, body) => comments.push({ user, body, id: comments.length + 1, created_at: time.toISOString() });
   const roles = new Map([primary, backup, lead, outsider].map(user => [user.login, { user, role_name: 'write' }]));
   const f = { posts, comments, add, roles, pull, fresh: undefined, partial: false, freshReadFails: false };
   function api(path, ...args) {
     if (path === 'user') return actor;
     if (path === issue) return { number: 6107, state: 'open', title: 'Maintainer digest', user: actor, comments: comments.length };
+    const commentPage = path.match(/\/comments\?per_page=20&page=(\d+)$/);
+    if (commentPage) {
+      f.duringReceiptRead?.(refreshes);
+      const start = (Number(commentPage[1]) - 1) * 20;
+      return f.partial ? [] : comments.slice(start, start + 20);
+    }
     if (path === `${issue}/comments`) {
       if (args[0] === '--paginate') return [f.partial ? [] : [...comments]];
       assert.deepEqual(args.slice(0, 3), ['--method', 'POST', '-f']);
@@ -55,11 +62,15 @@ function fixture(pull = pr()) {
     return roles.get(login);
   }
   f.nextDay = () => { time = new Date(time.getTime() + 86_400_000); };
-  f.sweep = () => handoff({ base: 'main', pulls: new Map([f.pull, ...(f.more ?? [])].map(p => [p.number, p])) }, () => {
-    if (f.freshReadFails) throw new Error('partial PR read');
-    f.duringRefresh?.();
-    return new Map([f.fresh ?? f.pull, ...(f.more ?? [])].map(p => [p.number, p]));
-  }, maintainers, api, () => time);
+  f.sweep = () => {
+    const result = handoff({ base: 'main', pulls: new Map([f.pull, ...(f.more ?? [])].map(p => [p.number, p])) }, () => {
+      if (f.freshReadFails) throw new Error('partial PR read');
+      refreshes++;
+      f.duringRefresh?.();
+      return new Map([f.fresh ?? f.pull, ...(f.more ?? [])].map(p => [p.number, p]));
+    }, maintainers, api, () => time);
+    return result.sent ?? result;
+  };
   return f;
 }
 
@@ -80,45 +91,55 @@ test('scheduled command posts to the digest, or remains read-only without --noti
 const fs = require('node:fs');
 const args = process.argv.slice(2);
 const fixture = JSON.parse(process.env.FAKE_PULL);
+const opts = JSON.parse(process.env.FAKE_OPTIONS || '{}');
 const repo = ${JSON.stringify(repo)};
 const issue = ${JSON.stringify(issue)};
 const actor = ${JSON.stringify(actor)};
 let data;
 if (args[1] === repo + '/rules/branches/main') {
-  data = [{type: 'required_status_checks', parameters: {required_status_checks: [{context: 'Build', integration_id: 7}]}}];
+  data = opts.rules ?? [{type: 'required_status_checks', parameters: {required_status_checks: [{context: 'Build', integration_id: 7}]}}];
 } else if (args[1] === 'graphql' && args.some(a => a.includes('statusCheckRollup'))) {
-  const check = {name: 'Build', isRequired: true, status: 'COMPLETED', conclusion: 'SUCCESS',
+  const check = {id: 'build', __typename: 'CheckRun', name: 'Build', isRequired: true, status: 'COMPLETED', conclusion: 'SUCCESS',
     checkSuite: {app: {databaseId: 7}}, ...JSON.parse(process.env.FAKE_CHECK)};
   const sha = process.env.FAKE_CHECK_HEAD || fixture.headRefOid;
-  const contexts = {pageInfo: {hasNextPage: false}, nodes: [check, {name: 'Advisory', isRequired: false, conclusion: 'FAILURE'}]};
-  data = [{data: {repository: {pullRequest: {headRefOid: sha, baseRefName: 'main',
-    commits: {nodes: [{commit: {oid: sha, statusCheckRollup: {contexts}}}]}}}}}];
+  const pages = opts.pages ?? [[check, {id: 'advisory', __typename: 'CheckRun', name: 'Advisory', isRequired: false, conclusion: 'FAILURE'}]];
+  const totalCount = opts.totalCount ?? pages.flat().length;
+  data = pages.map((nodes, i) => {
+    const contexts = {totalCount, nodes, pageInfo: {hasNextPage: i < pages.length - 1}};
+    const commit = {oid: sha, statusCheckRollup: {contexts}};
+    const pullRequest = {headRefOid: sha, baseRefName: 'main', potentialMergeCommit: opts.merge ?? null,
+      commits: {nodes: [{commit}]}};
+    return {data: {repository: {pullRequest}}};
+  });
 } else if (args[1] === 'graphql') {
   const repository = {defaultBranchRef: {name: 'main'}};
   if (args.includes('--paginate')) {
     repository.pullRequests = {totalCount: 1, pageInfo: {hasNextPage: false}, nodes: [fixture]};
     data = [{data: {repository}}];
   } else {
-    repository.p6243 = fixture;
+    repository.p6243 = opts.fresh ?? fixture;
     data = {data: {repository}};
   }
 } else if (args[1] === 'user') data = actor;
-else if (args[1] === issue) data = {number: 6107, title: 'Maintainer digest', state: 'open', user: actor, comments: 0};
-else if (args[1] === issue + '/comments' && args.includes('--paginate')) data = [[]];
+else if (args[1] === issue) data = {number: 6107, title: 'Maintainer digest', state: opts.closed ? 'closed' : 'open', user: actor, comments: (opts.comments ?? []).length};
+else if (args[1].startsWith(issue + '/comments?')) data = opts.comments ?? [];
+else if (args[1] === issue + '/comments' && args.includes('--paginate')) data = [opts.comments ?? []];
+else if (args[1] === repo + '/collaborators/visitor/permission') { console.error('gh: Not Found (HTTP 404)'); process.exit(1); }
 else if (args[1] === repo + '/collaborators/jerome-benoit/permission') data = {user: ${JSON.stringify(primary)}, permission: 'write'};
 else if (args[1] === issue + '/comments' && args.includes('POST')) {
+  if (opts.denied) { console.error('gh: Forbidden (HTTP 403)'); process.exit(1); }
   fs.appendFileSync(process.env.WRITE_LOG, JSON.stringify(args) + '\\n');
   data = {id: 1};
 } else throw new Error('Unexpected forge operation: ' + args.join(' '));
 process.stdout.write(JSON.stringify(data));
 `, { mode: 0o700 });
-    const command = (pull, check = {}, checkHead = '', ...args) => execFileSync(process.execPath,
+    const command = (pull, check = {}, checkHead = '', opts = {}, ...args) => execFileSync(process.execPath,
       [join(__dirname, 'queue-follow-up.cjs'), previous, ...args], { encoding: 'utf8', env: { ...process.env,
         PATH: `${temp}${delimiter}${process.env.PATH}`, WRITE_LOG: log, FAKE_PULL: JSON.stringify(pull),
-        FAKE_CHECK: JSON.stringify(check), FAKE_CHECK_HEAD: checkHead } });
+        FAKE_CHECK: JSON.stringify(check), FAKE_CHECK_HEAD: checkHead, FAKE_OPTIONS: JSON.stringify(opts) } });
     assert.match(command(ejected()), /#6243.*failed_checks/);
     assert.equal(readFileSync(log, 'utf8'), '');
-    const report = command(ejected(), {}, '', '--notify', [...maintainers].join(' '));
+    const report = command(ejected(), {}, '', {}, '--notify', [...maintainers].join(' '));
     const writes = readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse);
     assert.equal(writes.length, 1, 'scheduled sweep must issue one targeted notification');
     assert.deepEqual(writes[0].slice(0, 5), ['api', `${issue}/comments`, '--method', 'POST', '-f']);
@@ -130,12 +151,48 @@ process.stdout.write(JSON.stringify(data));
     for (const [check, sha] of [[{ conclusion: 'FAILURE' }, ''], [{ name: 'Other' }, ''],
       [{ checkSuite: { app: { databaseId: 9 } } }, ''], [{}, 'b'.repeat(40)]]) {
       writeFileSync(log, '');
-      assert.match(command(unstable, check, sha, ...notify), /Eligibility not confirmed/);
+      assert.match(command(unstable, check, sha, {}, ...notify), /Eligibility not confirmed/);
       assert.equal(readFileSync(log, 'utf8'), '');
     }
-    assert.match(command(unstable, {}, '', ...notify), /queue manually/);
+    assert.match(command(unstable, {}, '', {}, ...notify), /queue manually/);
     const [readyWrite] = readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse);
     expectPost(readyWrite[5].slice(5), 'initial', primary.login, /use the native merge queue/);
+
+    const build = { id: 'new', __typename: 'CheckRun', name: 'Build', isRequired: true, status: 'COMPLETED',
+      conclusion: 'SUCCESS', checkSuite: { app: { databaseId: 7 }, workflowRun: {
+        event: 'pull_request', runNumber: 8, runAttempt: 2, workflow: { databaseId: 12 },
+      } } };
+    const older = { ...build, id: 'old', conclusion: 'CANCELLED', checkSuite: { ...build.checkSuite,
+      workflowRun: { ...build.checkSuite.workflowRun, runAttempt: 1 } } };
+    const legacy = { id: 'legacy', __typename: 'StatusContext', context: 'Build', isRequired: true, state: 'SUCCESS' };
+    writeFileSync(log, '');
+    assert.match(command(unstable, {}, '', { pages: [[older, build]] }, ...notify), /queue manually/);
+    assert.equal(readFileSync(log, 'utf8').trim().split('\n').length, 1);
+    for (const opts of [{ pages: [[older, { ...build, conclusion: 'FAILURE' }]] },
+      { pages: [[legacy]] }, { pages: [[build, legacy]] },
+      { merge: { oid: 'c'.repeat(40), statusCheckRollup: { contexts: { totalCount: 1 } } } }]) {
+      writeFileSync(log, '');
+      assert.match(command(unstable, {}, '', opts, ...notify), /Eligibility not confirmed/);
+      assert.equal(readFileSync(log, 'utf8'), '');
+    }
+    assert.throws(() => command(unstable, {}, '', { pages: [[build], [build]] }, ...notify), /incomplete Github queue snapshot/i);
+    assert.throws(() => command(unstable, {}, '', { rules: [{ type: 'required_status_checks' }] }, ...notify), /incomplete Github queue snapshot/i);
+
+    const later = pr({ headRefOid: 'b'.repeat(40), reviewDecision: 'REVIEW_REQUIRED' });
+    const freshReport = command(pr(), {}, '', { fresh: later }, ...notify);
+    assert.match(freshReport, /`bbbbbbbbbbbb`.*Review not approved/);
+    assert.doesNotMatch(freshReport, /queue manually/);
+    assert.match(command(pr(), {}, '', { closed: true }, ...notify), /queue manually/);
+    assert.match(command(pr(), {}, '', { denied: true }, ...notify), /Handoff write denied/);
+
+    const comments = [
+      { id: 1, user: actor, body: `<!-- pr-steward-handoff 6243:${head}:ready initial jerome-benoit -->`, created_at: exit.createdAt },
+      { id: 2, user: primary, body: `claim queue handoff #6243 ${head} ready`, created_at: exit.createdAt },
+    ];
+    const assigned = pr({ assignees: { nodes: [outsider], pageInfo: { hasNextPage: false } } });
+    assert.match(command(assigned, {}, '', { comments }, ...notify), /Assignees \| Accepted handoff/);
+    assert.match(command(assigned, {}, '', { comments }, ...notify), /\| visitor \| jerome-benoit \|/);
+    assert.equal(readFileSync(log, 'utf8'), '');
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }
@@ -245,11 +302,12 @@ test('a later head cannot reopen a previously notified failed attempt', () => {
   const laterPush = fixture(ejected({
     headRefOid: 'b'.repeat(40), reviewDecision: 'REVIEW_REQUIRED',
     headQueueEvents: { nodes: [exit, { __typename: 'PullRequestCommit' }] },
+    currentApprovals: { nodes: [{ submittedAt: '2026-12-04T20:00:00Z', commit: { oid: 'b'.repeat(40) } }] },
   }));
   assert.equal(laterPush.sweep(), 0);
   laterPush.pull.reviewDecision = 'APPROVED';
   assert.equal(laterPush.sweep(), 1);
-  expectPost(laterPush.posts[0], 'initial', primary.login, /use the native merge queue/);
+  expectPost(laterPush.posts[0], 'initial', primary.login, /verify the current merge box/);
   assert.doesNotMatch(laterPush.posts[0], /Inspect the failed merge-group attempt/);
   assert.equal(laterPush.sweep(), 0);
 
@@ -268,16 +326,63 @@ test('a base-only change after an ejection starts a distinct ready handoff', () 
   f.nextDay();
   assert.equal(f.sweep(), 0);
 
-  f.pull = ejected({ headQueueEvents: { nodes: [exit, { __typename: 'BaseRefChangedEvent' }] } });
+  f.pull = ejected({ latestHeadChange: { nodes: [{ id: 'new-base', createdAt: '2026-12-04T20:00:00Z' }] } });
   assert.equal(f.sweep(), 1);
-  expectPost(f.posts[1], 'initial', primary.login, /use the native merge queue/);
-  assert.match(f.posts[1], new RegExp(`claim queue handoff #6243 ${head} ready-after-${exit.id}`));
+  expectPost(f.posts[1], 'initial', primary.login, /verify the current merge box/);
+  assert.match(f.posts[1], new RegExp(`claim queue handoff #6243 ${head} ready-after-${exit.id}-new-base`));
   assert.equal(f.sweep(), 0);
   f.nextDay();
   assert.equal(f.sweep(), 1);
-  expectPost(f.posts[2], 'escalate', backup.login, /use the native merge queue/);
+  expectPost(f.posts[2], 'escalate', backup.login, /verify the current merge box/);
   f.nextDay();
   assert.equal(f.sweep(), 0);
+});
+
+test('a later approval recovers other removals despite a backdated fast-forward commit', () => {
+  const updated = 'b'.repeat(40);
+  for (const reason of ['merge_conflict', 'checks_timed_out', 'CI failed']) {
+    const removal = { ...exit, reason };
+    const commit = { __typename: 'PullRequestCommit', commit: { oid: updated, committedDate: '2026-12-03T15:00:00Z' } };
+    const f = fixture(ejected({
+      headRefOid: updated, reviewDecision: 'REVIEW_REQUIRED', queueEvents: { nodes: [removal] },
+      headQueueEvents: { nodes: [commit, removal] },
+      currentApprovals: { nodes: [{ submittedAt: '2026-12-04T07:00:00Z', commit: { oid: updated } }] },
+    }));
+    assert.equal(f.sweep(), 0);
+    f.pull.reviewDecision = 'APPROVED';
+    assert.equal(f.sweep(), 1);
+    expectPost(f.posts[0], 'initial', primary.login, /verify the current merge box/);
+    assert.doesNotMatch(f.posts[0], /retry|inspect the failed merge-group/i);
+    assert.equal(f.sweep(), 0);
+  }
+});
+
+test('a new failed attempt on the same head is not suppressed by an old claim', () => {
+  const f = fixture(ejected());
+  assert.equal(f.sweep(), 1);
+  f.add(primary, `claim queue handoff #6243 ${head} failed-${exit.id}`);
+  const next = { ...exit, id: 'later-attempt' };
+  f.pull = ejected({ queueEvents: { nodes: [next] }, headQueueEvents: { nodes: [entry, next] } });
+  assert.equal(f.sweep(), 1);
+  expectPost(f.posts[1], 'initial', primary.login, /failed-later-attempt/);
+});
+
+test('the final queue refresh catches changes while reading receipts', () => {
+  const f = fixture();
+  let reads = 0;
+  f.duringReceiptRead = () => {
+    if (++reads === 3) f.fresh = pr({ mergeQueueEntry: { state: 'QUEUED' } });
+  };
+  assert.equal(f.sweep(), 0);
+  assert.deepEqual(f.posts, []);
+});
+
+test('receipts remain effective past the first comment page', () => {
+  const f = fixture();
+  for (let i = 0; i < 20; i++) f.add(outsider, 'unrelated comment');
+  assert.equal(f.sweep(), 1);
+  assert.equal(f.sweep(), 0);
+  assert.equal(f.posts.length, 1);
 });
 
 test('native intent and permissions lost during refresh suppress a send', () => {
