@@ -2314,17 +2314,17 @@ impl SessionFeed {
                                             let identity_matches = row.lifecycle_generation
                                                 == receipt.outcome.lifecycle_generation
                                                 && row.profile == receipt.outcome.profile;
-                                            // A request error is recoverable only on the confirmed
-                                            // agent the user selected, even if its status has since changed.
-                                            let recovering = row.status == "Error"
-                                                || agent_origin.as_ref().is_some_and(|origin| origin.live_error);
-                                            let status_ok = row.status == "Error"
+                                            // Recovery checks fence reuse of a running agent, not a
+                                            // new launch performed by this Ensure request.
+                                            let recovering = matches!(receipt.outcome.status, crate::daemon::TerminalTargetStatus::Alive)
+                                                && (row.status == "Error"
+                                                    || agent_origin.as_ref().is_some_and(|origin| origin.live_error));
+                                            let status_ok = (recovering && row.status == "Error")
                                                 || status_allows_attachment(row.status.as_str());
                                             let recovery_ok = !recovering
                                                 || (agent_origin.as_ref().is_some_and(|origin|
                                                         origin.generation == receipt.outcome.lifecycle_generation)
-                                                    && receipt.outcome.agent_process_confirmed
-                                                    && matches!(receipt.outcome.status, crate::daemon::TerminalTargetStatus::Alive));
+                                                    && receipt.outcome.agent_process_confirmed);
                                             let pane_ok = match row.agent_pane.state {
                                                 crate::session::PanePresence::Alive => {
                                                     row.agent_pane.tmux_session.as_deref()
@@ -5224,6 +5224,7 @@ mod tests {
         let idle = ("Idle", "Idle");
         let stopped = ("Error", "Stopped");
         let deleting = ("Error", "Deleting");
+        let starting = ("Error", "Starting");
         for (statuses, pane, tmux_session, generations, receipt, attach) in [
             (unknown, Alive, same, (4, 4), (Existing, false), true),
             (idle, Alive, same, (4, 4), (Existing, false), true),
@@ -5235,7 +5236,9 @@ mod tests {
             (unknown, Absent, same, (4, 4), (Existing, false), false),
             (error, Alive, same, (4, 4), (Existing, true), true),
             (error, Alive, same, (4, 4), (Existing, false), false),
-            (error, Alive, same, (4, 4), (Restarted, true), false),
+            (starting, Absent, None, (5, 5), (Restarted, true), true),
+            (cleared, Alive, same, (5, 5), (Restarted, true), true),
+            (error, Alive, same, (5, 5), (Restarted, true), false),
             (error, Dead, same, (4, 4), (Existing, true), false),
             (error, Alive, other, (4, 4), (Existing, true), false),
             (error, Alive, same, (4, 5), (Existing, true), false),
@@ -5247,17 +5250,14 @@ mod tests {
             let (selected_status, applied_status) = statuses;
             let (receipt_generation, generation) = generations;
             let (receipt_status, agent_process_confirmed) = receipt;
-            let mut row: crate::daemon::SessionResponse =
-                serde_json::from_value(serde_json::json!({
-                    "id": "session",
-                    "profile": "test",
-                    "lifecycle_generation": 4,
-                    "status": selected_status,
-                    "agent_pane": {"state": "alive", "tmux_session": "agent-4"},
-                }))
-                .unwrap();
-            row.agent_pane.state = pane;
-            row.agent_pane.tmux_session = tmux_session.map(str::to_owned);
+            let row: crate::daemon::SessionResponse = serde_json::from_value(serde_json::json!({
+                "id": "session",
+                "profile": "test",
+                "lifecycle_generation": 4,
+                "status": selected_status,
+                "agent_pane": {"state": "alive", "tmux_session": "agent-4"},
+            }))
+            .unwrap();
             let mut initial = snapshot("test", 1);
             Arc::make_mut(&mut initial).contents.sessions.push(row);
             let mut feed =
@@ -5289,6 +5289,8 @@ mod tests {
             let row = &mut Arc::make_mut(&mut next).contents.sessions[0];
             row.lifecycle_generation = generation;
             row.status = applied_status.into();
+            row.agent_pane.state = pane;
+            row.agent_pane.tmux_session = tmux_session.map(str::to_owned);
             feed.publish_for_test(SessionFeedResult::Snapshot(next.clone()));
             assert!(feed.drain_command_errors().is_empty());
             feed.mark_snapshot_applied(next);
