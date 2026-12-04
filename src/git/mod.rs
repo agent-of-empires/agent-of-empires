@@ -29,6 +29,11 @@ pub(crate) fn open_repo_at(path: &Path) -> std::result::Result<git2::Repository,
     )
 }
 
+/// Whether `path` lies in a git work tree, searching parent directories.
+pub(crate) fn is_in_work_tree(path: &Path) -> bool {
+    git2::Repository::discover(path).is_ok_and(|repo| !repo.is_bare())
+}
+
 /// An existing directory that is not itself a Repository. Like `open_repo_at`
 /// this never searches parents, so a subdirectory of a Repository counts. Git
 /// metadata that exists but cannot be read or opened is not evidence of absence.

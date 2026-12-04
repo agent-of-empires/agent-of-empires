@@ -3927,6 +3927,7 @@ impl HomeView {
                 list_profiles_for_display().unwrap_or_else(|_| vec![current_profile.clone()]);
             let mut dialog =
                 NewSessionDialog::new(tools, existing_groups, &current_profile, profiles);
+            dialog.set_recent_sessions(self.instances());
             if let Some(path) = prefill_path {
                 dialog.set_path(path);
             }
@@ -4213,6 +4214,7 @@ impl HomeView {
             &current_profile,
             profiles,
         );
+        dialog.set_recent_sessions(self.instances());
         dialog.set_path(repo_path);
         if !group_path.is_empty() {
             dialog.set_group(group_path);
@@ -6236,12 +6238,14 @@ impl HomeView {
         let current_profile = self.config_profile();
         let profiles =
             list_profiles_for_display().unwrap_or_else(|_| vec![current_profile.clone()]);
-        self.new_dialog = Some(NewSessionDialog::new(
+        let mut dialog = NewSessionDialog::new(
             tools,
             existing_groups,
             &current_profile,
             profiles,
-        ));
+        );
+        dialog.set_recent_sessions(self.instances());
+        self.new_dialog = Some(dialog);
     }
 
     /// Open the tips overlay from `crate::tips`, shared by the palette, the `?` screen

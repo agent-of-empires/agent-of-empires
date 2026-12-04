@@ -951,6 +951,11 @@ pub struct AppStateConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_session_last_tool: Option<String>,
 
+    /// The project path last launched from the TUI New Session dialog, which it opens on
+    /// next time unless the working directory is in a git repo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_session_last_path: Option<PathBuf>,
+
     /// Collapsed state for the synthetic "Archived" sidebar section.
     /// Defaults to collapsed when absent. Archived sessions are pulled out
     /// of the natural sort and grouped under this section at the bottom

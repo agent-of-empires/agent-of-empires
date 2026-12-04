@@ -2172,7 +2172,9 @@ fn test_reload_config_defaults_uses_project_worktree_override() {
     dialog.yolo_mode = true;
     dialog.focused_field = dialog.field_indices().path;
     dialog.path = Input::new(repo.path().to_string_lossy().to_string());
+    // The registered project makes Ctrl+P list recent projects; Tab browses.
     dialog.handle_key(ctrl_key(KeyCode::Char('p')));
+    dialog.handle_key(key(KeyCode::Tab));
     dialog.handle_key(key(KeyCode::Enter));
     assert!(!dialog.dir_picker.is_active());
     assert!(dialog.worktree_enabled);
@@ -2182,6 +2184,7 @@ fn test_reload_config_defaults_uses_project_worktree_override() {
         dialog.focused_field = dialog.field_indices().path;
         dialog.path = Input::new(path.to_string_lossy().to_string());
         dialog.handle_key(ctrl_key(KeyCode::Char('p')));
+        dialog.handle_key(key(KeyCode::Tab));
         dialog.handle_key(key(KeyCode::Enter));
     };
     // Leaving the project drops its override; a direct toggle then survives picks.
@@ -3333,9 +3336,121 @@ fn the_next_dialog_opens_on_the_last_launched_agent_and_the_chosen_fold() {
     dialog.handle_key(key(KeyCode::Char(' ')));
     assert!(!dialog.more_options);
     dialog.handle_key(key(KeyCode::Char(' ')));
-    dialog.remember_choices(Some("codex"));
+    let project = temp_home.path().to_string_lossy().to_string();
+    dialog.remember_choices(Some(("codex", &project)));
     let next = open();
     assert_eq!(next.selected_tool(), "codex");
     assert!(next.more_options);
     assert_eq!(next.focused_field, next.field_indices().path);
+    let state = load_config().unwrap().unwrap().app_state;
+    assert_eq!(state.new_session_last_path, Some(temp_home.path().into()));
+
+    // A scratch launch sends no path and keeps the last project.
+    next.remember_choices(Some(("codex", "")));
+    let state = load_config().unwrap().unwrap().app_state;
+    assert_eq!(state.new_session_last_path, Some(temp_home.path().into()));
+}
+
+#[test]
+fn path_seeds_from_a_repo_working_directory_else_the_last_project() {
+    let cases = [
+        (true, Some("/last"), "/cwd"),
+        (false, Some("/last"), "/last"),
+        (false, None, "/cwd"),
+        (true, None, "/cwd"),
+    ];
+    for (in_repo, last, want) in cases {
+        let got = seed_path("/cwd".into(), in_repo, last.map(str::to_string));
+        assert_eq!(got, want, "{in_repo} {last:?}");
+    }
+}
+
+#[test]
+fn recent_projects_list_sessions_by_last_use_then_registered_projects() {
+    use crate::session::{Project, ProjectScope};
+    use crate::time::{Duration, Timestamp};
+    let now = Timestamp::now();
+    let session = |path: &str, minutes_ago: i64, accessed: bool| {
+        let mut inst = Instance::new("s", path);
+        inst.created_at = now - Duration::minutes(minutes_ago);
+        if accessed {
+            inst.last_accessed_at = Some(now);
+            inst.created_at = now - Duration::days(1);
+        }
+        inst
+    };
+    let mut worktree = session("/repo-wt", 5, false);
+    worktree.worktree_info = Some(crate::session::WorktreeInfo {
+        branch: "b".into(),
+        main_repo_path: "/repo".into(),
+        managed_by_aoe: true,
+        created_at: now,
+        base_branch: None,
+    });
+    let mut scratch = session("/scratch", 0, false);
+    scratch.scratch = true;
+    let sessions = [
+        session("/old", 60, false),
+        worktree,
+        session("/touched", 600, true),
+        session("/repo", 30, false),
+        scratch,
+    ];
+    let projects = [
+        Project::new("old", "/old", ProjectScope::Global),
+        Project::new("reg", "/registered", ProjectScope::Profile),
+    ];
+
+    let cases: [(&[Instance], &[Project], &[&str]); 3] = [
+        (
+            &sessions,
+            &projects,
+            &["/touched", "/repo", "/old", "/registered"],
+        ),
+        (&[], &projects, &["/old", "/registered"]),
+        (&sessions, &[], &["/touched", "/repo", "/old"]),
+    ];
+    for (sessions, projects, want) in cases {
+        let got = recent_projects(&recent_session_paths(sessions), projects);
+        assert_eq!(got, want);
+    }
+}
+
+/// Ctrl+P on Path lists recent projects first; Tab falls through to the directory browser.
+#[test]
+#[serial_test::serial]
+fn ctrl_p_on_path_offers_recent_projects_then_the_browser() {
+    let temp_home = tempfile::tempdir().expect("temp home");
+    let _home = crate::session::test_support::isolate_home(temp_home.path());
+    let open = |sessions: &[Instance]| {
+        let mut dialog = NewSessionDialog::new_with_tools(vec!["claude"], TEST_PATH.to_string());
+        dialog.set_recent_sessions(sessions);
+        dialog.focused_field = dialog.path_field();
+        dialog.handle_key(ctrl_key(KeyCode::Char('p')));
+        dialog
+    };
+
+    let picked = temp_home.path().to_string_lossy().to_string();
+    let mut dialog = open(&[Instance::new("s", &picked)]);
+    assert!(dialog.recent_picker.is_active());
+    dialog.handle_key(key(KeyCode::Enter));
+    assert!(!dialog.recent_picker.is_active());
+    assert_eq!(dialog.path.value(), picked);
+
+    for by_click in [true, false] {
+        let mut dialog = open(&[Instance::new("s", &picked)]);
+        if by_click {
+            let (col, row) = find(&draw(&mut dialog), "Tab browse");
+            dialog.handle_click(col, row);
+        } else {
+            dialog.handle_key(key(KeyCode::Tab));
+        }
+        assert!(!dialog.recent_picker.is_active(), "click={by_click}");
+        assert!(dialog.dir_picker.is_active(), "click={by_click}");
+    }
+
+    // Nothing recent: straight to the browser.
+    let dialog = open(&[]);
+    assert!(!dialog.recent_picker.is_active());
+    assert!(dialog.dir_picker.is_active());
 }
