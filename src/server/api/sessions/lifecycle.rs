@@ -4207,6 +4207,7 @@ async fn prepare_agent_session_inner(
                 status: crate::daemon::TerminalTargetStatus::Restarted,
                 lifecycle_generation: generation,
                 profile: profile.clone(),
+                agent_process_confirmed: false,
             })
         };
         drop(rows);

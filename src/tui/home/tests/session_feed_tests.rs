@@ -352,6 +352,7 @@ fn native_attachment_never_survives_a_cancelled_context() {
                 outcome: TerminalTarget {
                     tmux_session: "daemon-owned-target".into(),
                     status: TerminalTargetStatus::Exists,
+                    agent_process_confirmed: false,
                     lifecycle_generation: 0,
                     profile: "test".into(),
                 },
@@ -449,6 +450,7 @@ fn tool_preview_enter_upgrades_one_canonical_preparation() {
             outcome: TerminalTarget {
                 tmux_session: "canonical-tool".into(),
                 status: TerminalTargetStatus::Created,
+                agent_process_confirmed: false,
                 lifecycle_generation: 0,
                 profile: "test".into(),
             },
@@ -564,6 +566,7 @@ fn deferred_tool_preview_keeps_its_live_upgrade_and_cancellation_context() {
         let prepared_target = || TerminalTarget {
             tmux_session: "canonical-tool".into(),
             status: TerminalTargetStatus::Created,
+            agent_process_confirmed: false,
             lifecycle_generation: 0,
             profile: "test".into(),
         };
@@ -658,6 +661,7 @@ fn auxiliary_receipt_never_outlives_its_row_generation_or_profile() {
             outcome: TerminalTarget {
                 tmux_session: "same-name".into(),
                 status: TerminalTargetStatus::Exists,
+                agent_process_confirmed: false,
                 lifecycle_generation: 0,
                 profile: receipt_profile.into(),
             },
@@ -1562,6 +1566,7 @@ fn restart_attachment_waits_for_its_receipt_and_lifecycle_generation() {
                 target: Some(TerminalTarget {
                     tmux_session: "restarted-agent".into(),
                     status: TerminalTargetStatus::Restarted,
+                    agent_process_confirmed: false,
                     lifecycle_generation: 5,
                     profile: receipt_profile.into(),
                 }),
@@ -1644,6 +1649,7 @@ fn live_send_attaches_an_agent_pane_whose_status_is_unclassified() {
                 Some(TerminalTarget {
                     tmux_session: "agent-4".into(),
                     status: TerminalTargetStatus::Alive,
+                    agent_process_confirmed: false,
                     lifecycle_generation: 4,
                     profile: "test".into(),
                 }),
@@ -2321,6 +2327,7 @@ fn cancelled_attach_live_send_and_send_settle_without_a_continuation_in_either_r
                 outcome: TerminalTarget {
                     tmux_session: "owned-pane".into(),
                     status: TerminalTargetStatus::Exists,
+                    agent_process_confirmed: false,
                     lifecycle_generation: 0,
                     profile: "test".into(),
                 },

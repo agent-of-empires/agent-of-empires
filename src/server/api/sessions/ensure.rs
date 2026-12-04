@@ -182,6 +182,7 @@ pub async fn ensure_tool(
             },
             lifecycle_generation,
             profile,
+            agent_process_confirmed: false,
         }),
     )
 }
@@ -205,7 +206,7 @@ pub async fn ensure_session(
 }
 
 pub(crate) fn ready_agent_session(instance: &Instance) -> anyhow::Result<Option<String>> {
-    agent_session_in_pane(instance, true)
+    agent_pane_in(instance, true, |name, _, _| name.to_owned())
 }
 
 /// Like [`ready_agent_session`] but never trusts a hook status file: an agent
@@ -214,7 +215,7 @@ pub(crate) fn ready_agent_session(instance: &Instance) -> anyhow::Result<Option<
 pub(crate) fn ready_agent_session_for_automatic_input(
     instance: &Instance,
 ) -> anyhow::Result<Option<String>> {
-    agent_session_in_pane(instance, false)
+    agent_pane_in(instance, false, |name, _, _| name.to_owned())
 }
 
 /// [`ready_agent_session_for_automatic_input`], as the `#{pane_id}` the check
@@ -222,21 +223,14 @@ pub(crate) fn ready_agent_session_for_automatic_input(
 pub(crate) fn ready_agent_pane_for_automatic_input(
     instance: &Instance,
 ) -> anyhow::Result<Option<String>> {
-    Ok(agent_pane_in(instance, false)?.map(|(_, pane_id)| pane_id))
+    agent_pane_in(instance, false, |_, pane_id, _| pane_id.to_owned())
 }
 
-fn agent_session_in_pane(
+fn agent_pane_in<T>(
     instance: &Instance,
     trust_hook_status: bool,
-) -> anyhow::Result<Option<String>> {
-    Ok(agent_pane_in(instance, trust_hook_status)?.map(|(name, _)| name))
-}
-
-/// The agent pane's session name and `#{pane_id}`.
-fn agent_pane_in(
-    instance: &Instance,
-    trust_hook_status: bool,
-) -> anyhow::Result<Option<(String, String)>> {
+    ready: impl FnOnce(&str, &str, bool) -> T,
+) -> anyhow::Result<Option<T>> {
     let panes = crate::tmux::batch_pane_metadata()?;
     let Some((name, pane)) =
         crate::tmux::agent_pane_metadata_in(&panes, &instance.id, &instance.title)?
@@ -246,24 +240,26 @@ fn agent_pane_in(
     if pane.pane_dead {
         return Ok(None);
     }
-    // A wrapper's pane process is unrecognisable, but a plugin launch runs the
-    // program its declaration names, so the shell check still holds for it.
-    if !instance.expects_shell()
+    let expects_shell = instance.expects_shell();
+    let non_prompt_command = pane.pane_current_command.as_deref().map(|command| {
+        !crate::tmux::utils::is_pane_running_shell_command(
+            command,
+            pane.pane_start_command_is_protected,
+        )
+    });
+    let agent_process_confirmed = !expects_shell && non_prompt_command == Some(true);
+    if !agent_process_confirmed
+        && !expects_shell
         && instance.launches_agent_itself()
         && !(trust_hook_status && crate::hooks::read_hook_status(&instance.id).is_some())
     {
-        let command = pane
-            .pane_current_command
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("Agent pane command is unknown"))?;
-        if crate::tmux::utils::is_pane_running_shell_command(
-            command,
-            pane.pane_start_command_is_protected,
-        ) {
-            return Ok(None);
-        }
+        anyhow::ensure!(
+            non_prompt_command.is_some(),
+            "Agent pane command is unknown"
+        );
+        return Ok(None);
     }
-    Ok(Some((name.to_owned(), pane.pane_id.clone())))
+    Ok(Some(ready(name, &pane.pane_id, agent_process_confirmed)))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -321,7 +317,11 @@ pub(super) async fn agent_target_response(
         );
         anyhow::ensure!(!instance.is_structured(), AgentTargetUnavailable);
         native.configuration(Some(&instance.source_profile))?;
-        let name = ready_agent_session(&instance)?.ok_or(AgentTargetUnavailable)?;
+        let (name, agent_process_confirmed) =
+            agent_pane_in(&instance, true, |name, _, confirmed| {
+                (name.to_owned(), confirmed)
+            })?
+            .ok_or(AgentTargetUnavailable)?;
         native.adopt_agent_observation(
             &instance,
             crate::session::PaneObservation {
@@ -330,12 +330,12 @@ pub(super) async fn agent_target_response(
                 legacy_tool: None,
             },
         )?;
-        Ok((instance, name, ownership))
+        Ok((instance, name, agent_process_confirmed, ownership))
     })
     .await
     .map_err(anyhow::Error::from)
     .and_then(|result| result);
-    let (instance, name, ownership) = match result {
+    let (instance, name, agent_process_confirmed, ownership) = match result {
         Ok(target) => target,
         Err(error) => return agent_target_error(state, error),
     };
@@ -381,6 +381,9 @@ pub(super) async fn agent_target_response(
         "tmux_session": name,
         "status": if outcome.is_some() { "restarted" } else { "alive" },
     });
+    if agent_process_confirmed {
+        body["agent_process_confirmed"] = true.into();
+    }
     if let Some(outcome) = outcome {
         body["resume_outcome"] = match outcome {
             crate::session::StartOutcome::Resumed => "resumed",
@@ -527,6 +530,7 @@ pub async fn ensure_terminal(
                 },
                 lifecycle_generation,
                 profile,
+                agent_process_confirmed: false,
             }),
         ),
     )
@@ -659,5 +663,71 @@ pub async fn kill_terminal(
             tracing::error!(target: "http.api.sessions", session = %id, %error, "Terminal kill failed");
             (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": "kill_failed", "message": "Failed to kill terminal"}))).into_response()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tmux::test_helpers::{only_pane_id, wait_for_pane_command, TmuxTestSession};
+
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn ensure_agent_confirms_the_foreground_process_not_the_hook() -> anyhow::Result<()> {
+        if !crate::tmux::test_helpers::tmux_available() {
+            return Ok(());
+        }
+        let _home = crate::session::test_support::isolate_app_dir();
+        let (_hooks, _, _tmp) = crate::hooks::test_support::BaseGuard::ready();
+        let mut instance = Instance::new("foreground-proof", "/tmp");
+        let name = crate::tmux::Session::generate_name(&instance.id, &instance.title);
+        let pane = TmuxTestSession::from_name(name);
+        let mut args = [
+            "new-session",
+            "-d",
+            "-s",
+            pane.name(),
+            "sh",
+            "-c",
+            "exec sh",
+        ]
+        .map(String::from)
+        .to_vec();
+        crate::tmux::utils::append_pane_base_index_args(&mut args, pane.name());
+        crate::tmux::test_helpers::settle_server();
+        assert!(crate::tmux::tmux_command().args(args).status()?.success());
+        let pane_id = only_pane_id(pane.name());
+        wait_for_pane_command(&pane_id, "sh");
+
+        assert!(ready_agent_session(&instance)?.is_none());
+        let status_file = crate::hooks::ensure_instance_dir_path(&instance.id)?.join("status");
+        std::fs::write(&status_file, "idle")?;
+        let (ready_name, confirmed) = agent_pane_in(&instance, true, |name, _, confirmed| {
+            (name.to_owned(), confirmed)
+        })?
+        .expect("legacy hook readiness");
+        assert_eq!(ready_name, pane.name());
+        assert!(!confirmed);
+        assert!(ready_agent_pane_for_automatic_input(&instance)?.is_none());
+
+        std::fs::remove_file(status_file)?;
+        assert!(crate::tmux::tmux_command()
+            .args(["respawn-pane", "-k", "-t", &pane_id, "cat"])
+            .status()?
+            .success());
+        wait_for_pane_command(&pane_id, "cat");
+        let (ready_id, confirmed) = agent_pane_in(&instance, true, |_, id, confirmed| {
+            (id.to_owned(), confirmed)
+        })?
+        .expect("foreground process readiness");
+        assert_eq!(ready_id, pane_id);
+        assert!(confirmed);
+
+        instance.command = "sh".into();
+        assert_eq!(
+            agent_pane_in(&instance, true, |_, _, confirmed| confirmed)?,
+            Some(false)
+        );
+        Ok(())
     }
 }
