@@ -5,7 +5,7 @@ import { setupServer } from "msw/node";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import { notifySettingsChanged } from "../../lib/settingsEvents";
 import { toastBus } from "../../lib/toastBus";
-import { SETUP_READ_DEADLINE_MS, useSetupStatus } from "../useSetupStatus";
+import { SETUP_READ_DEADLINE_MS, useFirstSessionOpen, useSetupStatus } from "../useSetupStatus";
 
 const server = setupServer();
 beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
@@ -92,4 +92,18 @@ it("a superseded first read doesn't end the deadline while the newer read hangs"
   expect(result.current.status).toBeUndefined();
   act(() => vi.advanceTimersByTime(SETUP_READ_DEADLINE_MS));
   expect(result.current.status).toBeNull();
+});
+
+it("a failed first-run save is reported and still lets the form open, without blocking the page", async () => {
+  server.use(http.patch("*/api/setup", () => HttpResponse.json({ error: "disk full" }, { status: 500 })));
+  const errors: string[] = [];
+  toastBus.handler = { error: (m: string) => errors.push(m) } as unknown as typeof toastBus.handler;
+  const open = vi.fn();
+  const refresh = vi.fn(async () => null);
+  const { result } = renderHook(() => useFirstSessionOpen(true, open, refresh));
+  expect(result.current).toBe(true);
+  await waitFor(() => expect(errors).toHaveLength(1));
+  await waitFor(() => expect(result.current).toBe(false));
+  expect(open).toHaveBeenCalledTimes(1);
+  expect(refresh).not.toHaveBeenCalled();
 });
