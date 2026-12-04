@@ -9,6 +9,7 @@ import type { SessionResponse } from "../../lib/types";
 import type { TypedLineEvent } from "../../lib/typedLine";
 import type { LiveFrame } from "../../hooks/useLiveTerminal";
 import { HIDDEN_INPUT_SENTINEL } from "../../lib/hiddenInputDiff";
+import type { WebSettings } from "../../hooks/useWebSettings";
 import { stubMatchMedia } from "../../hooks/__tests__/fixtures";
 
 const live = vi.hoisted(() => ({ connected: true, isOwner: true, frame: null as unknown }));
@@ -597,6 +598,28 @@ describe("LiveTerminalView typing bar without a key row", () => {
       expect(document.querySelector("[data-terminal-typing-bar]")!.hasAttribute("data-bottom-edge")).toBe(true);
     } finally {
       localStorage.removeItem("aoe-web-settings");
+    }
+  });
+});
+
+describe("LiveTerminalView key bar setting", () => {
+  it("shows the key bar always, or only with the keyboard up, and keeps the typing bar either way", async () => {
+    // (case, stored Key bar, keyboard up, key bar shown)
+    const cases: [string, WebSettings["mobileKeyBar"] | undefined, boolean, boolean][] = [
+      ["default, keyboard down", undefined, false, true],
+      ["always, keyboard down", "always", false, true],
+      ["only with keyboard, keyboard down", "keyboard", false, false],
+      ["only with keyboard, keyboard up", "keyboard", true, true],
+    ];
+    for (const [name, mode, up, shown] of cases) {
+      window.localStorage.setItem("aoe-web-settings", JSON.stringify(mode ? { mobileKeyBar: mode } : {}));
+      render(<LiveTerminalView readOnly={false} session={makeSession()} surface="agent" terminalIndex={0} />);
+      const bar = await screen.findByRole("button", { name: "Message row title" });
+      if (up) act(() => bar.click());
+      expect(document.querySelector("[data-terminal-toolbar]") !== null, name).toBe(shown);
+      expect(document.querySelector("[data-terminal-typing-bar]"), name).not.toBeNull();
+      cleanup();
+      window.localStorage.clear();
     }
   });
 });

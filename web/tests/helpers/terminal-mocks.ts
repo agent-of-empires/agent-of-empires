@@ -284,6 +284,7 @@ export async function seedSettings(
     autoOpenKeyboard?: boolean;
     persistentTerminals?: boolean;
     mobileToolbarKeys?: string[];
+    mobileKeyBar?: "always" | "keyboard";
     showArrowJoystick?: boolean;
     showForwardScrollbar?: boolean;
     terminalFontFamily?: string;

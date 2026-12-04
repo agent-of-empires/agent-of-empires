@@ -695,7 +695,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
         />
       )}
 
-      {keyRowShown && (
+      {keyRowShown && (webSettings.mobileKeyBar === "always" || keyboardOpen || inputFocused) && (
         <MobileTerminalToolbar
           keys={webSettings.mobileToolbarKeys}
           captureWriteAdmission={captureWriteAdmission}

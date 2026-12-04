@@ -56,12 +56,21 @@ export const MOBILE_KEYS_ROW: SettingsSearchRow = {
   keywords: ["phone", "toolbar", "keyboard", "esc", "ctrl"],
 };
 
+export const KEY_BAR_ROW: SettingsSearchRow = {
+  id: "key-bar",
+  tab: "terminal",
+  label: "Key bar",
+  summary: "Show the phone key row all the time, or only while the keyboard is open.",
+  keywords: ["phone", "toolbar", "keyboard", "hide", "key row"],
+};
+
 export const SETTINGS_SEARCH_ROWS: readonly SettingsSearchRow[] = [
   CONNECTED_DEVICES_ROW,
   PASSKEYS_ROW,
   SPLIT_DIFF_ROW,
   TREE_DIFF_ROW,
   MOBILE_KEYS_ROW,
+  KEY_BAR_ROW,
 ];
 
 /** Scrolls to and highlights the row marked `data-settings-anchor={id}`, waiting for it if its page has not rendered

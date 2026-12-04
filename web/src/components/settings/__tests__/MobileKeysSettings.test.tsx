@@ -74,4 +74,29 @@ describe("MobileKeysSettings", () => {
     fireEvent.click(toggle);
     expect(stored().showArrowJoystick).toBe(false);
   });
+
+  it("chooses when the key bar shows: Always by default, and anything unknown reads as Always", () => {
+    // (case, stored value, checked option)
+    const cases: [string, unknown, string][] = [
+      ["nothing stored", undefined, "Always"],
+      ["always", "always", "Always"],
+      ["only with keyboard", "keyboard", "Only with keyboard"],
+      ["unknown value", "sometimes", "Always"],
+    ];
+    for (const [name, value, checked] of cases) {
+      window.localStorage.clear();
+      if (value !== undefined) seed({ mobileKeyBar: value });
+      render(<MobileKeysSettings />);
+      const group = screen.getByRole("group", { name: "Key bar" });
+      expect(within(group).getByRole<HTMLInputElement>("radio", { checked: true }).labels?.[0]?.textContent, name).toBe(
+        checked,
+      );
+      cleanup();
+    }
+    render(<MobileKeysSettings />);
+    fireEvent.click(screen.getByRole("radio", { name: "Only with keyboard" }));
+    expect(stored().mobileKeyBar).toBe("keyboard");
+    fireEvent.click(screen.getByRole("radio", { name: "Always" }));
+    expect(stored().mobileKeyBar).toBe("always");
+  });
 });
