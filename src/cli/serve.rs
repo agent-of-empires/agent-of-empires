@@ -714,7 +714,18 @@ pub async fn lock_for_startup(
     // Asked before the lifecycle lock, which other launches wait on. Never while the TUI
     // owns the terminal: its raw mode and input reader would swallow the answer.
     if announce && !args.daemon_child {
-        crate::cli::hooks::offer_approval(profile)?;
+        let core_only = args.core_only;
+        let starts = tokio::task::spawn_blocking(move || {
+            launch_starts_daemon(
+                daemon_status(),
+                |pid| managed_launch(pid).is_ok_and(|launch| launch.core_only),
+                core_only,
+            )
+        })
+        .await?;
+        if starts {
+            crate::cli::hooks::offer_approval(profile)?;
+        }
     }
     let mut transaction = if args.daemon_child {
         crate::daemon::lifecycle::Transaction::receive()?
@@ -760,6 +771,22 @@ pub async fn lock_for_startup(
         "another aoe serve or `aoe migrate` is starting or running; retry once it finishes",
     )?;
     Ok(Some(ServeStartup { lock, transaction }))
+}
+
+/// Whether this launch would start a Daemon rather than stop at the one already running,
+/// as decided under the lock below. A running core-only Daemon is replaced by a full one.
+fn launch_starts_daemon(
+    status: DaemonStatus,
+    running_core_only: impl FnOnce(u32) -> bool,
+    core_only: bool,
+) -> bool {
+    match status {
+        DaemonStatus::Verified(pid) if pid != std::process::id() => {
+            !core_only && running_core_only(pid)
+        }
+        DaemonStatus::Unverified => false,
+        _ => true,
+    }
 }
 
 fn daemon_running_error(pid: u32) -> anyhow::Error {
@@ -3271,6 +3298,25 @@ pub fn cached_serve_mode_label() -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hooks_are_asked_only_when_the_launch_starts_a_daemon() {
+        use super::{launch_starts_daemon, DaemonStatus};
+        let other = std::process::id().wrapping_add(1);
+        for (status, running_core_only, core_only, expected) in [
+            (DaemonStatus::Absent, false, false, true),
+            (DaemonStatus::Unverified, false, false, false),
+            (DaemonStatus::Verified(other), false, false, false),
+            (DaemonStatus::Verified(other), true, false, true),
+            (DaemonStatus::Verified(other), true, true, false),
+        ] {
+            assert_eq!(
+                launch_starts_daemon(status, |_| running_core_only, core_only),
+                expected,
+                "{status:?} running_core_only={running_core_only} core_only={core_only}"
+            );
+        }
+    }
+
     #[test]
     fn funnel_status_line_uses_cli_wording() {
         use crate::server::tunnel::FunnelReach;
