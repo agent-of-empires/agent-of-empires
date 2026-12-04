@@ -24,7 +24,13 @@ jobs:
   guard:
     name: Self-merge guard
     runs-on: ubuntu-latest
+    # Keep the required job check red. Only the reporter fails the run.
+    continue-on-error: true
     timeout-minutes: 5
+    outputs:
+      report_failure: >-
+        ${{ job.status != 'success' &&
+            (steps.evaluate.conclusion != 'failure' || steps.evaluate.outputs.approval_only != 'true') }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -35,7 +41,20 @@ jobs:
             /.github/scripts/
             /.github/CODEOWNERS
       - uses: actions/github-script@v9.0.0
+        id: evaluate
         with:
           script: |
             const guard = require('./.github/scripts/self-merge-guard.cjs');
             await guard({ github, context, core });
+
+  report-failure:
+    name: Report self-merge guard failure
+    needs: guard
+    if: ${{ !cancelled() && needs.guard.outputs.report_failure != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    permissions: {}
+    steps:
+      - run: |
+          echo "::error::See the Self-merge guard job for the failure."
+          exit 1
