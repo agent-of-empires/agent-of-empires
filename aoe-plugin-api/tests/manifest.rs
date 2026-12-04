@@ -1755,7 +1755,7 @@ fn acp_body(acp: &str) -> String {
 #[test]
 fn acp_declaration_is_gated_and_round_trips() {
     let body = acp_body(ACP);
-    let parsed = parse(34, &body);
+    let parsed = parse(36, &body);
     let acp = parsed.agent_integrations[0].acp.as_ref().unwrap();
     assert_eq!(acp.id, "example");
     assert_eq!(acp.profile.modes.len(), 1);
@@ -1767,15 +1767,15 @@ fn acp_declaration_is_gated_and_round_trips() {
     );
 
     let errors = invalid(29, &body);
-    let want = "agent_integrations[0].acp requires api_version >= 34";
+    let want = "agent_integrations[0].acp requires api_version >= 36";
     assert!(errors.iter().any(|e| e.contains(want)), "{errors:?}");
 
-    let errors = invalid(34, &agent(ACP));
+    let errors = invalid(36, &agent(ACP));
     let want = "acp requires the acp.agent.provide capability";
     assert!(errors.iter().any(|e| e.contains(want)), "{errors:?}");
 
     let unknown = ACP.replace("display_name", "unknown_field = 1\ndisplay_name");
-    let err = PluginManifest::from_toml_str(&manifest(34, &acp_body(&unknown))).unwrap_err();
+    let err = PluginManifest::from_toml_str(&manifest(36, &acp_body(&unknown))).unwrap_err();
     assert!(err.to_string().contains("unknown_field"), "{err}");
 }
 
@@ -1826,7 +1826,7 @@ fn acp_declaration_rejects_bad_fields() {
     ];
     for (from, to, want) in cases {
         assert!(ACP.contains(from), "{from}");
-        let errors = invalid(34, &acp_body(&ACP.replace(from, to)));
+        let errors = invalid(36, &acp_body(&ACP.replace(from, to)));
         assert!(
             errors.iter().any(|e| e.contains("acp") && e.contains(want)),
             "{to}: {errors:?}"

@@ -5001,11 +5001,15 @@ command = "acme-omp-shim"
 
     #[test]
     fn approval_classification_reads_the_core_profile_only() {
-        use crate::acp::agent_profiles::resolve;
         use crate::plugin::automation_policy::{classify_mode, ModeDecision};
         use aoe_plugin_api::acp::ApprovalClass::{Interactive, Unattended};
-        // Admission and the mode lists classify with `resolve(tool)`, so a plugin profile
-        // declared for the same tool id does not enter the decision.
+        // A plugin profile declared for the same tool id does not make an agent reviewed.
+        let plugins = test_registry(&[(
+            profile_manifest("aoe.fresh", "fresh", "subagent_tool_names = [\"Reset\"]\n"),
+            true,
+        )]);
+        let registry = crate::acp::AgentRegistry::with_snapshot(&plugins);
+        let session = crate::session::config::SessionConfig::default();
         let cases = [
             ("fresh", None, Unattended),
             ("fresh", Some("default"), Unattended),
@@ -5014,7 +5018,7 @@ command = "acme-omp-shim"
         ];
         for (tool, mode, expected) in cases {
             assert_eq!(
-                classify_mode(resolve(tool), mode, None),
+                classify_mode(tool, mode, None, &registry, &session, "claude"),
                 ModeDecision::Class(expected),
                 "{tool} {mode:?}"
             );

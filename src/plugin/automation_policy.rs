@@ -8,7 +8,6 @@ use rusqlite::Connection;
 
 use aoe_plugin_api::acp::ApprovalClass;
 
-use crate::acp::agent_profiles::AgentProfile;
 use crate::acp::option_catalog::AgentOptionEntry;
 use crate::acp::state::ConfigOptionCategory;
 use crate::events;
@@ -44,7 +43,7 @@ pub(crate) enum ModeDecision {
 /// session creation picks it (falling back to `default_agent`). Declared modes count only when
 /// that adapter is a plugin's; a built-in or the user's own command declares none.
 pub(crate) fn classify_mode(
-    profile: &AgentProfile,
+    agent_key: &str,
     mode_id: Option<&str>,
     catalog: Option<&AgentOptionEntry>,
     registry: &crate::acp::AgentRegistry,
@@ -63,7 +62,7 @@ pub(crate) fn classify_mode(
         .map_or(&[][..], |agent| agent.modes.as_slice());
     // An agent the host has not reviewed stays unreviewed even when the picker falls back to a
     // reviewed adapter.
-    let basis = if crate::acp::agent_profiles::is_reviewed(agent_key) {
+    let basis = if crate::acp::agent_profiles::resolve(agent_key).reviewed {
         picked.as_str()
     } else {
         agent_key
@@ -81,13 +80,13 @@ fn classify_mode_with(
     catalog: Option<&AgentOptionEntry>,
 ) -> ModeDecision {
     let profile = crate::acp::agent_profiles::resolve(agent_key);
-    let reviewed = crate::acp::agent_profiles::is_reviewed(agent_key);
+    let reviewed = profile.reviewed;
 
     let Some(mode_id) = mode_id else {
         // The adapter starts in a mode of its own choosing, so a plugin's omission is as risky
         // as the riskiest mode it declares, after the static unattended floors.
         let effective = |mode: &aoe_plugin_api::agent_integration::AcpMode| {
-            let floored = profile.yolo_mode_id == Some(mode.id.as_str())
+            let floored = profile.yolo_mode_id.as_deref() == Some(mode.id.as_str())
                 || TRUSTED_MODE_TABLE
                     .iter()
                     .any(|(id, class)| *id == mode.id && *class == ApprovalClass::Unattended);
@@ -335,7 +334,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("bin")).unwrap();
         std::fs::write(dir.join("bin/proxy"), "").unwrap();
         let manifest = format!(
-            "id = \"{plugin_id}\"\nname = \"Acp\"\nversion = \"1.0.0\"\napi_version = 34\n\
+            "id = \"{plugin_id}\"\nname = \"Acp\"\nversion = \"1.0.0\"\napi_version = 36\n\
              capabilities = [\"acp.agent.provide\"]\n\
              [[agent_integrations]]\ntool = \"{tool}\"\n\
              [agent_integrations.acp]\nid = \"{id}\"\ndisplay_name = \"Acp\"\n\

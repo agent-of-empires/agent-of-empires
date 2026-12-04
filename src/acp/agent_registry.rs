@@ -586,7 +586,7 @@ mod tests {
             .map(|a| format!("\"{a}\""))
             .collect::<Vec<_>>();
         let manifest = format!(
-            "id = \"{plugin_id}\"\nname = \"Acp\"\nversion = \"1.0.0\"\napi_version = 34\n\
+            "id = \"{plugin_id}\"\nname = \"Acp\"\nversion = \"1.0.0\"\napi_version = 36\n\
              capabilities = [\"acp.agent.provide\"]\n\
              [[agent_integrations]]\ntool = \"{tool}\"\n\
              [agent_integrations.acp]\nid = \"{acp_id}\"\naliases = [{}]\n\

@@ -5236,7 +5236,7 @@ mod tests {
     #[test]
     fn the_acp_capability_is_listed_in_install_and_update_previews() {
         let manifest = PluginManifest::from_toml_str(
-            "id = \"acme.helper\"\nname = \"Helper\"\nversion = \"1.0.0\"\napi_version = 34\n\
+            "id = \"acme.helper\"\nname = \"Helper\"\nversion = \"1.0.0\"\napi_version = 36\n\
              capabilities = [\"acp.agent.provide\"]\n\
              [[agent_integrations]]\ntool = \"helper\"\n\
              [agent_integrations.acp]\nid = \"helper-acp\"\ndisplay_name = \"Helper\"\n\
