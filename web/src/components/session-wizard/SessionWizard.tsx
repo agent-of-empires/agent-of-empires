@@ -1665,10 +1665,12 @@ export function SessionWizard({
                       onOpenSettingsTab("structured-view", "acp.allowed_agents");
                     }}
                     onInstall={async () => {
-                      const error = await installAgentAdapter(d.tool);
+                      const tool = d.tool;
+                      const error = await installAgentAdapter(tool);
                       if (error === null) {
                         setAgentsReload((n) => n + 1);
-                        handleChange("useStructuredView", true);
+                        // An install takes minutes; a different Agent picked meanwhile keeps its View.
+                        if (dataRef.current.tool === tool) handleChange("useStructuredView", true);
                       }
                       return error;
                     }}
