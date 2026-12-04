@@ -55,11 +55,15 @@ fn welcome_start_opens_the_form_and_ends_first_run() {
 
     let mut h = TuiTestHarness::new("welcome_start");
     h.stop_daemon_on_drop();
+    // Without DO_NOT_TRACK the usage-counts line always gives the welcome its second page.
+    h.remove_env("DO_NOT_TRACK");
     force_first_run(&h);
     h.spawn_tui();
 
     h.wait_for("Welcome to Agent of Empires");
     h.assert_screen_contains("Here in the terminal");
+    h.send_keys("Enter");
+    h.wait_for("Each stays off unless you tick it.");
     h.send_keys("Enter");
 
     h.wait_for("New Session");

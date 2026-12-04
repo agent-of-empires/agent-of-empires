@@ -1,5 +1,5 @@
-//! First-run screen: whether to work in the terminal or the browser, and the consents the
-//! first session needs. The answer goes to the Daemon's setup record, so the web setup picks
+//! First-run screen in two pages: whether to work in the terminal or the browser, then the
+//! consents the first session needs there. The answer goes to the Daemon's setup record, so the web setup picks
 //! up where this screen left off. Gated on `app_state.has_seen_welcome` and the web setup flags.
 
 use crossterm::event::{KeyCode, KeyEvent};
@@ -29,6 +29,12 @@ pub struct WelcomeOutcome {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Surface,
+    Consents,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Field {
     Surface,
     Hooks,
@@ -46,7 +52,8 @@ enum Target {
     Installs,
     Telemetry,
     Skip,
-    Start,
+    Back,
+    Next,
 }
 
 /// What the screen shows about the machine it runs on.
@@ -77,6 +84,7 @@ fn hover(frame: &mut Frame, area: Rect, on: bool, theme: &Theme) {
 
 pub struct WelcomeDialog {
     context: WelcomeContext,
+    page: Page,
     focus: Field,
     surface: Surface,
     telemetry_opt_in: bool,
@@ -97,6 +105,7 @@ impl WelcomeDialog {
     pub fn new(context: WelcomeContext) -> Self {
         Self {
             context,
+            page: Page::Surface,
             focus: Field::Surface,
             surface: Surface::Terminal,
             telemetry_opt_in: false,
@@ -114,8 +123,9 @@ impl WelcomeDialog {
         (self.telemetry_answered && !self.context.do_not_track).then_some(self.telemetry_opt_in)
     }
 
-    fn fields(&self) -> Vec<Field> {
-        let mut fields = vec![Field::Surface];
+    /// The second page's rows, for the surface picked on the first.
+    fn consent_fields(&self) -> Vec<Field> {
+        let mut fields = Vec::new();
         if self.context.hooks_needed {
             fields.push(Field::Hooks);
         }
@@ -132,7 +142,10 @@ impl WelcomeDialog {
     }
 
     fn move_focus(&mut self, step: isize) {
-        let fields = self.fields();
+        let fields = self.consent_fields();
+        if fields.is_empty() {
+            return;
+        }
         let current = fields.iter().position(|f| *f == self.focus).unwrap_or(0) as isize;
         let next = (current + step).rem_euclid(fields.len() as isize) as usize;
         self.focus = fields[next];
@@ -175,60 +188,63 @@ impl WelcomeDialog {
         })
     }
 
-    pub fn handle_key(&mut self, key: KeyEvent) -> DialogResult<WelcomeOutcome> {
-        match key.code {
-            KeyCode::Esc => return DialogResult::Cancel,
-            KeyCode::Enter => return self.submit(),
-            KeyCode::Tab => {
-                self.move_focus(1);
-                return DialogResult::Continue;
+    /// Enter on the first page: on to the consents, or straight to Start when there are none.
+    fn next(&mut self) -> DialogResult<WelcomeOutcome> {
+        match (self.page, self.consent_fields().first()) {
+            (Page::Surface, Some(&first)) => {
+                self.page = Page::Consents;
+                self.focus = first;
+                DialogResult::Continue
             }
-            KeyCode::BackTab => {
-                self.move_focus(-1);
-                return DialogResult::Continue;
-            }
-            _ => {}
+            _ => self.submit(),
         }
-        match self.focus {
-            Field::Surface => match key.code {
+    }
+
+    fn click_toggle(&mut self, field: Field) -> DialogResult<WelcomeOutcome> {
+        self.focus = field;
+        self.toggle(field);
+        DialogResult::Continue
+    }
+
+    fn back(&mut self) {
+        self.page = Page::Surface;
+        self.focus = Field::Surface;
+    }
+
+    fn toggle(&mut self, field: Field) {
+        match field {
+            Field::Hooks => self.allow_hooks = !self.allow_hooks,
+            Field::Trust => self.pre_trust = !self.pre_trust,
+            Field::Installs => self.allow_agent_install = !self.allow_agent_install,
+            Field::Telemetry => self.toggle_telemetry(),
+            Field::Surface => {}
+        }
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) -> DialogResult<WelcomeOutcome> {
+        if self.page == Page::Surface {
+            match key.code {
+                KeyCode::Esc => return DialogResult::Cancel,
+                KeyCode::Enter => return self.next(),
                 KeyCode::Up | KeyCode::Char('k') => self.set_surface(Surface::Terminal),
-                KeyCode::Down | KeyCode::Char('j') if self.surface == Surface::Terminal => {
-                    if self.context.browser_available {
-                        self.set_surface(Surface::Browser);
-                    } else {
-                        self.move_focus(1);
-                    }
+                KeyCode::Down | KeyCode::Char('j') => self.set_surface(Surface::Browser),
+                KeyCode::Char(' ') | KeyCode::Tab | KeyCode::BackTab => {
+                    self.set_surface(match self.surface {
+                        Surface::Terminal => Surface::Browser,
+                        Surface::Browser => Surface::Terminal,
+                    })
                 }
-                KeyCode::Down | KeyCode::Char('j') => self.move_focus(1),
-                KeyCode::Char(' ') => self.set_surface(match self.surface {
-                    Surface::Terminal => Surface::Browser,
-                    Surface::Browser => Surface::Terminal,
-                }),
                 _ => {}
-            },
-            Field::Installs => match key.code {
-                KeyCode::Char(' ') => self.allow_agent_install = !self.allow_agent_install,
-                KeyCode::Up | KeyCode::Char('k') => self.move_focus(-1),
-                KeyCode::Down | KeyCode::Char('j') => self.move_focus(1),
-                _ => {}
-            },
-            Field::Trust => match key.code {
-                KeyCode::Char(' ') => self.pre_trust = !self.pre_trust,
-                KeyCode::Up | KeyCode::Char('k') => self.move_focus(-1),
-                KeyCode::Down | KeyCode::Char('j') => self.move_focus(1),
-                _ => {}
-            },
-            Field::Hooks => match key.code {
-                KeyCode::Char(' ') => self.allow_hooks = !self.allow_hooks,
-                KeyCode::Up | KeyCode::Char('k') => self.move_focus(-1),
-                KeyCode::Down | KeyCode::Char('j') => self.move_focus(1),
-                _ => {}
-            },
-            Field::Telemetry => match key.code {
-                KeyCode::Char(' ') => self.toggle_telemetry(),
-                KeyCode::Up | KeyCode::Char('k') => self.move_focus(-1),
-                _ => {}
-            },
+            }
+            return DialogResult::Continue;
+        }
+        match key.code {
+            KeyCode::Esc => self.back(),
+            KeyCode::Enter => return self.submit(),
+            KeyCode::Tab | KeyCode::Down | KeyCode::Char('j') => self.move_focus(1),
+            KeyCode::BackTab | KeyCode::Up | KeyCode::Char('k') => self.move_focus(-1),
+            KeyCode::Char(' ') => self.toggle(self.focus),
+            _ => {}
         }
         DialogResult::Continue
     }
@@ -244,37 +260,23 @@ impl WelcomeDialog {
     pub fn handle_click(&mut self, col: u16, row: u16) -> Option<DialogResult<WelcomeOutcome>> {
         let result = match super::hit(&self.targets, col, row)? {
             Target::Terminal => {
-                self.focus = Field::Surface;
                 self.set_surface(Surface::Terminal);
                 DialogResult::Continue
             }
             Target::Browser => {
-                self.focus = Field::Surface;
                 self.set_surface(Surface::Browser);
                 DialogResult::Continue
             }
-            Target::Hooks => {
-                self.focus = Field::Hooks;
-                self.allow_hooks = !self.allow_hooks;
-                DialogResult::Continue
-            }
-            Target::Trust => {
-                self.focus = Field::Trust;
-                self.pre_trust = !self.pre_trust;
-                DialogResult::Continue
-            }
-            Target::Installs => {
-                self.focus = Field::Installs;
-                self.allow_agent_install = !self.allow_agent_install;
-                DialogResult::Continue
-            }
-            Target::Telemetry => {
-                self.focus = Field::Telemetry;
-                self.toggle_telemetry();
-                DialogResult::Continue
-            }
+            Target::Hooks => self.click_toggle(Field::Hooks),
+            Target::Trust => self.click_toggle(Field::Trust),
+            Target::Installs => self.click_toggle(Field::Installs),
+            Target::Telemetry => self.click_toggle(Field::Telemetry),
             Target::Skip => DialogResult::Cancel,
-            Target::Start => self.submit(),
+            Target::Back => {
+                self.back();
+                DialogResult::Continue
+            }
+            Target::Next => self.next(),
         };
         Some(result)
     }
@@ -284,11 +286,12 @@ impl WelcomeDialog {
     }
 
     pub fn render(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
-        let height = 17
-            + u16::from(self.context.hooks_needed)
-            + u16::from(self.offers_trust())
-            + u16::from(self.offers_installs());
-        let dialog_area = super::centered_rect(area, 74, height);
+        // Rows inside the border: the page's own, a gap, the key hint, a gap, the footer.
+        let body = match self.page {
+            Page::Surface => 8,
+            Page::Consents => 3 + self.consent_rows(),
+        };
+        let dialog_area = super::centered_rect(area, 74, body + 4 + 4);
         frame.render_widget(Clear, dialog_area);
         let block =
             super::toned_dialog_block(" Welcome to Agent of Empires ", theme.accent, theme.accent);
@@ -296,22 +299,55 @@ impl WelcomeDialog {
         frame.render_widget(block, dialog_area);
         self.targets.clear();
 
-        let text = Style::default().fg(theme.text);
-        let dim = Style::default().fg(theme.dimmed);
-        let heading = |focused: bool| {
-            if focused {
-                Style::default().fg(theme.accent).bold()
-            } else {
-                Style::default().fg(theme.text).bold()
-            }
-        };
         let row = |offset: u16| Rect {
             x: inner.x,
             y: inner.y + offset,
             width: inner.width,
             height: 1,
         };
+        let (hint, back, next) = match self.page {
+            Page::Surface => {
+                self.render_surface_page(frame, theme, row);
+                let next = if self.consent_fields().is_empty() {
+                    self.start_label()
+                } else {
+                    "[Enter Next →]"
+                };
+                ("↑/↓ choose", ("[Esc Skip]", Target::Skip), next)
+            }
+            Page::Consents => {
+                self.render_consents_page(frame, theme, row);
+                (
+                    "↑/↓ move · Space toggle",
+                    ("[Esc Back]", Target::Back),
+                    self.start_label(),
+                )
+            }
+        };
+        frame.render_widget(
+            Paragraph::new(hint).style(Style::default().fg(theme.hint).italic()),
+            row(body + 1),
+        );
+        self.render_footer(frame, theme, row(body + 3), back, next);
+    }
 
+    fn start_label(&self) -> &'static str {
+        match self.surface {
+            Surface::Terminal => "[Enter Start →]",
+            Surface::Browser => "[Enter Open browser →]",
+        }
+    }
+
+    /// The consent page's checkbox rows, plus the DO_NOT_TRACK note in place of usage counts.
+    fn consent_rows(&self) -> u16 {
+        let fields = self.consent_fields().len() as u16;
+        fields + u16::from(self.context.do_not_track)
+    }
+
+    fn render_surface_page(&mut self, frame: &mut Frame, theme: &Theme, row: impl Fn(u16) -> Rect) {
+        let text = Style::default().fg(theme.text);
+        let dim = Style::default().fg(theme.dimmed);
+        let accent = Style::default().fg(theme.accent).bold();
         frame.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled("Building blocks for your own software factory", text.bold()),
@@ -320,8 +356,7 @@ impl WelcomeDialog {
             row(0),
         );
         frame.render_widget(
-            Paragraph::new("Where do you want to work?")
-                .style(heading(self.focus == Field::Surface)),
+            Paragraph::new("Where do you want to work?").style(accent),
             row(2),
         );
         let options = [
@@ -329,7 +364,7 @@ impl WelcomeDialog {
                 Target::Terminal,
                 Surface::Terminal,
                 "Here in the terminal",
-                "the agent's own screen, beside your session list",
+                "the agent's screen beside your session list",
             ),
             (
                 Target::Browser,
@@ -349,7 +384,7 @@ impl WelcomeDialog {
             let marker = if selected { "▶ " } else { "  " };
             let label_style = match (enabled, selected) {
                 (false, _) => dim,
-                (true, true) => heading(self.focus == Field::Surface),
+                (true, true) => accent,
                 (true, false) => text,
             };
             frame.render_widget(
@@ -365,7 +400,6 @@ impl WelcomeDialog {
                 self.targets.push((target, rect));
             }
         }
-
         frame.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled("Agent  ", dim),
@@ -381,55 +415,75 @@ impl WelcomeDialog {
             ])),
             row(7),
         );
+    }
 
-        let mut next = 8;
-        if self.context.hooks_needed {
+    fn render_consents_page(
+        &mut self,
+        frame: &mut Frame,
+        theme: &Theme,
+        row: impl Fn(u16) -> Rect,
+    ) {
+        let text = Style::default().fg(theme.text);
+        let dim = Style::default().fg(theme.dimmed);
+        let where_ = match self.surface {
+            Surface::Terminal => "in the terminal",
+            Surface::Browser => "in the browser",
+        };
+        frame.render_widget(
+            Paragraph::new(format!("Before your first session {where_}"))
+                .style(Style::default().fg(theme.accent).bold()),
+            row(0),
+        );
+        frame.render_widget(
+            Paragraph::new("Each stays off unless you tick it.").style(dim),
+            row(1),
+        );
+        let mut next = 3;
+        for field in self.consent_fields() {
+            let (target, checked, label, detail) = match field {
+                Field::Hooks => (
+                    Target::Hooks,
+                    self.allow_hooks,
+                    "Let aoe add status hooks to agent settings ",
+                    "(aoe hooks status)",
+                ),
+                Field::Trust => (
+                    Target::Trust,
+                    self.pre_trust,
+                    "Skip \"trust this folder?\" ",
+                    "(every folder, runs its own hooks)",
+                ),
+                Field::Installs => (
+                    Target::Installs,
+                    self.allow_agent_install,
+                    "Let the dashboard install and update agents ",
+                    "(runs npm as you)",
+                ),
+                Field::Telemetry => (
+                    Target::Telemetry,
+                    self.telemetry_opt_in,
+                    "Send anonymous usage counts ",
+                    "(never prompts, paths or names)",
+                ),
+                Field::Surface => continue,
+            };
             let rect = row(next);
-            let check = if self.allow_hooks { "[x]" } else { "[ ]" };
-            frame.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::styled(format!("{check} "), heading(self.focus == Field::Hooks)),
-                    Span::styled("Let aoe add status hooks to agent settings ", text),
-                    Span::styled("(aoe hooks status)", dim),
-                ])),
-                rect,
-            );
-            hover(frame, rect, self.hovered == Some(Target::Hooks), theme);
-            self.targets.push((Target::Hooks, rect));
-            next += 1;
-        }
-        if self.offers_trust() {
-            let rect = row(next);
-            let check = if self.pre_trust { "[x]" } else { "[ ]" };
-            frame.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::styled(format!("{check} "), heading(self.focus == Field::Trust)),
-                    Span::styled("Skip \"trust this folder?\" ", text),
-                    Span::styled("(every folder, runs its own hooks)", dim),
-                ])),
-                rect,
-            );
-            hover(frame, rect, self.hovered == Some(Target::Trust), theme);
-            self.targets.push((Target::Trust, rect));
-            next += 1;
-        }
-        if self.offers_installs() {
-            let rect = row(next);
-            let check = if self.allow_agent_install {
-                "[x]"
+            let check = if checked { "[x] " } else { "[ ] " };
+            let check_style = if self.focus == field {
+                Style::default().fg(theme.accent).bold()
             } else {
-                "[ ]"
+                text.bold()
             };
             frame.render_widget(
                 Paragraph::new(Line::from(vec![
-                    Span::styled(format!("{check} "), heading(self.focus == Field::Installs)),
-                    Span::styled("Let the dashboard install and update agents ", text),
-                    Span::styled("(runs npm as you)", dim),
+                    Span::styled(check, check_style),
+                    Span::styled(label, text),
+                    Span::styled(detail, dim),
                 ])),
                 rect,
             );
-            hover(frame, rect, self.hovered == Some(Target::Installs), theme);
-            self.targets.push((Target::Installs, rect));
+            hover(frame, rect, self.hovered == Some(target), theme);
+            self.targets.push((target, rect));
             next += 1;
         }
         if self.context.do_not_track {
@@ -437,68 +491,50 @@ impl WelcomeDialog {
                 Paragraph::new("Telemetry is off: DO_NOT_TRACK is set.").style(dim),
                 row(next),
             );
-        } else {
-            let rect = row(next);
-            let check = if self.telemetry_opt_in { "[x]" } else { "[ ]" };
-            frame.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::styled(format!("{check} "), heading(self.focus == Field::Telemetry)),
-                    Span::styled("Send anonymous usage counts ", text),
-                    Span::styled("(never prompts, paths or names)", dim),
-                ])),
-                rect,
-            );
-            hover(frame, rect, self.hovered == Some(Target::Telemetry), theme);
-            self.targets.push((Target::Telemetry, rect));
         }
-        next += 2;
+    }
 
-        frame.render_widget(
-            Paragraph::new("Tab next field · ↑/↓ choose · Space toggle")
-                .style(Style::default().fg(theme.hint).italic()),
-            row(next),
-        );
-        let footer = row(next + 2);
-        let skip = "[Esc Skip]";
-        let start = match self.surface {
-            Surface::Terminal => "[Enter Start →]",
-            Surface::Browser => "[Enter Open browser →]",
-        };
-        let skip_rect = Rect {
-            width: (skip.chars().count() as u16).min(footer.width),
+    fn render_footer(
+        &mut self,
+        frame: &mut Frame,
+        theme: &Theme,
+        footer: Rect,
+        (back, back_target): (&str, Target),
+        next: &str,
+    ) {
+        let back_rect = Rect {
+            width: (back.chars().count() as u16).min(footer.width),
             ..footer
         };
-        // Right-aligned, but never over Skip: a narrow footer clips Start instead, so each
-        // click target is the label drawn there.
-        let start_x = (footer.x + footer.width.saturating_sub(start.chars().count() as u16))
-            .max(skip_rect.right() + 1)
+        // Right-aligned, but never over the left action: a narrow footer clips the right one
+        // instead, so each click target is the label drawn there.
+        let next_x = (footer.x + footer.width.saturating_sub(next.chars().count() as u16))
+            .max(back_rect.right() + 1)
             .min(footer.right());
-        let start_rect = Rect {
-            x: start_x,
-            width: footer.right() - start_x,
+        let next_rect = Rect {
+            x: next_x,
+            width: footer.right() - next_x,
             ..footer
         };
-        frame.render_widget(Paragraph::new(skip).style(dim), skip_rect);
         frame.render_widget(
-            Paragraph::new(start).style(Style::default().fg(theme.accent).bold()),
-            start_rect,
+            Paragraph::new(back).style(Style::default().fg(theme.dimmed)),
+            back_rect,
         );
-        hover(frame, skip_rect, self.hovered == Some(Target::Skip), theme);
-        hover(
-            frame,
-            start_rect,
-            self.hovered == Some(Target::Start),
-            theme,
+        frame.render_widget(
+            Paragraph::new(next).style(Style::default().fg(theme.accent).bold()),
+            next_rect,
         );
-        self.targets.push((Target::Skip, skip_rect));
-        self.targets.push((Target::Start, start_rect));
+        hover(frame, back_rect, self.hovered == Some(back_target), theme);
+        hover(frame, next_rect, self.hovered == Some(Target::Next), theme);
+        self.targets.push((back_target, back_rect));
+        self.targets.push((Target::Next, next_rect));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tui::dialogs::test_keys::{key, shift_key};
+    use crate::tui::dialogs::test_keys::key;
 
     fn dialog(browser_available: bool, do_not_track: bool) -> WelcomeDialog {
         with_hooks(browser_available, do_not_track, false)
@@ -528,9 +564,48 @@ mod tests {
         last
     }
 
+    fn screen(d: &mut WelcomeDialog) -> String {
+        use ratatui::backend::TestBackend;
+        let mut terminal = Terminal::new(TestBackend::new(90, 30)).unwrap();
+        terminal
+            .draw(|frame| d.render(frame, frame.area(), &Theme::default()))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        buffer.content().iter().map(|c| c.symbol()).collect()
+    }
+
+    #[test]
+    fn where_to_work_and_the_consents_are_separate_pages() {
+        use KeyCode::*;
+        let mut d = with_hooks(true, false, true);
+        let first = screen(&mut d);
+        assert!(first.contains("Where do you want to work?"), "{first}");
+        assert!(!first.contains("status hooks"), "{first}");
+        assert!(first.contains("Enter Next"), "{first}");
+
+        assert!(matches!(
+            press(&mut d, &[key(Enter)]),
+            DialogResult::Continue
+        ));
+        let second = screen(&mut d);
+        assert!(second.contains("status hooks"), "{second}");
+        assert!(second.contains("usage counts"), "{second}");
+        assert!(!second.contains("Where do you want to work?"), "{second}");
+        assert!(second.contains("Esc Back"), "{second}");
+
+        // Esc goes back and keeps the ticks; Enter twice then starts with them.
+        press(&mut d, &[key(Char(' ')), key(Esc)]);
+        assert!(screen(&mut d).contains("Where do you want to work?"));
+        let DialogResult::Submit(outcome) = press(&mut d, &[key(Enter), key(Enter)]) else {
+            panic!("expected a submit");
+        };
+        assert!(outcome.allow_hooks);
+    }
+
     #[test]
     fn keys_pick_the_surface() {
         use KeyCode::*;
+        // With nothing to consent to, Enter on the first page starts.
         for (browser, keys, surface) in [
             (true, vec![key(Enter)], Surface::Terminal),
             (true, vec![key(Down), key(Enter)], Surface::Browser),
@@ -545,7 +620,7 @@ mod tests {
             (false, vec![key(Down), key(Enter)], Surface::Terminal),
             (false, vec![key(Char(' ')), key(Enter)], Surface::Terminal),
         ] {
-            let DialogResult::Submit(outcome) = press(&mut dialog(browser, false), &keys) else {
+            let DialogResult::Submit(outcome) = press(&mut dialog(browser, true), &keys) else {
                 panic!("expected a submit for {keys:?}");
             };
             assert_eq!(outcome.surface, surface, "{keys:?}");
@@ -556,12 +631,12 @@ mod tests {
     fn hook_consent_is_off_unless_ticked_and_only_asked_when_needed() {
         use KeyCode::*;
         for (needed, keys, allowed) in [
-            (true, vec![key(Enter)], false),
-            // Tab past the surface reaches the hooks box; Space ticks it.
-            (true, vec![key(Tab), key(Char(' ')), key(Enter)], true),
+            (true, vec![key(Enter), key(Enter)], false),
+            // The consent page opens on the hooks box; Space ticks it.
+            (true, vec![key(Enter), key(Char(' ')), key(Enter)], true),
             // Without hooks to ask about, the same keys land on telemetry instead.
-            (false, vec![key(Tab), key(Char(' ')), key(Enter)], false),
-            (false, vec![key(Enter)], false),
+            (false, vec![key(Enter), key(Char(' ')), key(Enter)], false),
+            (false, vec![key(Enter), key(Enter)], false),
         ] {
             let mut d = with_hooks(true, false, needed);
             let DialogResult::Submit(outcome) = press(&mut d, &keys) else {
@@ -580,17 +655,11 @@ mod tests {
             d
         };
         for (keys, pre_trust) in [
-            (vec![key(Enter)], false),
-            (vec![key(Tab), key(Char(' ')), key(Enter)], true),
-            // Picking the browser hides the row, so a tick made before does not count.
+            (vec![key(Enter), key(Enter)], false),
+            (vec![key(Enter), key(Char(' ')), key(Enter)], true),
+            // Back to pick the browser: the row is gone, so the tick made before does not count.
             (
-                vec![
-                    key(Tab),
-                    key(Char(' ')),
-                    shift_key(BackTab),
-                    key(Char(' ')),
-                    key(Enter),
-                ],
+                vec![key(Enter), key(Char(' ')), key(Esc), key(Down), key(Enter)],
                 false,
             ),
         ] {
@@ -610,16 +679,18 @@ mod tests {
             d
         };
         for (keys, allowed) in [
-            // Browser picked, the next field is the installs box.
-            (vec![key(Down), key(Tab), key(Char(' ')), key(Enter)], true),
-            (vec![key(Down), key(Enter)], false),
+            (
+                vec![key(Down), key(Enter), key(Char(' ')), key(Enter)],
+                true,
+            ),
+            (vec![key(Down), key(Enter), key(Enter)], false),
             // Back to the terminal after ticking: the box is gone and does not count.
             (
                 vec![
                     key(Down),
-                    key(Tab),
+                    key(Enter),
                     key(Char(' ')),
-                    shift_key(BackTab),
+                    key(Esc),
                     key(Up),
                     key(Enter),
                 ],
@@ -636,32 +707,21 @@ mod tests {
     #[test]
     fn a_telemetry_answer_survives_skip_but_is_never_invented() {
         use KeyCode::*;
-        let toggle = [key(Tab), key(Char(' '))];
+        let toggle = [key(Enter), key(Char(' '))];
         for (dnt, keys, ends, answer) in [
             // Skipping without touching the box records nothing.
             (false, vec![key(Esc)], "cancel", None),
-            // A ticked box is kept even when the screen is skipped.
+            // A ticked box is kept even when the screen is then skipped from the first page.
             (
                 false,
-                [toggle.to_vec(), vec![key(Esc)]].concat(),
+                [toggle.to_vec(), vec![key(Esc), key(Esc)]].concat(),
                 "cancel",
                 Some(true),
             ),
             // Starting with the box unticked is a decline.
-            (false, vec![key(Enter)], "submit", Some(false)),
-            // DO_NOT_TRACK hides the box: Tab never reaches it and nothing is sent.
-            (
-                true,
-                [toggle.to_vec(), vec![key(Enter)]].concat(),
-                "submit",
-                None,
-            ),
-            (
-                true,
-                vec![shift_key(BackTab), key(Char(' ')), key(Enter)],
-                "submit",
-                None,
-            ),
+            (false, vec![key(Enter), key(Enter)], "submit", Some(false)),
+            // DO_NOT_TRACK hides the box, and with nothing else to ask Enter starts.
+            (true, vec![key(Enter)], "submit", None),
         ] {
             let mut d = dialog(true, dnt);
             let result = press(&mut d, &keys);
@@ -675,19 +735,20 @@ mod tests {
         }
     }
 
-    /// A narrow footer clips Start rather than drawing it over Skip, so a click lands on
-    /// the action shown under the pointer.
+    /// A narrow footer clips the right action rather than drawing it over the left one, so a
+    /// click lands on the action shown under the pointer.
     #[test]
     fn start_and_skip_never_share_a_click_target() {
         use ratatui::backend::TestBackend;
         for width in [26, 40, 80] {
-            let mut d = dialog(true, false);
+            // Nothing to consent to, so the right action is Start.
+            let mut d = dialog(true, true);
             let mut terminal = Terminal::new(TestBackend::new(width, 40)).unwrap();
             terminal
                 .draw(|frame| d.render(frame, frame.area(), &Theme::default()))
                 .unwrap();
             let rect = |target| d.targets.iter().find(|(t, _)| *t == target).unwrap().1;
-            let (skip, start) = (rect(Target::Skip), rect(Target::Start));
+            let (skip, start) = (rect(Target::Skip), rect(Target::Next));
             assert!(!skip.intersects(start), "width {width}: {skip:?} {start:?}");
             for (col, ends) in [(skip.right() - 1, "cancel"), (start.x, "submit")] {
                 let ended = match d.handle_click(col, start.y) {
