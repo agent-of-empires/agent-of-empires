@@ -662,6 +662,12 @@ describe("the row's ⋯", () => {
     expect(rightClick).not.toBeNull();
     fireEvent.keyDown(testId("sidebar-context-menu")!, { key: "Escape" });
     expect(menuText()).toBeNull();
+    expect(fireEvent.contextMenu(actions()!), "right-click on the ⋯ opens the row's menu, not the browser's").toBe(
+      false,
+    );
+    expect(menuText()).toBe(rightClick);
+    fireEvent.keyDown(testId("sidebar-context-menu")!, { key: "Escape" });
+    expect(menuText()).toBeNull();
 
     actions()!.focus();
     fireEvent.click(actions()!, { detail: 0 });

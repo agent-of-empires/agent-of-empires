@@ -1,4 +1,14 @@
-import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type MouseEvent,
+} from "react";
 import { MoreHorizontal, Pin } from "lucide-react";
 import type { Workspace } from "../../lib/types";
 import { renameSession, type SessionMutation } from "../../lib/api";
@@ -113,6 +123,12 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
     }
     if (closeOnEscape(e)) return;
     onSidebarArrowKey(e);
+  };
+  // The ⋯ sits beside the row link, not in it, so it takes the row's right-click too.
+  const onRowContextMenu = (e: MouseEvent) => {
+    if (isDeleting) return;
+    e.preventDefault();
+    openMenuAt(e.clientX, e.clientY);
   };
   const longPress = useLongPress(!!sessionId && !isDeleting, (x, y) => {
     openedAtRef.current = Date.now();
@@ -230,11 +246,7 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
             if (isDeleting || longPress.fired.current) return;
             onActivate(rowKey, e, navigationSessionId);
           }}
-          onContextMenu={(e) => {
-            if (isDeleting) return;
-            e.preventDefault();
-            openMenuAt(e.clientX, e.clientY);
-          }}
+          onContextMenu={onRowContextMenu}
           {...longPress.handlers}
           data-selected={isSelected || undefined}
           className={`block w-full max-md:w-auto max-md:mx-2 text-left py-1.5 max-md:py-2.5 rounded-md max-md:rounded-2xl cursor-pointer select-none [-webkit-touch-callout:none] transition-colors duration-75 ${
@@ -346,6 +358,7 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
             aria-expanded={!!menu}
             data-owns-escape
             onKeyDown={closeOnEscape}
+            onContextMenu={onRowContextMenu}
             onClick={(e) => {
               const rect = e.currentTarget.getBoundingClientRect();
               // A keyboard press clicks with detail 0.
