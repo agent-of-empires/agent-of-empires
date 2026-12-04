@@ -772,15 +772,15 @@ impl<S: BroadcastSink> Supervisor<S> {
         Ok(())
     }
 
-    /// Forget a permanently removed session and delete its events behind every queued write. The
-    /// writer then refuses any publication still carrying the removed counter's life.
-    pub(crate) fn purge_session(&self, session_id: &str) -> Result<(), SupervisorError> {
+    /// Forget a session whose Structured history is going away and delete its events behind every
+    /// queued write. The writer then refuses any publication still carrying the removed counter's
+    /// life. `checked` reports a failed delete.
+    pub(crate) fn purge_session(&self, session_id: &str, checked: bool) -> anyhow::Result<()> {
         let life = lock_recover(&self.next_seqs)
             .get(session_id)
             .map(|counter| counter.life);
         self.forget_session(session_id)?;
-        self.sink.delete_session_events(session_id, life);
-        Ok(())
+        self.sink.delete_session_events(session_id, life, checked)
     }
 
     /// Seed seq counters from the event store's stored maxima.
