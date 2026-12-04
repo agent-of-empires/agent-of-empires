@@ -989,6 +989,7 @@ impl NewSessionDialog {
         }
     }
 
+    #[cfg(test)]
     pub fn selected_tool(&self) -> &str {
         self.available_tools
             .get(self.tool_index)

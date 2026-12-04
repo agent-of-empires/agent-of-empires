@@ -1,6 +1,5 @@
-//! Telemetry opt-in for users past first run who never answered it, such as by skipping
-//! the welcome without touching its box. The caller marks the prompt answered either way,
-//! so it never re-appears.
+//! Telemetry opt-in, shown once on a launch after first run to anyone who never answered
+//! it. The caller marks the prompt answered either way, so it never re-appears.
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::Position;

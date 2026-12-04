@@ -69,9 +69,9 @@ pub(crate) use targets::{
 pub(crate) use trust::open_regular_for_write;
 pub use trust::{
     declared_sandbox_dir, declared_trust_applies_in_sandbox, declared_trust_path,
-    disable_gemini_folder_trust, has_folder_trust_prompt, is_other_builtin_trust_file,
-    trust_claude_project, trust_codex_project, trust_gemini_project, trust_host_project,
-    write_declared_trust, write_declared_trust_in_place,
+    disable_gemini_folder_trust, is_other_builtin_trust_file, trust_claude_project,
+    trust_codex_project, trust_gemini_project, trust_host_project, write_declared_trust,
+    write_declared_trust_in_place,
 };
 
 /// Where the agent's settings live, which decides the base directory baked into

@@ -393,16 +393,6 @@ fn write_declared_trust_with(
     Ok(())
 }
 
-/// Whether `agent` asks the user to trust a folder before it starts, which
-/// `session.pre_trust_agent_folders` answers ahead of time.
-pub fn has_folder_trust_prompt(agent: &crate::agents::AgentDef<'_>) -> bool {
-    BUILTIN_FOLDER_TRUST.contains(&agent.name) || agent.trust.is_some()
-}
-
-/// The built-in agents `trust_host_project` writes a trust record for; plugin agents
-/// declare theirs as `AgentDef::trust`.
-const BUILTIN_FOLDER_TRUST: [&str; 3] = ["claude", "codex", "gemini"];
-
 /// Pre-trust `project_path` in the agent's real host config.
 ///
 /// `config_dir` (the session's `agent_config_dir`) wins over the agent's
@@ -454,28 +444,6 @@ mod tests {
     use crate::hooks::test_support::{assert_not_rewritten, read_json};
     use crate::session::test_support::EnvGuard;
     use tempfile::TempDir;
-
-    #[test]
-    fn builtin_folder_trust_lists_exactly_the_agents_trust_host_project_writes() {
-        for agent in BUILTIN_FOLDER_TRUST
-            .iter()
-            .copied()
-            .chain(["opencode", "aider"])
-        {
-            let home = tempfile::tempdir().unwrap();
-            trust_host_project(agent, home.path(), &[], None, "/src/app").unwrap();
-            let wrote = wrote_any_file(home.path());
-            assert_eq!(wrote, BUILTIN_FOLDER_TRUST.contains(&agent), "{agent}");
-        }
-    }
-
-    /// Whether anything was written anywhere under `dir`.
-    fn wrote_any_file(dir: &Path) -> bool {
-        std::fs::read_dir(dir)
-            .unwrap()
-            .flatten()
-            .any(|entry| entry.path().is_file() || wrote_any_file(&entry.path()))
-    }
 
     #[test]
     fn disable_gemini_folder_trust_merges_nested_flag() {

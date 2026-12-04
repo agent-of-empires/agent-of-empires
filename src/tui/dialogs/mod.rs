@@ -85,7 +85,7 @@ pub use telemetry_consent::TelemetryConsentDialog;
 pub use tips::{TipsDialog, TipsOutcome};
 pub use tool_picker::ToolPickerDialog;
 pub use update_confirm::UpdateConfirmDialog;
-pub use welcome::{Surface, WelcomeContext, WelcomeDialog, WelcomeOutcome};
+pub use welcome::{Surface, WelcomeDialog};
 pub use worktree_name::{WorktreeNameData, WorktreeNameDialog};
 
 #[cfg_attr(test, derive(Debug, PartialEq))]

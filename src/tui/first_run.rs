@@ -2,8 +2,6 @@
 //! which the web setup reads too, and hands off to the web setup when the user picks the
 //! browser.
 
-use std::path::Path;
-
 /// What the welcome screen passes to the web setup when the user picks the browser.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BrowserHandoff {
@@ -33,46 +31,6 @@ pub(crate) fn report(body: serde_json::Value) {
             tracing::warn!(target: "tui.first_run", %error, "saving first-run answers failed");
         }
     });
-}
-
-/// Write settings the Daemon reads through its settings API, into `profile`'s layer.
-async fn patch_settings(profile: &str, patch: serde_json::Value) -> Result<(), String> {
-    crate::acp::client::locate_daemon()
-        .await
-        .map_err(|e| e.to_string())?
-        .daemon_client()
-        .map_err(|e| e.to_string())?
-        .patch_settings(Some(profile), &patch)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-/// Turn on `session.pre_trust_agent_folders` in `profile`, the profile the first session
-/// starts in.
-pub(crate) fn enable_pre_trust(profile: String) {
-    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-        return;
-    };
-    runtime.spawn(async move {
-        let patch = serde_json::json!({ "session": { "pre_trust_agent_folders": true } });
-        if let Err(error) = patch_settings(&profile, patch).await {
-            tracing::warn!(target: "tui.first_run", %error, "turning on pre-trust failed");
-        }
-    });
-}
-
-/// How the welcome names the directory the first session starts in.
-pub(crate) fn project_label(path: &Path) -> String {
-    let shown = match dirs::home_dir().and_then(|home| path.strip_prefix(home).ok()) {
-        Some(rest) if rest.as_os_str().is_empty() => "~".to_string(),
-        Some(rest) => format!("~/{}", rest.display()),
-        None => path.display().to_string(),
-    };
-    if path.join(".git").exists() {
-        format!("{shown} (git)")
-    } else {
-        shown
-    }
 }
 
 /// `url` opened on the web setup's first-session step, keeping the token query. The
