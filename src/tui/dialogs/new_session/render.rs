@@ -300,7 +300,7 @@ impl NewSessionDialog {
         }
 
         let path_placeholder = if self.focused_field == fields.path {
-            Some("(Ctrl+P to browse directories)")
+            Some("(Ctrl+P for recent projects)")
         } else {
             None
         };
@@ -544,7 +544,7 @@ impl NewSessionDialog {
                 hint_spans.push(Span::styled("Home/Ctrl+A", Style::default().fg(theme.hint)));
                 hint_spans.push(Span::raw(" start  "));
                 hint_spans.push(Span::styled("Ctrl+P", Style::default().fg(theme.hint)));
-                hint_spans.push(Span::raw(" browse  "));
+                hint_spans.push(Span::raw(" recent  "));
             }
             if self.focused_field == fields.group && !self.existing_groups.is_empty() {
                 if self.group_ghost_text().is_some() {
@@ -640,6 +640,10 @@ impl NewSessionDialog {
 
         if self.projects_picker.is_active() {
             self.projects_picker.render(frame, full_area, theme);
+        }
+
+        if self.recent_picker.is_active() {
+            self.recent_picker.render(frame, full_area, theme);
         }
 
         if self.dir_picker.is_active() {

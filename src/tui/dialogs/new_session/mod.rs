@@ -18,6 +18,7 @@ use crate::session::config::profile_config::resolve_config_or_warn;
 use crate::session::config::{load_config, update_app_state, DefaultTerminalMode, SandboxConfig};
 #[cfg(test)]
 use crate::session::Config;
+use crate::session::Instance;
 use crate::tmux::AvailableTools;
 use crate::tui::components::hover::HoverState;
 use crate::tui::components::{
@@ -306,6 +307,10 @@ pub struct NewSessionDialog {
     /// Projects as of picker activation, parallel to its display list, to map
     /// the chosen name back to a path.
     pub(super) available_projects: Vec<crate::session::Project>,
+    /// Ctrl+P on Path: recent session paths, then registered projects; Tab browses instead.
+    pub(super) recent_picker: ListPicker,
+    /// Project paths of the existing sessions, most recently used first.
+    pub(super) recent_sessions: Vec<String>,
     pub(super) dir_picker: DirPicker,
     pub(super) error_message: Option<String>,
     pub(super) show_help: bool,
@@ -576,9 +581,21 @@ impl NewSessionDialog {
         profile: &str,
         available_profiles: Vec<String>,
     ) -> Self {
-        let current_dir = std::env::current_dir()
-            .map(|p| p.to_string_lossy().to_string())
+        let app_state = load_config()
+            .ok()
+            .flatten()
+            .map(|c| c.app_state)
             .unwrap_or_default();
+        let cwd = std::env::current_dir().unwrap_or_default();
+        let last_path = app_state
+            .new_session_last_path
+            .filter(|p| p.is_dir())
+            .map(|p| p.to_string_lossy().to_string());
+        let current_dir = seed_path(
+            cwd.to_string_lossy().to_string(),
+            crate::git::is_in_work_tree(&cwd),
+            last_path,
+        );
 
         let available_tools: Vec<String> = tools.available_list().to_vec();
         let docker_available = containers::get_container_runtime().is_available();
@@ -596,11 +613,6 @@ impl NewSessionDialog {
                     (None, true, None)
                 }
             };
-        let app_state = load_config()
-            .ok()
-            .flatten()
-            .map(|c| c.app_state)
-            .unwrap_or_default();
         let last_tool = app_state.new_session_last_tool;
         let tool_index = first_available(
             &available_tools,
@@ -686,6 +698,8 @@ impl NewSessionDialog {
             branch_picker: ListPicker::new("Select Branch"),
             projects_picker: ListPicker::new("Add registered project"),
             available_projects: Vec::new(),
+            recent_picker: recent_picker(),
+            recent_sessions: Vec::new(),
             dir_picker: DirPicker::new(),
             worktree_enabled,
             workspace: config.worktree.workspace_by_default,
@@ -1370,17 +1384,23 @@ impl NewSessionDialog {
         self.more_options_choice = Some(open);
     }
 
-    /// Saves what the next dialog opens with: the fold picked here and, on launch, the agent.
-    pub fn remember_choices(&self, launched_tool: Option<&str>) {
-        if self.more_options_choice.is_none() && launched_tool.is_none() {
+    /// Saves what the next dialog opens with: the fold picked here and, on launch, the
+    /// agent and project path. A scratch launch has an empty path and keeps the last one.
+    pub fn remember_choices(&self, launched: Option<(&str, &str)>) {
+        if self.more_options_choice.is_none() && launched.is_none() {
             return;
         }
         let result = update_app_state(|state| {
             if let Some(open) = self.more_options_choice {
                 state.new_session_more_options = Some(open);
             }
-            if let Some(tool) = launched_tool {
+            if let Some((tool, path)) = launched {
                 state.new_session_last_tool = Some(tool.to_string());
+                if !path.is_empty() {
+                    if let Ok(path) = std::path::absolute(path) {
+                        state.new_session_last_path = Some(path);
+                    }
+                }
             }
         });
         if let Err(e) = result {
@@ -1525,6 +1545,8 @@ impl NewSessionDialog {
             branch_picker: ListPicker::new("Select Branch"),
             projects_picker: ListPicker::new("Add registered project"),
             available_projects: Vec::new(),
+            recent_picker: recent_picker(),
+            recent_sessions: Vec::new(),
             dir_picker: DirPicker::new(),
             worktree_enabled: config.worktree.enabled,
             workspace: config.worktree.workspace_by_default,
@@ -1619,6 +1641,8 @@ impl NewSessionDialog {
             branch_picker: ListPicker::new("Select Branch"),
             projects_picker: ListPicker::new("Add registered project"),
             available_projects: Vec::new(),
+            recent_picker: recent_picker(),
+            recent_sessions: Vec::new(),
             dir_picker: DirPicker::new(),
             worktree_enabled: false,
             workspace: false,
@@ -1739,6 +1763,11 @@ impl NewSessionDialog {
             }
             return Some(DialogResult::Continue);
         }
+        if self.recent_picker.is_active() {
+            let result = self.recent_picker.handle_click(col, row);
+            self.apply_recent_picker_result(result);
+            return Some(DialogResult::Continue);
+        }
 
         // Config overlays win over the main form; their rects are populated
         // only while their mode is active.
@@ -1843,6 +1872,8 @@ impl NewSessionDialog {
             Some(self.branch_picker.handle_hover(col, row))
         } else if self.projects_picker.is_active() {
             Some(self.projects_picker.handle_hover(col, row))
+        } else if self.recent_picker.is_active() {
+            Some(self.recent_picker.handle_hover(col, row))
         } else {
             None
         };
@@ -1958,6 +1989,12 @@ impl NewSessionDialog {
             return DialogResult::Continue;
         }
 
+        if self.recent_picker.is_active() {
+            let result = self.recent_picker.handle_key(key);
+            self.apply_recent_picker_result(result);
+            return DialogResult::Continue;
+        }
+
         // Scratch is mutually exclusive with worktrees and extra-repo
         // workspaces, so turning it on clears them.
         if key.code == KeyCode::Char('t') && key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -1988,13 +2025,7 @@ impl NewSessionDialog {
 
         if key.code == KeyCode::Char('p') && key.modifiers.contains(KeyModifiers::CONTROL) {
             if self.focused_field == self.path_field() {
-                let path_value = self.path.value().trim().to_string();
-                let initial = if path_value.is_empty() {
-                    last_browse_dir().unwrap_or_default()
-                } else {
-                    path_value
-                };
-                self.dir_picker.activate(&initial);
+                self.open_recent_picker();
                 return DialogResult::Continue;
             }
             if self.focused_field == fields.tool {
@@ -2378,6 +2409,45 @@ impl NewSessionDialog {
                 self.error_message = Some(format!("Cannot list {what} in {path_str}: {e}"));
             }
         }
+    }
+
+    /// Seeds the Path picker from [`Self::set_recent_sessions`] and the project registry; with
+    /// neither, Ctrl+P browses directories as before.
+    fn open_recent_picker(&mut self) {
+        let projects = crate::session::projects::load_merged(&self.profile).unwrap_or_default();
+        let items = recent_projects(&self.recent_sessions, &projects);
+        if items.is_empty() {
+            self.open_path_browser();
+        } else {
+            self.recent_picker.activate(items);
+        }
+    }
+
+    fn open_path_browser(&mut self) {
+        let path_value = self.path.value().trim().to_string();
+        let initial = if path_value.is_empty() {
+            last_browse_dir().unwrap_or_default()
+        } else {
+            path_value
+        };
+        self.dir_picker.activate(&initial);
+    }
+
+    fn apply_recent_picker_result(&mut self, result: ListPickerResult) {
+        match result {
+            ListPickerResult::Selected(path) => {
+                self.path = Input::new(path);
+                self.seed_defaults_for_path();
+                self.recompute_path_ghost();
+            }
+            ListPickerResult::Action => self.open_path_browser(),
+            ListPickerResult::Continue | ListPickerResult::Cancelled => {}
+        }
+    }
+
+    /// Lists `sessions` in the Path picker, most recently used first.
+    pub fn set_recent_sessions<'a>(&mut self, sessions: impl IntoIterator<Item = &'a Instance>) {
+        self.recent_sessions = recent_session_paths(sessions);
     }
 
     /// Activate the registered-projects picker, filtering out the primary repo
@@ -2926,6 +2996,48 @@ impl NewSessionDialog {
             }
         }
     }
+}
+
+fn recent_picker() -> ListPicker {
+    ListPicker::new("Recent projects").with_action("Tab", "browse", KeyCode::Tab)
+}
+
+/// The path New Session opens on: the working directory when it is in a git repo,
+/// otherwise the last launched project.
+fn seed_path(cwd: String, cwd_in_repo: bool, last_path: Option<String>) -> String {
+    match last_path {
+        Some(last) if !cwd_in_repo => last,
+        _ => cwd,
+    }
+}
+
+/// Project paths of `sessions`, most recently used first, once each. A worktree
+/// session counts as its main repo; scratch sessions have no project.
+fn recent_session_paths<'a>(sessions: impl IntoIterator<Item = &'a Instance>) -> Vec<String> {
+    let mut sessions: Vec<&Instance> = sessions.into_iter().filter(|i| !i.scratch).collect();
+    sessions.sort_by_key(|i| std::cmp::Reverse(i.last_accessed_at.unwrap_or(i.created_at)));
+    let mut paths: Vec<String> = Vec::new();
+    for inst in sessions {
+        let path = inst
+            .worktree_info
+            .as_ref()
+            .map_or(&inst.project_path, |wt| &wt.main_repo_path);
+        if !path.is_empty() && !paths.contains(path) {
+            paths.push(path.clone());
+        }
+    }
+    paths
+}
+
+/// Recent session paths, then registered projects not already listed.
+fn recent_projects(session_paths: &[String], projects: &[crate::session::Project]) -> Vec<String> {
+    let mut items = session_paths.to_vec();
+    for project in projects {
+        if !items.contains(&project.path) {
+            items.push(project.path.clone());
+        }
+    }
+    items
 }
 
 fn last_browse_dir() -> Option<String> {

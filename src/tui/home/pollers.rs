@@ -282,6 +282,7 @@ impl HomeView {
             &profile,
             profiles,
         );
+        dialog.set_recent_sessions(self.instances());
         // Path first: setting it re-resolves the defaults the rest builds on.
         match start.path {
             Some(path) => dialog.set_path(path),

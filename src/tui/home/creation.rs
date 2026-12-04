@@ -134,7 +134,7 @@ impl HomeView {
             self.update_selected();
         }
         if let Some(dialog) = self.new_dialog.take() {
-            dialog.remember_choices(Some(&data.tool));
+            dialog.remember_choices(Some((&data.tool, &data.path)));
         }
 
         // The dialog owns the tool, so the ACP agent is the one it submitted.

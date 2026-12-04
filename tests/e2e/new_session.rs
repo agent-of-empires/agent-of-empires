@@ -22,7 +22,7 @@ fn test_ctrl_p_browse_dir_picker_renders_as_full_overlay() {
     h.wait_for("No sessions yet");
     h.send_keys("n");
     h.wait_for(" New Session ");
-    // Path has focus; Ctrl+P on it opens the dir picker.
+    // Path has focus; with no recent projects, Ctrl+P on it opens the dir picker.
     h.send_keys("C-p");
     h.wait_for("Browse:");
     let screen = h.capture_screen();
