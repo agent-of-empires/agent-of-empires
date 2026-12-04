@@ -1566,6 +1566,8 @@ pub struct TipsResponse {
     /// seen. The frontend derives the badge count from the unseen ones and can
     /// still show seen tips in a collapsed section.
     pub tips: Vec<TipDto>,
+    /// `app_state.sessions_created`, so the dashboard holds the auto-pop until the user has settled in.
+    pub sessions_created: u64,
 }
 
 /// Returns the web-surface tips and whether tips are enabled, composed from the
@@ -1609,6 +1611,7 @@ pub async fn get_tips(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         Ok::<_, anyhow::Error>(TipsResponse {
             enabled: config.session.show_tips,
             tips,
+            sessions_created: config.app_state.sessions_created,
         })
     })
     .await;
@@ -1622,6 +1625,7 @@ pub async fn get_tips(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             Json(TipsResponse {
                 enabled: false,
                 tips: Vec::new(),
+                sessions_created: 0,
             }),
         )
             .into_response(),

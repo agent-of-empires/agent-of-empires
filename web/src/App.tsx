@@ -2971,9 +2971,6 @@ function AppContent({
     !showAbout &&
     !showPalette &&
     !projectForm;
-  // Whether a Session existed when the list first loaded, so a first run's empty dashboard gets no tip.
-  const [hadSessionsAtLoad, setHadSessionsAtLoad] = useState<boolean | null>(null);
-  if (sessionsLoaded && hadSessionsAtLoad === null) setHadSessionsAtLoad(sessions.length > 0);
   // The symbol legend opens from the app's ⋯, beside whichever ⋯ opened it.
   const [legend, setLegend] = useState<{ anchor: { x: number; y: number }; opener: HTMLElement | null } | null>(null);
   const openLegend = useCallback(() => {
@@ -2998,14 +2995,14 @@ function AppContent({
   // Auto-pop the tip-of-the-day once per load, like GIMP/DBeaver: only on a
   // settled dashboard, only when a tip is unseen and tips are enabled, never in
   // an automated browser session (so the modal can't intercept the Playwright
-  // suite), and only for users who already had a Session at load. Reopen any
-  // time from the menu.
+  // suite), and only once the user has created a few Sessions. Reopen any time
+  // from the menu.
   useEffect(() => {
     if (tipsAutoPoppedRef.current) return;
     const gate = shouldAutoPopTips({
       loaded: tips.loaded,
       hasUnseen: tips.hasUnseen,
-      hadSessionsAtLoad,
+      sessionsCreated: tips.sessionsCreated,
       dashboardSettled,
       automated: isAutomatedSession(),
     });
@@ -3022,7 +3019,7 @@ function AppContent({
     // appeared for that load. The ref already makes the pop one-shot, so the
     // only cleanup needed is on unmount (below).
     tipsAutoPopFrameRef.current = requestAnimationFrame(() => tips.open());
-  }, [tips, hadSessionsAtLoad, dashboardSettled]);
+  }, [tips, dashboardSettled]);
 
   // Drop a still-pending auto-pop frame on unmount only, so a committed open is
   // never cancelled by an unrelated re-render (see the effect above).
