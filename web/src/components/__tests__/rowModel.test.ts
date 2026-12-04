@@ -18,7 +18,7 @@ describe("deriveRowModel plugin attention (#4446)", () => {
     ["a toned idle session", {}, ["s1"], true, "needs your attention"],
     ["an untoned idle session", {}, [], false, "needs your attention"],
     ["a toned Error session keeps the error hint", { status: "Error" }, ["s1"], true, "needs attention (error)"],
-    ["a toned Waiting session keeps the waiting hint", { status: "Waiting" }, ["s1"], true, "waiting for your input"],
+    ["a toned Waiting session keeps the waiting hint", { status: "Waiting" }, ["s1"], true, "waiting for you"],
     ["a toned archived session", { archived_at: "2025-01-02T00:00:00Z" }, ["s1"], false, "needs your attention"],
     ["a toned snoozed session", { snoozed_until: "2099-01-01T00:00:00Z" }, ["s1"], false, "needs your attention"],
   ])("%s", (_name, over, toned, needsAttention, attentionHint) => {

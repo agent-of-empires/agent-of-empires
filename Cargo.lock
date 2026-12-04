@@ -333,6 +333,7 @@ dependencies = [
 name = "aoe-plugin-api"
 version = "1.26.0"
 dependencies = [
+ "regex",
  "semver",
  "serde",
  "serde_json",

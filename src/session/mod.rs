@@ -82,9 +82,12 @@ pub(crate) use instance::generate_id;
 pub(crate) use instance::install_aliases;
 pub(crate) use instance::resume_profile_config;
 #[cfg(test)]
-pub(crate) use instance::test_helpers::publish_host_pi_transcript;
+pub(crate) use instance::test_helpers::{
+    install_running_codex_sandbox, publish_host_pi_transcript,
+};
 #[cfg(test)]
 pub(crate) use instance::ActiveExecution;
+pub(crate) use instance::DestinationContainerDeferred;
 pub use instance::LastError;
 pub(crate) use instance::CAPTURE_FAILED_RULE;
 pub use instance::{
