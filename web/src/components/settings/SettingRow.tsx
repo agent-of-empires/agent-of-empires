@@ -25,23 +25,23 @@ export function SettingRow({
   descriptor: d,
   placement,
   group = false,
-  hideKey = false,
+  compact = false,
   children,
 }: {
   descriptor: SettingsFieldDescriptor;
   placement: ControlPlacement;
   /** A composite control with no one element to focus: the row names it as a group instead of labelling it. */
   group?: boolean;
-  /** The setup wizard leaves out config keys. */
-  hideKey?: boolean;
+  /** The setup wizard shows only the label and control: no tags, summary or config key. */
+  compact?: boolean;
   children: (row: RowLabel) => ReactNode;
 }) {
   const id = useId();
-  const tags = settingTags(d);
+  const tags = compact ? [] : settingTags(d);
   const locked = d.web_write.policy === "requires_elevation";
   const metaId = `${id}-meta`;
   const summaryId = `${id}-summary`;
-  const describedBy = [tags.length > 0 || locked ? metaId : null, d.summary ? summaryId : null]
+  const describedBy = [tags.length > 0 || locked ? metaId : null, d.summary && !compact ? summaryId : null]
     .filter(Boolean)
     .join(" ");
   const row: RowLabel = {
@@ -74,13 +74,13 @@ export function SettingRow({
             )}
           </span>
         </span>
-        {d.summary && (
+        {d.summary && !compact && (
           <span id={summaryId} className="mt-0.5 block text-[13px] leading-normal text-text-secondary">
             {d.summary}
           </span>
         )}
       </Text>
-      {!hideKey && (
+      {!compact && (
         <div className={`col-start-1 flex items-center gap-1.5 font-mono text-[11.5px] text-text-dim ${KEY_REVEAL}`}>
           <span className="truncate">{key}</span>
           <button

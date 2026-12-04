@@ -6468,6 +6468,7 @@
         "web/src/components/setup/ui.tsx",
         "web/src/components/setup/steps/ThemeTelemetryStep.tsx",
         "web/src/components/setup/steps/AgentsStep.tsx",
+        "web/src/components/setup/steps/FirstSessionStep.tsx",
         "web/src/hooks/useSetupStatus.ts",
         "web/src/hooks/useThemeMutation.ts",
         "web/src/lib/setup.ts",
