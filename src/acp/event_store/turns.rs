@@ -1646,8 +1646,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            lifecycle_rows, 5,
-            "completed agents and replaced runs age out; finished tasks stay for the shell panel"
+            lifecycle_rows, 7,
+            "completed agents age out; every event of a surviving task id stays"
         );
         let mut state = AcpState::new(AcpSessionId("s-1".into()), AgentName("claude".into()), None);
         for (seq, event) in store.replay_from("s-1", 0) {
@@ -2062,6 +2062,54 @@ mod tests {
         assert_eq!(replayed.workflow_runs, live.workflow_runs);
     }
 
+    /// A second shell start on a reused id before any finish must not lose the
+    /// reuse link when the cap later evicts the id: replay must not read busy.
+    #[test]
+    fn pruning_keeps_a_repeated_reuse_chain_across_the_cap() {
+        use crate::acp::state::{BackgroundTaskStatus, MAX_FINISHED_BACKGROUND_TASKS};
+
+        let (_tmp, store) = open_store(3);
+        let mut events = vec![
+            Event::BackgroundTaskStarted {
+                task_id: "x".into(),
+                tool_call_id: Some("call-1".into()),
+                description: None,
+                workflow: Some(WorkflowLaunch {
+                    run_id: "run-1".into(),
+                    name: "drafts".into(),
+                    summary: None,
+                    transcript_dir: String::new(),
+                }),
+                started_at: None,
+            },
+            task_started("x", false),
+            task_started("x", false),
+            task_finished("x"),
+        ];
+        for i in 0..=MAX_FINISHED_BACKGROUND_TASKS {
+            events.push(task_started(&format!("s{i}"), false));
+            events.push(task_finished(&format!("s{i}")));
+        }
+        for _ in 0..150 {
+            events.push(Event::AgentMessageChunk {
+                text: "x".into(),
+                message_id: None,
+            });
+        }
+        let live = record_and_fold(&store, events);
+        assert!(live.background_tasks.iter().all(|t| t.task_id != "x"));
+        let replayed = fold_log(&store);
+        assert_eq!(replayed.background_tasks, live.background_tasks);
+        assert_eq!(replayed.workflow_runs, live.workflow_runs);
+        let busy = |s: &crate::acp::state::AcpState| {
+            s.background_tasks
+                .iter()
+                .any(|t| t.status == BackgroundTaskStatus::Running)
+        };
+        assert!(!busy(&live));
+        assert_eq!(busy(&replayed), busy(&live));
+    }
+
     /// An id restarting after the cap evicted an older task must not hand that
     /// task's slot back: a cold replay has to match the live fold.
     #[test]
@@ -2160,8 +2208,9 @@ mod tests {
         assert_eq!(fold_log(&store).background_tasks, live.background_tasks);
     }
 
-    /// Replaying the pruned log rebuilds the live tasks at every cutoff, over a
-    /// pseudo-random history of reused ids, both kinds and stray finishes.
+    /// Replaying the pruned log rebuilds the live tasks and workflow runs at
+    /// every cutoff, over a pseudo-random history of reused ids, both kinds and
+    /// stray finishes.
     #[test]
     fn pruned_task_log_replays_to_the_live_fold() {
         let (_tmp, store) = open_store(0);
@@ -2173,10 +2222,16 @@ mod tests {
             (rng >> 33) % n
         };
         let events: Vec<Event> = (0..1200)
-            .map(|_| {
+            .enumerate()
+            .map(|(n, _)| {
                 let id = format!("t{}", next(100));
                 if next(5) < 2 {
-                    task_started(&id, next(2) == 0)
+                    let workflow = next(2) == 0;
+                    let mut event = task_started(&id, workflow);
+                    if let Event::BackgroundTaskStarted { tool_call_id, .. } = &mut event {
+                        *tool_call_id = workflow.then(|| format!("call-{n}"));
+                    }
+                    event
                 } else {
                     task_finished(&id)
                 }
@@ -2203,12 +2258,12 @@ mod tests {
                 evicted[kind as usize] |= finish && count(&live, kind) < before[kind as usize];
             }
             if cutoffs.contains(&seq) {
-                at_cutoff.push(live.background_tasks.clone());
+                at_cutoff.push((live.background_tasks.clone(), live.workflow_runs.clone()));
             }
         }
         assert_eq!(evicted, [true, true], "the cap must fire for both kinds");
 
-        for (cutoff, expected) in cutoffs.into_iter().zip(at_cutoff) {
+        for (cutoff, (expected, expected_runs)) in cutoffs.into_iter().zip(at_cutoff) {
             super::super::prune_background_tasks(
                 &store.conn(),
                 &store.schema,
@@ -2222,9 +2277,17 @@ mod tests {
             }
             assert_eq!(prefix.background_tasks, expected, "prefix at {cutoff}");
             assert_eq!(
-                fold_log(&store).background_tasks,
-                live.background_tasks,
+                prefix.workflow_runs, expected_runs,
+                "prefix runs at {cutoff}"
+            );
+            let replayed = fold_log(&store);
+            assert_eq!(
+                replayed.background_tasks, live.background_tasks,
                 "full log after pruning at {cutoff}"
+            );
+            assert_eq!(
+                replayed.workflow_runs, live.workflow_runs,
+                "full log runs after pruning at {cutoff}"
             );
         }
         assert!(
