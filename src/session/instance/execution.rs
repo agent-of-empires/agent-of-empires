@@ -5587,6 +5587,7 @@ sandbox = "unsupported"
             container_workdir: Some("/workspace/link".into()),
             before_start_env: Vec::new(),
             before_start_hook_env: Vec::new(),
+            workspace_root_identity: None,
         });
         let store = &inst.active_execution.as_ref().unwrap().binding.stores[0];
         let project =
