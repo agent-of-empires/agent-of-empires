@@ -826,6 +826,7 @@ mod tests {
     fn fresh_publication_keeps_the_durable_cas_baseline() {
         use crate::session::instance::test_helpers::write_sidecar;
         if !crate::tmux::test_helpers::tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let temp = tempdir().unwrap();
@@ -922,6 +923,7 @@ mod tests {
             only_pane_id, pane_field, wait_for_pane_command, TmuxTestSession,
         };
         if !crate::tmux::test_helpers::tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let temp = tempdir().unwrap();
@@ -1010,6 +1012,7 @@ mod tests {
             only_pane_id, pane_field, tmux_available, wait_for_pane_command, TmuxTestSession,
         };
         if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let temp = tempdir().unwrap();
@@ -1940,7 +1943,7 @@ mod tests {
     #[serial]
     fn resume_fallback_marks_failed_and_preserves_sid_instead_of_launching_fresh() {
         if crate::tmux::tmux_command().arg("-V").output().is_err() {
-            eprintln!("tmux not available; skipping");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         // (sid, fake agent): one dies on any launch; one would live, but only without the stale
@@ -2014,7 +2017,7 @@ mod tests {
     #[serial]
     fn moved_known_default_restart_probes_sid_without_rebinding_history() {
         if crate::tmux::tmux_command().arg("-V").output().is_err() {
-            eprintln!("skipping: tmux unavailable");
+            crate::test_require::skip_or_fail("tmux unavailable");
             return;
         }
         let temp = tempdir().unwrap();
@@ -2088,7 +2091,7 @@ mod tests {
     #[serial]
     fn restart_policy_honors_opt_out_and_prior_probe_failure() {
         if crate::tmux::tmux_command().arg("-V").output().is_err() {
-            eprintln!("skipping: tmux unavailable");
+            crate::test_require::skip_or_fail("tmux unavailable");
             return;
         }
         let temp = tempdir().unwrap();
@@ -2152,6 +2155,7 @@ mod tests {
     #[serial]
     fn fresh_after_failed_resume_requires_durable_conversation_publication() {
         if !crate::tmux::test_helpers::tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let temp = tempdir().unwrap();
@@ -2227,7 +2231,7 @@ mod tests {
     #[serial]
     fn stale_probe_failed_sid_is_not_retried_on_next_attempt() {
         if crate::tmux::tmux_command().arg("-V").output().is_err() {
-            eprintln!("tmux not available; skipping");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let temp = tempdir().unwrap();
@@ -2333,7 +2337,7 @@ mod tests {
     #[serial]
     fn resume_failed_fires_when_pane_dies_inside_post_shell_grace_window() {
         if crate::tmux::tmux_command().arg("-V").output().is_err() {
-            eprintln!("tmux not available; skipping");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let temp = tempdir().unwrap();

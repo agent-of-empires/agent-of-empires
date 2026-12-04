@@ -29,8 +29,16 @@ pub fn shim_path() -> std::path::PathBuf {
 }
 
 /// `Ok(())` when the structured view shim can be spawned; otherwise a reason
-/// callers print before skipping.
+/// callers print before skipping. Panics instead under `AOE_REQUIRE_TOOLS=1`.
 pub fn shim_ready() -> Result<(), String> {
+    let ready = shim_check();
+    if let Err(reason) = &ready {
+        agent_of_empires::test_require::fail_if_required(reason);
+    }
+    ready
+}
+
+fn shim_check() -> Result<(), String> {
     shim_node()?;
     let shim = shim_path();
     if !shim.exists() {

@@ -478,11 +478,11 @@ fn configured_autostart_reports_tcp_bind_failure_without_private_fallback() {
     std::fs::write(app_dir_in(h.home_path()).join("serve.last_port"), "49152").unwrap();
     h.stop_daemon_on_drop();
     h.run_cli_err(&["serve", "--daemon"]);
-    h.run_cli_err(&["profile", "list"]);
-    h.run_cli_err(&["--no-autostart", "profile", "list"]);
+    h.run_cli_exit(2, &["profile", "list"]);
+    h.run_cli_exit(2, &["--no-autostart", "profile", "list"]);
     let (status, _) = h.run_tui_to_exit(&[]);
     assert_ne!(status, 0, "the TUI opened without a Daemon");
-    h.run_cli_err(&["--no-autostart", "profile", "list"]);
+    h.run_cli_exit(2, &["--no-autostart", "profile", "list"]);
 
     h.run_cli_ok(&["serve", "--core-only", "--daemon"]);
     h.run_cli_ok(&["--no-autostart", "profile", "list"]);
@@ -516,7 +516,7 @@ fn configured_invalid_settings_refuse_fresh_acquisition() {
     let config = app.join("config.toml");
     let broken = "[mcp]\nenabled = true\nbroken = [\n";
     std::fs::write(&config, broken).unwrap();
-    let error = h.run_cli_err(&["profile", "list"]);
+    let error = h.run_cli_exit(2, &["profile", "list"]);
     assert!(error.contains(config.to_str().unwrap()), "{error}");
     assert_eq!(std::fs::read_to_string(&config).unwrap(), broken);
     assert!(!app.join("serve.pid").exists());
@@ -555,7 +555,7 @@ fn configured_autostart_respects_selected_endpoint_and_opt_out() {
             };
             let mut read_args = vec!["list", "--json"];
             read_args.extend_from_slice(&args);
-            h.run_cli_err(&read_args);
+            h.run_cli_exit(if remote { 4 } else { 2 }, &read_args);
             if remote {
                 h.spawn(&args);
                 h.wait_for("Could not reach daemon");
@@ -667,7 +667,7 @@ fn configured_mcp_respects_disabled_web_across_acquisition_and_reconnect() {
     h.kill_tui();
     h.run_cli_ok(&["serve", "--stop"]);
 
-    let refused = h.run_cli_err(&["serve", "--daemon"]);
+    let refused = h.run_cli_exit(2, &["serve", "--daemon"]);
     assert!(
         refused.contains("unrecognized subcommand 'serve'"),
         "{refused}"

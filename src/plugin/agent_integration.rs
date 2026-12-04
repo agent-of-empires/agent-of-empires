@@ -3283,7 +3283,7 @@ command = "acme-omp-shim"
     #[serial_test::serial(hook_base)]
     fn respond_writes_private_reply_and_delivers_declared_wake_key() {
         if !crate::tmux::test_helpers::tmux_available() {
-            eprintln!("Skipping test: tmux not available");
+            crate::test_require::skip_or_fail("tmux not available");
             return;
         }
         let (_base, _base_path, _hook_tmp) = crate::hooks::test_support::BaseGuard::ready();
