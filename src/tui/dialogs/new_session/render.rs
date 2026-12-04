@@ -299,11 +299,11 @@ impl NewSessionDialog {
             ci += 1;
         }
 
-        let path_placeholder = if self.focused_field == fields.path {
-            Some("(Ctrl+P for recent projects)")
-        } else {
-            None
-        };
+        let path_placeholder = self
+            .path
+            .value()
+            .is_empty()
+            .then_some("(type or paste a folder; Ctrl+P to browse, Ctrl+T for scratch)");
         let area = chunks[ci];
         self.render_path_field(frame, area, path_placeholder, theme);
         self.focusable_rects.push((fields.path, area));
@@ -790,7 +790,10 @@ impl NewSessionDialog {
 
         if value.is_empty() && !is_focused {
             if let Some(placeholder_text) = placeholder {
-                spans.push(Span::styled(placeholder_text, value_style));
+                spans.push(Span::styled(
+                    placeholder_text,
+                    Style::default().fg(theme.dimmed),
+                ));
             }
         } else if is_focused {
             let scroll = input_scroll(&self.path, available_width);
@@ -810,7 +813,7 @@ impl NewSessionDialog {
             spans.extend(field_spans);
             // Only show ghost when end of input is visible
             if end_visible {
-                if let Some(ghost) = self.ghost_text() {
+                if let Some(ghost) = self.ghost_text().or(placeholder) {
                     spans.push(Span::styled(ghost, Style::default().fg(theme.dimmed)));
                 }
             }
